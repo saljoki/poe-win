@@ -23,6 +23,7 @@ public sealed class RunStore(string state)
     string Ledger => Path.Combine(state, "ledger.jsonl");
     public string Dashboard => Path.Combine(state, "dashboard.html");
     public string CancelPath(string id) => Path.Combine(state, "cancel-" + id);
+    public bool Cancelled(string id) => File.Exists(CancelPath(id));
     public FileStream Lock() => new(Path.Combine(state, "supervisor.lock"), FileMode.OpenOrCreate,
         FileAccess.ReadWrite, FileShare.None);
 

@@ -15,3 +15,16 @@ Assert-PoeTask 'PoeWin-Fixture' $tag
 $fixtureTasks[0].State = 'Running'
 Expect-Refusal 'busy'
 Write-Output 'PASS task ownership: empty, foreign, owned and busy'
+. (Join-Path $PSScriptRoot '../install/RoleIdentity.ps1')
+$tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+try {
+    [IO.Directory]::CreateDirectory("$tmp/state")|Out-Null
+    [IO.Directory]::CreateDirectory("$tmp/agent-Author")|Out-Null
+    [IO.File]::WriteAllText("$tmp/state/worker.sid",'worker')
+    [IO.File]::WriteAllText("$tmp/state/operator.sid",'operator')
+    try { Assert-PoeRoles $tmp 'operator' 'reviewer'; throw 'Accepted duplicate owner' } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
+    [IO.File]::WriteAllText("$tmp/agent-Author/role.json",'{"Sid":"author"}')
+    try { Assert-PoeRoles -Root $tmp -OperatorId 'author'; throw 'Accepted duplicate owner' } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
+    Assert-PoeRoles -Root $tmp -ReviewerId 'reviewer'
+    Write-Output 'PASS role separation in either setup order'
+} finally { [IO.Directory]::Delete($tmp,$true) }

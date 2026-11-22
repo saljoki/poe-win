@@ -23,6 +23,9 @@ static class Program
             var store = new RunStore(State);
             switch (args)
             {
+                case ["login-restored", var provider] when provider is "codex" or "claude":
+                    File.Delete(Path.Combine(State,"auth-"+provider));
+                    return 0;
                 case ["agent", var role]:
                     AgentBroker.Serve(role).GetAwaiter().GetResult();
                     return 0;

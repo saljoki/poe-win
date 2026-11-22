@@ -24,7 +24,7 @@ public sealed class OperatorReports(string state)
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(state))!);
         var report = new { updated = DateTimeOffset.UtcNow, paused, issue,
             disk = new { free_gb = drive.AvailableFreeSpace / 1073741824 },
-            auth = new { claude = "unknown", codex = "unknown" } };
+            auth = new { claude = ProviderStop.Blocked(state,"claude") ?? "unknown", codex = ProviderStop.Blocked(state,"codex") ?? "unknown" } };
         RunStore.Atomic(Path.Combine(state, "health.json"), JsonSerializer.Serialize(report));
     }
 
@@ -32,6 +32,8 @@ public sealed class OperatorReports(string state)
     {
         var entries = new QueueStore(state).Read();
         var text = new List<string> { $"Poe triage {DateTimeOffset.UtcNow:u}", Paused ? "Jobs paused" : "Jobs enabled" };
+        foreach (string provider in new[]{"codex","claude"})
+            if (ProviderStop.Blocked(state,provider) is string why) text.Add(provider+" subscription: "+why);
         foreach (var (key, entry) in entries.OrderBy(x => x.Key))
         {
             if (entry.PublishIntent != null) text.Add($"Reconcile {key} at {entry.PublishIntent.Head}");

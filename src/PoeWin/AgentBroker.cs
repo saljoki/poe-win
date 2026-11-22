@@ -62,6 +62,7 @@ public static class AgentBroker
             await server.WaitForConnectionAsync(cancel);
             await Send(server,prompt,cancel);
             var result=await Receive<AgentAnswer>(server,cancel);
+            if (!result.Ok && result.Text is "auth" or "limit") throw new ProviderStop(role=="Author"?"codex":"claude",result.Text);
             if (!result.Ok) throw new InvalidOperationException(role+" CLI did not complete; check that account's login");
             return result.Text;
         }
@@ -85,7 +86,20 @@ public static class AgentBroker
         if (owner==null || !(owner.IsWellKnown(WellKnownSidType.LocalSystemSid) || owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)))
             throw new UnauthorizedAccessException("Unexpected coordinator pipe owner");
         string prompt=await Receive<string>(client,limit.Token);
-        try { await Send(client,new AgentAnswer(true,await SubscriptionCli.Invoke(role,settings.Executable,prompt,limit.Token)),limit.Token); }
+        try
+        {
+            var disconnected=client.ReadAsync(new byte[1],limit.Token).AsTask();
+            var response=SubscriptionCli.Invoke(role,settings.Executable,prompt,limit.Token);
+            if (await Task.WhenAny(response,disconnected)==disconnected)
+            {
+                await limit.CancelAsync();
+                try { await response; } catch (OperationCanceledException) { }
+                throw new OperationCanceledException("Coordinator disconnected");
+            }
+            await Send(client,new AgentAnswer(true,await response),limit.Token);
+        }
+        catch (ProviderStop stop) { await Send(client,new AgentAnswer(false,stop.Status),limit.Token); }
+        catch (OperationCanceledException) { throw; }
         catch { await Send(client,new AgentAnswer(false,"CLI failed"),limit.Token); throw; }
     }
 

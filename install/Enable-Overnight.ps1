@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][PSCredential]$Reviewer,
     [Parameter(Mandatory)][string]$CodexExe,
     [Parameter(Mandatory)][string]$ClaudeExe,
-    [Parameter(Mandatory)][SecureString]$GitHubToken
+    [Parameter(Mandatory)][SecureString]$GitHubToken,
+    [switch]$OnDemand
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -48,6 +49,8 @@ if ($target.Repository -notmatch '^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+$' -or
     -not [IO.Path]::IsPathRooted($target.TestExe) -or -not [IO.File]::Exists($target.TestExe)) { throw 'Invalid target or test executable' }
 $guard = [IO.File]::Open("$state\supervisor.lock",'OpenOrCreate','ReadWrite','None')
 try {
+    . (Join-Path $PSScriptRoot RoleIdentity.ps1)
+    Assert-PoeRoles -Root $root -AuthorId $authorSid.Value -ReviewerId $reviewerSid.Value
     foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')) { Assert-PoeTask $name $tag }
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 13)
     foreach ($entry in @(@('Author',$Author,$authorSid,$CodexExe),@('Reviewer',$Reviewer,$reviewerSid,$ClaudeExe))) {
@@ -68,8 +71,9 @@ try {
     [IO.File]::WriteAllText("$state\target.json",$targetText)
     $ps = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
     $run = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -NonInteractive -File "{0}\Supervise.ps1" -Overnight' -f $app)
-    $trigger = New-ScheduledTaskTrigger -Daily -At '02:00'
+    $schedule = @{}
+    if (-not $OnDemand) { $schedule.Trigger = New-ScheduledTaskTrigger -Daily -At '02:00' }
     $principal = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
-    Register-ScheduledTask -TaskName PoeWin-Overnight -Action $run -Principal $principal -Description $tag -Trigger $trigger -Settings $settings -Force | Out-Null
+    Register-ScheduledTask -TaskName PoeWin-Overnight -Action $run -Principal $principal -Description $tag @schedule -Settings $settings -Force | Out-Null
 } finally { $guard.Dispose() }
