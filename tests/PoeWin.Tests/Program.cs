@@ -24,11 +24,14 @@ try
     var interrupted = store.Begin();
     store.Recover();
     Check(File.ReadAllLines(ledger).Last().Contains("Supervisor interrupted"), "interrupted run recorded");
+    using (var tail = File.OpenWrite(ledger)) tail.SetLength(tail.Length - 1);
     var replay = interrupted with { Ended = DateTimeOffset.UtcNow, Status = "fail", Summary = "interrupted" };
     File.WriteAllText(Path.Combine(dir, "current.json"), JsonSerializer.Serialize(replay,
         new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower }));
     store.Recover();
     Check(File.ReadAllLines(ledger).Length == 3 && store.Current() == null, "journal replay deduplicates by run ID");
+
+    Check(File.ReadAllBytes(ledger)[^1] == (byte)'\n', "replay durably terminates complete JSON");
 
     var finalized = store.Begin() with { Ended = DateTimeOffset.UtcNow, Status = "ok", Summary = "finished before crash" };
     File.WriteAllText(Path.Combine(dir, "current.json"), JsonSerializer.Serialize(finalized,

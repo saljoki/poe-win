@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace PoeWin;
@@ -29,11 +30,43 @@ internal sealed class WindowsJob : IDisposable
             Check(SetInformationJobObject(handle, 9, ref limits, Marshal.SizeOf<Limits>()), "Configure job");
             Check(LogonUserW("PoeWinWorker", ".", password, 2, 0, out var token), "Log on worker");
             using (token)
-                instance.Spawn(token, app, workspace, id, seconds);
+            {
+                if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+                using var identity = new WindowsIdentity(token.DangerousGetHandle());
+                var sid = identity.User?.Value ?? throw new InvalidDataException("Missing worker SID");
+                if (Path.GetFileName(workspace) != "work-" + sid) throw new InvalidDataException("Worker SID changed");
+                var restriction = new SecurityIdentifier("S-1-9-" + sid["S-1-5-".Length..]);
+                using var restricted = WriteRestricted(token, restriction);
+                instance.Spawn(restricted, app, workspace, id, seconds);
+            }
             return instance;
         }
         catch { instance.Dispose(); throw; }
     }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static SafeFileHandle WriteRestricted(SafeFileHandle token, SecurityIdentifier restriction)
+    {
+        byte[] bytes = new byte[restriction.BinaryLength];
+        restriction.GetBinaryForm(bytes, 0);
+        var sid = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        try
+        {
+            var group = new SidAndAttributes { Sid = sid.AddrOfPinnedObject() };
+            // DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED. Writable ACLs must also
+            // grant the installation's restricting SID access.
+            Check(CreateRestrictedToken(token, 0x01 | 0x08, 0, IntPtr.Zero, 0, IntPtr.Zero,
+                1, ref group, out var restricted), "Create write-restricted worker token");
+            return restricted;
+        }
+        finally { sid.Free(); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool CreateRestrictedToken(SafeFileHandle token, uint flags, uint disabled, IntPtr disabledSids,
+        uint deleted, IntPtr privileges, uint count, ref SidAndAttributes restriction, out SafeFileHandle result);
 
     void Spawn(SafeFileHandle token, string app, string workspace, string id, int seconds)
     {

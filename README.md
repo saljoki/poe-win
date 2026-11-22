@@ -40,3 +40,7 @@ $runner = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version")))
 For sign-out evidence, leave a daily trigger due in the test window, record the current run IDs, sign out and sign back in after the trigger. Confirm a new completed ID and compare its timestamps with the Task Scheduler operational log. For reboot evidence, set the protected duration file to 60 seconds, trigger the fixture, and reboot the disposable VM once its child is running. After boot, confirm one interrupted row for that ID and a subsequent successful scheduled run. Retain the OS edition/build and evidence with the release. Restore the duration to 3 seconds afterward.
 
 Run `install/Uninstall.ps1` from elevated PowerShell once jobs are idle. It removes the tasks, dedicated worker and encrypted password. It retains state and versioned files. The administrator can discard the disposable VM after exporting evidence.
+
+The pilot launches only its bundled fixture. It adds an installation-specific write-restricting SID to the worker token and grants that SID access to the workspace. The Windows drill must verify a write denial on a separate canary granted to the ordinary worker account, followed by successful creation inside the workspace. Validation on Windows is still required before running repository-supplied workloads.
+
+The installer refuses an existing task without this installation's ownership tag. For an upgrade from an early, untagged pilot, inspect the task actions first and remove only the old Poe tasks before reinstalling.
