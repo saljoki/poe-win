@@ -2,11 +2,20 @@ name: Windows native pilot
 on:
   push:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Disposable Windows test runner
+        type: choice
+        options:
+          - windows-2025
+          - poe-win11-disposable
+        default: windows-2025
 permissions:
   contents: read
 jobs:
   fixture:
-    runs-on: windows-2025
+    if: github.event_name != 'workflow_dispatch' || inputs.runner != 'poe-win11-disposable' || github.ref == 'refs/heads/main'
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'windows-2025' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -25,3 +34,8 @@ jobs:
       - name: Run offline scheduled-task drill
         shell: powershell
         run: ./tests/WindowsPilot.ps1 -Payload ./out
+      - name: Publish offline subscription CLI stubs
+        run: dotnet publish tests/PoeWin.Tests -c Release --no-self-contained -o out-stubs
+      - name: Run native overnight integration with local accounts
+        shell: powershell
+        run: ./tests/WindowsOvernight.ps1 -Payload ./out -StubPayload ./out-stubs

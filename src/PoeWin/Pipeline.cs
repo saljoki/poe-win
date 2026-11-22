@@ -10,14 +10,18 @@ public sealed record Source(string Mode, byte[] Bytes);
 public sealed record Snapshot(string Head, string Tree, Dictionary<string,Source> Files);
 public sealed record Edit(string Path, string? Content);
 public sealed record Assessment(string Verdict, string Reason);
+public sealed record ReviewIntent(string Head,Assessment Assessment);
 public sealed record RemotePull(int Number, string Head, string State, bool Merged, bool Held = false, bool RevisionRequested = false);
 public interface IRepository
 {
     Snapshot Snapshot(string revision);
     string Stage(Snapshot parent, Edit[] edits, string spec);
-    RemotePull Publish(QueueEntry entry);
+    RemotePull Publish(QueueEntry entry,Action beforeWrite);
+    RemotePull? Observe(QueueEntry entry);
+    bool SpecCurrent(QueueEntry entry);
     RemotePull Inspect(QueueEntry entry);
     Snapshot ReviewBase(QueueEntry entry);
+    void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite);
     string Feedback(QueueEntry entry);
     void ConsumeRevisionRequest(QueueEntry entry);
 }
@@ -104,6 +108,11 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
     QueueEntry Act(QueueEntry e, params string[] op) => queue.Apply(target.Repository,e.Spec,op);
     IEnumerable<QueueEntry> Entries() => queue.Read().Values.Where(e => $"{e.Owner}/{e.Repo}".Equals(target.Repository,StringComparison.OrdinalIgnoreCase));
 
+    void CheckRun(Run run)
+    {
+        if (reports.Paused || runs.Cancelled(run.Id)) throw new OperationCanceledException("Operator stopped run");
+    }
+
     // One bounded unit per call; the scheduler invokes this repeatedly. Every
     // external write with a visible branch/PR occurs after the tested receipt.
     public bool Tick()
@@ -118,9 +127,13 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             else
             {
                 var r = runs.Begin("build",active.Repo,active.Spec,"publisher","fix");
-                try { var pull = Publish(active); runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },"ok","Reconciled tested publication"); }
+                try
+                {
+                    var pull=Publish(active,r);
+                    runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
+                    return pull.State!="building";
+                }
                 catch { runs.Finish(r,"fail","Publication reconciliation requires retry"); throw; }
-                return true;
             }
         }
         var tip = remote.Snapshot(target.Base);
@@ -134,7 +147,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         }
         foreach (var e in Entries().ToArray())
         {
-            if (e.State is "ready" or "revise" or "held" && !ready.ContainsKey(e.Spec)) Act(e,"withdraw");
+            if (e.State is "ready" or "revise" or "held" or "review" or "awaiting_human" && !ready.ContainsKey(e.Spec)) Act(e,"withdraw");
             else if (e.Pr != null && e.State is "review" or "awaiting_human" or "revise" or "held")
             {
                 var pull = remote.Inspect(e);
@@ -145,21 +158,37 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             }
         }
         var review = Entries().FirstOrDefault(e => e.State == "review");
-        if (review != null) { Review(review); return true; }
+        if (review != null && ProviderStop.Blocked(state,"claude")==null) { Review(review); return true; }
         var next = Entries().Where(e => e.State is "ready" or "revise").OrderBy(e => ready.GetValueOrDefault(e.Spec,5))
             .ThenBy(e => e.Spec,StringComparer.Ordinal).FirstOrDefault();
-        if (next == null) return false;
+        if (next == null || ProviderStop.Blocked(state,"codex")!=null) return false;
         Build(next,tip);
         return true;
     }
 
-    QueueEntry Publish(QueueEntry e)
+    QueueEntry Publish(QueueEntry e, Run run)
     {
-        if (reports.Paused) throw new InvalidOperationException("Paused before publication");
-        var p = remote.Publish(e);
-        var receipt = Act(e,"published",e.RunId!,e.Branch!,p.Head,p.Number.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        if (p.State == "closed") Act(receipt,p.Merged ? "merged" : "closed");
-        return receipt;
+        CheckRun(run);
+        if (!remote.SpecCurrent(e))
+        {
+            // A previous POST may have succeeded before its response was lost.
+            var observed=remote.Observe(e);
+            if (observed?.Head==e.PublishIntent!.Head)
+            {
+                var receipt=Act(e,"published",e.RunId!,e.Branch!,observed.Head,observed.Number.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                return Act(receipt,observed.State=="closed" ? (observed.Merged?"merged":"closed") : "withdraw");
+            }
+            return Act(e,"abandon",e.RunId!,"withdrawn");
+        }
+        var p=remote.Publish(e,()=> {
+            CheckRun(run);
+            if (!remote.SpecCurrent(e)) throw new InvalidOperationException("Specification changed before publication");
+        });
+        if (p.State=="closed" && e.Pr?.Number==p.Number)
+            return Act(e,"abandon",e.RunId!,p.Merged?"done":"closed");
+        if (p.Held) return e;
+        var result=Act(e,"published",e.RunId!,e.Branch!,p.Head,p.Number.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return p.State=="closed" ? Act(result,p.Merged?"merged":"closed") : result;
     }
 
     void Build(QueueEntry e, Snapshot tip)
@@ -180,20 +209,32 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             }
             var edits = jobs.Author(e,parent,feedback);
             var tested = ProjectFiles.Apply(parent,edits,target);
-            if (reports.Paused) throw new InvalidOperationException("Paused before testing");
-            jobs.Test(run,tested);
-            if (reports.Paused) throw new InvalidOperationException("Paused before staging");
+            CheckRun(run);
+            try { jobs.Test(run,tested); }
+            catch (RepositoryTestFailure failed)
+            {
+                RunStore.Atomic(FeedbackPath(e),"Previous candidate failed tests:\n"+failed.Diagnostic);
+                throw;
+            }
+            CheckRun(run);
             string head = remote.Stage(parent,edits,e.Spec);
             string branch = e.Branch ?? $"poe/{Path.GetFileNameWithoutExtension(e.Spec)[..Math.Min(Path.GetFileNameWithoutExtension(e.Spec).Length,50)]}-{ProjectFiles.Blob(Encoding.UTF8.GetBytes(e.Spec))[..7]}-{e.SpecSha[..7]}";
             var intent = Act(e,"tested",run.Id,branch,head);
-            var result = Publish(intent);
-            runs.Finish(run with { Branch=branch, Pr=result.Pr },"ok","Tests passed; draft PR reconciled");
+            var result = Publish(intent,run);
+            runs.Finish(run with { Branch=branch, Pr=result.Pr },result.State=="review"?"ok":"deferred","Tests passed; publication state: "+result.State);
+        }
+        catch (ProviderStop stop)
+        {
+            stop.Record(state);
+            Act(e,"recover",run.Id);
+            runs.Finish(run,stop.Status,stop.Message);
+            throw;
         }
         catch
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
             if (current.State == "building" && current.RunId == run.Id && current.PublishIntent == null)
-                Act(current,reports.Paused ? "recover" : "failed",run.Id);
+                Act(current,reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id);
             runs.Finish(run,"fail","Build stopped; inspect supervisor diagnostics");
             throw;
         }
@@ -205,15 +246,33 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         try
         {
             var pr = remote.Inspect(e);
-            if (pr.Head != e.PublishedHead || pr.State != "open") throw new InvalidOperationException("Review head changed");
-            var assessment = jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
-            var latest = remote.Inspect(e);
-            if (latest.Head != pr.Head || latest.State != "open" || reports.Paused) throw new InvalidOperationException("Review became stale");
+            if (pr.Head != e.PublishedHead || pr.State != "open" || pr.Held) throw new InvalidOperationException("Review head changed");
+            string draft=FeedbackPath(e)+".review.json";
+            var intent=File.Exists(draft)?JsonSerializer.Deserialize<ReviewIntent>(File.ReadAllText(draft)):null;
+            Assessment assessment=intent?.Head==pr.Head ? intent.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
             if (assessment.Verdict is not ("approve" or "changes" or "block") || assessment.Reason.Length is 0 or > 4096)
                 throw new InvalidDataException("Invalid independent review");
+            void Verify()
+            {
+                CheckRun(run);
+                var latest=remote.Inspect(e);
+                if (latest.Head!=pr.Head || latest.State!="open" || latest.Held || !remote.SpecCurrent(e))
+                    throw new InvalidOperationException("Review became stale");
+            }
+            Verify();
+            RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment)));
+            remote.SubmitReview(e,assessment,Verify);
+            Verify();
             RunStore.Atomic(FeedbackPath(e),assessment.Reason);
             Act(e,"verdict",pr.Head,assessment.Verdict);
+            File.Delete(draft);
             runs.Finish(run with { Verdict=assessment.Verdict },"ok",assessment.Reason);
+        }
+        catch (ProviderStop stop)
+        {
+            stop.Record(state);
+            runs.Finish(run,stop.Status,stop.Message);
+            throw;
         }
         catch { runs.Finish(run,"fail","Independent review stopped"); throw; }
     }

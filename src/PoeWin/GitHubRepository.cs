@@ -35,7 +35,7 @@ public sealed class GitHubRepository : IRepository
 
     JsonElement Request(HttpMethod method, string path, object? body=null, bool missing=false)
     {
-        using var req = new HttpRequestMessage(method,root+path);
+        using var req = new HttpRequestMessage(method,path=="user"?"https://api.github.com/user":root+path);
         if (body != null) req.Content = new StringContent(JsonSerializer.Serialize(body), System.Text.Encoding.UTF8,"application/json");
         using var response = http.Send(req,HttpCompletionOption.ResponseHeadersRead);
         if (missing && response.StatusCode == HttpStatusCode.NotFound) return default;
@@ -116,30 +116,49 @@ public sealed class GitHubRepository : IRepository
             pr.TryGetProperty("merged_at",out var merged) && merged.ValueKind==JsonValueKind.String,labels.Contains("poe-hold"),labels.Contains("poe-revise"));
     }
 
-    public RemotePull Publish(QueueEntry e)
+    public bool SpecCurrent(QueueEntry e)
+    {
+        var file=Request(HttpMethod.Get,"contents/"+RefPath(e.Spec)+"?ref="+Uri.EscapeDataString(target.Base),missing:true);
+        return file.ValueKind==JsonValueKind.Object && Text(file,"type")=="file" && Sha(file)==e.SpecSha;
+    }
+
+    public RemotePull? Observe(QueueEntry e)
+    {
+        if (e.Pr!=null) return Inspect(e);
+        var rows=Get("pulls?state=all&per_page=100&head="+Uri.EscapeDataString(e.Owner+":"+e.Branch)+"&base="+Uri.EscapeDataString(target.Base));
+        return rows.GetArrayLength() switch { 0=>null, 1=>ParsePull(rows[0],e), _=>throw new InvalidDataException("Ambiguous PRs for branch") };
+    }
+
+    public RemotePull Publish(QueueEntry e,Action beforeWrite)
     {
         var intent=e.PublishIntent ?? throw new InvalidOperationException("Missing publishing intent");
         if (intent.Branch!=e.Branch || !intent.Branch.StartsWith("poe/",StringComparison.Ordinal) || intent.Branch==target.Base)
             throw new InvalidDataException("Unsafe destination ref");
+        var prior=Observe(e);
+        if (prior!=null && (prior.Held || prior.State=="closed")) return prior;
         string refPath="heads/"+RefPath(intent.Branch);
         var reference=Request(HttpMethod.Get,"git/ref/"+refPath,missing:true);
         if (reference.ValueKind==JsonValueKind.Undefined)
         {
             if (e.Pr!=null) throw new InvalidOperationException("Published branch was removed");
+            beforeWrite();
             Post("git/refs",new { @ref="refs/heads/"+intent.Branch,sha=intent.Head });
         }
         else if (Sha(reference.GetProperty("object"))!=intent.Head)
         {
             if (Sha(reference.GetProperty("object"))!=e.PublishedHead) throw new InvalidOperationException("Branch belongs to a different head");
+            beforeWrite();
+            var latest=Inspect(e);
+            if (latest.Held || latest.State=="closed") return latest;
+            if (latest.Head!=e.PublishedHead) throw new InvalidOperationException("PR head moved before update");
             Request(HttpMethod.Patch,"git/refs/"+refPath,new { sha=intent.Head,force=false });
         }
-        var pulls=Get("pulls?state=all&per_page=100&head="+Uri.EscapeDataString(e.Owner+":"+intent.Branch)+"&base="+Uri.EscapeDataString(target.Base));
-        JsonElement pr;
-        if (pulls.GetArrayLength()==0 && e.Pr==null)
-            pr=Post("pulls",new { title="Implement "+e.Spec,head=intent.Branch,@base=target.Base,draft=true,body="Automated build for "+e.Spec+". Independent review pending." });
-        else if (pulls.GetArrayLength()==1) pr=pulls[0];
-        else throw new InvalidOperationException("Ambiguous or missing published PR");
-        var result=ParsePull(pr,e);
+        var result=Observe(e);
+        if (result==null)
+        {
+            beforeWrite();
+            result=ParsePull(Post("pulls",new { title="Implement "+e.Spec,head=intent.Branch,@base=target.Base,draft=true,body="Automated build for "+e.Spec+". Independent review pending." }),e);
+        }
         if (result.Head!=intent.Head || (e.Pr!=null && e.Pr.Number!=result.Number)) throw new InvalidOperationException("Remote receipt differs from tested commit");
         return result;
     }
@@ -165,6 +184,32 @@ public sealed class GitHubRepository : IRepository
         }
         string feedback=string.Join("\n",notes.TakeLast(20));
         return feedback.Length<=16384 ? feedback : feedback[^16384..];
+    }
+
+    public void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite)
+    {
+        long self=Get("user").GetProperty("id").GetInt64();
+        string marker=$"<!-- poe-win-review {entry.SpecSha} {entry.PublishedHead} -->";
+        string body=$"{marker}\nIndependent Claude review of `{entry.PublishedHead}` **{assessment.Verdict}**\n\n<pre>{WebUtility.HtmlEncode(assessment.Reason)}</pre>";
+        string route="pulls/"+entry.Pr!.Number+"/reviews";
+        for (int page=1;page<=10;page++)
+        {
+            var reviews=Get(route+"?per_page=100&page="+page);
+            foreach (var review in reviews.EnumerateArray())
+            {
+                if (!review.TryGetProperty("user",out var user) || user.ValueKind!=JsonValueKind.Object ||
+                    !user.TryGetProperty("id",out var id) || !id.TryGetInt64(out long author) || author!=self ||
+                    !review.TryGetProperty("commit_id",out var commit) || commit.GetString()!=entry.PublishedHead ||
+                    !review.TryGetProperty("body",out var comment) || comment.ValueKind!=JsonValueKind.String ||
+                    !comment.GetString()!.StartsWith(marker,StringComparison.Ordinal)) continue;
+                if (Text(review,"body")!=body) throw new InvalidDataException("Published review differs from durable intent");
+                return;
+            }
+            if (reviews.GetArrayLength()<100) break;
+            if (page==10) throw new InvalidDataException("Review history exceeds configured bounds");
+        }
+        beforeWrite();
+        Post(route,new { body,commit_id=entry.PublishedHead,@event="COMMENT" });
     }
 
     public Snapshot ReviewBase(QueueEntry e)

@@ -11,7 +11,10 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot OperatorCommon.ps1)
 Assert-TailnetEndpoint $Address $Port
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
+$guard=[IO.File]::Open("$root\state\supervisor.lock",'OpenOrCreate','ReadWrite','None')
+try {
 $sid=Get-OperatorSid $Account $root
+Set-OperatorIdentity $root $sid
 $user=(Get-LocalUser -SID $sid).Name.ToLowerInvariant()
 if ($user -notmatch '^[a-z][a-z0-9_-]{0,19}$') { throw 'Expected a simple local operator username.' }
 $tag=[IO.File]::ReadAllText("$root\state\task-owner")
@@ -45,20 +48,20 @@ if (-not [IO.File]::Exists($hostKey)) {
 $keyAcl=Get-Acl -LiteralPath "$dir\authorized_keys"
 $keyAcl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Read','Allow'))
 Set-Acl -LiteralPath "$dir\authorized_keys" -AclObject $keyAcl
-& $keygen -lf "$dir\authorized_keys"
-if ($LASTEXITCODE) { throw 'OpenSSH rejected the operator public key' }
+$parsed=@(& $keygen -lf "$dir\authorized_keys")
+if ($LASTEXITCODE -or $parsed.Count -ne 1 -or $parsed[0] -notmatch '\(ED25519\)$') { throw 'OpenSSH rejected the operator public key' }
 $d=$dir.Replace('\','/')
 $adminGroup=(Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]'S-1-5-32-544')).Name.ToLowerInvariant()
 if ($adminGroup -match '["\r\n]') { throw 'Unsupported administrators group name' }
 $config=@("DenyGroups `"$adminGroup`"","Port $Port","ListenAddress $Address","HostKey `"$d/host_ed25519`"","PidFile `"$d/sshd.pid`"",
     "AuthorizedKeysFile `"$d/authorized_keys`"","AllowUsers $user","PubkeyAuthentication yes","AuthenticationMethods publickey",
     "PasswordAuthentication no","KbdInteractiveAuthentication no","PermitEmptyPasswords no","PermitRootLogin no","DisableForwarding yes","PermitUserEnvironment no")
-[IO.File]::WriteAllLines("$dir\sshd_config",$config,[Text.Encoding]::ASCII)
+[IO.File]::WriteAllLines("$dir\sshd_config",$config,[Text.UTF8Encoding]::new($false))
 & $sshd -t -f "$dir\sshd_config"
 if ($LASTEXITCODE) { throw 'Dedicated SSH configuration is invalid' }
 $effective=@(& $sshd -T -C "user=$user,host=localhost,addr=$Address,laddr=$Address,lport=$Port" -f "$dir\sshd_config")
 if ($LASTEXITCODE) { throw 'Cannot evaluate SSH authorization' }
-foreach ($required in @("allowusers $user","listenaddress ${Address}:$Port","authenticationmethods publickey","passwordauthentication no","kbdinteractiveauthentication no","disableforwarding yes")) {
+foreach ($required in @("denygroups $adminGroup","allowusers $user","listenaddress ${Address}:$Port","authenticationmethods publickey","passwordauthentication no","kbdinteractiveauthentication no","disableforwarding yes")) {
     if ($required -notin $effective) { throw "Missing effective SSH setting $required" }
 }
 Set-PoeFirewall $name $tag $Address $Port
@@ -69,3 +72,4 @@ Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Tr
 Start-ScheduledTask $name
 & $keygen -lf "$hostKey.pub"
 Write-Output "Verify this host fingerprint from the console before connecting with ssh -p $Port $user@$Address."
+} finally { $guard.Dispose() }

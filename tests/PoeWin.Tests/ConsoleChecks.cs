@@ -34,15 +34,28 @@ static class ConsoleChecks
         cfg=cfg with {OperatorCertificate=cert.GetCertHashString(HashAlgorithmName.SHA256)};
         var outside=Request("/");outside.Connection.RemoteIpAddress=IPAddress.Parse("100.128.0.0");Check(outside,403,"console rejects non-tailnet peer");
         var host=Request("/");host.Request.Host=new HostString("elsewhere.test",8443);Check(host,403,"console rejects unexpected Host");
+        using var expired=req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-3),DateTimeOffset.UtcNow.AddDays(-1));
+        if (OperatorConsole.Authorized(expired,expired.GetCertHashString(HashAlgorithmName.SHA256))) throw new Exception("Accepted expired client");
+        var serverReq=new CertificateRequest("CN=server",key,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+        serverReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection {new("1.3.6.1.5.5.7.3.1")},true));
+        using var server=serverReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1),DateTimeOffset.UtcNow.AddDays(1));
+        if (OperatorConsole.Authorized(server,server.GetCertHashString(HashAlgorithmName.SHA256))) throw new Exception("Accepted server-only cert");
+        Console.WriteLine("PASS expired and wrong-EKU certificate rejection");
         Check(Request("/overview"),200,"authorized dashboard snapshot");
         Check(Request("/pause","POST"),403,"cross-origin or headerless control refused");
         DefaultHttpContext Post(string route)
         {
             var ctx=Request(route,"POST");ctx.Request.Headers.Origin="https://poe.test:8443";ctx.Request.Headers["X-Poe-Operator"]="1";return ctx;
         }
+        var cross=Post("/pause");cross.Request.Headers.Origin="https://other.test";Check(cross,403,"foreign origin with correct control header refused");
+        var header=Post("/pause");header.Request.Headers.Remove("X-Poe-Operator");Check(header,403,"same origin without control header refused");
         Check(Post("/pause"),204,"operator pauses jobs");
         if (!File.Exists(Path.Combine(controls,"PAUSE"))) throw new Exception("Pause not recorded");
         Check(Post("/resume"),204,"operator clears own pause");
+        var state=Directory.CreateDirectory(Path.Combine(home,"state")).FullName;
+        File.WriteAllText(Path.Combine(state,"hard-pause"),"operator");
+        if (!new OperatorReports(state).Paused) throw new Exception("Remote resume cleared hard pause");
+        Console.WriteLine("PASS dashboard resume preserves hard pause");
         var stale=Post("/cancel");stale.Request.QueryString=new QueryString("?id=stale");Check(stale,409,"stale run cannot be cancelled");
         var cancel=Post("/cancel");cancel.Request.QueryString=new QueryString("?id="+id);Check(cancel,204,"operator cancels displayed run");
         if (!File.Exists(Path.Combine(controls,"cancel-"+id))) throw new Exception("Cancellation not recorded");

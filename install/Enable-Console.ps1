@@ -16,7 +16,10 @@ if ([Uri]::CheckHostName($DnsName) -ne 'Dns' -or $ServerCertificate -notmatch '^
     $OperatorCertificate -notmatch '^[0-9a-f]{64}$' -or $ServerCertificate -eq $OperatorCertificate) { throw 'Expected DNS name and two different SHA-256 certificate fingerprints.' }
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 $state=Join-Path $root state
+$guard=[IO.File]::Open("$root\state\supervisor.lock",'OpenOrCreate','ReadWrite','None')
+try {
 $sid=Get-OperatorSid $Operator.UserName $root
+Set-OperatorIdentity $root $sid
 $tag=[IO.File]::ReadAllText("$state\task-owner")
 $name='PoeWin-Console'
 Assert-PoeTask $name $tag
@@ -33,3 +36,4 @@ $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTi
 Register-ScheduledTask -TaskName $name -Action $action -User $Operator.UserName -Password $Operator.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -Description $tag -Force|Out-Null
 Start-ScheduledTask -TaskName $name
 Write-Output "Operator endpoint: https://${DnsName}:$Port/"
+} finally { $guard.Dispose() }

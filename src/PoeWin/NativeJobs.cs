@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
@@ -6,7 +7,7 @@ using System.Text.RegularExpressions;
 
 namespace PoeWin;
 
-public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments);
+public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,string OutputPipe);
 
 [SupportedOSPlatform("windows")]
 public sealed class NativeJobs(string home,string workspace,string password,Target target) : IOvernightJobs
@@ -23,7 +24,18 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
     string Ask(string role,string prompt)
     {
         using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(11));
-        return AgentBroker.Request(role,prompt,timeout.Token).GetAwaiter().GetResult();
+        var store=new RunStore(Path.Combine(home,"state"));
+        var run=store.Current() ?? throw new InvalidOperationException("Missing active agent run");
+        var request=AgentBroker.Request(role,prompt,timeout.Token);
+        while (Task.WhenAny(request,Task.Delay(250)).GetAwaiter().GetResult()!=request)
+        {
+            if (store.Cancelled(run.Id) || new OperatorReports(Path.Combine(home,"state")).Paused)
+            {
+                timeout.Cancel();
+                break;
+            }
+        }
+        return request.GetAwaiter().GetResult();
     }
     public Edit[] Author(QueueEntry e,Snapshot parent,string feedback)
     {
@@ -49,17 +61,20 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
     public void Test(Run run,Dictionary<string,Source> files)
     {
         string input=Path.Combine(home,"test-input",run.Id+".json");
-        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs)));
+        using var output=new TestOutput(File.ReadAllText(Path.Combine(home,"state","worker.sid")));
+        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,output.Name)));
         try
         {
-            using var job=WindowsJob.Launch(password,Environment.ProcessPath!,workspace,run.Id,0);
+            string version=File.ReadAllText(Path.Combine(home,"state","version"));
+            if (!Regex.IsMatch(version,@"\A[A-Fa-f0-9]{64}\z")) throw new InvalidDataException("Invalid installed version");
+            using var job=WindowsJob.Launch(password,Path.Combine(home,version,"PoeWin.exe"),workspace,run.Id,0);
             var watch=Stopwatch.StartNew();
             while (!job.Exited(250))
             {
                 if (watch.Elapsed>TimeSpan.FromMinutes(15) || new RunStore(Path.Combine(home,"state")).Cancelled(run.Id) ||
                     new OperatorReports(Path.Combine(home,"state")).Paused) throw new OperationCanceledException("Test cancelled or timed out");
             }
-            if (job.ExitCode()!=0) throw new InvalidDataException("Repository test failed");
+            if (job.ExitCode()!=0) throw new RepositoryTestFailure(output.Finish());
         }
         finally { File.Delete(input); }
     }
@@ -69,6 +84,11 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
         if (!Regex.IsMatch(id,@"\Abuild-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z")) throw new ArgumentException("Invalid test run ID");
         var bundle=JsonSerializer.Deserialize<TestBundle>(File.ReadAllText(Path.Combine(home,"test-input",id+".json")),Response)!;
         ProjectFiles.Validate(bundle.Files);
+        if (!Regex.IsMatch(bundle.OutputPipe,@"\APoeWin\.Test\.[0-9a-f]{32}\z")) throw new InvalidDataException("Invalid output channel");
+        using var channel=new NamedPipeClientStream(".",bundle.OutputPipe,PipeAccessRights.WriteData | PipeAccessRights.Synchronize,PipeOptions.None,
+            System.Security.Principal.TokenImpersonationLevel.Identification,HandleInheritability.None);
+        channel.Connect(5000);
+        using var writer=new StreamWriter(channel,new UTF8Encoding(false));
         string root=Directory.CreateTempSubdirectory("PoeWin-test-").FullName;
         try
         {
@@ -79,14 +99,20 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
                 using var file=new FileStream(dest,FileMode.CreateNew,FileAccess.Write,FileShare.None);
                 file.Write(src.Bytes);
             }
-            var start=new ProcessStartInfo(bundle.Executable) { UseShellExecute=false,WorkingDirectory=root };
+            var start=new ProcessStartInfo(bundle.Executable) { UseShellExecute=false,WorkingDirectory=root,RedirectStandardOutput=true,RedirectStandardError=true };
             if (!Path.IsPathFullyQualified(start.FileName) || !File.Exists(start.FileName)) throw new InvalidDataException("Expected installed test executable");
             foreach (string arg in bundle.Arguments) start.ArgumentList.Add(arg);
             foreach (string key in new[]{"DOTNET_CLI_HOME","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES"})
                 start.Environment[key]=Path.Combine(root,".poe-test",key);
             start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"]="1";
             using var proc=Process.Start(start) ?? throw new IOException("Could not start test");
-            proc.WaitForExit(); return proc.ExitCode;
+            var stdout=SubscriptionCli.ReadTail(proc.StandardOutput,CancellationToken.None);
+            var stderr=SubscriptionCli.ReadTail(proc.StandardError,CancellationToken.None);
+            proc.WaitForExit();
+            // A child retaining a pipe is also contained by the outer job timeout.
+            Task.WaitAll(stdout,stderr);
+            writer.WriteLine(stdout.Result); writer.Write(stderr.Result); writer.Flush();
+            return proc.ExitCode;
         }
         finally { Directory.Delete(root,true); }
     }

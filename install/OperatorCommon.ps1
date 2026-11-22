@@ -12,13 +12,17 @@ function Get-OperatorSid([string]$Account,[string]$Root) {
     $admins=[Security.Principal.SecurityIdentifier]'S-1-5-32-544'
     if (-not $user.Enabled -or $sid.Value -in @((Get-LocalGroupMember -SID $admins).SID.Value) -or
         $sid.Value -eq [IO.File]::ReadAllText("$Root\state\worker.sid")) { throw 'Use an ordinary dedicated operator account.' }
-    foreach ($role in @('Author','Reviewer')) {
-        $path="$Root\agent-$role\role.json"
-        if ([IO.File]::Exists($path) -and ([IO.File]::ReadAllText($path)|ConvertFrom-Json).Sid -eq $sid.Value) {
-            throw 'Operator and unattended agent identities must differ.'
-        }
-    }
+    . (Join-Path $PSScriptRoot RoleIdentity.ps1)
+    Assert-PoeRoles -Root $Root -OperatorId $sid.Value
     return $sid
+}
+function Set-OperatorIdentity([string]$Root,[Security.Principal.SecurityIdentifier]$Sid) {
+    # Caller holds supervisor.lock through role validation and task registration.
+    $path=Join-Path $Root 'state\operator.sid'
+    if ([IO.File]::Exists($path) -and [IO.File]::ReadAllText($path) -ne $Sid.Value) {
+        throw 'SSH and console must use the same dedicated operator identity.'
+    }
+    [IO.File]::WriteAllText($path,$Sid.Value)
 }
 function Set-OperatorDirectory([string]$Path,[Security.Principal.SecurityIdentifier]$Sid,[switch]$Controls) {
     [IO.Directory]::CreateDirectory($Path)|Out-Null

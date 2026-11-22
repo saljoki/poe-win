@@ -1,6 +1,13 @@
 using System.Text.Json;
 using PoeWin;
 
+if (args is ["--native-overnight"] && OperatingSystem.IsWindows()) { OvernightChecks.NativeScheduledDrill(); return; }
+if (args is ["--native-test"] && OperatingSystem.IsWindows())
+{
+    OvernightChecks.DeniedCredential();
+    if (File.ReadAllText(Path.Combine("src","result.txt"))!="new") throw new Exception("Wrong materialized test snapshot");
+    File.WriteAllText("test-workspace-write","ok"); return;
+}
 if (OvernightChecks.CliStub(args)) return;
 var dir = Directory.CreateTempSubdirectory().FullName;
 try
