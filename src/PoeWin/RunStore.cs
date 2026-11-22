@@ -26,7 +26,7 @@ public sealed class RunStore(string state)
         catch (FileNotFoundException) { return null; }
     }
 
-    static void Atomic(string path, string value)
+    internal static void Atomic(string path, string value)
     {
         string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -100,7 +100,7 @@ public sealed class RunStore(string state)
                     agent = "fixture", mode = "new", run.Started, run.Ended,
                     duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
                     run.Status, branch = (string?)null, pr = (object?)null,
-                    tests = run.Status == "ok" ? "pass" : "fail", diff = (object?)null, verdict = (string?)null,
+                    tests = run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = (object?)null, verdict = (string?)null,
                     run.Summary, log_dir = run.Id
                 };
                 output.Write(JsonSerializer.SerializeToUtf8Bytes(record, Json));

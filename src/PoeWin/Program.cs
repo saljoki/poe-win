@@ -23,11 +23,25 @@ static class Program
             var store = new RunStore(State);
             switch (args)
             {
+                case ["health"]:
+                    new OperatorReports(State).Health();
+                    return 0;
+                case ["triage"]:
+                    new OperatorReports(State).Triage();
+                    return 0;
+                case ["queue", var repository, var spec, .. var action]:
+                    var entry = new QueueStore(State).Apply(repository, spec, action);
+                    Console.WriteLine(entry.State);
+                    return 0;
                 case ["supervise"]:
                     using (store.Lock())
                     {
                         store.Recover();
-                        if (File.Exists(Path.Combine(State, "PAUSE"))) return 0;
+                        if (new OperatorReports(State).Paused)
+                        {
+                            store.Finish(store.Begin(), "paused", "Jobs paused by operator");
+                            return 0;
+                        }
                         string password = Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
                         int seconds = int.Parse(File.ReadAllText(Path.Combine(State, "duration")), CultureInfo.InvariantCulture);
                         if (seconds is < 1 or > 300) throw new InvalidDataException("Fixture duration must be 1..300 seconds");

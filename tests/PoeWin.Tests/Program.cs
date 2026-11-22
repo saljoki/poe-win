@@ -38,6 +38,56 @@ try
         new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower }));
     store.Recover();
     Check(File.ReadAllLines(ledger).Last().Contains("finished before crash"), "preserve durable outcome before append");
+    var queue = new QueueStore(dir);
+    var reports = new OperatorReports(dir);
+    const string sha = "0123456789abcdef0123456789abcdef01234567";
+    const string build = "build-fixture-20261122-0100-1abc";
+    QueueEntry Do(params string[] action) => queue.Apply("saljoki/fixture", "specs/pilot.md", action);
+    Do("ready", sha);
+    File.WriteAllText(Path.Combine(dir, "PAUSE"), "");
+    Refuses(() => Do("claim", build), "paused queue blocks new builds");
+    reports.Health();
+    using (var health = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir,"health.json"))))
+        Check(health.RootElement.GetProperty("paused").GetBoolean(), "health still runs while paused");
+    File.Delete(Path.Combine(dir, "PAUSE"));
+    Do("claim", build);
+    Check(Do("recover", build).State == "ready", "interruption before publish restores queue");
+    Do("claim", build);
+    Do("tested", build, "poe/pilot", sha);
+    Refuses(() => Do("recover", build), "pending external publication survives retry");
+    reports.Triage();
+    Check(File.ReadAllText(Path.Combine(dir,"triage.txt")).Contains("Reconcile"), "triage identifies pending publication");
+    var queuePath = Path.Combine(dir, "queue.json");
+    File.WriteAllText(queuePath, File.ReadAllText(queuePath).Replace("fixture:specs/", "Fixture:specs/").Replace("\"repo\":\"fixture\"", "\"repo\":\"Fixture\""));
+    Check(queue.Apply("SALJOKI/FIXTURE", "specs/pilot.md", "ready", sha).PublishIntent?.Head == sha &&
+        queue.Read().Count == 1, "case aliases preserve pending publication");
+    Refuses(() => Do("published", build, "poe/other", sha, "12"), "publication checks observed branch");
+    var reloaded = new QueueStore(dir);
+    Check(reloaded.Read().Single().Value.PublishIntent?.Head == sha, "publish intent survives restart");
+    Do("published", build, "poe/pilot", sha, "12");
+    Check(Do("published", build, "poe/pilot", sha, "12").State == "review", "publication receipt replays once");
+    Refuses(() => Do("published", build, "poe/other", sha, "12"), "receipt replay checks branch");
+    Refuses(() => Do("verdict", new string('0', 40), "approve"), "stale independent review refused");
+    Do("verdict", sha, "changes");
+    Check(Do("hold").PrevState == "revise" && Do("resume").State == "revise", "operator hold restores revision state");
+    Do("claim", build);
+    Do("tested", build, "poe/pilot", sha);
+    Do("published", build, "poe/pilot", sha, "12");
+    Check(Do("verdict", sha, "approve").State == "awaiting_human" && Do("merged").State == "done", "review through operator merge");
+    Do("ready", new string('1', 40));
+    for (int n = 1; n <= QueueStore.MaxAttempts; n++) { Do("claim", build); Do("failed", build); }
+    Check(queue.Read().Single().Value.State == "failed", "failed builds stop at attempt limit");
+    const string nullEntry = "{\"fixture:specs/pilot.md\":null}";
+    File.WriteAllText(queuePath, nullEntry);
+    try { Do("ready", sha); throw new Exception("Accepted null queue entry"); } catch (InvalidDataException) { }
+    reports.Health();
+    Check(File.ReadAllText(queuePath) == nullEntry && File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"),
+        "structural queue corruption is preserved and reported");
+    File.WriteAllText(Path.Combine(dir,"queue.json"), "{torn");
+    try { Do("ready",sha); throw new Exception("Replaced corrupt queue"); } catch (JsonException) { }
+    reports.Health();
+    Check(File.ReadAllText(Path.Combine(dir,"queue.json")) == "{torn" &&
+        File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"), "corrupt queue is preserved and reported");
     Console.WriteLine("PASS exclusive supervisor lock");
 }
 finally { Directory.Delete(dir, true); }
@@ -46,4 +96,11 @@ static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
     Console.WriteLine("PASS " + message);
+}
+
+static void Refuses(Action action, string message)
+{
+    try { action(); }
+    catch (InvalidOperationException) { Console.WriteLine("PASS " + message); return; }
+    throw new Exception(message);
 }
