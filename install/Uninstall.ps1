@@ -9,12 +9,16 @@ try {
     . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { '' }
-    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')
+    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive')
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
         }
+    }
+    foreach ($name in @('PoeWin-Console','PoeWin-Interactive')) {
+        $rule=Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+        if ($rule -and $rule.Description -ceq $taskTag) { Remove-NetFirewallRule -Name $name -ErrorAction Stop }
     }
     if ($user) { Remove-LocalUser -SID $user.SID }
     foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','task-owner')) { [IO.File]::Delete((Join-Path $state $name)) }
