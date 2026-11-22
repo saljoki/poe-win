@@ -6,12 +6,17 @@ $guard = [IO.File]::Open((Join-Path $state 'supervisor.lock'),'OpenOrCreate','Re
 try {
     $user = Get-LocalUser -Name 'PoeWinWorker' -ErrorAction SilentlyContinue
     if ($user -and $user.SID.Value -ne [IO.File]::ReadAllText((Join-Path $state 'worker.sid'))) { throw 'Worker SID changed.' }
-    foreach ($name in @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage')) {
+    . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
+    $ownerFile = Join-Path $state 'task-owner'
+    $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { '' }
+    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage')
+    foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
+    foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
         }
     }
     if ($user) { Remove-LocalUser -SID $user.SID }
-    foreach ($name in @('worker.sid','worker.dpapi')) { [IO.File]::Delete((Join-Path $state $name)) }
+    foreach ($name in @('worker.sid','worker.dpapi','task-owner')) { [IO.File]::Delete((Join-Path $state $name)) }
 } finally { $guard.Dispose() }
 Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace and versioned binaries retained for operator inspection.'

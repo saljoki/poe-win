@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Text.Json.Serialization;
 
 namespace PoeWin;
 
@@ -8,7 +9,7 @@ public sealed record Pull(int Number, string Url);
 public sealed record PublishIntent(string Branch, string Head, string RunId);
 public sealed record QueueEntry(string Repo, string Owner, string Spec, string SpecSha, DateTimeOffset Created)
 {
-    public string State { get; init; } = "ready";
+    [JsonRequired] public string State { get; init; } = "ready";
     public string? PrevState { get; init; }
     public string? Branch { get; init; }
     public int Attempts { get; init; }
@@ -16,7 +17,7 @@ public sealed record QueueEntry(string Repo, string Owner, string Spec, string S
     public string? RunId { get; init; }
     public DateTimeOffset? Started { get; init; }
     public DateTimeOffset Updated { get; init; } = Created;
-    public PublishIntent? PublishIntent { get; init; }
+    [JsonRequired] public PublishIntent? PublishIntent { get; init; }
     public Pull? Pr { get; init; }
     public string? PublishedRun { get; init; }
     public string? PublishedHead { get; init; }
@@ -28,7 +29,7 @@ public sealed record QueueEntry(string Repo, string Owner, string Spec, string S
 // state under the writer lock. External publication is reconciled by branch + head.
 public sealed class QueueStore(string directory)
 {
-    static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+    static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower, RespectRequiredConstructorParameters = true, AllowDuplicateProperties = false };
     public const int MaxAttempts = 3;
     public const int MaxAutoRevisions = 2;
     string QueuePath => Path.Combine(directory, "queue.json");
@@ -38,17 +39,55 @@ public sealed class QueueStore(string directory)
         try
         {
             using var stream = new FileStream(QueuePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            return JsonSerializer.Deserialize<Dictionary<string, QueueEntry>>(stream, Json)
+            var saved = JsonSerializer.Deserialize<Dictionary<string, QueueEntry?>>(stream, Json)
                 ?? throw new InvalidDataException("Queue contains null");
+            var entries = new Dictionary<string, QueueEntry>();
+            foreach (var (key, entry) in saved)
+            {
+                if (entry == null || !Valid(entry) || key != entry.Repo + ":" + entry.Spec)
+                    throw new InvalidDataException("Invalid queue entry");
+                var normalized = entry with { Repo = entry.Repo.ToLowerInvariant(), Owner = entry.Owner.ToLowerInvariant() };
+                if (!entries.TryAdd(normalized.Repo + ":" + entry.Spec, normalized))
+                    throw new InvalidDataException("Duplicate repository/spec identity");
+            }
+            if (entries.Values.Count(e => e.State == "building") > 1)
+                throw new InvalidDataException("Queue has concurrent build claims");
+            return entries;
         }
         catch (FileNotFoundException) { return []; }
     }
 
+    static bool Name(string? s) => s != null && Regex.IsMatch(s, @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}\z");
+    static bool Spec(string? s) => s != null && Regex.IsMatch(s, @"\Aspecs/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md\z");
+    static bool Branch(string? s) => s != null && Regex.IsMatch(s, @"\Apoe/[A-Za-z0-9][A-Za-z0-9_-]{0,100}\z");
+    static bool BuildId(string? s) => s != null && Regex.IsMatch(s, @"\Abuild-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z");
+
+    static bool Valid(QueueEntry e)
+    {
+        if (!Name(e.Repo) || !Name(e.Owner) || !Spec(e.Spec) || !IsSha(e.SpecSha) ||
+            e.Created == default || e.Attempts < 0 || e.AutoRevisions < 0 ||
+            e.State is not ("ready" or "building" or "failed" or "review" or "revise" or "awaiting_human" or "held" or "done" or "closed" or "withdrawn"))
+            return false;
+        if (e.State == "building")
+        {
+            if (!BuildId(e.RunId) || e.Started == null || e.PrevState is not ("ready" or "revise")) return false;
+        }
+        else if (e.Started != null || e.RunId != null || e.PublishIntent != null) return false;
+        if (e.State == "held" && e.PrevState is not ("ready" or "revise" or "review" or "awaiting_human")) return false;
+        if (e.State is not ("building" or "held") && e.PrevState != null) return false;
+        if (e.PublishIntent is {} intent && (intent.RunId != e.RunId || !Branch(intent.Branch) ||
+            intent.Branch != e.Branch || !IsSha(intent.Head))) return false;
+        if (e.Pr is {} pr && (pr.Number < 1 || !IsSha(e.PublishedHead) || !BuildId(e.PublishedRun) ||
+            !string.Equals(pr.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr.Number}", StringComparison.OrdinalIgnoreCase))) return false;
+        if (e.State is "review" or "revise" or "awaiting_human" or "done" or "closed") return e.Pr != null && Branch(e.Branch);
+        return true;
+    }
+
     public QueueEntry Apply(string repository, string spec, params string[] action)
     {
-        string[] parts = repository.Split('/');
-        Require(parts.Length == 2 && parts.All(s => Regex.IsMatch(s, @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}\z")), "Expected owner/repo");
-        Require(Regex.IsMatch(spec, @"\Aspecs/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md\z"), "Expected a relative specs/*.md path");
+        string[] parts = repository.ToLowerInvariant().Split('/');
+        Require(parts.Length == 2 && parts.All(Name), "Expected owner/repo");
+        Require(Spec(spec), "Expected a relative specs/*.md path");
         string key = parts[1] + ":" + spec;
         using var writer = TakeLock();
         var entries = Read();
@@ -82,7 +121,7 @@ public sealed class QueueStore(string directory)
         switch (action)
         {
             case ["claim", var run] when e.State is "ready" or "revise":
-                Require(Regex.IsMatch(run, @"\Abuild-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z"), "Invalid build run ID");
+                Require(BuildId(run), "Invalid build run ID");
                 return e with { State = "building", PrevState = e.State, RunId = run, Started = now };
             case ["failed", var run] when Active(e, run) && e.PublishIntent == null:
                 int attempts = e.Attempts + 1;
@@ -90,14 +129,14 @@ public sealed class QueueStore(string directory)
             case ["recover", var run] when Active(e, run) && e.PublishIntent == null:
                 return Idle(e, e.PrevState!);
             case ["tested", var run, var branch, var head] when Active(e, run):
-                Require(Regex.IsMatch(branch, @"\Apoe/[A-Za-z0-9][A-Za-z0-9_-]{0,100}\z") && IsSha(head), "Invalid tested branch or head");
+                Require(Branch(branch) && IsSha(head), "Invalid tested branch or head");
                 var pending = new PublishIntent(branch, head, run);
                 Require(e.PublishIntent == null || e.PublishIntent == pending, "A different publication needs reconciliation");
                 return e with { PublishIntent = pending, Branch = branch };
-            case ["published", var run, var head, var number]:
+            case ["published", var run, var branch, var head, var number]:
                 Require(int.TryParse(number, System.Globalization.NumberStyles.None, null, out int pr) && pr > 0, "Invalid PR number");
-                if (e.State == "review" && e.Pr?.Number == pr && e.PublishedHead == head && e.PublishedRun == run) return e;
-                Require(Active(e, run) && e.PublishIntent?.Head == head, "Result does not match pending publication");
+                if (e.State == "review" && e.Pr?.Number == pr && e.PublishedHead == head && e.PublishedRun == run && e.Branch == branch) return e;
+                Require(Active(e, run) && e.PublishIntent?.Head == head && e.PublishIntent.Branch == branch, "Result does not match pending publication");
                 return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null,
                     Pr = new Pull(pr, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr}") };
             case ["verdict", var head, var verdict] when e.State == "review":
@@ -118,7 +157,7 @@ public sealed class QueueStore(string directory)
 
     static QueueEntry Idle(QueueEntry e, string state) => e with { State = state, PrevState = null, RunId = null, Started = null };
     static bool Active(QueueEntry e, string run) => e.State == "building" && e.RunId == run;
-    static bool IsSha(string value) => Regex.IsMatch(value, @"\A[0-9a-f]{40}\z");
+    static bool IsSha(string? value) => value != null && Regex.IsMatch(value, @"\A[0-9a-f]{40}\z");
     static void Require(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
 
     FileStream TakeLock()

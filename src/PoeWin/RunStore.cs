@@ -85,24 +85,27 @@ public sealed class RunStore(string state)
             run = run with { Ended = DateTimeOffset.UtcNow, Status = status, Summary = summary };
             Atomic(Journal, JsonSerializer.Serialize(run, Json));
         }
-        if (!Rows().Any(r => Id(r) == run.Id))
+        bool recorded = Rows().Any(r => Id(r) == run.Id);
+        using (var output = new FileStream(Ledger, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
         {
-            var record = new {
-                run.Id, job = "build", repo = "fixture", spec = "fixture", key = "fixture:fixture",
-                agent = "fixture", mode = "new", run.Started, run.Ended,
-                duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
-                run.Status, branch = (string?)null, pr = (object?)null,
-                tests = run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = (object?)null, verdict = (string?)null,
-                run.Summary, log_dir = run.Id
-            };
-            using var output = new FileStream(Ledger, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
             if (output.Length > 0)
             {
                 output.Seek(-1, SeekOrigin.End);
                 if (output.ReadByte() != '\n') output.WriteByte((byte)'\n');
             }
-            output.Write(JsonSerializer.SerializeToUtf8Bytes(record, Json));
-            output.WriteByte((byte)'\n');
+            if (!recorded)
+            {
+                var record = new {
+                    run.Id, job = "build", repo = "fixture", spec = "fixture", key = "fixture:fixture",
+                    agent = "fixture", mode = "new", run.Started, run.Ended,
+                    duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
+                    run.Status, branch = (string?)null, pr = (object?)null,
+                    tests = run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = (object?)null, verdict = (string?)null,
+                    run.Summary, log_dir = run.Id
+                };
+                output.Write(JsonSerializer.SerializeToUtf8Bytes(record, Json));
+                output.WriteByte((byte)'\n');
+            }
             output.Flush(true);
         }
         Render();

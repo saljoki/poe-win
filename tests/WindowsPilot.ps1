@@ -43,7 +43,11 @@ function Assert-End($Run,[string]$Status,[string]$Reason) {
     foreach ($procId in $Run.Pids) {
         Wait-For { -not (Get-Process -Id $procId -ErrorAction SilentlyContinue) } "Orphaned fixture PID $procId" | Out-Null
     }
-    if (-not [IO.File]::ReadAllText("$state\dashboard.html").Contains($Run.Id)) { throw 'Dashboard missing run' }
+    Wait-For {
+        (Get-ScheduledTask 'PoeWin-Fixture').State -ne 'Running' -and
+        (Get-ScheduledTask 'PoeWin-Recover').State -ne 'Running' -and
+        [IO.File]::ReadAllText("$state\dashboard.html").Contains($Run.Id)
+    } 'Dashboard or scheduled task did not settle' | Out-Null
 }
 & "$repo\install\Install.ps1" -Payload $Payload
 try {

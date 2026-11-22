@@ -16,10 +16,6 @@ $existing = Test-Path -LiteralPath $root
 if ($existing -and -not (Test-Path -LiteralPath (Join-Path $state 'installation.id') -PathType Leaf)) {
     throw "Unrecognized installation at $root. Inspect from the console."
 }
-foreach ($name in $tasks) {
-    $task = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
-    if ($task -and (-not $existing -or $task.State -eq 'Running')) { throw "Task already exists or is busy: $name" }
-}
 function Assert-PlainDirectory([string]$Path) {
     [IO.Directory]::CreateDirectory($Path) | Out-Null
     if ((Get-Item -Force -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -41,6 +37,11 @@ function New-PrivateAcl {
 Set-Acl -LiteralPath $state -AclObject (New-PrivateAcl)
 $guard = [IO.File]::Open((Join-Path $state 'supervisor.lock'),'OpenOrCreate','ReadWrite','None')
 try {
+    . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
+    $ownerFile = Join-Path $state 'task-owner'
+    $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { 'PoeWin:' + [guid]::NewGuid() }
+    foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
+    [IO.File]::WriteAllText($ownerFile,$taskTag)
     $account = 'PoeWinWorker'
     $sidFile = Join-Path $state 'worker.sid'
     $keyFile = Join-Path $state 'worker.dpapi'
@@ -73,10 +74,25 @@ try {
     Assert-PlainDirectory $work
     $acl = New-PrivateAcl
     # Allow creating workspace entries; only the children receive Modify.
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'ReadAndExecute,WriteData,AppendData','Allow'))
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'Modify','ContainerInherit,ObjectInherit','InheritOnly','Allow'))
-    # Set the initial ACL only. Avoid walking worker-created entries on a rerun.
+    $restrict = [Security.Principal.SecurityIdentifier]('S-1-9-' + $user.SID.Value.Substring('S-1-5-'.Length))
+    foreach ($sid in @($user.SID, $restrict)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'ReadAndExecute,WriteData,AppendData','Allow'))
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Modify','ContainerInherit,ObjectInherit','InheritOnly','Allow'))
+    }
     if ($newWork) { Set-Acl -LiteralPath $work -AclObject $acl }
+    else {
+        $grants = (Get-Acl -LiteralPath $work).GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])
+        if ($restrict.Value -notin @($grants | ForEach-Object { $_.IdentityReference.Value })) {
+            throw 'Legacy worker workspace: archive its contents and move the directory aside before upgrading.'
+        }
+    }
+    $probe = Join-Path $root ('write-probe-' + $user.SID.Value + '.dat')
+    if (-not [IO.File]::Exists($probe)) {
+        [IO.File]::Open($probe, 'CreateNew', 'Write', 'None').Dispose()
+        $probeAcl = Get-Acl -LiteralPath $probe
+        $probeAcl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'Write','Allow'))
+        Set-Acl -LiteralPath $probe -AclObject $probeAcl
+    }
     $version = ((@($files | ForEach-Object { (Get-FileHash -LiteralPath (Join-Path $payloadPath $_)).Hash }) +
         (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'Supervise.ps1')).Hash) -join '')
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -96,13 +112,13 @@ try {
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
     [IO.File]::WriteAllText((Join-Path $state 'installation.id'),'PoeWin-v1')
-    Register-ScheduledTask -TaskName $tasks[1] -Action $recover -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $principal -Settings $settings -Force | Out-Null
-    Register-ScheduledTask -TaskName $tasks[0] -Action $run -Trigger (New-ScheduledTaskTrigger -Daily -At '01:00') -Principal $principal -Settings $settings -Force | Out-Null
+    Register-ScheduledTask -TaskName $tasks[1] -Action $recover -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $principal -Description $taskTag -Settings $settings -Force | Out-Null
+    Register-ScheduledTask -TaskName $tasks[0] -Action $run -Trigger (New-ScheduledTaskTrigger -Daily -At '01:00') -Principal $principal -Description $taskTag -Settings $settings -Force | Out-Null
     $health = New-ScheduledTaskAction -Execute (Join-Path $app 'PoeWin.exe') -Argument health
     $triage = New-ScheduledTaskAction -Execute (Join-Path $app 'PoeWin.exe') -Argument triage
     $everyTen = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 10)
-    Register-ScheduledTask -TaskName $tasks[2] -Action $health -Trigger $everyTen -Principal $principal -Settings $settings -Force | Out-Null
-    Register-ScheduledTask -TaskName $tasks[3] -Action $triage -Trigger (New-ScheduledTaskTrigger -Daily -At '08:00') -Principal $principal -Settings $settings -Force | Out-Null
+    Register-ScheduledTask -TaskName $tasks[2] -Action $health -Trigger $everyTen -Principal $principal -Description $taskTag -Settings $settings -Force | Out-Null
+    Register-ScheduledTask -TaskName $tasks[3] -Action $triage -Trigger (New-ScheduledTaskTrigger -Daily -At '08:00') -Principal $principal -Description $taskTag -Settings $settings -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $state 'version'),$key)
 } finally { $guard.Dispose() }
 & (Join-Path $app 'PoeWin.exe') recover

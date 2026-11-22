@@ -19,7 +19,7 @@ In an elevated, 64-bit Windows PowerShell window, run the lifecycle drill on a c
 .\tests\WindowsPilot.ps1 -Payload .\out
 ```
 
-For a persistent pilot, install it on a clean VM using the following command. A rerun with the same payload keeps the worker SID, credentials and ledger. To upgrade, run the installer with a newly published payload while the fixture is idle. To roll back, rerun it with the previous trusted payload.
+For a persistent pilot, install it on a clean VM using the following command. A rerun with the same payload keeps the worker SID, credentials and ledger. To upgrade, run the installer with a newly published payload while the fixture is idle. To roll back, rerun it with a previous trusted payload from the same installer generation. The reporting installer requires a payload that supports both health and triage.
 
 ```powershell
 .\install\Install.ps1 -Payload .\out
@@ -41,6 +41,10 @@ For sign-out evidence, leave a daily trigger due in the test window, record the 
 
 Run `install/Uninstall.ps1` from elevated PowerShell once jobs are idle. It removes the tasks, dedicated worker and encrypted password. It retains state and versioned files. The administrator can discard the disposable VM after exporting evidence.
 
+The pilot launches only its bundled fixture. It adds an installation-specific write-restricting SID to the worker token and grants that SID access to the workspace. The Windows drill must verify a write denial on a separate canary granted to the ordinary worker account, followed by successful creation inside the workspace. Validation on Windows is still required before running repository-supplied workloads.
+
+The installer refuses an existing task without this installation's ownership tag. For an upgrade from an early, untagged pilot, inspect the task actions first and remove only the old Poe tasks before reinstalling.
+
 ## Queue and local reports
 
 The trusted coordinator can persist a tested build head before publication and reconcile the existing PR after restart. The queue interface accepts an owner/repo, a relative spec path and an operation. For example, in an elevated console:
@@ -50,7 +54,7 @@ The trusted coordinator can persist a tested build head before publication and r
 & $runner queue example/demo specs/demo.md claim $runId
 & $runner queue example/demo specs/demo.md tested $runId poe/demo $testedHead
 # After checking the remote's branch, head and PR number:
-& $runner queue example/demo specs/demo.md published $runId $testedHead 12
+& $runner queue example/demo specs/demo.md published $runId poe/demo $testedHead 12
 & $runner queue example/demo specs/demo.md verdict $testedHead approve
 ```
 

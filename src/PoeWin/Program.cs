@@ -102,6 +102,10 @@ static class Program
             try { using var probe = new FileStream(Path.Combine(State, file), FileMode.Open, access, FileShare.ReadWrite); return 13; }
             catch (UnauthorizedAccessException) { }
         }
+        // The ordinary worker SID has write access here. Only the restricting SID
+        // distinguishes the actual fixture token from an ordinary worker logon.
+        try { using var probe = File.Open(Path.Combine(Home, "write-probe-" + Path.GetFileName(Environment.CurrentDirectory)["work-".Length..] + ".dat"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite); return 13; }
+        catch (UnauthorizedAccessException) { }
         using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "fixture-child")
             { UseShellExecute = false }) ?? throw new IOException("Could not start fixture child");
         File.WriteAllText(Path.Combine(Environment.CurrentDirectory, id + ".ready"), $"{Environment.ProcessId} {child.Id}");

@@ -24,11 +24,14 @@ try
     var interrupted = store.Begin();
     store.Recover();
     Check(File.ReadAllLines(ledger).Last().Contains("Supervisor interrupted"), "interrupted run recorded");
+    using (var tail = File.OpenWrite(ledger)) tail.SetLength(tail.Length - 1);
     var replay = interrupted with { Ended = DateTimeOffset.UtcNow, Status = "fail", Summary = "interrupted" };
     File.WriteAllText(Path.Combine(dir, "current.json"), JsonSerializer.Serialize(replay,
         new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower }));
     store.Recover();
     Check(File.ReadAllLines(ledger).Length == 3 && store.Current() == null, "journal replay deduplicates by run ID");
+
+    Check(File.ReadAllBytes(ledger)[^1] == (byte)'\n', "replay durably terminates complete JSON");
 
     var finalized = store.Begin() with { Ended = DateTimeOffset.UtcNow, Status = "ok", Summary = "finished before crash" };
     File.WriteAllText(Path.Combine(dir, "current.json"), JsonSerializer.Serialize(finalized,
@@ -54,20 +57,32 @@ try
     Refuses(() => Do("recover", build), "pending external publication survives retry");
     reports.Triage();
     Check(File.ReadAllText(Path.Combine(dir,"triage.txt")).Contains("Reconcile"), "triage identifies pending publication");
+    var queuePath = Path.Combine(dir, "queue.json");
+    File.WriteAllText(queuePath, File.ReadAllText(queuePath).Replace("fixture:specs/", "Fixture:specs/").Replace("\"repo\":\"fixture\"", "\"repo\":\"Fixture\""));
+    Check(queue.Apply("SALJOKI/FIXTURE", "specs/pilot.md", "ready", sha).PublishIntent?.Head == sha &&
+        queue.Read().Count == 1, "case aliases preserve pending publication");
+    Refuses(() => Do("published", build, "poe/other", sha, "12"), "publication checks observed branch");
     var reloaded = new QueueStore(dir);
     Check(reloaded.Read().Single().Value.PublishIntent?.Head == sha, "publish intent survives restart");
-    Do("published", build, sha, "12");
-    Check(Do("published", build, sha, "12").State == "review", "publication receipt replays once");
+    Do("published", build, "poe/pilot", sha, "12");
+    Check(Do("published", build, "poe/pilot", sha, "12").State == "review", "publication receipt replays once");
+    Refuses(() => Do("published", build, "poe/other", sha, "12"), "receipt replay checks branch");
     Refuses(() => Do("verdict", new string('0', 40), "approve"), "stale independent review refused");
     Do("verdict", sha, "changes");
     Check(Do("hold").PrevState == "revise" && Do("resume").State == "revise", "operator hold restores revision state");
     Do("claim", build);
     Do("tested", build, "poe/pilot", sha);
-    Do("published", build, sha, "12");
+    Do("published", build, "poe/pilot", sha, "12");
     Check(Do("verdict", sha, "approve").State == "awaiting_human" && Do("merged").State == "done", "review through operator merge");
     Do("ready", new string('1', 40));
     for (int n = 1; n <= QueueStore.MaxAttempts; n++) { Do("claim", build); Do("failed", build); }
     Check(queue.Read().Single().Value.State == "failed", "failed builds stop at attempt limit");
+    const string nullEntry = "{\"fixture:specs/pilot.md\":null}";
+    File.WriteAllText(queuePath, nullEntry);
+    try { Do("ready", sha); throw new Exception("Accepted null queue entry"); } catch (InvalidDataException) { }
+    reports.Health();
+    Check(File.ReadAllText(queuePath) == nullEntry && File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"),
+        "structural queue corruption is preserved and reported");
     File.WriteAllText(Path.Combine(dir,"queue.json"), "{torn");
     try { Do("ready",sha); throw new Exception("Replaced corrupt queue"); } catch (JsonException) { }
     reports.Health();

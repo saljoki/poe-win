@@ -19,6 +19,9 @@ jobs:
         run: dotnet run --project tests/PoeWin.Tests -c Release
       - name: Publish Windows x64 supervisor
         run: dotnet publish src/PoeWin -c Release --no-self-contained -o out
+      - name: Check scheduled-task ownership
+        shell: powershell
+        run: ./tests/TaskOwnership.ps1
       - name: Run offline scheduled-task drill
         shell: powershell
         run: ./tests/WindowsPilot.ps1 -Payload ./out
