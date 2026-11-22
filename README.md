@@ -61,3 +61,7 @@ The trusted coordinator can persist a tested build head before publication and r
 A pending publication survives recovery. Reconcile its branch and tested head with the remote before submitting a receipt. These commands record operator-supplied evidence. Autonomous provider execution and credentialed publication require separate integration.
 
 Health updates the protected health.json every ten minutes, including during pauses. The morning triage task writes triage.txt with pending publications and entries awaiting operator action. Network and provider connectivity remain unmeasured in this fixture.
+
+## Overnight and remote operation
+
+Configure the [overnight pipeline](docs/overnight.md) after the native release drills. The [operator guide](docs/operator.md) covers the certificate-authenticated tailnet dashboard, run controls, optional interactive SSH and local recovery.

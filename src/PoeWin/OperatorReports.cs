@@ -4,7 +4,9 @@ namespace PoeWin;
 
 public sealed class OperatorReports(string state)
 {
-    public bool Paused => Present("PAUSE") || Present("hard-pause");
+    public bool SystemPaused => Present("PAUSE") || Present("hard-pause");
+    public bool Paused => SystemPaused ||
+        OperatorConsole.Present(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!,"operator-controls","PAUSE"));
 
     bool Present(string name)
     {

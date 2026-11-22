@@ -71,7 +71,7 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
             var watch=Stopwatch.StartNew();
             while (!job.Exited(250))
             {
-                if (watch.Elapsed>TimeSpan.FromMinutes(15) || File.Exists(Path.Combine(home,"state","cancel-"+run.Id)) ||
+                if (watch.Elapsed>TimeSpan.FromMinutes(15) || new RunStore(Path.Combine(home,"state")).Cancelled(run.Id) ||
                     new OperatorReports(Path.Combine(home,"state")).Paused) throw new OperationCanceledException("Test cancelled or timed out");
             }
             if (job.ExitCode()!=0) throw new RepositoryTestFailure(output.Finish());

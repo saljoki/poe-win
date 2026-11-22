@@ -98,6 +98,7 @@ try
         File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"), "corrupt queue is preserved and reported");
     Console.WriteLine("PASS exclusive supervisor lock");
     OvernightChecks.Run(Path.Combine(dir,"overnight"));
+    ConsoleChecks.Run(Path.Combine(dir,"console"));
 }
 finally { Directory.Delete(dir, true); }
 

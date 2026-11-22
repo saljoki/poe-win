@@ -23,7 +23,9 @@ public sealed class RunStore(string state)
     string Ledger => Path.Combine(state, "ledger.jsonl");
     public string Dashboard => Path.Combine(state, "dashboard.html");
     public string CancelPath(string id) => Path.Combine(state, "cancel-" + id);
-    public bool Cancelled(string id) => File.Exists(CancelPath(id));
+    string Home => Path.GetDirectoryName(Path.GetFullPath(state))!;
+    public bool Cancelled(string id) => OperatorConsole.Present(CancelPath(id)) ||
+        OperatorConsole.Present(Path.Combine(Home,"operator-controls","cancel-"+id));
     public FileStream Lock() => new(Path.Combine(state, "supervisor.lock"), FileMode.OpenOrCreate,
         FileAccess.ReadWrite, FileShare.None);
 
@@ -61,6 +63,7 @@ public sealed class RunStore(string state)
         while (Rows().Any(row => Id(row) == id));
         var run = new Run(id, now, null, "running", "Started") { Job=job, Repo=repo, Spec=spec, Agent=agent, Mode=mode };
         Atomic(Journal, JsonSerializer.Serialize(run, Json));
+        ExportOverview();
         return run;
     }
 
@@ -122,6 +125,27 @@ public sealed class RunStore(string state)
         Render();
         File.Delete(CancelPath(run.Id));
         File.Delete(Journal);
+        ExportOverview();
+    }
+
+    public void ExportOverview()
+    {
+        string view=Path.Combine(Home,"operator-view");
+        if (!Directory.Exists(view)) return;
+        // The exported directory is admin-written. The web identity never has
+        // access to raw state or credential files.
+        try { WriteOverview(view); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        { Console.Error.WriteLine("Operator snapshot update failed: " + ex.GetType().Name); }
+    }
+    void WriteOverview(string view)
+    {
+        var recent=Rows().Where(r=>Id(r)!=null).TakeLast(50).Reverse().Select(r=>new {
+            id=Id(r),status=r.TryGetProperty("status",out var st)?st.ToString():"",
+            summary=r.TryGetProperty("summary",out var msg)?msg.ToString():"" });
+        var queue=new QueueStore(state).Read().Values.OrderBy(e=>e.Spec).Select(e=>new {spec=e.Spec,state=e.State});
+        Atomic(Path.Combine(view,"overview.json"),JsonSerializer.Serialize(new {
+            updated=DateTimeOffset.UtcNow,systemPaused=new OperatorReports(state).SystemPaused,current=Current()?.Id,queue,runs=recent }));
     }
 
     public void Render()

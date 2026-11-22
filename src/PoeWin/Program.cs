@@ -23,6 +23,9 @@ static class Program
             var store = new RunStore(State);
             switch (args)
             {
+                case ["console"]:
+                    OperatorConsole.Serve(Home);
+                    return 0;
                 case ["login-restored", var provider] when provider is "codex" or "claude":
                     File.Delete(Path.Combine(State,"auth-"+provider));
                     return 0;
@@ -46,6 +49,7 @@ static class Program
                     return 0;
                 case ["health"]:
                     new OperatorReports(State).Health();
+                    store.ExportOverview();
                     return 0;
                 case ["triage"]:
                     new OperatorReports(State).Triage();
@@ -98,10 +102,10 @@ static class Program
             var elapsed = Stopwatch.StartNew();
             while (!job.Exited(150))
             {
-                if (File.Exists(store.CancelPath(run.Id))) break;
+                if (store.Cancelled(run.Id)) break;
                 if (elapsed.Elapsed > TimeSpan.FromSeconds(seconds + 30)) break;
             }
-            if (File.Exists(store.CancelPath(run.Id))) summary = "Cancelled by operator";
+            if (store.Cancelled(run.Id)) summary = "Cancelled by operator";
             else if (!job.Exited(0)) summary = "Fixture timed out";
             else
             {
