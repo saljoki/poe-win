@@ -40,3 +40,20 @@ $runner = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version")))
 For sign-out evidence, leave a daily trigger due in the test window, record the current run IDs, sign out and sign back in after the trigger. Confirm a new completed ID and compare its timestamps with the Task Scheduler operational log. For reboot evidence, set the protected duration file to 60 seconds, trigger the fixture, and reboot the disposable VM once its child is running. After boot, confirm one interrupted row for that ID and a subsequent successful scheduled run. Retain the OS edition/build and evidence with the release. Restore the duration to 3 seconds afterward.
 
 Run `install/Uninstall.ps1` from elevated PowerShell once jobs are idle. It removes the tasks, dedicated worker and encrypted password. It retains state and versioned files. The administrator can discard the disposable VM after exporting evidence.
+
+## Queue and local reports
+
+The trusted coordinator can persist a tested build head before publication and reconcile the existing PR after restart. The queue interface accepts an owner/repo, a relative spec path and an operation. For example, in an elevated console:
+
+```powershell
+& $runner queue example/demo specs/demo.md ready $specCommit
+& $runner queue example/demo specs/demo.md claim $runId
+& $runner queue example/demo specs/demo.md tested $runId poe/demo $testedHead
+# After checking the remote's branch, head and PR number:
+& $runner queue example/demo specs/demo.md published $runId $testedHead 12
+& $runner queue example/demo specs/demo.md verdict $testedHead approve
+```
+
+A pending publication survives recovery. Reconcile its branch and tested head with the remote before submitting a receipt. These commands record operator-supplied evidence. Autonomous provider execution and credentialed publication require separate integration.
+
+Health updates the protected health.json every ten minutes, including during pauses. The morning triage task writes triage.txt with pending publications and entries awaiting operator action. Network and provider connectivity remain unmeasured in this fixture.

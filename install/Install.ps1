@@ -11,7 +11,7 @@ $files = @('PoeWin.exe', 'PoeWin.dll', 'PoeWin.deps.json', 'PoeWin.runtimeconfig
 foreach ($file in $files) {
     if (-not [IO.File]::Exists((Join-Path $payloadPath $file))) { throw "Missing published file $file" }
 }
-$tasks = @('PoeWin-Fixture', 'PoeWin-Recover')
+$tasks = @('PoeWin-Fixture', 'PoeWin-Recover', 'PoeWin-Health', 'PoeWin-Triage')
 $existing = Test-Path -LiteralPath $root
 if ($existing -and -not (Test-Path -LiteralPath (Join-Path $state 'installation.id') -PathType Leaf)) {
     throw "Unrecognized installation at $root. Inspect from the console."
@@ -98,6 +98,11 @@ try {
     [IO.File]::WriteAllText((Join-Path $state 'installation.id'),'PoeWin-v1')
     Register-ScheduledTask -TaskName $tasks[1] -Action $recover -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $principal -Settings $settings -Force | Out-Null
     Register-ScheduledTask -TaskName $tasks[0] -Action $run -Trigger (New-ScheduledTaskTrigger -Daily -At '01:00') -Principal $principal -Settings $settings -Force | Out-Null
+    $health = New-ScheduledTaskAction -Execute (Join-Path $app 'PoeWin.exe') -Argument health
+    $triage = New-ScheduledTaskAction -Execute (Join-Path $app 'PoeWin.exe') -Argument triage
+    $everyTen = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 10)
+    Register-ScheduledTask -TaskName $tasks[2] -Action $health -Trigger $everyTen -Principal $principal -Settings $settings -Force | Out-Null
+    Register-ScheduledTask -TaskName $tasks[3] -Action $triage -Trigger (New-ScheduledTaskTrigger -Daily -At '08:00') -Principal $principal -Settings $settings -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $state 'version'),$key)
 } finally { $guard.Dispose() }
 & (Join-Path $app 'PoeWin.exe') recover

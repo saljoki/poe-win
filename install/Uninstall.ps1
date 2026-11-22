@@ -6,7 +6,7 @@ $guard = [IO.File]::Open((Join-Path $state 'supervisor.lock'),'OpenOrCreate','Re
 try {
     $user = Get-LocalUser -Name 'PoeWinWorker' -ErrorAction SilentlyContinue
     if ($user -and $user.SID.Value -ne [IO.File]::ReadAllText((Join-Path $state 'worker.sid'))) { throw 'Worker SID changed.' }
-    foreach ($name in @('PoeWin-Fixture','PoeWin-Recover')) {
+    foreach ($name in @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage')) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
         }
