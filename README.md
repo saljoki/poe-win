@@ -3,3 +3,40 @@
 Poe runs scheduled build and review work on a single developer's Windows machine. The initial target is Windows 11 Pro x64 on NTFS. The native pilot runs a local fixture with a child process, records the result in a Poe-compatible ledger, and presents the most recent runs to the operator.
 
 Start with the [Windows contract](docs/spec.md). Run installer and lifecycle drills in a disposable Windows VM before using a developer workstation.
+
+## Run the pilot
+
+Use a disposable Windows 11 Pro x64 machine with the x64 .NET 10 SDK. From the checkout, build and run the portable state tests in an ordinary PowerShell window.
+
+```powershell
+dotnet run --project tests/PoeWin.Tests -c Release
+dotnet publish src/PoeWin -c Release --no-self-contained -o out
+```
+
+In an elevated, 64-bit Windows PowerShell window, run the lifecycle drill on a clean VM. It registers real scheduled tasks and a local worker, exercises them with an offline fixture, and removes the tasks and worker. It retains the ledger and dashboard for inspection.
+
+```powershell
+.\tests\WindowsPilot.ps1 -Payload .\out
+```
+
+For a persistent pilot, install it on a clean VM using the following command. A rerun with the same payload keeps the worker SID, credentials and ledger. To upgrade, run the installer with a newly published payload while the fixture is idle. To roll back, rerun it with the previous trusted payload.
+
+```powershell
+.\install\Install.ps1 -Payload .\out
+Start-ScheduledTask -TaskName PoeWin-Fixture
+```
+
+The build runs daily at 01:00 local time. An additional startup task reconciles interrupted runs. Inspect the ledger from an elevated console and copy the static dashboard to your profile to open it in your ordinary browser.
+
+```powershell
+$root = Join-Path $env:ProgramFiles 'PoeWin'
+$state = Join-Path $root 'state'
+Get-Content "$state\ledger.jsonl" -Tail 5
+Copy-Item "$state\dashboard.html" "$env:USERPROFILE\PoeWin-dashboard.html"
+$runner = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version"))) 'PoeWin.exe'
+& $runner cancel
+```
+
+For sign-out evidence, leave a daily trigger due in the test window, record the current run IDs, sign out and sign back in after the trigger. Confirm a new completed ID and compare its timestamps with the Task Scheduler operational log. For reboot evidence, set the protected duration file to 60 seconds, trigger the fixture, and reboot the disposable VM once its child is running. After boot, confirm one interrupted row for that ID and a subsequent successful scheduled run. Retain the OS edition/build and evidence with the release. Restore the duration to 3 seconds afterward.
+
+Run `install/Uninstall.ps1` from elevated PowerShell once jobs are idle. It removes the tasks, dedicated worker and encrypted password. It retains state and versioned files. The administrator can discard the disposable VM after exporting evidence.

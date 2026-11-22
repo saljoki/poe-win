@@ -16,9 +16,15 @@ public sealed class RunStore(string state)
     public FileStream Lock() => new(Path.Combine(state, "supervisor.lock"), FileMode.OpenOrCreate,
         FileAccess.ReadWrite, FileShare.None);
 
-    public Run? Current() => File.Exists(Journal)
-        ? JsonSerializer.Deserialize<Run>(File.ReadAllText(Journal), Json) ?? throw new InvalidDataException("Empty run journal")
-        : null;
+    public Run? Current()
+    {
+        try
+        {
+            using var stream = new FileStream(Journal, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            return JsonSerializer.Deserialize<Run>(stream, Json) ?? throw new InvalidDataException("Empty run journal");
+        }
+        catch (FileNotFoundException) { return null; }
+    }
 
     static void Atomic(string path, string value)
     {
