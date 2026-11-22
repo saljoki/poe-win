@@ -1,0 +1,17 @@
+# Windows v1 contract
+
+Poe runs the build/review cycle for one developer on Windows 11 Pro x64 with NTFS. The Windows project owns this contract. The Linux queue, ledger and dashboard contracts are the interoperability reference.
+
+## Pilot
+
+An administrator installs a scheduled fixture build. Task Scheduler can start the trusted supervisor while the developer is signed out. A separate, ordinary local account runs the fixture and its children. Administrators and SYSTEM own the executable, configuration, ledger and account material. Only the workspace is writable by the fixture. The fixture must demonstrate denied access to a protected credential and the ledger. No production agent or publishing credential is needed for the pilot.
+
+The supervisor creates the worker in a kill-on-close Job Object at process creation. Cancellation, timeout and supervisor death terminate descendants. A journal written before launch allows the next supervisor to record an interrupted run once. Serialize state updates and reconstruct the dashboard from durable state. Preserve complete ledger rows across an interrupted append. Use the Linux build record fields, UTC timestamps, local-time run IDs, and fail status for interrupted runs. A local, administrator-readable dashboard shows recent results without a web listener.
+
+## Unattended workflow
+
+Build consumes ready specifications and records branch, tests and draft PR. Independent review records the reviewed head and verdict. Persist publishing intent before external actions and reconcile by repo, branch and head before retry. Triage summarizes operator actions. Health runs even while build/review are paused. Keep publishing authority separate from the build identity. Only a Windows-specific authorization design and verification may enable remote controls, interactive sessions or SSH.
+
+## Release evidence
+
+Exercise clean install, rerun, normal completion, descendant cancellation, abrupt termination, state recovery, protected-file access, upgrade and uninstall on a disposable Windows machine. Prove sign-out and reboot separately on Windows 11 Pro. Pilot a single low-risk repo only after validating native agent compatibility and the publishing boundary. Record fixture results separately from deployment evidence.
