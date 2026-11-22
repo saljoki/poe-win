@@ -1,0 +1,17 @@
+#Requires -RunAsAdministrator
+$ErrorActionPreference = 'Stop'
+$state = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin\state'
+if (-not [IO.File]::Exists((Join-Path $state 'installation.id'))) { throw 'Missing installation record.' }
+$guard = [IO.File]::Open((Join-Path $state 'supervisor.lock'),'OpenOrCreate','ReadWrite','None')
+try {
+    $user = Get-LocalUser -Name 'PoeWinWorker' -ErrorAction SilentlyContinue
+    if ($user -and $user.SID.Value -ne [IO.File]::ReadAllText((Join-Path $state 'worker.sid'))) { throw 'Worker SID changed.' }
+    foreach ($name in @('PoeWin-Fixture','PoeWin-Recover')) {
+        if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
+        }
+    }
+    if ($user) { Remove-LocalUser -SID $user.SID }
+    foreach ($name in @('worker.sid','worker.dpapi')) { [IO.File]::Delete((Join-Path $state $name)) }
+} finally { $guard.Dispose() }
+Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace and versioned binaries retained for operator inspection.'

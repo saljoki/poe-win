@@ -1,0 +1,97 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using PoeWin;
+
+static class Program
+{
+    static string Home => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PoeWin");
+    static string State => Path.Combine(Home, "state");
+    static string WorkerDirectory()
+    {
+        string sid = File.ReadAllText(Path.Combine(State, "worker.sid"));
+        if (!Regex.IsMatch(sid, @"\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z"))
+            throw new InvalidDataException("Invalid local worker SID");
+        return Path.Combine(Home, "work-" + sid);
+    }
+    static int Main(string[] args)
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
+                throw new PlatformNotSupportedException("Poe requires native Windows x64.");
+            var store = new RunStore(State);
+            switch (args)
+            {
+                case ["supervise"]:
+                    using (store.Lock())
+                    {
+                        store.Recover();
+                        if (File.Exists(Path.Combine(State, "PAUSE"))) return 0;
+                        string password = Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
+                        int seconds = int.Parse(File.ReadAllText(Path.Combine(State, "duration")), CultureInfo.InvariantCulture);
+                        if (seconds is < 1 or > 300) throw new InvalidDataException("Fixture duration must be 1..300 seconds");
+                        return Supervise(store, password, seconds);
+                    }
+                case ["recover"]:
+                    using (store.Lock()) { store.Recover(); store.Render(); }
+                    return 0;
+                case ["cancel"]:
+                    var run = store.Current();
+                    if (run?.Ended != null || run == null) return 1;
+                    File.WriteAllText(store.CancelPath(run.Id), "");
+                    return 0;
+                case ["fixture", var id, var duration] when Regex.IsMatch(id, @"\Abuild-fixture-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z"):
+                    return Fixture(id, int.Parse(duration, CultureInfo.InvariantCulture));
+                case ["fixture-child"]:
+                    Thread.Sleep(TimeSpan.FromMinutes(10));
+                    return 0;
+                default: Console.Error.WriteLine("Usage: PoeWin recover | cancel"); return 2;
+            }
+        }
+        catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
+    }
+
+    static int Supervise(RunStore store, string password, int seconds)
+    {
+        var run = store.Begin();
+        string summary;
+        bool ok = false;
+        try
+        {
+            using var job = WindowsJob.Launch(password, Environment.ProcessPath!, WorkerDirectory(), run.Id, seconds);
+            var elapsed = Stopwatch.StartNew();
+            while (!job.Exited(150))
+            {
+                if (File.Exists(store.CancelPath(run.Id))) break;
+                if (elapsed.Elapsed > TimeSpan.FromSeconds(seconds + 30)) break;
+            }
+            if (File.Exists(store.CancelPath(run.Id))) summary = "Cancelled by operator";
+            else if (!job.Exited(0)) summary = "Fixture timed out";
+            else
+            {
+                uint code = job.ExitCode();
+                ok = code == 0;
+                summary = ok ? "Fixture passed access checks and completed" : $"Fixture exited with code {code}";
+            }
+        }
+        catch (Exception ex) { summary = "Fixture launch or supervision failed: " + ex.Message; }
+        store.Finish(run, ok ? "ok" : "fail", summary);
+        return ok ? 0 : 1;
+    }
+
+    static int Fixture(string id, int seconds)
+    {
+        if (seconds is < 1 or > 300) return 2;
+        foreach (var (file, access) in new[] { ("worker.dpapi", FileAccess.Read), ("ledger.jsonl", FileAccess.Write) })
+        {
+            try { using var probe = new FileStream(Path.Combine(State, file), FileMode.Open, access, FileShare.ReadWrite); return 13; }
+            catch (UnauthorizedAccessException) { }
+        }
+        using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "fixture-child")
+            { UseShellExecute = false }) ?? throw new IOException("Could not start fixture child");
+        File.WriteAllText(Path.Combine(Environment.CurrentDirectory, id + ".ready"), $"{Environment.ProcessId} {child.Id}");
+        Thread.Sleep(TimeSpan.FromSeconds(seconds));
+        return 0;
+    }
+}

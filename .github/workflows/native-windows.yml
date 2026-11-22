@@ -1,0 +1,24 @@
+name: Windows native pilot
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify ledger and state recovery
+        run: dotnet run --project tests/PoeWin.Tests -c Release
+      - name: Publish Windows x64 supervisor
+        run: dotnet publish src/PoeWin -c Release --no-self-contained -o out
+      - name: Run offline scheduled-task drill
+        shell: powershell
+        run: ./tests/WindowsPilot.ps1 -Payload ./out

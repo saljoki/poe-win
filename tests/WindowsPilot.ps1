@@ -1,0 +1,75 @@
+#Requires -RunAsAdministrator
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$Payload)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot
+$root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
+if ((Test-Path -LiteralPath $root) -or (Get-LocalUser -Name PoeWinWorker -ErrorAction SilentlyContinue)) {
+    throw 'This drill requires a clean, disposable Windows machine.'
+}
+$state = Join-Path $root 'state'
+function Wait-For([scriptblock]$Probe, [string]$Failure) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $result = & $Probe
+        if ($result) { return $result }
+        Start-Sleep -Milliseconds 100
+    } while ($clock.Elapsed.TotalSeconds -lt 75)
+    throw $Failure
+}
+function Begin-Fixture([int]$Seconds) {
+    Wait-For { (Get-ScheduledTask 'PoeWin-Fixture').State -ne 'Running' } 'Previous task is still running' | Out-Null
+    [IO.File]::WriteAllText((Join-Path $state 'duration'),[string]$Seconds)
+    Start-ScheduledTask 'PoeWin-Fixture'
+    $id = Wait-For {
+        if (Test-Path -LiteralPath "$state\current.json") {
+            try { (Get-Content -Raw -LiteralPath "$state\current.json" | ConvertFrom-Json).id } catch { }
+        }
+    } 'Supervisor did not write journal'
+    $ready = Join-Path $work "$id.ready"
+    $pidsText = Wait-For {
+        if ([IO.File]::Exists($ready)) {
+            $line = [IO.File]::ReadAllText($ready)
+            if ($line -match '^\d+ \d+$') { $line }
+        }
+    } "Restricted fixture did not start child for $id"
+    return @{ Id=$id; Pids=$pidsText.Split(' ') }
+}
+function Assert-End($Run,[string]$Status,[string]$Reason) {
+    Wait-For {
+        $rows = @(Get-Content -LiteralPath "$state\ledger.jsonl" | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object id -eq $Run.Id)
+        $rows.Count -eq 1 -and $rows[0].status -eq $Status -and $rows[0].summary -like "*$Reason*"
+    } "Missing $Status/$Reason for $($Run.Id)" | Out-Null
+    foreach ($procId in $Run.Pids) {
+        Wait-For { -not (Get-Process -Id $procId -ErrorAction SilentlyContinue) } "Orphaned fixture PID $procId" | Out-Null
+    }
+    if (-not [IO.File]::ReadAllText("$state\dashboard.html").Contains($Run.Id)) { throw 'Dashboard missing run' }
+}
+& "$repo\install\Install.ps1" -Payload $Payload
+try {
+    & "$repo\install\Install.ps1" -Payload $Payload
+    $work = Join-Path $root ('work-' + [IO.File]::ReadAllText("$state\worker.sid"))
+    $exe = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version"))) 'PoeWin.exe'
+    $run = Begin-Fixture 3
+    Assert-End $run 'ok' 'passed access checks'
+    $run = Begin-Fixture 60
+    & $exe cancel
+    if ($LASTEXITCODE) { throw 'Cancellation request failed' }
+    Assert-End $run 'fail' 'Cancelled'
+    $run = Begin-Fixture 60
+    $parent = @(Get-CimInstance Win32_Process -Filter "Name = 'PoeWin.exe'" |
+        Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -match '\bsupervise\s*$' })
+    if ($parent.Count -ne 1) { throw 'Cannot identify supervisor uniquely' }
+    Stop-Process -Id $parent[0].ProcessId -Force
+    foreach ($procId in $run.Pids) {
+        Wait-For { -not (Get-Process -Id $procId -ErrorAction SilentlyContinue) } 'Child survived supervisor death' | Out-Null
+    }
+    Start-ScheduledTask 'PoeWin-Recover'
+    Assert-End $run 'fail' 'interrupted'
+    Write-Output 'PASS scheduled SYSTEM supervisor, worker ACLs, descendants, cancellation, recovery and dashboard'
+} finally {
+    & "$repo\install\Uninstall.ps1"
+}
+if (Get-LocalUser -Name PoeWinWorker -ErrorAction SilentlyContinue) { throw 'Uninstall left worker account' }
+if (Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Fixture -ErrorAction SilentlyContinue) { throw 'Uninstall left task' }
+if (-not [IO.File]::Exists("$state\ledger.jsonl")) { throw 'Uninstall lost ledger' }
