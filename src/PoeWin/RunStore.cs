@@ -4,7 +4,17 @@ using System.Text.Json;
 
 namespace PoeWin;
 
-public sealed record Run(string Id, DateTimeOffset Started, DateTimeOffset? Ended, string Status, string Summary);
+public sealed record Run(string Id, DateTimeOffset Started, DateTimeOffset? Ended, string Status, string Summary)
+{
+    public string Job { get; init; } = "build";
+    public string Repo { get; init; } = "fixture";
+    public string Spec { get; init; } = "fixture";
+    public string Agent { get; init; } = "fixture";
+    public string? Mode { get; init; } = "new";
+    public string? Branch { get; init; }
+    public Pull? Pr { get; init; }
+    public string? Verdict { get; init; }
+}
 
 public sealed class RunStore(string state)
 {
@@ -13,6 +23,7 @@ public sealed class RunStore(string state)
     string Ledger => Path.Combine(state, "ledger.jsonl");
     public string Dashboard => Path.Combine(state, "dashboard.html");
     public string CancelPath(string id) => Path.Combine(state, "cancel-" + id);
+    public bool Cancelled(string id) => File.Exists(CancelPath(id));
     public FileStream Lock() => new(Path.Combine(state, "supervisor.lock"), FileMode.OpenOrCreate,
         FileAccess.ReadWrite, FileShare.None);
 
@@ -41,14 +52,14 @@ public sealed class RunStore(string state)
         finally { File.Delete(tmp); }
     }
 
-    public Run Begin()
+    public Run Begin(string job = "build", string repo = "fixture", string spec = "fixture", string agent = "fixture", string? mode = "new")
     {
         if (Current() != null) throw new InvalidOperationException("Recover the current run first");
         var now = DateTimeOffset.UtcNow;
         string id;
-        do { id = $"build-fixture-{now.ToLocalTime():yyyyMMdd-HHmm}-{Guid.NewGuid().ToString("N")[..4]}"; }
+        do { id = $"{job}-{repo.ToLowerInvariant().Replace('_','-')}-{now.ToLocalTime():yyyyMMdd-HHmm}-{Guid.NewGuid().ToString("N")[..4]}"; }
         while (Rows().Any(row => Id(row) == id));
-        var run = new Run(id, now, null, "running", "Fixture started");
+        var run = new Run(id, now, null, "running", "Started") { Job=job, Repo=repo, Spec=spec, Agent=agent, Mode=mode };
         Atomic(Journal, JsonSerializer.Serialize(run, Json));
         return run;
     }
@@ -96,11 +107,11 @@ public sealed class RunStore(string state)
             if (!recorded)
             {
                 var record = new {
-                    run.Id, job = "build", repo = "fixture", spec = "fixture", key = "fixture:fixture",
-                    agent = "fixture", mode = "new", run.Started, run.Ended,
+                    run.Id, run.Job, run.Repo, run.Spec, key = run.Repo + ":" + run.Spec,
+                    run.Agent, run.Mode, run.Started, run.Ended,
                     duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
-                    run.Status, branch = (string?)null, pr = (object?)null,
-                    tests = run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = (object?)null, verdict = (string?)null,
+                    run.Status, run.Branch, run.Pr,
+                    tests = run.Job == "review" ? "none" : run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = (object?)null, run.Verdict,
                     run.Summary, log_dir = run.Id
                 };
                 output.Write(JsonSerializer.SerializeToUtf8Bytes(record, Json));

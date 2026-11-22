@@ -89,7 +89,7 @@ internal sealed class WindowsJob : IDisposable
             Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x2000D, jobPointer,
                 (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Assign process to job");
             var start = new StartupEx { Info = new Startup { Size = Marshal.SizeOf<StartupEx>() }, Attributes = attributes };
-            var command = new StringBuilder($"\"{app}\" fixture {id} {seconds}");
+            var command = new StringBuilder(seconds == 0 ? $"\"{app}\" test-worker {id}" : $"\"{app}\" fixture {id} {seconds}");
             Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, false,
                 0x00080000 | 0x00000400 | 0x08000000, environment, workspace, ref start, out var info),
                 "Start fixture as worker");

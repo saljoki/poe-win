@@ -74,7 +74,8 @@ public sealed class QueueStore(string directory)
         }
         else if (e.Started != null || e.RunId != null || e.PublishIntent != null) return false;
         if (e.State == "held" && e.PrevState is not ("ready" or "revise" or "review" or "awaiting_human")) return false;
-        if (e.State is not ("building" or "held") && e.PrevState != null) return false;
+        if (e.State=="withdrawn" && e.PrevState is not (null or "ready" or "review" or "revise" or "awaiting_human")) return false;
+        if (e.State is not ("building" or "held" or "withdrawn") && e.PrevState != null) return false;
         if (e.PublishIntent is {} intent && (intent.RunId != e.RunId || !Branch(intent.Branch) ||
             intent.Branch != e.Branch || !IsSha(intent.Head))) return false;
         if (e.Pr is {} pr && (pr.Number < 1 || !IsSha(e.PublishedHead) || !BuildId(e.PublishedRun) ||
@@ -97,7 +98,14 @@ public sealed class QueueStore(string directory)
         if (action is ["ready", var sha])
         {
             Require(IsSha(sha), "Invalid spec SHA");
-            if (e?.SpecSha == sha) return e;
+            if (e?.SpecSha == sha)
+            {
+                if (e.State != "withdrawn") return e;
+                e=Idle(e,e.PrevState ?? (e.Pr==null?"ready":"review"));
+                entries[key]=e with { Updated=now };
+                RunStore.Atomic(QueuePath,JsonSerializer.Serialize(entries,Json));
+                return entries[key];
+            }
             Require(e?.State != "building", "Reconcile the active build before replacing its spec");
             e = new QueueEntry(parts[1], parts[0], spec, sha, e?.Created ?? now);
         }
@@ -126,6 +134,9 @@ public sealed class QueueStore(string directory)
             case ["failed", var run] when Active(e, run) && e.PublishIntent == null:
                 int attempts = e.Attempts + 1;
                 return Idle(e, attempts >= MaxAttempts ? "failed" : e.PrevState!) with { Attempts = attempts };
+            case ["abandon", var run, var destination] when Active(e,run) && e.PublishIntent!=null &&
+                (destination=="withdrawn" || (e.Pr!=null && destination is "closed" or "done")):
+                return Idle(e,destination) with { PublishIntent=null, PrevState=destination=="withdrawn"?e.PrevState:null };
             case ["recover", var run] when Active(e, run) && e.PublishIntent == null:
                 return Idle(e, e.PrevState!);
             case ["tested", var run, var branch, var head] when Active(e, run):
@@ -150,7 +161,7 @@ public sealed class QueueStore(string directory)
             case ["resume"] when e.State == "held": return Idle(e, e.PrevState!);
             case ["merged"] when e.Pr != null && e.State != "building": return Idle(e,"done");
             case ["closed"] when e.Pr != null && e.State != "building": return Idle(e,"closed");
-            case ["withdraw"] when e.State != "building": return Idle(e,"withdrawn");
+            case ["withdraw"] when e.State != "building": return Idle(e,"withdrawn") with { PrevState=e.State=="held"?e.PrevState:e.State is "ready" or "review" or "revise" or "awaiting_human"?e.State:null };
             default: throw new InvalidOperationException("Queue transition refused from " + e.State);
         }
     }
