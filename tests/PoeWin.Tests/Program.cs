@@ -1,6 +1,7 @@
 using System.Text.Json;
 using PoeWin;
 
+if (OvernightChecks.CliStub(args)) return;
 var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
@@ -89,6 +90,7 @@ try
     Check(File.ReadAllText(Path.Combine(dir,"queue.json")) == "{torn" &&
         File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"), "corrupt queue is preserved and reported");
     Console.WriteLine("PASS exclusive supervisor lock");
+    OvernightChecks.Run(Path.Combine(dir,"overnight"));
 }
 finally { Directory.Delete(dir, true); }
 

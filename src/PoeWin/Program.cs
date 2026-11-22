@@ -23,6 +23,24 @@ static class Program
             var store = new RunStore(State);
             switch (args)
             {
+                case ["agent", var role]:
+                    AgentBroker.Serve(role).GetAwaiter().GetResult();
+                    return 0;
+                case ["test-worker", var id]:
+                    return NativeJobs.RunTests(Home,id);
+                case ["overnight"]:
+                    var target = System.Text.Json.JsonSerializer.Deserialize<Target>(
+                        File.ReadAllText(Path.Combine(State,"target.json")),
+                        new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive=true, RespectNullableAnnotations=true,
+                            RespectRequiredConstructorParameters=true }) ?? throw new InvalidDataException("Missing target");
+                    string workerPassword = Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
+                    using (var http = GitHubRepository.Client(Console.ReadLine() ?? throw new InvalidDataException("Missing publishing token")))
+                    {
+                        var pipeline = new Pipeline(State,target,new GitHubRepository(http,target),
+                            new NativeJobs(Home,WorkerDirectory(),workerPassword,target));
+                        for (int tick=0; tick<4 && pipeline.Tick(); tick++) { }
+                    }
+                    return 0;
                 case ["health"]:
                     new OperatorReports(State).Health();
                     return 0;

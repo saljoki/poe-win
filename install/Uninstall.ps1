@@ -9,7 +9,7 @@ try {
     . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { '' }
-    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage')
+    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
@@ -17,6 +17,6 @@ try {
         }
     }
     if ($user) { Remove-LocalUser -SID $user.SID }
-    foreach ($name in @('worker.sid','worker.dpapi','task-owner')) { [IO.File]::Delete((Join-Path $state $name)) }
+    foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','task-owner')) { [IO.File]::Delete((Join-Path $state $name)) }
 } finally { $guard.Dispose() }
 Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace and versioned binaries retained for operator inspection.'

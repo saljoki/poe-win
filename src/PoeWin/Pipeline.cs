@@ -1,0 +1,220 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace PoeWin;
+
+public sealed record Target(string Repository, string Base, string[] EditRoots, string TestExe, string[] TestArgs);
+public sealed record Source(string Mode, byte[] Bytes);
+public sealed record Snapshot(string Head, string Tree, Dictionary<string,Source> Files);
+public sealed record Edit(string Path, string? Content);
+public sealed record Assessment(string Verdict, string Reason);
+public sealed record RemotePull(int Number, string Head, string State, bool Merged, bool Held = false, bool RevisionRequested = false);
+public interface IRepository
+{
+    Snapshot Snapshot(string revision);
+    string Stage(Snapshot parent, Edit[] edits, string spec);
+    RemotePull Publish(QueueEntry entry);
+    RemotePull Inspect(QueueEntry entry);
+    Snapshot ReviewBase(QueueEntry entry);
+    string Feedback(QueueEntry entry);
+    void ConsumeRevisionRequest(QueueEntry entry);
+}
+public interface IOvernightJobs
+{
+    Edit[] Author(QueueEntry entry, Snapshot parent, string feedback);
+    void Test(Run run, Dictionary<string,Source> files);
+    Assessment Review(QueueEntry entry, Snapshot before, Snapshot after);
+}
+
+public static partial class ProjectFiles
+{
+    public const int MaxFiles = 256, MaxBytes = 2 * 1024 * 1024;
+    public static readonly UTF8Encoding Utf8 = new(false,true);
+    public static bool Safe(string path) => path.Length is > 0 and <= 200 && path.Split('/').All(p =>
+        Regex.IsMatch(p, @"\A[A-Za-z0-9_.-]{1,80}\z") && !p.EndsWith('.') &&
+        !p.Equals(".git",StringComparison.OrdinalIgnoreCase) &&
+        !Regex.IsMatch(p, @"^(CON|AUX|NUL|PRN|COM[0-9]|LPT[0-9])(\.|$)", RegexOptions.IgnoreCase));
+    public static void Validate(Dictionary<string,Source> files)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dirs = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        if (files.Count > MaxFiles || files.Values.Sum(f => (long)f.Bytes.Length) > MaxBytes) throw new InvalidDataException("Repository exceeds snapshot limits");
+        foreach (var (path, file) in files)
+        {
+            if (!Safe(path) || !names.Add(path) || file.Mode is not ("100644" or "100755"))
+                throw new InvalidDataException("Unsupported Git path or mode");
+            for (int i = path.IndexOf('/'); i >= 0; i = path.IndexOf('/',i+1))
+            {
+                string dir = path[..i];
+                if (dirs.TryGetValue(dir,out var spelling) && spelling != dir) throw new InvalidDataException("Conflicting directory spellings");
+                dirs[dir] = dir;
+            }
+        }
+        if (names.Overlaps(dirs.Keys)) throw new InvalidDataException("File/directory collision");
+    }
+    public static Dictionary<string,Source> Apply(Snapshot parent, Edit[] edits, Target target)
+    {
+        if (edits.Length is 0 or > 64) throw new InvalidDataException("Expected 1..64 file edits");
+        var result = new Dictionary<string,Source>(parent.Files);
+        var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in edits)
+        {
+            if (!Safe(e.Path) || !changed.Add(e.Path) || e.Path.Split('/').Any(p => p.StartsWith('.')) ||
+                e.Path.StartsWith("specs/",StringComparison.OrdinalIgnoreCase) ||
+                !target.EditRoots.Any(root => e.Path == root || e.Path.StartsWith(root + "/",StringComparison.Ordinal)))
+                throw new InvalidDataException("Edit outside permitted paths");
+            if (e.Content == null)
+            {
+                if (!result.Remove(e.Path)) throw new InvalidDataException("Deletion of unknown path");
+            }
+            else result[e.Path] = new(parent.Files.GetValueOrDefault(e.Path)?.Mode ?? "100644", Utf8.GetBytes(e.Content));
+        }
+        Validate(result);
+        return result;
+    }
+    public static string Blob(byte[] bytes) => Convert.ToHexStringLower(SHA1.HashData(
+        Encoding.ASCII.GetBytes($"blob {bytes.Length}\0").Concat(bytes).ToArray()));
+    public static int? Priority(string text)
+    {
+        string[] lines = text.TrimStart('\uFEFF').Replace("\r\n","\n").Split('\n');
+        if (lines[0] != "---") return null;
+        bool ready = false; int priority = 3;
+        foreach (var line in lines.Skip(1))
+        {
+            if (line == "---") return ready ? priority : null;
+            string[] kv = line.Split(':',2);
+            if (kv.Length != 2) continue;
+            string value = kv[1].Split('#',2)[0].Trim().Trim('\'', '"');
+            if (kv[0].Trim() == "poe") ready = value == "ready";
+            if (kv[0].Trim() == "poe-priority" && int.TryParse(value,out int p) && p is >= 1 and <= 5) priority = p;
+        }
+        return null;
+    }
+}
+
+public sealed class Pipeline(string state, Target target, IRepository remote, IOvernightJobs jobs)
+{
+    readonly QueueStore queue = new(state);
+    readonly RunStore runs = new(state);
+    readonly OperatorReports reports = new(state);
+    string FeedbackPath(QueueEntry e) => Path.Combine(state,"feedback-" +
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{target.Repository}/{e.Spec}/{e.SpecSha}"))) + ".txt");
+    QueueEntry Act(QueueEntry e, params string[] op) => queue.Apply(target.Repository,e.Spec,op);
+    IEnumerable<QueueEntry> Entries() => queue.Read().Values.Where(e => $"{e.Owner}/{e.Repo}".Equals(target.Repository,StringComparison.OrdinalIgnoreCase));
+
+    // One bounded unit per call; the scheduler invokes this repeatedly. Every
+    // external write with a visible branch/PR occurs after the tested receipt.
+    public bool Tick()
+    {
+        using var guard = runs.Lock();
+        runs.Recover();
+        if (reports.Paused) return false;
+        var active = Entries().FirstOrDefault(e => e.State == "building");
+        if (active != null)
+        {
+            if (active.PublishIntent == null) Act(active,"recover",active.RunId!);
+            else
+            {
+                var r = runs.Begin("build",active.Repo,active.Spec,"publisher","fix");
+                try { var pull = Publish(active); runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },"ok","Reconciled tested publication"); }
+                catch { runs.Finish(r,"fail","Publication reconciliation requires retry"); throw; }
+                return true;
+            }
+        }
+        var tip = remote.Snapshot(target.Base);
+        var ready = new Dictionary<string,int>();
+        foreach (var (path,src) in tip.Files)
+        {
+            if (!Regex.IsMatch(path,@"\Aspecs/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.md\z")) continue;
+            if (ProjectFiles.Priority(ProjectFiles.Utf8.GetString(src.Bytes)) is not int p) continue;
+            ready.Add(path,p);
+            queue.Apply(target.Repository,path,"ready",ProjectFiles.Blob(src.Bytes));
+        }
+        foreach (var e in Entries().ToArray())
+        {
+            if (e.State is "ready" or "revise" or "held" && !ready.ContainsKey(e.Spec)) Act(e,"withdraw");
+            else if (e.Pr != null && e.State is "review" or "awaiting_human" or "revise" or "held")
+            {
+                var pull = remote.Inspect(e);
+                if (pull.State == "closed") Act(e,pull.Merged ? "merged" : "closed");
+                else if (pull.Held && e.State!="held") Act(e,"hold");
+                else if (!pull.Held && e.State=="held") Act(e,"resume");
+                else if (pull.RevisionRequested && e.State=="awaiting_human") Act(e,"revise");
+            }
+        }
+        var review = Entries().FirstOrDefault(e => e.State == "review");
+        if (review != null) { Review(review); return true; }
+        var next = Entries().Where(e => e.State is "ready" or "revise").OrderBy(e => ready.GetValueOrDefault(e.Spec,5))
+            .ThenBy(e => e.Spec,StringComparer.Ordinal).FirstOrDefault();
+        if (next == null) return false;
+        Build(next,tip);
+        return true;
+    }
+
+    QueueEntry Publish(QueueEntry e)
+    {
+        if (reports.Paused) throw new InvalidOperationException("Paused before publication");
+        var p = remote.Publish(e);
+        var receipt = Act(e,"published",e.RunId!,e.Branch!,p.Head,p.Number.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (p.State == "closed") Act(receipt,p.Merged ? "merged" : "closed");
+        return receipt;
+    }
+
+    void Build(QueueEntry e, Snapshot tip)
+    {
+        var run = runs.Begin("build",e.Repo,e.Spec,"codex",e.State == "revise" ? "revise" : e.Attempts > 0 ? "fix" : "new");
+        try
+        {
+            Act(e,"claim",run.Id);
+            var parent = e.PublishedHead == null ? tip : remote.Snapshot(e.PublishedHead);
+            string feedback = File.Exists(FeedbackPath(e)) ? File.ReadAllText(FeedbackPath(e)) : "";
+            if (e.Pr != null)
+            {
+                var pull = remote.Inspect(e);
+                if (pull.Head != parent.Head || pull.State != "open") throw new InvalidOperationException("PR changed before revision");
+                if (pull.Held) throw new InvalidOperationException("Operator placed PR on hold");
+                if (pull.RevisionRequested) remote.ConsumeRevisionRequest(e);
+                feedback += "\n" + remote.Feedback(e);
+            }
+            var edits = jobs.Author(e,parent,feedback);
+            var tested = ProjectFiles.Apply(parent,edits,target);
+            if (reports.Paused) throw new InvalidOperationException("Paused before testing");
+            jobs.Test(run,tested);
+            if (reports.Paused) throw new InvalidOperationException("Paused before staging");
+            string head = remote.Stage(parent,edits,e.Spec);
+            string branch = e.Branch ?? $"poe/{Path.GetFileNameWithoutExtension(e.Spec)[..Math.Min(Path.GetFileNameWithoutExtension(e.Spec).Length,50)]}-{ProjectFiles.Blob(Encoding.UTF8.GetBytes(e.Spec))[..7]}-{e.SpecSha[..7]}";
+            var intent = Act(e,"tested",run.Id,branch,head);
+            var result = Publish(intent);
+            runs.Finish(run with { Branch=branch, Pr=result.Pr },"ok","Tests passed; draft PR reconciled");
+        }
+        catch
+        {
+            var current = Entries().Single(x => x.Spec == e.Spec);
+            if (current.State == "building" && current.RunId == run.Id && current.PublishIntent == null)
+                Act(current,reports.Paused ? "recover" : "failed",run.Id);
+            runs.Finish(run,"fail","Build stopped; inspect supervisor diagnostics");
+            throw;
+        }
+    }
+
+    void Review(QueueEntry e)
+    {
+        var run = runs.Begin("review",e.Repo,e.Spec,"claude",null) with { Pr=e.Pr, Branch=e.Branch };
+        try
+        {
+            var pr = remote.Inspect(e);
+            if (pr.Head != e.PublishedHead || pr.State != "open") throw new InvalidOperationException("Review head changed");
+            var assessment = jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
+            var latest = remote.Inspect(e);
+            if (latest.Head != pr.Head || latest.State != "open" || reports.Paused) throw new InvalidOperationException("Review became stale");
+            if (assessment.Verdict is not ("approve" or "changes" or "block") || assessment.Reason.Length is 0 or > 4096)
+                throw new InvalidDataException("Invalid independent review");
+            RunStore.Atomic(FeedbackPath(e),assessment.Reason);
+            Act(e,"verdict",pr.Head,assessment.Verdict);
+            runs.Finish(run with { Verdict=assessment.Verdict },"ok",assessment.Reason);
+        }
+        catch { runs.Finish(run,"fail","Independent review stopped"); throw; }
+    }
+}
