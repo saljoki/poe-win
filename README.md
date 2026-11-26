@@ -6,11 +6,11 @@ Start with the [Windows contract](docs/spec.md). Run installer and lifecycle dri
 
 ## Run the pilot
 
-Use a disposable Windows 11 Pro x64 machine with the x64 .NET 10 SDK. From the checkout, build and run the portable state tests in an ordinary PowerShell window.
+Use a disposable Windows 11 Pro x64 machine with the x64 .NET 10 SDK. From the checkout, build and run the portable state tests in an ordinary PowerShell window. The SDK is needed only to build: the published payload is a single self-contained `PoeWin.exe`, so the target box needs no installed .NET runtime.
 
 ```powershell
 dotnet run --project tests/PoeWin.Tests -c Release
-dotnet publish src/PoeWin -c Release --no-self-contained -o out
+dotnet publish src/PoeWin -c Release -r win-x64 -o out
 ```
 
 In an elevated, 64-bit Windows PowerShell window, run the lifecycle drill on a clean VM. It registers real scheduled tasks and a local worker, exercises them with an offline fixture, and removes the tasks and worker. It retains the ledger and dashboard for inspection.
@@ -19,7 +19,7 @@ In an elevated, 64-bit Windows PowerShell window, run the lifecycle drill on a c
 .\tests\WindowsPilot.ps1 -Payload .\out
 ```
 
-For a persistent pilot, install it on a clean VM using the following command. A rerun with the same payload keeps the worker SID, credentials and ledger. To upgrade, run the installer with a newly published payload while the fixture is idle. To roll back, rerun it with a previous trusted payload from the same installer generation. The reporting installer requires a payload that supports both health and triage.
+For a persistent pilot, install it on a clean VM using the following command. A rerun with the same payload keeps the worker SID, credentials and ledger. To upgrade, run the installer with a newly published payload while the fixture is idle. To roll back, rerun it with a previous trusted payload from the same installer generation. This installer generation accepts only the single-file payload and refuses older framework-dependent payloads. The reporting installer requires a payload that supports both health and triage.
 
 ```powershell
 .\install\Install.ps1 -Payload .\out
