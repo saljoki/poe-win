@@ -63,7 +63,7 @@ try
     Do("ready", sha);
     File.WriteAllText(Path.Combine(dir, "PAUSE"), "");
     Refuses(() => Do("claim", build), "paused queue blocks new builds");
-    reports.Health();
+    reports.Health(new FakeNet(), null, (true, 90));
     using (var health = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir,"health.json"))))
         Check(health.RootElement.GetProperty("paused").GetBoolean(), "health still runs while paused");
     File.Delete(Path.Combine(dir, "PAUSE"));
@@ -162,6 +162,26 @@ try
     Sup("claim", build); Sup("tested", build, "poe/sup2", sha); Sup("published", build, "poe/sup2", sha, "22");
     Check(Sup("superseded").Supersedes == null, "superseded PR is cleared once closed");
     Check(Sup("review-failed").State == "review" && Sup("review-failed").State == "awaiting_human", "review failures stop at the limit");
+    var hdir = Directory.CreateTempSubdirectory().FullName;
+    var hsink = new OvernightChecks.TelegramSink();
+    var hnote = new Notifier(hdir, hsink, new("123456:" + new string('T', 35), "-1"));
+    var hreports = new OperatorReports(hdir); var net = new FakeNet();
+    hreports.Health(net, hnote, (true, 80));
+    using (var h = JsonDocument.Parse(File.ReadAllText(Path.Combine(hdir, "health.json"))))
+        Check(h.RootElement.GetProperty("net").GetProperty("github").GetBoolean() && h.RootElement.GetProperty("power").GetProperty("ac_online").GetBoolean() &&
+            h.RootElement.GetProperty("versions").GetProperty("codex").GetString() == "not configured" && hsink.Texts.Count == 0,
+            "health records network, power and versions without alerting when nothing changed");
+    net.Down.Add("api.github.com");
+    hreports.Health(net, hnote, (false, 40));
+    Check(hsink.Texts.Count == 1 && hsink.Texts[0].Contains("power lost") && hsink.Texts[0].Contains("40%"), "losing mains power alerts once");
+    hreports.Health(net, hnote, (false, 39));
+    Check(hsink.Texts.Count == 2 && hsink.Texts[1].Contains("failing twice in a row: github"), "a network target alerts after two failed checks");
+    hreports.Health(net, hnote, (false, 38));
+    Check(hsink.Texts.Count == 2, "a continuing outage does not repeat alerts");
+    net.Down.Clear();
+    hreports.Health(net, hnote, (true, 38));
+    Check(hsink.Texts.Count == 4 && hsink.Texts.Any(t => t.Contains("power restored")) && hsink.Texts.Any(t => t.Contains("recovered: github")), "recovery alerts once");
+    Directory.Delete(hdir, true);
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),
@@ -169,12 +189,12 @@ try
     const string nullEntry = "{\"fixture:specs/pilot.md\":null}";
     File.WriteAllText(queuePath, nullEntry);
     try { Do("ready", sha); throw new Exception("Accepted null queue entry"); } catch (InvalidDataException) { }
-    reports.Health();
+    reports.Health(new FakeNet(), null, (true, 90));
     Check(File.ReadAllText(queuePath) == nullEntry && File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"),
         "structural queue corruption is preserved and reported");
     File.WriteAllText(Path.Combine(dir,"queue.json"), "{torn");
     try { Do("ready",sha); throw new Exception("Replaced corrupt queue"); } catch (JsonException) { }
-    reports.Health();
+    reports.Health(new FakeNet(), null, (true, 90));
     Check(File.ReadAllText(Path.Combine(dir,"queue.json")) == "{torn" &&
         File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"), "corrupt queue is preserved and reported");
     Console.WriteLine("PASS exclusive supervisor lock");
@@ -201,4 +221,12 @@ static void Refuses(Action action, string message)
     try { action(); }
     catch (InvalidOperationException) { Console.WriteLine("PASS " + message); return; }
     throw new Exception(message);
+}
+
+sealed class FakeNet : HttpMessageHandler
+{
+    public readonly HashSet<string> Down = [];
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken cancel) =>
+        Down.Contains(req.RequestUri!.Host) ? throw new HttpRequestException("down")
+            : Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized));
 }

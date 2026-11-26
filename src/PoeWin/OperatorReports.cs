@@ -2,6 +2,14 @@ using System.Text.Json;
 
 namespace PoeWin;
 
+public sealed record HealthDisk(long FreeGb);
+public sealed record HealthPower(bool AcOnline, int? BatteryPct);
+public sealed record HealthLimits(string? ClaudeUntil, string? CodexUntil);
+public sealed record HealthAuth(string Claude, string Codex);
+public sealed record HealthVersions(string Claude, string Codex);
+public sealed record HealthReport(DateTimeOffset Updated, bool Paused, string? Issue, HealthDisk Disk, Dictionary<string,bool> Net,
+    Dictionary<string,int> NetFailures, HealthPower? Power, HealthLimits Limits, HealthAuth Auth, HealthVersions Versions);
+
 public sealed class OperatorReports(string state)
 {
     public bool SystemPaused => Present("PAUSE") || Present("hard-pause");
@@ -14,9 +22,13 @@ public sealed class OperatorReports(string state)
         catch (FileNotFoundException) { return false; }
     }
 
-    public void Health()
+    public static readonly (string Name, string Url)[] Targets =
+        [("github","https://api.github.com"),("anthropic","https://api.anthropic.com"),("openai","https://chatgpt.com"),("telegram","https://api.telegram.org")];
+
+    // Linux Poe §7.4. Health never takes the build lock and remains available during a pause.
+    // network: injectable for tests; power: null where the platform reports none.
+    public void Health(HttpMessageHandler? network = null, Notifier? notify = null, (bool Ac, int? Battery)? power = null)
     {
-        // Health never takes the build lock and remains available during a pause.
         string? issue = null;
         bool paused = true;
         try { paused = Paused; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { issue = "Pause state unreadable"; }
@@ -24,11 +36,90 @@ public sealed class OperatorReports(string state)
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidDataException)
         { issue = "Queue unreadable"; }
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(state))!);
-        var report = new { updated = DateTimeOffset.UtcNow, paused, issue,
-            disk = new { free_gb = drive.AvailableFreeSpace / 1073741824 },
-            auth = new { claude = ProviderStop.Blocked(state,"claude") ?? "unknown", codex = ProviderStop.Blocked(state,"codex") ?? "unknown" } };
-        RunStore.Atomic(Path.Combine(state, "health.json"), JsonSerializer.Serialize(report));
+        long freeGb = drive.AvailableFreeSpace / 1073741824;
+        var previous = Previous();
+        var net = Probe(network);
+        var failures = new Dictionary<string,int>();
+        foreach (var (name, ok) in net)
+            failures[name] = ok ? 0 : (previous?.NetFailures?.GetValueOrDefault(name) ?? 0) + 1;
+        power ??= OperatingSystem.IsWindows() ? WindowsPower() : null;
+        var report = new HealthReport(DateTimeOffset.UtcNow, paused, issue, new(freeGb), net, failures,
+            power == null ? null : new(power.Value.Ac, power.Value.Battery),
+            new(Until("claude"), Until("codex")),
+            new(ProviderStop.Blocked(state,"claude") ?? "ok", ProviderStop.Blocked(state,"codex") ?? "ok"),
+            new(Version("Reviewer"), Version("Author")));
+        // Alerts go out before the state write (Linux §6.1), and only on change.
+        notify ??= new Notifier(state);
+        foreach (string change in Changes(previous, report)) notify.Send(change);
+        RunStore.Atomic(Path.Combine(state, "health.json"), JsonSerializer.Serialize(report, HealthJson));
     }
+
+    public static IEnumerable<string> Changes(HealthReport? before, HealthReport now)
+    {
+        if (before?.Power is { } p && now.Power is { } q && p.AcOnline != q.AcOnline)
+            yield return q.AcOnline ? "Mains power restored." : "Mains power lost; running on battery" + (q.BatteryPct is int b ? $" ({b}%)." : ".");
+        foreach (var (name, n) in now.NetFailures)
+        {
+            if (n == 2) yield return $"Network check failing twice in a row: {name}.";
+            if (n == 0 && (before?.NetFailures?.GetValueOrDefault(name) ?? 0) >= 2) yield return $"Network check recovered: {name}.";
+        }
+        if (now.Disk.FreeGb < 10 && (before == null || before.Disk.FreeGb >= 10)) yield return $"Low disk space: {now.Disk.FreeGb} GB free.";
+        if (now.Issue != null && before?.Issue != now.Issue) yield return "Health issue: " + now.Issue + ".";
+    }
+
+    static readonly JsonSerializerOptions HealthJson = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+    HealthReport? Previous()
+    {
+        try { return JsonSerializer.Deserialize<HealthReport>(File.ReadAllText(Path.Combine(state, "health.json")), HealthJson); }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or NotSupportedException) { return null; }
+    }
+
+    // Any HTTP response counts as reachable, as on Linux.
+    static Dictionary<string,bool> Probe(HttpMessageHandler? network)
+    {
+        using var http = network == null ? new HttpClient() : new HttpClient(network, false);
+        http.Timeout = TimeSpan.FromSeconds(6);
+        var checks = Targets.Select(t => (t.Name, Task: Reachable(http, t.Url))).ToArray();
+        return checks.ToDictionary(c => c.Name, c => c.Task.GetAwaiter().GetResult());
+    }
+    static async Task<bool> Reachable(HttpClient http, string url)
+    {
+        try { using var r = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead); return true; }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { return false; }
+    }
+
+    string? Until(string provider)
+    {
+        var path = Path.Combine(state, "limit-" + provider);
+        if (!File.Exists(path)) return null;
+        var until = DateTimeOffset.Parse(File.ReadAllText(path), System.Globalization.CultureInfo.InvariantCulture);
+        return until > DateTimeOffset.UtcNow ? until.ToString("O") : null;
+    }
+
+    // Read from the installed binary's version resource; the CLI is never executed as SYSTEM.
+    string Version(string role)
+    {
+        try
+        {
+            string file = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!, "agent-" + role, "role.json");
+            if (!File.Exists(file)) return "not configured";
+            var exe = JsonDocument.Parse(File.ReadAllText(file)).RootElement.GetProperty("Executable").GetString();
+            if (exe == null || !File.Exists(exe)) return "missing";
+            var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe);
+            return info.ProductVersion ?? info.FileVersion ?? "unknown";
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or KeyNotFoundException) { return "unknown"; }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static (bool, int?)? WindowsPower()
+    {
+        if (!GetSystemPowerStatus(out var s) || s.ACLineStatus == 255) return null;
+        return (s.ACLineStatus == 1, s.BatteryLifePercent is 255 || (s.BatteryFlag & 128) != 0 ? null : s.BatteryLifePercent);
+    }
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct PowerStatus { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out PowerStatus status);
 
     public string Triage()
     {
