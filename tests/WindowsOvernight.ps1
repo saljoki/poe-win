@@ -21,7 +21,7 @@ try {
     [IO.Directory]::CreateDirectory($stub)|Out-Null
     Get-ChildItem -LiteralPath $StubPayload -File|Copy-Item -Destination $stub
     $exe=Join-Path $stub 'PoeWin.Tests.exe'
-    $target=@{Repository='sample/demo';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test')}
+    $target=@{Repository='sample/demo';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test');SetupExe=$exe;SetupArgs=@('--native-setup')}
     [IO.File]::WriteAllText("$state\drill-target.json",($target|ConvertTo-Json))
     & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json" -Author $credentials[0] -Reviewer $credentials[1] -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
     $script=@'

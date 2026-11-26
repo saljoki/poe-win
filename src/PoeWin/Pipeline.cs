@@ -5,7 +5,9 @@ using System.Text.RegularExpressions;
 
 namespace PoeWin;
 
-public sealed record Target(string Repository, string Base, string[] EditRoots, string TestExe, string[] TestArgs);
+// SetupExe/SetupArgs (optional) run before the test in the same snapshot, e.g. "npm ci" (Linux Poe SETUP_CMD).
+public sealed record Target(string Repository, string Base, string[] EditRoots, string TestExe, string[] TestArgs,
+    string? SetupExe = null, string[]? SetupArgs = null);
 public sealed record Source(string Mode, byte[] Bytes);
 public sealed record Snapshot(string Head, string Tree, Dictionary<string,Source> Files);
 public sealed record Edit(string Path, string? Content);

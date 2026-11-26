@@ -7,7 +7,8 @@ using System.Text.RegularExpressions;
 
 namespace PoeWin;
 
-public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,string OutputPipe);
+public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,string OutputPipe,
+    string? SetupExecutable=null,string[]? SetupArguments=null);
 
 [SupportedOSPlatform("windows")]
 public sealed class NativeJobs(string home,string workspace,string password,Target target) : IOvernightJobs
@@ -72,21 +73,59 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
     {
         string input=Path.Combine(home,"test-input",run.Id+".json");
         using var output=new TestOutput(File.ReadAllText(Path.Combine(home,"state","worker.sid")));
-        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,output.Name)));
+        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,output.Name,target.SetupExe,target.SetupArgs)));
         try
         {
             string version=File.ReadAllText(Path.Combine(home,"state","version"));
             if (!Regex.IsMatch(version,@"\A[A-Fa-f0-9]{64}\z")) throw new InvalidDataException("Invalid installed version");
             using var job=WindowsJob.Launch(password,Path.Combine(home,version,"PoeWin.exe"),workspace,run.Id,0);
             var watch=Stopwatch.StartNew();
+            // Setup gets its own 15-minute budget, as Linux gives SETUP_CMD its own timeout.
+            var budget=TimeSpan.FromMinutes(target.SetupExe==null ? 15 : 30);
             while (!job.Exited(250))
             {
-                if (watch.Elapsed>TimeSpan.FromMinutes(15) || new RunStore(Path.Combine(home,"state")).Cancelled(run.Id) ||
-                    new OperatorReports(Path.Combine(home,"state")).Paused) throw new OperationCanceledException("Test cancelled or timed out");
+                if (new RunStore(Path.Combine(home,"state")).Cancelled(run.Id) || new OperatorReports(Path.Combine(home,"state")).Paused)
+                    throw new OperationCanceledException("Test cancelled");
+                if (watch.Elapsed>budget) throw new RepositoryTestFailure($"Setup and tests exceeded {budget.TotalMinutes:0} minutes and were stopped");
             }
             if (job.ExitCode()!=0) throw new RepositoryTestFailure(output.Finish());
         }
         finally { File.Delete(input); }
+    }
+
+    // Both phases run as the restricted worker inside the materialized snapshot. Package
+    // caches are redirected into the scratch tree so nothing persists between runs.
+    static string Tail(string text,int max) => text.Length<=max ? text : "…"+text[^max..];
+    // 7. Scratch lives beside the snapshot, never inside it, so repository files cannot shadow or pre-seed it.
+    static (int Code,string Out,string Err) Execute(string executable,string[] arguments,string root,string scratch,string phase)
+    {
+        var start=new ProcessStartInfo(executable) { UseShellExecute=false,WorkingDirectory=root,RedirectStandardOutput=true,RedirectStandardError=true };
+        if (!Path.IsPathFullyQualified(start.FileName) || !File.Exists(start.FileName) ||
+            !string.Equals(Path.GetExtension(start.FileName),".exe",StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Expected an installed "+phase+" .exe");
+        foreach (string arg in arguments) start.ArgumentList.Add(arg);
+        foreach (string key in new[]{"DOTNET_CLI_HOME","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES","npm_config_cache","TEMP","TMP"})
+            start.Environment[key]=Directory.CreateDirectory(Path.Combine(scratch,key)).FullName;
+        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"]="1";
+        using var proc=Process.Start(start) ?? throw new IOException("Could not start "+phase);
+        var stdout=SubscriptionCli.ReadTail(proc.StandardOutput,CancellationToken.None);
+        var stderr=SubscriptionCli.ReadTail(proc.StandardError,CancellationToken.None);
+        proc.WaitForExit();
+        // A child retaining a pipe is also contained by the outer job timeout.
+        Task.WaitAll(stdout,stderr);
+        return (proc.ExitCode,stdout.Result,stderr.Result);
+    }
+
+    // 6. Cleanup must not turn a result into a crash: clear read-only attributes and log leftovers.
+    static void Remove(string dir)
+    {
+        try
+        {
+            foreach (var file in new DirectoryInfo(dir).EnumerateFiles("*",SearchOption.AllDirectories)) file.Attributes=FileAttributes.Normal;
+            Directory.Delete(dir,true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { Console.Error.WriteLine("Test scratch cleanup incomplete: "+ex.GetType().Name); }
     }
 
     public static int RunTests(string home,string id)
@@ -100,6 +139,7 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
         channel.Connect(5000);
         using var writer=new StreamWriter(channel,new UTF8Encoding(false));
         string root=Directory.CreateTempSubdirectory("PoeWin-test-").FullName;
+        string scratch=Directory.CreateTempSubdirectory("PoeWin-scratch-").FullName;
         try
         {
             foreach (var (path,src) in bundle.Files)
@@ -109,21 +149,21 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
                 using var file=new FileStream(dest,FileMode.CreateNew,FileAccess.Write,FileShare.None);
                 file.Write(src.Bytes);
             }
-            var start=new ProcessStartInfo(bundle.Executable) { UseShellExecute=false,WorkingDirectory=root,RedirectStandardOutput=true,RedirectStandardError=true };
-            if (!Path.IsPathFullyQualified(start.FileName) || !File.Exists(start.FileName)) throw new InvalidDataException("Expected installed test executable");
-            foreach (string arg in bundle.Arguments) start.ArgumentList.Add(arg);
-            foreach (string key in new[]{"DOTNET_CLI_HOME","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES"})
-                start.Environment[key]=Path.Combine(root,".poe-test",key);
-            start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"]="1";
-            using var proc=Process.Start(start) ?? throw new IOException("Could not start test");
-            var stdout=SubscriptionCli.ReadTail(proc.StandardOutput,CancellationToken.None);
-            var stderr=SubscriptionCli.ReadTail(proc.StandardError,CancellationToken.None);
-            proc.WaitForExit();
-            // A child retaining a pipe is also contained by the outer job timeout.
-            Task.WaitAll(stdout,stderr);
-            writer.WriteLine(stdout.Result); writer.Write(stderr.Result); writer.Flush();
-            return proc.ExitCode;
+            if (bundle.SetupExecutable!=null)
+            {
+                var (setupCode,setupOut,setupErr)=Execute(bundle.SetupExecutable,bundle.SetupArguments ?? [],root,scratch,"setup");
+                if (setupCode!=0)
+                {
+                    // The coordinator keeps only a 4 KB tail, so bound each stream and repeat the marker last.
+                    string marker=$"Setup failed with exit code {setupCode}; the tests did not run.";
+                    writer.WriteLine(marker); writer.WriteLine(Tail(setupOut,1700)); writer.WriteLine(Tail(setupErr,1700)); writer.Write(marker); writer.Flush();
+                    return setupCode;
+                }
+            }
+            var (code,stdout,stderr)=Execute(bundle.Executable,bundle.Arguments,root,scratch,"test");
+            writer.WriteLine(stdout); writer.Write(stderr); writer.Flush();
+            return code;
         }
-        finally { Directory.Delete(root,true); }
+        finally { Remove(root); Remove(scratch); }
     }
 }
