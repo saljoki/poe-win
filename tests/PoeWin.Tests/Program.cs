@@ -109,7 +109,7 @@ try
     var replaced = Plan("ready", new string('2', 40), "plan");
     Check(!replaced.PlanApproved && replaced.PlanSha == null && replaced.State == "ready", "spec change resets plan approval");
     for (int n = 1; n <= QueueStore.MaxPlanFailures; n++) Plan("plan-failed");
-    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "failed planning stops at attempt limit");
+    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "failed planning stops at the plan-failure limit");
     Plan("ready", new string('3', 40), "plan");
     for (int n = 1; n <= QueueStore.MaxAttempts + 1; n++) { Plan("planned", new string((char)('a' + n), 64)); Plan("reject-plan", new string((char)('a' + n), 64)); }
     Check(queue.Read()["fixture:specs/planned.md"] is { State: "ready", Attempts: 0, PlanFailures: 0 }, "requesting plan changes never fails the entry or spends build attempts");
@@ -169,6 +169,18 @@ try
     Check(Sup("review-failed").State == "review" && Sup("review-failed").State == "awaiting_human", "review failures stop at the limit");
     Sup("revise"); Sup("claim", build); Sup("tested", build, "poe/sup4", sha);
     Check(Sup("published", build, "poe/sup4", sha, "24").ReviewFailures == 0, "a new revision resets review failures");
+    string mdir = Directory.CreateTempSubdirectory().FullName, mfile = Path.Combine(mdir, "m");
+    string? Note(byte[] bytes) { File.WriteAllBytes(mfile, bytes); return Pipeline.MarkerNote(mfile); }
+    Check(Note(ProjectFiles.Utf8.GetBytes("  Split it.\r\nThen test. ")) == "Split it.\nThen test." && Note([]) == null &&
+        Note(new byte[OperatorConsole.MaxNoteBytes + 1]) == null && Note([0xC3, 0x28]) == null &&
+        Note(ProjectFiles.Utf8.GetBytes("a\u202Eb")) == null && Pipeline.MarkerNote(Path.Combine(mdir, "absent")) == null,
+        "marker notes are bounded, valid UTF-8 and visible text only");
+    Check(OperatorConsole.ValidNote(new string('n', 4000)) && !OperatorConsole.ValidNote(new string('n', 4001)) &&
+        !OperatorConsole.ValidNote("a\ud800b") && OperatorConsole.ValidNote("ok 🙂") && !OperatorConsole.ValidNote("   "), "note length and encoding limits");
+    Directory.Delete(mdir, true);
+    Plan("ready", new string('8', 40), "plan");
+    for (int n = 1; n <= QueueStore.MaxPlanRevisions; n++) { Plan("planned", new string((char)('a' + n % 6), 64)); Plan("reject-plan", new string((char)('a' + n % 6), 64)); }
+    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "change requests stop at a high backstop");
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),

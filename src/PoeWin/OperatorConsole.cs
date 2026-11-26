@@ -151,10 +151,19 @@ public static class OperatorConsole
             if (doc.RootElement.ValueKind!=JsonValueKind.Object || !doc.RootElement.TryGetProperty("note",out var n) || n.ValueKind!=JsonValueKind.String) return null;
             return ValidNote(n.GetString()) ? n.GetString() : null;
         }
-        catch (Exception ex) when (ex is JsonException or IOException or Microsoft.AspNetCore.Http.BadHttpRequestException) { return null; }
+        catch (Exception ex) when (ex is JsonException or IOException or InvalidOperationException or Microsoft.AspNetCore.Http.BadHttpRequestException) { return null; }
     }
     public static bool ValidNote(string? note) =>
-        note!=null && note.Trim().Length is > 0 and <= MaxNote && Pipeline.PlanTextSafe(note.Replace("\r\n","\n"));
+        note!=null && note.Trim().Length is > 0 and <= MaxNote && WellFormed(note) && Pipeline.PlanTextSafe(note.Replace("\r\n","\n"));
+    static bool WellFormed(string s)
+    {
+        for (int i=0;i<s.Length;i++)
+        {
+            if (char.IsHighSurrogate(s[i]) && i+1<s.Length && char.IsLowSurrogate(s[i+1])) { i++; continue; }
+            if (char.IsSurrogate(s[i])) return false;
+        }
+        return true;
+    }
     public static bool ValidPlan(string? id) => id!=null && Regex.IsMatch(id,@"\A[0-9a-f]{64}\z");
     public static bool ValidRun(string? id) => id!=null && Regex.IsMatch(id,@"\A(?:build|review|plan)-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-z0-9]{4}\z");
     public static void Control(string home,string path,string? run=null,string? note=null)
@@ -169,9 +178,11 @@ public static class OperatorConsole
                 using (File.Open(Path.Combine(controls,"cancel-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)) { } break;
             case "/approve-plan" when ValidPlan(run):
                 using (File.Open(Path.Combine(controls,"approve-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read|FileShare.Delete)) { } break;
-            case "/reject-plan" when ValidPlan(run) && (note==null || ValidNote(note)):
-                using (var marker=File.Open(Path.Combine(controls,"reject-plan-"+run),FileMode.Create,FileAccess.Write,FileShare.Read|FileShare.Delete))
-                    marker.Write(ProjectFiles.Utf8.GetBytes(note ?? "")); break;
+            case "/reject-plan" when ValidPlan(run) && ValidNote(note):
+                // Written whole, then renamed, so the coordinator never sees a marker without its note.
+                string temp=Path.Combine(controls,".tmp-"+Guid.NewGuid().ToString("N"));
+                File.WriteAllBytes(temp,ProjectFiles.Utf8.GetBytes(note!));
+                File.Move(temp,Path.Combine(controls,"reject-plan-"+run),true); break;
             default: throw new InvalidDataException("Unknown operator control or invalid run ID");
         }
     }
