@@ -47,6 +47,10 @@ $targetText = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $TargetFile).Pro
 $target = $targetText | ConvertFrom-Json
 if ($target.Repository -notmatch '^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+$' -or
     -not [IO.Path]::IsPathRooted($target.TestExe) -or -not [IO.File]::Exists($target.TestExe)) { throw 'Invalid target or test executable' }
+$setup = $target.PSObject.Properties['SetupExe']
+if ($setup -and $null -ne $setup.Value -and (-not [IO.Path]::IsPathRooted($setup.Value) -or -not [IO.File]::Exists($setup.Value))) {
+    throw 'SetupExe must be an absolute path to an installed executable'
+}
 $guard = [IO.File]::Open("$state\supervisor.lock",'OpenOrCreate','ReadWrite','None')
 try {
     . (Join-Path $PSScriptRoot RoleIdentity.ps1)

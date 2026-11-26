@@ -7,7 +7,8 @@ using System.Text.RegularExpressions;
 
 namespace PoeWin;
 
-public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,string OutputPipe);
+public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,string OutputPipe,
+    string? SetupExecutable=null,string[]? SetupArguments=null);
 
 [SupportedOSPlatform("windows")]
 public sealed class NativeJobs(string home,string workspace,string password,Target target) : IOvernightJobs
@@ -72,7 +73,7 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
     {
         string input=Path.Combine(home,"test-input",run.Id+".json");
         using var output=new TestOutput(File.ReadAllText(Path.Combine(home,"state","worker.sid")));
-        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,output.Name)));
+        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,output.Name,target.SetupExe,target.SetupArgs)));
         try
         {
             string version=File.ReadAllText(Path.Combine(home,"state","version"));
@@ -87,6 +88,25 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
             if (job.ExitCode()!=0) throw new RepositoryTestFailure(output.Finish());
         }
         finally { File.Delete(input); }
+    }
+
+    // Both phases run as the restricted worker inside the materialized snapshot. Package
+    // caches are redirected into the scratch tree so nothing persists between runs.
+    static (int Code,string Out,string Err) Execute(string executable,string[] arguments,string root,string phase)
+    {
+        var start=new ProcessStartInfo(executable) { UseShellExecute=false,WorkingDirectory=root,RedirectStandardOutput=true,RedirectStandardError=true };
+        if (!Path.IsPathFullyQualified(start.FileName) || !File.Exists(start.FileName)) throw new InvalidDataException("Expected installed "+phase+" executable");
+        foreach (string arg in arguments) start.ArgumentList.Add(arg);
+        foreach (string key in new[]{"DOTNET_CLI_HOME","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES","npm_config_cache","TEMP","TMP"})
+            start.Environment[key]=Directory.CreateDirectory(Path.Combine(root,".poe-test",key)).FullName;
+        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"]="1";
+        using var proc=Process.Start(start) ?? throw new IOException("Could not start "+phase);
+        var stdout=SubscriptionCli.ReadTail(proc.StandardOutput,CancellationToken.None);
+        var stderr=SubscriptionCli.ReadTail(proc.StandardError,CancellationToken.None);
+        proc.WaitForExit();
+        // A child retaining a pipe is also contained by the outer job timeout.
+        Task.WaitAll(stdout,stderr);
+        return (proc.ExitCode,stdout.Result,stderr.Result);
     }
 
     public static int RunTests(string home,string id)
@@ -109,20 +129,18 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
                 using var file=new FileStream(dest,FileMode.CreateNew,FileAccess.Write,FileShare.None);
                 file.Write(src.Bytes);
             }
-            var start=new ProcessStartInfo(bundle.Executable) { UseShellExecute=false,WorkingDirectory=root,RedirectStandardOutput=true,RedirectStandardError=true };
-            if (!Path.IsPathFullyQualified(start.FileName) || !File.Exists(start.FileName)) throw new InvalidDataException("Expected installed test executable");
-            foreach (string arg in bundle.Arguments) start.ArgumentList.Add(arg);
-            foreach (string key in new[]{"DOTNET_CLI_HOME","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES"})
-                start.Environment[key]=Path.Combine(root,".poe-test",key);
-            start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"]="1";
-            using var proc=Process.Start(start) ?? throw new IOException("Could not start test");
-            var stdout=SubscriptionCli.ReadTail(proc.StandardOutput,CancellationToken.None);
-            var stderr=SubscriptionCli.ReadTail(proc.StandardError,CancellationToken.None);
-            proc.WaitForExit();
-            // A child retaining a pipe is also contained by the outer job timeout.
-            Task.WaitAll(stdout,stderr);
-            writer.WriteLine(stdout.Result); writer.Write(stderr.Result); writer.Flush();
-            return proc.ExitCode;
+            if (bundle.SetupExecutable!=null)
+            {
+                var (setupCode,setupOut,setupErr)=Execute(bundle.SetupExecutable,bundle.SetupArguments ?? [],root,"setup");
+                if (setupCode!=0)
+                {
+                    writer.WriteLine($"Setup failed with exit code {setupCode}"); writer.WriteLine(setupOut); writer.Write(setupErr); writer.Flush();
+                    return setupCode;
+                }
+            }
+            var (code,stdout,stderr)=Execute(bundle.Executable,bundle.Arguments,root,"test");
+            writer.WriteLine(stdout); writer.Write(stderr); writer.Flush();
+            return code;
         }
         finally { Directory.Delete(root,true); }
     }

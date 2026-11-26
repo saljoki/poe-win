@@ -2,8 +2,10 @@ using System.Text.Json;
 using PoeWin;
 
 if (args is ["--native-overnight"] && OperatingSystem.IsWindows()) { OvernightChecks.NativeScheduledDrill(); return; }
+if (args is ["--native-setup"] && OperatingSystem.IsWindows()) { File.WriteAllText("setup-ran","ok"); return; }
 if (args is ["--native-test"] && OperatingSystem.IsWindows())
 {
+    if (!File.Exists("setup-ran")) throw new Exception("Setup did not run in the test snapshot");
     OvernightChecks.DeniedCredential();
     if (File.ReadAllText(Path.Combine("src","result.txt"))!="new") throw new Exception("Wrong materialized test snapshot");
     File.WriteAllText("test-workspace-write","ok"); return;
@@ -121,6 +123,10 @@ try
     RefusesCredential(() => SecretScan.Check(parent, [new("src/new.txt", "secret " + skAnt)]), "new credential-like content refused");
     RefusesCredential(() => SecretScan.Check(parent, [new("src/" + ghp + ".txt", "x")]), "credential-like path name refused");
     Check(!SecretScan.Redact("verdict: " + ghp).Contains(ghp), "review text credentials are redacted");
+    var opts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true, RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true };
+    var plain = JsonSerializer.Deserialize<Target>("{\"Repository\":\"a/b\",\"Base\":\"main\",\"EditRoots\":[\"src\"],\"TestExe\":\"C:\\\\t.exe\",\"TestArgs\":[]}", opts)!;
+    var setup = JsonSerializer.Deserialize<Target>("{\"Repository\":\"a/b\",\"Base\":\"main\",\"EditRoots\":[\"src\"],\"TestExe\":\"C:\\\\t.exe\",\"TestArgs\":[],\"SetupExe\":\"C:\\\\n.exe\",\"SetupArgs\":[\"ci\"]}", opts)!;
+    Check(plain.SetupExe == null && setup.SetupExe == "C:\\n.exe" && setup.SetupArgs is ["ci"], "target setup step is optional and parsed");
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),
