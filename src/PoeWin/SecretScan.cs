@@ -18,20 +18,29 @@ public static class SecretScan
         "|" + BSk + @"sk-[A-Za-z0-9_-]{20,}" +
         @"|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----" +
         @"|\\?""(?:access_token|refresh_token|id_token)\\?""\s*:\s*\\?""[^""\\]{20,}",
-        RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+        RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(2));
 
-    // A regex timeout counts as a match: a scan that cannot finish never passes.
-    public static bool Matches(string text)
-    {
-        try { return Pattern.IsMatch(text); }
-        catch (RegexMatchTimeoutException) { return true; }
-    }
+    public enum Result { Clean, Match, Unfinished }
 
-    public static string Redact(string text)
+    // Scanned line by line, like Linux grep, so a match never spans lines.
+    public static Result Scan(string text)
     {
-        try { return Pattern.Replace(text, "[redacted credential-like text]"); }
-        catch (RegexMatchTimeoutException) { return "[review text withheld: credential scan did not finish]"; }
+        try
+        {
+            foreach (string line in Lines(text))
+                if (Pattern.IsMatch(line)) return Result.Match;
+            return Result.Clean;
+        }
+        catch (RegexMatchTimeoutException) { return Result.Unfinished; }
     }
+    // A scan that cannot finish never passes.
+    public static bool Matches(string text) => Scan(text) != Result.Clean;
+
+    // Linux refuses a whole comment on any match: redacting only the matched span would
+    // still publish, for example, the body of a private key after its header.
+    public static string Withhold(string reviewText, string verdict) => Matches(reviewText)
+        ? "Review text withheld because it contained credential-like text. Verdict: " + verdict + "."
+        : reviewText;
 
     // Scans only what an edit adds: whole new files, and lines that a changed file did not
     // already contain. Refusals name the file, never the match, and withhold a path whose own
@@ -45,7 +54,11 @@ public static class SecretScan
             var existing = parent.Files.TryGetValue(edit.Path, out var old)
                 ? new HashSet<string>(NativeLines(old), StringComparer.Ordinal) : [];
             string added = string.Join("\n", Lines(edit.Content).Where(line => !existing.Contains(line)));
-            if (Matches(added)) throw new CredentialRefused("Edit refused: " + edit.Path + " adds credential-like content");
+            switch (Scan(added))
+            {
+                case Result.Match: throw new CredentialRefused("Edit refused: " + edit.Path + " adds credential-like content");
+                case Result.Unfinished: throw new CredentialRefused("Edit refused: the credential scan of " + edit.Path + " did not finish; split very long lines");
+            }
         }
     }
 

@@ -122,7 +122,14 @@ try
     SecretScan.Check(parent, [new("src/old.txt", "keep " + ghp + "\nline\nnew line")]);
     RefusesCredential(() => SecretScan.Check(parent, [new("src/new.txt", "secret " + skAnt)]), "new credential-like content refused");
     RefusesCredential(() => SecretScan.Check(parent, [new("src/" + ghp + ".txt", "x")]), "credential-like path name refused");
-    Check(!SecretScan.Redact("verdict: " + ghp).Contains(ghp), "review text credentials are redacted");
+    string pemReview = "found key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow" + new string('Q', 60) + "\n-----END RSA PRIVATE KEY-----";
+    Check(!SecretScan.Withhold(pemReview, "block").Contains("MIIEow") && SecretScan.Withhold("fine", "approve") == "fine" &&
+        SecretScan.Withhold(new string('r', 4090) + " " + ghp, "changes").Length < 200, "credential-like review text is withheld whole");
+    Check(SecretScan.Matches("github_pat_" + new string('f', 22)) && SecretScan.Matches("\\x3d" + ghp) &&
+        SecretScan.Matches("-----BEGIN PGP PRIVATE KEY BLOCK-----") && SecretScan.Matches("{\\\"id_token\\\": \\\"" + new string('g', 24)) &&
+        SecretScan.Matches("a\r\nb " + ghp), "PAT, hex escape, PGP, escaped JSON and CRLF variants match");
+    Check(!SecretScan.Matches("\"id_token\":\n\"" + new string('h', 24) + "\""), "a match never spans lines");
+    Check(SecretScan.Scan(new string('x', 3 * 1024 * 1024)) == SecretScan.Result.Clean, "a large benign file finishes scanning");
     var opts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true, RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true };
     var plain = JsonSerializer.Deserialize<Target>("{\"Repository\":\"a/b\",\"Base\":\"main\",\"EditRoots\":[\"src\"],\"TestExe\":\"C:\\\\t.exe\",\"TestArgs\":[]}", opts)!;
     var setup = JsonSerializer.Deserialize<Target>("{\"Repository\":\"a/b\",\"Base\":\"main\",\"EditRoots\":[\"src\"],\"TestExe\":\"C:\\\\t.exe\",\"TestArgs\":[],\"SetupExe\":\"C:\\\\n.exe\",\"SetupArgs\":[\"ci\"]}", opts)!;
