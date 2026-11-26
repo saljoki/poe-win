@@ -134,6 +134,11 @@ static class OvernightChecks
         string first=Entry().PlanSha!;
         Check(File.ReadAllText(Path.Combine(home,"operator-view","overview.json")).Contains(first) &&
             File.ReadAllText(Path.Combine(home,"operator-view","overview.json")).Contains("Plan v1"),"dashboard snapshot shows the pending plan");
+        using (var view=JsonDocument.Parse(File.ReadAllText(Path.Combine(home,"operator-view","overview.json"))))
+            Check(view.RootElement.GetProperty("scorecard").GetArrayLength()==14 &&
+                view.RootElement.GetProperty("scorecard")[13].GetProperty("plans").GetInt32()==1 &&
+                view.RootElement.GetProperty("runs")[0].GetProperty("job").GetString()=="plan" &&
+                view.RootElement.GetProperty("queue")[0].GetProperty("attempts").GetInt32()==0,"dashboard snapshot carries runs, queue details and a 14-day scorecard");
         File.WriteAllText(Path.Combine(controls,"approve-plan-"+new string('e',64)),"");
         pipeline.Tick();
         Check(Entry().State=="awaiting_plan" && !Entry().PlanApproved && !Directory.EnumerateFiles(controls,"*-plan-*").Any(),

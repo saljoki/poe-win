@@ -42,6 +42,9 @@ static class ConsoleChecks
         if (OperatorConsole.Authorized(server,server.GetCertHashString(HashAlgorithmName.SHA256))) throw new Exception("Accepted server-only cert");
         Console.WriteLine("PASS expired and wrong-EKU certificate rejection");
         Check(Request("/overview"),200,"authorized dashboard snapshot");
+        var css=Request("/console.css");Check(css,200,"dashboard stylesheet is served");
+        if (!css.Response.Headers.ContentSecurityPolicy.ToString().Contains("style-src 'self'") || css.Response.Headers["Referrer-Policy"]!="no-referrer")
+            throw new Exception("Missing CSP style-src or Referrer-Policy");
         Check(Request("/pause","POST"),403,"cross-origin or headerless control refused");
         DefaultHttpContext Post(string route)
         {
