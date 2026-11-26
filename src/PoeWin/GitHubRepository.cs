@@ -92,6 +92,7 @@ public sealed class GitHubRepository : IRepository
     public string Stage(Snapshot parent, Edit[] edits, string spec)
     {
         ProjectFiles.Apply(parent,edits,target);
+        SecretScan.Check(parent,edits); // the publication boundary re-checks what Build already scanned
         var entries = new List<object>();
         foreach (var edit in edits)
         {

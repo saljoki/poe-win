@@ -361,7 +361,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             var intent=File.Exists(draft)?JsonSerializer.Deserialize<ReviewIntent>(File.ReadAllText(draft)):null;
             Assessment assessment=intent?.Head==pr.Head ? intent.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
             // The verdict text is published; credential-like text never leaves the box.
-            assessment=assessment with { Reason=SecretScan.Redact(assessment.Reason) };
+            assessment=assessment with { Reason=SecretScan.Withhold(assessment.Reason,assessment.Verdict) };
             if (assessment.Verdict is not ("approve" or "changes" or "block") || assessment.Reason.Length is 0 or > 4096)
                 throw new InvalidDataException("Invalid independent review");
             void Verify()
