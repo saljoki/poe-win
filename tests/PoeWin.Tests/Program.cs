@@ -149,6 +149,11 @@ try
     sink.Fail = true;
     Check(!new Notifier(dir, sink, good).Send("t"), "a failed alert never throws");
     Check(!new Notifier(dir).Send("t"), "no configuration means no alert");
+    var saved = Console.Error; var err = new StringWriter(); Console.SetError(err);
+    try { new Notifier(dir, sink, good).Send("t"); } finally { Console.SetError(saved); }
+    Check(err.ToString().Length > 0 && !err.ToString().Contains(good.Token) && !good.ToString().Contains(good.Token), "a failed alert never logs or prints the token");
+    var fromPowerShell = JsonSerializer.Deserialize<TelegramConfig>("{\"Chat\":\"-1001\",\"Token\":\"" + good.Token + "\"}")!;
+    Check(fromPowerShell == good with { Chat = "-1001" }, "the installer's JSON shape round-trips");
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),

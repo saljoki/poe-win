@@ -258,8 +258,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         }
         catch (ProviderStop stop)
         {
+            Alert(stop); // alerts first, so a failed state write cannot suppress them
             stop.Record(state);
-            Alert(stop);
             runs.Finish(run,stop.Status,stop.Message);
             throw;
         }
@@ -347,17 +347,17 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         }
         catch (ProviderStop stop)
         {
+            Alert(stop); // alerts first, so a failed state write cannot suppress them
             stop.Record(state);
-            Alert(stop);
             Act(e,"recover",run.Id);
             runs.Finish(run,stop.Status,stop.Message);
             throw;
         }
-        catch
+        catch (Exception ex)
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
             if (current.State == "building" && current.RunId == run.Id && current.PublishIntent == null)
-                if (Act(current,reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id).State=="failed")
+                if (Act(current,reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id).State=="failed" && ex is not CredentialRefused)
                     notify.Send("Build failed "+QueueStore.MaxAttempts+" times: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Build stopped; inspect supervisor diagnostics");
             throw;
@@ -392,14 +392,14 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             RunStore.Atomic(FeedbackPath(e),assessment.Reason);
             var reviewed = Act(e,"verdict",pr.Head,assessment.Verdict);
             if (reviewed.State=="awaiting_human")
-                notify.Send($"Review {assessment.Verdict}: {Name(e)} {e.Pr?.Url}"+(assessment.Verdict=="block" ? ". Blocked: needs you." : ". Ready for you."));
+                notify.Send($"Review {assessment.Verdict}: {Name(e)} {e.Pr?.Url}"+(assessment.Verdict switch { "block" => ". Blocked: needs you.", "changes" => ". Changes requested and the auto-revise limit is reached: needs you.", _ => ". Ready for you." }));
             File.Delete(draft);
             runs.Finish(run with { Verdict=assessment.Verdict },"ok",assessment.Reason);
         }
         catch (ProviderStop stop)
         {
+            Alert(stop); // alerts first, so a failed state write cannot suppress them
             stop.Record(state);
-            Alert(stop);
             runs.Finish(run,stop.Status,stop.Message);
             throw;
         }

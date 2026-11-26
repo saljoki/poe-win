@@ -1,11 +1,15 @@
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace PoeWin;
 
-public sealed record TelegramConfig(string Token, string Chat);
+public sealed record TelegramConfig(string Token, string Chat)
+{
+    public override string ToString() => "TelegramConfig { Chat = " + Chat + " }"; // never print the token
+}
 
 // Best-effort Telegram alerts (Linux Poe §7.3/§7.4). The bot token is machine-DPAPI
 // protected in the SYSTEM-only state directory. A send never throws: an alert that fails
@@ -29,9 +33,35 @@ public sealed class Notifier
         if (fixedConfig != null) return fixedConfig;
         string path = Path.Combine(state, "telegram.dpapi");
         if (!OperatingSystem.IsWindows() || !File.Exists(path)) return null;
-        byte[] plain = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.LocalMachine);
-        try { return JsonSerializer.Deserialize<TelegramConfig>(plain); }
+        byte[] plain = Unprotect(File.ReadAllBytes(path));
+        try { return JsonSerializer.Deserialize<TelegramConfig>(plain) ?? throw new InvalidDataException("Empty Telegram configuration"); }
         finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    // DPAPI through crypt32 directly, so the payload needs no extra assembly.
+    [StructLayout(LayoutKind.Sequential)] struct Blob { public int Size; public IntPtr Data; }
+    [DllImport("crypt32.dll", SetLastError = true)]
+    static extern bool CryptUnprotectData(ref Blob input, IntPtr description, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out Blob output);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    static byte[] Unprotect(byte[] cipher)
+    {
+        var handle = GCHandle.Alloc(cipher, GCHandleType.Pinned);
+        try
+        {
+            var input = new Blob { Size = cipher.Length, Data = handle.AddrOfPinnedObject() };
+            const int UiForbidden = 0x1;
+            if (!CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, UiForbidden, out var output))
+                throw new CryptographicException(Marshal.GetLastWin32Error());
+            try
+            {
+                var plain = new byte[output.Size];
+                Marshal.Copy(output.Data, plain, 0, output.Size);
+                unsafe { new Span<byte>((void*)output.Data, output.Size).Clear(); }
+                return plain;
+            }
+            finally { LocalFree(output.Data); }
+        }
+        finally { handle.Free(); }
     }
 
     public bool Send(string text)
@@ -43,9 +73,9 @@ public sealed class Notifier
             if (!Valid(config)) throw new InvalidDataException("Invalid Telegram configuration");
             if (text.Length > MaxText) text = text[..MaxText] + "…";
             using var http = handler == null ? new HttpClient() : new HttpClient(handler, false);
-            http.Timeout = TimeSpan.FromSeconds(15);
+            http.Timeout = TimeSpan.FromSeconds(8);
             using var response = http.PostAsJsonAsync($"https://api.telegram.org/bot{config.Token}/sendMessage",
-                new { chat_id = config.Chat, text = "Poe (Windows): " + text, disable_web_page_preview = true }).GetAwaiter().GetResult();
+                new { chat_id = config.Chat, text = "Poe (Windows): " + text, link_preview_options = new { is_disabled = true } }).GetAwaiter().GetResult();
             if (!response.IsSuccessStatusCode) throw new HttpRequestException("Telegram returned " + (int)response.StatusCode);
             return true;
         }
