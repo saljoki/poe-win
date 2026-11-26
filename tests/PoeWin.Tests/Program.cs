@@ -149,6 +149,11 @@ try
     sink.Fail = true;
     Check(!new Notifier(dir, sink, good).Send("t"), "a failed alert never throws");
     Check(!new Notifier(dir).Send("t"), "no configuration means no alert");
+    var saved = Console.Error; var err = new StringWriter(); Console.SetError(err);
+    try { new Notifier(dir, sink, good).Send("t"); } finally { Console.SetError(saved); }
+    Check(err.ToString().Length > 0 && !err.ToString().Contains(good.Token) && !good.ToString().Contains(good.Token), "a failed alert never logs or prints the token");
+    var fromPowerShell = JsonSerializer.Deserialize<TelegramConfig>("{\"Chat\":\"-1001\",\"Token\":\"" + good.Token + "\"}")!;
+    Check(fromPowerShell == good with { Chat = "-1001" }, "the installer's JSON shape round-trips");
     var diffParent = new Snapshot(new string('0', 40), new string('1', 40), new() { ["src/a.txt"] = new("100644", ProjectFiles.Utf8.GetBytes("a\nb\nc\n")) });
     Check(DiffStat.Of(diffParent, [new("src/a.txt", "a\nB\nc\nd\n"), new("src/new.txt", "x\ny")]) == new DiffStat(2, 4, 1), "diff stat counts inserted and deleted lines");
     QueueEntry Sup(params string[] action) => queue.Apply("saljoki/fixture", "specs/sup.md", action);
