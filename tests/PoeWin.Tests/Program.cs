@@ -98,6 +98,16 @@ try
     Check(!replaced.PlanApproved && replaced.PlanSha == null && replaced.State == "ready", "spec change resets plan approval");
     for (int n = 1; n <= QueueStore.MaxAttempts; n++) Plan("plan-failed");
     Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "failed planning stops at attempt limit");
+    Plan("ready", new string('3', 40), "plan");
+    for (int n = 1; n <= QueueStore.MaxAttempts; n++) { Plan("planned", new string((char)('a' + n), 64)); Plan("reject-plan", new string((char)('a' + n), 64)); }
+    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "rejected plans stop at attempt limit");
+    Check(ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: Approve\n---\n") == null &&
+        ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: yes\n---\n") == null &&
+        ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: approve\n---\n") is (3, true), "unknown poe-plan value keeps the spec out of the queue");
+    Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
+        !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
+        !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),
+        "plans with hidden, bidi or control characters are refused");
     const string nullEntry = "{\"fixture:specs/pilot.md\":null}";
     File.WriteAllText(queuePath, nullEntry);
     try { Do("ready", sha); throw new Exception("Accepted null queue entry"); } catch (InvalidDataException) { }

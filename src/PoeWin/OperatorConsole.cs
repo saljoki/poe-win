@@ -149,9 +149,9 @@ public static class OperatorConsole
             case "/cancel" when ValidRun(run):
                 using (File.Open(Path.Combine(controls,"cancel-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)) { } break;
             case "/approve-plan" when ValidPlan(run):
-                using (File.Open(Path.Combine(controls,"approve-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)) { } break;
+                using (File.Open(Path.Combine(controls,"approve-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read|FileShare.Delete)) { } break;
             case "/reject-plan" when ValidPlan(run):
-                using (File.Open(Path.Combine(controls,"reject-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)) { } break;
+                using (File.Open(Path.Combine(controls,"reject-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read|FileShare.Delete)) { } break;
             default: throw new InvalidDataException("Unknown operator control or invalid run ID");
         }
     }

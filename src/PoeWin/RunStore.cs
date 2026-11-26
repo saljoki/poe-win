@@ -114,7 +114,7 @@ public sealed class RunStore(string state)
                     run.Agent, run.Mode, run.Started, run.Ended,
                     duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
                     run.Status, run.Branch, run.Pr,
-                    tests = run.Job == "review" ? "none" : run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = (object?)null, run.Verdict,
+                    tests = run.Job is "review" or "plan" ? "none" : run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = (object?)null, run.Verdict,
                     run.Summary, log_dir = run.Id
                 };
                 output.Write(JsonSerializer.SerializeToUtf8Bytes(record, Json));

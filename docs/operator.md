@@ -11,7 +11,7 @@ Install the x64 ASP.NET Core 10 runtime on the box (the .NET 10 SDK includes it)
   -DnsName poe.example.ts.net -ServerCertificate $serverSha256 -OperatorCertificate $clientSha256
 ```
 
-Open the HTTPS address printed by the installer and select the client certificate. The console exports the current run, queue and recent ledger summaries. It can set or clear its own pause, cancel the displayed run, and approve or reject a displayed plan. A plan decision names the plan digest shown on the page, so it cannot approve a plan the operator has not seen. The operator has no read access to the publisher credential or raw state. A dashboard resume leaves an administrator pause in effect. Stop the console task to rotate certificates, then rerun the installer with the replacement pins. On an ACL change, stop the task and archive its existing control markers before reconfiguration.
+Open the HTTPS address printed by the installer and select the client certificate. The console exports the current run, queue and recent ledger summaries. It can set or clear its own pause, cancel the displayed run, and approve or reject a displayed plan. A plan decision names a plan digest that Poe exported to the operator, so it can only approve plan text the operator was sent. Poe refuses plans that contain hidden, bidi or control characters. The operator has no read access to the publisher credential or raw state. A dashboard resume leaves an administrator pause in effect. Stop the console task to rotate certificates, then rerun the installer with the replacement pins. On an ACL change, stop the task and archive its existing control markers before reconfiguration.
 
 ## Interactive SSH
 
