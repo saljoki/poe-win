@@ -66,7 +66,12 @@ static class ConsoleChecks
         var noHeader=Post("/approve-plan");noHeader.Request.Headers.Remove("X-Poe-Operator");noHeader.Request.QueryString=new QueryString("?id="+planId);
         Check(noHeader,403,"plan approval requires the control header");
         var approve=Post("/approve-plan");approve.Request.QueryString=new QueryString("?id="+planId);Check(approve,204,"operator approves displayed plan");
-        var reject=Post("/reject-plan");reject.Request.QueryString=new QueryString("?id="+planId);Check(reject,204,"operator rejects displayed plan");
+        var bare=Post("/reject-plan");bare.Request.QueryString=new QueryString("?id="+planId);Check(bare,400,"requesting plan changes needs a note");
+        var hidden=Post("/reject-plan");hidden.Request.QueryString=new QueryString("?id="+planId);
+        hidden.Request.Body=new MemoryStream(System.Text.Encoding.UTF8.GetBytes("{\"note\":\"a\u202Eb\"}"));Check(hidden,400,"a note with hidden characters is refused");
+        var reject=Post("/reject-plan");reject.Request.QueryString=new QueryString("?id="+planId);
+        reject.Request.Body=new MemoryStream(System.Text.Encoding.UTF8.GetBytes("{\"note\":\"Split it in two\"}"));Check(reject,204,"operator requests plan changes with a note");
+        if (File.ReadAllText(Path.Combine(controls,"reject-plan-"+planId))!="Split it in two") throw new Exception("Note not recorded");
         if (!File.Exists(Path.Combine(controls,"approve-plan-"+planId)) || !File.Exists(Path.Combine(controls,"reject-plan-"+planId)))
             throw new Exception("Plan decision not recorded");
         Check(Request("/state/worker.dpapi"),404,"console exposes only explicit resources");

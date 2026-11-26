@@ -49,7 +49,7 @@ public static class OperatorConsole
         builder.Configuration.Sources.Clear();
         builder.WebHost.ConfigureKestrel(k=>
         {
-            k.AddServerHeader=false; k.Limits.MaxRequestBodySize=0;
+            k.AddServerHeader=false; k.Limits.MaxRequestBodySize=MaxNoteBytes;
             k.Listen(ip,cfg.Port,l=>l.UseHttps(new HttpsConnectionAdapterOptions {
                 ServerCertificate=cert,ClientCertificateMode=ClientCertificateMode.RequireCertificate,
                 SslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
@@ -99,7 +99,7 @@ public static class OperatorConsole
             { ctx.Response.StatusCode=403; return; }
             try
             {
-                string? run=null;
+                string? run=null, note=null;
                 if (path=="/cancel")
                 {
                     using var input=ReadView(view);
@@ -119,8 +119,13 @@ public static class OperatorConsole
                             plan.TryGetProperty("id",out var pid) && pid.ValueKind==JsonValueKind.String && pid.GetString()==id);
                     if (!ValidPlan(id) || !shown) { ctx.Response.StatusCode=409; return; }
                     run=id;
+                    if (path=="/reject-plan")
+                    {
+                        note=await ReadNote(ctx);
+                        if (note==null) { ctx.Response.StatusCode=400; return; }
+                    }
                 }
-                Control(home,path,run);
+                Control(home,path,run,note);
                 ctx.Response.StatusCode=204;
             }
             catch (IOException) { ctx.Response.StatusCode=409; }
@@ -136,9 +141,23 @@ public static class OperatorConsole
         catch (FileNotFoundException) { return false; }
         catch (DirectoryNotFoundException) { return false; }
     }
+    public const int MaxNoteBytes=16*1024, MaxNote=4000;
+    // A request-changes note: JSON {"note": "..."}, 1..4000 visible characters (Linux §10 decision body).
+    static async Task<string?> ReadNote(HttpContext ctx)
+    {
+        try
+        {
+            using var doc=await JsonDocument.ParseAsync(ctx.Request.Body);
+            if (doc.RootElement.ValueKind!=JsonValueKind.Object || !doc.RootElement.TryGetProperty("note",out var n) || n.ValueKind!=JsonValueKind.String) return null;
+            return ValidNote(n.GetString()) ? n.GetString() : null;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or Microsoft.AspNetCore.Http.BadHttpRequestException) { return null; }
+    }
+    public static bool ValidNote(string? note) =>
+        note!=null && note.Trim().Length is > 0 and <= MaxNote && Pipeline.PlanTextSafe(note.Replace("\r\n","\n"));
     public static bool ValidPlan(string? id) => id!=null && Regex.IsMatch(id,@"\A[0-9a-f]{64}\z");
     public static bool ValidRun(string? id) => id!=null && Regex.IsMatch(id,@"\A(?:build|review|plan)-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-z0-9]{4}\z");
-    public static void Control(string home,string path,string? run=null)
+    public static void Control(string home,string path,string? run=null,string? note=null)
     {
         string controls=Path.Combine(home,"operator-controls");
         string pause=Path.Combine(controls,"PAUSE");
@@ -150,8 +169,9 @@ public static class OperatorConsole
                 using (File.Open(Path.Combine(controls,"cancel-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)) { } break;
             case "/approve-plan" when ValidPlan(run):
                 using (File.Open(Path.Combine(controls,"approve-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read|FileShare.Delete)) { } break;
-            case "/reject-plan" when ValidPlan(run):
-                using (File.Open(Path.Combine(controls,"reject-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read|FileShare.Delete)) { } break;
+            case "/reject-plan" when ValidPlan(run) && (note==null || ValidNote(note)):
+                using (var marker=File.Open(Path.Combine(controls,"reject-plan-"+run),FileMode.Create,FileAccess.Write,FileShare.Read|FileShare.Delete))
+                    marker.Write(ProjectFiles.Utf8.GetBytes(note ?? "")); break;
             default: throw new InvalidDataException("Unknown operator control or invalid run ID");
         }
     }
@@ -183,11 +203,16 @@ public static class OperatorConsole
       el('plans').replaceChildren(...items.map(x=>{
         const box=document.createElement('section'),h=document.createElement('h3'),pre=document.createElement('pre');
         h.textContent=x.spec;pre.textContent=x.plan.text;pre.style.whiteSpace='pre-wrap';
+        const note=document.createElement('textarea');note.maxLength=4000;note.rows=3;note.placeholder='What should change? (required to request changes)';
         const buttons=['approve','reject'].map(kind=>{const b=document.createElement('button');
-          b.textContent=kind==='approve'?'Approve plan':'Reject plan';
-          b.onclick=async()=>{const r=await fetch('/'+kind+'-plan?id='+encodeURIComponent(x.plan.id),{method:'POST',headers:{'X-Poe-Operator':'1'}});
+          b.textContent=kind==='approve'?'Approve plan':'Request changes';
+          b.onclick=async()=>{
+            if(kind==='reject'&&!note.value.trim()){el('status').textContent='Write what should change first';return;}
+            const init={method:'POST',headers:{'X-Poe-Operator':'1'}};
+            if(kind==='reject'){init.headers['Content-Type']='application/json';init.body=JSON.stringify({note:note.value});}
+            const r=await fetch('/'+kind+'-plan?id='+encodeURIComponent(x.plan.id),init);
             el('status').textContent=r.ok?'Plan decision recorded; applied on the next run':'Request refused ('+r.status+')';};return b;});
-        box.append(h,pre,...buttons);return box;}));
+        box.append(h,pre,note,...buttons);return box;}));
     }
     for(const id of ['pause','resume','cancel']) el(id).onclick=async()=>{
       const path='/'+id+(id==='cancel'?'?id='+encodeURIComponent(current):'');

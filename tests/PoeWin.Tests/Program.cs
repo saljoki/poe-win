@@ -108,11 +108,11 @@ try
     Plan("recover", build);
     var replaced = Plan("ready", new string('2', 40), "plan");
     Check(!replaced.PlanApproved && replaced.PlanSha == null && replaced.State == "ready", "spec change resets plan approval");
-    for (int n = 1; n <= QueueStore.MaxAttempts; n++) Plan("plan-failed");
+    for (int n = 1; n <= QueueStore.MaxPlanFailures; n++) Plan("plan-failed");
     Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "failed planning stops at attempt limit");
     Plan("ready", new string('3', 40), "plan");
-    for (int n = 1; n <= QueueStore.MaxAttempts; n++) { Plan("planned", new string((char)('a' + n), 64)); Plan("reject-plan", new string((char)('a' + n), 64)); }
-    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "rejected plans stop at attempt limit");
+    for (int n = 1; n <= QueueStore.MaxAttempts + 1; n++) { Plan("planned", new string((char)('a' + n), 64)); Plan("reject-plan", new string((char)('a' + n), 64)); }
+    Check(queue.Read()["fixture:specs/planned.md"] is { State: "ready", Attempts: 0, PlanFailures: 0 }, "requesting plan changes never fails the entry or spends build attempts");
     Check(ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: Required\n---\n") == null &&
         ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: approve\n---\n") == null &&
         ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: none\n---\n") is (3, false) &&

@@ -255,9 +255,11 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 try { rejected = File.ReadAllText(PlanPath(state,e.PlanSha!)); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { rejected = "[plan text unavailable]"; }
                 string history = File.Exists(PlanFeedbackPath(e)) ? File.ReadAllText(PlanFeedbackPath(e)) : "";
-                RunStore.Atomic(PlanFeedbackPath(e),history+"The operator rejected this plan. Propose a different approach:\n"+rejected+"\n\n");
-                var after = Act(e,"reject-plan",e.PlanSha!);
-                notify.Send("Plan rejected: "+Name(e)+(after.State=="failed" ? ". Attempt limit reached; edit the spec to retry." : ". A new plan will be drafted."));
+                string? note = MarkerNote(Path.Combine(Controls,"reject-plan-"+e.PlanSha));
+                RunStore.Atomic(PlanFeedbackPath(e),history+"The operator requested changes to this plan."+
+                    (note==null ? "" : "\nOperator's note:\n"+note)+"\nRejected plan:\n"+rejected+"\n\n");
+                Act(e,"reject-plan",e.PlanSha!);
+                notify.Send("Changes requested for the plan: "+Name(e)+". A new plan will be drafted.");
             }
             else if (markers.Contains("approve-plan-"+e.PlanSha))
             {
@@ -273,6 +275,19 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
         runs.ExportOverview();
+    }
+
+    // The marker is operator-written: refuse links and oversize files, and use the note only if it is valid text.
+    static string? MarkerNote(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.Length is 0 or > OperatorConsole.MaxNoteBytes) return null;
+            string note = ProjectFiles.Utf8.GetString(File.ReadAllBytes(path));
+            return OperatorConsole.ValidNote(note) ? note.Replace("\r\n","\n").Trim() : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException) { return null; }
     }
 
     void Plan(QueueEntry e, Snapshot tip)
@@ -303,7 +318,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
             if (!reports.Paused && !runs.Cancelled(run.Id) && current.State == "ready" && current.PlanRequired && current.PlanSha == null)
-                if (Act(current,"plan-failed").State=="failed") notify.Send("Planning failed repeatedly: "+Name(e)+". Edit the spec to retry.");
+                if (Act(current,"plan-failed").State=="failed")
+                    notify.Send("Planning failed "+QueueStore.MaxPlanFailures+" times: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Planning stopped; inspect supervisor diagnostics");
             throw;
         }
