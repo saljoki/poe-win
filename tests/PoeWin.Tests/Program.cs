@@ -109,7 +109,7 @@ try
     var replaced = Plan("ready", new string('2', 40), "plan");
     Check(!replaced.PlanApproved && replaced.PlanSha == null && replaced.State == "ready", "spec change resets plan approval");
     for (int n = 1; n <= QueueStore.MaxPlanFailures; n++) Plan("plan-failed");
-    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "failed planning stops at attempt limit");
+    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "failed planning stops at the plan-failure limit");
     Plan("ready", new string('3', 40), "plan");
     for (int n = 1; n <= QueueStore.MaxAttempts + 1; n++) { Plan("planned", new string((char)('a' + n), 64)); Plan("reject-plan", new string((char)('a' + n), 64)); }
     Check(queue.Read()["fixture:specs/planned.md"] is { State: "ready", Attempts: 0, PlanFailures: 0 }, "requesting plan changes never fails the entry or spends build attempts");
@@ -158,10 +158,29 @@ try
     Check(DiffStat.Of(diffParent, [new("src/a.txt", "a\nB\nc\nd\n"), new("src/new.txt", "x\ny")]) == new DiffStat(2, 4, 1), "diff stat counts inserted and deleted lines");
     QueueEntry Sup(params string[] action) => queue.Apply("saljoki/fixture", "specs/sup.md", action);
     Sup("ready", sha); Sup("claim", build); Sup("tested", build, "poe/sup", sha); Sup("published", build, "poe/sup", sha, "21");
-    Check(Sup("ready", new string('5', 40)).Supersedes?.Number == 21, "an edited spec remembers the open PR it supersedes");
+    Check(Sup("ready", new string('5', 40)).Supersedes?.Single().Number == 21, "an edited spec remembers the open PR it supersedes");
     Sup("claim", build); Sup("tested", build, "poe/sup2", sha); Sup("published", build, "poe/sup2", sha, "22");
-    Check(Sup("superseded").Supersedes == null, "superseded PR is cleared once closed");
+    Check(Sup("ready", new string('6', 40)).Supersedes!.Select(p => p.Number).SequenceEqual([21, 22]), "a second edit keeps the pending close");
+    Sup("claim", build); Sup("tested", build, "poe/sup3", sha); Sup("published", build, "poe/sup3", sha, "23");
+    Check(Sup("superseded").Supersedes == null, "superseded PRs are cleared once closed");
+    Sup("verdict", sha, "changes"); for (int n = 0; n < QueueStore.MaxAttempts; n++) { Sup("claim", build); Sup("failed", build); }
+    Check(Sup("ready", new string('7', 40)).Supersedes?.Single().Number == 23, "an edit after a failed revision still supersedes its open PR");
+    Sup("claim", build); Sup("tested", build, "poe/sup4", sha); Sup("published", build, "poe/sup4", sha, "24");
     Check(Sup("review-failed").State == "review" && Sup("review-failed").State == "awaiting_human", "review failures stop at the limit");
+    Sup("revise"); Sup("claim", build); Sup("tested", build, "poe/sup4", sha);
+    Check(Sup("published", build, "poe/sup4", sha, "24").ReviewFailures == 0, "a new revision resets review failures");
+    string mdir = Directory.CreateTempSubdirectory().FullName, mfile = Path.Combine(mdir, "m");
+    string? Note(byte[] bytes) { File.WriteAllBytes(mfile, bytes); return Pipeline.MarkerNote(mfile); }
+    Check(Note(ProjectFiles.Utf8.GetBytes("  Split it.\r\nThen test. ")) == "Split it.\nThen test." && Note([]) == null &&
+        Note(new byte[OperatorConsole.MaxNoteBytes + 1]) == null && Note([0xC3, 0x28]) == null &&
+        Note(ProjectFiles.Utf8.GetBytes("a\u202Eb")) == null && Pipeline.MarkerNote(Path.Combine(mdir, "absent")) == null,
+        "marker notes are bounded, valid UTF-8 and visible text only");
+    Check(OperatorConsole.ValidNote(new string('n', 4000)) && !OperatorConsole.ValidNote(new string('n', 4001)) &&
+        !OperatorConsole.ValidNote("a\ud800b") && OperatorConsole.ValidNote("ok 🙂") && !OperatorConsole.ValidNote("   "), "note length and encoding limits");
+    Directory.Delete(mdir, true);
+    Plan("ready", new string('8', 40), "plan");
+    for (int n = 1; n <= QueueStore.MaxPlanRevisions; n++) { Plan("planned", new string((char)('a' + n % 6), 64)); Plan("reject-plan", new string((char)('a' + n % 6), 64)); }
+    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "change requests stop at a high backstop");
     var hdir = Directory.CreateTempSubdirectory().FullName;
     var hsink = new OvernightChecks.TelegramSink();
     var hnote = new Notifier(hdir, hsink, new("123456:" + new string('T', 35), "-1"));

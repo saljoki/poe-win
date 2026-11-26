@@ -28,9 +28,10 @@ public sealed record QueueEntry(string Repo, string Owner, string Spec, string S
     public string? PlanSha { get; init; }
     public bool PlanApproved { get; init; }
     // An open PR from an earlier version of this spec, closed once the new version is published.
-    public Pull? Supersedes { get; init; }
+    public Pull[]? Supersedes { get; init; }
     public int ReviewFailures { get; init; }
     public int PlanFailures { get; init; }
+    public int PlanRevisions { get; init; }
 }
 
 // The trusted coordinator owns this file. Each operation reads the latest durable
@@ -42,6 +43,7 @@ public sealed class QueueStore(string directory)
     public const int MaxAutoRevisions = 2;
     public const int MaxReviewFailures = 2;
     public const int MaxPlanFailures = 2; // Linux POE_MAX_PLAN_FAILURES; build attempts are separate
+    public const int MaxPlanRevisions = 10; // a backstop against forged or runaway change requests
     string QueuePath => Path.Combine(directory, "queue.json");
 
     public Dictionary<string, QueueEntry> Read()
@@ -92,9 +94,9 @@ public sealed class QueueStore(string directory)
         if (e.State is not ("building" or "held" or "withdrawn") && e.PrevState != null) return false;
         if (e.PublishIntent is {} intent && (intent.RunId != e.RunId || !Branch(intent.Branch) ||
             intent.Branch != e.Branch || !IsSha(intent.Head))) return false;
-        if (e.Supersedes is {} old && (old.Number < 1 || (e.Pr != null && old.Number == e.Pr.Number) ||
-            !string.Equals(old.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{old.Number}", StringComparison.OrdinalIgnoreCase))) return false;
-        if (e.ReviewFailures < 0 || e.PlanFailures < 0) return false;
+        if (e.Supersedes is {} olds && (olds.Length is 0 or > 16 || olds.Any(old => old.Number < 1 || (e.Pr != null && old.Number == e.Pr.Number) ||
+            !string.Equals(old.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{old.Number}", StringComparison.OrdinalIgnoreCase)))) return false;
+        if (e.ReviewFailures < 0 || e.PlanFailures < 0 || e.PlanRevisions < 0) return false;
         if (e.Pr is {} pr && (pr.Number < 1 || !IsSha(e.PublishedHead) || !BuildId(e.PublishedRun) ||
             !string.Equals(pr.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr.Number}", StringComparison.OrdinalIgnoreCase))) return false;
         if (e.State is "review" or "revise" or "awaiting_human" or "done" or "closed") return e.Pr != null && Branch(e.Branch);
@@ -126,7 +128,11 @@ public sealed class QueueStore(string directory)
                 return entries[key];
             }
             Require(e?.State != "building", "Reconcile the active build before replacing its spec");
-            var superseded = e?.Pr != null && e.State is "review" or "revise" or "awaiting_human" or "held" ? e.Pr : e?.Supersedes;
+            // Every earlier version's PR that may still be open, including from failed or withdrawn entries
+            // and any close still pending from a previous edit; closing an already closed PR is a no-op.
+            var pending = (e?.Supersedes ?? []).ToList();
+            if (e?.Pr != null && e.State is not ("done" or "closed") && !pending.Any(p => p.Number == e.Pr.Number)) pending.Add(e.Pr);
+            Pull[]? superseded = pending.Count == 0 ? null : pending.TakeLast(16).ToArray();
             e = new QueueEntry(parts[1], parts[0], spec, sha, e?.Created ?? now) { PlanRequired = plan, Supersedes = superseded };
         }
         else
@@ -169,7 +175,7 @@ public sealed class QueueStore(string directory)
                 if (e.State == "review" && e.Pr?.Number == pr && e.PublishedHead == head && e.PublishedRun == run && e.Branch == branch) return e;
                 Require(Active(e, run) && e.PublishIntent?.Head == head && e.PublishIntent.Branch == branch, "Result does not match pending publication");
                 // Attempts count failures only (Linux Poe H7): reaching review restores the full retry budget.
-                return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null, Attempts = 0,
+                return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null, Attempts = 0, ReviewFailures = 0,
                     Pr = new Pull(pr, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr}") };
             case ["superseded"] when e.Supersedes != null && e.State != "building": return e with { Supersedes = null };
             case ["review-failed"] when e.State == "review":
@@ -192,7 +198,7 @@ public sealed class QueueStore(string directory)
             // A rejection is the operator steering the plan, so it is not a failure (Linux "request changes").
             case ["reject-plan", var plan] when e.State == "awaiting_plan":
                 Require(plan == e.PlanSha, "Stale plan rejection");
-                return e with { State = "ready", PlanSha = null };
+                return e with { State = e.PlanRevisions + 1 >= MaxPlanRevisions ? "failed" : "ready", PlanSha = null, PlanRevisions = e.PlanRevisions + 1 };
             case ["hold"] when e.State is "ready" or "revise" or "review" or "awaiting_human" or "awaiting_plan":
                 return e with { State = "held", PrevState = e.State };
             case ["resume"] when e.State == "held": return Idle(e, e.PrevState!);
