@@ -177,7 +177,7 @@ public sealed class GitHubRepository : IRepository
         var pr=Get("pulls/"+old.Number);
         if (Text(pr,"state")!="open" || !pr.TryGetProperty("head",out var head) || !Text(head,"ref").StartsWith("poe/",StringComparison.Ordinal)) return;
         string marker=$"<!-- poe-win-superseded {entry.SpecSha} -->";
-        var comments=Get("issues/"+old.Number+"/comments");
+        var comments=Get("issues/"+old.Number+"/comments?per_page=100");
         if (!comments.EnumerateArray().Any(c=>Text(c,"body").Contains(marker,StringComparison.Ordinal)))
             Post("issues/"+old.Number+"/comments",new { body=$"Superseded by #{entry.Pr!.Number} (the spec changed). {marker}" });
         Request(HttpMethod.Patch,"pulls/"+old.Number,new { state="closed" });
