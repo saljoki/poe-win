@@ -47,7 +47,7 @@ $targetText = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $TargetFile).Pro
 $target = $targetText | ConvertFrom-Json
 if ($target.Repository -notmatch '^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+$' -or
     -not [IO.Path]::IsPathRooted($target.TestExe) -or -not [IO.File]::Exists($target.TestExe)) { throw 'Invalid target or test executable' }
-$known = @('Repository','Base','EditRoots','TestExe','TestArgs','SetupExe','SetupArgs')
+$known = @('Repository','Base','EditRoots','TestExe','TestArgs','SetupExe','SetupArgs','MaxDiffLines')
 $unknown = @($target.PSObject.Properties.Name | Where-Object { $known -notcontains $_ })
 if ($unknown.Count) { throw ('Unknown target field(s): ' + ($unknown -join ', ')) }
 function Test-InstalledExe($Path) { $Path -is [string] -and $Path -match '^[A-Za-z]:\\' -and $Path -match '\.exe$' -and [IO.File]::Exists($Path) }

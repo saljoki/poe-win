@@ -44,6 +44,10 @@ static class OvernightChecks
         try { Tick(); throw new Exception("Accepted held review"); } catch (InvalidOperationException) { }
         Check(queue.Read().Single().Value.State=="review","operator hold during assessment prevents verdict");
         jobs.ReviewAction=null; handler.Held=false;
+        jobs.BadVerdict=true;
+        try { Tick(); throw new Exception("Accepted invalid verdict"); } catch (InvalidDataException) { }
+        Check(queue.Read().Single().Value is { State: "review", ReviewFailures: 1 },"invalid review output counts a review failure");
+        jobs.BadVerdict=false;
         try { Tick(); throw new Exception("Expected review response loss"); } catch (HttpRequestException) { }
         Check(handler.ReviewPosts==1 && queue.Read().Single().Value.State=="review","interrupted review submission keeps durable intent");
         Check(Tick() && handler.ReviewPosts==1 && jobs.Reviews==3 && queue.Read().Single().Value.State=="awaiting_human","independent reviewer receives tested source and spec");
@@ -89,6 +93,7 @@ static class OvernightChecks
         }
         Check(true,"rejects invalid Windows paths and protected edits");
         PlanApproval(state,Check);
+        Lifecycle(Check);
         var leakState=Directory.CreateDirectory(Path.Combine(state,"credential-case")).FullName;
         string token="gh"+"p_"+new string('A',36);
         var leaking=new Jobs { AuthorEdits=[new("src/result.txt","new\nconst t = \""+token+"\";")] };
@@ -196,7 +201,7 @@ static class OvernightChecks
 
     sealed class Jobs : IOvernightJobs
     {
-        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits;
+        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits; public bool BadVerdict;
         public string Plan(QueueEntry e,Snapshot s,string feedback)
         {
             PlanFeedback=feedback;
@@ -219,7 +224,45 @@ static class OvernightChecks
         public Assessment Review(QueueEntry e,Snapshot before,Snapshot after)
         {
             if (before.Head!=Base || after.Head!=Built) throw new Exception("Wrong review inputs");
+            if (BadVerdict) return new("maybe","unsure");
             Reviews++; ReviewAction?.Invoke(); return new("approve","Changed the requested line");
+        }
+    }
+
+    public static void Lifecycle(Action<bool,string> Check)
+    {
+        using var gh=new LifecycleService(); using var http=new HttpClient(gh);
+        var repo=new GitHubRepository(http,Target);
+        var entry=new QueueEntry("demo","sample",Spec,Base,DateTimeOffset.UtcNow) { State="review",Branch="poe/x",Pr=new(8,"https://github.com/sample/demo/pull/8"),
+            PublishedHead=Built,PublishedRun="build-demo-20260101-0100-abcd" };
+        var old=new Pull(5,"https://github.com/sample/demo/pull/5");
+        repo.CloseSuperseded(entry,old); repo.CloseSuperseded(entry,old);
+        Check(gh.Comments.Count==1 && gh.Comments[0].Contains("Superseded by #8") && gh.Closes==2,"superseded PR gets one comment and is closed idempotently");
+        gh.OldState="closed"; int calls=gh.Comments.Count+gh.Closes;
+        repo.CloseSuperseded(entry,old);
+        Check(gh.Comments.Count+gh.Closes==calls,"an already closed PR is left alone");
+        repo.AddLabel(entry,"poe-too-big"); repo.AddLabel(entry,"poe-hold");
+        Check(gh.Labels.SequenceEqual(["poe-too-big","poe-hold"]),"labels go to the published PR");
+        try { repo.AddLabel(entry,"poe-revise"); throw new Exception("Added an operator-only label"); } catch (ArgumentException) { }
+        Check(true,"Poe cannot add operator-only labels");
+    }
+
+    sealed class LifecycleService : HttpMessageHandler
+    {
+        public readonly List<string> Comments=[], Labels=[]; public int Closes; public string OldState="open";
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken cancel) => Task.FromResult(Send(req,cancel));
+        protected override HttpResponseMessage Send(HttpRequestMessage req,CancellationToken cancel)
+        {
+            string path=req.RequestUri!.AbsolutePath["/repos/sample/demo/".Length..], method=req.Method.Method;
+            var body=req.Content==null?default:JsonSerializer.Deserialize<JsonElement>(req.Content.ReadAsStringAsync(cancel).Result);
+            object output;
+            if (method=="GET" && path=="pulls/5") output=new { state=OldState,head=new { @ref="poe/old" } };
+            else if (method=="GET" && path=="issues/5/comments") output=Comments.Select(c=>new { body=c }).ToArray();
+            else if (method=="POST" && path=="issues/5/comments") { Comments.Add(body.GetProperty("body").GetString()!); output=new { id=1 }; }
+            else if (method=="PATCH" && path=="pulls/5" && body.GetProperty("state").GetString()=="closed") { Closes++; output=new { number=5 }; }
+            else if (method=="POST" && path=="issues/8/labels") { Labels.Add(body.GetProperty("labels")[0].GetString()!); output=Array.Empty<object>(); }
+            else throw new Exception("Unexpected lifecycle request "+method+" "+path);
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(output))};
         }
     }
 

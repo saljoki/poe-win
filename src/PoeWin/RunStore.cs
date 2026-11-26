@@ -14,6 +14,7 @@ public sealed record Run(string Id, DateTimeOffset Started, DateTimeOffset? Ende
     public string? Branch { get; init; }
     public Pull? Pr { get; init; }
     public string? Verdict { get; init; }
+    public DiffStat? Diff { get; init; }
 }
 
 public sealed class RunStore(string state)
@@ -114,7 +115,7 @@ public sealed class RunStore(string state)
                     run.Agent, run.Mode, run.Started, run.Ended,
                     duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
                     run.Status, run.Branch, run.Pr,
-                    tests = run.Job is "review" or "plan" ? "none" : run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = (object?)null, run.Verdict,
+                    tests = run.Job is "review" or "plan" ? "none" : run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = run.Diff, run.Verdict,
                     run.Summary, log_dir = run.Id
                 };
                 output.Write(JsonSerializer.SerializeToUtf8Bytes(record, Json));

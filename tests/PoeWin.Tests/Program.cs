@@ -149,6 +149,14 @@ try
     sink.Fail = true;
     Check(!new Notifier(dir, sink, good).Send("t"), "a failed alert never throws");
     Check(!new Notifier(dir).Send("t"), "no configuration means no alert");
+    var diffParent = new Snapshot(new string('0', 40), new string('1', 40), new() { ["src/a.txt"] = new("100644", ProjectFiles.Utf8.GetBytes("a\nb\nc\n")) });
+    Check(DiffStat.Of(diffParent, [new("src/a.txt", "a\nB\nc\nd\n"), new("src/new.txt", "x\ny")]) == new DiffStat(2, 4, 1), "diff stat counts inserted and deleted lines");
+    QueueEntry Sup(params string[] action) => queue.Apply("saljoki/fixture", "specs/sup.md", action);
+    Sup("ready", sha); Sup("claim", build); Sup("tested", build, "poe/sup", sha); Sup("published", build, "poe/sup", sha, "21");
+    Check(Sup("ready", new string('5', 40)).Supersedes?.Number == 21, "an edited spec remembers the open PR it supersedes");
+    Sup("claim", build); Sup("tested", build, "poe/sup2", sha); Sup("published", build, "poe/sup2", sha, "22");
+    Check(Sup("superseded").Supersedes == null, "superseded PR is cleared once closed");
+    Check(Sup("review-failed").State == "review" && Sup("review-failed").State == "awaiting_human", "review failures stop at the limit");
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),

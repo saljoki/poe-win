@@ -6,8 +6,9 @@ using System.Text.RegularExpressions;
 namespace PoeWin;
 
 // SetupExe/SetupArgs (optional) run before the test in the same snapshot, e.g. "npm ci" (Linux Poe SETUP_CMD).
+// MaxDiffLines: above this many inserted+deleted lines the PR is labelled poe-too-big (Linux POE_MAX_DIFF_LINES).
 public sealed record Target(string Repository, string Base, string[] EditRoots, string TestExe, string[] TestArgs,
-    string? SetupExe = null, string[]? SetupArgs = null);
+    string? SetupExe = null, string[]? SetupArgs = null, int MaxDiffLines = 1500);
 public sealed record Source(string Mode, byte[] Bytes);
 public sealed record Snapshot(string Head, string Tree, Dictionary<string,Source> Files);
 public sealed record Edit(string Path, string? Content);
@@ -26,6 +27,33 @@ public interface IRepository
     void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite);
     string Feedback(QueueEntry entry);
     void ConsumeRevisionRequest(QueueEntry entry);
+    void AddLabel(QueueEntry entry, string label);
+    void CloseSuperseded(QueueEntry entry, Pull old);
+}
+public sealed class StaleReview(string message) : InvalidOperationException(message);
+public sealed record DiffStat(int Files, int Insertions, int Deletions)
+{
+    // Line-level counts from the edits themselves (multiset difference), the Windows
+    // equivalent of git diff --shortstat for the immutable snapshot.
+    public static DiffStat Of(Snapshot parent, Edit[] edits)
+    {
+        int ins = 0, del = 0;
+        foreach (var e in edits)
+        {
+            var before = parent.Files.TryGetValue(e.Path, out var old) ? Lines(Decode(old.Bytes)) : [];
+            var after = e.Content == null ? [] : Lines(e.Content);
+            var counts = before.GroupBy(l => l).ToDictionary(g => g.Key, g => g.Count());
+            foreach (var line in after) { if (counts.TryGetValue(line, out int n) && n > 0) counts[line] = n - 1; else ins++; }
+            del += counts.Values.Sum();
+        }
+        return new(edits.Length, ins, del);
+    }
+    static string Decode(byte[] bytes)
+    {
+        try { return ProjectFiles.Utf8.GetString(bytes); }
+        catch (System.Text.DecoderFallbackException) { return "[binary " + bytes.Length + "]"; }
+    }
+    static string[] Lines(string text) => text.Length == 0 ? [] : text.Replace("\r\n","\n").TrimEnd('\n').Split('\n');
 }
 public interface IOvernightJobs
 {
@@ -164,6 +192,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 try
                 {
                     var pull=Publish(active,r);
+                    if (pull.State=="review") pull=CloseSuperseded(pull);
                     runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
                     return pull.State!="building";
                 }
@@ -201,6 +230,13 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         if (next.PlanRequired && !next.PlanApproved) Plan(next,tip);
         else Build(next,tip);
         return true;
+    }
+
+    QueueEntry CloseSuperseded(QueueEntry e)
+    {
+        if (e.Supersedes is not {} old || e.Pr == null) return e;
+        remote.CloseSuperseded(e,old);
+        return Act(e,"superseded");
     }
 
     // The console identity can only create empty marker files named for the exact
@@ -341,9 +377,15 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             CheckRun(run);
             string head = remote.Stage(parent,edits,e.Spec);
             string branch = e.Branch ?? $"poe/{Path.GetFileNameWithoutExtension(e.Spec)[..Math.Min(Path.GetFileNameWithoutExtension(e.Spec).Length,50)]}-{ProjectFiles.Blob(Encoding.UTF8.GetBytes(e.Spec))[..7]}-{e.SpecSha[..7]}";
+            var diff = DiffStat.Of(parent,edits);
             var intent = Act(e,"tested",run.Id,branch,head);
             var result = Publish(intent,run);
-            runs.Finish(run with { Branch=branch, Pr=result.Pr },result.State=="review"?"ok":"deferred","Tests passed; publication state: "+result.State);
+            if (result.State=="review")
+            {
+                if (diff.Insertions+diff.Deletions > target.MaxDiffLines) remote.AddLabel(result,"poe-too-big");
+                result = CloseSuperseded(result);
+            }
+            runs.Finish(run with { Branch=branch, Pr=result.Pr, Diff=diff },result.State=="review"?"ok":"deferred","Tests passed; publication state: "+result.State);
         }
         catch (ProviderStop stop)
         {
@@ -370,7 +412,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         try
         {
             var pr = remote.Inspect(e);
-            if (pr.Head != e.PublishedHead || pr.State != "open" || pr.Held) throw new InvalidOperationException("Review head changed");
+            if (pr.Head != e.PublishedHead || pr.State != "open" || pr.Held) throw new StaleReview("Review head changed");
             string draft=FeedbackPath(e)+".review.json";
             var intent=File.Exists(draft)?JsonSerializer.Deserialize<ReviewIntent>(File.ReadAllText(draft)):null;
             Assessment assessment=intent?.Head==pr.Head ? intent.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
@@ -383,7 +425,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 CheckRun(run);
                 var latest=remote.Inspect(e);
                 if (latest.Head!=pr.Head || latest.State!="open" || latest.Held || !remote.SpecCurrent(e))
-                    throw new InvalidOperationException("Review became stale");
+                    throw new StaleReview("Review became stale");
             }
             Verify();
             RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment)));
@@ -391,6 +433,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             Verify();
             RunStore.Atomic(FeedbackPath(e),assessment.Reason);
             var reviewed = Act(e,"verdict",pr.Head,assessment.Verdict);
+            if (assessment.Verdict=="block") remote.AddLabel(reviewed,"poe-hold");
             if (reviewed.State=="awaiting_human")
                 notify.Send($"Review {assessment.Verdict}: {Name(e)} {e.Pr?.Url}"+(assessment.Verdict=="block" ? ". Blocked: needs you." : ". Ready for you."));
             File.Delete(draft);
@@ -403,6 +446,19 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             runs.Finish(run,stop.Status,stop.Message);
             throw;
         }
-        catch { runs.Finish(run,"fail","Independent review stopped"); throw; }
+        catch (Exception ex)
+        {
+            // Count only a review that failed on its own (invalid or missing output, agent failure),
+            // never a stale head, a pause or cancel, or a transient GitHub error.
+            if (ex is InvalidDataException or JsonException or InvalidOperationException && ex is not StaleReview &&
+                !reports.Paused && !runs.Cancelled(run.Id) && Entries().Single(x=>x.Spec==e.Spec).State=="review")
+            {
+                var after = Act(e,"review-failed");
+                if (after.State=="awaiting_human")
+                    notify.Send($"Independent review failed {QueueStore.MaxReviewFailures} times: {Name(e)} {e.Pr?.Url}. Review it yourself.");
+            }
+            runs.Finish(run,"fail","Independent review stopped");
+            throw;
+        }
     }
 }

@@ -27,6 +27,9 @@ public sealed record QueueEntry(string Repo, string Owner, string Spec, string S
     public bool PlanRequired { get; init; }
     public string? PlanSha { get; init; }
     public bool PlanApproved { get; init; }
+    // An open PR from an earlier version of this spec, closed once the new version is published.
+    public Pull? Supersedes { get; init; }
+    public int ReviewFailures { get; init; }
 }
 
 // The trusted coordinator owns this file. Each operation reads the latest durable
@@ -36,6 +39,7 @@ public sealed class QueueStore(string directory)
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower, RespectRequiredConstructorParameters = true, AllowDuplicateProperties = false };
     public const int MaxAttempts = 3;
     public const int MaxAutoRevisions = 2;
+    public const int MaxReviewFailures = 2;
     string QueuePath => Path.Combine(directory, "queue.json");
 
     public Dictionary<string, QueueEntry> Read()
@@ -86,6 +90,9 @@ public sealed class QueueStore(string directory)
         if (e.State is not ("building" or "held" or "withdrawn") && e.PrevState != null) return false;
         if (e.PublishIntent is {} intent && (intent.RunId != e.RunId || !Branch(intent.Branch) ||
             intent.Branch != e.Branch || !IsSha(intent.Head))) return false;
+        if (e.Supersedes is {} old && (old.Number < 1 || (e.Pr != null && old.Number == e.Pr.Number) ||
+            !string.Equals(old.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{old.Number}", StringComparison.OrdinalIgnoreCase))) return false;
+        if (e.ReviewFailures < 0) return false;
         if (e.Pr is {} pr && (pr.Number < 1 || !IsSha(e.PublishedHead) || !BuildId(e.PublishedRun) ||
             !string.Equals(pr.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr.Number}", StringComparison.OrdinalIgnoreCase))) return false;
         if (e.State is "review" or "revise" or "awaiting_human" or "done" or "closed") return e.Pr != null && Branch(e.Branch);
@@ -117,7 +124,8 @@ public sealed class QueueStore(string directory)
                 return entries[key];
             }
             Require(e?.State != "building", "Reconcile the active build before replacing its spec");
-            e = new QueueEntry(parts[1], parts[0], spec, sha, e?.Created ?? now) { PlanRequired = plan };
+            var superseded = e?.Pr != null && e.State is "review" or "revise" or "awaiting_human" or "held" ? e.Pr : e?.Supersedes;
+            e = new QueueEntry(parts[1], parts[0], spec, sha, e?.Created ?? now) { PlanRequired = plan, Supersedes = superseded };
         }
         else
         {
@@ -161,10 +169,14 @@ public sealed class QueueStore(string directory)
                 // Attempts count failures only (Linux Poe H7): reaching review restores the full retry budget.
                 return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null, Attempts = 0,
                     Pr = new Pull(pr, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr}") };
+            case ["superseded"] when e.Supersedes != null && e.State != "building": return e with { Supersedes = null };
+            case ["review-failed"] when e.State == "review":
+                return e with { ReviewFailures = e.ReviewFailures + 1,
+                    State = e.ReviewFailures + 1 >= MaxReviewFailures ? "awaiting_human" : "review" };
             case ["verdict", var head, var verdict] when e.State == "review":
                 Require(head == e.PublishedHead && verdict is "approve" or "changes" or "block", "Invalid verdict or stale review head");
                 bool revise = verdict == "changes" && e.AutoRevisions < MaxAutoRevisions;
-                return e with { LastReviewedSha = head, LastVerdict = verdict, State = revise ? "revise" : "awaiting_human",
+                return e with { LastReviewedSha = head, LastVerdict = verdict, State = revise ? "revise" : "awaiting_human", ReviewFailures = 0,
                     AutoRevisions = e.AutoRevisions + (revise ? 1 : 0) };
             case ["revise"] when e.State == "awaiting_human": return e with { State = "revise" };
             case ["planned", var plan] when e.State == "ready" && e.PlanRequired && !e.PlanApproved && e.PlanSha == null:
