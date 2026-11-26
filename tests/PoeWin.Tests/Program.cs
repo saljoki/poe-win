@@ -63,7 +63,7 @@ try
     Do("ready", sha);
     File.WriteAllText(Path.Combine(dir, "PAUSE"), "");
     Refuses(() => Do("claim", build), "paused queue blocks new builds");
-    reports.Health();
+    reports.Health(new FakeNet(), null, (true, 90));
     using (var health = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir,"health.json"))))
         Check(health.RootElement.GetProperty("paused").GetBoolean(), "health still runs while paused");
     File.Delete(Path.Combine(dir, "PAUSE"));
@@ -181,6 +181,41 @@ try
     Plan("ready", new string('8', 40), "plan");
     for (int n = 1; n <= QueueStore.MaxPlanRevisions; n++) { Plan("planned", new string((char)('a' + n % 6), 64)); Plan("reject-plan", new string((char)('a' + n % 6), 64)); }
     Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "change requests stop at a high backstop");
+    var hdir = Directory.CreateTempSubdirectory().FullName;
+    var hsink = new OvernightChecks.TelegramSink();
+    var hnote = new Notifier(hdir, hsink, new("123456:" + new string('T', 35), "-1"));
+    var hreports = new OperatorReports(hdir); var net = new FakeNet();
+    hreports.Health(net, hnote, (true, 80));
+    using (var h = JsonDocument.Parse(File.ReadAllText(Path.Combine(hdir, "health.json"))))
+        Check(h.RootElement.GetProperty("net").GetProperty("github").GetBoolean() && h.RootElement.GetProperty("power").GetProperty("ac_online").GetBoolean() &&
+            h.RootElement.GetProperty("versions").GetProperty("codex").GetString() == "not configured" && hsink.Texts.Count == 0,
+            "health records network, power and versions without alerting when nothing changed");
+    net.Down.Add("api.github.com");
+    hreports.Health(net, hnote, (false, 40));
+    Check(hsink.Texts.Count == 1 && hsink.Texts[0].Contains("power lost") && hsink.Texts[0].Contains("40%"), "losing mains power alerts once");
+    hreports.Health(net, hnote, (false, 39));
+    Check(hsink.Texts.Count == 2 && hsink.Texts[1].Contains("failing twice in a row: github"), "a network target alerts after two failed checks");
+    hreports.Health(net, hnote, (false, 38));
+    Check(hsink.Texts.Count == 2, "a continuing outage does not repeat alerts");
+    net.Down.Clear();
+    hreports.Health(net, hnote, (true, 38));
+    Check(hsink.Texts.Count == 4 && hsink.Texts.Any(t => t.Contains("power restored")) && hsink.Texts.Any(t => t.Contains("recovered: github")), "recovery alerts once");
+    File.WriteAllText(Path.Combine(hdir, "limit-codex"), "garbage");
+    hreports.Health(net, hnote, (true, 38));
+    using (var h = JsonDocument.Parse(File.ReadAllText(Path.Combine(hdir, "health.json"))))
+        Check(h.RootElement.GetProperty("issue").GetString() == "Limit file unreadable" && ProviderStop.Blocked(hdir, "codex") == "limit" &&
+            h.RootElement.GetProperty("auth").GetProperty("claude").GetString() == "unknown", "a corrupt limit file is reported and defers the provider instead of crashing");
+    File.WriteAllText(Path.Combine(hdir, "health.json"), "{}");
+    var before = hsink.Texts.Count;
+    new OperatorReports(hdir).Health(net, hnote, (true, 38));
+    Check(hsink.Texts.Count >= before, "an old-shape previous report does not crash health");
+    using (new FileStream(Path.Combine(hdir, "health.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+    {
+        var stamp = File.GetLastWriteTimeUtc(Path.Combine(hdir, "health.json"));
+        new OperatorReports(hdir).Health(net, hnote, (true, 38));
+        Check(File.GetLastWriteTimeUtc(Path.Combine(hdir, "health.json")) == stamp, "a second concurrent health check skips");
+    }
+    Directory.Delete(hdir, true);
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),
@@ -188,12 +223,12 @@ try
     const string nullEntry = "{\"fixture:specs/pilot.md\":null}";
     File.WriteAllText(queuePath, nullEntry);
     try { Do("ready", sha); throw new Exception("Accepted null queue entry"); } catch (InvalidDataException) { }
-    reports.Health();
+    reports.Health(new FakeNet(), null, (true, 90));
     Check(File.ReadAllText(queuePath) == nullEntry && File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"),
         "structural queue corruption is preserved and reported");
     File.WriteAllText(Path.Combine(dir,"queue.json"), "{torn");
     try { Do("ready",sha); throw new Exception("Replaced corrupt queue"); } catch (JsonException) { }
-    reports.Health();
+    reports.Health(new FakeNet(), null, (true, 90));
     Check(File.ReadAllText(Path.Combine(dir,"queue.json")) == "{torn" &&
         File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"), "corrupt queue is preserved and reported");
     Console.WriteLine("PASS exclusive supervisor lock");
@@ -220,4 +255,12 @@ static void Refuses(Action action, string message)
     try { action(); }
     catch (InvalidOperationException) { Console.WriteLine("PASS " + message); return; }
     throw new Exception(message);
+}
+
+sealed class FakeNet : HttpMessageHandler
+{
+    public readonly HashSet<string> Down = [];
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken cancel) =>
+        Down.Contains(req.RequestUri!.Host) ? throw new HttpRequestException("down")
+            : Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized));
 }

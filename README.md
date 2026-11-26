@@ -70,7 +70,7 @@ The trusted coordinator can persist a tested build head before publication and r
 
 A pending publication survives recovery. Reconcile its branch and tested head with the remote before submitting a receipt. These commands record operator-supplied evidence. Autonomous provider execution and credentialed publication require separate integration.
 
-Health updates the protected health.json every ten minutes, including during pauses. The morning triage task writes triage.txt with pending publications and entries awaiting operator action. Network and provider connectivity remain unmeasured in this fixture.
+Health updates the protected health.json every ten minutes, including during pauses. The morning triage task writes triage.txt with pending publications and entries awaiting operator action. It also records network reachability, power, usage limits and CLI versions, and sends Telegram alerts on changes (see docs/overnight.md). An alert that fails while Telegram is unreachable is not retried.
 
 ## Overnight and remote operation
 
