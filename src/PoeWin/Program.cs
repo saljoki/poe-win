@@ -54,6 +54,12 @@ static class Program
                 case ["triage"]:
                     new OperatorReports(State).Triage();
                     return 0;
+                case ["queue", _, _, "approve-plan" or "reject-plan", var digest]:
+                    // Applied by the coordinator with the console decisions, so rejection feedback is kept.
+                    Directory.CreateDirectory(Path.Combine(Home,"operator-controls"));
+                    OperatorConsole.Control(Home,"/"+args[3],digest);
+                    Console.WriteLine("recorded; applied on the next activation");
+                    return 0;
                 case ["queue", var repository, var spec, .. var action]:
                     var entry = new QueueStore(State).Apply(repository, spec, action);
                     Console.WriteLine(entry.State);

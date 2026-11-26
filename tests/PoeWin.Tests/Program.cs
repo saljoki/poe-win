@@ -61,6 +61,8 @@ try
     Do("claim", build);
     Check(Do("recover", build).State == "ready", "interruption before publish restores queue");
     Do("claim", build);
+    Check(Do("failed", build).Attempts == 1, "failed build counts an attempt");
+    Do("claim", build);
     Do("tested", build, "poe/pilot", sha);
     Refuses(() => Do("recover", build), "pending external publication survives retry");
     reports.Triage();
@@ -74,6 +76,7 @@ try
     Check(reloaded.Read().Single().Value.PublishIntent?.Head == sha, "publish intent survives restart");
     Do("published", build, "poe/pilot", sha, "12");
     Check(Do("published", build, "poe/pilot", sha, "12").State == "review", "publication receipt replays once");
+    Check(queue.Read().Single().Value.Attempts == 0, "a build that reaches review resets failed attempts");
     Refuses(() => Do("published", build, "poe/other", sha, "12"), "receipt replay checks branch");
     Refuses(() => Do("verdict", new string('0', 40), "approve"), "stale independent review refused");
     Do("verdict", sha, "changes");
@@ -85,6 +88,31 @@ try
     Do("ready", new string('1', 40));
     for (int n = 1; n <= QueueStore.MaxAttempts; n++) { Do("claim", build); Do("failed", build); }
     Check(queue.Read().Single().Value.State == "failed", "failed builds stop at attempt limit");
+    QueueEntry Plan(params string[] action) => queue.Apply("saljoki/fixture", "specs/planned.md", action);
+    string digest = new string('a', 64);
+    Check(Plan("ready", sha, "plan").PlanRequired, "plan opt-in recorded from the spec");
+    Refuses(() => Plan("claim", build), "build refused before plan approval");
+    Check(Plan("planned", digest).State == "awaiting_plan", "plan awaits operator approval");
+    Refuses(() => Plan("approve-plan", new string('b', 64)), "stale plan approval refused");
+    Check(Plan("hold").PrevState == "awaiting_plan" && Plan("resume").State == "awaiting_plan", "hold preserves the pending plan");
+    Check(Plan("approve-plan", digest).PlanApproved && Plan("claim", build).State == "building", "approved plan permits the build");
+    Plan("recover", build);
+    var replaced = Plan("ready", new string('2', 40), "plan");
+    Check(!replaced.PlanApproved && replaced.PlanSha == null && replaced.State == "ready", "spec change resets plan approval");
+    for (int n = 1; n <= QueueStore.MaxAttempts; n++) Plan("plan-failed");
+    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "failed planning stops at attempt limit");
+    Plan("ready", new string('3', 40), "plan");
+    for (int n = 1; n <= QueueStore.MaxAttempts; n++) { Plan("planned", new string((char)('a' + n), 64)); Plan("reject-plan", new string((char)('a' + n), 64)); }
+    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "rejected plans stop at attempt limit");
+    Check(ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: Required\n---\n") == null &&
+        ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: approve\n---\n") == null &&
+        ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: none\n---\n") is (3, false) &&
+        ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: yes\n---\n") == null &&
+        ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: required\n---\n") is (3, true), "unknown poe-plan value keeps the spec out of the queue");
+    Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
+        !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
+        !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),
+        "plans with hidden, bidi or control characters are refused");
     const string nullEntry = "{\"fixture:specs/pilot.md\":null}";
     File.WriteAllText(queuePath, nullEntry);
     try { Do("ready", sha); throw new Exception("Accepted null queue entry"); } catch (InvalidDataException) { }

@@ -23,6 +23,10 @@ public sealed record QueueEntry(string Repo, string Owner, string Spec, string S
     public string? PublishedHead { get; init; }
     public string? LastReviewedSha { get; init; }
     public string? LastVerdict { get; init; }
+    // Opt-in plan approval (poe-plan: required). PlanSha pins the exact plan the operator saw.
+    public bool PlanRequired { get; init; }
+    public string? PlanSha { get; init; }
+    public bool PlanApproved { get; init; }
 }
 
 // The trusted coordinator owns this file. Each operation reads the latest durable
@@ -66,15 +70,19 @@ public sealed class QueueStore(string directory)
     {
         if (!Name(e.Repo) || !Name(e.Owner) || !Spec(e.Spec) || !IsSha(e.SpecSha) ||
             e.Created == default || e.Attempts < 0 || e.AutoRevisions < 0 ||
-            e.State is not ("ready" or "building" or "failed" or "review" or "revise" or "awaiting_human" or "held" or "done" or "closed" or "withdrawn"))
+            e.State is not ("ready" or "building" or "failed" or "review" or "revise" or "awaiting_human" or "held" or "done" or "closed" or "withdrawn" or "awaiting_plan"))
             return false;
+        if (e.PlanSha != null && (!e.PlanRequired || !IsPlanSha(e.PlanSha))) return false;
+        if (e.PlanApproved && e.PlanSha == null) return false;
+        if (e.State == "awaiting_plan" && (e.PlanSha == null || e.PlanApproved)) return false;
+        if (e.PlanRequired && !e.PlanApproved && (e.Pr != null || e.State is "building" or "review" or "revise")) return false;
         if (e.State == "building")
         {
             if (!BuildId(e.RunId) || e.Started == null || e.PrevState is not ("ready" or "revise")) return false;
         }
         else if (e.Started != null || e.RunId != null || e.PublishIntent != null) return false;
-        if (e.State == "held" && e.PrevState is not ("ready" or "revise" or "review" or "awaiting_human")) return false;
-        if (e.State=="withdrawn" && e.PrevState is not (null or "ready" or "review" or "revise" or "awaiting_human")) return false;
+        if (e.State == "held" && e.PrevState is not ("ready" or "revise" or "review" or "awaiting_human" or "awaiting_plan")) return false;
+        if (e.State=="withdrawn" && e.PrevState is not (null or "ready" or "review" or "revise" or "awaiting_human" or "awaiting_plan")) return false;
         if (e.State is not ("building" or "held" or "withdrawn") && e.PrevState != null) return false;
         if (e.PublishIntent is {} intent && (intent.RunId != e.RunId || !Branch(intent.Branch) ||
             intent.Branch != e.Branch || !IsSha(intent.Head))) return false;
@@ -95,8 +103,10 @@ public sealed class QueueStore(string directory)
         entries.TryGetValue(key, out var e);
         var now = DateTimeOffset.UtcNow;
         if (e != null) Require(string.Equals(e.Owner, parts[0], StringComparison.OrdinalIgnoreCase), "Repository owner differs");
-        if (action is ["ready", var sha])
+        if (action is ["ready", _] or ["ready", _, "plan"])
         {
+            string sha = action[1];
+            bool plan = action.Length == 3;
             Require(IsSha(sha), "Invalid spec SHA");
             if (e?.SpecSha == sha)
             {
@@ -107,7 +117,7 @@ public sealed class QueueStore(string directory)
                 return entries[key];
             }
             Require(e?.State != "building", "Reconcile the active build before replacing its spec");
-            e = new QueueEntry(parts[1], parts[0], spec, sha, e?.Created ?? now);
+            e = new QueueEntry(parts[1], parts[0], spec, sha, e?.Created ?? now) { PlanRequired = plan };
         }
         else
         {
@@ -128,7 +138,7 @@ public sealed class QueueStore(string directory)
     {
         switch (action)
         {
-            case ["claim", var run] when e.State is "ready" or "revise":
+            case ["claim", var run] when e.State is "ready" or "revise" && (!e.PlanRequired || e.PlanApproved):
                 Require(BuildId(run), "Invalid build run ID");
                 return e with { State = "building", PrevState = e.State, RunId = run, Started = now };
             case ["failed", var run] when Active(e, run) && e.PublishIntent == null:
@@ -148,7 +158,8 @@ public sealed class QueueStore(string directory)
                 Require(int.TryParse(number, System.Globalization.NumberStyles.None, null, out int pr) && pr > 0, "Invalid PR number");
                 if (e.State == "review" && e.Pr?.Number == pr && e.PublishedHead == head && e.PublishedRun == run && e.Branch == branch) return e;
                 Require(Active(e, run) && e.PublishIntent?.Head == head && e.PublishIntent.Branch == branch, "Result does not match pending publication");
-                return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null,
+                // Attempts count failures only (Linux Poe H7): reaching review restores the full retry budget.
+                return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null, Attempts = 0,
                     Pr = new Pull(pr, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr}") };
             case ["verdict", var head, var verdict] when e.State == "review":
                 Require(head == e.PublishedHead && verdict is "approve" or "changes" or "block", "Invalid verdict or stale review head");
@@ -156,18 +167,30 @@ public sealed class QueueStore(string directory)
                 return e with { LastReviewedSha = head, LastVerdict = verdict, State = revise ? "revise" : "awaiting_human",
                     AutoRevisions = e.AutoRevisions + (revise ? 1 : 0) };
             case ["revise"] when e.State == "awaiting_human": return e with { State = "revise" };
-            case ["hold"] when e.State is "ready" or "revise" or "review" or "awaiting_human":
+            case ["planned", var plan] when e.State == "ready" && e.PlanRequired && !e.PlanApproved && e.PlanSha == null:
+                Require(IsPlanSha(plan), "Invalid plan digest");
+                return e with { State = "awaiting_plan", PlanSha = plan };
+            case ["plan-failed"] when e.State == "ready" && e.PlanRequired && !e.PlanApproved && e.PlanSha == null:
+                return e with { State = e.Attempts + 1 >= MaxAttempts ? "failed" : "ready", Attempts = e.Attempts + 1 };
+            case ["approve-plan", var plan] when e.State == "awaiting_plan":
+                Require(plan == e.PlanSha, "Stale plan approval");
+                return e with { State = "ready", PlanApproved = true, Attempts = 0 };
+            case ["reject-plan", var plan] when e.State == "awaiting_plan":
+                Require(plan == e.PlanSha, "Stale plan rejection");
+                return e with { State = e.Attempts + 1 >= MaxAttempts ? "failed" : "ready", PlanSha = null, Attempts = e.Attempts + 1 };
+            case ["hold"] when e.State is "ready" or "revise" or "review" or "awaiting_human" or "awaiting_plan":
                 return e with { State = "held", PrevState = e.State };
             case ["resume"] when e.State == "held": return Idle(e, e.PrevState!);
             case ["merged"] when e.Pr != null && e.State != "building": return Idle(e,"done");
             case ["closed"] when e.Pr != null && e.State != "building": return Idle(e,"closed");
-            case ["withdraw"] when e.State != "building": return Idle(e,"withdrawn") with { PrevState=e.State=="held"?e.PrevState:e.State is "ready" or "review" or "revise" or "awaiting_human"?e.State:null };
+            case ["withdraw"] when e.State != "building": return Idle(e,"withdrawn") with { PrevState=e.State=="held"?e.PrevState:e.State is "ready" or "review" or "revise" or "awaiting_human" or "awaiting_plan"?e.State:null };
             default: throw new InvalidOperationException("Queue transition refused from " + e.State);
         }
     }
 
     static QueueEntry Idle(QueueEntry e, string state) => e with { State = state, PrevState = null, RunId = null, Started = null };
     static bool Active(QueueEntry e, string run) => e.State == "building" && e.RunId == run;
+    public static bool IsPlanSha(string? value) => value != null && Regex.IsMatch(value, @"\A[0-9a-f]{64}\z");
     static bool IsSha(string? value) => value != null && Regex.IsMatch(value, @"\A[0-9a-f]{40}\z");
     static void Require(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
 
