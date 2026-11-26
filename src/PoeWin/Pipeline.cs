@@ -82,7 +82,7 @@ public static partial class ProjectFiles
     public static string Blob(byte[] bytes) => Convert.ToHexStringLower(SHA1.HashData(
         Encoding.ASCII.GetBytes($"blob {bytes.Length}\0").Concat(bytes).ToArray()));
     public static int? Priority(string text) => FrontMatter(text)?.Priority;
-    // Front matter: poe: ready (required), poe-priority: 1..5, poe-plan: approve (opt-in plan approval).
+    // Front matter: poe: ready (required), poe-priority: 1..5, poe-plan: required|none (Linux Poe §5.2 spelling).
     public static (int Priority, bool Plan)? FrontMatter(string text)
     {
         string[] lines = text.TrimStart('\uFEFF').Replace("\r\n","\n").Split('\n');
@@ -97,7 +97,7 @@ public static partial class ProjectFiles
             if (kv[0].Trim() == "poe") ready = value == "ready";
             if (kv[0].Trim() == "poe-priority" && int.TryParse(value,out int p) && p is >= 1 and <= 5) priority = p;
             // Any other poe-plan value makes the spec not ready instead of silently skipping approval.
-            if (kv[0].Trim() == "poe-plan") { plan = value == "approve"; invalid |= !plan; }
+            if (kv[0].Trim() == "poe-plan") { plan = value == "required"; invalid |= value is not ("required" or "none"); }
         }
         return null;
     }

@@ -23,7 +23,7 @@ public sealed record QueueEntry(string Repo, string Owner, string Spec, string S
     public string? PublishedHead { get; init; }
     public string? LastReviewedSha { get; init; }
     public string? LastVerdict { get; init; }
-    // Opt-in plan approval (poe-plan: approve). PlanSha pins the exact plan the operator saw.
+    // Opt-in plan approval (poe-plan: required). PlanSha pins the exact plan the operator saw.
     public bool PlanRequired { get; init; }
     public string? PlanSha { get; init; }
     public bool PlanApproved { get; init; }
@@ -158,7 +158,8 @@ public sealed class QueueStore(string directory)
                 Require(int.TryParse(number, System.Globalization.NumberStyles.None, null, out int pr) && pr > 0, "Invalid PR number");
                 if (e.State == "review" && e.Pr?.Number == pr && e.PublishedHead == head && e.PublishedRun == run && e.Branch == branch) return e;
                 Require(Active(e, run) && e.PublishIntent?.Head == head && e.PublishIntent.Branch == branch, "Result does not match pending publication");
-                return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null,
+                // Attempts count failures only (Linux Poe H7): reaching review restores the full retry budget.
+                return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null, Attempts = 0,
                     Pr = new Pull(pr, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr}") };
             case ["verdict", var head, var verdict] when e.State == "review":
                 Require(head == e.PublishedHead && verdict is "approve" or "changes" or "block", "Invalid verdict or stale review head");

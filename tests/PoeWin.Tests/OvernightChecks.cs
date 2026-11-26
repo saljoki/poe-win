@@ -105,7 +105,7 @@ static class OvernightChecks
         string state=Directory.CreateDirectory(Path.Combine(home,"plan-case")).FullName;
         string controls=Directory.CreateDirectory(Path.Combine(home,"operator-controls")).FullName;
         Directory.CreateDirectory(Path.Combine(home,"operator-view"));
-        using var handler=new RepoService { SpecBody="---\npoe: ready\npoe-plan: approve\n---\nReplace old with new." };
+        using var handler=new RepoService { SpecBody="---\npoe: ready\npoe-plan: required\n---\nReplace old with new." };
         using var http=new HttpClient(handler);
         var jobs=new Jobs();
         var pipeline=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs);
