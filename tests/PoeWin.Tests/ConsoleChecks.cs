@@ -59,6 +59,16 @@ static class ConsoleChecks
         var stale=Post("/cancel");stale.Request.QueryString=new QueryString("?id=stale");Check(stale,409,"stale run cannot be cancelled");
         var cancel=Post("/cancel");cancel.Request.QueryString=new QueryString("?id="+id);Check(cancel,204,"operator cancels displayed run");
         if (!File.Exists(Path.Combine(controls,"cancel-"+id))) throw new Exception("Cancellation not recorded");
+        string planId=new string('c',64);
+        File.WriteAllText(Path.Combine(view,"overview.json"),"{\"systemPaused\":false,\"current\":null,\"runs\":[],\"queue\":[{\"spec\":\"specs/a.md\",\"state\":\"awaiting_plan\",\"plan\":{\"id\":\""+planId+"\",\"text\":\"p\"}}]}");
+        var unseen=Post("/approve-plan");unseen.Request.QueryString=new QueryString("?id="+new string('d',64));Check(unseen,409,"unseen plan cannot be approved");
+        var bad=Post("/reject-plan");bad.Request.QueryString=new QueryString("?id=..%5Cstate");Check(bad,409,"malformed plan id refused");
+        var noHeader=Post("/approve-plan");noHeader.Request.Headers.Remove("X-Poe-Operator");noHeader.Request.QueryString=new QueryString("?id="+planId);
+        Check(noHeader,403,"plan approval requires the control header");
+        var approve=Post("/approve-plan");approve.Request.QueryString=new QueryString("?id="+planId);Check(approve,204,"operator approves displayed plan");
+        var reject=Post("/reject-plan");reject.Request.QueryString=new QueryString("?id="+planId);Check(reject,204,"operator rejects displayed plan");
+        if (!File.Exists(Path.Combine(controls,"approve-plan-"+planId)) || !File.Exists(Path.Combine(controls,"reject-plan-"+planId)))
+            throw new Exception("Plan decision not recorded");
         Check(Request("/state/worker.dpapi"),404,"console exposes only explicit resources");
     }
 }

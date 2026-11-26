@@ -85,6 +85,19 @@ try
     Do("ready", new string('1', 40));
     for (int n = 1; n <= QueueStore.MaxAttempts; n++) { Do("claim", build); Do("failed", build); }
     Check(queue.Read().Single().Value.State == "failed", "failed builds stop at attempt limit");
+    QueueEntry Plan(params string[] action) => queue.Apply("saljoki/fixture", "specs/planned.md", action);
+    string digest = new string('a', 64);
+    Check(Plan("ready", sha, "plan").PlanRequired, "plan opt-in recorded from the spec");
+    Refuses(() => Plan("claim", build), "build refused before plan approval");
+    Check(Plan("planned", digest).State == "awaiting_plan", "plan awaits operator approval");
+    Refuses(() => Plan("approve-plan", new string('b', 64)), "stale plan approval refused");
+    Check(Plan("hold").PrevState == "awaiting_plan" && Plan("resume").State == "awaiting_plan", "hold preserves the pending plan");
+    Check(Plan("approve-plan", digest).PlanApproved && Plan("claim", build).State == "building", "approved plan permits the build");
+    Plan("recover", build);
+    var replaced = Plan("ready", new string('2', 40), "plan");
+    Check(!replaced.PlanApproved && replaced.PlanSha == null && replaced.State == "ready", "spec change resets plan approval");
+    for (int n = 1; n <= QueueStore.MaxAttempts; n++) Plan("plan-failed");
+    Check(queue.Read()["fixture:specs/planned.md"].State == "failed", "failed planning stops at attempt limit");
     const string nullEntry = "{\"fixture:specs/pilot.md\":null}";
     File.WriteAllText(queuePath, nullEntry);
     try { Do("ready", sha); throw new Exception("Accepted null queue entry"); } catch (InvalidDataException) { }

@@ -28,6 +28,7 @@ public interface IRepository
 public interface IOvernightJobs
 {
     Edit[] Author(QueueEntry entry, Snapshot parent, string feedback);
+    string Plan(QueueEntry entry, Snapshot parent, string feedback);
     void Test(Run run, Dictionary<string,Source> files);
     Assessment Review(QueueEntry entry, Snapshot before, Snapshot after);
 }
@@ -80,19 +81,22 @@ public static partial class ProjectFiles
     }
     public static string Blob(byte[] bytes) => Convert.ToHexStringLower(SHA1.HashData(
         Encoding.ASCII.GetBytes($"blob {bytes.Length}\0").Concat(bytes).ToArray()));
-    public static int? Priority(string text)
+    public static int? Priority(string text) => FrontMatter(text)?.Priority;
+    // Front matter: poe: ready (required), poe-priority: 1..5, poe-plan: approve (opt-in plan approval).
+    public static (int Priority, bool Plan)? FrontMatter(string text)
     {
         string[] lines = text.TrimStart('\uFEFF').Replace("\r\n","\n").Split('\n');
         if (lines[0] != "---") return null;
-        bool ready = false; int priority = 3;
+        bool ready = false, plan = false; int priority = 3;
         foreach (var line in lines.Skip(1))
         {
-            if (line == "---") return ready ? priority : null;
+            if (line == "---") return ready ? (priority, plan) : null;
             string[] kv = line.Split(':',2);
             if (kv.Length != 2) continue;
             string value = kv[1].Split('#',2)[0].Trim().Trim('\'', '"');
             if (kv[0].Trim() == "poe") ready = value == "ready";
             if (kv[0].Trim() == "poe-priority" && int.TryParse(value,out int p) && p is >= 1 and <= 5) priority = p;
+            if (kv[0].Trim() == "poe-plan") plan = value == "approve";
         }
         return null;
     }
@@ -103,6 +107,11 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
     readonly QueueStore queue = new(state);
     readonly RunStore runs = new(state);
     readonly OperatorReports reports = new(state);
+    public const int MaxPlan = 16000;
+    string Controls => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!,"operator-controls");
+    public static string PlanPath(string state, string sha) => Path.Combine(state,"plan-"+sha+".md");
+    string PlanDigest(QueueEntry e, string plan) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{target.Repository}/{e.Spec}/{e.SpecSha}\n{plan}")));
     string FeedbackPath(QueueEntry e) => Path.Combine(state,"feedback-" +
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{target.Repository}/{e.Spec}/{e.SpecSha}"))) + ".txt");
     QueueEntry Act(QueueEntry e, params string[] op) => queue.Apply(target.Repository,e.Spec,op);
@@ -141,13 +150,14 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         foreach (var (path,src) in tip.Files)
         {
             if (!Regex.IsMatch(path,@"\Aspecs/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.md\z")) continue;
-            if (ProjectFiles.Priority(ProjectFiles.Utf8.GetString(src.Bytes)) is not int p) continue;
+            if (ProjectFiles.FrontMatter(ProjectFiles.Utf8.GetString(src.Bytes)) is not (int p, bool plan)) continue;
             ready.Add(path,p);
-            queue.Apply(target.Repository,path,"ready",ProjectFiles.Blob(src.Bytes));
+            string blob = ProjectFiles.Blob(src.Bytes);
+            queue.Apply(target.Repository,path,plan ? ["ready",blob,"plan"] : ["ready",blob]);
         }
         foreach (var e in Entries().ToArray())
         {
-            if (e.State is "ready" or "revise" or "held" or "review" or "awaiting_human" && !ready.ContainsKey(e.Spec)) Act(e,"withdraw");
+            if (e.State is "ready" or "revise" or "held" or "review" or "awaiting_human" or "awaiting_plan" && !ready.ContainsKey(e.Spec)) Act(e,"withdraw");
             else if (e.Pr != null && e.State is "review" or "awaiting_human" or "revise" or "held")
             {
                 var pull = remote.Inspect(e);
@@ -157,13 +167,68 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 else if (pull.RevisionRequested && e.State=="awaiting_human") Act(e,"revise");
             }
         }
+        ConsumePlanDecisions();
         var review = Entries().FirstOrDefault(e => e.State == "review");
         if (review != null && ProviderStop.Blocked(state,"claude")==null) { Review(review); return true; }
         var next = Entries().Where(e => e.State is "ready" or "revise").OrderBy(e => ready.GetValueOrDefault(e.Spec,5))
             .ThenBy(e => e.Spec,StringComparer.Ordinal).FirstOrDefault();
         if (next == null || ProviderStop.Blocked(state,"codex")!=null) return false;
-        Build(next,tip);
+        if (next.PlanRequired && !next.PlanApproved) Plan(next,tip);
+        else Build(next,tip);
         return true;
+    }
+
+    // The console identity can only create empty marker files named for the exact
+    // plan digest it was shown; the coordinator applies them under the queue lock.
+    void ConsumePlanDecisions()
+    {
+        if (!Directory.Exists(Controls)) return;
+        var markers = Directory.EnumerateFiles(Controls,"*-plan-*").Select(f => Path.GetFileName(f))
+            .Where(n => Regex.IsMatch(n,@"\A(?:approve|reject)-plan-[0-9a-f]{64}\z")).ToHashSet(StringComparer.Ordinal);
+        if (markers.Count == 0) return;
+        foreach (var e in Entries().Where(x => x.State == "awaiting_plan").ToArray())
+        {
+            if (markers.Contains("reject-plan-"+e.PlanSha))
+            {
+                RunStore.Atomic(FeedbackPath(e),"The operator rejected this plan. Propose a different approach:\n"+File.ReadAllText(PlanPath(state,e.PlanSha!)));
+                Act(e,"reject-plan",e.PlanSha!);
+            }
+            else if (markers.Contains("approve-plan-"+e.PlanSha)) Act(e,"approve-plan",e.PlanSha!);
+        }
+        foreach (string name in markers) File.Delete(Path.Combine(Controls,name));
+        runs.ExportOverview();
+    }
+
+    void Plan(QueueEntry e, Snapshot tip)
+    {
+        var run = runs.Begin("plan",e.Repo,e.Spec,"codex","plan");
+        try
+        {
+            string feedback = File.Exists(FeedbackPath(e)) ? File.ReadAllText(FeedbackPath(e)) : "";
+            string plan = jobs.Plan(e,tip,feedback).Trim();
+            if (plan.Length is 0 or > MaxPlan) throw new InvalidDataException("Plan must be 1.." + MaxPlan + " characters");
+            CheckRun(run);
+            if (!remote.SpecCurrent(e)) throw new InvalidOperationException("Specification changed during planning");
+            string digest = PlanDigest(e,plan);
+            RunStore.Atomic(PlanPath(state,digest),plan);
+            Act(e,"planned",digest);
+            File.Delete(FeedbackPath(e));
+            runs.Finish(run,"ok","Plan awaiting operator approval");
+        }
+        catch (ProviderStop stop)
+        {
+            stop.Record(state);
+            runs.Finish(run,stop.Status,stop.Message);
+            throw;
+        }
+        catch
+        {
+            var current = Entries().Single(x => x.Spec == e.Spec);
+            if (!reports.Paused && !runs.Cancelled(run.Id) && current.State == "ready" && current.PlanRequired && current.PlanSha == null)
+                Act(current,"plan-failed");
+            runs.Finish(run,"fail","Planning stopped; inspect supervisor diagnostics");
+            throw;
+        }
     }
 
     QueueEntry Publish(QueueEntry e, Run run)
@@ -199,6 +264,13 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             Act(e,"claim",run.Id);
             var parent = e.PublishedHead == null ? tip : remote.Snapshot(e.PublishedHead);
             string feedback = File.Exists(FeedbackPath(e)) ? File.ReadAllText(FeedbackPath(e)) : "";
+            if (e.PlanRequired)
+            {
+                string approved = PlanPath(state,e.PlanSha ?? throw new InvalidDataException("Missing approved plan"));
+                string text = File.ReadAllText(approved);
+                if (PlanDigest(e,text) != e.PlanSha) throw new InvalidDataException("Approved plan does not match its digest");
+                feedback = "Operator-approved implementation plan (follow it):\n" + text + "\n" + feedback;
+            }
             if (e.Pr != null)
             {
                 var pull = remote.Inspect(e);

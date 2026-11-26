@@ -143,7 +143,9 @@ public sealed class RunStore(string state)
         var recent=Rows().Where(r=>Id(r)!=null).TakeLast(50).Reverse().Select(r=>new {
             id=Id(r),status=r.TryGetProperty("status",out var st)?st.ToString():"",
             summary=r.TryGetProperty("summary",out var msg)?msg.ToString():"" });
-        var queue=new QueueStore(state).Read().Values.OrderBy(e=>e.Spec).Select(e=>new {spec=e.Spec,state=e.State});
+        var queue=new QueueStore(state).Read().Values.OrderBy(e=>e.Spec).Select(e=>new {spec=e.Spec,state=e.State,
+            plan=e.State=="awaiting_plan" && File.Exists(Pipeline.PlanPath(state,e.PlanSha!)) ?
+                new {id=e.PlanSha,text=File.ReadAllText(Pipeline.PlanPath(state,e.PlanSha!))} : null});
         Atomic(Path.Combine(view,"overview.json"),JsonSerializer.Serialize(new {
             updated=DateTimeOffset.UtcNow,systemPaused=new OperatorReports(state).SystemPaused,current=Current()?.Id,queue,runs=recent }));
     }

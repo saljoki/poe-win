@@ -93,7 +93,7 @@ public static class OperatorConsole
                     return;
             }
         }
-        if (HttpMethods.IsPost(ctx.Request.Method) && path is "/pause" or "/resume" or "/cancel")
+        if (HttpMethods.IsPost(ctx.Request.Method) && path is "/pause" or "/resume" or "/cancel" or "/approve-plan" or "/reject-plan")
         {
             if (ctx.Request.Headers.Origin.ToString()!="https://"+authority || ctx.Request.Headers["X-Poe-Operator"].ToString()!="1")
             { ctx.Response.StatusCode=403; return; }
@@ -106,6 +106,19 @@ public static class OperatorConsole
                     using var snapshot=JsonDocument.Parse(input);
                     run=snapshot.RootElement.GetProperty("current").GetString();
                     if (run==null || ctx.Request.Query["id"].ToString()!=run) { ctx.Response.StatusCode=409; return; }
+                }
+                else if (path is "/approve-plan" or "/reject-plan")
+                {
+                    // Only a plan digest currently displayed as awaiting approval can be decided.
+                    string id=ctx.Request.Query["id"].ToString();
+                    using var input=ReadView(view);
+                    using var snapshot=JsonDocument.Parse(input);
+                    bool shown=snapshot.RootElement.TryGetProperty("queue",out var queue) && queue.ValueKind==JsonValueKind.Array &&
+                        queue.EnumerateArray().Any(q=>q.TryGetProperty("state",out var st) && st.GetString()=="awaiting_plan" &&
+                            q.TryGetProperty("plan",out var plan) && plan.ValueKind==JsonValueKind.Object &&
+                            plan.TryGetProperty("id",out var pid) && pid.ValueKind==JsonValueKind.String && pid.GetString()==id);
+                    if (!ValidPlan(id) || !shown) { ctx.Response.StatusCode=409; return; }
+                    run=id;
                 }
                 Control(home,path,run);
                 ctx.Response.StatusCode=204;
@@ -123,7 +136,8 @@ public static class OperatorConsole
         catch (FileNotFoundException) { return false; }
         catch (DirectoryNotFoundException) { return false; }
     }
-    public static bool ValidRun(string? id) => id!=null && Regex.IsMatch(id,@"\A(?:build|review)-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-z0-9]{4}\z");
+    public static bool ValidPlan(string? id) => id!=null && Regex.IsMatch(id,@"\A[0-9a-f]{64}\z");
+    public static bool ValidRun(string? id) => id!=null && Regex.IsMatch(id,@"\A(?:build|review|plan)-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-z0-9]{4}\z");
     public static void Control(string home,string path,string? run=null)
     {
         string controls=Path.Combine(home,"operator-controls");
@@ -134,6 +148,10 @@ public static class OperatorConsole
             case "/resume": File.Delete(pause); break;
             case "/cancel" when ValidRun(run):
                 using (File.Open(Path.Combine(controls,"cancel-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)) { } break;
+            case "/approve-plan" when ValidPlan(run):
+                using (File.Open(Path.Combine(controls,"approve-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)) { } break;
+            case "/reject-plan" when ValidPlan(run):
+                using (File.Open(Path.Combine(controls,"reject-plan-"+run),FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)) { } break;
             default: throw new InvalidDataException("Unknown operator control or invalid run ID");
         }
     }
@@ -142,6 +160,7 @@ public static class OperatorConsole
     <title>Poe operator console</title><h1>Poe operator console</h1>
     <p id="status" role="status"></p><button id="pause">Pause</button> <button id="resume">Resume dashboard pause</button>
     <button id="cancel" disabled>Cancel current run</button>
+    <h2>Plans awaiting approval</h2><div id="plans"><p>None</p></div>
     <h2>Queue</h2><ul id="queue"></ul><h2>Recent runs</h2><ul id="runs"></ul>
     <script src="/console.js" defer></script></html>
     """;
@@ -155,7 +174,20 @@ public static class OperatorConsole
         const v=await r.json();current=v.current;el('cancel').disabled=!current;
         el('status').textContent=(v.paused?'Paused':'Running')+' · '+(current||'Idle')+' · Updated '+v.updated;
         list('queue',v.queue.map(x=>x.spec+' — '+x.state));list('runs',v.runs.map(x=>x.id+' — '+x.status+' — '+x.summary));
+        plans(v.queue.filter(x=>x.state==='awaiting_plan'&&x.plan));
       } catch(e){el('status').textContent=e.message;el('cancel').disabled=true;}
+    }
+    function plans(items){
+      const shown=items.map(x=>x.plan.id).join(','); if(el('plans').dataset.shown===shown)return; el('plans').dataset.shown=shown;
+      if(!items.length){const p=document.createElement('p');p.textContent='None';el('plans').replaceChildren(p);return;}
+      el('plans').replaceChildren(...items.map(x=>{
+        const box=document.createElement('section'),h=document.createElement('h3'),pre=document.createElement('pre');
+        h.textContent=x.spec;pre.textContent=x.plan.text;pre.style.whiteSpace='pre-wrap';
+        const buttons=['approve','reject'].map(kind=>{const b=document.createElement('button');
+          b.textContent=kind==='approve'?'Approve plan':'Reject plan';
+          b.onclick=async()=>{const r=await fetch('/'+kind+'-plan?id='+encodeURIComponent(x.plan.id),{method:'POST',headers:{'X-Poe-Operator':'1'}});
+            el('status').textContent=r.ok?'Plan decision recorded; applied on the next run':'Request refused ('+r.status+')';};return b;});
+        box.append(h,pre,...buttons);return box;}));
     }
     for(const id of ['pause','resume','cancel']) el(id).onclick=async()=>{
       const path='/'+id+(id==='cancel'?'?id='+encodeURIComponent(current):'');

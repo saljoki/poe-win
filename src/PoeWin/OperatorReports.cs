@@ -39,7 +39,7 @@ public sealed class OperatorReports(string state)
         foreach (var (key, entry) in entries.OrderBy(x => x.Key))
         {
             if (entry.PublishIntent != null) text.Add($"Reconcile {key} at {entry.PublishIntent.Head}");
-            else if (entry.State is "failed" or "awaiting_human" or "held") text.Add($"{entry.State} {key} {entry.Pr?.Url}".TrimEnd());
+            else if (entry.State is "failed" or "awaiting_human" or "held" or "awaiting_plan") text.Add($"{entry.State} {key} {entry.Pr?.Url}".TrimEnd());
         }
         if (text.Count == 2) text.Add("No queue entries need attention");
         RunStore.Atomic(Path.Combine(state, "triage.txt"), string.Join(Environment.NewLine, text) + Environment.NewLine);

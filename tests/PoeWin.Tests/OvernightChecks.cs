@@ -88,6 +88,7 @@ static class OvernightChecks
             catch (InvalidDataException) { }
         }
         Check(true,"rejects invalid Windows paths and protected edits");
+        PlanApproval(state,Check);
         File.WriteAllText(Path.Combine(state,"PAUSE"),"operator");
         int calls=handler.Calls;
         Check(!Tick() && calls==handler.Calls,"paused scheduler makes zero provider requests");
@@ -97,6 +98,40 @@ static class OvernightChecks
             string output=SubscriptionCli.Invoke(role,Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult();
             Check(output=="fixture result",role+" native CLI adapter with an offline executable");
         }
+    }
+
+    static void PlanApproval(string home,Action<bool,string> Check)
+    {
+        string state=Directory.CreateDirectory(Path.Combine(home,"plan-case")).FullName;
+        string controls=Directory.CreateDirectory(Path.Combine(home,"operator-controls")).FullName;
+        Directory.CreateDirectory(Path.Combine(home,"operator-view"));
+        using var handler=new RepoService { SpecBody="---\npoe: ready\npoe-plan: approve\n---\nReplace old with new." };
+        using var http=new HttpClient(handler);
+        var jobs=new Jobs();
+        var pipeline=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs);
+        var queue=new QueueStore(state);
+        QueueEntry Entry()=>queue.Read().Single().Value;
+
+        Check(pipeline.Tick() && Entry().State=="awaiting_plan" && jobs.Plans==1 && jobs.Authors==0 && handler.PrCreated==0,
+            "opt-in spec is planned before any build");
+        Check(!pipeline.Tick() && jobs.Plans==1 && jobs.Authors==0,"unapproved plan blocks the build");
+        string first=Entry().PlanSha!;
+        Check(File.ReadAllText(Path.Combine(home,"operator-view","overview.json")).Contains(first) &&
+            File.ReadAllText(Path.Combine(home,"operator-view","overview.json")).Contains("Plan v1"),"dashboard snapshot shows the pending plan");
+        File.WriteAllText(Path.Combine(controls,"approve-plan-"+new string('e',64)),"");
+        pipeline.Tick();
+        Check(Entry().State=="awaiting_plan" && !Entry().PlanApproved && !Directory.EnumerateFiles(controls,"*-plan-*").Any(),
+            "approval for an unseen plan is discarded");
+        File.WriteAllText(Path.Combine(controls,"reject-plan-"+first),"");
+        Check(pipeline.Tick() && jobs.Plans==2 && jobs.PlanFeedback.Contains("rejected") && jobs.PlanFeedback.Contains("Plan v1") &&
+            Entry().State=="awaiting_plan" && Entry().PlanSha!=first && Entry().Attempts==1,"rejected plan is redrafted with the rejection");
+        File.WriteAllText(Path.Combine(controls,"approve-plan-"+first),"");
+        pipeline.Tick();
+        Check(Entry().State=="awaiting_plan" && jobs.Authors==0,"approving a superseded plan has no effect");
+        File.WriteAllText(Path.Combine(controls,"approve-plan-"+Entry().PlanSha),"");
+        try { pipeline.Tick(); throw new Exception("Missing simulated response loss"); } catch (HttpRequestException) { }
+        Check(jobs.Authors==1 && jobs.Feedback.Contains("Operator-approved implementation plan") && jobs.Feedback.Contains("Plan v2") &&
+            !jobs.Feedback.Contains("rejected") && Entry().PlanApproved && Entry().PublishIntent?.Head==Built,"approved plan reaches the author and the build proceeds");
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -147,10 +182,16 @@ static class OvernightChecks
 
     sealed class Jobs : IOvernightJobs
     {
-        public int Tests, Reviews; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="";
+        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback="";
+        public string Plan(QueueEntry e,Snapshot s,string feedback)
+        {
+            PlanFeedback=feedback;
+            if (s.Head!=Base || e.Spec!=Spec) throw new Exception("Wrong planner inputs");
+            return "Plan v"+(++Plans)+": replace old with new in src/result.txt";
+        }
         public Edit[] Author(QueueEntry e,Snapshot s,string feedback)
         {
-            Feedback=feedback;
+            Feedback=feedback; Authors++;
             if (AuthorStop!=null) throw AuthorStop;
             if (s.Head!=Base || e.Spec!=Spec) throw new Exception("Wrong author inputs");
             return [new("src/result.txt","new")];
@@ -171,6 +212,7 @@ static class OvernightChecks
     sealed class RepoService : HttpMessageHandler
     {
         public int Calls,PrCreated,ReviewPosts; string? reviewBody; public bool Drift,Merged,Held; string? branch;
+        public string SpecBody=SpecText;
         protected override HttpResponseMessage Send(HttpRequestMessage req,CancellationToken cancel)
         {
             Calls++;
@@ -184,16 +226,16 @@ static class OvernightChecks
                 @base=new {@ref="main",repo=new {full_name="sample/demo"}},labels=Held?new[]{new {name="poe-hold"}}:[],state=Merged?"closed":"open",merged_at=Merged?"today":null };
             object output;
             if (path=="git/ref/heads/main") output=Ref(Base);
-            else if (path=="contents/"+Spec) output=new {type="file",sha=ProjectFiles.Blob(Encoding.UTF8.GetBytes(SpecText))};
+            else if (path=="contents/"+Spec) output=new {type="file",sha=ProjectFiles.Blob(Encoding.UTF8.GetBytes(SpecBody))};
             else if (path=="git/commits/"+Base || path=="git/commits/"+Built) output=new {tree=new {sha=path.EndsWith(Base)?Tree1:Tree2}};
             else if (path=="git/trees/"+Tree1 || path=="git/trees/"+Tree2)
             {
-                var files=new Dictionary<string,string>{{Spec,SpecText},{"src/result.txt",path.EndsWith(Tree1)?"old":"new"}};
+                var files=new Dictionary<string,string>{{Spec,SpecBody},{"src/result.txt",path.EndsWith(Tree1)?"old":"new"}};
                 output=new {truncated=false,tree=files.Select(x=>new {path=x.Key,type="blob",mode="100644",sha=ProjectFiles.Blob(Encoding.UTF8.GetBytes(x.Value)),size=Encoding.UTF8.GetByteCount(x.Value)})};
             }
             else if (path.StartsWith("git/blobs/"))
             {
-                string content=new[]{SpecText,"old","new"}.Single(x=>path.EndsWith(ProjectFiles.Blob(Encoding.UTF8.GetBytes(x))));
+                string content=new[]{SpecBody,"old","new"}.Single(x=>path.EndsWith(ProjectFiles.Blob(Encoding.UTF8.GetBytes(x))));
                 output=new {encoding="base64",content=Convert.ToBase64String(Encoding.UTF8.GetBytes(content))};
             }
             else if (method=="POST" && path=="git/trees" && body.GetProperty("tree")[0].GetProperty("content").GetString()=="new") output=new {sha=Tree2};
