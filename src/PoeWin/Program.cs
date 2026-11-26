@@ -64,10 +64,10 @@ static class Program
                     }
                     new Notifier(State).Send(triage);
                     return 0;
-                case ["queue", _, _, "approve-plan" or "reject-plan", var digest]:
+                case ["queue", _, _, "approve-plan" or "reject-plan", var digest, .. var noteWords] when (args[3]=="approve-plan") == (noteWords.Length==0):
                     // Applied by the coordinator with the console decisions, so rejection feedback is kept.
                     Directory.CreateDirectory(Path.Combine(Home,"operator-controls"));
-                    OperatorConsole.Control(Home,"/"+args[3],digest);
+                    OperatorConsole.Control(Home,"/"+args[3],digest,noteWords.Length==0 ? null : string.Join(' ',noteWords));
                     Console.WriteLine("recorded; applied on the next activation");
                     return 0;
                 case ["queue", var repository, var spec, .. var action]:

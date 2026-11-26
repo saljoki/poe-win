@@ -139,16 +139,20 @@ static class OvernightChecks
         Check(Entry().State=="awaiting_plan" && !Entry().PlanApproved && !Directory.EnumerateFiles(controls,"*-plan-*").Any(),
             "approval for an unseen plan is discarded");
         File.WriteAllText(Path.Combine(controls,"reject-plan-"+first),"");
-        Check(pipeline.Tick() && jobs.Plans==2 && jobs.PlanFeedback.Contains("rejected") && jobs.PlanFeedback.Contains("Plan v1") &&
-            Entry().State=="awaiting_plan" && Entry().PlanSha!=first && Entry().Attempts==1,"rejected plan is redrafted with the rejection");
+        pipeline.Tick();
+        Check(Entry().State=="awaiting_plan" && Entry().PlanSha==first && jobs.Plans==1,"a change request without a note is discarded");
+        File.WriteAllText(Path.Combine(controls,"reject-plan-"+first),"Use a feature flag instead.");
+        Check(pipeline.Tick() && jobs.Plans==2 && jobs.PlanFeedback.Contains("Plan v1") &&
+            jobs.PlanFeedback.Contains("Use a feature flag instead.") &&
+            Entry().State=="awaiting_plan" && Entry().PlanSha!=first && Entry().Attempts==0 && Entry().PlanFailures==0,"requested changes and the operator's note reach the redraft");
         File.WriteAllText(Path.Combine(controls,"approve-plan-"+first),"");
         pipeline.Tick();
         Check(Entry().State=="awaiting_plan" && jobs.Authors==0,"approving a superseded plan has no effect");
         File.WriteAllText(Path.Combine(controls,"approve-plan-"+Entry().PlanSha),"");
         try { pipeline.Tick(); throw new Exception("Missing simulated response loss"); } catch (HttpRequestException) { }
         Check(jobs.Authors==1 && jobs.Feedback.Contains("Operator-approved implementation plan") && jobs.Feedback.Contains("Plan v2") &&
-            !jobs.Feedback.Contains("rejected") && Entry().PlanApproved && Entry().PublishIntent?.Head==Built,"approved plan reaches the author and the build proceeds");
-        Check(telegram.Texts.Count(t=>t.Contains("Plan ready for approval"))==2 && telegram.Texts.Any(t=>t.Contains("Plan rejected")) &&
+            !jobs.Feedback.Contains("feature flag") && Entry().PlanApproved && Entry().PublishIntent?.Head==Built,"approved plan reaches the author and the build proceeds");
+        Check(telegram.Texts.Count(t=>t.Contains("Plan ready for approval"))==2 && telegram.Texts.Any(t=>t.Contains("Changes requested for the plan")) &&
             telegram.Texts.Any(t=>t.Contains("Plan approved: sample/demo specs/change.md")) && !telegram.Texts.Any(t=>t.Contains("Plan v")),
             "plan events are sent to Telegram without plan text");
     }
@@ -202,9 +206,9 @@ static class OvernightChecks
     sealed class Jobs : IOvernightJobs
     {
         public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits; public bool BadVerdict;
-        public string Plan(QueueEntry e,Snapshot s,string feedback)
+        public string Plan(QueueEntry e,Snapshot s,string rejectedPlan,string? operatorNote)
         {
-            PlanFeedback=feedback;
+            PlanFeedback=rejectedPlan+"|"+operatorNote;
             if (s.Head!=Base || e.Spec!=Spec) throw new Exception("Wrong planner inputs");
             return "Plan v"+(++Plans)+": replace old with new in src/result.txt";
         }

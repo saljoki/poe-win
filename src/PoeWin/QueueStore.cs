@@ -30,6 +30,8 @@ public sealed record QueueEntry(string Repo, string Owner, string Spec, string S
     // An open PR from an earlier version of this spec, closed once the new version is published.
     public Pull[]? Supersedes { get; init; }
     public int ReviewFailures { get; init; }
+    public int PlanFailures { get; init; }
+    public int PlanRevisions { get; init; }
 }
 
 // The trusted coordinator owns this file. Each operation reads the latest durable
@@ -40,6 +42,8 @@ public sealed class QueueStore(string directory)
     public const int MaxAttempts = 3;
     public const int MaxAutoRevisions = 2;
     public const int MaxReviewFailures = 2;
+    public const int MaxPlanFailures = 2; // Linux POE_MAX_PLAN_FAILURES; build attempts are separate
+    public const int MaxPlanRevisions = 10; // a backstop against forged or runaway change requests
     string QueuePath => Path.Combine(directory, "queue.json");
 
     public Dictionary<string, QueueEntry> Read()
@@ -92,7 +96,7 @@ public sealed class QueueStore(string directory)
             intent.Branch != e.Branch || !IsSha(intent.Head))) return false;
         if (e.Supersedes is {} olds && (olds.Length is 0 or > 16 || olds.Any(old => old.Number < 1 || (e.Pr != null && old.Number == e.Pr.Number) ||
             !string.Equals(old.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{old.Number}", StringComparison.OrdinalIgnoreCase)))) return false;
-        if (e.ReviewFailures < 0) return false;
+        if (e.ReviewFailures < 0 || e.PlanFailures < 0 || e.PlanRevisions < 0) return false;
         if (e.Pr is {} pr && (pr.Number < 1 || !IsSha(e.PublishedHead) || !BuildId(e.PublishedRun) ||
             !string.Equals(pr.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr.Number}", StringComparison.OrdinalIgnoreCase))) return false;
         if (e.State is "review" or "revise" or "awaiting_human" or "done" or "closed") return e.Pr != null && Branch(e.Branch);
@@ -187,13 +191,14 @@ public sealed class QueueStore(string directory)
                 Require(IsPlanSha(plan), "Invalid plan digest");
                 return e with { State = "awaiting_plan", PlanSha = plan };
             case ["plan-failed"] when e.State == "ready" && e.PlanRequired && !e.PlanApproved && e.PlanSha == null:
-                return e with { State = e.Attempts + 1 >= MaxAttempts ? "failed" : "ready", Attempts = e.Attempts + 1 };
+                return e with { State = e.PlanFailures + 1 >= MaxPlanFailures ? "failed" : "ready", PlanFailures = e.PlanFailures + 1 };
             case ["approve-plan", var plan] when e.State == "awaiting_plan":
                 Require(plan == e.PlanSha, "Stale plan approval");
-                return e with { State = "ready", PlanApproved = true, Attempts = 0 };
+                return e with { State = "ready", PlanApproved = true };
+            // A rejection is the operator steering the plan, so it is not a failure (Linux "request changes").
             case ["reject-plan", var plan] when e.State == "awaiting_plan":
                 Require(plan == e.PlanSha, "Stale plan rejection");
-                return e with { State = e.Attempts + 1 >= MaxAttempts ? "failed" : "ready", PlanSha = null, Attempts = e.Attempts + 1 };
+                return e with { State = e.PlanRevisions + 1 >= MaxPlanRevisions ? "failed" : "ready", PlanSha = null, PlanRevisions = e.PlanRevisions + 1 };
             case ["hold"] when e.State is "ready" or "revise" or "review" or "awaiting_human" or "awaiting_plan":
                 return e with { State = "held", PrevState = e.State };
             case ["resume"] when e.State == "held": return Idle(e, e.PrevState!);

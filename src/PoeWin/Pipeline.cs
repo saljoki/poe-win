@@ -66,7 +66,7 @@ public sealed record DiffStat(int Files, int Insertions, int Deletions)
 public interface IOvernightJobs
 {
     Edit[] Author(QueueEntry entry, Snapshot parent, string feedback);
-    string Plan(QueueEntry entry, Snapshot parent, string feedback);
+    string Plan(QueueEntry entry, Snapshot parent, string rejectedPlan, string? operatorNote);
     void Test(Run run, Dictionary<string,Source> files);
     Assessment Review(QueueEntry entry, Snapshot before, Snapshot after);
 }
@@ -153,6 +153,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
     readonly OperatorReports reports = new(state);
     public const int MaxPlan = 16000;
     string PlanFeedbackPath(QueueEntry e) => FeedbackPath(e) + ".plan.txt";
+    string PlanNotePath(QueueEntry e) => FeedbackPath(e) + ".note.txt";
     string Controls => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!,"operator-controls");
     // Refuse text the console would show as blank or reorder: controls other than tab and
     // newline, format/bidi/tag characters (including U+FEFF), private-use and invalid UTF-16.
@@ -256,7 +257,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         return Act(e,"superseded");
     }
 
-    // The console identity can only create empty marker files named for the exact
+    // The console identity can only create marker files (holding at most a note) named for the exact
     // plan digest it was shown; the coordinator applies them under the queue lock.
     void ConsumePlanDecisions()
     {
@@ -266,21 +267,26 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         if (markers.Count == 0) return;
         foreach (var e in Entries().Where(x => x.State == "awaiting_plan").ToArray())
         {
-            if (markers.Contains("reject-plan-"+e.PlanSha))
+            // A change request without a valid note is discarded: the note is required (Linux §10).
+            string? note = markers.Contains("reject-plan-"+e.PlanSha) ? MarkerNote(Path.Combine(Controls,"reject-plan-"+e.PlanSha)) : null;
+            if (note != null)
             {
                 string rejected;
                 try { rejected = File.ReadAllText(PlanPath(state,e.PlanSha!)); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { rejected = "[plan text unavailable]"; }
-                string history = File.Exists(PlanFeedbackPath(e)) ? File.ReadAllText(PlanFeedbackPath(e)) : "";
-                RunStore.Atomic(PlanFeedbackPath(e),history+"The operator rejected this plan. Propose a different approach:\n"+rejected+"\n\n");
+                // Only the latest rejected plan and note, as Linux §7.7 step 4, so the prompt stays bounded.
+                RunStore.Atomic(PlanFeedbackPath(e),rejected);
+                RunStore.Atomic(PlanNotePath(e),note);
                 var after = Act(e,"reject-plan",e.PlanSha!);
-                notify.Send("Plan rejected: "+Name(e)+(after.State=="failed" ? ". Attempt limit reached; edit the spec to retry." : ". A new plan will be drafted."));
+                notify.Send(after.State=="failed"
+                    ? $"Plan changes were requested {QueueStore.MaxPlanRevisions} times: {Name(e)}. Edit the spec to start again."
+                    : "Changes requested for the plan: "+Name(e)+". A new plan will be drafted.");
             }
             else if (markers.Contains("approve-plan-"+e.PlanSha))
             {
                 Act(e,"approve-plan",e.PlanSha!);
                 notify.Send("Plan approved: "+Name(e)+". It is queued to build.");
-                File.Delete(PlanFeedbackPath(e));
+                File.Delete(PlanFeedbackPath(e)); File.Delete(PlanNotePath(e));
             }
         }
         // Best effort: a marker the console is still holding open is retried on the next activation.
@@ -292,13 +298,40 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         runs.ExportOverview();
     }
 
+    // The marker is operator-written: refuse links and oversize files, and use the note only if it is valid text.
+    internal static string? MarkerNote(string path)
+    {
+        try
+        {
+            // One handle for every check and the read, so the file cannot be swapped or grown in between.
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (File.GetAttributes(stream.SafeFileHandle).HasFlag(FileAttributes.ReparsePoint)) return null;
+            if (OperatingSystem.IsWindows() && LinkCount(stream.SafeFileHandle) != 1) return null;
+            var buffer = new byte[OperatorConsole.MaxNoteBytes + 1];
+            int read = 0, n;
+            while (read < buffer.Length && (n = stream.Read(buffer, read, buffer.Length - read)) > 0) read += n;
+            if (read is 0 or > OperatorConsole.MaxNoteBytes) return null;
+            string note = ProjectFiles.Utf8.GetString(buffer, 0, read);
+            return OperatorConsole.ValidNote(note) ? note.Replace("\r\n","\n").Trim() : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException) { return null; }
+    }
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct FileInfoByHandle { public uint Attributes; public long Created, Accessed, Written; public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out FileInfoByHandle info);
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static uint LinkCount(Microsoft.Win32.SafeHandles.SafeFileHandle handle) =>
+        GetFileInformationByHandle(handle, out var info) ? info.Links : 0;
+
     void Plan(QueueEntry e, Snapshot tip)
     {
         var run = runs.Begin("plan",e.Repo,e.Spec,"codex","plan");
         try
         {
-            string feedback = File.Exists(PlanFeedbackPath(e)) ? File.ReadAllText(PlanFeedbackPath(e)) : "";
-            string plan = jobs.Plan(e,tip,feedback).Replace("\r\n","\n").Trim();
+            string rejectedPlan = File.Exists(PlanFeedbackPath(e)) ? File.ReadAllText(PlanFeedbackPath(e)) : "";
+            string? operatorNote = File.Exists(PlanNotePath(e)) ? File.ReadAllText(PlanNotePath(e)) : null;
+            string plan = jobs.Plan(e,tip,rejectedPlan,operatorNote).Replace("\r\n","\n").Trim();
             if (plan.Length is 0 or > MaxPlan || !PlanTextSafe(plan))
                 throw new InvalidDataException("Plan must be 1.." + MaxPlan + " characters of visible text");
             CheckRun(run);
@@ -320,7 +353,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
             if (!reports.Paused && !runs.Cancelled(run.Id) && current.State == "ready" && current.PlanRequired && current.PlanSha == null)
-                if (Act(current,"plan-failed").State=="failed") notify.Send("Planning failed repeatedly: "+Name(e)+". Edit the spec to retry.");
+                if (Act(current,"plan-failed").State=="failed")
+                    notify.Send("Planning failed "+QueueStore.MaxPlanFailures+" times: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Planning stopped; inspect supervisor diagnostics");
             throw;
         }
