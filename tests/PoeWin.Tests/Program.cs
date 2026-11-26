@@ -200,6 +200,21 @@ try
     net.Down.Clear();
     hreports.Health(net, hnote, (true, 38));
     Check(hsink.Texts.Count == 4 && hsink.Texts.Any(t => t.Contains("power restored")) && hsink.Texts.Any(t => t.Contains("recovered: github")), "recovery alerts once");
+    File.WriteAllText(Path.Combine(hdir, "limit-codex"), "garbage");
+    hreports.Health(net, hnote, (true, 38));
+    using (var h = JsonDocument.Parse(File.ReadAllText(Path.Combine(hdir, "health.json"))))
+        Check(h.RootElement.GetProperty("issue").GetString() == "Limit file unreadable" && ProviderStop.Blocked(hdir, "codex") == "limit" &&
+            h.RootElement.GetProperty("auth").GetProperty("claude").GetString() == "unknown", "a corrupt limit file is reported and defers the provider instead of crashing");
+    File.WriteAllText(Path.Combine(hdir, "health.json"), "{}");
+    var before = hsink.Texts.Count;
+    new OperatorReports(hdir).Health(net, hnote, (true, 38));
+    Check(hsink.Texts.Count >= before, "an old-shape previous report does not crash health");
+    using (new FileStream(Path.Combine(hdir, "health.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+    {
+        var stamp = File.GetLastWriteTimeUtc(Path.Combine(hdir, "health.json"));
+        new OperatorReports(hdir).Health(net, hnote, (true, 38));
+        Check(File.GetLastWriteTimeUtc(Path.Combine(hdir, "health.json")) == stamp, "a second concurrent health check skips");
+    }
     Directory.Delete(hdir, true);
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
