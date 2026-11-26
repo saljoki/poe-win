@@ -141,14 +141,46 @@ public sealed class RunStore(string state)
     }
     void WriteOverview(string view)
     {
-        var recent=Rows().Where(r=>Id(r)!=null).TakeLast(50).Reverse().Select(r=>new {
-            id=Id(r),status=r.TryGetProperty("status",out var st)?st.ToString():"",
-            summary=r.TryGetProperty("summary",out var msg)?msg.ToString():"" });
-        var queue=new QueueStore(state).Read().Values.OrderBy(e=>e.Spec).Select(e=>new {spec=e.Spec,state=e.State,
+        static string? S(JsonElement r,string key) => r.TryGetProperty(key,out var v) && v.ValueKind==JsonValueKind.String ? v.GetString() : null;
+        static string? PrUrl(JsonElement r) => r.TryGetProperty("pr",out var pr) && pr.ValueKind==JsonValueKind.Object ? S(pr,"url") : null;
+        // A bad row (e.g. an invalid escape) is skipped on its own, so one row can never freeze the snapshot.
+        static T? Safe<T>(Func<T?> f) where T : class { try { return f(); } catch (Exception ex) when (ex is InvalidOperationException or FormatException or ArgumentException) { return null; } }
+        static string Short(string s) => s.Length <= 240 ? s : s[..240] + "…";
+        var rows=Rows().Where(r=>Safe(()=>Id(r))!=null).ToList();
+        var recent=rows.TakeLast(50).AsEnumerable().Reverse().Select(r=>Safe(()=>(object)new {
+            id=Id(r),job=S(r,"job"),spec=S(r,"spec"),status=r.TryGetProperty("status",out var st)?st.ToString():"",
+            summary=Short(r.TryGetProperty("summary",out var msg)?msg.ToString():""),started=S(r,"started"),ended=S(r,"ended"),
+            pr=PrUrl(r),verdict=S(r,"verdict"),
+            diff=r.TryGetProperty("diff",out var d) && d.ValueKind==JsonValueKind.Object ? d.Clone() : (JsonElement?)null })).Where(x=>x!=null).ToArray();
+        // Scorecard (Linux §10): the last 14 local days, from the ledger.
+        var today=DateTimeOffset.Now.Date;
+        DateTime? Day(JsonElement r) => DateTimeOffset.TryParse(Safe(()=>S(r,"started")),System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None,out var t) ? t.ToLocalTime().Date : null;
+        // Bucket once, only rows inside the window.
+        var byDay=rows.Select(r=>(Day:Day(r),Row:r)).Where(x=>x.Day>=today.AddDays(-13)).GroupBy(x=>x.Day!.Value)
+            .ToDictionary(g=>g.Key,g=>g.Select(x=>x.Row).ToList());
+        var nights=Enumerable.Range(0,14).Select(i=>today.AddDays(i-13)).Select(day=>{
+            var of=byDay.GetValueOrDefault(day) ?? [];
+            return new { date=day.ToString("yyyy-MM-dd"),
+                builds_ok=of.Count(r=>S(r,"job")=="build" && S(r,"status")=="ok"),
+                builds_fail=of.Count(r=>S(r,"job")=="build" && S(r,"status")=="fail"),
+                reviews=of.Count(r=>S(r,"job")=="review" && S(r,"status")=="ok"),
+                approvals=of.Count(r=>S(r,"verdict")=="approve"),
+                plans=of.Count(r=>S(r,"job")=="plan" && S(r,"status")=="ok") }; }).ToArray();
+        Dictionary<string,QueueEntry> entries;
+        bool queueOk=true;
+        try { entries=new QueueStore(state).Read(); }
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException) { entries=[]; queueOk=false; }
+        var queue=entries.Values.OrderBy(e=>e.Spec).Select(e=>new {repo=e.Owner+"/"+e.Repo,spec=e.Spec,state=e.State,
+            pr=e.Pr?.Url,attempts=e.Attempts,verdict=e.LastVerdict,updated=e.Updated,
             plan=e.State=="awaiting_plan" && File.Exists(Pipeline.PlanPath(state,e.PlanSha!)) ?
                 new {id=e.PlanSha,text=File.ReadAllText(Pipeline.PlanPath(state,e.PlanSha!))} : null});
+        JsonElement? health=null;
+        try { using var h=JsonDocument.Parse(File.ReadAllText(Path.Combine(state,"health.json"))); health=h.RootElement.Clone(); }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
         Atomic(Path.Combine(view,"overview.json"),JsonSerializer.Serialize(new {
-            updated=DateTimeOffset.UtcNow,systemPaused=new OperatorReports(state).SystemPaused,current=Current()?.Id,queue,runs=recent }));
+            updated=DateTimeOffset.UtcNow,systemPaused=new OperatorReports(state).SystemPaused,current=Current()?.Id,queue,runs=recent,
+            scorecard=nights,health,queueOk }));
     }
 
     public void Render()
