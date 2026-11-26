@@ -47,9 +47,13 @@ $targetText = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $TargetFile).Pro
 $target = $targetText | ConvertFrom-Json
 if ($target.Repository -notmatch '^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+$' -or
     -not [IO.Path]::IsPathRooted($target.TestExe) -or -not [IO.File]::Exists($target.TestExe)) { throw 'Invalid target or test executable' }
-$known = @('Repository','Base','EditRoots','TestExe','TestArgs','SetupExe','SetupArgs')
+$known = @('Repository','Base','EditRoots','TestExe','TestArgs','SetupExe','SetupArgs','MaxDiffLines')
 $unknown = @($target.PSObject.Properties.Name | Where-Object { $known -notcontains $_ })
 if ($unknown.Count) { throw ('Unknown target field(s): ' + ($unknown -join ', ')) }
+$maxDiff = $target.PSObject.Properties['MaxDiffLines']
+if ($maxDiff -and -not ($maxDiff.Value -is [int] -or $maxDiff.Value -is [long]) -or ($maxDiff -and ($maxDiff.Value -lt 1 -or $maxDiff.Value -gt 1000000))) {
+    throw 'MaxDiffLines must be an integer from 1 to 1000000'
+}
 function Test-InstalledExe($Path) { $Path -is [string] -and $Path -match '^[A-Za-z]:\\' -and $Path -match '\.exe$' -and [IO.File]::Exists($Path) }
 if (-not (Test-InstalledExe $target.TestExe)) { throw 'TestExe must be a fully qualified path to an installed .exe' }
 $setup = $target.PSObject.Properties['SetupExe']

@@ -154,6 +154,21 @@ try
     Check(err.ToString().Length > 0 && !err.ToString().Contains(good.Token) && !good.ToString().Contains(good.Token), "a failed alert never logs or prints the token");
     var fromPowerShell = JsonSerializer.Deserialize<TelegramConfig>("{\"Chat\":\"-1001\",\"Token\":\"" + good.Token + "\"}")!;
     Check(fromPowerShell == good with { Chat = "-1001" }, "the installer's JSON shape round-trips");
+    var diffParent = new Snapshot(new string('0', 40), new string('1', 40), new() { ["src/a.txt"] = new("100644", ProjectFiles.Utf8.GetBytes("a\nb\nc\n")) });
+    Check(DiffStat.Of(diffParent, [new("src/a.txt", "a\nB\nc\nd\n"), new("src/new.txt", "x\ny")]) == new DiffStat(2, 4, 1), "diff stat counts inserted and deleted lines");
+    QueueEntry Sup(params string[] action) => queue.Apply("saljoki/fixture", "specs/sup.md", action);
+    Sup("ready", sha); Sup("claim", build); Sup("tested", build, "poe/sup", sha); Sup("published", build, "poe/sup", sha, "21");
+    Check(Sup("ready", new string('5', 40)).Supersedes?.Single().Number == 21, "an edited spec remembers the open PR it supersedes");
+    Sup("claim", build); Sup("tested", build, "poe/sup2", sha); Sup("published", build, "poe/sup2", sha, "22");
+    Check(Sup("ready", new string('6', 40)).Supersedes!.Select(p => p.Number).SequenceEqual([21, 22]), "a second edit keeps the pending close");
+    Sup("claim", build); Sup("tested", build, "poe/sup3", sha); Sup("published", build, "poe/sup3", sha, "23");
+    Check(Sup("superseded").Supersedes == null, "superseded PRs are cleared once closed");
+    Sup("verdict", sha, "changes"); for (int n = 0; n < QueueStore.MaxAttempts; n++) { Sup("claim", build); Sup("failed", build); }
+    Check(Sup("ready", new string('7', 40)).Supersedes?.Single().Number == 23, "an edit after a failed revision still supersedes its open PR");
+    Sup("claim", build); Sup("tested", build, "poe/sup4", sha); Sup("published", build, "poe/sup4", sha, "24");
+    Check(Sup("review-failed").State == "review" && Sup("review-failed").State == "awaiting_human", "review failures stop at the limit");
+    Sup("revise"); Sup("claim", build); Sup("tested", build, "poe/sup4", sha);
+    Check(Sup("published", build, "poe/sup4", sha, "24").ReviewFailures == 0, "a new revision resets review failures");
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),
