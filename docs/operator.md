@@ -4,7 +4,7 @@ The local dashboard remains available without a listener. Enable the remote cons
 
 ## Browser console
 
-Install the x64 ASP.NET Core 10 runtime on the box (the .NET 10 SDK includes it). Supply a TLS server certificate covering the tailnet DNS name, with its private key in the **operator service account's CurrentUser/My store**. Install the public CA certificate in the browser's trust store as needed. Supply a separate client certificate with Client Authentication EKU and its private key in the operator browser. Keep the client private key on that device. Obtain the SHA-256 fingerprints from the DER certificates, for example with `Get-FileHash -Algorithm SHA256` on binary .cer files.
+The published payload is self-contained, so the box needs no separate ASP.NET Core runtime. Supply a TLS server certificate covering the tailnet DNS name, with its private key in the **operator service account's CurrentUser/My store**. Install the public CA certificate in the browser's trust store as needed. Supply a separate client certificate with Client Authentication EKU and its private key in the operator browser. Keep the client private key on that device. Obtain the SHA-256 fingerprints from the DER certificates, for example with `Get-FileHash -Algorithm SHA256` on binary .cer files.
 
 ```powershell
 .\install\Enable-Console.ps1 -Operator (Get-Credential) -Address 100.64.0.42 `

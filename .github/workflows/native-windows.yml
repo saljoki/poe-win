@@ -27,7 +27,7 @@ jobs:
       - name: Verify ledger and state recovery
         run: dotnet run --project tests/PoeWin.Tests -c Release
       - name: Publish Windows x64 supervisor
-        run: dotnet publish src/PoeWin -c Release --no-self-contained -o out
+        run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
       - name: Check scheduled-task ownership
         shell: powershell
         run: ./tests/TaskOwnership.ps1

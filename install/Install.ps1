@@ -7,9 +7,14 @@ if (-not [Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD6
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 $state = Join-Path $root 'state'
 $payloadPath = (Resolve-Path -LiteralPath $Payload).ProviderPath
-$files = @('PoeWin.exe', 'PoeWin.dll', 'PoeWin.deps.json', 'PoeWin.runtimeconfig.json')
+$files = @('PoeWin.exe')
 foreach ($file in $files) {
     if (-not [IO.File]::Exists((Join-Path $payloadPath $file))) { throw "Missing published file $file" }
+}
+foreach ($file in @('PoeWin.dll', 'PoeWin.runtimeconfig.json')) {
+    if ([IO.File]::Exists((Join-Path $payloadPath $file))) {
+        throw "Framework-dependent payload refused ($file present). Publish with -r win-x64."
+    }
 }
 $tasks = @('PoeWin-Fixture', 'PoeWin-Recover', 'PoeWin-Health', 'PoeWin-Triage')
 $existing = Test-Path -LiteralPath $root
