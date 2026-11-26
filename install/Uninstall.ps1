@@ -21,6 +21,6 @@ try {
         if ($rule -and $rule.Description -ceq $taskTag) { Remove-NetFirewallRule -Name $name -ErrorAction Stop }
     }
     if ($user) { Remove-LocalUser -SID $user.SID }
-    foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','operator.sid','task-owner')) { [IO.File]::Delete((Join-Path $state $name)) }
+    foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','telegram.dpapi','operator.sid','task-owner')) { [IO.File]::Delete((Join-Path $state $name)) }
 } finally { $guard.Dispose() }
 Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace and versioned binaries retained for operator inspection.'

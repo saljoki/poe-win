@@ -141,6 +141,19 @@ try
     var plain = JsonSerializer.Deserialize<Target>("{\"Repository\":\"a/b\",\"Base\":\"main\",\"EditRoots\":[\"src\"],\"TestExe\":\"C:\\\\t.exe\",\"TestArgs\":[]}", opts)!;
     var setup = JsonSerializer.Deserialize<Target>("{\"Repository\":\"a/b\",\"Base\":\"main\",\"EditRoots\":[\"src\"],\"TestExe\":\"C:\\\\t.exe\",\"TestArgs\":[],\"SetupExe\":\"C:\\\\n.exe\",\"SetupArgs\":[\"ci\"]}", opts)!;
     Check(plain.SetupExe == null && setup.SetupExe == "C:\\n.exe" && setup.SetupArgs is ["ci"], "target setup step is optional and parsed");
+    var sink = new OvernightChecks.TelegramSink();
+    var good = new TelegramConfig("123456:" + new string('T', 35), "@poe_alerts");
+    Check(new Notifier(dir, sink, good).Send(new string('m', 5000)) && sink.Paths.Single() == "/bot" + good.Token + "/sendMessage" &&
+        sink.Texts.Single().Length < Notifier.MaxText + 40, "Telegram alert posts a bounded message to the bot API");
+    Check(!new Notifier(dir, sink, good with { Chat = "x; rm" }).Send("t") && sink.Texts.Count == 1, "invalid Telegram config sends nothing");
+    sink.Fail = true;
+    Check(!new Notifier(dir, sink, good).Send("t"), "a failed alert never throws");
+    Check(!new Notifier(dir).Send("t"), "no configuration means no alert");
+    var saved = Console.Error; var err = new StringWriter(); Console.SetError(err);
+    try { new Notifier(dir, sink, good).Send("t"); } finally { Console.SetError(saved); }
+    Check(err.ToString().Length > 0 && !err.ToString().Contains(good.Token) && !good.ToString().Contains(good.Token), "a failed alert never logs or prints the token");
+    var fromPowerShell = JsonSerializer.Deserialize<TelegramConfig>("{\"Chat\":\"-1001\",\"Token\":\"" + good.Token + "\"}")!;
+    Check(fromPowerShell == good with { Chat = "-1001" }, "the installer's JSON shape round-trips");
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),

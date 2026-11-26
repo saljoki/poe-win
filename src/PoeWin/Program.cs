@@ -52,8 +52,17 @@ static class Program
                     new OperatorReports(State).Health();
                     store.ExportOverview();
                     return 0;
+                case ["notify-test"]:
+                    return new Notifier(State).Send("Test alert. Alerts are working.") ? 0 : 1;
                 case ["triage"]:
-                    new OperatorReports(State).Triage();
+                    string triage;
+                    try { triage = new OperatorReports(State).Triage(); }
+                    catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or InvalidDataException or UnauthorizedAccessException)
+                    {
+                        new Notifier(State).Send("Triage could not read the queue. Inspect queue.json from the administrator console.");
+                        throw;
+                    }
+                    new Notifier(State).Send(triage);
                     return 0;
                 case ["queue", _, _, "approve-plan" or "reject-plan", var digest]:
                     // Applied by the coordinator with the console decisions, so rejection feedback is kept.
