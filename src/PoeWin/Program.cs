@@ -38,7 +38,8 @@ static class Program
                     var target = System.Text.Json.JsonSerializer.Deserialize<Target>(
                         File.ReadAllText(Path.Combine(State,"target.json")),
                         new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive=true, RespectNullableAnnotations=true,
-                            RespectRequiredConstructorParameters=true }) ?? throw new InvalidDataException("Missing target");
+                            RespectRequiredConstructorParameters=true,
+                            UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow }) ?? throw new InvalidDataException("Missing target");
                     string workerPassword = Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
                     using (var http = GitHubRepository.Client(Console.ReadLine() ?? throw new InvalidDataException("Missing publishing token")))
                     {

@@ -2,7 +2,14 @@ using System.Text.Json;
 using PoeWin;
 
 if (args is ["--native-overnight"] && OperatingSystem.IsWindows()) { OvernightChecks.NativeScheduledDrill(); return; }
-if (args is ["--native-setup"] && OperatingSystem.IsWindows()) { File.WriteAllText("setup-ran","ok"); return; }
+if (args is ["--native-setup"] && OperatingSystem.IsWindows())
+{
+    OvernightChecks.DeniedCredential();
+    string temp = Path.GetFullPath(Path.GetTempPath());
+    if (temp.StartsWith(Path.GetFullPath(Environment.CurrentDirectory), StringComparison.OrdinalIgnoreCase) || !temp.Contains("PoeWin-scratch-"))
+        throw new Exception("Setup TEMP is not redirected to the scratch tree");
+    File.WriteAllText("setup-ran","ok"); return;
+}
 if (args is ["--native-test"] && OperatingSystem.IsWindows())
 {
     if (!File.Exists("setup-ran")) throw new Exception("Setup did not run in the test snapshot");
