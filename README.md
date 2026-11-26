@@ -19,6 +19,16 @@ In an elevated, 64-bit Windows PowerShell window, run the lifecycle drill on a c
 .\tests\WindowsPilot.ps1 -Payload .\out
 ```
 
+### Run the drills in Windows Sandbox
+
+On Windows 11 Pro you can run the drills without a separate VM. Enable **Windows Sandbox** in Windows Features, then run the following in an ordinary PowerShell window from the checkout:
+
+```powershell
+.\tests\New-SandboxDrill.ps1            # -Drill Pilot | Overnight | All (default)
+```
+
+It publishes self-contained payloads, then launches a throwaway Sandbox with networking disabled. The Sandbox runs the task-ownership, pilot lifecycle and offline overnight drills. Evidence goes to `%USERPROFILE%\PoeWin-sandbox-evidence\<timestamp>\out` (`result.json`, `transcript.txt`), outside the checkout. Closing the Sandbox discards everything that was installed. The Sandbox can't sign out or keep state across a reboot, so sign-out and reboot evidence still needs `tests/Windows11Release.ps1` on a Hyper-V VM.
+
 For a persistent pilot, install it on a clean VM using the following command. A rerun with the same payload keeps the worker SID, credentials and ledger. To upgrade, run the installer with a newly published payload while the fixture is idle. To roll back, rerun it with a previous trusted payload from the same installer generation. This installer generation accepts only the single-file payload and refuses older framework-dependent payloads. The reporting installer requires a payload that supports both health and triage.
 
 ```powershell
