@@ -197,7 +197,7 @@ public static class OperatorConsole
     <button id="cancel" disabled>Cancel current run</button></div></header>
     <nav><a href="#overview">Overview</a><a href="#pipeline">Pipeline</a><a href="#runs">Runs</a><a href="#scorecard">Scorecard</a><a href="#health">Health</a></nav>
     <main>
-    <section id="overview"><h2>Needs you</h2><ul id="needs"></ul><h2>Plans awaiting approval</h2><div id="plans"><p>None</p></div>
+    <section id="overview"><h2>Needs you</h2><ul id="needs"></ul><h2>Plans awaiting approval</h2><div id="plans"></div>
       <h2>Health</h2><div id="strip" class="strip"></div></section>
     <section id="pipeline"><h2>Pipeline</h2><div id="board" class="board"></div></section>
     <section id="runs"><h2>Recent runs</h2><div class="scroll"><table><thead><tr><th>Run</th><th>Status</th><th>Summary</th><th>Diff</th><th>PR</th></tr></thead><tbody id="runrows"></tbody></table></div></section>
@@ -219,6 +219,8 @@ public static class OperatorConsole
     pre{white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;max-height:50vh;overflow:auto}
     .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top}
     .bars{display:flex;align-items:flex-end;gap:4px;height:120px;border-bottom:1px solid var(--line)}.bar{flex:1;display:flex;flex-direction:column-reverse;height:100%}
+    li,.card,td,dd,h3{overflow-wrap:anywhere}.stale{color:var(--coral);font-weight:600}
+    @media (max-width:560px){dl{grid-template-columns:1fr}dt{margin-top:6px}}
     .seg-ok{background:var(--teal)}.seg-fail{background:var(--coral)}dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px}dt{color:var(--muted)}
     """;
     const string Script="""
@@ -233,15 +235,15 @@ public static class OperatorConsole
       const li=make('li');li.append(make('span',(LABELS[x.state]||x.state)+' · '+x.spec+' '),link(x.pr));return li;}));}
     function board(q){const week=Date.now()-7*864e5;el('board').replaceChildren(...Object.keys(LABELS).map(state=>{
       const items=q.filter(x=>x.state===state&&(!['done','closed','withdrawn'].includes(state)||Date.parse(x.updated)>week));
-      const col=make('div',null,'col');col.append(make('h3',LABELS[state]+' ('+items.length+')'));
-      for(const x of items){const c=make('div',null,'card');c.append(make('div',x.spec),make('div','attempts '+x.attempts+(x.verdict?' · '+x.verdict:''),'muted'),link(x.pr));col.append(c);}
+      const col=make('div',null,'col');col.append(make('h3',LABELS[state]+' ('+items.length+')'+(['done','closed','withdrawn'].includes(state)?' · last 7 days':'')));
+      for(const x of items){const c=make('div',null,'card');c.append(make('div',(x.repo?x.repo+' · ':'')+x.spec),make('div','attempts '+x.attempts+(x.verdict?' · '+x.verdict:''),'muted'),link(x.pr));col.append(c);}
       return col;}));}
     function runs(r){el('runrows').replaceChildren(...r.map(x=>{const tr=make('tr');
-      const d=x.diff?('+'+x.diff.insertions+' −'+x.diff.deletions):'';
+      const d=x.diff&&Number.isFinite(x.diff.insertions)&&Number.isFinite(x.diff.deletions)?('+'+x.diff.insertions+' −'+x.diff.deletions):'';
       tr.append(make('td',x.id),make('td',x.status+(x.verdict?' · '+x.verdict:''),x.status==='ok'?'ok':x.status==='fail'?'bad':''),make('td',x.summary),make('td',d));
       const td=make('td');td.append(link(x.pr));tr.append(td);return tr;}));}
     function scorecard(n){const max=Math.max(1,...n.map(x=>x.builds_ok+x.builds_fail));
-      el('bars').replaceChildren(...n.map(x=>{const b=make('div',null,'bar');b.title=x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed, '+x.reviews+' reviews';
+      el('bars').replaceChildren(...n.map(x=>{const b=make('div',null,'bar');b.setAttribute('aria-label',x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed');b.title=x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed, '+x.reviews+' reviews';
         for(const [k,c] of [['builds_ok','seg-ok'],['builds_fail','seg-fail']]){const s=make('div',null,c);s.style.height=(100*x[k]/max)+'%';b.append(s);}return b;}));
       const ok=n.reduce((a,x)=>a+x.builds_ok,0),fail=n.reduce((a,x)=>a+x.builds_fail,0),rev=n.reduce((a,x)=>a+x.reviews,0),ap=n.reduce((a,x)=>a+x.approvals,0);
       el('totals').textContent='Builds '+ok+' ok / '+fail+' failed'+(ok+fail?' ('+Math.round(100*ok/(ok+fail))+'% success)':'')+' · reviews '+rev+' ('+ap+' approved)';}
@@ -261,27 +263,38 @@ public static class OperatorConsole
       try {
         const r=await fetch('/overview',{cache:'no-store'}); if(!r.ok)throw Error('Overview unavailable ('+r.status+')');
         const v=await r.json();current=v.current;el('cancel').disabled=!current;
-        el('status').textContent=(v.paused?'Paused':'Running')+' · '+(current||'Idle')+' · updated '+new Date(v.updated).toLocaleTimeString();
-        needs(v.queue);board(v.queue);runs(v.runs||[]);scorecard(v.scorecard||[]);health(v.health);
-        plans(v.queue.filter(x=>x.state==='awaiting_plan'&&x.plan));
+        const t=Date.parse(v.updated),age=isNaN(t)?null:Math.round((Date.now()-t)/60000);
+        el('status').replaceChildren(make('span',(v.paused?'Paused':'Running')+' · '+(current||'Idle')+' · '+
+          (age==null?'update time unknown':age<1?'updated just now':'updated '+age+' min ago')));
+        if(age==null||age>15)el('status').append(make('span',' · stale: the coordinator may not be running','stale'));
+        if(v.queueOk===false)el('status').append(make('span',' · queue unreadable','stale'));
+        const q=v.queue||[];
+        for(const [f,arg] of [[plans,q.filter(x=>x.state==='awaiting_plan'&&x.plan)],[needs,q],[board,q],[runs,v.runs||[]],[scorecard,v.scorecard||[]],[health,v.health]]){
+          try{f(arg);}catch(e){console.error(e);}
+        }
       } catch(e){el('status').textContent=e.message;el('cancel').disabled=true;}
     }
+    // Reconciled per plan digest, so a refresh never wipes a note that is being typed.
     function plans(items){
-      const shown=items.map(x=>x.plan.id).join(','); if(el('plans').dataset.shown===shown)return; el('plans').dataset.shown=shown;
-      if(!items.length){const p=document.createElement('p');p.textContent='None';el('plans').replaceChildren(p);return;}
-      el('plans').replaceChildren(...items.map(x=>{
-        const box=document.createElement('section'),h=document.createElement('h3'),pre=document.createElement('pre');
-        h.textContent=x.spec;pre.textContent=x.plan.text;pre.style.whiteSpace='pre-wrap';
+      const host=el('plans'),want=new Map(items.map(x=>[x.plan.id,x]));
+      for(const box of [...host.querySelectorAll('section.plan')]) if(!want.has(box.dataset.id)) box.remove();
+      for(const [id,x] of want){
+        if(host.querySelector('section.plan[data-id="'+id+'"]')) continue;
+        const box=make('section',null,'plan');box.dataset.id=id;
+        const pre=make('pre',x.plan.text);
         const note=document.createElement('textarea');note.maxLength=4000;note.rows=3;note.placeholder='What should change? (required to request changes)';
-        const buttons=['approve','reject'].map(kind=>{const b=document.createElement('button');
-          b.textContent=kind==='approve'?'Approve plan':'Request changes';
+        const buttons=['approve','reject'].map(kind=>{const b=make('button',kind==='approve'?'Approve plan':'Request changes');
           b.onclick=async()=>{
             if(kind==='reject'&&!note.value.trim()){el('status').textContent='Write what should change first';return;}
             const init={method:'POST',headers:{'X-Poe-Operator':'1'}};
             if(kind==='reject'){init.headers['Content-Type']='application/json';init.body=JSON.stringify({note:note.value});}
-            const r=await fetch('/'+kind+'-plan?id='+encodeURIComponent(x.plan.id),init);
-            el('status').textContent=r.ok?'Plan decision recorded; applied on the next run':'Request refused ('+r.status+')';};return b;});
-        box.append(h,pre,note,...buttons);return box;}));
+            const r=await fetch('/'+kind+'-plan?id='+encodeURIComponent(id),init);
+            el('status').textContent=r.ok?'Plan decision recorded; applied on the next run':'Request refused ('+r.status+')';
+            if(r.ok)note.value='';};return b;});
+        box.append(make('h3',x.repo?x.repo+' · '+x.spec:x.spec),pre,note,...buttons);host.append(box);
+      }
+      const none=host.querySelector('p.none');
+      if(!want.size&&!none)host.append(make('p','None','none muted'));else if(want.size&&none)none.remove();
     }
     for(const id of ['pause','resume','cancel']) el(id).onclick=async()=>{
       const path='/'+id+(id==='cancel'?'?id='+encodeURIComponent(current):'');
