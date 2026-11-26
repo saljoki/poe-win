@@ -17,7 +17,11 @@ public sealed class ProviderStop(string provider,string status) : Exception(prov
         if (File.Exists(Path.Combine(state,"auth-"+provider))) return "auth";
         var path=Path.Combine(state,"limit-"+provider);
         if (!File.Exists(path)) return null;
-        return DateTimeOffset.Parse(File.ReadAllText(path),System.Globalization.CultureInfo.InvariantCulture)>DateTimeOffset.UtcNow?"limit":null;
+        string text;
+        try { text=File.ReadAllText(path); } catch (IOException) { return "limit"; }
+        // An unreadable limit file defers the provider (fail safe) rather than crashing health or the pipeline.
+        if (!DateTimeOffset.TryParse(text,System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var until)) return "limit";
+        return until>DateTimeOffset.UtcNow?"limit":null;
     }
     public void Record(string state)
     {

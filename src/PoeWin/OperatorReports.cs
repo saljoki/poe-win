@@ -29,6 +29,14 @@ public sealed class OperatorReports(string state)
     // network: injectable for tests; power: null where the platform reports none.
     public void Health(HttpMessageHandler? network = null, Notifier? notify = null, (bool Ac, int? Battery)? power = null)
     {
+        FileStream guard;
+        try { guard = new FileStream(Path.Combine(state, "health.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException) { return; } // another health check is running (Linux: flock -n .lock-health)
+        using (guard) HealthLocked(network, notify, power);
+    }
+
+    void HealthLocked(HttpMessageHandler? network, Notifier? notify, (bool Ac, int? Battery)? power)
+    {
         string? issue = null;
         bool paused = true;
         try { paused = Paused; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { issue = "Pause state unreadable"; }
@@ -43,10 +51,11 @@ public sealed class OperatorReports(string state)
         foreach (var (name, ok) in net)
             failures[name] = ok ? 0 : (previous?.NetFailures?.GetValueOrDefault(name) ?? 0) + 1;
         power ??= OperatingSystem.IsWindows() ? WindowsPower() : null;
+        if (issue == null && (Unreadable("claude") || Unreadable("codex"))) issue = "Limit file unreadable";
         var report = new HealthReport(DateTimeOffset.UtcNow, paused, issue, new(freeGb), net, failures,
             power == null ? null : new(power.Value.Ac, power.Value.Battery),
             new(Until("claude"), Until("codex")),
-            new(ProviderStop.Blocked(state,"claude") ?? "ok", ProviderStop.Blocked(state,"codex") ?? "ok"),
+            new(ProviderStop.Blocked(state,"claude") ?? "unknown", ProviderStop.Blocked(state,"codex") ?? "unknown"),
             new(Version("Reviewer"), Version("Author")));
         // Alerts go out before the state write (Linux §6.1), and only on change.
         notify ??= new Notifier(state);
@@ -63,7 +72,7 @@ public sealed class OperatorReports(string state)
             if (n == 2) yield return $"Network check failing twice in a row: {name}.";
             if (n == 0 && (before?.NetFailures?.GetValueOrDefault(name) ?? 0) >= 2) yield return $"Network check recovered: {name}.";
         }
-        if (now.Disk.FreeGb < 10 && (before == null || before.Disk.FreeGb >= 10)) yield return $"Low disk space: {now.Disk.FreeGb} GB free.";
+        if (now.Disk.FreeGb < 10 && (before?.Disk == null || before.Disk.FreeGb >= 10)) yield return $"Low disk space: {now.Disk.FreeGb} GB free.";
         if (now.Issue != null && before?.Issue != now.Issue) yield return "Health issue: " + now.Issue + ".";
     }
 
@@ -77,7 +86,8 @@ public sealed class OperatorReports(string state)
     // Any HTTP response counts as reachable, as on Linux.
     static Dictionary<string,bool> Probe(HttpMessageHandler? network)
     {
-        using var http = network == null ? new HttpClient() : new HttpClient(network, false);
+        // No redirects, as Linux curl: the named host's own answer decides.
+        using var http = network == null ? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) : new HttpClient(network, false);
         http.Timeout = TimeSpan.FromSeconds(6);
         var checks = Targets.Select(t => (t.Name, Task: Reachable(http, t.Url))).ToArray();
         return checks.ToDictionary(c => c.Name, c => c.Task.GetAwaiter().GetResult());
@@ -92,8 +102,18 @@ public sealed class OperatorReports(string state)
     {
         var path = Path.Combine(state, "limit-" + provider);
         if (!File.Exists(path)) return null;
-        var until = DateTimeOffset.Parse(File.ReadAllText(path), System.Globalization.CultureInfo.InvariantCulture);
-        return until > DateTimeOffset.UtcNow ? until.ToString("O") : null;
+        try
+        {
+            if (!DateTimeOffset.TryParse(File.ReadAllText(path), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var until)) return null;
+            return until > DateTimeOffset.UtcNow ? until.ToString("O") : null;
+        }
+        catch (IOException) { return null; }
+    }
+    bool Unreadable(string provider)
+    {
+        var path = Path.Combine(state, "limit-" + provider);
+        try { return File.Exists(path) && !DateTimeOffset.TryParse(File.ReadAllText(path), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _); }
+        catch (IOException) { return true; }
     }
 
     // Read from the installed binary's version resource; the CLI is never executed as SYSTEM.
@@ -103,12 +123,13 @@ public sealed class OperatorReports(string state)
         {
             string file = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!, "agent-" + role, "role.json");
             if (!File.Exists(file)) return "not configured";
-            var exe = JsonDocument.Parse(File.ReadAllText(file)).RootElement.GetProperty("Executable").GetString();
+            using var roleDoc = JsonDocument.Parse(File.ReadAllText(file));
+            var exe = roleDoc.RootElement.GetProperty("Executable").GetString();
             if (exe == null || !File.Exists(exe)) return "missing";
             var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe);
             return info.ProductVersion ?? info.FileVersion ?? "unknown";
         }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or KeyNotFoundException) { return "unknown"; }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or KeyNotFoundException or InvalidOperationException) { return "unknown"; }
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
