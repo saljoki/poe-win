@@ -100,10 +100,10 @@ Goal (Linux §9): Ata can start and steer Claude Code sessions on the box from t
 
 ---
 
-## Open questions for Ata (answer before Part B merges)
-1. Should live sessions be able to push at all? The default here is that Poe gives them nothing, and Ata decides per account.
-2. One live account for all repos, or one per repo? The default is one.
-3. Telegram chat channel (Linux `chat` window): skip on Windows v1? The default is to skip, because it needs a plugin and conflicts with the clean-profile rule.
+## Decisions (Ata delegated these to Claude, 2026-11-27)
+1. **Live sessions get no push credentials in v1.** Poe installs no token or git credential for `PoeWinLive`, and the installer refuses to run if one is configured for github.com in that account's Git Credential Manager (`git credential-manager get` returns nothing). Work from a live session reaches GitHub only through Ata. A later item may add a "publish via coordinator" queue command that reuses the secret scan, edit-root checks and draft-PR path. This is the Windows equivalent of Linux's `poe-github` helper, not built here.
+2. **One live account for all repos.** Each repo gets its own clone and its own Remote Control session under that account.
+3. **No Telegram chat window on Windows v1.** It needs a plugin, which conflicts with the clean-profile rule. Telegram stays alert-only.
 
 ## Acceptance
 - Every existing test passes, the new portable tests pass, and the PowerShell scripts parse.

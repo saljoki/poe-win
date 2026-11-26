@@ -26,4 +26,4 @@ You are implementing Part A, then Part B, of `docs/specs/multi-repo-and-live-lan
 5. **PRs:** open each PR as a draft. Its description must cover what changed, the checks that actually ran, what you could not run (anything Windows-native), and the ambiguities you resolved. Do not merge.
 6. Stop after Part A's PR is open and its tests are green. Start Part B only after Claude's review comments on Part A are addressed.
 
-If Ata hasn't answered the spec's open questions when you reach Part B, build the defaults listed there and flag them in the PR.
+The spec's Decisions section is settled: build exactly that, and don't revisit it.
