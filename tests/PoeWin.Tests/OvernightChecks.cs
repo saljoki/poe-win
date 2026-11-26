@@ -89,6 +89,15 @@ static class OvernightChecks
         }
         Check(true,"rejects invalid Windows paths and protected edits");
         PlanApproval(state,Check);
+        var leakState=Directory.CreateDirectory(Path.Combine(state,"credential-case")).FullName;
+        string token="gh"+"p_"+new string('A',36);
+        var leaking=new Jobs { AuthorEdits=[new("src/result.txt","new\nconst t = \""+token+"\";")] };
+        int before=handler.PrCreated;
+        try { new Pipeline(leakState,Target,github,leaking).Tick(); throw new Exception("Published a credential"); } catch (CredentialRefused) { }
+        var leaked=new QueueStore(leakState).Read().Single().Value;
+        Check(leaked.Attempts==1 && leaked.State=="ready" && handler.PrCreated==before && leaking.Tests==0,"credential in an edit is refused before tests or publication");
+        try { new Pipeline(leakState,Target,github,leaking).Tick(); } catch (CredentialRefused) { }
+        Check(leaking.Feedback.Contains("src/result.txt") && !leaking.Feedback.Contains(token),"refusal feedback names the file, never the match");
         File.WriteAllText(Path.Combine(state,"PAUSE"),"operator");
         int calls=handler.Calls;
         Check(!Tick() && calls==handler.Calls,"paused scheduler makes zero provider requests");
@@ -182,7 +191,7 @@ static class OvernightChecks
 
     sealed class Jobs : IOvernightJobs
     {
-        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback="";
+        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits;
         public string Plan(QueueEntry e,Snapshot s,string feedback)
         {
             PlanFeedback=feedback;
@@ -194,7 +203,7 @@ static class OvernightChecks
             Feedback=feedback; Authors++;
             if (AuthorStop!=null) throw AuthorStop;
             if (s.Head!=Base || e.Spec!=Spec) throw new Exception("Wrong author inputs");
-            return [new("src/result.txt","new")];
+            return AuthorEdits ?? [new("src/result.txt","new")];
         }
         public void Test(Run run,Dictionary<string,Source> files)
         {

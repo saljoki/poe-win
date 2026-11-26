@@ -312,6 +312,13 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             }
             var edits = jobs.Author(e,parent,feedback);
             var tested = ProjectFiles.Apply(parent,edits,target);
+            try { SecretScan.Check(parent,edits); }
+            catch (CredentialRefused refused)
+            {
+                RunStore.Atomic(FeedbackPath(e),"Previous candidate was not published. "+refused.Message+
+                    ". Never write tokens, keys or credentials into the repository.");
+                throw;
+            }
             CheckRun(run);
             try { jobs.Test(run,tested); }
             catch (RepositoryTestFailure failed)
@@ -353,6 +360,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             string draft=FeedbackPath(e)+".review.json";
             var intent=File.Exists(draft)?JsonSerializer.Deserialize<ReviewIntent>(File.ReadAllText(draft)):null;
             Assessment assessment=intent?.Head==pr.Head ? intent.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
+            // The verdict text is published; credential-like text never leaves the box.
+            assessment=assessment with { Reason=SecretScan.Redact(assessment.Reason) };
             if (assessment.Verdict is not ("approve" or "changes" or "block") || assessment.Reason.Length is 0 or > 4096)
                 throw new InvalidDataException("Invalid independent review");
             void Verify()

@@ -109,6 +109,18 @@ try
         ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: none\n---\n") is (3, false) &&
         ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: yes\n---\n") == null &&
         ProjectFiles.FrontMatter("---\npoe: ready\npoe-plan: required\n---\n") is (3, true), "unknown poe-plan value keeps the spec out of the queue");
+    string ghp = "gh" + "p_" + new string('a', 30), skAnt = "sk-" + "ant-" + new string('b', 30);
+    Check(SecretScan.Matches("x=" + ghp) && SecretScan.Matches(skAnt) && SecretScan.Matches("MY_" + ghp) && SecretScan.Matches("\\n" + ghp) &&
+        SecretScan.Matches("-----BEGIN OPENSSH PRIVATE KEY-----") && SecretScan.Matches("{\"refresh_token\": \"" + new string('c', 24) + "\"}") &&
+        SecretScan.Matches("%3D" + ghp), "credential patterns match Linux Poe §8");
+    Check(!SecretScan.Matches("task-list-" + new string('d', 30)) && !SecretScan.Matches("risk-" + new string('e', 30)) &&
+        !SecretScan.Matches("xgh" + "p_" + new string('a', 30)) && !SecretScan.Matches("ghp_short"), "kebab-case and short tokens are not credentials");
+    var parent = new Snapshot(new string('0', 40), new string('1', 40),
+        new() { ["src/old.txt"] = new("100644", ProjectFiles.Utf8.GetBytes("keep " + ghp + "\nline")) });
+    SecretScan.Check(parent, [new("src/old.txt", "keep " + ghp + "\nline\nnew line")]);
+    RefusesCredential(() => SecretScan.Check(parent, [new("src/new.txt", "secret " + skAnt)]), "new credential-like content refused");
+    RefusesCredential(() => SecretScan.Check(parent, [new("src/" + ghp + ".txt", "x")]), "credential-like path name refused");
+    Check(!SecretScan.Redact("verdict: " + ghp).Contains(ghp), "review text credentials are redacted");
     Check(Pipeline.PlanTextSafe("Plan: edit src/a.cs\n\t- test it 🙂") &&
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),
@@ -134,6 +146,13 @@ static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
     Console.WriteLine("PASS " + message);
+}
+
+static void RefusesCredential(Action action, string message)
+{
+    try { action(); }
+    catch (CredentialRefused e) when (!e.Message.Contains("gh" + "p_") && !e.Message.Contains("sk-" + "ant")) { Console.WriteLine("PASS " + message); return; }
+    throw new Exception(message);
 }
 
 static void Refuses(Action action, string message)
