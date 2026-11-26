@@ -30,7 +30,7 @@ public sealed class OperatorReports(string state)
         RunStore.Atomic(Path.Combine(state, "health.json"), JsonSerializer.Serialize(report));
     }
 
-    public void Triage()
+    public string Triage()
     {
         var entries = new QueueStore(state).Read();
         var text = new List<string> { $"Poe triage {DateTimeOffset.UtcNow:u}", Paused ? "Jobs paused" : "Jobs enabled" };
@@ -43,5 +43,6 @@ public sealed class OperatorReports(string state)
         }
         if (text.Count == 2) text.Add("No queue entries need attention");
         RunStore.Atomic(Path.Combine(state, "triage.txt"), string.Join(Environment.NewLine, text) + Environment.NewLine);
+        return string.Join("\n", text);
     }
 }

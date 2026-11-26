@@ -117,7 +117,9 @@ static class OvernightChecks
         using var handler=new RepoService { SpecBody="---\npoe: ready\npoe-plan: required\n---\nReplace old with new." };
         using var http=new HttpClient(handler);
         var jobs=new Jobs();
-        var pipeline=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs);
+        var telegram=new TelegramSink();
+        var pipeline=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs,
+            new Notifier(state,telegram,new("123456:"+new string('T',35),"-1001")));
         var queue=new QueueStore(state);
         QueueEntry Entry()=>queue.Read().Single().Value;
 
@@ -141,6 +143,9 @@ static class OvernightChecks
         try { pipeline.Tick(); throw new Exception("Missing simulated response loss"); } catch (HttpRequestException) { }
         Check(jobs.Authors==1 && jobs.Feedback.Contains("Operator-approved implementation plan") && jobs.Feedback.Contains("Plan v2") &&
             !jobs.Feedback.Contains("rejected") && Entry().PlanApproved && Entry().PublishIntent?.Head==Built,"approved plan reaches the author and the build proceeds");
+        Check(telegram.Texts.Count(t=>t.Contains("Plan ready for approval"))==2 && telegram.Texts.Any(t=>t.Contains("Plan rejected")) &&
+            telegram.Texts.Any(t=>t.Contains("Plan approved: sample/demo specs/change.md")) && !telegram.Texts.Any(t=>t.Contains("Plan v")),
+            "plan events are sent to Telegram without plan text");
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -215,6 +220,20 @@ static class OvernightChecks
         {
             if (before.Head!=Base || after.Head!=Built) throw new Exception("Wrong review inputs");
             Reviews++; ReviewAction?.Invoke(); return new("approve","Changed the requested line");
+        }
+    }
+
+    public sealed class TelegramSink : HttpMessageHandler
+    {
+        public readonly List<string> Texts=[]; public readonly List<string> Paths=[]; public bool Fail;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken cancel)
+        {
+            if (req.RequestUri!.Host!="api.telegram.org") throw new Exception("Unexpected alert host");
+            if (Fail) throw new HttpRequestException("offline");
+            Paths.Add(req.RequestUri.AbsolutePath);
+            using var body=JsonDocument.Parse(req.Content!.ReadAsStringAsync(cancel).Result);
+            Texts.Add(body.RootElement.GetProperty("text").GetString()!);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent("{\"ok\":true}")});
         }
     }
 

@@ -52,8 +52,10 @@ static class Program
                     new OperatorReports(State).Health();
                     store.ExportOverview();
                     return 0;
+                case ["notify-test"]:
+                    return new Notifier(State).Send("Test alert. Alerts are working.") ? 0 : 1;
                 case ["triage"]:
-                    new OperatorReports(State).Triage();
+                    new Notifier(State).Send(new OperatorReports(State).Triage());
                     return 0;
                 case ["queue", _, _, "approve-plan" or "reject-plan", var digest]:
                     // Applied by the coordinator with the console decisions, so rejection feedback is kept.

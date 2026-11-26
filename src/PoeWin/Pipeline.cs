@@ -105,8 +105,13 @@ public static partial class ProjectFiles
     }
 }
 
-public sealed class Pipeline(string state, Target target, IRepository remote, IOvernightJobs jobs)
+public sealed class Pipeline(string state, Target target, IRepository remote, IOvernightJobs jobs, Notifier? notifier = null)
 {
+    readonly Notifier notify = notifier ?? new Notifier(state);
+    string Name(QueueEntry e) => target.Repository + " " + e.Spec;
+    void Alert(ProviderStop stop) => notify.Send(stop.Status == "auth"
+        ? $"{stop.Provider} sign-in needed. Sign in as that account, then run PoeWin.exe login-restored {stop.Provider}."
+        : $"{stop.Provider} usage limit reached; its work is deferred for an hour.");
     readonly QueueStore queue = new(state);
     readonly RunStore runs = new(state);
     readonly OperatorReports reports = new(state);
@@ -215,11 +220,13 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { rejected = "[plan text unavailable]"; }
                 string history = File.Exists(PlanFeedbackPath(e)) ? File.ReadAllText(PlanFeedbackPath(e)) : "";
                 RunStore.Atomic(PlanFeedbackPath(e),history+"The operator rejected this plan. Propose a different approach:\n"+rejected+"\n\n");
-                Act(e,"reject-plan",e.PlanSha!);
+                var after = Act(e,"reject-plan",e.PlanSha!);
+                notify.Send("Plan rejected: "+Name(e)+(after.State=="failed" ? ". Attempt limit reached; edit the spec to retry." : ". A new plan will be drafted."));
             }
             else if (markers.Contains("approve-plan-"+e.PlanSha))
             {
                 Act(e,"approve-plan",e.PlanSha!);
+                notify.Send("Plan approved: "+Name(e)+". It is queued to build.");
                 File.Delete(PlanFeedbackPath(e));
             }
         }
@@ -246,11 +253,13 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             string digest = PlanDigest(e,plan);
             RunStore.Atomic(PlanPath(state,digest),plan);
             Act(e,"planned",digest);
+            notify.Send("Plan ready for approval: "+Name(e)+". Approve or reject it in the operator console.");
             runs.Finish(run,"ok","Plan awaiting operator approval");
         }
         catch (ProviderStop stop)
         {
             stop.Record(state);
+            Alert(stop);
             runs.Finish(run,stop.Status,stop.Message);
             throw;
         }
@@ -258,7 +267,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
             if (!reports.Paused && !runs.Cancelled(run.Id) && current.State == "ready" && current.PlanRequired && current.PlanSha == null)
-                Act(current,"plan-failed");
+                if (Act(current,"plan-failed").State=="failed") notify.Send("Planning failed repeatedly: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Planning stopped; inspect supervisor diagnostics");
             throw;
         }
@@ -317,6 +326,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             try { SecretScan.Check(parent,edits); }
             catch (CredentialRefused refused)
             {
+                notify.Send("Credential-like content refused in a build of "+Name(e)+"; nothing was published.");
                 RunStore.Atomic(FeedbackPath(e),"Previous candidate was not published. "+refused.Message+
                     ". Never write tokens, keys or credentials into the repository.");
                 throw;
@@ -338,6 +348,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         catch (ProviderStop stop)
         {
             stop.Record(state);
+            Alert(stop);
             Act(e,"recover",run.Id);
             runs.Finish(run,stop.Status,stop.Message);
             throw;
@@ -346,7 +357,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
             if (current.State == "building" && current.RunId == run.Id && current.PublishIntent == null)
-                Act(current,reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id);
+                if (Act(current,reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id).State=="failed")
+                    notify.Send("Build failed "+QueueStore.MaxAttempts+" times: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Build stopped; inspect supervisor diagnostics");
             throw;
         }
@@ -378,13 +390,16 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             remote.SubmitReview(e,assessment,Verify);
             Verify();
             RunStore.Atomic(FeedbackPath(e),assessment.Reason);
-            Act(e,"verdict",pr.Head,assessment.Verdict);
+            var reviewed = Act(e,"verdict",pr.Head,assessment.Verdict);
+            if (reviewed.State=="awaiting_human")
+                notify.Send($"Review {assessment.Verdict}: {Name(e)} {e.Pr?.Url}"+(assessment.Verdict=="block" ? ". Blocked: needs you." : ". Ready for you."));
             File.Delete(draft);
             runs.Finish(run with { Verdict=assessment.Verdict },"ok",assessment.Reason);
         }
         catch (ProviderStop stop)
         {
             stop.Record(state);
+            Alert(stop);
             runs.Finish(run,stop.Status,stop.Message);
             throw;
         }
