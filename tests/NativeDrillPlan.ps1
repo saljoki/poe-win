@@ -11,3 +11,11 @@ function Get-PoeNativeDrillPlan(
         [pscustomobject]@{Name=$lane.ToLowerInvariant();Script="Windows$lane.ps1";Arguments=$arguments}
     }
 }
+
+
+# Status and LastTaskResult are read separately; either can still describe
+# the preceding transition while the task is starting or completing.
+function Test-PoeDrillTaskPending([string]$State,[datetime]$LastRun,[datetime]$Started,[long]$Result) {
+    return $State -in @('Running','Queued') -or $LastRun -lt $Started -or
+        $Result -in @(0x41300,0x41301,0x41303,0x41325)
+}

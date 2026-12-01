@@ -15,6 +15,15 @@ foreach ($lane in @('Pilot','Overnight','WhatsApp','Live')) {
 }
 Write-Output 'PASS Sandbox and workflow select the scheduled offline drills in clean-install order'
 
+$started=Get-Date
+foreach ($status in @(0x41300,0x41301,0x41303,0x41325)) {
+    if (!(Test-PoeDrillTaskPending Ready $started $started $status)) { throw "Transitional task status $status became a failure" }
+}
+foreach ($result in @(0,1)) {
+    if (Test-PoeDrillTaskPending Ready $started $started $result) { throw "Completed task result $result was suppressed" }
+}
+Write-Output 'PASS sampled scheduler transitions preserve genuine task completion and failure'
+
 function New-ScheduledTaskAction($Execute,$Argument) { @{Execute=$Execute;Argument=$Argument} }
 function New-ScheduledTaskPrincipal($UserId,$LogonType,$RunLevel) { $UserId }
 function New-ScheduledTaskSettingsSet([switch]$StartWhenAvailable,$MultipleInstances,$ExecutionTimeLimit) { $MultipleInstances }
