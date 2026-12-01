@@ -85,13 +85,15 @@ The trusted coordinator can persist a tested build head before publication and r
 & $runner queue example/demo specs/demo.md verdict $testedHead approve
 ```
 
-A pending publication survives recovery. Reconcile its branch and tested head with the remote before submitting a receipt. These commands record operator-supplied evidence. Autonomous provider execution and credentialed publication require separate integration.
+These manual commands record evidence supplied by the operator. When the overnight pipeline is enabled, the coordinator runs the author and reviewer under their own accounts and reconciles pending publications against the remote branch and tested head before retrying.
 
-Health updates the protected health.json every ten minutes, including during pauses. The morning triage task writes triage.txt with pending publications and entries awaiting operator action. It also records network reachability, power, usage limits and CLI versions, and sends Telegram alerts on changes (see docs/overnight.md). An alert that fails while Telegram is unreachable is not retried.
+Health updates the protected health.json every ten minutes, including during pauses. The morning triage task writes triage.txt with pending publications and entries awaiting operator action. It also records network reachability, power, usage limits and CLI versions, and sends alerts through the configured Telegram and WhatsApp channels.
 
 ## Overnight and remote operation
 
 Configure the [overnight pipeline](docs/overnight.md) after the native release drills. The [operator guide](docs/operator.md) covers the certificate-authenticated tailnet dashboard, run controls, optional interactive SSH and local recovery.
+
+The [WhatsApp guide](docs/whatsapp.md) covers creator-only chat, the dedicated chat account and outbound operator alerts.
 
 The [live lane guide](docs/live.md) covers independent, signed-out Claude Remote Control sessions in full repository clones under the dedicated PoeWinLive account.
 

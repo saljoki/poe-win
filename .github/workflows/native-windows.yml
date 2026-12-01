@@ -66,11 +66,18 @@ jobs:
         run: |
           . ./tests/SchedulerEvidence.ps1
           $since=Get-Date
-          wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
-          . ./tests/NativeDrillPlan.ps1
-          foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
-            Write-Host "Running $($stage.Name)"
-            $arguments=$stage.Arguments
-            try { & (Join-Path ./tests $stage.Script) @arguments }
-            catch { Write-PoeSchedulerEvidence $since; throw }
+          $events=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
+          $wasEnabled=$events.IsEnabled
+          try {
+            if (-not $wasEnabled) { $events.IsEnabled=$true; $events.SaveChanges() }
+            . ./tests/NativeDrillPlan.ps1
+            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
+              Write-Host "Running $($stage.Name)"
+              $arguments=$stage.Arguments
+              try { & (Join-Path ./tests $stage.Script) @arguments }
+              catch { Write-PoeSchedulerEvidence $since; throw }
+            }
+          } finally {
+            try { if (-not $wasEnabled) { $events.IsEnabled=$false; $events.SaveChanges() } }
+            finally { $events.Dispose() }
           }

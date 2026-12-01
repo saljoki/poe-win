@@ -10,12 +10,15 @@ function Write-PoeSchedulerEvidence([datetime]$Since) {
             $event=$_
             $fields=@{}
             foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $fields[$field.Name]=$field.'#text' }
-            if ($fields.TaskName -match '\A\\PoeWin-[A-Za-z]+\z' -or $fields.TargetUserName -match '\APoeWin[A-Za-z]+\z') {
+            $task=$null; $account=$null
+            if ($fields.TaskName -match '\A\\PoeWin-[A-Za-z]+\z' ) { $task=$fields.TaskName }
+            if ($fields.TargetUserName -match '\APoeWin[A-Za-z]+\z') { $account=$fields.TargetUserName }
+            if ($task -or $account) {
                 $safe=@()
                 foreach ($name in @('ErrorValue','ResultCode','Status','SubStatus','LogonType')) {
                     if ($fields[$name] -match '\A(?:0x[0-9A-Fa-f]+|[0-9]+)\z') { $safe+="$name=$($fields[$name])" }
                 }
-                Write-Host "Scheduler evidence event $($event.Id) $($fields.TaskName) $($fields.TargetUserName) $safe"
+                Write-Host "Scheduler evidence event $($event.Id) $task $account $safe"
             }
         }
     }
