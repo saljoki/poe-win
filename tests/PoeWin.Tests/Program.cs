@@ -1,6 +1,12 @@
 using System.Text.Json;
 using PoeWin;
 
+if (OperatingSystem.IsWindows() && args is ["--native-schedule-report"])
+{
+    string state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin","state");
+    Console.WriteLine(JsonSerializer.Serialize(TaskSchedule.Read(state) ?? throw new IOException("Task Scheduler is unavailable")));
+    return;
+}
 if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
 {
     // Fixed stage codes keep account/profile details and exceptions out of the task log.
@@ -10,14 +16,23 @@ if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
     try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); Environment.ExitCode=64; return; }
     catch (UnauthorizedAccessException) { }
     catch (IOException) { Environment.ExitCode=65; return; }
+    // The foreground supervisor must replace a clean exit. Keep the second
+    // instance alive so the native drill can observe its status and then stop it.
+    bool first;
     try
     {
         using var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite);
+        using var reader = new StreamReader(status,leaveOpen:true);
+        string previous=reader.ReadToEnd();
+        first=previous=="{}";
+        if (!first && previous!="offline first chat exited") { Environment.ExitCode=68; return; }
+        status.Position=0;
         status.SetLength(0);
-        status.Write("offline console and status ACL verified"u8);
+        status.Write(first?"offline first chat exited"u8:"offline second chat is running"u8);
     }
-    catch (UnauthorizedAccessException) { Environment.ExitCode=66; }
-    catch (IOException) { Environment.ExitCode=67; }
+    catch (UnauthorizedAccessException) { Environment.ExitCode=66; return; }
+    catch (IOException) { Environment.ExitCode=67; return; }
+    if (!first) Thread.Sleep(Timeout.Infinite);
     return;
 }
 if (args is ["--native-worker-profile"] && OperatingSystem.IsWindows()) { WorkerProfileChecks.NativeLifecycle(); return; }
@@ -94,6 +109,23 @@ try
     Check(File.ReadAllLines(ledger).Last().Contains("finished before crash"), "preserve durable outcome before append");
     var queue = new QueueStore(dir);
     var reports = new OperatorReports(dir);
+    var hard=Path.Combine(dir,"hard-pause");
+    File.WriteAllText(hard,"Inspect the overnight worker\r\n");
+    Check(reports.PauseDetails()==(true,"Inspect the overnight worker"),"administrator pause exports its separate reason");
+    File.WriteAllText(hard,new string('x',201));
+    Check(reports.PauseDetails()==(true,"Administrator pause: reason unavailable"),"long marker leaves dashboard paused");
+    File.WriteAllText(hard,new string('x',200)+"\r\nextra");
+    Check(reports.PauseDetails()==(true,"Administrator pause: reason unavailable"),"extra line after the maximum-length reason is withheld");
+    File.WriteAllText(hard,new string('x',200)+"\r\n");
+    Check(reports.PauseDetails().Reason==new string('x',200),"one terminator fits after a 200-character pause reason");
+    File.Delete(hard);
+    Directory.CreateDirectory(hard);
+    Check(reports.PauseDetails().Paused && reports.PauseDetails().Reason!=null,"unreadable hard pause fails closed");
+    Directory.Delete(hard);
+    Check(reports.PauseDetails()==(false,null),"removed hard pause clears its reason");
+    var local=new DateTime(2026,12,2,8,15,0);
+    Check(TaskSchedule.Time(DateTime.FromOADate(0))==null && TaskSchedule.Time(local)==local.ToUniversalTime(),
+        "scheduler times convert local to UTC and omit never-run dates");
     const string sha = "0123456789abcdef0123456789abcdef01234567";
     const string build = "build-fixture-20261122-0100-1abc";
     QueueEntry Do(params string[] action) => queue.Apply("saljoki/fixture", "specs/pilot.md", action);
