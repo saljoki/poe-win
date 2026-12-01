@@ -81,8 +81,10 @@ public sealed class RunStore(string state)
 
     internal IEnumerable<JsonElement> Rows(bool completeOnly=false)
     {
-        if (!File.Exists(Ledger)) yield break;
-        using var input = new FileStream(Ledger, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        FileStream opened;
+        try { opened = new FileStream(Ledger, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); }
+        catch (FileNotFoundException) { yield break; }
+        using var input = opened;
         using var reader = new StreamReader(input);
         while (reader.ReadLine() is string line)
         {

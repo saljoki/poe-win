@@ -88,7 +88,7 @@ static class Program
                         new Notifier(State).Send("Triage could not read its local state. Inspect the administrator console.");
                         throw;
                     }
-                    new Notifier(State).Send(triage);
+                    new Notifier(State).Send(DailyTriage.Notification(triage));
                     return 0;
                 case ["queue", _, _, "approve-plan" or "reject-plan", var digest, .. var noteWords] when (args[3]=="approve-plan") == (noteWords.Length==0):
                     // Applied by the coordinator with the console decisions, so rejection feedback is kept.

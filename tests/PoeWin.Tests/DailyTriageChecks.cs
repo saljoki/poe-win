@@ -7,6 +7,8 @@ internal static class DailyTriageChecks
     sealed class CiService : HttpMessageHandler
     {
         public readonly List<string> Paths=[];
+        internal bool ExerciseLimits;
+        internal readonly StalledBody Stalled = new();
         protected override HttpResponseMessage Send(HttpRequestMessage request,CancellationToken token)
         {
             var uri=request.RequestUri!;
@@ -15,6 +17,8 @@ internal static class DailyTriageChecks
                 throw new Exception("CI attempted an unexpected request");
             Paths.Add(uri.PathAndQuery);
             string repo=uri.AbsolutePath.Split('/')[3];
+            if(ExerciseLimits && repo=="cancelled") return new(HttpStatusCode.OK){Content=Stalled};
+            if(ExerciseLimits && repo=="pending") return new(HttpStatusCode.OK){Content=new ByteArrayContent(new byte[512*1024+1])};
             if(repo=="denied") return new(HttpStatusCode.Forbidden){Content=new StringContent("secret-server-body")};
             if(uri.AbsolutePath=="/repos/sample/"+repo)
                 return Json(new {full_name="sample/"+repo,default_branch="release/r&d"});
@@ -35,6 +39,19 @@ internal static class DailyTriageChecks
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r,CancellationToken t)=>Task.FromResult(Send(r,t));
     }
 
+    sealed class StalledBody : HttpContent
+    {
+        internal bool Cancelled;
+        protected override bool TryComputeLength(out long length) {length=0;return false;}
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            throw new InvalidOperationException("CI body read omitted cancellation");
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken token)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(2), token); }
+            catch(OperationCanceledException) when(token.IsCancellationRequested) { Cancelled=true;throw; }
+        }
+    }
+
     internal static void Run(string directory,Action<bool,string> check)
     {
         string state=Directory.CreateDirectory(Path.Combine(directory,"triage-cases","state")).FullName;
@@ -49,7 +66,7 @@ internal static class DailyTriageChecks
             Row("build","ok","new",at:now.AddHours(-24)),Row("build","ok","revise"),Row("build","ok","fix"),Row("build","ok","new",prNumber:0),Row("build","fail","new"),
             Row("build","ok","new",at:now.AddHours(-24).AddTicks(-1)),Row("build","ok","new",at:now.AddSeconds(1)),
             Row("review","ok",verdict:"approve"),Row("review","ok",verdict:"changes"),Row("review","ok",verdict:"block"),
-            "{torn",Row("build","ok","new")}));
+            """{"job":"\uD800","started":"2026-12-01T12:00:00Z"}""", "{torn",Row("build","ok","new")}));
         var options=new JsonSerializerOptions {PropertyNamingPolicy=JsonNamingPolicy.SnakeCaseLower};
         var health=new HealthReport(now,true,"secret-health-message",new(7),new(){["github"]=false,["secret-host"]=false},
             [],new(false,50),new(now.AddHours(2).ToString("O"),null),new("unknown","unknown"),new("test","test"));
@@ -64,7 +81,7 @@ internal static class DailyTriageChecks
         using var http=GitHubRepository.Client("synthetic-read-token",service);
         string report=new OperatorReports(state).Triage(http,now);
         check(report.Contains("Last 24h: builds ok=4 fail=1, reviews approve=1 changes=1 block=1, PRs opened=2"),
-            "daily triage counts UTC boundaries, new PRs and verdicts while skipping torn or future ledger rows");
+            "daily triage counts UTC boundaries, new PRs and verdicts while skipping undecodable, torn or future ledger rows");
         check(report.Contains("paused, network github, AC lost, disk 7 GB, claude limited until") &&
             report.Contains("additional issue in the health report") && !report.Contains("secret-") && !report.Contains("private-canary"),
             "triage reports health faults without forwarding hostnames, agent text, raw health fields or server bodies");
@@ -76,10 +93,35 @@ internal static class DailyTriageChecks
             report.Contains("sample/cancelled RED cancelled") && report.Contains("sample/timedout RED timed_out") &&
             report.Contains("sample/startup RED startup_failure") && report.Contains("sample/denied unavailable") && service.Paths.Count==15 && !report.Contains("synthetic-read-token"),
             "default-branch CI uses authenticated reads, a canonical red-run link and per-repo failure isolation");
+        var limitedService = new CiService { ExerciseLimits = true };
+        using var limited = GitHubRepository.Client("synthetic-read-token",limitedService);
+        limited.Timeout = TimeSpan.FromMilliseconds(150);
+        string limitsReport = new OperatorReports(state).Triage(limited,now);
+        check(limitedService.Stalled.Cancelled && limitsReport.Contains("sample/cancelled unavailable") &&
+            limitsReport.Contains("sample/pending unavailable") && limitsReport.Contains("sample/red RED failure") &&
+            limitsReport.Contains("Last 24h: builds ok=4"), "stalled and oversized CI bodies leave later repos and local triage available");
+
+        var backlog = Enumerable.Range(0,160).Select(n=>Entry("pending-"+n,"awaiting_human",now));
+        File.WriteAllText(Path.Combine(state,"queue.json"),JsonSerializer.Serialize(entries.Concat(backlog).ToDictionary(e=>e.Repo+":"+e.Spec),options));
+        string full = new OperatorReports(state).Triage(http,now);
+        string chat = DailyTriage.Notification(full);
+        check(full.Length>Notifier.MaxText && chat.Length<=Notifier.MaxText && chat.Contains("Needs you: 162") &&
+            chat.Contains("withdrawn: 1") && chat.Contains("stale branches: 1") && chat.Contains("red CI: 4") &&
+            chat.Contains("sample/red RED failure https://github.com/sample/red/actions/runs/273") &&
+            chat.EndsWith("More entries in state/triage.txt",StringComparison.Ordinal) &&
+            File.ReadAllText(Path.Combine(state,"triage.txt")).Contains("Stale branches"),
+            "long triage notification keeps section counts and red links with a complete local report");
+        check(DailyTriage.Notification(report)==report, "short triage notifications retain the full report");
         File.WriteAllText(Path.Combine(state,"health.json"),"{broken");
         string degraded=new OperatorReports(state).Triage(null,now);
         check(degraded.Contains("Health unreadable") && degraded.Contains("sample/red unavailable") &&
             degraded.Contains("Last 24h: builds ok=4") && File.ReadAllText(Path.Combine(state,"triage.txt")).Contains("Health unreadable"),
             "triage retains local results and writes its file when health or publisher access is unavailable");
+        File.Delete(ledger);
+        check(DailyTriage.RecentRuns(new RunStore(state),now).Contains("builds ok=0"),"missing first-run ledger has no daily activity");
+        Directory.CreateDirectory(ledger);
+        string unreadable=new OperatorReports(state).Triage(http,now);
+        check(unreadable.Contains("Last 24h: ledger unreadable") && unreadable.Contains("sample/red RED failure"),
+            "a non-file ledger is reported unavailable without suppressing CI");
     }
 }

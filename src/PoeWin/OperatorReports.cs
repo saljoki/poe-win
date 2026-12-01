@@ -168,6 +168,15 @@ public sealed class OperatorReports(string state)
             if (ProviderStop.Blocked(state,provider) is string why) text.Add(provider+" subscription: "+why);
         var groups=entries.Values.Where(e=>e.PublishIntent!=null || e.State is "failed" or "awaiting_human" or "held" or "awaiting_plan")
             .GroupBy(e=>e.Owner+"/"+e.Repo).OrderBy(g=>g.Key,StringComparer.Ordinal).ToArray();
+        var withdrawn=entries.Values.Where(e=>e.State=="withdrawn").OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Spec,StringComparer.Ordinal).ToArray();
+        var stale=entries.Values.Where(e=>e.State is not ("done" or "closed") && QueueStore.IsPoeBranch(e.Branch) && e.Updated<=now.AddDays(-7))
+            .OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Branch,StringComparer.Ordinal).ToArray();
+        var ci=DailyTriage.Ci(state,github).ToArray();
+        // Preserve every section's count before any potentially long spec list.
+        text.Add($"Needs you: {groups.Sum(g=>g.Count())} · withdrawn: {withdrawn.Length} · stale branches: {stale.Length} · red CI: {ci.Count(line=>line.Contains(" RED ",StringComparison.Ordinal))}");
+        text.Add("Default-branch CI");
+        text.AddRange(ci.OrderByDescending(line=>line.Contains(" RED ",StringComparison.Ordinal)));
+        text.Add("Needs you");
         foreach (var group in groups)
         {
             text.Add(group.Key);
@@ -176,16 +185,10 @@ public sealed class OperatorReports(string state)
                     $"{entry.State} {entry.Spec} {entry.Pr?.Url}".TrimEnd());
         }
         if (groups.Length==0) text.Add("No queue entries need attention");
-        var withdrawn=entries.Values.Where(e=>e.State=="withdrawn").OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Spec,StringComparer.Ordinal);
         text.Add("Withdrawn");
         text.AddRange(withdrawn.Select(e=>$"{e.Owner}/{e.Repo} {e.Spec} {e.Pr?.Url ?? "(no PR)"}").DefaultIfEmpty("None"));
-        text.Add("Default-branch CI");
-        text.AddRange(DailyTriage.Ci(state,github));
         text.Add("Stale branches");
-        text.AddRange(entries.Values.Where(e=>e.State is not ("done" or "closed") && e.Branch!=null &&
-            QueueStore.IsPoeBranch(e.Branch) && e.Updated<=now.AddDays(-7))
-            .OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Branch,StringComparer.Ordinal)
-            .Select(e=>$"{e.Owner}/{e.Repo} {e.Branch} updated {e.Updated:u} ({e.State})").DefaultIfEmpty("None"));
+        text.AddRange(stale.Select(e=>$"{e.Owner}/{e.Repo} {e.Branch} updated {e.Updated:u} ({e.State})").DefaultIfEmpty("None"));
         RunStore.Atomic(Path.Combine(state, "triage.txt"), string.Join(Environment.NewLine, text) + Environment.NewLine);
         return string.Join("\n", text);
     }

@@ -38,7 +38,7 @@ internal static class DailyTriage
             if(github!=null)
             {
                 try {status=new GitHubRepository(github,target).LatestWorkflow();}
-                catch(Exception ex) when(ex is HttpRequestException or TaskCanceledException or IOException or JsonException or
+                catch(Exception ex) when(ex is HttpRequestException or OperationCanceledException or IOException or JsonException or
                     InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
                 { /* One denied or unavailable repo does not suppress the local digest or later repositories. */ }
             }
@@ -69,6 +69,14 @@ internal static class DailyTriage
         return flags.Count==0?"Health OK":"Health: "+string.Join(", ",flags);
     }
 
+    internal static string Notification(string report)
+    {
+        if(report.Length<=Notifier.MaxText) return report;
+        const string remainder="More entries in state/triage.txt";
+        int end=report.LastIndexOf('\n',Notifier.MaxText-remainder.Length-1);
+        return end < 0 ? remainder : report[..end]+"\n"+remainder;
+    }
+
     internal static string RecentRuns(RunStore store,DateTimeOffset now)
     {
         int buildsOk=0, buildsFailed=0, opened=0, approve=0, changes=0, block=0;
@@ -77,7 +85,14 @@ internal static class DailyTriage
         {
             foreach(var row in store.Rows(completeOnly:true))
             {
-                string? Field(string name)=>row.TryGetProperty(name,out var v) && v.ValueKind==JsonValueKind.String?v.GetString():null;
+                string? Field(string name)
+                {
+                    if(!row.TryGetProperty(name,out var value) || value.ValueKind!=JsonValueKind.String) return null;
+                    // System.Text.Json can parse a row containing an escaped lone
+                    // surrogate but throws while decoding that field.
+                    try { return value.GetString(); }
+                    catch(InvalidOperationException) { return null; }
+                }
                 if(!DateTimeOffset.TryParse(Field("started"),CultureInfo.InvariantCulture,DateTimeStyles.None,out var started) ||
                     started<cutoff || started>now) continue;
                 if(Field("job")=="build")
