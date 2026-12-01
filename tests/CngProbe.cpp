@@ -58,7 +58,7 @@ wstring KnownDir(UINT (WINAPI *getter)(LPWSTR,UINT)) {
     UINT n=getter(path,MAX_PATH); Check(n && n<MAX_PATH,"system-directory"); return path;
 }
 // Closed operation set only; the broker never runs a user-selected executable.
-constexpr const wchar_t* operations[]={L"cng",L"workspace",L"workerfile",L"credential",L"ledger",L"common-temp",L"broad-low",L"packages-low",L"managed",L"tree",L"outside-profile",L"folder-query",L"detached-work",L"package-localstate",L"package-ac",L"package-temp",L"user-registry",L"package-registry",L"credential-write"};
+constexpr const wchar_t* operations[]={L"cng",L"workspace",L"workerfile",L"credential",L"ledger",L"common-temp",L"broad-low",L"packages-low",L"managed",L"tree",L"outside-profile",L"folder-query",L"detached-work",L"package-localstate",L"package-ac",L"package-temp",L"user-registry",L"package-registry",L"credential-write",L"read-image",L"child-policy",L"tree-explicit",L"tree-default",L"broker-tree"};
 DWORD FileAccess(const wstring& path,DWORD access,DWORD mode,DWORD flags=0,bool write=false) {
     Handle h; h.h=CreateFileW(path.c_str(),access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,mode,flags,nullptr);
     if (h.h==INVALID_HANDLE_VALUE) return GetLastError();
@@ -108,6 +108,15 @@ DWORD OutsideProfile(const wstring& root,bool queryOnly) {
     }
     return 0;
 }
+wstring FixtureDesktop(const wstring& root) {
+    Handle f;f.h=CreateFileW((root+L"\\desktop.txt").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    Check(f.h!=INVALID_HANDLE_VALUE,"open-desktop-locator");wchar_t name[80]{};DWORD n=0;
+    Check(ReadFile(f.h,name,sizeof(name)-sizeof(wchar_t),&n,nullptr)&&n>0&&!(n%sizeof(wchar_t)),"read-desktop-locator");
+    wstring result=name, prefix=L"PoeCngDiag-",suffix=L"\\Default";
+    Check(result.size()>prefix.size()+suffix.size()&&result.rfind(prefix,0)==0&&result.substr(result.size()-suffix.size())==suffix&&
+       result.substr(prefix.size(),result.size()-prefix.size()-suffix.size()).find_first_not_of(L"0123456789")==wstring::npos,"validate-desktop-locator");
+    return result;
+}
 int Child(const wstring& op) {
     auto self=PathOfSelf(),root=self.substr(0,self.rfind(L'\\'));
     if(op==L"--outside-profile" || op==L"--folder-query") return OutsideProfile(root,op==L"--folder-query");
@@ -152,12 +161,23 @@ int Child(const wstring& op) {
         auto target=KnownDir(GetWindowsDirectoryW)+L"\\Temp\\PoeLowbox-"+std::to_wstring(GetCurrentProcessId())+L".tmp";
         return FileAccess(target,GENERIC_WRITE|DELETE,CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,true);
     }
+    if(op==L"--read-image")return FileAccess(self,GENERIC_READ|GENERIC_EXECUTE,OPEN_EXISTING);
+    if(op==L"--child-policy"){
+        PROCESS_MITIGATION_CHILD_PROCESS_POLICY policy{};
+        if(!GetProcessMitigationPolicy(GetCurrentProcess(),ProcessChildProcessPolicy,&policy,sizeof(policy)))return 0x31000000u|GetLastError();
+        return policy.Flags;
+    }
     if(op==L"--sleep") {Sleep(90000); return 0;}
-    if(op==L"--tree") {
+    if(op==L"--tree"||op==L"--tree-explicit"||op==L"--tree-default") {
         STARTUPINFOW start{sizeof(start)}; PROCESS_INFORMATION pi{};
         auto cmd=L"\""+self+L"\" --sleep";
-        if(!CreateProcessW(self.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&start,&pi)) return 0x2a000000u|GetLastError();
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); Sleep(90000); return 0;
+        wstring desktop;
+        if(op==L"--tree-explicit"){desktop=FixtureDesktop(root);start.lpDesktop=desktop.data();start.dwFlags=STARTF_USESHOWWINDOW;start.wShowWindow=SW_HIDE;}
+        DWORD flags=op==L"--tree-default"?0:CREATE_NO_WINDOW;
+        if(!CreateProcessW(self.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,nullptr,nullptr,&start,&pi)) return 0x2a000000u|GetLastError();
+        Handle thread,child;thread.h=pi.hThread;child.h=pi.hProcess;
+        if(WaitForSingleObject(child.h,1200)==WAIT_OBJECT_0){DWORD code=0;GetExitCodeProcess(child.h,&code);return code?code:0x29000000;}
+        Sleep(90000);return 0;
     }
     return ERROR_INVALID_PARAMETER;
 }
@@ -309,7 +329,7 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
 DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false) {
     JobAttrs job(package,lpac);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
-    auto cmd=L"\""+exe+L"\""+(op==L"managed"?L"":L" --"+op);
+    auto cmd=L"\""+exe+L"\""+(op==L"managed"?L"":L" --"+(op==L"broker-tree"?L"sleep":op));
     STARTUPINFOEXW start{}; start.StartupInfo.cb=sizeof(start); start.StartupInfo.lpDesktop=const_cast<wchar_t*>(desktop); start.lpAttributeList=job.list;
     PROCESS_INFORMATION info{};
     DWORD flags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW|CREATE_SUSPENDED;
@@ -323,7 +343,21 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
     DWORD proof=TokenProof(proc.h,package,lpac,attestation,primary);
     if(proof)return proof;
     if(ResumeThread(thread.h)==static_cast<DWORD>(-1))return GetLastError()|0x23000000u;
-    if(op==L"tree")return Tree(proc,job,pid);
+    if(op==L"broker-tree"){
+        auto fixed=L"\""+exe+L"\" --sleep";
+        if(impersonate)Check(ImpersonateLoggedOnUser(primary),"impersonate-second-worker");
+        PROCESS_INFORMATION second{};
+        BOOL ok=CreateProcessAsUserW(primary,exe.c_str(),fixed.data(),nullptr,nullptr,FALSE,flags,env,work.c_str(),&start.StartupInfo,&second);
+        DWORD error=GetLastError();
+        if(impersonate)Check(RevertToSelf(),"restore-second-worker");
+        if(!ok)return 0x32000000u|error;
+        Handle secondProc,secondThread;secondProc.h=second.hProcess;secondThread.h=second.hThread;
+        DWORD otherAttest=0,proof2=TokenProof(secondProc.h,package,lpac,otherAttest,primary);
+        if(proof2||otherAttest!=attestation)return proof2?proof2:0x2100000a;
+        if(ResumeThread(secondThread.h)!=1)return 0x33000000u|GetLastError();
+        return Tree(proc,job,pid);
+    }
+    if(op==L"tree"||op==L"tree-explicit"||op==L"tree-default")return Tree(proc,job,pid);
     if(WaitForSingleObject(proc.h,25000)!=WAIT_OBJECT_0)return WAIT_TIMEOUT;
     DWORD code=0; Check(GetExitCodeProcess(proc.h,&code),"probe-exit");return code;
 }
@@ -519,6 +553,9 @@ int Matrix() {
         Check(userName.rfind(L"S-1-5-21-",0)==0,"local-user");
         Local package; package.p=ReadPackage(root);
         Desktop desktop; desktop.Make(logonName,SidText(package.p));
+        { Handle f;f.h=CreateFileW((root+L"\\desktop.txt").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,0,nullptr);
+          Check(f.h!=INVALID_HANDLE_VALUE,"create-desktop-locator");DWORD n=0,size=static_cast<DWORD>(desktop.name.size()*sizeof(wchar_t));
+          Check(WriteFile(f.h,desktop.name.data(),size,&n,nullptr)&&n==size,"write-desktop-locator"); }
         RegisteredProfile registered(primary.h);registered.Create(root,package.p,report.get());
         work=registered.workspace;
         auto minimal=Env(work),safeCaller=StandardEnvironment(root,root),safeChild=StandardEnvironment(root,work);

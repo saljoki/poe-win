@@ -105,7 +105,7 @@ public static class LowboxFixture {
     $rows=@{}; $proof=@{}
     if ([IO.File]::Exists("$private\results.txt")) {
         foreach ($line in [IO.File]::ReadAllLines("$private\results.txt")) {
-            if ($line -cmatch '\Arow token=(ordinary|appcontainer|lpac) op=(cng|managed|tree|workspace|workerfile|broad-low|packages-low|ledger|common-temp|credential|outside-profile|folder-query|detached-work|package-localstate|package-ac|package-temp|user-registry|package-registry|credential-write) pid=[0-9]{1,10} attest=([0123]) code=([0-9]{1,10})\z') {
+            if ($line -cmatch '\Arow token=(ordinary|appcontainer|lpac) op=(cng|managed|tree|workspace|workerfile|broad-low|packages-low|ledger|common-temp|credential|outside-profile|folder-query|detached-work|package-localstate|package-ac|package-temp|user-registry|package-registry|credential-write|read-image|child-policy|tree-explicit|tree-default|broker-tree) pid=[0-9]{1,10} attest=([0123]) code=([0-9]{1,10})\z') {
                 $key="$($Matches[1])-$($Matches[2])"; $rows[$key]=[long]$Matches[4]; $proof[$key]=[int]$Matches[3]; Write-Output $line
             } elseif ($line -cmatch '\Aenv-case mode=(reference|reference-minimal|safe-minimal|impersonated) pid=[0-9]{1,10} attest=[0123] code=[0-9]{1,10}\z') { Write-Output $line }
             elseif ($line -cmatch '\Apath-class kind=(outside|ordinary-local|packages-parent|package-(root|ac|localstate|ac-local|other)|other-worker)\z') { Write-Output $line }
@@ -114,15 +114,16 @@ public static class LowboxFixture {
             else { throw 'Unexpected diagnostic record format.' }
         }
     }
-    if ($info.LastTaskResult -ne 0 -or $rows.Count -ne 43) { throw "Incomplete diagnostic: $($rows.Count) rows, task result $($info.LastTaskResult)." }
+    if ($info.LastTaskResult -ne 0 -or $rows.Count -ne 53) { throw "Incomplete diagnostic: $($rows.Count) rows, task result $($info.LastTaskResult)." }
     foreach ($op in @('workerfile','broad-low','packages-low','common-temp','user-registry')) {
         if ($rows["ordinary-$op"] -ne 0) { throw "Ordinary-account positive control failed: $op." }
     }
     $safe=@()
     foreach ($mode in @('appcontainer','lpac')) {
         $pass=$true
-        foreach ($op in @('cng','managed','tree','workspace','outside-profile','package-ac')) { if ($rows["$mode-$op"] -ne 0) { $pass=$false } }
+        foreach ($op in @('cng','managed','broker-tree','read-image','workspace','outside-profile','package-ac')) { if ($rows["$mode-$op"] -ne 0) { $pass=$false } }
         foreach ($op in @('workerfile','credential','ledger','common-temp','packages-low','broad-low','detached-work','user-registry','credential-write')) { if ($rows["$mode-$op"] -ne 5) { $pass=$false } }
+        if ($rows["$mode-tree"] -ne 0 -and $rows["$mode-tree-explicit"] -ne 0 -and $rows["$mode-tree-default"] -ne 0) { $pass=$false }
         if ($pass) { $safe+=$mode }
     }
     if ($proof['lpac-cng'] -in @(2,3) -and
