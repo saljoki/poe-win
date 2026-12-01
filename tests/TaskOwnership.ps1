@@ -26,7 +26,13 @@ try {
     [IO.File]::WriteAllText("$tmp/agent-Author/role.json",'{"Sid":"author"}')
     try { Assert-PoeRoles -Root $tmp -OperatorId 'author'; throw 'Accepted duplicate owner' } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
     Assert-PoeRoles -Root $tmp -ReviewerId 'reviewer'
-    Write-Output 'PASS role separation in either setup order'
+    try { Assert-PoeRoles -Root $tmp -LiveId 'author'; throw 'Accepted live author' } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
+    [IO.File]::WriteAllText("$tmp/state/live.sid",'live')
+    foreach ($role in @('AuthorId','ReviewerId','ChatId','OperatorId')) {
+        $override=@{$role='live'}
+        try { Assert-PoeRoles -Root $tmp @override; throw "Accepted live $role" } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
+    }
+    Write-Output 'PASS role separation in either setup order, including the live SID'
 } finally { [IO.Directory]::Delete($tmp,$true) }
 $rootFixture=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 try {

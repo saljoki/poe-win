@@ -1,0 +1,72 @@
+#Requires -RunAsAdministrator
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$Payload,[Parameter(Mandatory)][string]$StubPayload)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$repo=Split-Path $PSScriptRoot
+$root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
+$state="$root\state"
+$status=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PoeWin\live-status.json'
+if (Get-LocalUser -Name PoeWinLive -ErrorAction SilentlyContinue) { throw 'Drill requires a disposable machine with no PoeWinLive account.' }
+if (Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Live -ErrorAction SilentlyContinue) { throw 'Live task already exists.' }
+$installer=Get-Command "$repo\install\Install.ps1"
+$ownedPilot=-not [IO.File]::Exists("$state\worker.sid")
+if ($ownedPilot -and $installer.Parameters.ContainsKey('OnDemand')) {
+    & $installer -Payload $Payload -OnDemand
+} elseif (-not [IO.File]::Exists("$state\worker.sid") -or
+    @(Get-ScheduledTask -TaskName PoeWin-Health -ErrorAction SilentlyContinue | Where-Object { $_.Triggers }).Count) {
+    throw 'Install the offline on-demand pilot first; a recurring network health task is unsuitable for this drill.'
+}
+$fixture="$state\targets\live-drill.json"
+if ([IO.File]::Exists($fixture)) { throw 'Live drill target exists.' }
+$stub=Join-Path $root ('offline-live-'+[guid]::NewGuid().ToString('N'))
+$user=$null
+try {
+    $pw=ConvertTo-SecureString (([guid]::NewGuid().ToString('N'))+'aA1!') -AsPlainText -Force
+    $user=New-LocalUser -Name PoeWinLive -Password $pw
+    $cred=[PSCredential]::new("$env:COMPUTERNAME\PoeWinLive",$pw)
+    [IO.Directory]::CreateDirectory($stub)|Out-Null
+    Get-ChildItem -LiteralPath $StubPayload -File|Copy-Item -Destination $stub
+    $exe=Join-Path $stub 'PoeWin.Tests.exe'
+    $target=@{Repository='sample/live';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test')}
+    [IO.Directory]::CreateDirectory("$state\targets")|Out-Null
+    [IO.File]::WriteAllText($fixture,($target|ConvertTo-Json))
+    & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-drill') -ClaudeExe $exe -GitExe $exe
+    $task=Get-ScheduledTask -TaskName PoeWin-Live
+    if ($task.Principal.LogonType -ne 'Password' -or $task.Principal.RunLevel -ne 'Limited' -or
+        $task.Settings.MultipleInstances -ne 'IgnoreNew') { throw 'Wrong scheduled-task principal or settings.' }
+    $profile=(Get-CimInstance Win32_UserProfile|Where-Object SID -eq $user.SID.Value).LocalPath
+    $pidFile="$profile\poe-live\live-drill\live-stub-pids"
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 400
+        try { $data=[IO.File]::ReadAllText($status)|ConvertFrom-Json } catch { $data=$null }
+        if ($watch.Elapsed.TotalMinutes -gt 2) { throw 'Live task failed to start, restart twice and write status.' }
+    } until ($data -and $data.repos.'live-drill'.state -eq 'running' -and
+        $data.repos.'live-drill'.restarts -eq 2 -and $data.repos.'live-drill'.last_exit -eq 18 -and [IO.File]::Exists($pidFile))
+    $processes=@([IO.File]::ReadAllText($pidFile).Split(' ')|ForEach-Object { Get-Process -Id ([int]$_) -ErrorAction Stop })
+    Stop-ScheduledTask -TaskPath '\' -TaskName PoeWin-Live
+    foreach ($process in $processes) {
+        if (-not $process.WaitForExit(10000)) { throw 'Task stop left a live CLI or descendant running.' }
+        $process.Dispose()
+    }
+    Write-Output 'PASS native signed-out live task, terminal, two restarts, status and descendant cleanup'
+} finally {
+    if ($user) {
+        $tag=[IO.File]::ReadAllText("$state\task-owner")
+        foreach ($name in @('PoeWin-Live','PoeWin-LiveSetup')) {
+            $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+            if ($task -and $task.Description -ceq $tag) {
+                Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+                Unregister-ScheduledTask -TaskName $name -Confirm:$false
+            }
+        }
+        [IO.File]::Delete("$root\live\config.json")
+        [IO.File]::Delete("$root\live\pending.json")
+        [IO.File]::Delete("$state\live.sid")
+        Remove-LocalUser -SID $user.SID
+    }
+    [IO.File]::Delete($fixture)
+    if ([IO.Directory]::Exists($stub)) { [IO.Directory]::Delete($stub,$true) }
+    if ($ownedPilot) { & "$repo\install\Uninstall.ps1" }
+}

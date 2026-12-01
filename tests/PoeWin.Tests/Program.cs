@@ -29,12 +29,14 @@ if (args is ["--native-test"] && OperatingSystem.IsWindows())
     if (File.ReadAllText(Path.Combine("src","result.txt"))!="new") throw new Exception("Wrong materialized test snapshot");
     File.WriteAllText("test-workspace-write","ok"); return;
 }
+if (NativeLiveStub.Run(args)) return;
 if (OvernightChecks.CliStub(args)) return;
 var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
     RunLogChecks.Run();
     WhatsAppChecks.Run(Check);
+    LiveChecks.Run(dir);
     var store = new RunStore(dir);
     using (store.Lock())
     {

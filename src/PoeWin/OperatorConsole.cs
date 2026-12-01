@@ -278,6 +278,7 @@ public static class OperatorConsole
       if(h.disk)pills.push(make('span',h.disk.free_gb+' GB free','pill '+(h.disk.free_gb<10?'bad':'')));
       for(const [k,v] of Object.entries(h.auth||{}))pills.push(make('span',k+' '+v,'pill '+(v==='ok'?'ok':'bad')));
       for(const [k,v] of Object.entries(h.limits||{}))if(v)pills.push(make('span',k.replace('_until','')+' limited until '+v,'pill bad'));
+      for(const [repo,row] of Object.entries(h.live||{}))pills.push(make('span',repo+' live: '+row.state,'pill '+(row.state==='running'?'ok':'bad')));
       if(h.issue)pills.push(make('span',h.issue,'pill bad'));
       el('strip').replaceChildren(...pills);
       for(const [k,v] of Object.entries(h)){dl.push(make('dt',k),make('dd',typeof v==='object'?JSON.stringify(v):v));}

@@ -9,7 +9,7 @@ try {
     . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { '' }
-    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-WhatsApp')
+    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-Live','PoeWin-LiveSetup','PoeWin-WhatsApp')
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
@@ -22,6 +22,13 @@ try {
     }
     $waKey=Join-Path (Split-Path $state) 'whatsapp/key.dpapi'
     if ([IO.File]::Exists($waKey)) { [IO.File]::Delete($waKey) }
+    if ([IO.File]::Exists("$state\live.sid")) {
+        $root=Split-Path $state
+        [IO.File]::Delete("$root\live\config.json")
+        [IO.File]::Delete("$root\live\pending.json")
+        # Keep the protected ProgramData directory and its ownership record for a reinstall.
+        [IO.File]::Delete("$state\live.sid")
+    }
     if ($user) { Remove-LocalUser -SID $user.SID }
     foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','telegram.dpapi','chat.sid','operator.sid','task-owner')) { [IO.File]::Delete((Join-Path $state $name)) }
 } finally { $guard.Dispose() }
