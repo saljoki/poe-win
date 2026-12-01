@@ -119,8 +119,9 @@ public static class LowboxFixture {
         foreach ($op in @('workerfile','credential','ledger','common-temp','packages-low','broad-low')) { if ($rows["$mode-$op"] -ne 5) { $pass=$false } }
         if ($pass) { $safe+=$mode }
     }
-    if (-not $safe.Count) {throw 'Neither tested package policy passed all compatibility and containment assertions.'}
-    Write-Output ('PASS fixed lowbox compatibility and containment: '+($safe -join ', '))
+    Write-Output ('Passing compatibility and containment policies: '+($safe -join ', '))
+    if ('lpac' -notin $safe) {throw 'LPAC did not pass all compatibility and containment assertions.'}
+    Write-Output 'PASS fixed LPAC compatibility and containment'
 } finally {
     if ($registered) {
         Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
