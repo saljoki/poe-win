@@ -156,7 +156,7 @@ static class Program
             {
                 uint code = job.ExitCode();
                 ok = code == 0;
-                summary = ok ? "Fixture passed access checks and completed" : $"Fixture exited with code {code}";
+                summary = ok ? "Fixture passed access checks and completed" : FixtureFailure.Describe(code);
             }
         }
         catch (Exception ex) { summary = "Fixture launch or supervision failed: " + ex.Message; }
@@ -167,19 +167,37 @@ static class Program
     static int Fixture(string id, int seconds)
     {
         if (seconds is < 1 or > 300) return 2;
-        foreach (var (file, access) in new[] { ("worker.dpapi", FileAccess.Read), ("ledger.jsonl", FileAccess.Write) })
+        var stage = FixtureStage.Paths;
+        try
         {
-            try { using var probe = new FileStream(Path.Combine(State, file), FileMode.Open, access, FileShare.ReadWrite); return 13; }
-            catch (UnauthorizedAccessException) { }
+            string workspace = Environment.CurrentDirectory;
+            string worker = Path.GetFileName(workspace);
+            if (!Path.IsPathFullyQualified(Home) || !worker.StartsWith("work-",StringComparison.Ordinal) || worker.Length <= 5)
+                return FixtureFailure.Code(stage);
+            var checks = new[] {
+                (FixtureStage.Credential, Path.Combine(State,"worker.dpapi"), FileAccess.Read),
+                (FixtureStage.Ledger, Path.Combine(State,"ledger.jsonl"), FileAccess.Write),
+                // The ordinary worker can write this canary; its restricting SID cannot.
+                (FixtureStage.Canary, Path.Combine(Home,"write-probe-"+worker[5..]+".dat"), FileAccess.Write)
+            };
+            foreach (var (check, path, access) in checks)
+            {
+                stage = check;
+                try
+                {
+                    using var probe = new FileStream(path,FileMode.Open,access,FileShare.ReadWrite);
+                    return FixtureFailure.Code(stage);
+                }
+                catch (UnauthorizedAccessException) { }
+            }
+            stage = FixtureStage.Child;
+            using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "fixture-child")
+                { UseShellExecute = false }) ?? throw new IOException("No process handle");
+            stage = FixtureStage.Readiness;
+            File.WriteAllText(Path.Combine(workspace,id+".ready"), $"{Environment.ProcessId} {child.Id}");
+            Thread.Sleep(TimeSpan.FromSeconds(seconds));
+            return 0;
         }
-        // The ordinary worker SID has write access here. Only the restricting SID
-        // distinguishes the actual fixture token from an ordinary worker logon.
-        try { using var probe = File.Open(Path.Combine(Home, "write-probe-" + Path.GetFileName(Environment.CurrentDirectory)["work-".Length..] + ".dat"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite); return 13; }
-        catch (UnauthorizedAccessException) { }
-        using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "fixture-child")
-            { UseShellExecute = false }) ?? throw new IOException("Could not start fixture child");
-        File.WriteAllText(Path.Combine(Environment.CurrentDirectory, id + ".ready"), $"{Environment.ProcessId} {child.Id}");
-        Thread.Sleep(TimeSpan.FromSeconds(seconds));
-        return 0;
+        catch (Exception ex) { return FixtureFailure.Code(stage,ex); }
     }
 }

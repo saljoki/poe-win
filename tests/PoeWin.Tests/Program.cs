@@ -193,6 +193,12 @@ try
         "marker notes are bounded, valid UTF-8 and visible text only");
     Check(OperatorConsole.ValidNote(new string('n', 4000)) && !OperatorConsole.ValidNote(new string('n', 4001)) &&
         !OperatorConsole.ValidNote("a\ud800b") && OperatorConsole.ValidNote("ok 🙂") && !OperatorConsole.ValidNote("   "), "note length and encoding limits");
+    var failures = Enum.GetValues<FixtureStage>().Select(stage =>
+        FixtureFailure.Describe((uint)FixtureFailure.Code(stage,new System.ComponentModel.Win32Exception(5,"fixture canary")))).ToArray();
+    Check(failures.Distinct().Count()==failures.Length && failures.All(f=>f.EndsWith("(error 0x0005)") && !f.Contains("fixture canary")) &&
+        FixtureFailure.Describe((uint)FixtureFailure.Code(FixtureStage.Credential))=="Fixture could read the worker credential" &&
+        FixtureFailure.Describe(0xc0000135).Contains("0xC0000135"),
+        "fixture failures retain stage and native codes without exporting exception text");
     OperatorFileChecks.Run(mdir, Check);
     Directory.Delete(mdir, true);
     Plan("ready", new string('8', 40), "plan");
