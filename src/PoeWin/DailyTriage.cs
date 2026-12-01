@@ -85,7 +85,9 @@ internal static class DailyTriage
                     if(Field("status")=="ok")
                     {
                         buildsOk++;
-                        if(Field("mode")=="new" && row.TryGetProperty("pr",out var pr) && pr.ValueKind==JsonValueKind.Object) opened++;
+                        if(Field("mode") is "new" or "fix" && row.TryGetProperty("pr",out var pr) && pr.ValueKind==JsonValueKind.Object &&
+                            pr.TryGetProperty("number",out var number) && number.ValueKind==JsonValueKind.Number &&
+                            number.TryGetInt32(out int n) && n>0) opened++;
                     }
                     else if(Field("status")=="fail") buildsFailed++;
                 }
