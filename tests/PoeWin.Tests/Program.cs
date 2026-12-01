@@ -33,6 +33,7 @@ if (OvernightChecks.CliStub(args)) return;
 var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
+    AtomicFileChecks.Run(dir, Check);
     RunLogChecks.Run();
     WhatsAppChecks.Run(Check);
     var store = new RunStore(dir);
