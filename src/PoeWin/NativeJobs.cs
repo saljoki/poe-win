@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 
 namespace PoeWin;
 
-public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,string OutputPipe,
+public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,
     string? SetupExecutable=null,string[]? SetupArguments=null);
 
 [SupportedOSPlatform("windows")]
@@ -74,13 +74,14 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
     public void Test(Run run,Dictionary<string,Source> files)
     {
         string input=Path.Combine(home,"test-input",run.Id+".json");
-        using var output=new TestOutput(File.ReadAllText(Path.Combine(home,"state","worker.sid")));
-        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,output.Name,target.SetupExe,target.SetupArgs)));
+        using var output=new TestOutput();
+        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,target.SetupExe,target.SetupArgs)));
         try
         {
             string version=File.ReadAllText(Path.Combine(home,"state","version"));
             if (!Regex.IsMatch(version,@"\A[A-Fa-f0-9]{64}\z")) throw new InvalidDataException("Invalid installed version");
-            using var job=WindowsJob.Launch(password,Path.Combine(home,version,"PoeWin.exe"),workspace,run.Id,0);
+            using var job=WindowsJob.Launch(password,Path.Combine(home,version,"PoeWin.exe"),workspace,run.Id,0,output.Writer);
+            output.Started();
             var watch=Stopwatch.StartNew();
             // Setup gets its own 15-minute budget, as Linux gives SETUP_CMD its own timeout.
             var budget=TimeSpan.FromMinutes(target.SetupExe==null ? 15 : 30);
@@ -135,15 +136,12 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
         { Console.Error.WriteLine("Test scratch cleanup incomplete: "+ex.GetType().Name); }
     }
 
-    public static int RunTests(string home,string id)
+    public static int RunTests(string home,string id,string writerHandle)
     {
         if (!Regex.IsMatch(id,@"\Abuild-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z")) throw new ArgumentException("Invalid test run ID");
         var bundle=JsonSerializer.Deserialize<TestBundle>(File.ReadAllText(Path.Combine(home,"test-input",id+".json")),Response)!;
         ProjectFiles.Validate(bundle.Files);
-        if (!Regex.IsMatch(bundle.OutputPipe,@"\APoeWin\.Test\.[0-9a-f]{32}\z")) throw new InvalidDataException("Invalid output channel");
-        using var channel=new NamedPipeClientStream(".",bundle.OutputPipe,PipeAccessRights.WriteData | PipeAccessRights.Synchronize,PipeOptions.None,
-            System.Security.Principal.TokenImpersonationLevel.Identification,HandleInheritability.None);
-        channel.Connect(5000);
+        using var channel=TestOutput.AdoptWriter(writerHandle);
         using var writer=new StreamWriter(channel,new UTF8Encoding(false));
         string root=Directory.CreateTempSubdirectory("PoeWin-test-").FullName;
         string scratch=Directory.CreateTempSubdirectory("PoeWin-scratch-").FullName;

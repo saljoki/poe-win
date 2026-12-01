@@ -37,8 +37,8 @@ static class Program
             if (args is ["fixture", var fixtureId, var duration] &&
                 Regex.IsMatch(fixtureId, @"\Abuild-fixture-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z"))
                 return Fixture(WorkerHome(), fixtureId, int.Parse(duration, CultureInfo.InvariantCulture));
-            if (args is ["test-worker", var testId])
-                return NativeJobs.RunTests(WorkerHome(), testId);
+            if (args is ["test-worker", var testId, var writerHandle])
+                return NativeJobs.RunTests(WorkerHome(), testId, writerHandle);
             // Chat has no access to supervisor state. Handle its two narrowly scoped
             // subprocess operations before constructing the state store.
             if (args is ["whatsapp-chat"])

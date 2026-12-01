@@ -1,15 +1,15 @@
+using System.Globalization;
 using System.IO.Pipes;
-using System.Security.AccessControl;
-using System.Security.Principal;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace PoeWin;
 
 public sealed class RepositoryTestFailure(string diagnostic, uint? workerExit = null, bool outputConnected = false) : Exception("Repository test failed")
 {
     public string Diagnostic { get; }=diagnostic;
-    // This diagnostic may be shown to an operator; keep child-supplied output separate.
     internal string? WorkerResult => workerExit.HasValue
         ? $"worker exit 0x{workerExit.Value:X8}, output pipe {(outputConnected ? "connected" : "unconnected")}" : null;
 }
@@ -17,37 +17,51 @@ public sealed class RepositoryTestFailure(string diagnostic, uint? workerExit = 
 [SupportedOSPlatform("windows")]
 internal sealed class TestOutput : IDisposable
 {
-    internal string Name { get; }="PoeWin.Test."+Guid.NewGuid().ToString("N");
-    readonly NamedPipeServerStream server;
-    readonly CancellationTokenSource lifetime=new();
-    readonly Task<string> read;
+    // Only this write handle is explicitly inherited by the trusted worker. No
+    // named endpoint or SYSTEM handle is available to a second process.
+    readonly AnonymousPipeServerStream server = new(PipeDirection.In, HandleInheritability.Inheritable);
+    Task<string>? read;
+    internal SafePipeHandle Writer => server.ClientSafePipeHandle;
     internal volatile bool Connected;
 
-    internal TestOutput(string worker)
+    internal void Started()
     {
-        var acl=new PipeSecurity();
-        acl.SetAccessRuleProtection(true,false);
-        acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid,null),PipeAccessRights.FullControl,AccessControlType.Deny));
-        foreach (var sid in new[]{new SecurityIdentifier(worker),new SecurityIdentifier("S-1-9-"+worker["S-1-5-".Length..])})
-            acl.AddAccessRule(new PipeAccessRule(sid,PipeAccessRights.ReadWrite,AccessControlType.Allow));
-        acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null),PipeAccessRights.FullControl,AccessControlType.Allow));
-        server=NamedPipeServerStreamAcl.Create(Name,PipeDirection.In,1,PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous|PipeOptions.FirstPipeInstance,16384,0,acl);
-        read=Read();
+        server.DisposeLocalCopyOfClientHandle();
+        read = Task.Run(async () =>
+        {
+            if (server.ReadByte() != 1) return "Worker exited before opening its diagnostic stream";
+            Connected = true;
+            using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen:true);
+            return await SubscriptionCli.ReadTail(reader, CancellationToken.None);
+        });
     }
 
-    async Task<string> Read()
+    internal static AnonymousPipeClientStream AdoptWriter(string number)
     {
-        await server.WaitForConnectionAsync(lifetime.Token);
-        Connected=true;
-        using var reader=new StreamReader(server,Encoding.UTF8,leaveOpen:true);
-        return await SubscriptionCli.ReadTail(reader,lifetime.Token);
+        if (!long.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out var raw) || raw <= 0)
+            throw new InvalidDataException("Invalid diagnostic pipe handle");
+        var handle = new SafePipeHandle((IntPtr)raw, ownsHandle:true);
+        try
+        {
+            if (GetFileType(handle) != 3 || !SetHandleInformation(handle, 1, 0))
+                throw new IOException("Invalid inherited diagnostic pipe");
+            // The trusted worker may redirect child stdout and stderr. Its own
+            // diagnostic pipe must never travel to a setup or repository process.
+            var pipe = new AnonymousPipeClientStream(PipeDirection.Out,handle);
+            try { pipe.WriteByte(1); return pipe; }
+            catch { pipe.Dispose(); throw; }
+        }
+        catch { handle.Dispose(); throw; }
     }
 
     internal string Finish()
     {
+        if (read == null) return "Worker did not start";
         try { return read.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult(); }
         catch (Exception ex) when (ex is IOException or TimeoutException) { return "Worker exited without diagnostics"; }
     }
-    public void Dispose() { lifetime.Cancel(); server.Dispose(); lifetime.Dispose(); }
+    public void Dispose() => server.Dispose();
+
+    [DllImport("kernel32", SetLastError=true)] static extern uint GetFileType(SafePipeHandle handle);
+    [DllImport("kernel32", SetLastError=true)] static extern bool SetHandleInformation(SafePipeHandle handle, uint mask, uint flags);
 }

@@ -25,8 +25,9 @@ internal sealed class WindowsJob : IDisposable
         }
     }
 
-    internal static WindowsJob Launch(string password, string app, string workspace, string id, int seconds)
+    internal static WindowsJob Launch(string password, string app, string workspace, string id, int seconds, SafePipeHandle? output = null)
     {
+        if ((seconds == 0) != (output != null)) throw new ArgumentException("Repository tests require a diagnostic pipe");
         var handle = CreateJobObjectW(IntPtr.Zero, null);
         Check(!handle.IsInvalid, "CreateJobObject");
         var instance = new WindowsJob(handle);
@@ -45,8 +46,9 @@ internal sealed class WindowsJob : IDisposable
                 var logon = WorkerDesktop.LogonSid(identity.AccessToken);
                 using var restricted = WriteRestricted(token, restriction, logon);
                 instance.desktop = new WorkerDesktop(logon, restriction);
-                string args = seconds == 0 ? $"test-worker {id}" : $"fixture {id} {seconds}";
-                instance.Spawn(restricted, app, workspace, args);
+                string args = output == null ? $"fixture {id} {seconds}" :
+                    FormattableString.Invariant($"test-worker {id} {output.DangerousGetHandle().ToInt64()}");
+                instance.Spawn(restricted, app, workspace, args, output:output);
             }
             return instance;
         }
@@ -111,10 +113,10 @@ internal sealed class WindowsJob : IDisposable
         catch { instance.Dispose(); throw; }
     }
 
-    void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null)
+    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null, SafePipeHandle? output = null)
     {
         IntPtr size = IntPtr.Zero;
-        int count = terminal == null ? 1 : 2;
+        int count = 1 + (terminal == null ? 0 : 1) + (output == null ? 0 : 1);
         InitializeProcThreadAttributeList(IntPtr.Zero, count, 0, ref size);
         if (size == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         var attributes = Marshal.AllocHGlobal(size);
@@ -135,12 +137,16 @@ internal sealed class WindowsJob : IDisposable
             if (terminal != null)
                 Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20016, terminal.Handle,
                     (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Attach live terminal");
+            IntPtr writer = output?.DangerousGetHandle() ?? IntPtr.Zero;
+            if (output != null)
+                Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20002, (IntPtr)(&writer),
+                    (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Allow only the diagnostic pipe handle");
             var start = new StartupEx { Info = new Startup { Size = Marshal.SizeOf<StartupEx>() }, Attributes = attributes };
             start.Info.Desktop = desktop?.PathPointer ?? IntPtr.Zero;
             var command = new StringBuilder($"\"{app}\" {arguments}");
             ProcessInfo info;
             if (token != null)
-                Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, false,
+                Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, output != null,
                     0x00080000 | 0x00000400 | 0x08000000, environment, workspace, ref start, out info), "Start worker");
             else
                 // EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE. The scheduled account
@@ -149,6 +155,7 @@ internal sealed class WindowsJob : IDisposable
                     terminal == null ? 0x00080000u | 0x00000010u : 0x00080000u, IntPtr.Zero, workspace, ref start, out info), "Start console");
             process = new SafeFileHandle(info.Process, true);
             using var thread = new SafeFileHandle(info.Thread, true);
+            GC.KeepAlive(output);
             GC.KeepAlive(job);
         }
         finally
