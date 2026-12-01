@@ -23,7 +23,9 @@ try {
     $exe=Join-Path $stub 'PoeWin.Tests.exe'
     $target=@{Repository='sample/demo';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test');SetupExe=$exe;SetupArgs=@('--native-setup')}
     [IO.File]::WriteAllText("$state\drill-target.json",($target|ConvertTo-Json))
-    & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json" -Author $credentials[0] -Reviewer $credentials[1] -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
+    $target.Repository='sample/second'
+    [IO.File]::WriteAllText("$state\drill-second.json",($target|ConvertTo-Json))
+    & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json","$state\drill-second.json" -Author $credentials[0] -Reviewer $credentials[1] -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
     $script=@'
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security
@@ -45,7 +47,7 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
         if ($watch.Elapsed.TotalMinutes -gt 5) { throw 'Offline native integration timed out' }
     } while ($running -eq 'Running' -or $info.LastRunTime.Year -lt 2000)
     if ($info.LastTaskResult -ne 0) { throw "Offline native integration exited $($info.LastTaskResult)" }
-    Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, draft replay and independent verdict'
+    Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories and independent verdicts'
 } finally {
     if ($taskCreated) {
         Stop-ScheduledTask 'PoeWin-OvernightDrill' -ErrorAction SilentlyContinue

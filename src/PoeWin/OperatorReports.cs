@@ -43,6 +43,17 @@ public sealed class OperatorReports(string state)
         try { _ = new QueueStore(state).Read(); }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidDataException)
         { issue = "Queue unreadable"; }
+        var inaccessible=Path.Combine(state,"target-access.json");
+        if (File.Exists(inaccessible))
+        {
+            try
+            {
+                using var access=new FileStream(inaccessible,FileMode.Open,FileAccess.Read,FileShare.Read | FileShare.Delete);
+                var names=JsonSerializer.Deserialize<string[]>(access);
+                if (names is {Length:>0}) issue=string.Join("; ",new[]{issue,"Inaccessible repositories: "+string.Join(", ",names)}.OfType<string>());
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { issue ??= "Target access report unreadable"; }
+        }
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(state))!);
         long freeGb = drive.AvailableFreeSpace / 1073741824;
         var previous = Previous();
@@ -148,12 +159,16 @@ public sealed class OperatorReports(string state)
         var text = new List<string> { $"Poe triage {DateTimeOffset.UtcNow:u}", Paused ? "Jobs paused" : "Jobs enabled" };
         foreach (string provider in new[]{"codex","claude"})
             if (ProviderStop.Blocked(state,provider) is string why) text.Add(provider+" subscription: "+why);
-        foreach (var (key, entry) in entries.OrderBy(x => x.Key))
+        var groups=entries.Values.Where(e=>e.PublishIntent!=null || e.State is "failed" or "awaiting_human" or "held" or "awaiting_plan")
+            .GroupBy(e=>e.Owner+"/"+e.Repo).OrderBy(g=>g.Key,StringComparer.Ordinal).ToArray();
+        foreach (var group in groups)
         {
-            if (entry.PublishIntent != null) text.Add($"Reconcile {key} at {entry.PublishIntent.Head}");
-            else if (entry.State is "failed" or "awaiting_human" or "held" or "awaiting_plan") text.Add($"{entry.State} {key} {entry.Pr?.Url}".TrimEnd());
+            text.Add(group.Key);
+            foreach (var entry in group.OrderBy(e=>e.Spec,StringComparer.Ordinal))
+                text.Add(entry.PublishIntent is {} pending ? $"Reconcile {entry.Spec} at {pending.Head}" :
+                    $"{entry.State} {entry.Spec} {entry.Pr?.Url}".TrimEnd());
         }
-        if (text.Count == 2) text.Add("No queue entries need attention");
+        if (groups.Length==0) text.Add("No queue entries need attention");
         RunStore.Atomic(Path.Combine(state, "triage.txt"), string.Join(Environment.NewLine, text) + Environment.NewLine);
         return string.Join("\n", text);
     }

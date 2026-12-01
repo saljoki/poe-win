@@ -11,6 +11,7 @@ static class OvernightChecks
     const string Tree1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const string Tree2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const string Spec = "specs/change.md";
+    const string ExtraText = "---\npoe: ready\npoe-plan: required\npoe-priority: 5\n---\nExtra spec";
     const string SpecText = "---\npoe: 'ready' # operator\npoe-priority: 1\n---\nReplace old with new.";
     static readonly Target Target = new("sample/demo","main",["src"],"C:\\Tools\\test.exe",[]);
 
@@ -92,6 +93,7 @@ static class OvernightChecks
             catch (InvalidDataException) { }
         }
         Check(true,"rejects invalid Windows paths and protected edits");
+        MultiTarget(state,Check);
         PlanApproval(state,Check);
         Lifecycle(Check);
         var leakState=Directory.CreateDirectory(Path.Combine(state,"credential-case")).FullName;
@@ -112,6 +114,115 @@ static class OvernightChecks
             string output=SubscriptionCli.Invoke(role,Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult();
             Check(output=="fixture result",role+" native CLI adapter with an offline executable");
         }
+    }
+
+    static void MultiTarget(string home,Action<bool,string> Check)
+    {
+        var state=Directory.CreateDirectory(Path.Combine(home,"multi","state")).FullName;
+        var targets=new[]{Target with {Repository="sample/alpha"},Target with {Repository="sample/beta"}};
+        using var alpha=new RepoService(targets[0].Repository,false) {SpecBody=SpecText.Replace("priority: 1","priority: 3"), ExtraSpec=true};
+        using var beta=new RepoService(targets[1].Repository,false);
+        using var first=new HttpClient(alpha); using var second=new HttpClient(beta);
+        var pipelines=new[]{new Pipeline(state,targets[0],new GitHubRepository(first,targets[0]),new Jobs()),
+            new Pipeline(state,targets[1],new GitHubRepository(second,targets[1]),new Jobs())};
+        var sink=new TelegramSink();
+        var notifier=new Notifier(state,sink,new("123456:"+new string('T',35),"-1001"));
+        var queue=new QueueStore(state);
+        Check(new Coordinator(state,pipelines,notifier).Run(TargetCatalog.MaxUnits(state))==4,"four units per activation across all targets");
+        string[] jobs=File.ReadLines(Path.Combine(state,"ledger.jsonl")).Select(line=>{
+            using var row=JsonDocument.Parse(line);
+            return row.RootElement.GetProperty("repo").GetString()+"/"+row.RootElement.GetProperty("job").GetString();
+        }).ToArray();
+        Check(jobs.SequenceEqual(["beta/build","beta/review","alpha/build","alpha/review"]) &&
+            queue.Read().Values.Any(e=>e.Spec=="specs/extra.md" && e.State=="ready"),"higher priority builds first, review beats build, and remaining work waits");
+        var report=new OperatorReports(state).Triage();
+        Check(report.Contains("sample/alpha") && report.Contains("sample/beta"),"triage groups multiple repository names");
+
+        const string digest="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        queue.Apply("sample/alpha","specs/extra.md","planned",digest);
+        var betaEntry=queue.Read()["beta:"+Spec];
+        const string run="build-beta-20261201-0900-1234";
+        queue.Apply("sample/beta",Spec,"revise");
+        queue.Apply("sample/beta",Spec,"claim",run);
+        queue.Apply("sample/beta",Spec,"tested",run,betaEntry.Branch!,Built);
+        string controls=Directory.CreateDirectory(Path.Combine(home,"multi","operator-controls")).FullName;
+        File.WriteAllText(Path.Combine(controls,"approve-plan-"+digest),"");
+        Check(new Coordinator(state,pipelines.Reverse().ToArray(),notifier).Run(1)==1 &&
+            queue.Read()["alpha:specs/extra.md"].PlanApproved && queue.Read()["beta:"+Spec].State=="review",
+            "plan click applies to another target even when reconciliation consumes the only unit");
+        // Both targets now have work, but a review takes precedence over any pending build.
+        var alphaEntry=queue.Read()["alpha:"+Spec];
+        const string secondRun="build-alpha-20261201-0900-1235";
+        queue.Apply("sample/alpha",Spec,"revise");
+        queue.Apply("sample/alpha",Spec,"claim",secondRun);
+        queue.Apply("sample/alpha",Spec,"tested",secondRun,alphaEntry.Branch!,Built);
+        queue.Apply("sample/alpha",Spec,"published",secondRun,alphaEntry.Branch!,Built,"7");
+        Check(new Coordinator(state,pipelines,notifier).Run(1)==1 && queue.Read()["beta:"+Spec].State=="awaiting_human" &&
+            queue.Read()["alpha:"+Spec].State=="review","oldest cross-repo review is selected");
+
+        var failState=Directory.CreateDirectory(Path.Combine(home,"skip","state")).FullName;
+        alpha.Inaccessible=true;
+        var remaining=new[]{new Pipeline(failState,targets[0],new GitHubRepository(first,targets[0]),new Jobs()),
+            new Pipeline(failState,targets[1],new GitHubRepository(second,targets[1]),new Jobs())};
+        // A pending claim in the now-inaccessible repository may survive an outage.
+        var recover=new QueueStore(failState);
+        recover.Apply("sample/alpha",Spec,"ready",Base);
+        recover.Apply("sample/alpha",Spec,"claim","build-alpha-20261122-0100-abcd");
+        recover.Apply("sample/alpha",Spec,"tested","build-alpha-20261122-0100-abcd","poe/pending",Built);
+        int before=alpha.Calls;
+        Check(new Coordinator(failState,remaining,notifier).Run(1)==1 && alpha.Calls==before+1 &&
+            recover.Read().Values.Any(e=>e.Repo=="beta" && e.State=="review") &&
+            sink.Texts.Any(t=>t.Contains("sample/alpha")), "inaccessible target is probed once and alerted; other target builds");
+        new OperatorReports(failState).Health(new FakeNet(),notifier,(true,90));
+        Check(File.ReadAllText(Path.Combine(failState,"health.json")).Contains("Inaccessible repositories: sample/alpha"),"health records unavailable target");
+
+        var limitedState=Directory.CreateDirectory(Path.Combine(home,"limited","state")).FullName;
+        alpha.Inaccessible=false; alpha.ContentsDenied=true;
+        var limited=new[]{new Pipeline(limitedState,targets[0],new GitHubRepository(first,targets[0]),new Jobs()),
+            new Pipeline(limitedState,targets[1],new GitHubRepository(second,targets[1]),new Jobs())};
+        Check(new Coordinator(limitedState,limited,notifier).Run(2)==2 &&
+            new QueueStore(limitedState).Read().Single().Value.State=="awaiting_human",
+            "metadata-only access does not block another repository");
+        alpha.ContentsDenied=false;
+
+        var ownerState=Directory.CreateDirectory(Path.Combine(home,"owners","state")).FullName;
+        var ownerQueue=new QueueStore(ownerState);
+        ownerQueue.Apply("previous/alpha",Spec,"ready",Base);
+        try { ownerQueue.CheckRepositoryOwner("sample/alpha"); throw new Exception("Accepted reused short repository name"); }
+        catch (QueueOwnerConflict) { }
+        var renamed=new[]{new Pipeline(ownerState,targets[0],new GitHubRepository(first,targets[0]),new Jobs()),
+            new Pipeline(ownerState,targets[1],new GitHubRepository(second,targets[1]),new Jobs())};
+        before=alpha.Calls;
+        Check(new Coordinator(ownerState,renamed,notifier).Run(1)==1 && alpha.Calls==before &&
+            ownerQueue.Read()["alpha:"+Spec].Owner=="previous" && ownerQueue.Read()["beta:"+Spec].State=="review" &&
+            sink.Texts.Any(t=>t.Contains("Restore that target")),"replacing an owner preserves queue history and other targets still work");
+
+        Directory.CreateDirectory(Path.Combine(home,"multi","operator-view"));
+        new RunStore(state).ExportOverview();
+        using (var overview=JsonDocument.Parse(File.ReadAllText(Path.Combine(home,"multi","operator-view","overview.json"))))
+            Check(overview.RootElement.GetProperty("runs").EnumerateArray().All(r=>r.GetProperty("repo").GetString() is "alpha" or "beta"),
+                "every exported run carries its repository");
+        string old=Path.Combine(state,"target.json"), dir=Path.Combine(state,"targets");
+        File.WriteAllText(old,JsonSerializer.Serialize(targets[0]));
+        Check(TargetCatalog.Load(state).Single().Key=="default" && File.Exists(old),"legacy target loads as default without rewriting");
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir,"one.json"),JsonSerializer.Serialize(targets[0]));
+        File.WriteAllText(Path.Combine(dir,"two.json"),JsonSerializer.Serialize(targets[1] with {Repository="another/ALPHA"}));
+        try { TargetCatalog.Load(state); throw new Exception("Accepted ambiguous repo keys"); } catch (InvalidDataException) { }
+        Check(true,"same repo name under two owners is refused");
+        File.WriteAllText(Path.Combine(dir,"two.json"),JsonSerializer.Serialize(targets[1]));
+        Check(TargetCatalog.Load(state).Count==2,"configured generation supersedes legacy file");
+        Directory.Move(dir,dir+".previous");
+        Check(TargetCatalog.Load(state).Count==2,"interrupted directory swap exposes complete previous target set");
+        Directory.Move(dir+".previous",dir);
+        for (int n=2;n<9;n++)
+            File.WriteAllText(Path.Combine(dir,$"target-{n}.json"),JsonSerializer.Serialize(targets[0] with {Repository=$"sample/test-{n}"}));
+        try { TargetCatalog.Load(state); throw new Exception("Accepted nine targets"); } catch (InvalidDataException) { }
+        var config=Path.Combine(state,"overnight.json");
+        File.WriteAllText(config,"{\"MaxUnitsPerRun\":16}");
+        Check(TargetCatalog.MaxUnits(state)==16,"configured cap loads");
+        File.WriteAllText(config,"{\"MaxUnitsPerRun\":17}");
+        try { TargetCatalog.MaxUnits(state); throw new Exception("Accepted excessive cap"); } catch (InvalidDataException) { }
     }
 
     static void PlanApproval(string home,Action<bool,string> Check)
@@ -168,15 +279,21 @@ static class OvernightChecks
         string home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin");
         string state=Path.Combine(home,"state");
         string sid=File.ReadAllText(Path.Combine(state,"worker.sid"));
-        var target=Target with {TestExe=Environment.ProcessPath!,TestArgs=["--native-test"],SetupExe=Environment.ProcessPath!,SetupArgs=["--native-setup"]};
-        using var handler=new RepoService(); using var http=new HttpClient(handler);
-        var jobs=new NativeJobs(home,Path.Combine(home,"work-"+sid),Console.ReadLine()!,target);
-        var pipeline=new Pipeline(state,target,new GitHubRepository(http,target),jobs);
-        try { pipeline.Tick(); throw new Exception("Expected simulated response loss"); } catch (HttpRequestException) { }
-        if (!pipeline.Tick()) throw new Exception("Expected draft recovery");
-        try { pipeline.Tick(); throw new Exception("Expected lost review response"); } catch (HttpRequestException) { }
-        if (!pipeline.Tick() || handler.ReviewPosts!=1 || new QueueStore(state).Read().Single().Value.State!="awaiting_human" || handler.PrCreated!=1)
-            throw new Exception("Windows native overnight drill failed");
+        string password=Console.ReadLine()!;
+        var configured=TargetCatalog.Load(state).Values.ToArray();
+        if (configured.Length!=2) throw new Exception("Expected two installed offline target configs");
+        using var first=new RepoService(configured[0].Repository,false);
+        using var second=new RepoService(configured[1].Repository,false);
+        using var http1=new HttpClient(first);
+        using var http2=new HttpClient(second);
+        Pipeline Pipe(Target t,HttpClient http) => new(state,t,new GitHubRepository(http,t),
+            new NativeJobs(home,Path.Combine(home,"work-"+sid),password,t));
+        var coordinator=new Coordinator(state,[Pipe(configured[0],http1),Pipe(configured[1],http2)]);
+        using var guard=new RunStore(state).Lock();
+        if (coordinator.Run(TargetCatalog.MaxUnits(state))!=4 ||
+            new QueueStore(state).Read().Values.Count(e=>e.State=="awaiting_human")!=2 ||
+            first.PrCreated!=1 || second.PrCreated!=1 || first.ReviewPosts!=1 || second.ReviewPosts!=1)
+            throw new Exception("Two-target Windows native overnight drill failed");
     }
     public static void DeniedCredential()
     {
@@ -289,33 +406,39 @@ static class OvernightChecks
         }
     }
 
-    sealed class RepoService : HttpMessageHandler
+    sealed class RepoService(string repository="sample/demo",bool loseReplies=true) : HttpMessageHandler
     {
-        public int Calls,PrCreated,ReviewPosts; string? reviewBody; public bool Drift,Merged,Held; string? branch;
+        public bool Inaccessible,ContentsDenied,ExtraSpec; public int Calls,PrCreated,ReviewPosts; string? reviewBody; public bool Drift,Merged,Held; string? branch;
         public string SpecBody=SpecText;
         protected override HttpResponseMessage Send(HttpRequestMessage req,CancellationToken cancel)
         {
             Calls++;
             if (req.RequestUri!.Host!="api.github.com") throw new Exception("Unexpected host");
             if (req.RequestUri.AbsolutePath=="/user") return new(HttpStatusCode.OK){Content=new StringContent("{\"id\":42}")};
-            string path=req.RequestUri.AbsolutePath["/repos/sample/demo/".Length..];
+            string prefix="/repos/"+repository;
+            if (req.RequestUri.AbsolutePath==prefix)
+                return Inaccessible ? new(HttpStatusCode.Forbidden) : new(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(new {full_name=repository}))};
+            if (!req.RequestUri.AbsolutePath.StartsWith(prefix+"/",StringComparison.Ordinal)) throw new Exception("Wrong repository");
+            string path=req.RequestUri.AbsolutePath[(prefix.Length+1)..];
             var body=req.Content==null?default:JsonSerializer.Deserialize<JsonElement>(req.Content.ReadAsStringAsync(cancel).Result);
             var method=req.Method.Method;
             static object Ref(string head) => new { @object=new {sha=head} };
-            object Pr()=>new { number=7,head=new {@ref=branch,sha=Drift?Other:Built,repo=new {full_name="sample/demo"}},
-                @base=new {@ref="main",repo=new {full_name="sample/demo"}},labels=Held?new[]{new {name="poe-hold"}}:[],state=Merged?"closed":"open",merged_at=Merged?"today":null };
+            object Pr()=>new { number=7,head=new {@ref=branch,sha=Drift?Other:Built,repo=new {full_name=repository}},
+                @base=new {@ref="main",repo=new {full_name=repository}},labels=Held?new[]{new {name="poe-hold"}}:[],state=Merged?"closed":"open",merged_at=Merged?"today":null };
             object output;
+            if (ContentsDenied && path=="git/ref/heads/main") return new(HttpStatusCode.Forbidden);
             if (path=="git/ref/heads/main") output=Ref(Base);
             else if (path=="contents/"+Spec) output=new {type="file",sha=ProjectFiles.Blob(Encoding.UTF8.GetBytes(SpecBody))};
             else if (path=="git/commits/"+Base || path=="git/commits/"+Built) output=new {tree=new {sha=path.EndsWith(Base)?Tree1:Tree2}};
             else if (path=="git/trees/"+Tree1 || path=="git/trees/"+Tree2)
             {
                 var files=new Dictionary<string,string>{{Spec,SpecBody},{"src/result.txt",path.EndsWith(Tree1)?"old":"new"}};
+                if (ExtraSpec) files.Add("specs/extra.md",ExtraText);
                 output=new {truncated=false,tree=files.Select(x=>new {path=x.Key,type="blob",mode="100644",sha=ProjectFiles.Blob(Encoding.UTF8.GetBytes(x.Value)),size=Encoding.UTF8.GetByteCount(x.Value)})};
             }
             else if (path.StartsWith("git/blobs/"))
             {
-                string content=new[]{SpecBody,"old","new"}.Single(x=>path.EndsWith(ProjectFiles.Blob(Encoding.UTF8.GetBytes(x))));
+                string content=new[]{SpecBody,"old","new",ExtraText}.Distinct().Single(x=>path.EndsWith(ProjectFiles.Blob(Encoding.UTF8.GetBytes(x))));
                 output=new {encoding="base64",content=Convert.ToBase64String(Encoding.UTF8.GetBytes(content))};
             }
             else if (method=="POST" && path=="git/trees" && body.GetProperty("tree")[0].GetProperty("content").GetString()=="new") output=new {sha=Tree2};
@@ -333,11 +456,12 @@ static class OvernightChecks
             }
             else if (path=="pulls" && method=="GET") output=PrCreated==0?Array.Empty<object>():new[]{Pr()};
             else if (path=="pulls" && method=="POST" && body.GetProperty("draft").GetBoolean() && body.GetProperty("head").GetString()==branch)
-            { PrCreated++; throw new HttpRequestException("Simulated response loss after creation"); }
+            { PrCreated++; if (loseReplies) throw new HttpRequestException("Simulated response loss after creation"); output=Pr(); }
             else if (path=="pulls/7/reviews" && method=="POST" && body.GetProperty("commit_id").GetString()==Built)
             {
                 ReviewPosts++; reviewBody=body.GetProperty("body").GetString();
-                throw new HttpRequestException("Simulated loss after review submission");
+                if (loseReplies) throw new HttpRequestException("Simulated loss after review submission");
+                output=new {id=42};
             }
             else if (path=="pulls/7/reviews") output=ReviewPosts==0 ? Array.Empty<object>() :
                 new[]{new {user=new {id=42},commit_id=Built,body=reviewBody}};

@@ -5,6 +5,8 @@ using System.Text.Json.Serialization;
 
 namespace PoeWin;
 
+internal sealed class QueueOwnerConflict(string message) : InvalidOperationException(message);
+
 public sealed record Pull(int Number, string Url);
 public sealed record PublishIntent(string Branch, string Head, string RunId);
 public sealed record QueueEntry(string Repo, string Owner, string Spec, string SpecSha, DateTimeOffset Created)
@@ -62,11 +64,20 @@ public sealed class QueueStore(string directory)
                 if (!entries.TryAdd(normalized.Repo + ":" + entry.Spec, normalized))
                     throw new InvalidDataException("Duplicate repository/spec identity");
             }
-            if (entries.Values.Count(e => e.State == "building") > 1)
+            if (entries.Values.Where(e => e.State == "building").GroupBy(e => e.Repo).Any(g => g.Count() > 1))
                 throw new InvalidDataException("Queue has concurrent build claims");
             return entries;
         }
         catch (FileNotFoundException) { return []; }
+    }
+
+    internal void CheckRepositoryOwner(string repository)
+    {
+        var parts=repository.Split('/');
+        var conflict=Read().Values.FirstOrDefault(e=>e.Repo.Equals(parts[1],StringComparison.OrdinalIgnoreCase) &&
+            !e.Owner.Equals(parts[0],StringComparison.OrdinalIgnoreCase));
+        if (conflict!=null)
+            throw new QueueOwnerConflict($"Queue history belongs to {conflict.Owner}/{conflict.Repo}. Restore that target or choose a unique repository name for {repository}.");
     }
 
     static bool Name(string? s) => s != null && Regex.IsMatch(s, @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}\z");
@@ -141,7 +152,7 @@ public sealed class QueueStore(string directory)
             if (action is ["claim", _])
             {
                 Require(!new OperatorReports(directory).Paused, "Jobs are paused");
-                Require(!entries.Values.Any(item => item.State == "building"), "Another build is active");
+                Require(!entries.Values.Any(item => item.State == "building" && item.Repo == e.Repo), "Another build is active");
             }
             e = Transition(e, action, now);
         }
