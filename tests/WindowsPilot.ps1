@@ -117,3 +117,7 @@ try {
 if (Get-LocalUser -Name PoeWinWorker -ErrorAction SilentlyContinue) { throw 'Uninstall left worker account' }
 if (Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Fixture -ErrorAction SilentlyContinue) { throw 'Uninstall left task' }
 if (-not [IO.File]::Exists("$state\ledger.jsonl")) { throw 'Uninstall lost ledger' }
+
+if (Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-RestoreWorkerRegistry -ErrorAction SilentlyContinue) { throw 'Uninstall left its SYSTEM registry task' }
+if ([IO.File]::Exists("$state\worker-package.json") -or @(Get-ChildItem -LiteralPath $state -Filter 'worker-registry-*.json').Count) { throw 'Uninstall left package restoration receipts' }
+Write-Output 'PASS elevated uninstall restored the private registry and removed its one-shot task and receipts'

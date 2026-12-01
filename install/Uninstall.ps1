@@ -10,6 +10,8 @@ try {
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { '' }
     $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-Live','PoeWin-LiveSetup','PoeWin-WhatsApp')
+    $restoreTask='PoeWin-RestoreWorkerRegistry'
+    Assert-PoeTask $restoreTask $taskTag
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
@@ -40,7 +42,14 @@ try {
         $packageSid=$record.PackageSid
         # Retirement may require the installed image for a suspended token.
         # Keep the version grants until the protected registration is removed.
+        if ((Invoke-PoeWorkerPackage $state $helper prepare-retire) -ceq 'restore') {
+            Restore-PoeWorkerRegistry $state $helper $taskTag
+        }
         Invoke-PoeWorkerPackage $state $helper retire
+    }
+    Assert-PoeTask $restoreTask $taskTag
+    if (Get-ScheduledTask -TaskPath '\' -TaskName $restoreTask -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $restoreTask -Confirm:$false
     }
     if ($packageSid) {
         $package=[Security.Principal.SecurityIdentifier]$packageSid

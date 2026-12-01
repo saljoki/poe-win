@@ -26,7 +26,8 @@ static class Program
         {
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new PlatformNotSupportedException("Poe requires native Windows x64.");
-            if (args is ["worker-package", var operation] && operation is "provision" or "retire")
+            if (args is ["restore-worker-registry"]) { WorkerProfile.RestoreAsSystem(State); return 0; }
+            if (args is ["worker-package", var operation] && operation is "provision" or "prepare-retire" or "retire")
                 return WorkerProfile.Setup(State, operation);
             if (args is ["fixture-child"]) { Thread.Sleep(TimeSpan.FromMinutes(10)); return 0; }
             if (args is ["fixture", var fixtureId, var duration] &&
