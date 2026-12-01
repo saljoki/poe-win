@@ -12,13 +12,16 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot TaskOwnership.ps1)
 . (Join-Path $PSScriptRoot RoleIdentity.ps1)
 . (Join-Path $PSScriptRoot BatchLogon.ps1)
+. (Join-Path $PSScriptRoot OvernightTargets.ps1)
 . (Join-Path $PSScriptRoot OperatorCommon.ps1)
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 $state=Join-Path $root state
 $dir=Join-Path $root live
 $data=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PoeWin'
 $guard=[IO.File]::Open("$state\supervisor.lock",'OpenOrCreate','ReadWrite','None')
+$manageBatch=$false
 try {
+    Assert-PoeActiveOvernightEnrollment $state
     $sid=([Security.Principal.NTAccount]$Live.UserName).Translate([Security.Principal.SecurityIdentifier])
     $user=Get-LocalUser -SID $sid
     if ($user.Name -ine 'PoeWinLive' -or -not $user.Enabled -or
@@ -44,6 +47,7 @@ try {
         if ($repository -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9][A-Za-z0-9_-]{0,99}\z') { throw "Invalid full repository name for $name" }
         $selected[$name]=$repository
     }
+    $manageBatch=$true
     Enable-PoeBatchLogon $state $sid $Live
     Set-OperatorDirectory $dir $sid
     $cfg=@{Sid=$sid.Value;ClaudeExe=$(if($ClaudeExe){$ClaudeExe});GitExe=$(if($GitExe){$GitExe});Repos=$selected}
@@ -121,5 +125,5 @@ try {
     Start-ScheduledTask -TaskName $task
     Write-Output 'Started PoeWin-Live. Complete the one-time Remote Control approval in each clone as PoeWinLive.'
 } finally {
-    try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }
+    try { if ($manageBatch) { Remove-PoeBatchGrants $state -UnusedOnly } } finally { $guard.Dispose() }
 }

@@ -6,7 +6,7 @@ The optional live lane runs one Claude Remote Control session per selected targe
 
 1. Create the ordinary, non-administrator local account `PoeWinLive`. Use a separate account from the overnight worker, author, reviewer, operator and chat identities.
 2. Sign in as `PoeWinLive`, install Claude Code and sign into its own subscription. Install Git for Windows with Git Credential Manager. Sign out of GitHub in this account's GCM and close other Claude processes during enrollment.
-3. From elevated **Windows PowerShell 5.1 x64**, run the following command with one to eight configured overnight target names.
+3. From elevated **Windows PowerShell 5.1 x64**, run the following command with one to eight configured overnight target names. If overnight enrollment was interrupted, complete it with `Enable-Overnight.ps1` before enrolling Live.
 
 ```powershell
 .\install\Enable-LiveLane.ps1 -Live (Get-Credential "$env:COMPUTERNAME\PoeWinLive") -Repos alpha,beta

@@ -31,6 +31,22 @@ try {
     $target=@{Repository='sample/live';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test')}
     [IO.Directory]::CreateDirectory("$state\targets")|Out-Null
     [IO.File]::WriteAllText($fixture,($target|ConvertTo-Json))
+    foreach ($name in @('overnight-roles-pending','overnight-rollback')) {
+        $path = Join-Path $state $name
+        # CreateNew refuses any existing marker. Only this fixture's file is removed.
+        try { $marker=[IO.File]::Open($path,'CreateNew','Write','None'); $marker.Dispose() }
+        catch { throw "An existing overnight enrollment marker prevents this live drill: $name" }
+        try {
+            $refused=$false
+            try { & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-drill') -ClaudeExe $exe -GitExe $exe }
+            catch { if ($_.Exception.Message -notlike 'Incomplete overnight enrollment*') { throw }; $refused=$true }
+            if (-not $refused -or [IO.File]::Exists("$state\live.sid") -or
+                (Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Live -ErrorAction SilentlyContinue)) {
+                throw 'Live modified enrollment while overnight activation was pending.'
+            }
+        } finally { [IO.File]::Delete($path) }
+    }
+    Write-Output 'PASS both pending overnight markers refuse Live before enrollment'
     & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-drill') -ClaudeExe $exe -GitExe $exe -SetupTimeoutMinutes 2
     $task=Get-ScheduledTask -TaskName PoeWin-Live
     if ($task.Principal.LogonType -ne 'Password' -or $task.Principal.RunLevel -ne 'Limited' -or
