@@ -17,7 +17,7 @@ internal static class WorkerProfileChecks
         using (var owner=WorkerProfile.Logon(secret,sid))
         {
             registration=owner.Provision(state);
-            if (owner.Provision(state)!=registration) throw new Exception("Installer rerun replaced the package identity");
+            if (owner.Provision(state)!=registration || registration.RegistryPhase!="fresh") throw new Exception("Installer rerun replaced the package identity");
             using (var checkedWorkspace=owner.OpenWorkspace(state,out string packageSid))
             {
                 workspace=checkedWorkspace.Path;
@@ -40,6 +40,28 @@ internal static class WorkerProfileChecks
         Console.WriteLine("PASS worker package rerun, retained archive and replay after OS deregistration");
     }
 
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static void RegistrySecurityChecks(Action<bool,string> check)
+    {
+        var worker=new System.Security.Principal.SecurityIdentifier("S-1-5-21-111-222-333-1001");
+        var package=new System.Security.Principal.SecurityIdentifier("S-1-15-2-12345");
+        var descriptor=new System.Security.AccessControl.RawSecurityDescriptor($"O:{worker.Value}D:(A;;KA;;;SY)(A;;KR;;;{package.Value})");
+        try {WorkerPrivateRegistry.SetDenials(descriptor,worker,package,worker,false);throw new Exception("Accepted writable registry");}
+        catch (InvalidDataException) {}
+        bool added=WorkerPrivateRegistry.SetDenials(descriptor,worker,package,worker,true);
+        byte[] bytes=new byte[descriptor.BinaryLength];
+        descriptor.GetBinaryForm(bytes,0);
+        var observed=new System.Security.AccessControl.RawSecurityDescriptor(bytes,0);
+        check(added && observed.DiscretionaryAcl?.Count==5 &&
+            !WorkerPrivateRegistry.SetDenials(observed,worker,package,worker,true) &&
+            !WorkerPrivateRegistry.SetDenials(observed,worker,package,worker,false),
+            "package registry sealing preserves existing rights, denies three mutating principals and replays idempotently");
+        observed.DiscretionaryAcl!.RemoveAce(0);
+        try {WorkerPrivateRegistry.SetDenials(observed,worker,package,worker,false);throw new Exception("Accepted registry ACL drift");}
+        catch (InvalidDataException) {}
+        check(true,"sealed registry refuses missing owner protection on a subsequent launch");
+    }
+
     internal static void Run(string directory,Action<bool,string> check)
     {
         WorkerEnvironmentChecks.Run(check);
@@ -58,7 +80,19 @@ internal static class WorkerProfileChecks
             "package registration is stable for one installation and distinct across workers and reinstalls");
         try {WorkerRegistration.NameFor("S-1-5-18",installation);throw new Exception("Unexpected package for SYSTEM");}
         catch(InvalidDataException) {}
+        var fresh=new WorkerRegistration(sid,installation,name,"package",new string('0',48),"active","fresh");
+        string digest=new string('A',64);
+        check(fresh.ValidRegistryPhase() && (fresh with {RegistryPhase=null}).ValidRegistryPhase() &&
+            (fresh with {RegistryPhase="sealing",RegistryTree=digest}).ValidRegistryPhase() &&
+            (fresh with {RegistryPhase="sealed",RegistryTree=digest,Phase="retaining"}).ValidRegistryPhase(),
+            "new, retiring and legacy enrollment receipts retain their distinct registry provenance");
+        check(!(fresh with {RegistryTree=digest}).ValidRegistryPhase() &&
+            !(fresh with {RegistryPhase="sealed"}).ValidRegistryPhase() &&
+            !(fresh with {RegistryPhase="sealed",RegistryTree=digest,Phase="registering"}).ValidRegistryPhase() &&
+            !(fresh with {RegistryPhase="pending"}).ValidRegistryPhase(),
+            "incomplete or inconsistent registry seal receipts refuse");
         if (!OperatingSystem.IsWindows()) return;
+        RegistrySecurityChecks(check);
 
         string parent=Directory.CreateDirectory(Path.Combine(directory,"package-retention")).FullName;
         string original=Directory.CreateDirectory(Path.Combine(parent,"store")).FullName;

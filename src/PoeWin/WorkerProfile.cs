@@ -22,8 +22,16 @@ internal static class WorkerPassword
 }
 
 internal sealed record WorkerRegistration(string WorkerSid, Guid Installation, string PackageName,
-    string PackageSid, string? DirectoryId, string Phase)
+    string PackageSid, string? DirectoryId, string Phase, string? RegistryPhase = null, string? RegistryTree = null)
 {
+    internal bool ValidRegistryPhase() => RegistryPhase switch
+    {
+        null or "fresh" => RegistryTree == null,
+        "sealing" or "sealed" => Phase is "active" or "retaining" &&
+            RegistryTree != null && Regex.IsMatch(RegistryTree, @"\A[0-9A-F]{64}\z"),
+        _ => false
+    };
+
     internal static string NameFor(string workerSid, Guid installation)
     {
         if (!Regex.IsMatch(workerSid, @"\AS-1-5-21-(?:[0-9]{1,10}-){2}[0-9]{1,10}-[0-9]{1,10}\z") ||
@@ -105,7 +113,7 @@ internal sealed class WorkerProfile : IDisposable
         using var file=File.OpenRead(Receipt(state));
         if (file.Length > 4096) throw new InvalidDataException("Invalid worker package receipt");
         var r=JsonSerializer.Deserialize<WorkerRegistration>(file) ?? throw new InvalidDataException("Missing package receipt");
-        if (r.WorkerSid != worker || r.PackageName != WorkerRegistration.NameFor(worker,r.Installation) ||
+        if (!r.ValidRegistryPhase() || r.WorkerSid != worker || r.PackageName != WorkerRegistration.NameFor(worker,r.Installation) ||
             r.PackageSid != Derive(r.PackageName) ||
             (r.Phase switch {
                 "registering" or "conflict" => r.DirectoryId != null,
@@ -165,12 +173,14 @@ internal sealed class WorkerProfile : IDisposable
         {
             var nonce=Guid.NewGuid();
             string name=WorkerRegistration.NameFor(worker,nonce);
-            r=new WorkerRegistration(worker,nonce,name,Derive(name),null,"registering");
+            r=new WorkerRegistration(worker,nonce,name,Derive(name),null,"registering","fresh");
             Save(state,r);
             fresh=true;
         }
         if (r.Phase=="active")
         {
+            if (r.RegistryPhase==null)
+                throw new InvalidOperationException("Retire and re-enroll the worker package to establish a fresh registry inventory");
             using var existing=OpenWorkspace(state,out _);
             return r;
         }
@@ -210,6 +220,26 @@ internal sealed class WorkerProfile : IDisposable
         if (r.Phase!="active") throw new InvalidOperationException("Worker package is not active");
         packageSid=r.PackageSid;
         return WorkerDirectory.Open(Path.Combine(ResolveRoot(r),"AC"), expectedParentId:r.DirectoryId);
+    }
+
+    // The caller holds supervisor.lock, has attested this suspended token and
+    // has not resumed the first thread. Existing registrations predating the
+    // write-ahead receipt may contain application-created registry links.
+    internal void EnsureRegistrySealed(string state, SafeAccessTokenHandle verifiedImpersonation, SecurityIdentifier package)
+    {
+        var r=Read(state);
+        if (r.Phase != "active" || package.Value != r.PackageSid || r.RegistryPhase == null)
+            throw new InvalidDataException("A fresh installer-owned worker registry registration is required");
+        using var keys = WorkerPrivateRegistry.Discover(verifiedImpersonation, new SecurityIdentifier(worker), package);
+        if (r.RegistryPhase == "fresh")
+        {
+            r=r with { RegistryPhase="sealing", RegistryTree=keys.Fingerprint };
+            Save(state,r);
+        }
+        if (r.RegistryTree != keys.Fingerprint)
+            throw new InvalidDataException("Worker registry inventory differs from the protected receipt");
+        keys.EnsureDenials(apply:r.RegistryPhase=="sealing");
+        if (r.RegistryPhase=="sealing") Save(state,r with {RegistryPhase="sealed"});
     }
 
     // A same-volume directory rename by handle retains all data, including
