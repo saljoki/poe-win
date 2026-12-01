@@ -64,9 +64,13 @@ jobs:
           DRILL: ${{ inputs.drill || 'All' }}
         shell: powershell
         run: |
+          . ./tests/SchedulerEvidence.ps1
+          $since=Get-Date
+          wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
           . ./tests/NativeDrillPlan.ps1
           foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
             Write-Host "Running $($stage.Name)"
             $arguments=$stage.Arguments
-            & (Join-Path ./tests $stage.Script) @arguments
+            try { & (Join-Path ./tests $stage.Script) @arguments }
+            catch { Write-PoeSchedulerEvidence $since; throw }
           }

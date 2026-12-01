@@ -29,7 +29,11 @@ function Begin-Fixture([int]$Seconds) {
             if ($last -and $last.status -eq 'fail') { throw "Early fixture failure: $($last.summary)" }
         }
         if (Test-Path -LiteralPath "$state\current.json") {
-            try { (Get-Content -Raw -LiteralPath "$state\current.json" | ConvertFrom-Json).id } catch { }
+            try {
+                $journal=[IO.File]::Open("$state\current.json",'Open','Read',[IO.FileShare]'ReadWrite,Delete')
+                try { $reader=New-Object IO.StreamReader($journal); try { ($reader.ReadToEnd() | ConvertFrom-Json).id } finally { $reader.Dispose() } }
+                finally { $journal.Dispose() }
+            } catch [IO.IOException] { }
         }
     } 'Supervisor did not write journal'
     $ready = Join-Path $work "$id.ready"
@@ -85,6 +89,14 @@ try {
     Write-Output 'PASS scheduled SYSTEM supervisor, worker ACLs, descendants, cancellation, recovery and dashboard'
  } catch {
     Write-Host "Pilot failed: $($_.Exception.Message)"
+    foreach ($file in @('fixture-error.json','current.json')) {
+        if ([IO.File]::Exists("$state\$file")) {
+            try {
+                $diag=Get-Content -Raw -LiteralPath "$state\$file" | ConvertFrom-Json
+                Write-Host "Fixture evidence $file method=$($diag.method) code=$($diag.code) status=$($diag.status) summary=$($diag.summary)"
+            } catch { }
+        }
+    }
     $info=Get-ScheduledTaskInfo -TaskName PoeWin-Fixture
     Write-Host ("Fixture task last result 0x{0:X8}, start {1}" -f $info.LastTaskResult,$info.LastRunTime)
     Get-Content -LiteralPath "$state\ledger.jsonl" -Tail 3 | ForEach-Object {

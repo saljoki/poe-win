@@ -132,7 +132,18 @@ static class Program
                 default: Console.Error.WriteLine("Usage: PoeWin recover | cancel"); return 2;
             }
         }
-        catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
+        catch (Exception ex)
+        {
+            if (args is ["supervise"])
+            {
+                // The scheduler has no terminal. Retain a bounded failure for the bundled
+                // fixture in administrator-only state without the logon input.
+                try { RunStore.Atomic(Path.Combine(State,"fixture-error.json"),System.Text.Json.JsonSerializer.Serialize(new {
+                    method=ex.TargetSite?.Name, code=ex.HResult, summary=ex.Message[..Math.Min(300,ex.Message.Length)] })); }
+                catch (Exception io) when (io is IOException or UnauthorizedAccessException) { }
+            }
+            Console.Error.WriteLine(ex.Message); return 1;
+        }
     }
 
     static int Supervise(RunStore store, string password, int seconds)
