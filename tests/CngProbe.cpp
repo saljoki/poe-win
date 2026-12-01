@@ -344,7 +344,7 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
     DWORD parent=WaitForSingleObject(proc.h,5000),desc=WaitForSingleObject(child.h,5000);
     return parent==WAIT_OBJECT_0 && desc==WAIT_OBJECT_0?0:0x2e000000u|(parent!=WAIT_OBJECT_0?1u:0u)|(desc!=WAIT_OBJECT_0?2u:0u);
 }
-DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false,NestedTrace::Session* trace=nullptr) {
+DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false,NestedTrace::Session* trace=nullptr,bool detached=false) {
     if(trace)trace->PrepareClock();
     JobAttrs job(package,lpac,trace?&trace->clockWrite.h:nullptr);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
@@ -352,7 +352,7 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
     if(trace)cmd+=L" "+std::to_wstring(reinterpret_cast<ULONG_PTR>(trace->clockWrite.h));
     STARTUPINFOEXW start{}; start.StartupInfo.cb=sizeof(start); start.StartupInfo.lpDesktop=const_cast<wchar_t*>(desktop); start.lpAttributeList=job.list;
     PROCESS_INFORMATION info{};
-    DWORD flags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW|CREATE_SUSPENDED;
+    DWORD flags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|(detached?DETACHED_PROCESS:CREATE_NO_WINDOW)|CREATE_SUSPENDED;
     if(impersonate)Check(ImpersonateLoggedOnUser(primary),"impersonate-worker-create");
     BOOL created=primary?CreateProcessAsUserW(primary,exe.c_str(),cmd.data(),nullptr,nullptr,trace!=nullptr,flags,env,work.c_str(),&start.StartupInfo,&info):
         CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env,work.c_str(),&start.StartupInfo,&info);
@@ -584,6 +584,9 @@ int Matrix() {
         DWORD controlPid=0,controlAttest=0;
         DWORD controlCode=Probe(primary.h,nullptr,false,L"tree",root,work,desktop.name.c_str(),safeChild.data(),controlPid,controlAttest);
         fprintf(report.get(),"ordinary-nested pid=%lu code=%lu\n",controlPid,controlCode);fflush(report.get());
+        DWORD altPid=0,altAttest=0;
+        DWORD alt=Probe(primary.h,package.p,true,L"tree-default",root,work,desktop.name.c_str(),safeChild.data(),altPid,altAttest,true,nullptr,true);
+        fprintf(report.get(),"detached-nested pid=%lu attest=%lu code=%lu\n",altPid,altAttest,alt);fflush(report.get());
         NestedTrace::Session trace;DWORD pid=0,attest=0;
         DWORD code=Probe(primary.h,package.p,true,L"tree-trace",root,work,desktop.name.c_str(),safeChild.data(),pid,attest,true,&trace);
         trace.Report(report.get());
