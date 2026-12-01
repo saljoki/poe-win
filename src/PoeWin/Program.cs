@@ -14,12 +14,31 @@ static class Program
             throw new InvalidDataException("Invalid local worker SID");
         return Path.Combine(Home, "work-" + sid);
     }
+    static string WorkerHome()
+    {
+        // The SYSTEM launcher supplies the installed executable and the worker workspace.
+        // A minimal worker environment has no user shell or loaded user profile.
+        string workspace = Environment.CurrentDirectory;
+        string home = Path.GetDirectoryName(workspace) ?? throw new InvalidDataException("Missing worker installation");
+        string app = Environment.ProcessPath ?? throw new InvalidDataException("Missing worker executable");
+        if (!Regex.IsMatch(Path.GetFileName(workspace), @"\Awork-S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z") ||
+            !string.Equals(Path.GetDirectoryName(Path.GetDirectoryName(app)), home, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Unexpected worker installation");
+        return home;
+    }
+
     static int Main(string[] args)
     {
         try
         {
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new PlatformNotSupportedException("Poe requires native Windows x64.");
+            if (args is ["fixture-child"]) { Thread.Sleep(TimeSpan.FromMinutes(10)); return 0; }
+            if (args is ["fixture", var fixtureId, var duration] &&
+                Regex.IsMatch(fixtureId, @"\Abuild-fixture-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z"))
+                return Fixture(WorkerHome(), fixtureId, int.Parse(duration, CultureInfo.InvariantCulture));
+            if (args is ["test-worker", var testId])
+                return NativeJobs.RunTests(WorkerHome(), testId);
             // Chat has no access to supervisor state. Handle its two narrowly scoped
             // subprocess operations before constructing the state store.
             if (args is ["whatsapp-chat"])
@@ -56,8 +75,6 @@ static class Program
                 case ["agent", var role]:
                     AgentBroker.Serve(role).GetAwaiter().GetResult();
                     return 0;
-                case ["test-worker", var id]:
-                    return NativeJobs.RunTests(Home,id);
                 case ["validate-targets", var stage] when Regex.IsMatch(stage,@"\Atargets-stage-[a-f0-9]{32}\z"):
                     foreach (var candidate in TargetCatalog.Load(Path.Combine(State,stage)).Values)
                         new QueueStore(State).CheckRepositoryOwner(candidate.Repository);
@@ -124,11 +141,6 @@ static class Program
                     if (run?.Ended != null || run == null) return 1;
                     File.WriteAllText(store.CancelPath(run.Id), "");
                     return 0;
-                case ["fixture", var id, var duration] when Regex.IsMatch(id, @"\Abuild-fixture-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z"):
-                    return Fixture(id, int.Parse(duration, CultureInfo.InvariantCulture));
-                case ["fixture-child"]:
-                    Thread.Sleep(TimeSpan.FromMinutes(10));
-                    return 0;
                 default: Console.Error.WriteLine("Usage: PoeWin recover | cancel"); return 2;
             }
         }
@@ -142,6 +154,8 @@ static class Program
                     method=ex.TargetSite?.Name, code=ex.HResult, summary=ex.Message[..Math.Min(300,ex.Message.Length)] })); }
                 catch (Exception io) when (io is IOException or UnauthorizedAccessException) { }
             }
+            if (args.FirstOrDefault() is "fixture" or "fixture-child" or "test-worker")
+                return 0x47000000 | (ex.HResult & 0xffff);
             Console.Error.WriteLine(ex.Message); return 1;
         }
     }
@@ -175,7 +189,7 @@ static class Program
         return ok ? 0 : 1;
     }
 
-    static int Fixture(string id, int seconds)
+    static int Fixture(string home, string id, int seconds)
     {
         if (seconds is < 1 or > 300) return 2;
         var stage = FixtureStage.Paths;
@@ -183,13 +197,13 @@ static class Program
         {
             string workspace = Environment.CurrentDirectory;
             string worker = Path.GetFileName(workspace);
-            if (!Path.IsPathFullyQualified(Home) || !worker.StartsWith("work-",StringComparison.Ordinal) || worker.Length <= 5)
+            if (!Path.IsPathFullyQualified(home) || !worker.StartsWith("work-",StringComparison.Ordinal) || worker.Length <= 5)
                 return FixtureFailure.Code(stage);
             var checks = new[] {
-                (FixtureStage.Credential, Path.Combine(State,"worker.dpapi"), FileAccess.Read),
-                (FixtureStage.Ledger, Path.Combine(State,"ledger.jsonl"), FileAccess.Write),
+                (FixtureStage.Credential, Path.Combine(home,"state","worker.dpapi"), FileAccess.Read),
+                (FixtureStage.Ledger, Path.Combine(home,"state","ledger.jsonl"), FileAccess.Write),
                 // The ordinary worker can write this canary; its restricting SID cannot.
-                (FixtureStage.Canary, Path.Combine(Home,"write-probe-"+worker[5..]+".dat"), FileAccess.Write)
+                (FixtureStage.Canary, Path.Combine(home,"write-probe-"+worker[5..]+".dat"), FileAccess.Write)
             };
             foreach (var (check, path, access) in checks)
             {
@@ -210,5 +224,6 @@ static class Program
             return 0;
         }
         catch (Exception ex) { return FixtureFailure.Code(stage,ex); }
+
     }
 }
