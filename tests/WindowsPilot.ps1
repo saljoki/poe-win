@@ -20,8 +20,14 @@ function Wait-For([scriptblock]$Probe, [string]$Failure) {
 function Begin-Fixture([int]$Seconds) {
     Wait-For { (Get-ScheduledTask 'PoeWin-Fixture').State -ne 'Running' } 'Previous task is still running' | Out-Null
     [IO.File]::WriteAllText((Join-Path $state 'duration'),[string]$Seconds)
+    $ledger=Join-Path $state 'ledger.jsonl'
+    $previous=[IO.FileInfo]::new($ledger).Length
     Start-ScheduledTask 'PoeWin-Fixture'
     $id = Wait-For {
+        if ([IO.FileInfo]::new($ledger).Length -gt $previous) {
+            $last=Get-Content -LiteralPath $ledger -Tail 1 | ForEach-Object { try { $_ | ConvertFrom-Json } catch { } }
+            if ($last -and $last.status -eq 'fail') { throw "Early fixture failure: $($last.summary)" }
+        }
         if (Test-Path -LiteralPath "$state\current.json") {
             try { (Get-Content -Raw -LiteralPath "$state\current.json" | ConvertFrom-Json).id } catch { }
         }
@@ -79,6 +85,11 @@ try {
     Write-Output 'PASS scheduled SYSTEM supervisor, worker ACLs, descendants, cancellation, recovery and dashboard'
  } catch {
     Write-Host "Pilot failed: $($_.Exception.Message)"
+    $info=Get-ScheduledTaskInfo -TaskName PoeWin-Fixture
+    Write-Host ("Fixture task last result 0x{0:X8}, start {1}" -f $info.LastTaskResult,$info.LastRunTime)
+    Get-Content -LiteralPath "$state\ledger.jsonl" -Tail 3 | ForEach-Object {
+        try { $row=$_ | ConvertFrom-Json; if ($row.repo -eq 'fixture') { Write-Host "Fixture ledger: $($row.status) $($row.summary)" } } catch { }
+    }
     $tag=[IO.File]::ReadAllText("$state\task-owner")
     foreach ($name in @('PoeWin-Fixture','PoeWin-Recover')) {
         $owned=Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
