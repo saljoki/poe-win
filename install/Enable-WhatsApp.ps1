@@ -48,11 +48,15 @@ try {
     $enc=[Text.UTF8Encoding]::new($false)
     $mcp=@{mcpServers=@{whatsapp=@{command=$NodeExe;args=@("$dir\whatsapp-channel.mjs")}}}
     [IO.File]::WriteAllText("$dir\mcp.json",($mcp|ConvertTo-Json -Depth 6),$enc)
-    [IO.File]::Delete("$dir\status.json")
-    [IO.File]::WriteAllText("$dir\status.json",'{}',$enc)
-    $acl=Get-Acl -LiteralPath "$dir\status.json"
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Write','Allow'))
-    Set-Acl -LiteralPath "$dir\status.json" -AclObject $acl
+    foreach ($name in @('status.json','restart.status')) {
+        $path=Join-Path $dir $name
+        [IO.File]::Delete($path)
+        if ($name -ceq 'status.json') { [IO.File]::WriteAllText($path,'{}',$enc) }
+        else { [IO.File]::WriteAllBytes($path,[byte[]]@(0)) }
+        $acl=Get-Acl -LiteralPath $path
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Write','Allow'))
+        Set-Acl -LiteralPath $path -AclObject $acl
+    }
     Add-Type -AssemblyName System.Security
     $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($AgentKey)
     try {

@@ -33,14 +33,28 @@ internal static class WhatsApp
         }
     }
 
-    internal static void ReportExhaustion(string dir)
+    // Separate this fixed one-byte advisory from the channel's creator and
+    // polling receipt. Losing an advisory must not mask the CLI exit status.
+    internal static void SetRestartLimit(string dir,bool exhausted)
     {
-        var prior=Status(dir);
-        var status=new ChatStatus(prior?.creator,prior?.last_poll_at,"restart limit");
-        using var file=new FileStream(Path.Combine(dir,"status.json"),FileMode.Open,FileAccess.Write,FileShare.ReadWrite);
-        file.SetLength(0);
-        JsonSerializer.Serialize(file,status);
-        file.Flush(true);
+        try
+        {
+            using var file=new FileStream(Path.Combine(dir,"restart.status"),FileMode.Open,FileAccess.Write,FileShare.ReadWrite);
+            if(file.Length!=1) return;
+            file.WriteByte(exhausted?(byte)1:(byte)0);
+            file.Flush(true);
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException) {}
+    }
+
+    internal static bool RestartLimited(string dir)
+    {
+        try
+        {
+            using var file=OperatorFile.OpenRead(Path.Combine(dir,"restart.status"),FileShare.ReadWrite);
+            return file.Length==1 && file.ReadByte()==1;
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException) {return false;}
     }
 
     public static int Lease(string directory)
@@ -80,9 +94,9 @@ internal static class WhatsApp
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return null; }
     }
 
-    internal static string? Health(ChatStatus? status, long now) => status?.last_error switch
+    internal static string? Health(ChatStatus? status, long now,bool restartLimited=false) =>
+        restartLimited ? "WhatsApp chat restart limit reached" : status?.last_error switch
     {
-        "restart limit" => "WhatsApp chat restart limit reached",
         "key rejected" => "WhatsApp key rejected",
         "poll conflict (409)" => "WhatsApp poll conflict",
         _ when status?.last_poll_at is not long seen || seen < now-300 || seen > now+120 => "WhatsApp poll stale",
