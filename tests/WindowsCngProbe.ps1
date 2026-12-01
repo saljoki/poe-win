@@ -105,7 +105,7 @@ public static class LowboxFixture {
     if ($info.LastTaskResult -ne 0 -or ![IO.File]::Exists("$private\results.txt")) { throw "Trace fixture failed ($($info.LastTaskResult))." }
     $result=$false
     foreach($line in [IO.File]::ReadAllLines("$private\results.txt")) {
-        if($line -cmatch '\A(trace-result pid=[0-9]{1,10} attest=[13] code=[0-9]{1,10}|etw-summary start=[0-9]+ pump=[0-9]+ markers=[012] callbacks=[0-9]+ opens=[0-9]+ paired=[0-9]+ registry=[0-9]+ unknown=[0-9]+ dropped=[0-9]+ lost=[0-9]+|etw-denied ordinal=[0-9]+ operation=(file|registry)-open family=(console-device|named-pipe|package-object|session-object|application-compatibility|image-policy|package-policy|trusted-image|trusted-program-directory|package-store|system32|machine-registry|user-registry|other) status=[0-9]+|path-class kind=package-ac|workspace-acl kind=explicit-package-ace)\z') {
+        if($line -cmatch '\A(trace-result pid=[0-9]{1,10} attest=[13] code=[0-9]{1,10}|ordinary-nested pid=[0-9]{1,10} code=[0-9]{1,10}|etw-summary start=[0-9]+ pump=[0-9]+ markers=[012] callbacks=[0-9]+ opens=[0-9]+ paired=[0-9]+ registry=[0-9]+ unknown=[0-9]+ dropped=[0-9]+ lost=[0-9]+|etw-denied ordinal=[0-9]+ operation=(file|registry)-open family=(console-device|named-pipe|package-object|session-object|application-compatibility|image-policy|package-policy|trusted-image|trusted-program-directory|package-store|system32|machine-registry|user-registry|other) status=[0-9]+|path-class kind=package-ac|workspace-acl kind=explicit-package-ace)\z') {
             Write-Output $line
             if($line.StartsWith('trace-result ')){$result=$true}
         } else {throw 'Unrecognized diagnostic output.'}

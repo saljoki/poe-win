@@ -574,6 +574,9 @@ int Matrix() {
         work=registered.workspace;
         auto minimal=Env(work),safeCaller=StandardEnvironment(root,root),safeChild=StandardEnvironment(root,work);
         UserEnvironment reference;reference.Make(primary.h);
+        DWORD controlPid=0,controlAttest=0;
+        DWORD controlCode=Probe(primary.h,nullptr,false,L"tree",root,work,desktop.name.c_str(),safeChild.data(),controlPid,controlAttest);
+        fprintf(report.get(),"ordinary-nested pid=%lu code=%lu\n",controlPid,controlCode);fflush(report.get());
         NestedTrace::Session trace;DWORD pid=0,attest=0;
         DWORD code=Probe(primary.h,package.p,true,L"tree-trace",root,work,desktop.name.c_str(),safeChild.data(),pid,attest,true,&trace);
         trace.Report(report.get());
