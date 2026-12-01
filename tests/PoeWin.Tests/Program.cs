@@ -45,6 +45,8 @@ try
         Check(unpassed.IsClosed, "an aborted worker launch closes its inheritable pipe handle");
     }
     RunLogChecks.Run();
+    ScorecardChecks.Run(Check);
+    ScorecardChecks.MergeReceipts(dir, Check);
     WhatsAppChecks.Run(Check);
     var store = new RunStore(dir);
     using (store.Lock())
