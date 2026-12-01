@@ -117,15 +117,20 @@ internal sealed class WorkerProfile : IDisposable
         finally { FreeSid(sid); }
     }
 
-    string PackageStore()
+    internal string UserProfileDirectory
     {
-        uint size=0;
-        GetUserProfileDirectoryW(token, null, ref size);
-        if (size is 0 or > 32768) throw Error("Locate worker user profile");
-        var path=new StringBuilder((int)size);
-        if (!GetUserProfileDirectoryW(token,path,ref size)) throw Error("Locate worker user profile");
-        return Path.Combine(path.ToString(),"AppData","Local","Packages");
+        get
+        {
+            uint size=0;
+            GetUserProfileDirectoryW(token, null, ref size);
+            if (size is 0 or > 32768) throw Error("Locate worker user profile");
+            var path=new StringBuilder((int)size);
+            if (!GetUserProfileDirectoryW(token,path,ref size)) throw Error("Locate worker user profile");
+            return path.ToString();
+        }
     }
+
+    string PackageStore() => Path.Combine(UserProfileDirectory,"AppData","Local","Packages");
 
     string ResolveRoot(WorkerRegistration r)
     {

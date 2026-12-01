@@ -42,6 +42,7 @@ internal static class WorkerProfileChecks
 
     internal static void Run(string directory,Action<bool,string> check)
     {
+        WorkerEnvironmentChecks.Run(check);
         const string testValue="synthetic+fixture/1";
         var ascii=System.Text.Encoding.ASCII.GetBytes(testValue+"\r\n");
         byte[] preamble=[0xef,0xbb,0xbf];
