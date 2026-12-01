@@ -1,6 +1,6 @@
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Payload)
+param([Parameter(Mandatory)][string]$Payload,[switch]$OnDemand)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not [Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Use x64 Windows PowerShell.' }
@@ -112,18 +112,9 @@ try {
         if (-not [IO.File]::Exists($path)) { [IO.File]::WriteAllText($path,$entry[1]) }
     }
     $sysPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-    $run = New-ScheduledTaskAction -Execute $sysPS -Argument ('-NoProfile -NonInteractive -File "{0}\Supervise.ps1"' -f $app)
-    $recover = New-ScheduledTaskAction -Execute (Join-Path $app 'PoeWin.exe') -Argument recover
-    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
     [IO.File]::WriteAllText((Join-Path $state 'installation.id'),'PoeWin-v1')
-    Register-ScheduledTask -TaskName $tasks[1] -Action $recover -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $principal -Description $taskTag -Settings $settings -Force | Out-Null
-    Register-ScheduledTask -TaskName $tasks[0] -Action $run -Trigger (New-ScheduledTaskTrigger -Daily -At '01:00') -Principal $principal -Description $taskTag -Settings $settings -Force | Out-Null
-    $health = New-ScheduledTaskAction -Execute (Join-Path $app 'PoeWin.exe') -Argument health
-    $triage = New-ScheduledTaskAction -Execute (Join-Path $app 'PoeWin.exe') -Argument triage
-    $everyTen = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 10)
-    Register-ScheduledTask -TaskName $tasks[2] -Action $health -Trigger $everyTen -Principal $principal -Description $taskTag -Settings $settings -Force | Out-Null
-    Register-ScheduledTask -TaskName $tasks[3] -Action $triage -Trigger (New-ScheduledTaskTrigger -Daily -At '08:00') -Principal $principal -Description $taskTag -Settings $settings -Force | Out-Null
+    . (Join-Path $PSScriptRoot 'PilotTasks.ps1')
+    Register-PoePilotTasks -App $app -PowerShell $sysPS -Tag $taskTag -OnDemand:$OnDemand
     [IO.File]::WriteAllText((Join-Path $state 'version'),$key)
 } finally { $guard.Dispose() }
 & (Join-Path $app 'PoeWin.exe') recover

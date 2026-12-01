@@ -35,11 +35,12 @@ jobs:
             if ($errors) { throw ($errors -join [Environment]::NewLine) }
           }
           ./tests/TaskOwnership.ps1
+          ./tests/AcceptancePlan.ps1
   fixture:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: portable
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'windows-2025' }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,17 +52,14 @@ jobs:
         run: dotnet run --project tests/PoeWin.Tests -c Release
       - name: Publish Windows x64 supervisor
         run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
-      - name: Check scheduled-task ownership
+      - name: Publish self-contained Windows x64 fixture stubs
+        run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
+      - name: Run offline Task Scheduler and account drills
         shell: powershell
-        run: ./tests/TaskOwnership.ps1
-      - name: Run offline scheduled-task drill
-        shell: powershell
-        run: ./tests/WindowsPilot.ps1 -Payload ./out
-      - name: Publish offline subscription CLI stubs
-        run: dotnet publish tests/PoeWin.Tests -c Release --no-self-contained -o out-stubs
-      - name: Run native overnight integration with local accounts
-        shell: powershell
-        run: ./tests/WindowsOvernight.ps1 -Payload ./out -StubPayload ./out-stubs
-      - name: Check chat console and account permissions offline
-        shell: powershell
-        run: ./tests/WindowsWhatsApp.ps1 -Payload ./out -StubPayload ./out-stubs
+        run: |
+          . ./tests/NativeDrillPlan.ps1
+          foreach ($stage in Get-PoeNativeDrillPlan -Drill All -Payload ./out -StubPayload ./out-stubs) {
+            Write-Host "Running $($stage.Name)"
+            $arguments=$stage.Arguments
+            & (Join-Path ./tests $stage.Script) @arguments
+          }

@@ -5,7 +5,7 @@
 [CmdletBinding()]
 param(
     [string]$Evidence = (Join-Path $env:USERPROFILE 'PoeWin-sandbox-evidence'),
-    [ValidateSet('Pilot','Overnight','All')][string]$Drill = 'All',
+    [ValidateSet('Pilot','Overnight','WhatsApp','Live','All')][string]$Drill = 'All',
     [switch]$NoLaunch
 )
 $ErrorActionPreference = 'Stop'

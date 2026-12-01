@@ -9,7 +9,7 @@ $state=Join-Path $root state
 if (Test-Path "$state\queue.json") { throw 'Requires disposable fixture machine with no prior workflow queue.' }
 $fixtureUsers=@('PoeWinTestAuthor','PoeWinTestReview')
 foreach ($name in $fixtureUsers) { if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { throw "Fixture user exists: $name" } }
-& "$repo\install\Install.ps1" -Payload $Payload
+& "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 $users=@();$credentials=@();$taskCreated=$false
 try {
     foreach ($name in $fixtureUsers) {

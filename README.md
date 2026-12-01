@@ -21,13 +21,24 @@ In an elevated, 64-bit Windows PowerShell window, run the lifecycle drill on a c
 
 ### Run the drills in Windows Sandbox
 
-On Windows 11 Pro you can run the drills without a separate VM. Enable **Windows Sandbox** in Windows Features, then run the following in an ordinary PowerShell window from the checkout:
+On Windows 11 Pro x64, enable **Windows Sandbox** in Windows Features and install the x64 .NET 10 SDK on the host. Run the following from the checkout in an ordinary PowerShell window.
 
 ```powershell
-.\tests\New-SandboxDrill.ps1            # -Drill Pilot | Overnight | All (default)
+.\tests\New-SandboxDrill.ps1 -Drill All
 ```
 
-It publishes self-contained payloads, then launches a throwaway Sandbox with networking disabled. The Sandbox runs the task-ownership, pilot lifecycle and offline overnight drills. Evidence goes to `%USERPROFILE%\PoeWin-sandbox-evidence\<timestamp>\out` (`result.json`, `transcript.txt`), outside the checkout. Closing the Sandbox discards everything that was installed. The Sandbox can't sign out or keep state across a reboot, so sign-out and reboot evidence still needs `tests/Windows11Release.ps1` on a Hyper-V VM.
+The host publishes the supervisor and test executables before launching a disposable Sandbox with networking disabled. To prepare the payload and configuration without launching Windows Sandbox, add `-NoLaunch`. Select an individual lane with `-Drill Pilot`, `Overnight`, `WhatsApp` or `Live`. Every selection checks task ownership first.
+
+| Lane | What the offline drill exercises |
+| --- | --- |
+| Pilot | Fresh install and rerun, SYSTEM supervisor, worker access, descendant cancellation, interrupted-run recovery and uninstall with the ledger retained. |
+| Overnight | Separate author and reviewer logons, named pipes, restricted setup and testing, and draft publication and review against a fake repository service. |
+| WhatsApp | Scheduled chat account, private console, denial of access to the worker credential and permission to write chat status. |
+| Live | Live task under its own account, stub Remote Control process restarts, status updates and descendant termination when the task stops. |
+
+`All` runs the lanes in table order and stops on the first failure. The fixture installs its pilot tasks on demand, so daily work and periodic health probes stay idle. No live service credentials are needed. The host writes results under `%USERPROFILE%\PoeWin-sandbox-evidence\<timestamp>\out`. Inspect `result.json` for the recorded OS build, payload hash and per-stage result, and `transcript.txt` for the PowerShell transcript.
+
+Keep the separate upgrade, sign-out and reboot evidence from `tests/Windows11Release.ps1` on a disposable Windows 11 Pro VM with two distinct trusted payloads. A real WhatsApp message and Claude Remote Control enrollment also require an operator pilot. The GitHub Actions native workflow runs the same offline lane order only when explicitly dispatched on main.
 
 For a persistent pilot, install it on a clean VM using the following command. A rerun with the same payload keeps the worker SID, credentials and ledger. To upgrade, run the installer with a newly published payload while the fixture is idle. To roll back, rerun it with a previous trusted payload from the same installer generation. This installer generation accepts only the single-file payload and refuses older framework-dependent payloads. The reporting installer requires a payload that supports both health and triage.
 

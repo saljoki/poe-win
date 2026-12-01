@@ -49,9 +49,9 @@ function Assert-End($Run,[string]$Status,[string]$Reason) {
         [IO.File]::ReadAllText("$state\dashboard.html").Contains($Run.Id)
     } 'Dashboard or scheduled task did not settle' | Out-Null
 }
-& "$repo\install\Install.ps1" -Payload $Payload
+& "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 try {
-    & "$repo\install\Install.ps1" -Payload $Payload
+    & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
     $work = Join-Path $root ('work-' + [IO.File]::ReadAllText("$state\worker.sid"))
     $exe = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version"))) 'PoeWin.exe'
     $run = Begin-Fixture 3
