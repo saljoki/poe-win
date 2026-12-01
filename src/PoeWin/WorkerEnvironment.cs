@@ -10,7 +10,7 @@ internal static class WorkerEnvironment
         string CommonFiles,string CommonFilesX86,string ProgramData,string Public,string ComputerName);
 
     [SupportedOSPlatform("windows")]
-    internal static string Build(string workerProfile,string scratch)
+    internal static string Build(string workerProfile,string scratch,string installedApp)
     {
         static string Folder(Environment.SpecialFolder folder) =>
             Environment.GetFolderPath(folder,Environment.SpecialFolderOption.DoNotVerify);
@@ -26,14 +26,14 @@ internal static class WorkerEnvironment
                 Folder(Environment.SpecialFolder.CommonApplicationData),
                 Marshal.PtrToStringUni(value) ?? throw new InvalidDataException("Missing public profile directory"),
                 Environment.MachineName);
-            return Compose(workerProfile,scratch,machine);
+            return Compose(workerProfile,scratch,installedApp,machine);
         }
         finally { Marshal.FreeCoTaskMem(value); }
     }
 
-    internal static string Compose(string workerProfile,string scratch,MachineFolders machine)
+    internal static string Compose(string workerProfile,string scratch,string installedApp,MachineFolders machine)
     {
-        foreach(string path in new[]{workerProfile,scratch,machine.Windows,machine.System,machine.Programs,machine.ProgramsX86,
+        foreach(string path in new[]{workerProfile,scratch,installedApp,machine.Windows,machine.System,machine.Programs,machine.ProgramsX86,
                 machine.CommonFiles,machine.CommonFilesX86,machine.ProgramData,machine.Public})
             ValidateFolder(path);
         if(!Regex.IsMatch(machine.ComputerName,@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\z"))
@@ -42,13 +42,20 @@ internal static class WorkerEnvironment
         if (!scratch.StartsWith(store,StringComparison.OrdinalIgnoreCase) ||
             !Regex.IsMatch(scratch[store.Length..],@"\APoe\.Win\.Worker\.[0-9a-f]{40}\\AC(?:\\|\z)",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant))
             throw new InvalidDataException("Worker scratch must be inside the registered package AC directory");
+        string payload=machine.Programs+@"\PoeWin\";
+        if (!installedApp.StartsWith(payload,StringComparison.OrdinalIgnoreCase) ||
+            !Regex.IsMatch(installedApp[payload.Length..],@"\A[A-Fa-f0-9]{64}\z"))
+            throw new InvalidDataException("Worker bundle location must be the installed version directory");
+        // The trusted bootstrap may only load extracted assets from the
+        // administrator-owned version directory. Payloads requiring a write
+        // here fail closed. Repository subprocesses have their own scratch.
         // USERPROFILE and APPDATA identify the ordinary profile for Windows'
         // package activation. LPAC ACLs enforce the actual filesystem boundary.
         var vars=new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase) {
             ["ALLUSERSPROFILE"]=machine.ProgramData, ["APPDATA"]=workerProfile+@"\AppData\Roaming",
             ["CommonProgramFiles"]=machine.CommonFiles, ["CommonProgramFiles(x86)"]=machine.CommonFilesX86,
             ["CommonProgramW6432"]=machine.CommonFiles, ["COMPUTERNAME"]=machine.ComputerName,
-            ["ComSpec"]=machine.System+@"\cmd.exe", ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"]=scratch,
+            ["ComSpec"]=machine.System+@"\cmd.exe", ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"]=installedApp,
             ["HOMEDRIVE"]=workerProfile[..2], ["HOMEPATH"]=workerProfile[2..],
             ["LOCALAPPDATA"]=workerProfile+@"\AppData\Local", ["OS"]="Windows_NT", ["PATH"]=machine.System,
             ["ProgramData"]=machine.ProgramData, ["ProgramFiles"]=machine.Programs, ["ProgramFiles(x86)"]=machine.ProgramsX86,
