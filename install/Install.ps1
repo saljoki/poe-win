@@ -74,23 +74,8 @@ try {
     if ((Get-LocalGroupMember -SID $adminSid).SID.Value -contains $user.SID.Value) {
         throw 'Refusing an administrator worker.'
     }
-    $work = Join-Path $root ('work-' + $user.SID.Value)
-    $newWork = -not (Test-Path -LiteralPath $work)
-    Assert-PlainDirectory $work
-    $acl = New-PrivateAcl
-    # Allow creating workspace entries; only the children receive Modify.
-    $restrict = [Security.Principal.SecurityIdentifier]('S-1-9-' + $user.SID.Value.Substring('S-1-5-'.Length))
-    foreach ($sid in @($user.SID, $restrict)) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'ReadAndExecute,WriteData,AppendData','Allow'))
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Modify','ContainerInherit,ObjectInherit','InheritOnly','Allow'))
-    }
-    if ($newWork) { Set-Acl -LiteralPath $work -AclObject $acl }
-    else {
-        $grants = (Get-Acl -LiteralPath $work).GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])
-        if ($restrict.Value -notin @($grants | ForEach-Object { $_.IdentityReference.Value })) {
-            throw 'Legacy worker workspace: archive its contents and move the directory aside before upgrading.'
-        }
-    }
+    # Older work-<SID> directories are retained for inspection. The LPAC
+    # receives no ACL there. Its sole workspace is the registered package store.
     $probe = Join-Path $root ('write-probe-' + $user.SID.Value + '.dat')
     if (-not [IO.File]::Exists($probe)) {
         [IO.File]::Open($probe, 'CreateNew', 'Write', 'None').Dispose()
@@ -107,6 +92,13 @@ try {
     Assert-PlainDirectory $app
     foreach ($file in $files) { Copy-Item -LiteralPath (Join-Path $payloadPath $file) -Destination (Join-Path $app $file) -Force }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Supervise.ps1') -Destination $app -Force
+    . (Join-Path $PSScriptRoot WorkerPackage.ps1)
+    [IO.File]::WriteAllText((Join-Path $state 'worker-package-version'),$key)
+    $package=Invoke-PoeWorkerPackage $state $key provision
+    [IO.File]::WriteAllText((Join-Path $state ("worker-package-grant-"+$key)),$package.Value)
+    Grant-PoeWorkerRead $root $package Traverse
+    Grant-PoeWorkerRead $app $package Traverse
+    Grant-PoeWorkerRead (Join-Path $app 'PoeWin.exe') $package ReadAndExecute
     foreach ($entry in @(@('ledger.jsonl',''), @('duration','3'))) {
         $path = Join-Path $state $entry[0]
         if (-not [IO.File]::Exists($path)) { [IO.File]::WriteAllText($path,$entry[1]) }

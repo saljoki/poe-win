@@ -43,6 +43,7 @@ var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
     AtomicFileChecks.Run(dir, Check);
+    WorkerProfileChecks.Run(dir, Check);
     if (OperatingSystem.IsWindows())
     {
         var abandoned = new TestOutput();
