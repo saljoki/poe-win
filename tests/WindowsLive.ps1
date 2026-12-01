@@ -35,8 +35,8 @@ try {
     $task=Get-ScheduledTask -TaskName PoeWin-Live
     if ($task.Principal.LogonType -ne 'Password' -or $task.Principal.RunLevel -ne 'Limited' -or
         $task.Settings.MultipleInstances -ne 'IgnoreNew') { throw 'Wrong scheduled-task principal or settings.' }
-    $profile=(Get-CimInstance Win32_UserProfile|Where-Object SID -eq $user.SID.Value).LocalPath
-    $pidFile="$profile\poe-live\live-drill\live-stub-pids"
+    $liveProfile=(Get-CimInstance Win32_UserProfile|Where-Object SID -eq $user.SID.Value).LocalPath
+    $pidFile="$liveProfile\poe-live\live-drill\live-stub-pids"
     $watch=[Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 400
@@ -45,6 +45,8 @@ try {
     } until ($data -and $data.repos.'live-drill'.state -eq 'running' -and
         $data.repos.'live-drill'.restarts -eq 2 -and $data.repos.'live-drill'.last_exit -eq 18 -and [IO.File]::Exists($pidFile))
     $processes=@([IO.File]::ReadAllText($pidFile).Split(' ')|ForEach-Object { Get-Process -Id ([int]$_) -ErrorAction Stop })
+    # Open handles while the fixture still lives, so PID reuse cannot affect the stop assertion.
+    foreach ($process in $processes) { $null=$process.Handle }
     Stop-ScheduledTask -TaskPath '\' -TaskName PoeWin-Live
     foreach ($process in $processes) {
         if (-not $process.WaitForExit(10000)) { throw 'Task stop left a live CLI or descendant running.' }
