@@ -221,6 +221,17 @@ static class OvernightChecks
         for (int n=2;n<9;n++)
             File.WriteAllText(Path.Combine(dir,$"target-{n}.json"),JsonSerializer.Serialize(targets[0] with {Repository=$"sample/test-{n}"}));
         try { TargetCatalog.Load(state); throw new Exception("Accepted nine targets"); } catch (InvalidDataException) { }
+        var pending=Directory.CreateDirectory(Path.Combine(state,"overnight-rollback"));
+        try { TargetCatalog.Load(state); throw new Exception("Accepted partially activated enrollment"); }
+        catch (InvalidDataException ex) when(ex.Message.Contains("Incomplete overnight enrollment",StringComparison.Ordinal)) { }
+        Check(true,"coordinator refuses an interrupted target and publisher activation");
+        pending.Delete();
+        var roles=Path.Combine(state,"overnight-roles-pending");
+        File.WriteAllText(roles,"");
+        try { TargetCatalog.Load(state); throw new Exception("Accepted partially registered role tasks"); }
+        catch (InvalidDataException ex) when(ex.Message.Contains("Incomplete overnight enrollment",StringComparison.Ordinal)) { }
+        File.Delete(roles);
+        Check(true,"overnight remains held after a partial role registration");
         var config=Path.Combine(state,"overnight.json");
         File.WriteAllText(config,"{\"MaxUnitsPerRun\":16}");
         Check(TargetCatalog.MaxUnits(state)==16,"configured cap loads");

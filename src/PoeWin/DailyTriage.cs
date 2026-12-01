@@ -11,14 +11,9 @@ internal static class DailyTriage
     {
         try
         {
-            byte[] clear=Notifier.Unprotect(File.ReadAllBytes(Path.Combine(state,"publisher.dpapi")));
-            try
-            {
-                var http=GitHubRepository.Client(Encoding.UTF8.GetString(clear));
-                http.Timeout=TimeSpan.FromSeconds(8);
-                return http;
-            }
-            finally { CryptographicOperations.ZeroMemory(clear); }
+            var http=GitHubRepository.Publisher(state);
+            http.Timeout=TimeSpan.FromSeconds(8);
+            return http;
         }
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or CryptographicException or FormatException)
         { return null; }
@@ -62,7 +57,7 @@ internal static class DailyTriage
         if(report.Issue!=null) flags.Add(report.Issue switch
         {
             "Queue unreadable" or "Pause state unreadable" or "Limit file unreadable" or "Target access report unreadable" or
-                "WhatsApp poll stale" or "WhatsApp key rejected" or "WhatsApp poll conflict" or "Live configuration unreadable" => report.Issue,
+                "WhatsApp chat restart limit reached" or "WhatsApp poll stale" or "WhatsApp key rejected" or "WhatsApp poll conflict" or "Live configuration unreadable" => report.Issue,
             _ when report.Issue.Contains("Inaccessible repositories: ",StringComparison.Ordinal) => "Inaccessible repositories",
             _ => "additional issue in the health report"
         });

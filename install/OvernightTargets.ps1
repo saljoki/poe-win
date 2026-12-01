@@ -1,5 +1,6 @@
 # Stage a complete generation under the protected state directory. The caller holds supervisor.lock.
-function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nullable[int]]$MaxUnits) {
+function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nullable[int]]$MaxUnits,[byte[]]$Cipher,[scriptblock]$Enroll) {
+    Restore-PoeOvernightActivation $State
     $dest = Join-Path $State 'targets'
     $previous = "$dest.previous"
     $legacy = Join-Path $State 'target.json'
@@ -68,17 +69,71 @@ function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nulla
         # Validate the exact bytes with the same strict JSON schema the coordinator loads.
         & (Join-Path $App 'PoeWin.exe') validate-targets ([IO.Path]::GetFileName($stage))
         if ($LASTEXITCODE -ne 0) { throw 'Invalid target set or overnight settings' }
-        if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Delete($previous,$true) }
-        if ([IO.Directory]::Exists($dest)) { [IO.Directory]::Move($dest,$previous) }
-        try { [IO.Directory]::Move($candidates,$dest) }
-        catch {
-            if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Move($previous,$dest) }
-            throw
-        }
-        if ([IO.File]::Exists($settings)) {
-            [IO.File]::Replace($stagedSettings,$settings,(Join-Path $stage 'overnight.old'))
-        } else { [IO.File]::Move($stagedSettings,$settings) }
-        if ([IO.File]::Exists($legacy)) { [IO.File]::Move($legacy,$archive) }
+        # Both batch logons and the owned task registrations must succeed before
+        # the coordinator can select this target generation and its publisher.
+        & $Enroll
+        Publish-PoeOvernightActivation $State $candidates $stagedSettings $Cipher
         if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Delete($previous,$true) }
     } finally { if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage,$true) } }
+}
+
+function Restore-PoeOvernightActivation([string]$State) {
+    $pending = Join-Path $State 'overnight-rollback'
+    $retired = Join-Path $State 'overnight-retired'
+    $preparing = Join-Path $State 'overnight-preparing'
+    foreach ($scratch in @($preparing,$retired)) {
+        if ([IO.Directory]::Exists($scratch)) { [IO.Directory]::Delete($scratch,$true) }
+    }
+    if (-not [IO.Directory]::Exists($pending)) { return }
+    # Restore is repeatable after an interrupted restore. Keep the marker until
+    # all original files are back. The coordinator refuses a pending generation.
+    foreach ($name in @('overnight.json','publisher.dpapi')) {
+        $saved = Join-Path $pending $name
+        $live = Join-Path $State $name
+        if ([IO.File]::Exists($saved)) { [IO.File]::Copy($saved,$live,$true) }
+        else { [IO.File]::Delete($live) }
+    }
+    $dest = Join-Path $State 'targets'
+    $old = Join-Path $pending 'targets'
+    if ([IO.Directory]::Exists($old)) {
+        if ([IO.Directory]::Exists($dest)) { [IO.Directory]::Delete($dest,$true) }
+        [IO.Directory]::Move($old,$dest)
+    } elseif (-not [IO.File]::Exists((Join-Path $pending 'had-targets')) -and [IO.Directory]::Exists($dest)) {
+        [IO.Directory]::Delete($dest,$true)
+    }
+    $legacy = Join-Path $State 'target.json'
+    if ([IO.File]::Exists((Join-Path $pending 'had-legacy')) -and -not [IO.File]::Exists($legacy)) {
+        [IO.File]::Move("$legacy.migrated",$legacy)
+    }
+    [IO.Directory]::Move($pending,$retired)
+    [IO.Directory]::Delete($retired,$true)
+}
+
+function Publish-PoeOvernightActivation([string]$State,[string]$Candidates,[string]$Settings,[byte[]]$Cipher) {
+    $dest = Join-Path $State 'targets'
+    $legacy = Join-Path $State 'target.json'
+    $preparing = Join-Path $State 'overnight-preparing'
+    $pending = Join-Path $State 'overnight-rollback'
+    $retired = Join-Path $State 'overnight-retired'
+    [IO.Directory]::CreateDirectory($preparing) | Out-Null
+    try {
+        foreach ($name in @('overnight.json','publisher.dpapi')) {
+            $source = Join-Path $State $name
+            if ([IO.File]::Exists($source)) { [IO.File]::Copy($source,(Join-Path $preparing $name)) }
+        }
+        if ([IO.Directory]::Exists($dest)) { [IO.File]::WriteAllText((Join-Path $preparing 'had-targets'),'') }
+        if ([IO.File]::Exists($legacy)) { [IO.File]::WriteAllText((Join-Path $preparing 'had-legacy'),'') }
+        [IO.Directory]::Move($preparing,$pending)
+        if ([IO.Directory]::Exists($dest)) { [IO.Directory]::Move($dest,(Join-Path $pending 'targets')) }
+        [IO.Directory]::Move($Candidates,$dest)
+        [IO.File]::Copy($Settings,(Join-Path $State 'overnight.json'),$true)
+        [IO.File]::WriteAllBytes((Join-Path $State 'publisher.dpapi'),$Cipher)
+        if ([IO.File]::Exists($legacy)) { [IO.File]::Move($legacy,"$legacy.migrated") }
+        # One rename marks the entire enrollment active.
+        [IO.Directory]::Move($pending,$retired)
+    } catch {
+        Restore-PoeOvernightActivation $State
+        throw
+    }
+    [IO.Directory]::Delete($retired,$true)
 }
