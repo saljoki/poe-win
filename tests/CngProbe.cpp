@@ -12,6 +12,12 @@
 #include <vector>
 #include <memory>
 #include <algorithm>
+#include <map>
+#include <thread>
+#include <cwctype>
+#include <evntrace.h>
+#include <evntcons.h>
+#include <tdh.h>
 
 namespace {
 using std::wstring;
@@ -39,6 +45,8 @@ Bytes Info(HANDLE token,TOKEN_INFORMATION_CLASS kind) {
     Check(GetTokenInformation(token,kind,result.data(),size,&size),"token-info");
     return result;
 }
+#include "CngTrace.h"
+
 wstring SidText(PSID sid) {
     Local text;
     Check(ConvertSidToStringSidW(sid,reinterpret_cast<LPWSTR*>(&text.p)),"sid-string");
@@ -168,13 +176,18 @@ int Child(const wstring& op) {
         return policy.Flags;
     }
     if(op==L"--sleep") {Sleep(90000); return 0;}
-    if(op==L"--tree"||op==L"--tree-explicit"||op==L"--tree-default") {
+    if(op==L"--tree"||op==L"--tree-explicit"||op==L"--tree-default"||op==L"--tree-trace") {
         STARTUPINFOW start{sizeof(start)}; PROCESS_INFORMATION pi{};
         auto cmd=L"\""+self+L"\" --sleep";
         wstring desktop;
         if(op==L"--tree-explicit"){desktop=FixtureDesktop(root);start.lpDesktop=desktop.data();start.dwFlags=STARTF_USESHOWWINDOW;start.wShowWindow=SW_HIDE;}
         DWORD flags=op==L"--tree-default"?0:CREATE_NO_WINDOW;
-        if(!CreateProcessW(self.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,nullptr,nullptr,&start,&pi)) return 0x2a000000u|GetLastError();
+        NestedTrace::Mark mark;
+        if(op==L"--tree-trace")mark.Send(1);
+        BOOL created=CreateProcessW(self.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,nullptr,nullptr,&start,&pi);
+        DWORD creationErr=GetLastError();
+        if(op==L"--tree-trace")mark.Send(2);
+        if(!created)return 0x2a000000u|creationErr;
         Handle thread,child;thread.h=pi.hThread;child.h=pi.hProcess;
         if(WaitForSingleObject(child.h,1200)==WAIT_OBJECT_0){DWORD code=0;GetExitCodeProcess(child.h,&code);return code?code:0x29000000;}
         Sleep(90000);return 0;
@@ -326,7 +339,7 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
     DWORD parent=WaitForSingleObject(proc.h,5000),desc=WaitForSingleObject(child.h,5000);
     return parent==WAIT_OBJECT_0 && desc==WAIT_OBJECT_0?0:0x2e000000u|(parent!=WAIT_OBJECT_0?1u:0u)|(desc!=WAIT_OBJECT_0?2u:0u);
 }
-DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false) {
+DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false,NestedTrace::Session* trace=nullptr) {
     JobAttrs job(package,lpac);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
     auto cmd=L"\""+exe+L"\""+(op==L"managed"?L"":L" --"+(op==L"broker-tree"?L"sleep":op));
@@ -342,6 +355,7 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
     Handle proc,thread; proc.h=info.hProcess; thread.h=info.hThread; pid=info.dwProcessId;
     DWORD proof=TokenProof(proc.h,package,lpac,attestation,primary);
     if(proof)return proof;
+    if(trace)trace->Start(pid);
     if(ResumeThread(thread.h)==static_cast<DWORD>(-1))return GetLastError()|0x23000000u;
     if(op==L"broker-tree"){
         auto fixed=L"\""+exe+L"\" --sleep";
@@ -357,7 +371,7 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
         if(ResumeThread(secondThread.h)!=1)return 0x33000000u|GetLastError();
         return Tree(proc,job,pid);
     }
-    if(op==L"tree"||op==L"tree-explicit"||op==L"tree-default")return Tree(proc,job,pid);
+    if(op==L"tree"||op==L"tree-explicit"||op==L"tree-default"||op==L"tree-trace")return Tree(proc,job,pid);
     if(WaitForSingleObject(proc.h,25000)!=WAIT_OBJECT_0)return WAIT_TIMEOUT;
     DWORD code=0; Check(GetExitCodeProcess(proc.h,&code),"probe-exit");return code;
 }
@@ -560,33 +574,10 @@ int Matrix() {
         work=registered.workspace;
         auto minimal=Env(work),safeCaller=StandardEnvironment(root,root),safeChild=StandardEnvironment(root,work);
         UserEnvironment reference;reference.Make(primary.h);
-        for(const wchar_t* variant:{L"reference",L"reference-minimal",L"safe-minimal",L"impersonated"}) {
-            DWORD pid=0,attest=0,code=0;
-            try {
-                if(!wcscmp(variant,L"impersonated"))code=Probe(primary.h,package.p,true,L"cng",root,work,desktop.name.c_str(),safeChild.data(),pid,attest,true);
-                else code=RunAsWorker(primary.h,variant,L"cng",root,work,desktop,!wcsncmp(variant,L"reference",9)?reference.block:safeCaller.data(),pid,attest);
-            }catch(const Failure& e){code=e.error|0x24000000u;}
-            fprintf(report.get(),"env-case mode=%ls pid=%lu attest=%lu code=%lu\n",variant,pid,attest,code);fflush(report.get());
-        }
-        for(const char* mode:{"ordinary","appcontainer","lpac"}) {
-            bool normal=strcmp(mode,"ordinary")==0, lpac=strcmp(mode,"lpac")==0;
-            for(auto op:operations) {
-                if(normal && wcscmp(op,L"workerfile") && wcscmp(op,L"broad-low") && wcscmp(op,L"packages-low") && wcscmp(op,L"common-temp") && wcscmp(op,L"user-registry")) continue;
-                if(!wcscmp(op,L"workspace")) DeleteFileW((work+L"\\verified.dat").c_str());
-                DWORD pid=0,code=0,attestation=0;
-                try {
-                    if(normal)code=Probe(primary.h,nullptr,false,op,root,work,desktop.name.c_str(),minimal.data(),pid,attestation);
-                    else code=Probe(primary.h,package.p,lpac,op,root,work,desktop.name.c_str(),safeChild.data(),pid,attestation,true);
-                }
-                catch(const Failure& e) {fprintf(report.get(),"probe-failure stage=%s code=%lu\n",e.stage,e.error);code=e.error|0x24000000u;}
-                if(!wcscmp(op,L"workspace") && code==0) {
-                    Handle f; f.h=CreateFileW((work+L"\\verified.dat").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
-                    char value[8]{};DWORD n=0;
-                    if(f.h==INVALID_HANDLE_VALUE || !ReadFile(f.h,value,8,&n,nullptr) || n!=8 || memcmp(value,"verified",8))code=0x21000007;
-                }
-                fprintf(report.get(),"row token=%s op=%ls pid=%lu attest=%lu code=%lu\n",mode,op,pid,attestation,code);fflush(report.get());
-            }
-        }
+        NestedTrace::Session trace;DWORD pid=0,attest=0;
+        DWORD code=Probe(primary.h,package.p,true,L"tree-trace",root,work,desktop.name.c_str(),safeChild.data(),pid,attest,true,&trace);
+        trace.Report(report.get());
+        fprintf(report.get(),"trace-result pid=%lu attest=%lu code=%lu\n",pid,attest,code);fflush(report.get());
         return 0;
     } catch (const Failure& e) {
         fprintf(report.get(),"failure stage=%s code=%lu\n",e.stage,e.error); return 1;

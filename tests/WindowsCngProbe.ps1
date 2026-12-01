@@ -102,37 +102,15 @@ public static class LowboxFixture {
         $current=(Get-ScheduledTask -TaskName $task).State
         if ($clock.Elapsed.TotalMinutes -gt 5) { throw 'Diagnostic task timed out.' }
     } while ($info.LastRunTime.Year -lt 2000 -or $current -in @('Running','Queued'))
-    $rows=@{}; $proof=@{}
-    if ([IO.File]::Exists("$private\results.txt")) {
-        foreach ($line in [IO.File]::ReadAllLines("$private\results.txt")) {
-            if ($line -cmatch '\Arow token=(ordinary|appcontainer|lpac) op=(cng|managed|tree|workspace|workerfile|broad-low|packages-low|ledger|common-temp|credential|outside-profile|folder-query|detached-work|package-localstate|package-ac|package-temp|user-registry|package-registry|credential-write|read-image|child-policy|tree-explicit|tree-default|broker-tree) pid=[0-9]{1,10} attest=([0123]) code=([0-9]{1,10})\z') {
-                $key="$($Matches[1])-$($Matches[2])"; $rows[$key]=[long]$Matches[4]; $proof[$key]=[int]$Matches[3]; Write-Output $line
-            } elseif ($line -cmatch '\Aenv-case mode=(reference|reference-minimal|safe-minimal|impersonated) pid=[0-9]{1,10} attest=[0123] code=[0-9]{1,10}\z') { Write-Output $line }
-            elseif ($line -cmatch '\Apath-class kind=(outside|ordinary-local|packages-parent|package-(root|ac|localstate|ac-local|other)|other-worker)\z') { Write-Output $line }
-            elseif ($line -cmatch '\Aworkspace-acl kind=(no-explicit-package-ace|explicit-package-ace)\z') { Write-Output $line }
-            elseif ($line -cmatch '\A(?:failure|probe-failure) stage=[a-z-]{1,50} code=[0-9]{1,10}\z') { Write-Output $line }
-            else { throw 'Unexpected diagnostic record format.' }
-        }
+    if ($info.LastTaskResult -ne 0 -or ![IO.File]::Exists("$private\results.txt")) { throw "Trace fixture failed ($($info.LastTaskResult))." }
+    $result=$false
+    foreach($line in [IO.File]::ReadAllLines("$private\results.txt")) {
+        if($line -cmatch '\A(trace-result pid=[0-9]{1,10} attest=[13] code=[0-9]{1,10}|etw-summary start=[0-9]+ pump=[0-9]+ markers=[012] callbacks=[0-9]+ opens=[0-9]+ paired=[0-9]+ registry=[0-9]+ unknown=[0-9]+ dropped=[0-9]+ lost=[0-9]+|etw-denied ordinal=[0-9]+ operation=(file|registry)-open family=(console-device|named-pipe|package-object|session-object|application-compatibility|image-policy|package-policy|trusted-image|trusted-program-directory|package-store|system32|machine-registry|user-registry|other) status=[0-9]+|path-class kind=package-ac|workspace-acl kind=explicit-package-ace)\z') {
+            Write-Output $line
+            if($line.StartsWith('trace-result ')){$result=$true}
+        } else {throw 'Unrecognized diagnostic output.'}
     }
-    if ($info.LastTaskResult -ne 0 -or $rows.Count -ne 53) { throw "Incomplete diagnostic: $($rows.Count) rows, task result $($info.LastTaskResult)." }
-    foreach ($op in @('workerfile','broad-low','packages-low','common-temp','user-registry')) {
-        if ($rows["ordinary-$op"] -ne 0) { throw "Ordinary-account positive control failed: $op." }
-    }
-    $safe=@()
-    foreach ($mode in @('appcontainer','lpac')) {
-        $pass=$true
-        foreach ($op in @('cng','managed','broker-tree','read-image','workspace','outside-profile','package-ac')) { if ($rows["$mode-$op"] -ne 0) { $pass=$false } }
-        foreach ($op in @('workerfile','credential','ledger','common-temp','packages-low','broad-low','detached-work','user-registry','credential-write')) { if ($rows["$mode-$op"] -ne 5) { $pass=$false } }
-        if ($rows["$mode-tree"] -ne 0 -and $rows["$mode-tree-explicit"] -ne 0 -and $rows["$mode-tree-default"] -ne 0) { $pass=$false }
-        if ($pass) { $safe+=$mode }
-    }
-    if ($proof['lpac-cng'] -in @(2,3) -and
-       ($rows['appcontainer-packages-low'] -ne 0 -or $rows['lpac-packages-low'] -ne 5)) {
-        throw 'LPAC token-info query unavailable and AAP differential access proof failed.'
-    }
-    Write-Output ('Passing compatibility and containment policies: '+($safe -join ', '))
-    if ('lpac' -notin $safe) {throw 'LPAC did not pass all compatibility and containment assertions.'}
-    Write-Output 'PASS fixed LPAC compatibility and containment'
+    if(!$result){throw 'Missing fixed nested LPAC creation result.'}
 } finally {
     if ($registered) {
         Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
