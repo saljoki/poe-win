@@ -77,7 +77,18 @@ try {
     Start-ScheduledTask 'PoeWin-Recover'
     Assert-End $run 'fail' 'interrupted'
     Write-Output 'PASS scheduled SYSTEM supervisor, worker ACLs, descendants, cancellation, recovery and dashboard'
+ } catch {
+    Write-Host "Pilot failed: $($_.Exception.Message)"
+    $tag=[IO.File]::ReadAllText("$state\task-owner")
+    foreach ($name in @('PoeWin-Fixture','PoeWin-Recover')) {
+        $owned=Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
+        if ($owned -and $owned.Description -ceq $tag -and $owned.State -eq 'Running') {
+            Stop-ScheduledTask -TaskName $name -TaskPath '\'
+        }
+    }
+    throw
 } finally {
+    Wait-For { (Get-ScheduledTask 'PoeWin-Fixture').State -ne 'Running' -and (Get-ScheduledTask 'PoeWin-Recover').State -ne 'Running' } 'Pilot tasks did not settle before cleanup' | Out-Null
     & "$repo\install\Uninstall.ps1"
 }
 if (Get-LocalUser -Name PoeWinWorker -ErrorAction SilentlyContinue) { throw 'Uninstall left worker account' }
