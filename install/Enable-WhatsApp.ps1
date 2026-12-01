@@ -10,6 +10,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot TaskOwnership.ps1)
+. (Join-Path $PSScriptRoot BatchLogon.ps1)
 . (Join-Path $PSScriptRoot OperatorCommon.ps1)
 . (Join-Path $PSScriptRoot RoleIdentity.ps1)
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
@@ -24,6 +25,7 @@ try {
             Unregister-ScheduledTask -TaskName PoeWin-WhatsApp -TaskPath '\' -Confirm:$false
         }
         if ([IO.File]::Exists("$dir\key.dpapi")) { [IO.File]::Delete("$dir\key.dpapi") }
+        if ([IO.File]::Exists("$state\chat.sid")) { Remove-PoeBatchGrant $state ([Security.Principal.SecurityIdentifier][IO.File]::ReadAllText("$state\chat.sid")) }
         [IO.File]::Delete("$state\chat.sid")
         return
     }
@@ -37,6 +39,7 @@ try {
         if ($exe -notmatch '\A[A-Za-z]:\\(?:[A-Za-z0-9_. ()-]+\\)*[A-Za-z0-9_. ()-]+\.exe\z' -or
             [IO.Path]::GetFullPath($exe) -cne $exe -or -not [IO.File]::Exists($exe)) { throw 'Expected an absolute trusted executable path.' }
     }
+    Enable-PoeBatchLogon $state $sid $Chat
     Set-OperatorDirectory $dir $sid
     $payload=Join-Path $root ([IO.File]::ReadAllText("$state\version"))
     Copy-Item -LiteralPath "$payload\PoeWin.exe" -Destination "$dir\PoeWin.exe" -Force

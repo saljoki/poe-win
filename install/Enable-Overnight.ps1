@@ -19,6 +19,7 @@ $worker = [Security.Principal.SecurityIdentifier]([IO.File]::ReadAllText("$state
 $sysSid = [Security.Principal.SecurityIdentifier]'S-1-5-18'
 $adminSid = [Security.Principal.SecurityIdentifier]'S-1-5-32-544'
 . (Join-Path $PSScriptRoot TaskOwnership.ps1)
+. (Join-Path $PSScriptRoot BatchLogon.ps1)
 
 function Account-Sid([PSCredential]$Credential) {
     $sid = ([Security.Principal.NTAccount]$Credential.UserName).Translate([Security.Principal.SecurityIdentifier])
@@ -67,6 +68,12 @@ try {
     . (Join-Path $PSScriptRoot RoleIdentity.ps1)
     Assert-PoeRoles -Root $root -AuthorId $authorSid.Value -ReviewerId $reviewerSid.Value
     foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')) { Assert-PoeTask $name $tag }
+    Enable-PoeBatchLogon $state $authorSid $Author
+    Enable-PoeBatchLogon $state $reviewerSid $Reviewer
+    $previousSids=@(foreach ($role in @('Author','Reviewer')) {
+        $prior="$root\agent-$role\role.json"
+        if ([IO.File]::Exists($prior)) { ([IO.File]::ReadAllText($prior)|ConvertFrom-Json).Sid }
+    })
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 13)
     foreach ($entry in @(@('Author',$Author,$authorSid,$CodexExe),@('Reviewer',$Reviewer,$reviewerSid,$ClaudeExe))) {
         $role,$credential,$sid,$exe = $entry
@@ -76,6 +83,9 @@ try {
         [IO.File]::WriteAllText("$root\agent-$role\role.json", (@{Sid=$sid.Value;Executable=$path} | ConvertTo-Json -Compress))
         $action = New-ScheduledTaskAction -Execute "$app\PoeWin.exe" -Argument "agent $role" -WorkingDirectory "$root\agent-$role"
         Register-ScheduledTask -TaskName "PoeWin-$role" -Action $action -User $credential.UserName -Password $credential.GetNetworkCredential().Password -RunLevel Limited -Description $tag -Settings $settings -Force | Out-Null
+    }
+    foreach ($previous in $previousSids) {
+        if ($previous -and $previous -notin @($authorSid.Value,$reviewerSid.Value)) { Remove-PoeBatchGrant $state ([Security.Principal.SecurityIdentifier]$previous) }
     }
     Set-ReaderDirectory 'test-input' $worker
     Add-Type -AssemblyName System.Security
