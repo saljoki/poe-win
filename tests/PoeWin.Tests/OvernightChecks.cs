@@ -135,6 +135,9 @@ static class OvernightChecks
         }).ToArray();
         Check(jobs.SequenceEqual(["beta/build","beta/review","alpha/build","alpha/review"]) &&
             queue.Read().Values.Any(e=>e.Spec=="specs/extra.md" && e.State=="ready"),"higher priority builds first, review beats build, and remaining work waits");
+        string replay=Directory.CreateDirectory(Path.Combine(home,"multi-replay","state")).FullName;
+        TwoTargetReplay(replay,targets,_ => new Jobs());
+        Check(true,"the two-target overnight drill reconciles lost draft and review replies without duplicates");
         var report=new OperatorReports(state).Triage();
         Check(report.Contains("sample/alpha") && report.Contains("sample/beta"),"triage groups multiple repository names");
 
@@ -278,22 +281,34 @@ static class OvernightChecks
     {
         string home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin");
         string state=Path.Combine(home,"state");
-        string sid=File.ReadAllText(Path.Combine(state,"worker.sid"));
-        string password=Console.ReadLine()!;
+        string password=WorkerPassword.Read(Console.OpenStandardInput());
         var configured=TargetCatalog.Load(state).Values.ToArray();
-        if (configured.Length!=2) throw new Exception("Expected two installed offline target configs");
-        using var first=new RepoService(configured[0].Repository,false);
+        TwoTargetReplay(state,configured,t => new NativeJobs(home,password,t));
+    }
+
+    static void TwoTargetReplay(string state,Target[] configured,Func<Target,IOvernightJobs> jobs)
+    {
+        if (configured.Length!=2) throw new Exception("Expected two offline target configs");
+        using var first=new RepoService(configured[0].Repository,true);
         using var second=new RepoService(configured[1].Repository,false);
         using var http1=new HttpClient(first);
         using var http2=new HttpClient(second);
         Pipeline Pipe(Target t,HttpClient http) => new(state,t,new GitHubRepository(http,t),
-            new NativeJobs(home,Path.Combine(home,"work-"+sid),password,t));
+            jobs(t));
         var coordinator=new Coordinator(state,[Pipe(configured[0],http1),Pipe(configured[1],http2)]);
         using var guard=new RunStore(state).Lock();
-        if (coordinator.Run(TargetCatalog.MaxUnits(state))!=4 ||
-            new QueueStore(state).Read().Values.Count(e=>e.State=="awaiting_human")!=2 ||
+        // The first fixture repository loses the reply after its draft and
+        // review are each recorded remotely. New activations must reconcile
+        // both receipts and still process the second target exactly once.
+        foreach(string expected in new[]{"Simulated response loss after creation","Simulated loss after review submission"})
+        {
+            try { coordinator.Run(TargetCatalog.MaxUnits(state)); throw new Exception("Expected lost publication or review response"); }
+            catch(HttpRequestException ex) when(ex.Message==expected) {}
+        }
+        coordinator.Run(TargetCatalog.MaxUnits(state));
+        if (new QueueStore(state).Read().Values.Count(e=>e.State=="awaiting_human")!=2 ||
             first.PrCreated!=1 || second.PrCreated!=1 || first.ReviewPosts!=1 || second.ReviewPosts!=1)
-            throw new Exception("Two-target Windows native overnight drill failed");
+            throw new Exception("Two-target overnight replay drill failed");
     }
     public static void DeniedCredential()
     {
