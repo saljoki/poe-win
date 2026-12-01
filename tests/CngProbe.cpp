@@ -125,7 +125,7 @@ wstring FixtureDesktop(const wstring& root) {
        result.substr(prefix.size(),result.size()-prefix.size()-suffix.size()).find_first_not_of(L"0123456789")==wstring::npos,"validate-desktop-locator");
     return result;
 }
-int Child(const wstring& op) {
+int Child(const wstring& op,HANDLE clock=nullptr) {
     auto self=PathOfSelf(),root=self.substr(0,self.rfind(L'\\'));
     if(op==L"--outside-profile" || op==L"--folder-query") return OutsideProfile(root,op==L"--folder-query");
     if(op==L"--cng") {
@@ -182,11 +182,11 @@ int Child(const wstring& op) {
         wstring desktop;
         if(op==L"--tree-explicit"){desktop=FixtureDesktop(root);start.lpDesktop=desktop.data();start.dwFlags=STARTF_USESHOWWINDOW;start.wShowWindow=SW_HIDE;}
         DWORD flags=op==L"--tree-default"?0:CREATE_NO_WINDOW;
-        NestedTrace::Mark mark;
-        if(op==L"--tree-trace")mark.Send(1);
+        LARGE_INTEGER bounds[2]{};
+        if(clock) {Check(SetHandleInformation(clock,HANDLE_FLAG_INHERIT,0),"private-clock-writer");QueryPerformanceCounter(&bounds[0]);}
         BOOL created=CreateProcessW(self.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,nullptr,nullptr,&start,&pi);
         DWORD creationErr=GetLastError();
-        if(op==L"--tree-trace")mark.Send(2);
+        if(clock){QueryPerformanceCounter(&bounds[1]);DWORD n=0;Check(WriteFile(clock,bounds,sizeof(bounds),&n,nullptr)&&n==sizeof(bounds),"publish-clock-bounds");CloseHandle(clock);}
         if(!created)return 0x2a000000u|creationErr;
         Handle thread,child;thread.h=pi.hThread;child.h=pi.hProcess;
         if(WaitForSingleObject(child.h,1200)==WAIT_OBJECT_0){DWORD code=0;GetExitCodeProcess(child.h,&code);return code?code:0x29000000;}
@@ -265,15 +265,16 @@ std::vector<wchar_t> StandardEnvironment(const wstring& root,const wstring& temp
 struct JobAttrs {
     Handle job; SECURITY_CAPABILITIES caps{}; DWORD optOut=1; // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
     Bytes buf; LPPROC_THREAD_ATTRIBUTE_LIST list{};
-    JobAttrs(PSID package,bool lpac) {
+    JobAttrs(PSID package,bool lpac,HANDLE* inherit=nullptr) {
         job.h=CreateJobObjectW(nullptr,nullptr); Check(job.h!=nullptr,"create-job");
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{}; limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         Check(SetInformationJobObject(job.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits)),"set-job-limits");
-        DWORD count=package?(lpac?3:2):1;
+        DWORD count=(package?(lpac?3:2):1)+(inherit?1:0);
         SIZE_T len=0; InitializeProcThreadAttributeList(nullptr,count,0,&len);
         buf.resize(len); list=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buf.data());
         Check(InitializeProcThreadAttributeList(list,count,0,&len),"init-attributes");
         Check(UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job.h,sizeof(job.h),nullptr,nullptr),"attach-job");
+        if(inherit)Check(UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(HANDLE),nullptr,nullptr),"inherit-only-clock-writer");
         if(package) {
             caps.AppContainerSid=package; // no network or other capabilities
             Check(UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,&caps,sizeof(caps),nullptr,nullptr),"set-lowbox");
@@ -323,31 +324,37 @@ DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation,HANDLE
     return 0;
 }
 DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
-    DWORD count=0; ULONG_PTR other=0;
-    for(int i=0;i<100;i++) {
-        struct {DWORD assigned; DWORD listed; ULONG_PTR pids[4];} list{};
-        if(!QueryInformationJobObject(attrs.job.h,JobObjectBasicProcessIdList,&list,sizeof(list),nullptr)) return 0x2b000000u|GetLastError();
-        count=list.listed;
-        if(count==2) {other=list.pids[list.pids[0]==original?1:0];break;}
-        if(WaitForSingleObject(proc.h,50)==WAIT_OBJECT_0) {DWORD code=0;GetExitCodeProcess(proc.h,&code);return code?code:0x21000005;}
+    DWORD maxSeen=0;Handle child;auto self=PathOfSelf();
+    for(int i=0;i<100&&!child.h;i++){
+        struct {DWORD assigned;DWORD listed;ULONG_PTR pids[32];} members{};
+        if(!QueryInformationJobObject(attrs.job.h,JobObjectBasicProcessIdList,&members,sizeof(members),nullptr))return 0x2b000000u|GetLastError();
+        maxSeen=(maxSeen>members.listed?maxSeen:members.listed);
+        for(DWORD j=0;j<members.listed;j++){
+            DWORD id=static_cast<DWORD>(members.pids[j]);if(id==original)continue;
+            Handle candidate;candidate.h=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,id);
+            if(!candidate.h)continue;
+            wchar_t path[1024]{};DWORD n=1024;
+            if(QueryFullProcessImageNameW(candidate.h,0,path,&n)&&!_wcsicmp(self.c_str(),path)){child.h=candidate.h;candidate.h=nullptr;break;}
+        }
+        if(!child.h&&WaitForSingleObject(proc.h,50)==WAIT_OBJECT_0){DWORD code=0;GetExitCodeProcess(proc.h,&code);return code?code:0x21000005;}
     }
-    if(!other)return 0x2c000000u|WAIT_TIMEOUT;
-    Handle child; child.h=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,static_cast<DWORD>(other));
-    if(!child.h)return 0x2d000000u|GetLastError();
+    if(!child.h)return 0x2c000000u|maxSeen;
     BOOL member=FALSE; if(!IsProcessInJob(child.h,attrs.job.h,&member) || !member)return 0x21000006;
     Check(CloseHandle(attrs.job.h),"close-tree-job");attrs.job.h=nullptr;
     DWORD parent=WaitForSingleObject(proc.h,5000),desc=WaitForSingleObject(child.h,5000);
     return parent==WAIT_OBJECT_0 && desc==WAIT_OBJECT_0?0:0x2e000000u|(parent!=WAIT_OBJECT_0?1u:0u)|(desc!=WAIT_OBJECT_0?2u:0u);
 }
 DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false,NestedTrace::Session* trace=nullptr) {
-    JobAttrs job(package,lpac);
+    if(trace)trace->PrepareClock();
+    JobAttrs job(package,lpac,trace?&trace->clockWrite.h:nullptr);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
     auto cmd=L"\""+exe+L"\""+(op==L"managed"?L"":L" --"+(op==L"broker-tree"?L"sleep":op));
+    if(trace)cmd+=L" "+std::to_wstring(reinterpret_cast<ULONG_PTR>(trace->clockWrite.h));
     STARTUPINFOEXW start{}; start.StartupInfo.cb=sizeof(start); start.StartupInfo.lpDesktop=const_cast<wchar_t*>(desktop); start.lpAttributeList=job.list;
     PROCESS_INFORMATION info{};
     DWORD flags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW|CREATE_SUSPENDED;
     if(impersonate)Check(ImpersonateLoggedOnUser(primary),"impersonate-worker-create");
-    BOOL created=primary?CreateProcessAsUserW(primary,exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env,work.c_str(),&start.StartupInfo,&info):
+    BOOL created=primary?CreateProcessAsUserW(primary,exe.c_str(),cmd.data(),nullptr,nullptr,trace!=nullptr,flags,env,work.c_str(),&start.StartupInfo,&info):
         CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env,work.c_str(),&start.StartupInfo,&info);
     DWORD creationError=GetLastError();
     if(impersonate)Check(RevertToSelf(),"restore-after-create");
@@ -588,6 +595,10 @@ int Matrix() {
 }
 }
 int wmain(int argc,wchar_t** argv) {
+    if(argc==3&&!wcscmp(argv[1],L"--tree-trace")){
+        std::wstring value=argv[2];if(value.empty()||value.size()>20||value.find_first_not_of(L"0123456789")!=std::wstring::npos)return ERROR_INVALID_PARAMETER;
+        try{return Child(argv[1],reinterpret_cast<HANDLE>(_wcstoui64(value.c_str(),nullptr,10)));}catch(const Failure& e){return 0x24000000u|e.error;}
+    }
     if(argc==5 && !wcscmp(argv[1],L"--relay")){try{return Relay(argv[2],argv[3],argv[4]);}catch(const Failure& e){return e.error|0x24000000u;}}
     if(argc==2 && wcsncmp(argv[1],L"--",2)==0 && wcscmp(argv[1],L"--matrix")) {try {return Child(argv[1]);} catch (...) {return 0x25000000;} }
     if(argc==2 && !wcscmp(argv[1],L"--matrix")) { try { return Matrix(); } catch (...) {return 2;} }

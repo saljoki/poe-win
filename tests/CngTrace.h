@@ -12,6 +12,19 @@ struct Mark {
 struct Event {LONGLONG when;ULONG status;const char* family;const char* op;};
 struct Session {
     TRACEHANDLE control{},stream=INVALID_PROCESSTRACE_HANDLE;
+    Handle clockRead,clockWrite;
+    void PrepareClock(){
+        SECURITY_ATTRIBUTES a{sizeof(a),nullptr,TRUE};
+        Check(CreatePipe(&clockRead.h,&clockWrite.h,&a,64),"create-trace-clock-pipe");
+        Check(SetHandleInformation(clockRead.h,HANDLE_FLAG_INHERIT,0),"make-clock-read-private");
+    }
+    void ReadClock() {
+        DWORD available=0,n=0;LARGE_INTEGER times[2]{};
+        if(PeekNamedPipe(clockRead.h,nullptr,0,nullptr,&available,nullptr)&&available==sizeof(times)&&
+           ReadFile(clockRead.h,times,sizeof(times),&n,nullptr)&&n==sizeof(times)&&times[0].QuadPart>0&&times[1].QuadPart>=times[0].QuadPart){
+            begin=times[0].QuadPart;end=times[1].QuadPart;
+        }
+    }
     struct Settings {EVENT_TRACE_PROPERTIES p;wchar_t name[80];} settings{};
     DWORD pid{},startError{},pumpError{};std::wstring name;std::thread pump;
     LONGLONG begin{},end{};ULONG callbacks{},opens{},paired{},registryRows{},unclassified{},drop{};
@@ -87,7 +100,7 @@ struct Session {
         auto& p=settings.p;p.Wnode.BufferSize=sizeof(settings);p.Wnode.Flags=WNODE_FLAG_TRACED_GUID;p.Wnode.ClientContext=1;
         p.LogFileMode=EVENT_TRACE_REAL_TIME_MODE;p.BufferSize=32;p.MinimumBuffers=4;p.MaximumBuffers=8;p.FlushTimer=1;p.LoggerNameOffset=offsetof(Settings,name);
         startError=StartTraceW(&control,name.c_str(),&p);if(startError)return;
-        if((startError=Enable(file,0xc0))||(startError=Enable(registry,0x3000))||(startError=Enable(marker,0)))return;
+        if((startError=Enable(file,0xc0))||(startError=Enable(registry,0x3000)))return;
         EVENT_TRACE_LOGFILEW log{};log.LoggerName=name.data();
         log.ProcessTraceMode=PROCESS_TRACE_MODE_REAL_TIME|PROCESS_TRACE_MODE_EVENT_RECORD|PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         log.EventRecordCallback=Callback;log.Context=this;stream=OpenTraceW(&log);
@@ -101,7 +114,7 @@ struct Session {
     }
     ~Session(){Stop();}
     void Report(FILE* out){
-        Stop();
+        Stop();ReadClock();
         DWORD marks=begin>0&&end>=begin?2:begin||end?1:0;
         fprintf(out,"etw-summary start=%lu pump=%lu markers=%lu callbacks=%lu opens=%lu paired=%lu registry=%lu unknown=%lu dropped=%lu lost=%lu\n",
             startError,pumpError,marks,callbacks,opens,paired,registryRows,unclassified,drop,settings.p.EventsLost);
