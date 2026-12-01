@@ -137,7 +137,7 @@ static class Program
         catch (Exception ex)
         {
             if (args.FirstOrDefault() is "fixture" or "fixture-child" or "test-worker")
-                return 0x47000000 | (ex.HResult & 0xffff);
+                return WorkerFailure.Record(ex,args);
             Console.Error.WriteLine(ex.Message); return 1;
         }
     }
@@ -164,6 +164,7 @@ static class Program
                 uint code = job.ExitCode();
                 ok = code == 0;
                 summary = ok ? "Fixture passed access checks and completed" : $"Fixture exited with code {code}";
+                if ((code >> 24) == 0x47 && WorkerFailure.Read(WorkerDirectory(),run.Id) is string detail) summary += " " + detail;
             }
         }
         catch (Exception ex) { summary = "Fixture launch or supervision failed: " + ex.Message; }
