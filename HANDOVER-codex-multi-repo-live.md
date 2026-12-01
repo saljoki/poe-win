@@ -24,6 +24,6 @@ You are implementing Part A, then Part B, of `docs/specs/multi-repo-and-live-lan
    - Treat `live-status.json` as untrusted input.
 4. **Tests:** `export PATH=<dotnet10>:$PATH; dotnet run --project tests/PoeWin.Tests -c Release` must pass with zero failures. Add the portable tests the spec lists. The PowerShell scripts must parse; the repo has no linter, so parse each with the PowerShell parser. Never call real GitHub, Claude or Codex from tests: use the fakes in `tests/PoeWin.Tests` (`RepoService`, `LifecycleService`, `TelegramSink`, `FakeNet`).
 5. **PRs:** open each PR as a draft. Its description must cover what changed, the checks that actually ran, what you could not run (anything Windows-native), and the ambiguities you resolved. Do not merge.
-6. Stop after Part A's PR is open and its tests are green. Start Part B only after Claude's review comments on Part A are addressed.
+6. Stop after Part A's PR is open and its tests are green. Address Gemini 4 Neon's review comments on Part A before starting Part B.
 
 The spec's Decisions section is settled: build exactly that, and don't revisit it.
