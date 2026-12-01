@@ -224,10 +224,12 @@ public sealed class OperatorReports(string state)
     struct PowerStatus { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
     [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out PowerStatus status);
 
-    public string Triage()
+    public string Triage(HttpClient? github=null,DateTimeOffset? at=null)
     {
+        var now=at ?? DateTimeOffset.UtcNow;
         var entries = new QueueStore(state).Read();
-        var text = new List<string> { $"Poe triage {DateTimeOffset.UtcNow:u}", Paused ? "Jobs paused" : "Jobs enabled" };
+        var text = new List<string> { $"Poe triage {now:u}", Paused ? "Jobs paused" : "Jobs enabled",
+            DailyTriage.Health(Previous(),File.Exists(Path.Combine(state,"health.json"))),DailyTriage.RecentRuns(new RunStore(state),now) };
         foreach (string provider in new[]{"codex","claude"})
             if (ProviderStop.Blocked(state,provider) is string why) text.Add(provider+" subscription: "+why);
         var groups=entries.Values.Where(e=>e.PublishIntent!=null || e.State is "failed" or "awaiting_human" or "held" or "awaiting_plan")
@@ -240,6 +242,16 @@ public sealed class OperatorReports(string state)
                     $"{entry.State} {entry.Spec} {entry.Pr?.Url}".TrimEnd());
         }
         if (groups.Length==0) text.Add("No queue entries need attention");
+        var withdrawn=entries.Values.Where(e=>e.State=="withdrawn").OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Spec,StringComparer.Ordinal);
+        text.Add("Withdrawn");
+        text.AddRange(withdrawn.Select(e=>$"{e.Owner}/{e.Repo} {e.Spec} {e.Pr?.Url ?? "(no PR)"}").DefaultIfEmpty("None"));
+        text.Add("Default-branch CI");
+        text.AddRange(DailyTriage.Ci(state,github));
+        text.Add("Stale branches");
+        text.AddRange(entries.Values.Where(e=>e.State is not ("done" or "closed") && e.Branch!=null &&
+            QueueStore.IsPoeBranch(e.Branch) && e.Updated<=now.AddDays(-7))
+            .OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Branch,StringComparer.Ordinal)
+            .Select(e=>$"{e.Owner}/{e.Repo} {e.Branch} updated {e.Updated:u} ({e.State})").DefaultIfEmpty("None"));
         RunStore.Atomic(Path.Combine(state, "triage.txt"), string.Join(Environment.NewLine, text) + Environment.NewLine);
         return string.Join("\n", text);
     }

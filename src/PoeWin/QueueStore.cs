@@ -86,7 +86,7 @@ public sealed class QueueStore(string directory)
 
     static bool Name(string? s) => s != null && Regex.IsMatch(s, @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}\z");
     static bool Spec(string? s) => s != null && Regex.IsMatch(s, @"\Aspecs/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md\z");
-    static bool Branch(string? s) => s != null && Regex.IsMatch(s, @"\Apoe/[A-Za-z0-9][A-Za-z0-9_-]{0,100}\z");
+    internal static bool IsPoeBranch(string? s) => s != null && Regex.IsMatch(s, @"\Apoe/[A-Za-z0-9][A-Za-z0-9_-]{0,100}\z");
     static bool BuildId(string? s) => s != null && Regex.IsMatch(s, @"\Abuild-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z");
 
     static bool Valid(QueueEntry e)
@@ -107,7 +107,7 @@ public sealed class QueueStore(string directory)
         if (e.State == "held" && e.PrevState is not ("ready" or "revise" or "review" or "awaiting_human" or "awaiting_plan")) return false;
         if (e.State=="withdrawn" && e.PrevState is not (null or "ready" or "review" or "revise" or "awaiting_human" or "awaiting_plan")) return false;
         if (e.State is not ("building" or "held" or "withdrawn") && e.PrevState != null) return false;
-        if (e.PublishIntent is {} intent && (intent.RunId != e.RunId || !Branch(intent.Branch) ||
+        if (e.PublishIntent is {} intent && (intent.RunId != e.RunId || !IsPoeBranch(intent.Branch) ||
             intent.Branch != e.Branch || !IsSha(intent.Head))) return false;
         if (e.Supersedes is {} olds && (olds.Length is 0 or > 16 || olds.Any(old => old.Number < 1 || (e.Pr != null && old.Number == e.Pr.Number) ||
             !string.Equals(old.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{old.Number}", StringComparison.OrdinalIgnoreCase)))) return false;
@@ -115,7 +115,7 @@ public sealed class QueueStore(string directory)
         if (e.ReviewFailures < 0 || e.PlanFailures < 0 || e.PlanRevisions < 0) return false;
         if (e.Pr is {} pr && (pr.Number < 1 || !IsSha(e.PublishedHead) || !BuildId(e.PublishedRun) ||
             !string.Equals(pr.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr.Number}", StringComparison.OrdinalIgnoreCase))) return false;
-        if (e.State is "review" or "revise" or "awaiting_human" or "done" or "closed") return e.Pr != null && Branch(e.Branch);
+        if (e.State is "review" or "revise" or "awaiting_human" or "done" or "closed") return e.Pr != null && IsPoeBranch(e.Branch);
         return true;
     }
 
@@ -186,7 +186,7 @@ public sealed class QueueStore(string directory)
             case ["recover", var run] when Active(e, run) && e.PublishIntent == null:
                 return Idle(e, e.PrevState!);
             case ["tested", var run, var branch, var head] when Active(e, run):
-                Require(Branch(branch) && IsSha(head), "Invalid tested branch or head");
+                Require(IsPoeBranch(branch) && IsSha(head), "Invalid tested branch or head");
                 var pending = new PublishIntent(branch, head, run);
                 Require(e.PublishIntent == null || e.PublishIntent == pending, "A different publication needs reconciliation");
                 return e with { PublishIntent = pending, Branch = branch };

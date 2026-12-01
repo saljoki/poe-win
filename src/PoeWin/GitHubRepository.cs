@@ -34,9 +34,11 @@ public sealed class GitHubRepository : IRepository
         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(clear); }
     }
 
-    public static HttpClient Client(string token)
+    public static HttpClient Client(string token) => Client(token,new HttpClientHandler { AllowAutoRedirect=false });
+
+    internal static HttpClient Client(string token,HttpMessageHandler transport)
     {
-        var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false }) { Timeout=TimeSpan.FromMinutes(2) };
+        var http = new HttpClient(transport) { Timeout=TimeSpan.FromMinutes(2) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",token);
         http.DefaultRequestHeaders.UserAgent.ParseAdd("PoeWin/1");
         http.DefaultRequestHeaders.Add("X-GitHub-Api-Version","2022-11-28");
@@ -79,6 +81,31 @@ public sealed class GitHubRepository : IRepository
         var result = Get("");
         if (!string.Equals(Text(result,"full_name"),target.Repository,StringComparison.OrdinalIgnoreCase))
             throw new RepositoryUnavailable("Unexpected repository identity");
+    }
+
+    internal string LatestWorkflow()
+    {
+        var repo=Get("");
+        if(!string.Equals(Text(repo,"full_name"),target.Repository,StringComparison.OrdinalIgnoreCase))
+            throw new RepositoryUnavailable("Unexpected repository identity");
+        string branch=Text(repo,"default_branch");
+        // The server supplies a branch name, never a URL. Encode the entire
+        // query parameter, including slashes and characters such as & or #.
+        if(!Regex.IsMatch(branch,@"\A[^\p{C}\s]{1,255}\z")) throw new InvalidDataException("Invalid default branch");
+        var runs=Get("actions/runs?per_page=1&branch="+Uri.EscapeDataString(branch)).GetProperty("workflow_runs");
+        if(runs.GetArrayLength()==0) return "none";
+        var run=runs[0];
+        string? conclusion=run.GetProperty("conclusion").GetString();
+        return conclusion switch
+        {
+            "failure" or "cancelled" or "timed_out" or "startup_failure" =>
+                run.GetProperty("id").TryGetInt64(out long id) && id>0 ?
+                $"RED {conclusion} https://github.com/{target.Repository}/actions/runs/{id}" :
+                throw new InvalidDataException("Invalid workflow run ID"),
+            "success" or "neutral" or "skipped" or "action_required" or "stale" => conclusion,
+            null => "pending",
+            _ => "unknown"
+        };
     }
 
     public Snapshot Snapshot(string revision)
