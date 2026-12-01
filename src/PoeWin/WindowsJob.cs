@@ -85,7 +85,8 @@ internal sealed class WindowsJob : IDisposable
         var attributes = Marshal.AllocHGlobal(size);
         var jobPointer = Marshal.AllocHGlobal(IntPtr.Size);
         IntPtr environment = workerEnvironment == null ? IntPtr.Zero : Marshal.StringToHGlobalUni(workerEnvironment);
-        IntPtr sid = IntPtr.Zero;
+        IntPtr sid = IntPtr.Zero, capSid = IntPtr.Zero;
+        SecurityIdentifier? registryRead = null;
         bool initialized = false;
         try
         {
@@ -102,6 +103,7 @@ internal sealed class WindowsJob : IDisposable
                 Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20002, (IntPtr)(&writer),
                     (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Allow only the diagnostic pipe handle");
             WorkerPackageToken.SecurityCapabilities caps = default;
+            WorkerPackageToken.Group capability = default;
             uint optOut = 1; // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
             if (package != null)
             {
@@ -110,7 +112,15 @@ internal sealed class WindowsJob : IDisposable
                 package.GetBinaryForm(binary, 0);
                 sid = Marshal.AllocHGlobal(binary.Length);
                 Marshal.Copy(binary, 0, sid, binary.Length);
-                caps.AppContainerSid = sid; // No capabilities, including no network capabilities.
+                caps.AppContainerSid = sid;
+                registryRead = WorkerRegistryCapability.Resolve();
+                byte[] capBytes = new byte[registryRead.BinaryLength];
+                registryRead.GetBinaryForm(capBytes, 0);
+                capSid = Marshal.AllocHGlobal(capBytes.Length);
+                Marshal.Copy(capBytes, 0, capSid, capBytes.Length);
+                capability = new WorkerPackageToken.Group { Sid=capSid, Attributes=4 };
+                caps.CapabilityCount = 1;
+                caps.Capabilities = (IntPtr)(&capability);
                 Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20009, (IntPtr)(&caps),
                     (IntPtr)sizeof(WorkerPackageToken.SecurityCapabilities), IntPtr.Zero, IntPtr.Zero), "Apply worker package identity");
                 Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x2000F, (IntPtr)(&optOut),
@@ -141,9 +151,9 @@ internal sealed class WindowsJob : IDisposable
             using var thread = new SafeFileHandle(info.Thread, true);
             if (token != null)
             {
-                if (!OperatingSystem.IsWindows() || worker == null || package == null)
+                if (!OperatingSystem.IsWindows() || worker == null || package == null || registryRead == null)
                     throw new InvalidDataException("Missing worker isolation identity");
-                WorkerPackageToken.Verify(process, job, worker, package);
+                WorkerPackageToken.Verify(process, job, worker, package, registryRead);
                 if (ResumeThread(thread) != 1) throw new InvalidOperationException("Could not resume the verified worker");
             }
             GC.KeepAlive(output);
@@ -155,6 +165,7 @@ internal sealed class WindowsJob : IDisposable
             Marshal.FreeHGlobal(attributes);
             Marshal.FreeHGlobal(jobPointer);
             Marshal.FreeHGlobal(sid);
+            Marshal.FreeHGlobal(capSid);
             Marshal.FreeHGlobal(environment);
         }
     }
