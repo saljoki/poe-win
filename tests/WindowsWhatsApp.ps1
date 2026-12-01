@@ -6,7 +6,7 @@ $repo=Split-Path $PSScriptRoot
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 if ((Get-LocalUser -Name PoeWinChat -ErrorAction SilentlyContinue) -or
     (Get-ScheduledTask -TaskName PoeWin-WhatsApp -ErrorAction SilentlyContinue)) { throw 'Use a disposable machine with no existing chat account or task.' }
-& "$repo\install\Install.ps1" -Payload $Payload
+& "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 $user=$null
 try {
     $password=ConvertTo-SecureString (([guid]::NewGuid().ToString('N'))+'aA1!') -AsPlainText -Force
