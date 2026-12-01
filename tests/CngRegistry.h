@@ -44,6 +44,7 @@ DWORD Operation(const wstring& op) {
     if(op==L"create"){
         Key created;DWORD disposition=0;return RegCreateKeyExW(base.h,blocked,0,nullptr,0,KEY_READ,nullptr,&created.h,&disposition);
     }
+    if(op==L"child-owner"){Key child;return RegOpenKeyExW(base.h,childName,REG_OPTION_OPEN_LINK,WRITE_OWNER,&child.h);}
     if(op==L"child-set"){
         Key child;LONG err=RegOpenKeyExW(base.h,childName,REG_OPTION_OPEN_LINK,KEY_SET_VALUE,&child.h);
         return err?err:Write(child.h,blocked);
@@ -61,7 +62,7 @@ struct Guard {
     // Never persist a raw HKEY or a system registry path. These retained handles
     // permit recovery even if the tested ACL prevents later API discovery.
     Key root,child;Bytes rootBefore,childBefore;bool rootApplied=false,childApplied=false;
-    bool readOnlyDiscovery=false;
+    FILE* report{};
     static HKEY OpenFresh(HANDLE process) {
         Handle subject;Check(OpenProcessToken(process,TOKEN_QUERY|TOKEN_DUPLICATE,&subject.h),"open-registry-package-token");
         Check(ImpersonateLoggedOnUser(subject.h),"impersonate-registry-package");
@@ -115,6 +116,11 @@ struct Guard {
         Status(RegOpenKeyExW(root.h,childName,REG_OPTION_OPEN_LINK,KEY_READ|WRITE_DAC,&child.h),"open-owned-registry-child");
         Status(CheckValue(child.h),"private-child-ownership-canary");Children(child.h,false);
         rootBefore=Snapshot(root.h);childBefore=Snapshot(child.h);
+        PSID rootOwner=nullptr,childOwner=nullptr;BOOL def=FALSE;
+        Check(GetSecurityDescriptorOwner(rootBefore.data(),&rootOwner,&def)&&rootOwner&&GetSecurityDescriptorOwner(childBefore.data(),&childOwner,&def)&&childOwner,"private-key-owner");
+        auto ownerKind=[&](PSID sid){return EqualSid(sid,worker)?"worker":EqualSid(sid,package)?"package":
+            IsWellKnownSid(sid,WinLocalSystemSid)?"system":IsWellKnownSid(sid,WinBuiltinAdministratorsSid)?"administrators":"other";};
+        fprintf(report,"private-owners root=%s child=%s\n",ownerKind(rootOwner),ownerKind(childOwner));fflush(report);
         Deny(child.h,childBefore,worker,package);childApplied=true;
         Deny(root.h,rootBefore,worker,package);rootApplied=true;
     }

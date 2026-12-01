@@ -622,7 +622,7 @@ int Matrix() {
         fprintf(report.get(),"ordinary-nested pid=%lu code=%lu\n",controlPid,controlCode);fflush(report.get());
         RegistryReadCapability registry;
         PSID cap=registry.Derive();
-        PrivateRegistry::Guard guard;
+        PrivateRegistry::Guard guard;guard.report=report.get();
         auto test=[&](const char* label,const wchar_t* operation,HANDLE owner,Desktop& station,DWORD wanted,PrivateRegistry::Guard* policy=nullptr,bool restore=false){
             DWORD pid=0,attest=0;
             DWORD result=Probe(owner,package.p,true,operation,root,work,station.name.c_str(),safeChild.data(),pid,attest,true,nullptr,false,cap,policy,restore);
@@ -639,7 +639,7 @@ int Matrix() {
         test("persistent-second-logon",L"reg-read",other.h,second,0);
         test("lock",L"cng",primary.h,desktop,0,&guard);
         test("read-locked",L"reg-read",other.h,second,0);
-        for(const auto* operation:{L"set-root",L"create",L"child-set",L"dacl",L"child-dacl",L"owner",L"root-delete",L"child-delete"}){
+        for(const auto* operation:{L"set-root",L"create",L"child-set",L"dacl",L"child-dacl",L"owner",L"child-owner",L"root-delete",L"child-delete"}){
             wstring op=operation;std::string label(op.begin(),op.end());op=L"reg-"+op;
             test(label.c_str(),op.c_str(),other.h,second,ERROR_ACCESS_DENIED);
         }
