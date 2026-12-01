@@ -115,7 +115,14 @@ public sealed class NativeJobs(string home,string password,Target target) : IOve
         foreach (string key in new[]{"DOTNET_CLI_HOME","DOTNET_BUNDLE_EXTRACT_BASE_DIR","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES","npm_config_cache","TEMP","TMP"})
             start.Environment[key]=Directory.CreateDirectory(Path.Combine(scratch,key)).FullName;
         start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"]="1";
-        using var proc=Process.Start(start) ?? throw new IOException("Could not start "+phase);
+        Process? started;
+        try { started=Process.Start(start); }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            int phaseCode=phase=="setup" ? 0x48010000 : 0x48020000;
+            return (phaseCode | (ex.NativeErrorCode & 0xffff), "", $"Windows could not start {phase} (error {ex.NativeErrorCode}).");
+        }
+        using var proc=started ?? throw new IOException("Could not start "+phase);
         var stdout=SubscriptionCli.ReadTail(proc.StandardOutput,CancellationToken.None);
         var stderr=SubscriptionCli.ReadTail(proc.StandardError,CancellationToken.None);
         proc.WaitForExit();

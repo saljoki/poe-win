@@ -150,7 +150,11 @@ static class Program
                 catch (Exception io) when (io is IOException or UnauthorizedAccessException) { }
             }
             if (args.FirstOrDefault() is "fixture" or "fixture-child" or "test-worker")
-                return 0x47000000 | (ex.GetBaseException().HResult & 0xffff);
+            {
+                var cause=ex.GetBaseException();
+                int code=cause is System.ComponentModel.Win32Exception native ? native.NativeErrorCode : cause.HResult;
+                return 0x47000000 | (code & 0xffff);
+            }
             Console.Error.WriteLine(ex.Message); return 1;
         }
     }
