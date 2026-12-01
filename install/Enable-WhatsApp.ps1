@@ -48,11 +48,15 @@ try {
     $enc=[Text.UTF8Encoding]::new($false)
     $mcp=@{mcpServers=@{whatsapp=@{command=$NodeExe;args=@("$dir\whatsapp-channel.mjs")}}}
     [IO.File]::WriteAllText("$dir\mcp.json",($mcp|ConvertTo-Json -Depth 6),$enc)
-    [IO.File]::Delete("$dir\status.json")
-    [IO.File]::WriteAllText("$dir\status.json",'{}',$enc)
-    $acl=Get-Acl -LiteralPath "$dir\status.json"
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Write','Allow'))
-    Set-Acl -LiteralPath "$dir\status.json" -AclObject $acl
+    foreach ($name in @('status.json','restart.status')) {
+        $path=Join-Path $dir $name
+        [IO.File]::Delete($path)
+        if ($name -ceq 'status.json') { [IO.File]::WriteAllText($path,'{}',$enc) }
+        else { [IO.File]::WriteAllBytes($path,[byte[]]@(0)) }
+        $acl=Get-Acl -LiteralPath $path
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Write','Allow'))
+        Set-Acl -LiteralPath $path -AclObject $acl
+    }
     Add-Type -AssemblyName System.Security
     $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($AgentKey)
     try {
@@ -67,7 +71,7 @@ try {
     # console in the scheduled logon session; it has no repository tools.
     [IO.File]::WriteAllText("$dir\claude.path",$ClaudeExe,$enc)
     $action=New-ScheduledTaskAction -Execute "$dir\PoeWin.exe" -Argument whatsapp-chat -WorkingDirectory $dir
-    $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 2)
+    $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
     Register-ScheduledTask -TaskName PoeWin-WhatsApp -Action $action -User $Chat.UserName -Password $Chat.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -Description $tag -Force | Out-Null
     Start-ScheduledTask -TaskName PoeWin-WhatsApp
 } finally {
