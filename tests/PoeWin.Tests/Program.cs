@@ -47,6 +47,7 @@ try
     WorkerProfileChecks.Run(dir, Check);
     if (OperatingSystem.IsWindows())
     {
+        DiagnosticPipeChecks.Run(Check);
         var abandoned = new TestOutput();
         var unpassed = abandoned.Writer;
         abandoned.Dispose();
