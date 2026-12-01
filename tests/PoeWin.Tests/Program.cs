@@ -21,6 +21,7 @@ if (OvernightChecks.CliStub(args)) return;
 var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
+    RunLogChecks.Run();
     var store = new RunStore(dir);
     using (store.Lock())
     {

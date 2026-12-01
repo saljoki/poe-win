@@ -114,6 +114,7 @@ static class Program
         bool ok = false;
         try
         {
+            run = store.Checkpoint(run, RunPhase.Fixture);
             using var job = WindowsJob.Launch(password, Environment.ProcessPath!, WorkerDirectory(), run.Id, seconds);
             var elapsed = Stopwatch.StartNew();
             while (!job.Exited(150))

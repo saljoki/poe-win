@@ -13,6 +13,10 @@ The published payload is self-contained, so the box needs no separate ASP.NET Co
 
 Open the HTTPS address printed by the installer and select the client certificate. The console exports the current run, queue and recent ledger summaries. It can set or clear its own pause, cancel the displayed run, and approve a displayed plan or request changes to it with a note. A plan decision names a plan digest that Poe exported to the operator, so it can only approve plan text the operator was sent. Poe refuses plans that contain hidden, bidi or control characters. The operator has no read access to the publisher credential or raw state. A dashboard resume leaves an administrator pause in effect. Stop the console task to rotate certificates, then rerun the installer with the replacement pins. On an ACL change, stop the task and archive its existing control markers before reconfiguration.
 
+### Inspect a run
+
+Select a run ID in **Runs** to open its coordinator log. Each entry shows when the coordinator entered a phase, so you can see whether an interrupted build reached testing or publication. The protected journal carries these events across a restart. The console snapshot includes up to 16 timestamped events for each of the 50 most recent completed runs. An older run can have an empty log. Each message comes from a fixed list of coordinator events. Repository files, agent transcripts and test output stay out of the drawer.
+
 ## Interactive SSH
 
 The optional second listener requires the Windows OpenSSH Server capability and an ordinary local operator account. Give it an option-free ed25519 public key. The script uses a dedicated config, host key, task, Tailscale address and firewall rule. It validates the effective public-key-only configuration before registering the listener. Existing Windows SSH configuration is independent.

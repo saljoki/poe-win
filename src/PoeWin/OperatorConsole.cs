@@ -201,6 +201,8 @@ public static class OperatorConsole
       <h2>Health</h2><div id="strip" class="strip"></div></section>
     <section id="pipeline"><h2>Pipeline</h2><div id="board" class="board"></div></section>
     <section id="runs"><h2>Recent runs</h2><div class="scroll"><table><thead><tr><th>Run</th><th>Status</th><th>Summary</th><th>Diff</th><th>PR</th></tr></thead><tbody id="runrows"></tbody></table></div></section>
+    <dialog id="runlog" aria-labelledby="runname"><form method="dialog"><button autofocus>Close</button></form>
+      <h2 id="runname"></h2><h3>Coordinator log</h3><ol id="runevents"></ol></dialog>
     <section id="scorecard"><h2>Last 14 days</h2><div id="bars" class="bars"></div><p id="totals" class="muted"></p></section>
     <section id="health"><h2>Health details</h2><dl id="healthlist"></dl></section>
     </main><script src="/console.js" defer></script></html>
@@ -218,6 +220,8 @@ public static class OperatorConsole
     .col,.card,section.plan{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px}.card{background:var(--bg);margin-top:6px;font-size:13px}
     pre{white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;max-height:50vh;overflow:auto}
     .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top}
+    #runlog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;max-width:min(90vw,42rem)}
+    #runlog::backdrop{background:rgb(0 0 0 / 65%)}#runlog form{float:right}#runevents li{margin:.5rem 0}
     .bars{display:flex;align-items:flex-end;gap:4px;height:120px;border-bottom:1px solid var(--line)}.bar{flex:1;display:flex;flex-direction:column-reverse;height:100%}
     li,.card,td,dd,h3{overflow-wrap:anywhere}.stale{color:var(--coral);font-weight:600}
     @media (max-width:560px){dl{grid-template-columns:1fr}dt{margin-top:6px}}
@@ -238,9 +242,22 @@ public static class OperatorConsole
       const col=make('div',null,'col');col.append(make('h3',LABELS[state]+' ('+items.length+')'+(['done','closed','withdrawn'].includes(state)?' · last 7 days':'')));
       for(const x of items){const c=make('div',null,'card');c.append(make('div',(x.repo?x.repo+' · ':'')+x.spec),make('div','attempts '+x.attempts+(x.verdict?' · '+x.verdict:''),'muted'),link(x.pr));col.append(c);}
       return col;}));}
+    function runButton(x){
+      const cell=make('td'),button=make('button',x.id);button.type='button';button.setAttribute('aria-haspopup','dialog');
+      button.onclick=()=>{
+        el('runname').textContent=x.id;
+        const events=Array.isArray(x.events)?x.events:[];
+        el('runevents').replaceChildren(...(events.length?events.map(e=>{
+          const line=make('li'),time=make('time',new Date(e.at).toLocaleString());time.dateTime=e.at;
+          line.append(time,document.createTextNode(' — '+e.message));return line;
+        }):[make('li','No coordinator events were recorded for this run.')]));
+        el('runlog').showModal();
+      };
+      cell.append(button);return cell;
+    }
     function runs(r){el('runrows').replaceChildren(...r.map(x=>{const tr=make('tr');
       const d=x.diff&&Number.isFinite(x.diff.insertions)&&Number.isFinite(x.diff.deletions)?('+'+x.diff.insertions+' −'+x.diff.deletions):'';
-      tr.append(make('td',x.id),make('td',x.status+(x.verdict?' · '+x.verdict:''),x.status==='ok'?'ok':x.status==='fail'?'bad':''),make('td',x.summary),make('td',d));
+      tr.append(runButton(x),make('td',x.status+(x.verdict?' · '+x.verdict:''),x.status==='ok'?'ok':x.status==='fail'?'bad':''),make('td',x.summary),make('td',d));
       const td=make('td');td.append(link(x.pr));tr.append(td);return tr;}));}
     function scorecard(n){const max=Math.max(1,...n.map(x=>x.builds_ok+x.builds_fail));
       el('bars').replaceChildren(...n.map(x=>{const b=make('div',null,'bar');b.setAttribute('aria-label',x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed');b.title=x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed, '+x.reviews+' reviews';
