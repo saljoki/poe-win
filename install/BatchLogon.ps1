@@ -16,14 +16,31 @@ function Remove-PoeOwnedBatchRight([string]$State,[string]$SidValue,[byte[]]$Byt
     if (Test-PoeDirectRight $Bytes 'SeBatchLogonRight') { Set-PoeDirectBatchRight $Bytes $false }
     [IO.File]::Delete($marker)
 }
-function Remove-PoeBatchGrant([string]$State,[Security.Principal.SecurityIdentifier]$Sid) {
+function Remove-PoeBatchGrant([string]$State,[string]$SidValue) {
     Initialize-PoeBatchPolicy
-    Remove-PoeOwnedBatchRight $State $Sid.Value (Get-PoeSidBytes $Sid)
+    Remove-PoeOwnedBatchRight $State $SidValue (Get-PoeSidBytes ([Security.Principal.SecurityIdentifier]$SidValue))
 }
-function Remove-PoeBatchGrants([string]$State) {
-    foreach ($file in [IO.Directory]::EnumerateFiles($State,'batch-owned-*')) {
+function Get-PoeBatchTaskSids([string]$State) {
+    $tag=[IO.File]::ReadAllText((Join-Path $State 'task-owner'))
+    if ($tag -cnotmatch '\APoeWin:[0-9a-f-]{36}\z') { throw 'Invalid task ownership record.' }
+    $names=@('PoeWin-Author','PoeWin-Reviewer','PoeWin-WhatsApp','PoeWin-Live','PoeWin-Console')
+    foreach ($task in @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop)) {
+        if ($task.TaskName -notin $names -or $task.Description -cne $tag) { continue }
+        $account=$task.Principal.UserId
+        if ($account -match '\AS-1-[0-9-]+\z') { $account }
+        else { ([Security.Principal.NTAccount]$account).Translate([Security.Principal.SecurityIdentifier]).Value }
+    }
+}
+function Remove-PoeBatchGrants([string]$State,[switch]$UnusedOnly) {
+    # All enrollment and uninstall paths hold supervisor.lock. A grant issued by
+    # another, still-running enrollment therefore cannot appear as unused here.
+    $files=@([IO.Directory]::EnumerateFiles($State,'batch-owned-*'))
+    if (-not $files.Count) { return }
+    $keep=if ($UnusedOnly) { @(Get-PoeBatchTaskSids $State) }
+    foreach ($file in $files) {
         if ([IO.Path]::GetFileName($file) -cnotmatch '\Abatch-owned-(S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+)\z') { throw 'Invalid installer-owned batch logon record.' }
-        Remove-PoeBatchGrant $State ([Security.Principal.SecurityIdentifier]$Matches[1])
+        $sid=$Matches[1]
+        if ($sid -notin @($keep)) { Remove-PoeBatchGrant $State $sid }
     }
 }
 function Enable-PoeBatchLogon([string]$State,[Security.Principal.SecurityIdentifier]$Sid,[PSCredential]$Credential) {

@@ -25,7 +25,6 @@ try {
             Unregister-ScheduledTask -TaskName PoeWin-WhatsApp -TaskPath '\' -Confirm:$false
         }
         if ([IO.File]::Exists("$dir\key.dpapi")) { [IO.File]::Delete("$dir\key.dpapi") }
-        if ([IO.File]::Exists("$state\chat.sid")) { Remove-PoeBatchGrant $state ([Security.Principal.SecurityIdentifier][IO.File]::ReadAllText("$state\chat.sid")) }
         [IO.File]::Delete("$state\chat.sid")
         return
     }
@@ -71,4 +70,6 @@ try {
     $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 2)
     Register-ScheduledTask -TaskName PoeWin-WhatsApp -Action $action -User $Chat.UserName -Password $Chat.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -Description $tag -Force | Out-Null
     Start-ScheduledTask -TaskName PoeWin-WhatsApp
-} finally { $guard.Dispose() }
+} finally {
+    try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }
+}

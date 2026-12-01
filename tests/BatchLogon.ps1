@@ -48,5 +48,26 @@ try {
     Run-Probe @(1385) 'governing Group Policy'
     Remove-PoeOwnedBatchRight $dir $sid $bytes
     if (-not $rights.Contains('SeBatchLogonRight') -or (Test-Path $marker)) { throw 'Removed independently granted direct right' }
+    $rights.Clear()
+    & {
+        $tasks=@()
+        function Get-PoeBatchTaskSids([string]$State) { $tasks }
+        function Remove-PoeBatchGrant([string]$State,[string]$SidValue) { Remove-PoeOwnedBatchRight $State $SidValue $bytes }
+        try { Run-Probe @(1385,0) ''; throw 'fixture rejects reviewer password after author grant' }
+        catch { if ($_.Exception.Message -notlike 'fixture rejects*') { throw } }
+        finally { Remove-PoeBatchGrants $dir -UnusedOnly }
+        if ($rights.Count -or (Test-Path $marker)) { throw 'Late enrollment failure left an unregistered grant' }
+        # Simulate power loss after grant, before chat.sid, then a later disable/retry.
+        Run-Probe @(1385,0) ''
+        Remove-PoeBatchGrants $dir -UnusedOnly
+        if ($rights.Count -or (Test-Path $marker)) { throw 'Interrupted chat enrollment survived disable/retry' }
+        Run-Probe @(1385,0) ''
+        $tasks=@($sid)
+        Remove-PoeBatchGrants $dir -UnusedOnly
+        if (-not $rights.Contains('SeBatchLogonRight') -or -not (Test-Path $marker)) { throw 'Removed grant used by a registered task' }
+        $tasks=@()
+        Remove-PoeBatchGrants $dir -UnusedOnly
+    }
+    Write-Output 'PASS failed and interrupted enrollments release unused grants and preserve registered task SIDs'
     Write-Output 'PASS per-SID batch preflight, inherited rights, explicit/effective deny, rollback, durable ownership and uninstall'
 } finally { [IO.Directory]::Delete($dir,$true) }
