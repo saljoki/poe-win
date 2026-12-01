@@ -1,6 +1,6 @@
 # Spec: multiple target repos and an interactive live lane
 
-Status: ready for a builder. Owner: Ata. Architect/reviewer: Claude. Builder: Codex.
+Status: ready for a builder. Owner: Ata. Architect: Claude. PR reviewer: Gemini 4 Neon. Builder: Codex.
 Contract: `docs/spec.md` still wins. If this spec and the code disagree, this spec wins for the parts it covers. If something is ambiguous, pick the simplest reading and list it in the PR description.
 
 This is item 8 of the Linux-parity plan. Build it as **two PRs**: Part A first, then Part B on top of it. Each must keep every existing portable test green and add its own.
@@ -108,4 +108,4 @@ Goal (Linux §9): Ata can start and steer Claude Code sessions on the box from t
 ## Acceptance
 - Every existing test passes, the new portable tests pass, and the PowerShell scripts parse.
 - Each PR description lists the checks that actually ran, and the Windows-only parts that did not.
-- Claude reviews each PR, with an independent Fable review and a security review for Part B, because it adds a new account and a long-running process.
+- Gemini 4 Neon reviews the Part A and Part B PRs. Part B also requires an independent Fable review and a security review because it adds a new account and a long-running process.
