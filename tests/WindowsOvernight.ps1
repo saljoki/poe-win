@@ -9,13 +9,13 @@ $state=Join-Path $root state
 if (Test-Path "$state\queue.json") { throw 'Requires disposable fixture machine with no prior workflow queue.' }
 $fixtureUsers=@('PoeWinTestAuthor','PoeWinTestReview')
 foreach ($name in $fixtureUsers) { if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { throw "Fixture user exists: $name" } }
-& "$repo\install\Install.ps1" -Payload $Payload
+& "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 $users=@();$credentials=@();$taskCreated=$false
 try {
-    # The native drill supplies a fake publisher key. Its daily CI report must
-    # stay offline even if a calendar trigger falls inside this fixture.
-    Disable-ScheduledTask -TaskPath '\' -TaskName PoeWin-Triage | Out-Null
-    Stop-ScheduledTask -TaskPath '\' -TaskName PoeWin-Triage
+    # Assert the fixture is offline before distributing its fake publisher key.
+    if (@((Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Triage).Triggers | Where-Object {$_}).Count) {
+        throw 'Unexpected daily triage trigger during an on-demand fixture.'
+    }
     foreach ($name in $fixtureUsers) {
         $pass=ConvertTo-SecureString (([guid]::NewGuid().ToString('N'))+'aA1!') -AsPlainText -Force
         $users+=New-LocalUser -Name $name -Password $pass
@@ -25,6 +25,15 @@ try {
     [IO.Directory]::CreateDirectory($stub)|Out-Null
     Get-ChildItem -LiteralPath $StubPayload -File|Copy-Item -Destination $stub
     $exe=Join-Path $stub 'PoeWin.Tests.exe'
+    # The test publishes and owns this executable. Model the operator's explicit
+    # read/execute grant on an installed test tool and its dependencies.
+    . (Join-Path $repo 'install/WorkerPackage.ps1')
+    $registration=Get-Content -LiteralPath "$state\worker-package.json" -Raw | ConvertFrom-Json
+    $package=[Security.Principal.SecurityIdentifier]$registration.PackageSid
+    Grant-PoeWorkerRead $stub $package Traverse
+    foreach ($inputFile in Get-ChildItem -LiteralPath $stub -File) {
+        Grant-PoeWorkerRead $inputFile.FullName $package ReadAndExecute
+    }
     $target=@{Repository='sample/demo';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test');SetupExe=$exe;SetupArgs=@('--native-setup')}
     [IO.File]::WriteAllText("$state\drill-target.json",($target|ConvertTo-Json))
     $target.Repository='sample/second'
@@ -51,7 +60,7 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
         if ($watch.Elapsed.TotalMinutes -gt 5) { throw 'Offline native integration timed out' }
     } while ($running -eq 'Running' -or $info.LastRunTime.Year -lt 2000)
     if ($info.LastTaskResult -ne 0) { throw "Offline native integration exited $($info.LastTaskResult)" }
-    Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories and independent verdicts'
+    Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories, draft and review replay, and independent verdicts'
 } finally {
     if ($taskCreated) {
         Stop-ScheduledTask 'PoeWin-OvernightDrill' -ErrorAction SilentlyContinue
