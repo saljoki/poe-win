@@ -35,6 +35,32 @@ try {
     $target.Repository='sample/second'
     [IO.File]::WriteAllText("$state\drill-second.json",($target|ConvertTo-Json))
     & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json","$state\drill-second.json" -Author $credentials[0] -Reviewer $credentials[1] -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
+    # Attempt to replace every enrollment input. The second account fails its
+    # real Windows password logon before a new generation or task is published.
+    function Get-EnrollmentEvidence {
+        foreach ($path in @("$state\overnight.json","$state\publisher.dpapi","$root\agent-Author\role.json","$root\agent-Reviewer\role.json") +
+                @(Get-ChildItem -LiteralPath "$state\targets" -File | Sort-Object Name | ForEach-Object { $_.FullName })) {
+            (Get-FileHash -LiteralPath $path).Hash
+        }
+        foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')) {
+            Export-ScheduledTask -TaskPath '\' -TaskName $name
+        }
+    }
+    $before = @(Get-EnrollmentEvidence) -join [Environment]::NewLine
+    $target.Repository = 'sample/replacement'
+    [IO.File]::WriteAllText("$state\drill-replacement.json",($target | ConvertTo-Json))
+    $wrong = [PSCredential]::new($credentials[1].UserName,(ConvertTo-SecureString ([guid]::NewGuid().ToString('N')) -AsPlainText -Force))
+    $refused = $false
+    try {
+        & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-replacement.json" -MaxUnitsPerRun 9 -Author $credentials[0] -Reviewer $wrong -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'different-offline-canary' -AsPlainText -Force)
+    } catch {
+        if ($_.Exception.Message -notmatch 'Batch logon preflight failed.*Win32 1326') { throw }
+        $refused = $true
+    }
+    if (-not $refused -or (Test-Path -LiteralPath "$state\overnight-roles-pending") -or $before -cne (@(Get-EnrollmentEvidence) -join [Environment]::NewLine)) {
+        throw 'Failed reenrollment changed an active target, budget, publisher credential, role or scheduled task.'
+    }
+    Write-Output 'PASS bad reviewer password preserves the previous enrollment and registered tasks'
     $script=@'
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security

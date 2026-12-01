@@ -64,37 +64,49 @@ try {
     foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')) { Assert-PoeTask $name $tag }
     . (Join-Path $PSScriptRoot OvernightTargets.ps1)
     $units = if ($PSBoundParameters.ContainsKey('MaxUnitsPerRun')) { $MaxUnitsPerRun } else { $null }
-    Set-PoeTargets $state $app $TargetFile $units
-    Enable-PoeBatchLogon $state $authorSid $Author
-    Enable-PoeBatchLogon $state $reviewerSid $Reviewer
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 13)
-    foreach ($entry in @(@('Author',$Author,$authorSid,$CodexExe),@('Reviewer',$Reviewer,$reviewerSid,$ClaudeExe))) {
-        $role,$credential,$sid,$exe = $entry
-        $path = (Resolve-Path -LiteralPath $exe).ProviderPath
-        if ([IO.Path]::GetExtension($path) -ne '.exe') { throw 'Use the installed native CLI .exe.' }
-        Set-ReaderDirectory "agent-$role" $sid
-        [IO.File]::WriteAllText("$root\agent-$role\role.json", (@{Sid=$sid.Value;Executable=$path} | ConvertTo-Json -Compress))
-        $action = New-ScheduledTaskAction -Execute "$app\PoeWin.exe" -Argument "agent $role" -WorkingDirectory "$root\agent-$role"
-        Register-ScheduledTask -TaskName "PoeWin-$role" -Action $action -User $credential.UserName -Password $credential.GetNetworkCredential().Password -RunLevel Limited -Description $tag -Settings $settings -Force | Out-Null
+    function Get-AgentExecutable([string]$Value) {
+        $file = Get-Item -LiteralPath $Value -Force
+        if ($file.PSProvider.Name -ne 'FileSystem' -or $file.PSIsContainer -or $file.Extension -ine '.exe') {
+            throw 'Use the installed native CLI .exe.'
+        }
+        return $file.FullName
     }
+    $authorPath = Get-AgentExecutable $CodexExe
+    $reviewerPath = Get-AgentExecutable $ClaudeExe
     $package=[IO.File]::ReadAllText("$state\worker-package.json") | ConvertFrom-Json
     if ($package.Phase -cne 'active' -or $package.WorkerSid -cne $worker.Value -or
         $package.PackageSid -cnotmatch '\AS-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z') {
         throw 'Refusing an invalid repository worker registration.'
     }
-    Set-ReaderDirectory 'test-input' @($worker,[Security.Principal.SecurityIdentifier]$package.PackageSid)
     Add-Type -AssemblyName System.Security
     $secret = (New-Object PSCredential 'publisher',$GitHubToken).GetNetworkCredential().Password
     $bytes = [Text.Encoding]::UTF8.GetBytes($secret)
-    try { [IO.File]::WriteAllBytes("$state\publisher.dpapi", [Security.Cryptography.ProtectedData]::Protect($bytes,$null,'LocalMachine')) }
+    try { $cipher = [Security.Cryptography.ProtectedData]::Protect($bytes,$null,'LocalMachine') }
     finally { $secret=$null; [Array]::Clear($bytes,0,$bytes.Length) }
-    $ps = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-    $run = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -NonInteractive -File "{0}\Supervise.ps1" -Overnight' -f $app)
-    $schedule = @{}
-    if (-not $OnDemand) { $schedule.Trigger = New-ScheduledTaskTrigger -Daily -At '02:00' }
-    $principal = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
-    Register-ScheduledTask -TaskName PoeWin-Overnight -Action $run -Principal $principal -Description $tag @schedule -Settings $settings -Force | Out-Null
+    Set-PoeTargets $state $app $TargetFile $units $cipher {
+        Enable-PoeBatchLogon $state $authorSid $Author
+        Enable-PoeBatchLogon $state $reviewerSid $Reviewer
+        # Windows does not export saved task passwords. If a later registration
+        # fails, keep overnight stopped until a full reenrollment succeeds.
+        [IO.File]::WriteAllText((Join-Path $state 'overnight-roles-pending'),'')
+        $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 13)
+        foreach ($entry in @(@('Author',$Author,$authorSid,$authorPath),@('Reviewer',$Reviewer,$reviewerSid,$reviewerPath))) {
+            $role,$credential,$sid,$path = $entry
+            Set-ReaderDirectory "agent-$role" $sid
+            [IO.File]::WriteAllText("$root\agent-$role\role.json", (@{Sid=$sid.Value;Executable=$path} | ConvertTo-Json -Compress))
+            $action = New-ScheduledTaskAction -Execute "$app\PoeWin.exe" -Argument "agent $role" -WorkingDirectory "$root\agent-$role"
+            Register-ScheduledTask -TaskName "PoeWin-$role" -Action $action -User $credential.UserName -Password $credential.GetNetworkCredential().Password -RunLevel Limited -Description $tag -Settings $settings -Force | Out-Null
+        }
+        Set-ReaderDirectory 'test-input' @($worker,[Security.Principal.SecurityIdentifier]$package.PackageSid)
+        $ps = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        $run = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -NonInteractive -File "{0}\Supervise.ps1" -Overnight' -f $app)
+        $schedule = @{}
+        if (-not $OnDemand) { $schedule.Trigger = New-ScheduledTaskTrigger -Daily -At '02:00' }
+        $principal = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+        Register-ScheduledTask -TaskName PoeWin-Overnight -Action $run -Principal $principal -Description $tag @schedule -Settings $settings -Force | Out-Null
+    }
+    [IO.File]::Delete((Join-Path $state 'overnight-roles-pending'))
 } finally {
     try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }
 }

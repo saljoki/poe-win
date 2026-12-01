@@ -25,6 +25,8 @@ internal static class TargetCatalog
 
     internal static IReadOnlyDictionary<string,Target> Load(string state)
     {
+        if (OperatorConsole.Present(Path.Combine(state,"overnight-rollback")) || OperatorConsole.Present(Path.Combine(state,"overnight-roles-pending")))
+            throw new InvalidDataException("Incomplete overnight enrollment. Rerun Enable-Overnight to recover the previous settings.");
         // A crash between Windows directory renames leaves the complete old generation here.
         string directory=Path.Combine(state,"targets");
         if (!Directory.Exists(directory) && Directory.Exists(directory+".previous")) directory+=".previous";
