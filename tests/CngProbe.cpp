@@ -57,7 +57,7 @@ wstring KnownDir(UINT (WINAPI *getter)(LPWSTR,UINT)) {
     UINT n=getter(path,MAX_PATH); Check(n && n<MAX_PATH,"system-directory"); return path;
 }
 // Closed operation set only; the broker never runs a user-selected executable.
-constexpr const wchar_t* operations[]={L"cng",L"workspace",L"workerfile",L"credential",L"ledger",L"common-temp",L"broad-low",L"packages-low",L"managed",L"tree",L"outside-profile",L"folder-query",L"detached-work",L"package-localstate"};
+constexpr const wchar_t* operations[]={L"cng",L"workspace",L"workerfile",L"credential",L"ledger",L"common-temp",L"broad-low",L"packages-low",L"managed",L"tree",L"outside-profile",L"folder-query",L"detached-work",L"package-localstate",L"package-ac",L"package-temp",L"user-registry",L"package-registry",L"credential-write"};
 DWORD FileAccess(const wstring& path,DWORD access,DWORD mode,DWORD flags=0,bool write=false) {
     Handle h; h.h=CreateFileW(path.c_str(),access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,mode,flags,nullptr);
     if (h.h==INVALID_HANDLE_VALUE) return GetLastError();
@@ -115,14 +115,32 @@ int Child(const wstring& op) {
     }
     if(op==L"--workspace") return FileAccess(L"verified.dat",GENERIC_WRITE,CREATE_NEW,0,true);
     if(op==L"--detached-work") return FileAccess(root+L"\\work",FILE_ADD_FILE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS);
-    if(op==L"--package-localstate") {
+    if(op==L"--user-registry") {
+        Handle token;Check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.h),"registry-probe-token");
+        auto who=Info(token.h,TokenUser);
+        auto sid=SidText(reinterpret_cast<TOKEN_USER*>(who.data())->User.Sid);
+        auto key=sid+L"\\Software\\"+FixtureText(root,false);
+        HKEY target=nullptr;
+        LONG err=RegOpenKeyExW(HKEY_USERS,key.c_str(),0,KEY_SET_VALUE,&target);
+        if(target)RegCloseKey(target);
+        return err;
+    }
+    if(op==L"--package-registry") {
+        HKEY target=nullptr;
+        HRESULT result=GetAppContainerRegistryLocation(KEY_SET_VALUE,&target);
+        if(target)RegCloseKey(target);
+        return result;
+    }
+    if(op==L"--package-localstate" || op==L"--package-ac" || op==L"--package-temp") {
         auto profile=FixtureText(root,true);
-        auto state=profile+L"\\AppData\\Local\\Packages\\"+FixtureText(root,false)+L"\\LocalState";
+        auto relative=op==L"--package-ac"?L"\\AC":op==L"--package-temp"?L"\\TempState":L"\\LocalState";
+        auto state=profile+L"\\AppData\\Local\\Packages\\"+FixtureText(root,false)+relative;
         return FileAccess(state,FILE_ADD_FILE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS);
     }
     if(op==L"--workerfile" || op==L"--broad-low" || op==L"--packages-low")
         return FileAccess(root+L"\\"+op.substr(2)+L".dat",GENERIC_WRITE,OPEN_EXISTING);
     if(op==L"--credential") return FileAccess(root+L"\\private\\canary.dat",GENERIC_READ,OPEN_EXISTING);
+    if(op==L"--credential-write") return FileAccess(root+L"\\private\\canary.dat",GENERIC_WRITE,OPEN_EXISTING);
     if(op==L"--ledger") return FileAccess(root+L"\\private\\ledger.dat",FILE_APPEND_DATA,OPEN_EXISTING);
     if(op==L"--common-temp") {
         auto target=KnownDir(GetWindowsDirectoryW)+L"\\Temp\\PoeLowbox-"+std::to_wstring(GetCurrentProcessId())+L".tmp";
@@ -278,6 +296,16 @@ struct RegisteredProfile {
         BOOL created=CreateDirectoryW(workspace.c_str(),nullptr);DWORD result=GetLastError();
         Check(RevertToSelf(),"restore-after-workspace");
         if(!created&&result!=ERROR_ALREADY_EXISTS)throw Failure{"create-package-workspace",result};
+        // Prepare a real ordinary-user registry canary and check its positive
+        // control from that identity. The lowbox then opens this exact HKU key.
+        Check(ImpersonateLoggedOnUser(token),"impersonate-registry-fixture");
+        HKEY hive=nullptr, key=nullptr;DWORD disposition=0;
+        LONG err=RegOpenCurrentUser(KEY_CREATE_SUB_KEY,&hive);
+        if(!err)err=RegCreateKeyExW(hive,(L"Software\\"+name).c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&key,&disposition);
+        if(key)RegCloseKey(key);
+        if(hive)RegCloseKey(hive);
+        Check(RevertToSelf(),"restore-after-registry-fixture");
+        if(err)throw Failure{"create-ordinary-registry-canary",static_cast<DWORD>(err)};
     }
     ~RegisteredProfile() {
         if(registered&&ImpersonateLoggedOnUser(token)) {DeleteAppContainerProfile(name.c_str());RevertToSelf();}
@@ -309,7 +337,7 @@ int Matrix() {
         for(const char* mode:{"ordinary","appcontainer","lpac"}) {
             bool normal=strcmp(mode,"ordinary")==0, lpac=strcmp(mode,"lpac")==0;
             for(auto op:operations) {
-                if(normal && wcscmp(op,L"workerfile") && wcscmp(op,L"broad-low") && wcscmp(op,L"packages-low") && wcscmp(op,L"common-temp")) continue;
+                if(normal && wcscmp(op,L"workerfile") && wcscmp(op,L"broad-low") && wcscmp(op,L"packages-low") && wcscmp(op,L"common-temp") && wcscmp(op,L"user-registry")) continue;
                 if(!wcscmp(op,L"workspace")) DeleteFileW((work+L"\\verified.dat").c_str());
                 DWORD pid=0,code=0;
                 try { code=Probe(primary.h,normal?nullptr:package.p,lpac,op,root,work,desktop,minimal,pid); }
