@@ -58,7 +58,13 @@ $runner = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version")))
 & $runner cancel
 ```
 
-For sign-out evidence, leave a daily trigger due in the test window, record the current run IDs, sign out and sign back in after the trigger. Confirm a new completed ID and compare its timestamps with the Task Scheduler operational log. For reboot evidence, set the protected duration file to 60 seconds, trigger the fixture, and reboot the disposable VM once its child is running. After boot, confirm one interrupted row for that ID and a subsequent successful scheduled run. Retain the OS edition/build and evidence with the release. Restore the duration to 3 seconds afterward.
+### Prove sign-out and reboot on Windows 11 Pro
+
+Start with a fresh disposable Windows 11 Pro x64 VM on NTFS, an interactive administrator logon, and the previous and current compatible payloads in separate directories. Keep the VM on an isolated network and retain the TerminalServices LocalSessionManager operational log. Use elevated 64-bit Windows PowerShell for each phase.
+
+1. Run `.\tests\Windows11Release.ps1 -Phase Prepare -PreviousPayload .\previous -Payload .\out`. It verifies upgrade and rollback, then schedules a fixture three minutes ahead.
+2. Sign out of that account before the printed trigger time. Sign back in after the fixture completes. Run `.\tests\Windows11Release.ps1 -Phase ArmReboot -RestartDisposableVM`. It checks the sign-out events, starts a long-running fixture and restarts the VM.
+3. After boot, run `.\tests\Windows11Release.ps1 -Phase Verify`. It checks that startup recovered the interrupted run exactly once and that a new fixture completes. Export `%ProgramFiles%\PoeWin\state\release-proof.json` before discarding the VM.
 
 Run `install/Uninstall.ps1` from elevated PowerShell once jobs are idle. It removes the tasks, dedicated worker and encrypted password. It retains state and versioned files. The administrator can discard the disposable VM after exporting evidence.
 
