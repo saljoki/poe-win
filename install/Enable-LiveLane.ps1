@@ -120,4 +120,6 @@ try {
     Register-ScheduledTask -TaskName $task -Action $action -Settings $settings -Trigger (New-ScheduledTaskTrigger -AtStartup) @registration|Out-Null
     Start-ScheduledTask -TaskName $task
     Write-Output 'Started PoeWin-Live. Complete the one-time Remote Control approval in each clone as PoeWinLive.'
-} finally { $guard.Dispose() }
+} finally {
+    try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }
+}
