@@ -167,10 +167,9 @@ static class OvernightChecks
     {
         string home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin");
         string state=Path.Combine(home,"state");
-        string sid=File.ReadAllText(Path.Combine(state,"worker.sid"));
         var target=Target with {TestExe=Environment.ProcessPath!,TestArgs=["--native-test"],SetupExe=Environment.ProcessPath!,SetupArgs=["--native-setup"]};
         using var handler=new RepoService(); using var http=new HttpClient(handler);
-        var jobs=new NativeJobs(home,Path.Combine(home,"work-"+sid),Console.ReadLine()!,target);
+        var jobs=new NativeJobs(home,Console.ReadLine()!,target);
         var pipeline=new Pipeline(state,target,new GitHubRepository(http,target),jobs);
         try { pipeline.Tick(); throw new Exception("Expected simulated response loss"); } catch (HttpRequestException) { }
         if (!pipeline.Tick()) throw new Exception("Expected draft recovery");

@@ -51,7 +51,7 @@ For sign-out evidence, leave a daily trigger due in the test window, record the 
 
 Run `install/Uninstall.ps1` from elevated PowerShell once jobs are idle. It removes the tasks, dedicated worker and encrypted password. It retains state and versioned files. The administrator can discard the disposable VM after exporting evidence.
 
-The pilot launches only its bundled fixture. It adds an installation-specific write-restricting SID to the worker token and grants that SID access to the workspace. The Windows drill must verify a write denial on a separate canary granted to the ordinary worker account, followed by successful creation inside the workspace. Validation on Windows is still required before running repository-supplied workloads.
+The pilot runs its bundled fixture under a dedicated local Windows account and a registered least-privileged AppContainer. The launcher grants one Windows capability, `registryRead`, so build tools can start their own child processes. Before resuming the worker it verifies its identity, exact capability and Job Object, and makes the package's private registry read-only. The package directory under the worker profile holds the writable workspace. The fixture checks access to the ledger, the worker credential and a file writable by the ordinary account. This installer generation requires a payload with the worker-package command. Its unattended launcher is under native validation. Run it on a disposable machine until the Pilot and Overnight drills both pass.
 
 The installer refuses an existing task without this installation's ownership tag. For an upgrade from an early, untagged pilot, inspect the task actions first and remove only the old Poe tasks before reinstalling.
 

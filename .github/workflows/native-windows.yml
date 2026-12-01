@@ -36,7 +36,7 @@ jobs:
           }
           ./tests/TaskOwnership.ps1
   fixture:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
     needs: portable
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'windows-2025' }}
     timeout-minutes: 15
@@ -54,11 +54,11 @@ jobs:
       - name: Check scheduled-task ownership
         shell: powershell
         run: ./tests/TaskOwnership.ps1
-      - name: Run offline scheduled-task drill
-        shell: powershell
-        run: ./tests/WindowsPilot.ps1 -Payload ./out
       - name: Publish offline subscription CLI stubs
-        run: dotnet publish tests/PoeWin.Tests -c Release --no-self-contained -o out-stubs
+        run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
+      - name: Run native scheduled fixture
+        shell: powershell
+        run: ./tests/WindowsPilot.ps1 -Payload ./out -StubPayload ./out-stubs
       - name: Run native overnight integration with local accounts
         shell: powershell
         run: ./tests/WindowsOvernight.ps1 -Payload ./out -StubPayload ./out-stubs

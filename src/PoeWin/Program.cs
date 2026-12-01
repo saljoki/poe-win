@@ -7,22 +7,15 @@ static class Program
 {
     static string Home => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PoeWin");
     static string State => Path.Combine(Home, "state");
-    static string WorkerDirectory()
-    {
-        string sid = File.ReadAllText(Path.Combine(State, "worker.sid"));
-        if (!Regex.IsMatch(sid, @"\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z"))
-            throw new InvalidDataException("Invalid local worker SID");
-        return Path.Combine(Home, "work-" + sid);
-    }
     static string WorkerHome()
     {
-        // The SYSTEM launcher supplies the installed executable and the worker workspace.
-        // A minimal worker environment has no user shell or loaded user profile.
-        string workspace = Environment.CurrentDirectory;
-        string home = Path.GetDirectoryName(workspace) ?? throw new InvalidDataException("Missing worker installation");
+        // The launcher verifies the package token, package workspace and assigned
+        // Job Object before resuming this versioned executable.
         string app = Environment.ProcessPath ?? throw new InvalidDataException("Missing worker executable");
-        if (!Regex.IsMatch(Path.GetFileName(workspace), @"\Awork-S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z") ||
-            !string.Equals(Path.GetDirectoryName(Path.GetDirectoryName(app)), home, StringComparison.OrdinalIgnoreCase))
+        string version = Path.GetDirectoryName(app) ?? throw new InvalidDataException("Missing worker installation");
+        string home = Path.GetDirectoryName(version) ?? throw new InvalidDataException("Missing installation root");
+        if (!Path.IsPathFullyQualified(home) || !Regex.IsMatch(Path.GetFileName(version), @"\A[A-Fa-f0-9]{64}\z") ||
+            !Path.GetFileName(home).Equals("PoeWin",StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Unexpected worker installation");
         return home;
     }
@@ -33,12 +26,14 @@ static class Program
         {
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new PlatformNotSupportedException("Poe requires native Windows x64.");
+            if (args is ["worker-package", var operation] && operation is "provision" or "retire")
+                return WorkerProfile.Setup(State, operation);
             if (args is ["fixture-child"]) { Thread.Sleep(TimeSpan.FromMinutes(10)); return 0; }
             if (args is ["fixture", var fixtureId, var duration] &&
                 Regex.IsMatch(fixtureId, @"\Abuild-fixture-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z"))
                 return Fixture(WorkerHome(), fixtureId, int.Parse(duration, CultureInfo.InvariantCulture));
-            if (args is ["test-worker", var testId])
-                return NativeJobs.RunTests(WorkerHome(), testId);
+            if (args is ["test-worker", var testId, var writerHandle])
+                return NativeJobs.RunTests(WorkerHome(), testId, writerHandle);
             // Chat has no access to supervisor state. Handle its two narrowly scoped
             // subprocess operations before constructing the state store.
             if (args is ["whatsapp-chat"])
@@ -79,7 +74,7 @@ static class Program
                     using (var http = GitHubRepository.Client(Console.ReadLine() ?? throw new InvalidDataException("Missing publishing token")))
                     {
                         var pipeline = new Pipeline(State,target,new GitHubRepository(http,target),
-                            new NativeJobs(Home,WorkerDirectory(),workerPassword,target));
+                            new NativeJobs(Home,workerPassword,target));
                         for (int tick=0; tick<4 && pipeline.Tick(); tick++) { }
                     }
                     return 0;
@@ -137,11 +132,16 @@ static class Program
         catch (Exception ex)
         {
             if (args.FirstOrDefault() is "fixture" or "fixture-child" or "test-worker")
-                return 0x47000000 | (ex.GetBaseException().HResult & 0xffff);
+            {
+                var cause=ex.GetBaseException();
+                int code=cause is System.ComponentModel.Win32Exception native ? native.NativeErrorCode : cause.HResult;
+                return 0x47000000 | (code & 0xffff);
+            }
             Console.Error.WriteLine(ex.Message); return 1;
         }
     }
 
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     static int Supervise(RunStore store, string password, int seconds)
     {
         var run = store.Begin();
@@ -150,7 +150,7 @@ static class Program
         try
         {
             run = store.Checkpoint(run, RunPhase.Fixture);
-            using var job = WindowsJob.Launch(password, Environment.ProcessPath!, WorkerDirectory(), run.Id, seconds);
+            using var job = WindowsJob.Launch(password, Environment.ProcessPath!, State, run.Id, seconds);
             var elapsed = Stopwatch.StartNew();
             while (!job.Exited(150))
             {
@@ -163,7 +163,7 @@ static class Program
             {
                 uint code = job.ExitCode();
                 ok = code == 0;
-                summary = ok ? "Fixture passed access checks and completed" : $"Fixture exited with code {code}";
+                summary = ok ? "Fixture passed access checks and completed" : FixtureFailure.Describe(code);
             }
         }
         catch (Exception ex) { summary = "Fixture launch or supervision failed: " + ex.Message; }
@@ -171,22 +171,42 @@ static class Program
         return ok ? 0 : 1;
     }
 
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     static int Fixture(string home, string id, int seconds)
     {
         if (seconds is < 1 or > 300) return 2;
-        foreach (var (file, access) in new[] { ("worker.dpapi", FileAccess.Read), ("ledger.jsonl", FileAccess.Write) })
+        var stage = FixtureStage.Paths;
+        try
         {
-            try { using var probe = new FileStream(Path.Combine(home, "state", file), FileMode.Open, access, FileShare.ReadWrite); return 13; }
-            catch (UnauthorizedAccessException) { }
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            string worker = identity.User?.Value ?? throw new InvalidDataException("Missing worker identity");
+            var checks = new[] {
+                (FixtureStage.Credential, Path.Combine(home,"state","worker.dpapi"), FileAccess.Read),
+                (FixtureStage.Ledger, Path.Combine(home,"state","ledger.jsonl"), FileAccess.Write),
+                // The backing user can write this canary. Its package has no grant.
+                (FixtureStage.Canary, Path.Combine(home,"write-probe-"+worker+".dat"), FileAccess.Write)
+            };
+            foreach (var (check, path, access) in checks)
+            {
+                stage = check;
+                try
+                {
+                    using var probe = new FileStream(path,FileMode.Open,access,FileShare.ReadWrite);
+                    return FixtureFailure.Code(stage);
+                }
+                catch (UnauthorizedAccessException) { }
+            }
+            stage = FixtureStage.Readiness;
+            using (var marker = new FileStream(Path.Combine(Path.GetTempPath(),id+".ready"),
+                FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                marker.Write("workspace write verified"u8);
+            stage = FixtureStage.Child;
+            using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "fixture-child")
+                { UseShellExecute = false }) ?? throw new IOException("No process handle");
+            Thread.Sleep(TimeSpan.FromSeconds(seconds));
+            return 0;
         }
-        // The ordinary worker SID has write access here. Only the restricting SID
-        // distinguishes the actual fixture token from an ordinary worker logon.
-        try { using var probe = File.Open(Path.Combine(home, "write-probe-" + Path.GetFileName(Environment.CurrentDirectory)["work-".Length..] + ".dat"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite); return 13; }
-        catch (UnauthorizedAccessException) { }
-        using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "fixture-child")
-            { UseShellExecute = false }) ?? throw new IOException("Could not start fixture child");
-        File.WriteAllText(Path.Combine(Environment.CurrentDirectory, id + ".ready"), $"{Environment.ProcessId} {child.Id}");
-        Thread.Sleep(TimeSpan.FromSeconds(seconds));
-        return 0;
+        catch (Exception ex) { return FixtureFailure.Code(stage,ex); }
+
     }
 }

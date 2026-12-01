@@ -1,8 +1,10 @@
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Payload)
+param([Parameter(Mandatory)][string]$Payload,[Parameter(Mandatory)][string]$StubPayload)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
+. (Join-Path $PSScriptRoot FixtureProcesses.ps1)
+. (Join-Path $PSScriptRoot WorkerPackageEnrollment.ps1)
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 if ((Test-Path -LiteralPath $root) -or (Get-LocalUser -Name PoeWinWorker -ErrorAction SilentlyContinue)) {
     throw 'This drill requires a clean, disposable Windows machine.'
@@ -20,20 +22,32 @@ function Wait-For([scriptblock]$Probe, [string]$Failure) {
 function Begin-Fixture([int]$Seconds) {
     Wait-For { (Get-ScheduledTask 'PoeWin-Fixture').State -ne 'Running' } 'Previous task is still running' | Out-Null
     [IO.File]::WriteAllText((Join-Path $state 'duration'),[string]$Seconds)
+    $ledger=Join-Path $state 'ledger.jsonl'
+    $previous=[IO.FileInfo]::new($ledger).Length
     Start-ScheduledTask 'PoeWin-Fixture'
     $id = Wait-For {
+        if ([IO.FileInfo]::new($ledger).Length -gt $previous) {
+            $last=Get-Content -LiteralPath $ledger -Tail 1 | ForEach-Object { try { $_ | ConvertFrom-Json } catch { } }
+            if ($last -and $last.status -eq 'fail') { throw "Early fixture failure: $($last.summary)" }
+        }
         if (Test-Path -LiteralPath "$state\current.json") {
-            try { (Get-Content -Raw -LiteralPath "$state\current.json" | ConvertFrom-Json).id } catch { }
+            try {
+                $journal=[IO.File]::Open("$state\current.json",'Open','Read',[IO.FileShare]'ReadWrite,Delete')
+                try { $reader=New-Object IO.StreamReader($journal); try { ($reader.ReadToEnd() | ConvertFrom-Json).id } finally { $reader.Dispose() } }
+                finally { $journal.Dispose() }
+            } catch [IO.IOException] { }
         }
     } 'Supervisor did not write journal'
-    $ready = Join-Path $work "$id.ready"
-    $pidsText = Wait-For {
-        if ([IO.File]::Exists($ready)) {
-            $line = [IO.File]::ReadAllText($ready)
-            if ($line -match '^\d+ \d+$') { $line }
-        }
+    $fixture = Wait-For {
+        # A completed run cannot subsequently produce its readiness marker. Report
+        # its coordinator-owned diagnostic while the disposable state still exists.
+        $ended=Get-Content -LiteralPath "$state\ledger.jsonl" -Tail 8 | ForEach-Object {
+            try { $_ | ConvertFrom-Json } catch { }
+        } | Where-Object { $_.id -eq $id }
+        if ($ended -and $ended.status -eq 'fail') { throw "Fixture $id failed before readiness: $($ended.summary)" }
+        Get-FixtureProcesses $exe $id
     } "Restricted fixture did not start child for $id"
-    return @{ Id=$id; Pids=$pidsText.Split(' ') }
+    return @{ Id=$id; Pids=@($fixture.Parent,$fixture.Child) }
 }
 function Assert-End($Run,[string]$Status,[string]$Reason) {
     Wait-For {
@@ -49,10 +63,12 @@ function Assert-End($Run,[string]$Status,[string]$Reason) {
         [IO.File]::ReadAllText("$state\dashboard.html").Contains($Run.Id)
     } 'Dashboard or scheduled task did not settle' | Out-Null
 }
-& "$repo\install\Install.ps1" -Payload $Payload
+$priorSid=Test-PoeFailedFreshEnrollment $repo
+& "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 try {
-    & "$repo\install\Install.ps1" -Payload $Payload
-    $work = Join-Path $root ('work-' + [IO.File]::ReadAllText("$state\worker.sid"))
+    Test-PoeRecoveredEnrollment $state $priorSid
+    Test-PoePackageReplay $state $StubPayload
+    & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
     $exe = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version"))) 'PoeWin.exe'
     $run = Begin-Fixture 3
     Assert-End $run 'ok' 'passed access checks'
@@ -71,7 +87,31 @@ try {
     Start-ScheduledTask 'PoeWin-Recover'
     Assert-End $run 'fail' 'interrupted'
     Write-Output 'PASS scheduled SYSTEM supervisor, worker ACLs, descendants, cancellation, recovery and dashboard'
+ } catch {
+    Write-Host "Pilot failed: $($_.Exception.Message)"
+    foreach ($file in @('fixture-error.json','current.json')) {
+        if ([IO.File]::Exists("$state\$file")) {
+            try {
+                $diag=Get-Content -Raw -LiteralPath "$state\$file" | ConvertFrom-Json
+                Write-Host "Fixture evidence $file method=$($diag.method) code=$($diag.code) status=$($diag.status) summary=$($diag.summary)"
+            } catch { }
+        }
+    }
+    $info=Get-ScheduledTaskInfo -TaskName PoeWin-Fixture
+    Write-Host ("Fixture task last result 0x{0:X8}, start {1}" -f $info.LastTaskResult,$info.LastRunTime)
+    Get-Content -LiteralPath "$state\ledger.jsonl" -Tail 3 | ForEach-Object {
+        try { $row=$_ | ConvertFrom-Json; if ($row.repo -eq 'fixture') { Write-Host "Fixture ledger: $($row.status) $($row.summary)" } } catch { }
+    }
+    $tag=[IO.File]::ReadAllText("$state\task-owner")
+    foreach ($name in @('PoeWin-Fixture','PoeWin-Recover')) {
+        $owned=Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
+        if ($owned -and $owned.Description -ceq $tag -and $owned.State -eq 'Running') {
+            Stop-ScheduledTask -TaskName $name -TaskPath '\'
+        }
+    }
+    throw
 } finally {
+    Wait-For { (Get-ScheduledTask 'PoeWin-Fixture').State -ne 'Running' -and (Get-ScheduledTask 'PoeWin-Recover').State -ne 'Running' } 'Pilot tasks did not settle before cleanup' | Out-Null
     & "$repo\install\Uninstall.ps1"
 }
 if (Get-LocalUser -Name PoeWinWorker -ErrorAction SilentlyContinue) { throw 'Uninstall left worker account' }
