@@ -9,11 +9,9 @@ try {
     # Send the dedicated local account password over an anonymous stdin pipe.
     # Its generated alphabet is ASCII. It never appears on the command line.
     if ($Overnight) {
-        $token = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes("$state\publisher.dpapi"),$null,'LocalMachine')
-        try {
-            @([Text.Encoding]::UTF8.GetString($bytes),[Text.Encoding]::UTF8.GetString($token)) | & (Join-Path $PSScriptRoot 'PoeWin.exe') overnight
-            exit $LASTEXITCODE
-        } finally { [Array]::Clear($token,0,$token.Length) }
+        # The coordinator opens the enrolled publisher under the same lock as the targets.
+        [Text.Encoding]::UTF8.GetString($bytes) | & (Join-Path $PSScriptRoot 'PoeWin.exe') overnight
+        exit $LASTEXITCODE
     }
     [Text.Encoding]::UTF8.GetString($bytes) | & (Join-Path $PSScriptRoot 'PoeWin.exe') supervise
     exit $LASTEXITCODE

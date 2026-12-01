@@ -78,10 +78,10 @@ static class Program
                     return 0;
                 case ["overnight"]:
                     string workerPassword = Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
-                    using (var http = GitHubRepository.Client(Console.ReadLine() ?? throw new InvalidDataException("Missing publishing token")))
                     using (store.Lock())
                     {
                         var targets=TargetCatalog.Load(State);
+                        using var http = GitHubRepository.Publisher(State);
                         var pipelines=new List<Pipeline>();
                         foreach (var target in targets.Values)
                             pipelines.Add(new Pipeline(State,target,new GitHubRepository(http,target),

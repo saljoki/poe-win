@@ -26,6 +26,13 @@ public sealed class GitHubRepository : IRepository
         root = "https://api.github.com/repos/" + target.Repository + "/";
     }
 
+    internal static HttpClient Publisher(string state)
+    {
+        byte[] clear=Notifier.Unprotect(File.ReadAllBytes(Path.Combine(state,"publisher.dpapi")));
+        try { return Client(System.Text.Encoding.UTF8.GetString(clear)); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(clear); }
+    }
+
     public static HttpClient Client(string token)
     {
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false }) { Timeout=TimeSpan.FromMinutes(2) };
