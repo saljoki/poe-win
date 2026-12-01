@@ -107,7 +107,8 @@ public static class LowboxFixture {
         foreach ($line in [IO.File]::ReadAllLines("$private\results.txt")) {
             if ($line -cmatch '\Arow token=(ordinary|appcontainer|lpac) op=(cng|managed|tree|workspace|workerfile|broad-low|packages-low|ledger|common-temp|credential|outside-profile|folder-query|detached-work|package-localstate|package-ac|package-temp|user-registry|package-registry|credential-write) pid=[0-9]{1,10} code=([0-9]{1,10})\z') {
                 $rows["$($Matches[1])-$($Matches[2])"]=[long]$Matches[3]; Write-Output $line
-            } elseif ($line -cmatch '\A(?:failure|probe-failure) stage=[a-z-]{1,50} code=[0-9]{1,10}\z') { Write-Output $line }
+            } elseif ($line -cmatch '\Apath-class kind=(outside|ordinary-local|packages-parent|package-(root|ac|localstate|ac-local|other)|other-worker)\z') { Write-Output $line }
+            elseif ($line -cmatch '\A(?:failure|probe-failure) stage=[a-z-]{1,50} code=[0-9]{1,10}\z') { Write-Output $line }
             else { throw 'Unexpected diagnostic record format.' }
         }
     }

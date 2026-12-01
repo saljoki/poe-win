@@ -6,6 +6,7 @@
 #include <userenv.h>
 #include <objbase.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -78,6 +79,12 @@ wstring FixtureText(const wstring& root,bool wide) {
     Check(n==48 && !strncmp(bytes,"Poe.Win.Fixture.",16),"package-name-format");
     return wstring(bytes,bytes+n);
 }
+wstring WorkspaceLocator(const wstring& root) {
+    Handle h;h.h=CreateFileW((root+L"\\packagepath.txt").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    Check(h.h!=INVALID_HANDLE_VALUE,"open-workspace-locator");wchar_t buf[1024]{};DWORD n=0;
+    Check(ReadFile(h.h,buf,sizeof(buf)-sizeof(wchar_t),&n,nullptr)&&n>0&&!(n%sizeof(wchar_t)),"read-workspace-locator");
+    return buf;
+}
 DWORD OutsideProfile(const wstring& root,bool queryOnly) {
     Handle token;Check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.h),"open-lowbox-token");
     auto package=Info(token.h,TokenAppContainerSid);
@@ -132,9 +139,8 @@ int Child(const wstring& op) {
         return result;
     }
     if(op==L"--package-localstate" || op==L"--package-ac" || op==L"--package-temp") {
-        auto profile=FixtureText(root,true);
         auto relative=op==L"--package-ac"?L"\\AC":op==L"--package-temp"?L"\\TempState":L"\\LocalState";
-        auto state=profile+L"\\AppData\\Local\\Packages\\"+FixtureText(root,false)+relative;
+        auto state=WorkspaceLocator(root)+relative;
         return FileAccess(state,FILE_ADD_FILE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS);
     }
     if(op==L"--workerfile" || op==L"--broad-low" || op==L"--packages-low")
@@ -268,10 +274,81 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
     if(WaitForSingleObject(proc.h,25000)!=WAIT_OBJECT_0)return WAIT_TIMEOUT;
     DWORD code=0; Check(GetExitCodeProcess(proc.h,&code),"probe-exit");return code;
 }
+wstring DirectoryName(const wstring& path) {
+    Handle h;h.h=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    Check(h.h!=INVALID_HANDLE_VALUE,"open-owned-directory");
+    BY_HANDLE_FILE_INFORMATION info{};Check(GetFileInformationByHandle(h.h,&info),"inspect-owned-directory");
+    if(!(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))throw Failure{"reparse-in-owned-path",ERROR_INVALID_DATA};
+    wchar_t buf[1024]{};DWORD n=GetFinalPathNameByHandleW(h.h,buf,1024,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
+    Check(n>0 && n<1024,"canonical-directory");
+    wstring value=buf; if(value.rfind(L"\\\\?\\",0)==0)value.erase(0,4);
+    return value;
+}
+bool Same(const wstring& a,const wstring& b){return !_wcsicmp(a.c_str(),b.c_str());}
+bool Under(const wstring& value,const wstring& parent){return value.size()>parent.size()+1 && value[parent.size()]==L'\\' && !_wcsnicmp(value.c_str(),parent.c_str(),parent.size());}
+bool GrantedPackage(wstring dir,PSID package) {
+    PACL acl=nullptr;Local descriptor;
+    DWORD err=GetNamedSecurityInfoW(dir.data(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,&acl,nullptr,&descriptor.p);
+    if(err)throw Failure{"read-package-directory-acl",err};
+    if(!acl)return false;
+    for(DWORD i=0;i<acl->AceCount;i++){
+        void* raw=nullptr;Check(GetAce(acl,i,&raw),"read-package-ace");
+        auto ace=static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        if(ace->Header.AceType==ACCESS_ALLOWED_ACE_TYPE && EqualSid(&ace->SidStart,package))return true;
+    }
+    return false;
+}
+wstring RegisteredRoot(HANDLE token,const wstring& locator,const wstring& api,const wstring& name,PSID sid,FILE* report) {
+    wchar_t profile[1024]{};DWORD n=1024;
+    Check(GetUserProfileDirectoryW(token,profile,&n),"user-token-profile");
+    wstring owner=DirectoryName(profile);
+    if(!Same(owner,DirectoryName(locator)))throw Failure{"different-user-profile",ERROR_INVALID_DATA};
+    // Check each existing component; never adopt a reparse to a different user.
+    auto app=DirectoryName(owner+L"\\AppData"),local=DirectoryName(app+L"\\Local"),packages=DirectoryName(local+L"\\Packages");
+    wstring reported=api;
+    if(reported.rfind(L"\\\\?\\",0)==0)reported.erase(0,4);
+    if(!reported.empty()&&reported.back()==L'\\')reported.pop_back();
+    wstring kind=L"outside",candidate=packages+L"\\"+name;
+    if(Same(reported,local))kind=L"ordinary-local";
+    else if(Same(reported,packages))kind=L"packages-parent";
+    else if(Under(reported,packages)) {
+        wstring rel=reported.substr(packages.size()+1), leaf=rel.substr(0,rel.find(L'\\'));
+        auto tail=rel.substr(leaf.size());
+        if(leaf.empty()||leaf==L"."||leaf==L".."||leaf.find_first_of(L"/:")!=wstring::npos||Same(leaf,L"Poe.UnrelatedFixture"))throw Failure{"unsafe-package-child",ERROR_INVALID_DATA};
+        if(tail.empty()||Same(tail,L"\\AC")||Same(tail,L"\\LocalState")||Same(tail,L"\\AC\\Local")) {
+            kind=tail.empty()?L"package-root":Same(tail,L"\\AC")?L"package-ac":Same(tail,L"\\LocalState")?L"package-localstate":L"package-ac-local";
+            candidate=packages+L"\\"+leaf;
+        }else kind=L"package-other";
+    }else if(Under(reported,owner))kind=L"other-worker";
+    fprintf(report,"path-class kind=%ls\n",kind.c_str());fflush(report);
+    if(GetFileAttributesW(candidate.c_str())==INVALID_FILE_ATTRIBUTES) {
+        DWORD err=GetLastError();
+        if(err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND)throw Failure{"inspect-registered-leaf",err};
+        // A new package can have an opaque leaf. Match its explicit package
+        // SID on exactly one plain direct child of this authenticated profile.
+        WIN32_FIND_DATAW item{};HANDLE list=FindFirstFileW((packages+L"\\*").c_str(),&item);
+        Check(list!=INVALID_HANDLE_VALUE,"enumerate-fresh-package");
+        wstring found;unsigned entries=0,matches=0;
+        do {
+            if(++entries>128)break;
+            wstring leaf=item.cFileName;
+            if(!(item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(item.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||leaf==L"."||leaf==L"..")continue;
+            auto path=packages+L"\\"+leaf;
+            if(GrantedPackage(path,sid)){matches++;found=path;}
+        }while(FindNextFileW(list,&item));
+        DWORD last=GetLastError();FindClose(list);
+        if(entries>128||matches!=1||last!=ERROR_NO_MORE_FILES)throw Failure{"find-unique-package-acl",ERROR_INVALID_DATA};
+        candidate=found;
+    }
+    candidate=DirectoryName(candidate);
+    if(!Under(candidate,packages)||candidate.substr(packages.size()+1).find(L'\\')!=wstring::npos||!GrantedPackage(candidate,sid))
+        throw Failure{"unverified-package-directory",ERROR_ACCESS_DENIED};
+    return candidate;
+}
 struct RegisteredProfile {
     HANDLE token; PROFILEINFOW profile{}; wstring name,workspace; bool registered=false;
     explicit RegisteredProfile(HANDLE who):token(who){}
-    void Create(const wstring& root,PSID expected) {
+    void Create(const wstring& root,PSID expected,FILE* report) {
         wchar_t account[]=L"PoeCngDiag";
         profile.dwSize=sizeof(profile);profile.dwFlags=PI_NOUI;profile.lpUserName=account;
         Check(LoadUserProfileW(token,&profile),"load-ordinary-profile");
@@ -287,8 +364,10 @@ struct RegisteredProfile {
         Check(RevertToSelf(),"restore-after-registration");
         if(FAILED(hr)||!path)throw Failure{"register-package-profile",static_cast<DWORD>(hr)};
         wstring directory=path;CoTaskMemFree(path);
-        auto expectedPath=FixtureText(root,true)+L"\\AppData\\Local\\Packages\\"+name;
-        Check(!_wcsicmp(directory.c_str(),expectedPath.c_str()),"expected-canonical-package-root");
+        directory=RegisteredRoot(token,FixtureText(root,true),directory,name,expected,report);
+        Handle file;file.h=CreateFileW((root+L"\\packagepath.txt").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,0,nullptr);
+        Check(file.h!=INVALID_HANDLE_VALUE,"publish-workspace-locator");DWORD size=0,length=static_cast<DWORD>(directory.size()*sizeof(wchar_t));
+        Check(WriteFile(file.h,directory.data(),length,&size,nullptr)&&size==length,"write-workspace-locator");
         // Create as the owning ordinary account, never SYSTEM, and put runtime
         // scratch inside its official package data. No separate work-tree grant.
         Check(ImpersonateLoggedOnUser(token),"impersonate-package-workspace");
@@ -331,7 +410,7 @@ int Matrix() {
         Check(userName.rfind(L"S-1-5-21-",0)==0,"local-user");
         Local package; package.p=ReadPackage(root);
         Desktop desktop; desktop.Make(logonName,SidText(package.p));
-        RegisteredProfile registered(primary.h);registered.Create(root,package.p);
+        RegisteredProfile registered(primary.h);registered.Create(root,package.p,report.get());
         work=registered.workspace;
         auto minimal=Env(work);
         for(const char* mode:{"ordinary","appcontainer","lpac"}) {
