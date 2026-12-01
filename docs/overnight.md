@@ -4,7 +4,8 @@ Configure one dedicated Windows 11 Pro machine after completing the native fixtu
 
 1. Sign in to separate, ordinary local Windows accounts for the author and reviewer. Install the native Codex and Claude executables and complete the provider login as each respective user. Start with clean CLI profiles, without plugins, hooks, custom MCP servers or API keys. Confirm each CLI works in its own profile. The author command requires support for disabling the shell tool; the reviewer requires an empty tool and MCP configuration.
 2. As administrator, publish and install Poe as described in the README. Prepare one fine-grained GitHub token covering **all** configured repositories, with Contents and Pull requests read/write on each. Protect the default branch, require a human merge, and keep secrets out of target repositories. Poe publishes draft PRs to version-specific poe/ branches.
-3. Save one administrator-controlled JSON file per repository. EditRoots names allowed files or directories. The optional `SetupExe` and `SetupArgs` run first in the same candidate snapshot, for example `npm ci`. Both executables must be fully qualified `.exe` paths. `.cmd` and `.bat` shims are refused, so no command interpreter parses the arguments. Setup gets its own 15-minute budget on top of the test's 15 minutes. Running over that budget counts as a failed test. A setup failure counts as a failed test, and its output goes to the next attempt. Setup and test both run as the restricted worker, with package caches and temp redirected into the scratch tree. Neither is cut off from the network on Windows, so keep repository tests offline yourself. Select a real installed test executable and its arguments. Repository tests execute as the restricted worker.
+3. Save one administrator-controlled JSON file per repository. `EditRoots` lists the files or directories the author can change. Optional `SetupExe` and `SetupArgs` run in the candidate snapshot before tests. Both executables require fully qualified paths to native Windows `.exe` files. Setup and tests each have 15 minutes. A setup failure stops the test and carries bounded diagnostic output to the next attempt.
+4. Make each configured tool, its runtime dependencies and any offline package feed readable by the worker account and its registered package SID. The SID is in `%ProgramFiles%\PoeWin\state\worker-package.json`. Use administrator-owned tool locations, grant read and execute only on the required tools, and retain the protected ACL on Poe state. Both phases use a package-local scratch directory for temporary files and dependency caches. The worker requests zero network capabilities. Prepopulate a trusted offline feed for builds that need dependency restoration. The example below uses an administrator-prepared NuGet feed.
 
 ```json
 {
@@ -12,9 +13,9 @@ Configure one dedicated Windows 11 Pro machine after completing the native fixtu
   "Base": "main",
   "EditRoots": ["src", "tests"],
   "TestExe": "C:\\Program Files\\dotnet\\dotnet.exe",
-  "TestArgs": ["test"],
-  "SetupExe": "C:\\Program Files\\nodejs\\node.exe",
-  "SetupArgs": ["C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js", "ci"]
+  "TestArgs": ["test", "--no-restore"],
+  "SetupExe": "C:\\Program Files\\dotnet\\dotnet.exe",
+  "SetupArgs": ["restore", "--source", "C:\\PoeTools\\offline-feed"]
 }
 ```
 
