@@ -43,6 +43,13 @@ var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
     AtomicFileChecks.Run(dir, Check);
+    if (OperatingSystem.IsWindows())
+    {
+        var abandoned = new TestOutput();
+        var unpassed = abandoned.Writer;
+        abandoned.Dispose();
+        Check(unpassed.IsClosed, "an aborted worker launch closes its inheritable pipe handle");
+    }
     RunLogChecks.Run();
     WhatsAppChecks.Run(Check);
     LiveChecks.Run(dir);

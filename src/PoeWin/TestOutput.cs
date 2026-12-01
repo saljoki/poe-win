@@ -60,7 +60,11 @@ internal sealed class TestOutput : IDisposable
         try { return read.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult(); }
         catch (Exception ex) when (ex is IOException or TimeoutException) { return "Worker exited without diagnostics"; }
     }
-    public void Dispose() => server.Dispose();
+    public void Dispose()
+    {
+        try { server.DisposeLocalCopyOfClientHandle(); }
+        finally { server.Dispose(); }
+    }
 
     [DllImport("kernel32", SetLastError=true)] static extern uint GetFileType(SafePipeHandle handle);
     [DllImport("kernel32", SetLastError=true)] static extern bool SetHandleInformation(SafePipeHandle handle, uint mask, uint flags);
