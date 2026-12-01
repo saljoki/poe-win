@@ -35,6 +35,7 @@ jobs:
             if ($errors) { throw ($errors -join [Environment]::NewLine) }
           }
           ./tests/TaskOwnership.ps1
+          ./tests/OvernightEnrollment.ps1
   fixture:
     if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
     needs: portable
