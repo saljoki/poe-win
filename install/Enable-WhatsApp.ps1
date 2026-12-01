@@ -10,6 +10,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot TaskOwnership.ps1)
+. (Join-Path $PSScriptRoot BatchLogon.ps1)
 . (Join-Path $PSScriptRoot OperatorCommon.ps1)
 . (Join-Path $PSScriptRoot RoleIdentity.ps1)
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
@@ -37,6 +38,7 @@ try {
         if ($exe -notmatch '\A[A-Za-z]:\\(?:[A-Za-z0-9_. ()-]+\\)*[A-Za-z0-9_. ()-]+\.exe\z' -or
             [IO.Path]::GetFullPath($exe) -cne $exe -or -not [IO.File]::Exists($exe)) { throw 'Expected an absolute trusted executable path.' }
     }
+    Enable-PoeBatchLogon $state $sid $Chat
     Set-OperatorDirectory $dir $sid
     $payload=Join-Path $root ([IO.File]::ReadAllText("$state\version"))
     Copy-Item -LiteralPath "$payload\PoeWin.exe" -Destination "$dir\PoeWin.exe" -Force
@@ -68,4 +70,6 @@ try {
     $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 2)
     Register-ScheduledTask -TaskName PoeWin-WhatsApp -Action $action -User $Chat.UserName -Password $Chat.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -Description $tag -Force | Out-Null
     Start-ScheduledTask -TaskName PoeWin-WhatsApp
-} finally { $guard.Dispose() }
+} finally {
+    try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }
+}

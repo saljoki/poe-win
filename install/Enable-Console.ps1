@@ -10,6 +10,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot TaskOwnership.ps1)
+. (Join-Path $PSScriptRoot BatchLogon.ps1)
 . (Join-Path $PSScriptRoot OperatorCommon.ps1)
 Assert-TailnetEndpoint $Address $Port
 if ([Uri]::CheckHostName($DnsName) -ne 'Dns' -or $ServerCertificate -notmatch '^[0-9a-f]{64}$' -or
@@ -23,6 +24,7 @@ Set-OperatorIdentity $root $sid
 $tag=[IO.File]::ReadAllText("$state\task-owner")
 $name='PoeWin-Console'
 Assert-PoeTask $name $tag
+Enable-PoeBatchLogon $state $sid $Operator
 Set-OperatorDirectory "$root\operator-view" $sid
 Set-OperatorDirectory "$root\operator-controls" $sid -Controls
 $cfg=@{Address=$Address;Port=$Port;DnsName=$DnsName.ToLowerInvariant();ServerCertificate=$ServerCertificate;OperatorCertificate=$OperatorCertificate}
@@ -36,4 +38,6 @@ $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTi
 Register-ScheduledTask -TaskName $name -Action $action -User $Operator.UserName -Password $Operator.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -Description $tag -Force|Out-Null
 Start-ScheduledTask -TaskName $name
 Write-Output "Operator endpoint: https://${DnsName}:$Port/"
-} finally { $guard.Dispose() }
+} finally {
+    try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }
+}

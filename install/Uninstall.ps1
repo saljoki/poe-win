@@ -20,6 +20,8 @@ try {
         $rule=Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
         if ($rule -and $rule.Description -ceq $taskTag) { Remove-NetFirewallRule -Name $name -ErrorAction Stop }
     }
+    . (Join-Path $PSScriptRoot BatchLogon.ps1)
+    Remove-PoeBatchGrants $state
     $waKey=Join-Path (Split-Path $state) 'whatsapp/key.dpapi'
     if ([IO.File]::Exists($waKey)) { [IO.File]::Delete($waKey) }
     if ([IO.File]::Exists("$state\live.sid")) {
