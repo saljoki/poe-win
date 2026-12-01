@@ -200,6 +200,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 var r = runs.Begin("build",active.Repo,active.Spec,"publisher","fix");
                 try
                 {
+                    r = runs.Checkpoint(r, RunPhase.Publishing);
                     var pull=Publish(active,r);
                     if (pull.State=="review") pull=CloseSuperseded(pull);
                     runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
@@ -331,6 +332,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         {
             string rejectedPlan = File.Exists(PlanFeedbackPath(e)) ? File.ReadAllText(PlanFeedbackPath(e)) : "";
             string? operatorNote = File.Exists(PlanNotePath(e)) ? File.ReadAllText(PlanNotePath(e)) : null;
+            run = runs.Checkpoint(run, RunPhase.Planning);
             string plan = jobs.Plan(e,tip,rejectedPlan,operatorNote).Replace("\r\n","\n").Trim();
             if (plan.Length is 0 or > MaxPlan || !PlanTextSafe(plan))
                 throw new InvalidDataException("Plan must be 1.." + MaxPlan + " characters of visible text");
@@ -408,7 +410,9 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 if (pull.RevisionRequested) remote.ConsumeRevisionRequest(e);
                 feedback += "\n" + remote.Feedback(e);
             }
+            run = runs.Checkpoint(run, RunPhase.Authoring);
             var edits = jobs.Author(e,parent,feedback);
+            run = runs.Checkpoint(run, RunPhase.CheckingEdits);
             var tested = ProjectFiles.Apply(parent,edits,target);
             try { SecretScan.Check(parent,edits); }
             catch (CredentialRefused refused)
@@ -419,6 +423,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 throw;
             }
             CheckRun(run);
+            run = runs.Checkpoint(run, RunPhase.Testing);
             try { jobs.Test(run,tested); }
             catch (RepositoryTestFailure failed)
             {
@@ -426,10 +431,12 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 throw;
             }
             CheckRun(run);
+            run = runs.Checkpoint(run, RunPhase.Staging);
             string head = remote.Stage(parent,edits,e.Spec);
             string branch = e.Branch ?? $"poe/{Path.GetFileNameWithoutExtension(e.Spec)[..Math.Min(Path.GetFileNameWithoutExtension(e.Spec).Length,50)]}-{ProjectFiles.Blob(Encoding.UTF8.GetBytes(e.Spec))[..7]}-{e.SpecSha[..7]}";
             var diff = DiffStat.Between(tip.Files,tested); // against the base branch, as Linux §7.1 step 12
             var intent = Act(e,"tested",run.Id,branch,head);
+            run = runs.Checkpoint(run, RunPhase.Publishing);
             var result = Publish(intent,run);
             if (result.State=="review")
             {
@@ -462,6 +469,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         var run = runs.Begin("review",e.Repo,e.Spec,"claude",null) with { Pr=e.Pr, Branch=e.Branch };
         try
         {
+            run = runs.Checkpoint(run, RunPhase.Reviewing);
             var pr = remote.Inspect(e);
             if (pr.Head != e.PublishedHead || pr.State != "open" || pr.Held) throw new StaleReview("Review head changed");
             string draft=FeedbackPath(e)+".review.json";
@@ -483,6 +491,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             remote.SubmitReview(e,assessment,Verify);
             Verify();
             RunStore.Atomic(FeedbackPath(e),assessment.Reason);
+            run = runs.Checkpoint(run, RunPhase.RecordingReview);
             var reviewed = Act(e,"verdict",pr.Head,assessment.Verdict);
             if (reviewed.State=="awaiting_human")
                 notify.Send($"Review {assessment.Verdict}: {Name(e)} {e.Pr?.Url}"+(assessment.Verdict switch { "block" => ". Blocked: needs you.", "changes" => ". Changes requested and the auto-revise limit is reached: needs you.", _ => ". Ready for you." }));

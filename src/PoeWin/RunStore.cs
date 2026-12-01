@@ -6,6 +6,7 @@ namespace PoeWin;
 
 public sealed record Run(string Id, DateTimeOffset Started, DateTimeOffset? Ended, string Status, string Summary)
 {
+    public RunEvent[] Events { get; init; } = [];
     public string Job { get; init; } = "build";
     public string Repo { get; init; } = "fixture";
     public string Spec { get; init; } = "fixture";
@@ -63,8 +64,15 @@ public sealed class RunStore(string state)
         do { id = $"{job}-{repo.ToLowerInvariant().Replace('_','-')}-{now.ToLocalTime():yyyyMMdd-HHmm}-{Guid.NewGuid().ToString("N")[..4]}"; }
         while (Rows().Any(row => Id(row) == id));
         var run = new Run(id, now, null, "running", "Started") { Job=job, Repo=repo, Spec=spec, Agent=agent, Mode=mode };
-        Atomic(Journal, JsonSerializer.Serialize(run, Json));
+        run = Checkpoint(run, RunPhase.Started);
         ExportOverview();
+        return run;
+    }
+
+    internal Run Checkpoint(Run run, RunPhase phase)
+    {
+        run = RunDiagnostics.Append(run, phase);
+        Atomic(Journal, JsonSerializer.Serialize(run, Json));
         return run;
     }
 
@@ -90,13 +98,17 @@ public sealed class RunStore(string state)
     {
         var run = Current();
         if (run != null)
-            Finish(run, "fail", "Supervisor interrupted before completion");
+            Finish(run.Ended == null ? RunDiagnostics.Append(run, RunPhase.Interrupted) : run, "fail", "Supervisor interrupted before completion");
     }
 
     public void Finish(Run run, string status, string summary)
     {
         if (run.Ended == null)
         {
+            run = RunDiagnostics.Append(run, status switch {
+                "ok" => RunPhase.Completed, "deferred" or "skipped" => RunPhase.Deferred, "paused" => RunPhase.Paused,
+                "auth" => RunPhase.Auth, "limit" => RunPhase.Limit, _ => RunPhase.Failed
+            });
             run = run with { Ended = DateTimeOffset.UtcNow, Status = status, Summary = summary };
             Atomic(Journal, JsonSerializer.Serialize(run, Json));
         }
@@ -116,7 +128,7 @@ public sealed class RunStore(string state)
                     duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
                     run.Status, run.Branch, run.Pr,
                     tests = run.Job is "review" or "plan" ? "none" : run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = run.Diff, run.Verdict,
-                    run.Summary, log_dir = run.Id
+                    run.Summary, run.Events, log_dir = run.Id
                 };
                 output.Write(JsonSerializer.SerializeToUtf8Bytes(record, Json));
                 output.WriteByte((byte)'\n');
@@ -150,7 +162,7 @@ public sealed class RunStore(string state)
         var recent=rows.TakeLast(50).AsEnumerable().Reverse().Select(r=>Safe(()=>(object)new {
             id=Id(r),job=S(r,"job"),spec=S(r,"spec"),status=r.TryGetProperty("status",out var st)?st.ToString():"",
             summary=Short(r.TryGetProperty("summary",out var msg)?msg.ToString():""),started=S(r,"started"),ended=S(r,"ended"),
-            pr=PrUrl(r),verdict=S(r,"verdict"),
+            pr=PrUrl(r),verdict=S(r,"verdict"),events=RunDiagnostics.Export(r).ToArray(),
             diff=r.TryGetProperty("diff",out var d) && d.ValueKind==JsonValueKind.Object ? d.Clone() : (JsonElement?)null })).Where(x=>x!=null).ToArray();
         // Scorecard (Linux §10): the last 14 local days, from the ledger.
         var today=DateTimeOffset.Now.Date;
