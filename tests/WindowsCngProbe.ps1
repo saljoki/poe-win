@@ -64,16 +64,17 @@ try {
         if ($clock.Elapsed.TotalMinutes -gt 5) { throw 'Diagnostic task timed out.' }
     } while ($info.LastRunTime.Year -lt 2000 -or $current -in @('Running','Queued'))
     $count=0
+    $variant='(ordinary|ordinary-private-dacl|disable-privs|disable-privs-private-dacl|write-restricted|write-restricted-private-dacl|write-restricted-disable-privs|production)'
     if ([IO.File]::Exists("$private\results.txt")) {
         foreach ($line in [IO.File]::ReadAllLines("$private\results.txt")) {
-            if ($line -cmatch '\Arow token=(ordinary|production|extra-write-restricted|extra-restricted-code) hive=(absent|loaded|unloaded) env=(minimal|profile-paths|machine-paths|windows-paths) pid=([0-9]{1,10}) load=([0-9]{1,10})\z') {
-                $childIds+=[int]$Matches[4]; $count++; Write-Output $line
-            } elseif ($line -cmatch '\Aendpoints token=(ordinary|production) CNG=[0-9]{1,10} KsecDD=[0-9]{1,10}\z' -or
+            if ($line -cmatch ("\Arow token=$variant image=(bcrypt|bcryptprimitives|cryptbase) pid=([0-9]{1,10}) preloaded=[01] load=[0-9]{1,10}\z")) {
+                $childIds+=[int]$Matches[3]; $count++; Write-Output $line
+            } elseif ($line -cmatch ("\Aendpoints token=$variant access=(read|write|read-write) CNG=[0-9]{1,10} KsecDD=[0-9]{1,10}\z") -or
                 $line -cmatch '\Afailure stage=[a-z-]{1,50} code=[0-9]{1,10}\z') { Write-Output $line }
             else { throw 'Unexpected diagnostic record format.' }
         }
     }
-    if ($info.LastTaskResult -ne 0 -or $count -ne 20) { throw "Incomplete diagnostic: $count rows, task result $($info.LastTaskResult)." }
+    if ($info.LastTaskResult -ne 0 -or $count -ne 24) { throw "Incomplete diagnostic: $count rows, task result $($info.LastTaskResult)." }
 } finally {
     if ($registered) {
         Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue

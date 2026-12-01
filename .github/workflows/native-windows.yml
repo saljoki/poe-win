@@ -34,7 +34,7 @@ jobs:
         run: |
           call "%POE_VCVARS%"
           if errorlevel 1 exit /b 1
-          cl /nologo /O2 /EHsc /std:c++17 /MT /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C tests\CngProbe.cpp /Fe:"%RUNNER_TEMP%\poe-cng-probe.exe" /link advapi32.lib user32.lib userenv.lib crypt32.lib delayimp.lib /DELAYLOAD:advapi32.dll /DELAYLOAD:user32.dll /DELAYLOAD:userenv.dll /DELAYLOAD:crypt32.dll
+          cl /nologo /O2 /EHsc /std:c++17 /MT /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C tests\CngProbe.cpp /Fe:"%RUNNER_TEMP%\poe-cng-probe.exe" /link advapi32.lib user32.lib crypt32.lib delayimp.lib /DELAYLOAD:advapi32.dll /DELAYLOAD:user32.dll /DELAYLOAD:crypt32.dll
           if errorlevel 1 exit /b 1
           dumpbin /nologo /dependents "%RUNNER_TEMP%\poe-cng-probe.exe" > "%RUNNER_TEMP%\poe-cng-dependencies.txt"
           if errorlevel 1 exit /b 1

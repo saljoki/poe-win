@@ -2,7 +2,6 @@
 // The broker creates children from its own protected binary with a fixed command line.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <userenv.h>
 #include <wincrypt.h>
 #include <sddl.h>
 #include <stdio.h>
@@ -56,15 +55,22 @@ wstring KnownDir(UINT (WINAPI *getter)(LPWSTR,UINT)) {
     UINT n=getter(path,MAX_PATH); Check(n && n<MAX_PATH,"system-directory"); return path;
 }
 // No user-supplied file names, environment lookups, crypto operations or diagnostics in the child.
-int Child() {
-    if (GetModuleHandleW(L"bcrypt.dll")) return 0x20000001; // startup had already loaded it
+struct Image {const wchar_t* flag; const wchar_t* file; const char* label;};
+constexpr Image images[]={
+    {L"--child-bcrypt",L"bcrypt.dll","bcrypt"},
+    {L"--child-primitives",L"bcryptprimitives.dll","bcryptprimitives"},
+    {L"--child-cryptbase",L"cryptbase.dll","cryptbase"}
+};
+int Child(const Image& image) {
+    bool preloaded=GetModuleHandleW(image.file)!=nullptr;
     wchar_t dll[MAX_PATH]{};
     UINT n=GetSystemDirectoryW(dll,MAX_PATH);
-    if (!n || n+12>=MAX_PATH) return 0x20000002;
-    wcscat_s(dll,L"\\bcrypt.dll");
+    if (!n || n+wcslen(image.file)+2>MAX_PATH) return ERROR_BAD_PATHNAME;
+    wcscat_s(dll,L"\\"); wcscat_s(dll,image.file);
     HMODULE h=LoadLibraryExW(dll,nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!h) return static_cast<int>(GetLastError());
-    FreeLibrary(h); return 0;
+    DWORD code=h ? ERROR_SUCCESS : GetLastError();
+    if (h) FreeLibrary(h);
+    return static_cast<int>(code | (preloaded ? 0x20000000u : 0u));
 }
 void ReadCredential(const wstring& root,Handle& primary) {
     Handle f;
@@ -80,14 +86,21 @@ void ReadCredential(const wstring& root,Handle& primary) {
     SecureZeroMemory(output.pbData,output.cbData); LocalFree(output.pbData);
     if (!ok) throw Failure{"logon-fixture-user",error};
 }
-void Restrict(HANDLE primary,PSID unique,PSID logon,const wchar_t* extra,const wstring& logonName,const wstring& uniqueName,Handle& target) {
-    Local additional;
-    SID_AND_ATTRIBUTES sids[3]={{unique,0},{logon,0},{}};
-    if (extra) {
-        Check(ConvertStringSidToSidW(extra,&additional.p),"diagnostic-sid");
-        sids[2].Sid=additional.p;
+void MakeToken(HANDLE primary,DWORD flags,bool privateDefault,PSID unique,PSID logon,
+               const wstring& logonName,const wstring& uniqueName,Handle& target) {
+    if (!flags) {
+        Check(DuplicateTokenEx(primary,MAXIMUM_ALLOWED,nullptr,SecurityImpersonation,TokenPrimary,&target.h),"duplicate-token");
+    } else {
+        SID_AND_ATTRIBUTES sids[2]={{unique,0},{logon,0}};
+        bool writeRestricted=(flags&WRITE_RESTRICTED)!=0;
+        Check(CreateRestrictedToken(primary,flags,0,nullptr,0,nullptr,writeRestricted?2:0,writeRestricted?sids:nullptr,&target.h),"comparison-token");
     }
-    Check(CreateRestrictedToken(primary,DISABLE_MAX_PRIVILEGE|WRITE_RESTRICTED,0,nullptr,0,nullptr,extra?3:2,sids,&target.h),"restricted-token");
+    if (!privateDefault) {
+        // Keep even the new-token default DACL equal to the original account DACL.
+        auto original=Info(primary,TokenDefaultDacl);
+        Check(SetTokenInformation(target.h,TokenDefaultDacl,original.data(),static_cast<DWORD>(original.size())),"copy-original-default-dacl");
+        return;
+    }
     Local sd;
     Security(L"D:(A;;GA;;;SY)(A;;GA;;;"+logonName+L")(A;;GA;;;"+uniqueName+L")",sd);
     BOOL present=FALSE,def=FALSE; TOKEN_DEFAULT_DACL dacl{};
@@ -116,36 +129,9 @@ struct Desktop {
         name+=L"\\Default";
     }
 };
-struct Profile {
-    HANDLE token; PROFILEINFOW pi{};
-    explicit Profile(HANDLE value):token(value) {}
-    void Load() {
-        pi.dwSize=sizeof(pi); pi.dwFlags=PI_NOUI;
-        wchar_t name[]=L"PoeCngDiag"; pi.lpUserName=name;
-        Check(LoadUserProfileW(token,&pi),"load-fixture-profile");
-    }
-    void Unload() {
-        Check(UnloadUserProfile(token,pi.hProfile),"unload-fixture-profile");
-        pi.hProfile=nullptr;
-    }
-    ~Profile() { if(pi.hProfile) UnloadUserProfile(token,pi.hProfile); }
-};
-std::vector<wchar_t> Env(const wstring& work,HANDLE profileToken,bool machinePaths=false,bool userPaths=true) {
+std::vector<wchar_t> Env(const wstring& work) {
     auto system=KnownDir(GetSystemDirectoryW), windows=KnownDir(GetWindowsDirectoryW);
     std::vector<wstring> vars{L"PATH="+system,L"SystemRoot="+windows,L"TEMP="+work,L"TMP="+work,L"WINDIR="+windows};
-    if (profileToken) {
-        void* raw=nullptr;
-        Check(CreateEnvironmentBlock(&raw,profileToken,FALSE),"profile-environment");
-        // Inherit neither the broker environment nor any credential/provider variables.
-        for (auto p=static_cast<const wchar_t*>(raw);*p;p+=wcslen(p)+1) {
-            if (userPaths) for (auto n:{L"APPDATA=",L"LOCALAPPDATA=",L"USERPROFILE="})
-                if (!_wcsnicmp(p,n,wcslen(n))) vars.emplace_back(p);
-            if (machinePaths) for (auto n:{L"ALLUSERSPROFILE=",L"ProgramData=",L"SystemDrive=",L"ProgramFiles="})
-                if (!_wcsnicmp(p,n,wcslen(n))) vars.emplace_back(p);
-        }
-        DestroyEnvironmentBlock(raw);
-    }
-    std::sort(vars.begin(),vars.end(),[](const wstring& a,const wstring& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> result;
     for (const auto& var:vars) {result.insert(result.end(),var.begin(),var.end());result.push_back(0);}
     result.push_back(0); return result;
@@ -165,28 +151,34 @@ struct JobAttrs {
     }
     ~JobAttrs(){ if(list) DeleteProcThreadAttributeList(list); }
 };
-void Probe(HANDLE token,const char* variant,const char* hive,const char* environment,const wstring& app,const wstring& work,
+void Probe(HANDLE token,const char* variant,const Image& image,const wstring& app,const wstring& work,
            Desktop& desk,JobAttrs& job,std::vector<wchar_t>& env,FILE* report){
     STARTUPINFOEXW start{}; start.StartupInfo.cb=sizeof(start); start.StartupInfo.lpDesktop=desk.name.data(); start.lpAttributeList=job.list;
-    auto cmd=L"\""+app+L"\" --child";
+    auto cmd=L"\""+app+L"\" "+image.flag;
     PROCESS_INFORMATION info{};
     Check(CreateProcessAsUserW(token,app.c_str(),cmd.data(),nullptr,nullptr,FALSE,
           EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW,env.data(),work.c_str(),&start.StartupInfo,&info),"start-fixed-probe");
     Handle process,thread; process.h=info.hProcess; thread.h=info.hThread;
     Check(WaitForSingleObject(process.h,12000)==WAIT_OBJECT_0,"probe-timeout");
     DWORD code; Check(GetExitCodeProcess(process.h,&code),"probe-exit");
-    fprintf(report,"row token=%s hive=%s env=%s pid=%lu load=%lu\n",variant,hive,environment,info.dwProcessId,code); fflush(report);
+    bool preloaded=(code&0xffff0000u)==0x20000000u;
+    if (preloaded) code&=0xffffu;
+    fprintf(report,"row token=%s image=%s pid=%lu preloaded=%u load=%lu\n",variant,image.label,info.dwProcessId,preloaded?1u:0u,code); fflush(report);
 }
-DWORD Device(const wchar_t* name) {
-    Handle f; f.h=CreateFileW(name,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+DWORD Device(const wchar_t* name,DWORD access) {
+    Handle f; f.h=CreateFileW(name,access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
     return f.h==INVALID_HANDLE_VALUE ? GetLastError() : 0;
 }
 void Endpoints(HANDLE token,const char* name,FILE* report) {
-    Check(ImpersonateLoggedOnUser(token),"impersonate-for-device-read-open");
-    DWORD cng=Device(L"\\\\?\\GLOBALROOT\\Device\\CNG");
-    DWORD ksec=Device(L"\\\\?\\GLOBALROOT\\Device\\KsecDD");
+    Check(ImpersonateLoggedOnUser(token),"impersonate-for-device-open");
+    struct Access {DWORD value;const char* name;};
+    for (auto requested:{Access{GENERIC_READ,"read"},Access{GENERIC_WRITE,"write"},Access{GENERIC_READ|GENERIC_WRITE,"read-write"}}) {
+        DWORD cng=Device(L"\\\\?\\GLOBALROOT\\Device\\CNG",requested.value);
+        DWORD ksec=Device(L"\\\\?\\GLOBALROOT\\Device\\KsecDD",requested.value);
+        fprintf(report,"endpoints token=%s access=%s CNG=%lu KsecDD=%lu\n",name,requested.name,cng,ksec);
+    }
     Check(RevertToSelf(),"revert-device-probe");
-    fprintf(report,"endpoints token=%s CNG=%lu KsecDD=%lu\n",name,cng,ksec); fflush(report);
+    fflush(report);
 }
 int Matrix() {
     Handle broker; Check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&broker.h),"read-broker-identity");
@@ -207,34 +199,32 @@ int Matrix() {
         Check(userName.rfind(L"S-1-5-21-",0)==0,"local-user");
         auto uniqueName=L"S-1-9-"+userName.substr(6); Local unique;
         Check(ConvertStringSidToSidW(uniqueName.c_str(),&unique.p),"unique-restriction");
-        Handle restricted, services, code;
-        Restrict(primary.h,unique.p,logon,nullptr,logonName,uniqueName,restricted);
-        Restrict(primary.h,unique.p,logon,L"S-1-5-33",logonName,uniqueName,services);
-        Restrict(primary.h,unique.p,logon,L"S-1-5-12",logonName,uniqueName,code);
         Desktop desktop; desktop.Make(logonName,uniqueName);
         JobAttrs job;
-        auto minimal=Env(work,nullptr);
-        Profile profile(primary.h);
+        auto minimal=Env(work);
         HKEY hk{}; LONG key=RegOpenKeyExW(HKEY_USERS,userName.c_str(),0,KEY_READ,&hk);
         if(key==ERROR_SUCCESS)RegCloseKey(hk);
-        Check(key==ERROR_FILE_NOT_FOUND,"require-previously-unloaded-fixture-hive");
-        auto run=[&](const char* hive,const char* layout,std::vector<wchar_t>& env){
-            Probe(primary.h,"ordinary",hive,layout,app,work,desktop,job,env,report.get());
-            Probe(restricted.h,"production",hive,layout,app,work,desktop,job,env,report.get());
-            Probe(services.h,"extra-write-restricted",hive,layout,app,work,desktop,job,env,report.get());
-            Probe(code.h,"extra-restricted-code",hive,layout,app,work,desktop,job,env,report.get());
+        Check(key==ERROR_FILE_NOT_FOUND,"require-unloaded-fixture-hive");
+        struct Variant {const char* name; DWORD flags; bool privateDefault;};
+        const Variant variants[]={
+            {"ordinary",0,false},
+            {"ordinary-private-dacl",0,true},
+            {"disable-privs",DISABLE_MAX_PRIVILEGE,false},
+            {"disable-privs-private-dacl",DISABLE_MAX_PRIVILEGE,true},
+            {"write-restricted",WRITE_RESTRICTED,false},
+            {"write-restricted-private-dacl",WRITE_RESTRICTED,true},
+            {"write-restricted-disable-privs",WRITE_RESTRICTED|DISABLE_MAX_PRIVILEGE,false},
+            {"production",WRITE_RESTRICTED|DISABLE_MAX_PRIVILEGE,true}
         };
-        run("absent","minimal",minimal);
-        auto machineEnv=Env(work,primary.h,true,false);
-        Probe(primary.h,"ordinary","absent","machine-paths",app,work,desktop,job,machineEnv,report.get());
-        Probe(restricted.h,"production","absent","machine-paths",app,work,desktop,job,machineEnv,report.get());
-        Endpoints(primary.h,"ordinary",report.get()); Endpoints(restricted.h,"production",report.get());
-        profile.Load(); run("loaded","minimal",minimal);
-        auto profEnv=Env(work,primary.h); run("loaded","profile-paths",profEnv);
-        auto windowsEnv=Env(work,primary.h,true,true);
-        Probe(primary.h,"ordinary","loaded","windows-paths",app,work,desktop,job,windowsEnv,report.get());
-        Probe(restricted.h,"production","loaded","windows-paths",app,work,desktop,job,windowsEnv,report.get());
-        profile.Unload(); run("unloaded","minimal",minimal);
+        for(const auto& v:variants) {
+            Handle candidate; HANDLE used=primary.h;
+            if (v.flags || v.privateDefault) {
+                MakeToken(primary.h,v.flags,v.privateDefault,unique.p,logon,logonName,uniqueName,candidate);
+                used=candidate.h;
+            }
+            for(const auto& image:images) Probe(used,v.name,image,app,work,desktop,job,minimal,report.get());
+            Endpoints(used,v.name,report.get());
+        }
         return 0;
     } catch (const Failure& e) {
         fprintf(report.get(),"failure stage=%s code=%lu\n",e.stage,e.error); return 1;
@@ -242,7 +232,7 @@ int Matrix() {
 }
 }
 int wmain(int argc,wchar_t** argv) {
-    if(argc==2 && !wcscmp(argv[1],L"--child")) return Child();
+    if(argc==2) for(const auto& image:images) if(!wcscmp(argv[1],image.flag)) return Child(image);
     if(argc==2 && !wcscmp(argv[1],L"--matrix")) { try { return Matrix(); } catch (...) {return 2;} }
     return 3;
 }
