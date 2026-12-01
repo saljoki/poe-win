@@ -290,7 +290,18 @@ static class OvernightChecks
             new NativeJobs(home,Path.Combine(home,"work-"+sid),password,t));
         var coordinator=new Coordinator(state,[Pipe(configured[0],http1),Pipe(configured[1],http2)]);
         using var guard=new RunStore(state).Lock();
-        if (coordinator.Run(TargetCatalog.MaxUnits(state))!=4 ||
+        string phase=Path.Combine(state,"drill-phase");
+        File.WriteAllText(phase,"coordinator entered");
+        int units;
+        try { units=coordinator.Run(TargetCatalog.MaxUnits(state)); }
+        catch (Exception ex)
+        {
+            // Record only the exception class/code. Never relay CLI output or credentials.
+            File.WriteAllText(phase,$"coordinator failed {ex.GetType().Name} 0x{ex.HResult:X8}");
+            throw;
+        }
+        File.WriteAllText(phase,$"checked {units} units");
+        if (units!=4 ||
             new QueueStore(state).Read().Values.Count(e=>e.State=="awaiting_human")!=2 ||
             first.PrCreated!=1 || second.PrCreated!=1 || first.ReviewPosts!=1 || second.ReviewPosts!=1)
             throw new Exception("Two-target Windows native overnight drill failed");
