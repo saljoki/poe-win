@@ -16,14 +16,32 @@ try {
     Get-ChildItem -LiteralPath $StubPayload -File|Copy-Item -Destination $stub
     $fixture=Join-Path $stub PoeWin.Tests.exe
     & "$repo\install\Enable-WhatsApp.ps1" -Chat ([PSCredential]::new("$env:COMPUTERNAME\PoeWinChat",$password)) -NodeExe $fixture -ClaudeExe $fixture -AgentKey (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
-    $clock=[Diagnostics.Stopwatch]::StartNew()
-    while ([IO.File]::ReadAllText("$root\whatsapp\status.json") -ne 'offline console and status ACL verified') {
-        if ($clock.Elapsed.TotalSeconds -gt 60) { throw 'Offline signed-out task identity, console or status ACL probe failed' }
-        Start-Sleep -Milliseconds 300
+    $settings=(Get-ScheduledTask -TaskName PoeWin-WhatsApp).Settings
+    if ($settings.RestartCount -ne 5 -or [Xml.XmlConvert]::ToTimeSpan($settings.RestartInterval) -ne [TimeSpan]::FromMinutes(2)) {
+        throw 'Unexpected scheduled chat retry limit or interval.'
     }
-    Write-Output 'PASS chat account console, protected state and shared status write'
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $stream=[IO.File]::Open("$root\whatsapp\status.json",'Open','Read','ReadWrite')
+        try {
+            $reader=[IO.StreamReader]::new($stream)
+            try {$observed=$reader.ReadToEnd()} finally {$reader.Dispose()}
+        } finally {$stream.Dispose()}
+        if ($observed -ceq 'offline second chat is running') {break}
+        if ($clock.Elapsed.TotalMinutes -gt 4) {
+            $info=Get-ScheduledTaskInfo -TaskName PoeWin-WhatsApp
+            throw ('Chat did not restart after a clean exit. Last task result 0x{0:X8}.' -f $info.LastTaskResult)
+        }
+        Start-Sleep -Milliseconds 300
+    } while ($true)
+    Write-Output 'PASS chat account console, protected state, status write and scheduled retry after clean exit'
 } finally {
     Stop-ScheduledTask PoeWin-WhatsApp -ErrorAction SilentlyContinue
+    $stopping=[Diagnostics.Stopwatch]::StartNew()
+    while ((Get-ScheduledTask -TaskName PoeWin-WhatsApp -ErrorAction SilentlyContinue).State -eq 'Running') {
+        if ($stopping.Elapsed.TotalSeconds -gt 30) {throw 'Chat task did not stop before uninstall.'}
+        Start-Sleep -Milliseconds 200
+    }
     & "$repo\install\Uninstall.ps1"
     if ($user) { Remove-LocalUser -SID $user.SID }
 }

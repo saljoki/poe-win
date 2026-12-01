@@ -11,6 +11,12 @@ internal sealed record ChatStatus(string? creator, long? last_poll_at, string? l
 
 internal static class WhatsApp
 {
+    // The scheduled lane should stay online until the operator stops its task.
+    // A CLI that returned on its own needs Task Scheduler's bounded restart
+    // even if it considered that individual conversation successful.
+    internal static int ScheduledExit(uint childCode) =>
+        childCode == 0 ? 1067 /* ERROR_PROCESS_ABORTED */ : unchecked((int)childCode);
+
     public static int Lease(string directory)
     {
         Directory.CreateDirectory(directory);
