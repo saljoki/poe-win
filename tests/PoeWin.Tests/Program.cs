@@ -35,6 +35,7 @@ try
 {
     RunLogChecks.Run();
     WhatsAppChecks.Run(Check);
+    DailyTriageChecks.Run(dir,Check);
     var store = new RunStore(dir);
     using (store.Lock())
     {

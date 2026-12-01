@@ -79,13 +79,18 @@ public sealed class RunStore(string state)
     static string? Id(JsonElement row) =>
         row.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
 
-    IEnumerable<JsonElement> Rows()
+    internal IEnumerable<JsonElement> Rows(bool completeOnly=false)
     {
         if (!File.Exists(Ledger)) yield break;
         using var input = new FileStream(Ledger, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         using var reader = new StreamReader(input);
         while (reader.ReadLine() is string line)
         {
+            if(completeOnly && reader.EndOfStream)
+            {
+                byte[] last=new byte[1];
+                if(input.Position==0 || RandomAccess.Read(input.SafeFileHandle,last,input.Position-1)!=1 || last[0]!=(byte)'\n') yield break;
+            }
             JsonDocument doc;
             try { doc = JsonDocument.Parse(line); }
             catch (JsonException) { continue; }

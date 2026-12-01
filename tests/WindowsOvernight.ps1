@@ -12,6 +12,10 @@ foreach ($name in $fixtureUsers) { if (Get-LocalUser -Name $name -ErrorAction Si
 & "$repo\install\Install.ps1" -Payload $Payload
 $users=@();$credentials=@();$taskCreated=$false
 try {
+    # The native drill supplies a fake publisher key. Its daily CI report must
+    # stay offline even if a calendar trigger falls inside this fixture.
+    Disable-ScheduledTask -TaskPath '\' -TaskName PoeWin-Triage | Out-Null
+    Stop-ScheduledTask -TaskPath '\' -TaskName PoeWin-Triage
     foreach ($name in $fixtureUsers) {
         $pass=ConvertTo-SecureString (([guid]::NewGuid().ToString('N'))+'aA1!') -AsPlainText -Force
         $users+=New-LocalUser -Name $name -Password $pass
