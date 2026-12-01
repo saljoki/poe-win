@@ -27,7 +27,7 @@ internal static class WorkerPackageToken
 
     // Check the kernel's token and job assignment before the first worker instruction.
     // Closing the owning job on any error terminates the suspended process.
-    internal static void Verify(SafeFileHandle process, SafeFileHandle job, SecurityIdentifier worker, SecurityIdentifier package, SecurityIdentifier capability)
+    internal static SafeAccessTokenHandle OpenVerified(SafeFileHandle process, SafeFileHandle job, SecurityIdentifier worker, SecurityIdentifier package, SecurityIdentifier capability)
     {
         if (!IsProcessInJob(process, job, out bool member)) throw new Win32Exception(Marshal.GetLastWin32Error());
         if (!member) throw new InvalidDataException("Worker was created outside the supervisor job");
@@ -48,16 +48,17 @@ internal static class WorkerPackageToken
             // Test the actual suspended token against two descriptors. Windows
             // Server may reject TokenIsLessPrivilegedAppContainer with error 87.
             if (!DuplicateToken(token, 2, out var impersonation)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            using (impersonation)
+            try
             {
                 if (!GrantsRead(impersonation, package.Value) || GrantsRead(impersonation, "S-1-15-2-1"))
                     throw new InvalidDataException("Worker token failed the package access boundary");
-                WindowsIdentity.RunImpersonated(impersonation, VerifyPrivateRegistry);
+                return impersonation;
             }
+            catch { impersonation.Dispose(); throw; }
         }
     }
 
-    static void VerifyPrivateRegistry()
+    internal static void VerifyPrivateRegistry()
     {
         // Use the package resource selected by Windows for this token. A missing
         // mapping or a different failure is not proof that writes are denied.

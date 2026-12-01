@@ -54,7 +54,7 @@ internal sealed class WindowsJob : IDisposable
                 string installed = Path.GetDirectoryName(app) ?? throw new InvalidDataException("Missing worker binary directory");
                 string environment = WorkerEnvironment.Build(instance.profile.UserProfileDirectory, instance.work.Path, installed);
                 instance.Spawn(token, app, installed, args, output:output, worker:worker, package:package,
-                    workerEnvironment:environment);
+                    workerEnvironment:environment, workerState:state);
             }
             return instance;
         }
@@ -76,7 +76,7 @@ internal sealed class WindowsJob : IDisposable
         catch { instance.Dispose(); throw; }
     }
 
-    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null, string? workerEnvironment = null)
+    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null, string? workerEnvironment = null, string? workerState = null)
     {
         IntPtr size = IntPtr.Zero;
         int count = 1 + (terminal == null ? 0 : 1) + (output == null ? 0 : 1) + (package == null ? 0 : 2);
@@ -151,9 +151,11 @@ internal sealed class WindowsJob : IDisposable
             using var thread = new SafeFileHandle(info.Thread, true);
             if (token != null)
             {
-                if (!OperatingSystem.IsWindows() || worker == null || package == null || registryRead == null)
+                if (!OperatingSystem.IsWindows() || worker == null || package == null || registryRead == null || profile == null || workerState == null)
                     throw new InvalidDataException("Missing worker isolation identity");
-                WorkerPackageToken.Verify(process, job, worker, package, registryRead);
+                using var verified=WorkerPackageToken.OpenVerified(process, job, worker, package, registryRead);
+                profile.EnsureRegistrySealed(workerState, verified, package);
+                WindowsIdentity.RunImpersonated(verified,WorkerPackageToken.VerifyPrivateRegistry);
                 if (ResumeThread(thread) != 1) throw new InvalidOperationException("Could not resume the verified worker");
             }
             GC.KeepAlive(output);
