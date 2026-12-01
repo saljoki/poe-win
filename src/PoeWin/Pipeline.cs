@@ -301,9 +301,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         try
         {
             // One handle for every check and the read, so the file cannot be swapped or grown in between.
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (File.GetAttributes(stream.SafeFileHandle).HasFlag(FileAttributes.ReparsePoint)) return null;
-            if (OperatingSystem.IsWindows() && LinkCount(stream.SafeFileHandle) != 1) return null;
+            using var stream = OperatorFile.OpenRead(path);
             var buffer = new byte[OperatorConsole.MaxNoteBytes + 1];
             int read = 0, n;
             while (read < buffer.Length && (n = stream.Read(buffer, read, buffer.Length - read)) > 0) read += n;
@@ -313,14 +311,6 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException) { return null; }
     }
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-    struct FileInfoByHandle { public uint Attributes; public long Created, Accessed, Written; public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out FileInfoByHandle info);
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    static uint LinkCount(Microsoft.Win32.SafeHandles.SafeFileHandle handle) =>
-        GetFileInformationByHandle(handle, out var info) ? info.Links : 0;
-
     void Plan(QueueEntry e, Snapshot tip)
     {
         var run = runs.Begin("plan",e.Repo,e.Spec,"codex","plan");
