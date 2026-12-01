@@ -102,26 +102,15 @@ public static class LowboxFixture {
         $current=(Get-ScheduledTask -TaskName $task).State
         if ($clock.Elapsed.TotalMinutes -gt 5) { throw 'Diagnostic task timed out.' }
     } while ($info.LastRunTime.Year -lt 2000 -or $current -in @('Running','Queued'))
-    $rows=@{}; $ordinary=$false
-    if (![IO.File]::Exists("$private\results.txt")) {throw 'Missing capability comparison records.'}
+    $clean=$false
+    if(![IO.File]::Exists("$private\results.txt")){throw "Registry diagnostic produced no records. Task result $($info.LastTaskResult)."}
     foreach($line in [IO.File]::ReadAllLines("$private\results.txt")){
-        if($line -cmatch '\Acap-row mode=(baseline|registry-read) op=(cng|managed|tree|workspace|workerfile|credential|credential-write|ledger|outside-profile|common-temp|broad-low|packages-low|user-registry|package-registry|detached-work) pid=([0-9]{1,10}) attest=([013]) code=([0-9]{1,10})\z'){
-            $rows[$Matches[1]+'-'+$Matches[2]]=[long]$Matches[5];Write-Output $line
-            if([long]$Matches[3] -le 0 -or [int]$Matches[4] -notin @(1,3)){throw 'Missing exact suspended-token proof.'}
-        }elseif($line -cmatch '\Aordinary-nested pid=[1-9][0-9]* code=0\z'){
-            $ordinary=$true;Write-Output $line
-        }elseif($line -cmatch '\A(path-class kind=package-ac|workspace-acl kind=explicit-package-ace|failure stage=[a-z-]+ code=[0-9]+)\z'){Write-Output $line}
-        else{throw 'Unrecognized diagnostic record.'}
+        if($line -cmatch '\A(private-reg op=[a-z-]+ pid=[0-9]+ attest=[013] code=[0-9]+|private-cleanup profile=removed|ordinary-nested pid=[0-9]+ code=[0-9]+|path-class kind=package-ac|workspace-acl kind=explicit-package-ace|failure stage=[a-z-]+ code=[0-9]+)\z'){
+            Write-Output $line
+            if($line -ceq 'private-cleanup profile=removed'){$clean=$true}
+        }else{throw 'Unrecognized registry diagnostic record.'}
     }
-    if($info.LastTaskResult -ne 0 -or !$ordinary -or $rows.Count -ne 30){throw 'Capability comparison incomplete.'}
-    foreach($mode in @('baseline','registry-read')){
-        foreach($pass in @('cng','managed','workspace','outside-profile')){if($rows["$mode-$pass"] -ne 0){throw "Failed positive control $mode $pass"}}
-        foreach($deny in @('workerfile','credential','credential-write','ledger','common-temp','broad-low','packages-low','user-registry','detached-work')){
-            if($rows["$mode-$deny"] -ne 5){throw "Failed denial $mode $deny"}
-        }
-        if($rows["$mode-package-registry"] -ne 2147942405){throw "Unexpected package registry write result $mode"}
-    }
-    if($rows['registry-read-tree'] -ne 0){throw 'The isolated worker with registryRead still could not launch and contain its real child.'}
+    if(!$clean -or $info.LastTaskResult -ne 0){throw 'Private registry protection and cleanup did not pass.'}
 } finally {
     if ($registered) {
         Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue

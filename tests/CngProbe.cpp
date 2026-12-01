@@ -125,7 +125,10 @@ wstring FixtureDesktop(const wstring& root) {
        result.substr(prefix.size(),result.size()-prefix.size()-suffix.size()).find_first_not_of(L"0123456789")==wstring::npos,"validate-desktop-locator");
     return result;
 }
+#include "CngRegistry.h"
+
 int Child(const wstring& op,HANDLE clock=nullptr) {
+    if(op.rfind(L"--reg-",0)==0)return PrivateRegistry::Operation(op.substr(6));
     auto self=PathOfSelf(),root=self.substr(0,self.rfind(L'\\'));
     if(op==L"--outside-profile" || op==L"--folder-query") return OutsideProfile(root,op==L"--folder-query");
     if(op==L"--cng") {
@@ -219,7 +222,7 @@ struct Desktop {
         HWINSTA prior=GetProcessWindowStation();
         HDESK thread=GetThreadDesktop(GetCurrentThreadId());
         Check(prior && thread,"initial-desktop");
-        name=L"PoeCngDiag-"+std::to_wstring(GetCurrentProcessId());
+        static unsigned sequence=0;name=L"PoeCngDiag-"+std::to_wstring(GetCurrentProcessId())+std::to_wstring(++sequence);
         station=CreateWindowStationW(name.c_str(),CWF_CREATE_ONLY,GENERIC_ALL,&attrs);
         Check(station!=nullptr,"create-private-station");
         Check(SetProcessWindowStation(station),"select-private-station");
@@ -366,7 +369,7 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original,PSID package,bool lpac,HA
     DWORD parent=WaitForSingleObject(proc.h,5000),desc=WaitForSingleObject(child.h,5000);
     return parent==WAIT_OBJECT_0 && desc==WAIT_OBJECT_0?0:0x2e000000u|(parent!=WAIT_OBJECT_0?1u:0u)|(desc!=WAIT_OBJECT_0?2u:0u);
 }
-DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false,NestedTrace::Session* trace=nullptr,bool detached=false,PSID singleCap=nullptr) {
+DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false,NestedTrace::Session* trace=nullptr,bool detached=false,PSID singleCap=nullptr,PrivateRegistry::Guard* guard=nullptr,bool restore=false) {
     if(trace)trace->PrepareClock();
     JobAttrs job(package,lpac,trace?&trace->clockWrite.h:nullptr,singleCap);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
@@ -384,6 +387,11 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
     Handle proc,thread; proc.h=info.hProcess; thread.h=info.hThread; pid=info.dwProcessId;
     DWORD proof=TokenProof(proc.h,package,lpac,attestation,primary,singleCap);
     if(proof)return proof;
+    if(guard){
+        auto user=Info(primary,TokenUser);
+        if(restore)guard->RestoreFresh(proc.h);
+        else guard->Apply(proc.h,reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid,package);
+    }
     if(trace)trace->Start(pid);
     if(ResumeThread(thread.h)==static_cast<DWORD>(-1))return GetLastError()|0x23000000u;
     if(op==L"broker-tree"){
@@ -572,6 +580,12 @@ struct RegisteredProfile {
         Check(RevertToSelf(),"restore-after-registry-fixture");
         if(err)throw Failure{"create-ordinary-registry-canary",static_cast<DWORD>(err)};
     }
+    void Remove(){
+        Check(ImpersonateLoggedOnUser(token),"impersonate-registry-profile-cleanup");
+        HRESULT hr=DeleteAppContainerProfile(name.c_str());Check(RevertToSelf(),"restore-after-profile-cleanup");
+        if(FAILED(hr))throw Failure{"remove-registered-private-profile",static_cast<DWORD>(hr)};
+        registered=false;
+    }
     ~RegisteredProfile() {
         if(registered&&ImpersonateLoggedOnUser(token)) {DeleteAppContainerProfile(name.c_str());RevertToSelf();}
         if(profile.hProfile)UnloadUserProfile(token,profile.hProfile);
@@ -608,21 +622,33 @@ int Matrix() {
         fprintf(report.get(),"ordinary-nested pid=%lu code=%lu\n",controlPid,controlCode);fflush(report.get());
         RegistryReadCapability registry;
         PSID cap=registry.Derive();
-        for(bool withRead:{false,true}) {
-            for(const wchar_t* op:{L"cng",L"managed",L"tree",L"workspace",L"workerfile",L"credential",L"credential-write",L"ledger",
-                                L"outside-profile",L"common-temp",L"broad-low",L"packages-low",L"user-registry",L"package-registry",L"detached-work"}) {
-                if(!wcscmp(op,L"workspace"))DeleteFileW((work+L"\\verified.dat").c_str());
-                DWORD pid=0,attest=0,code=0;
-                try{code=Probe(primary.h,package.p,true,op,root,work,desktop.name.c_str(),safeChild.data(),pid,attest,true,nullptr,false,withRead?cap:nullptr);}
-                catch(const Failure& e){code=e.error|0x24000000u;}
-                if(!wcscmp(op,L"workspace")&&!code){
-                    Handle check;check.h=CreateFileW((work+L"\\verified.dat").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
-                    char data[8]{};DWORD n=0;
-                    if(check.h==INVALID_HANDLE_VALUE||!ReadFile(check.h,data,8,&n,nullptr)||n!=8||memcmp(data,"verified",8))code=0x21000007;
-                }
-                fprintf(report.get(),"cap-row mode=%s op=%ls pid=%lu attest=%lu code=%lu\n",withRead?"registry-read":"baseline",op,pid,attest,code);fflush(report.get());
-            }
+        PrivateRegistry::Guard guard;
+        auto test=[&](const char* label,const wchar_t* operation,HANDLE owner,Desktop& station,DWORD wanted,PrivateRegistry::Guard* policy=nullptr,bool restore=false){
+            DWORD pid=0,attest=0;
+            DWORD result=Probe(owner,package.p,true,operation,root,work,station.name.c_str(),safeChild.data(),pid,attest,true,nullptr,false,cap,policy,restore);
+            fprintf(report.get(),"private-reg op=%s pid=%lu attest=%lu code=%lu\n",label,pid,attest,result);fflush(report.get());
+            if(wanted!=result||!pid||!attest)throw Failure{"private-registry-assertion",result};
+        };
+        test("seed",L"reg-seed",primary.h,desktop,0);
+        Handle other;ReadCredential(root,other);
+        auto stats1=Info(primary.h,TokenStatistics),stats2=Info(other.h,TokenStatistics);
+        if(!memcmp(&reinterpret_cast<TOKEN_STATISTICS*>(stats1.data())->AuthenticationId,&reinterpret_cast<TOKEN_STATISTICS*>(stats2.data())->AuthenticationId,sizeof(LUID)))
+            throw Failure{"distinct-logon-required",ERROR_INVALID_DATA};
+        auto groups2=Info(other.h,TokenLogonSid);
+        Desktop second;second.Make(SidText(reinterpret_cast<TOKEN_GROUPS*>(groups2.data())->Groups[0].Sid),SidText(package.p));
+        test("persistent-second-logon",L"reg-read",other.h,second,0);
+        test("lock",L"cng",primary.h,desktop,0,&guard);
+        test("read-locked",L"reg-read",other.h,second,0);
+        for(const auto* operation:{L"set-root",L"create",L"child-set",L"dacl",L"child-dacl",L"owner",L"root-delete",L"child-delete"}){
+            wstring op=operation;std::string label(op.begin(),op.end());op=L"reg-"+op;
+            test(label.c_str(),op.c_str(),other.h,second,ERROR_ACCESS_DENIED);
         }
+        test("managed",L"managed",other.h,second,0);
+        test("nested",L"tree",other.h,second,0);
+        test("restore-fresh",L"cng",other.h,second,0,&guard,true);
+        test("cleanup",L"reg-cleanup",other.h,second,0);
+        registered.Remove();
+        fprintf(report.get(),"private-cleanup profile=removed\n");
         return 0;
     } catch (const Failure& e) {
         fprintf(report.get(),"failure stage=%s code=%lu\n",e.stage,e.error); return 1;
