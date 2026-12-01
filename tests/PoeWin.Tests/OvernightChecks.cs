@@ -309,7 +309,12 @@ static class OvernightChecks
     }
     public static void DeniedCredential()
     {
-        string state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin","state");
+        // The fixture installer publishes these stubs directly below PoeWin. The
+        // restricted test account has no shell profile for resolving known folders.
+        var directory=Directory.GetParent(Environment.ProcessPath ?? throw new InvalidDataException("Missing fixture executable"));
+        if (directory?.Name != "offline-stubs" || directory.Parent?.Name != "PoeWin")
+            throw new InvalidDataException("Expected the installed offline fixture executable");
+        string state=Path.Combine(directory.Parent.FullName,"state");
         foreach (var name in new[]{"worker.dpapi","publisher.dpapi"})
         {
             try { using var f=File.OpenRead(Path.Combine(state,name)); throw new Exception("Credential accessible to child"); }
