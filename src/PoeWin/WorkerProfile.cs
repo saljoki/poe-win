@@ -329,7 +329,11 @@ internal sealed class WorkerProfile : IDisposable
         string password=WorkerPassword.Read(Console.OpenStandardInput());
         using var owner=Logon(password,expected,initialize:operation=="provision");
         if (operation=="provision") Console.WriteLine(owner.Provision(state).PackageSid);
-        else owner.Retire(state);
+        else
+        {
+            if (owner.BeginRegistryRetirement(state)) WindowsJob.RestoreRegistry(password,state);
+            owner.Retire(state);
+        }
         return 0;
     }
 
