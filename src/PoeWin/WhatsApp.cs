@@ -1,6 +1,4 @@
 using System.Net.Http.Headers;
-using Microsoft.Win32.SafeHandles;
-using System.Runtime.InteropServices;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
@@ -36,39 +34,11 @@ internal static class WhatsApp
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
-    [DllImport("kernel32", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
-    static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-    [DllImport("kernel32", SetLastError=true)]
-    static extern uint GetFileType(SafeFileHandle file);
-    [DllImport("kernel32", SetLastError=true)]
-    static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfoHandle info);
-    [StructLayout(LayoutKind.Sequential)]
-    struct FileInfoHandle
-    {
-        public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh,
-            Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-    }
-
-    static FileStream OpenStatus(string path)
-    {
-        if (!OperatingSystem.IsWindows()) return File.OpenRead(path);
-        // SYSTEM reads a single chat-writable file in an administrator-owned parent.
-        // Inspect the object we opened, even if the chat account added a reparse tag.
-        var handle=CreateFileW(path,0x80000000,3,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
-        if (handle.IsInvalid || GetFileType(handle)!=1 || !GetFileInformationByHandle(handle,out var info) ||
-            (info.Attributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Directory))!=0 || info.Links!=1)
-        {
-            handle.Dispose();
-            throw new IOException("Unsafe or missing chat status file");
-        }
-        return new FileStream(handle,FileAccess.Read);
-    }
-
     internal static ChatStatus? Status(string dir)
     {
         try
         {
-            using var f = OpenStatus(Path.Combine(dir,"status.json"));
+            using var f = OperatorFile.OpenRead(Path.Combine(dir,"status.json"));
             if (f.Length is 0 or > 512) return null;
             byte[] bytes = new byte[(int)f.Length];
             f.ReadExactly(bytes);
