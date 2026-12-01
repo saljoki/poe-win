@@ -262,10 +262,26 @@ std::vector<wchar_t> StandardEnvironment(const wstring& root,const wstring& temp
     std::vector<wchar_t> out;for(const auto& var:vars){out.insert(out.end(),var.begin(),var.end());out.push_back(0);}
     out.push_back(0);return out;
 }
+struct RegistryReadCapability {
+    PSID* groups=nullptr;PSID* capabilities=nullptr;DWORD groupCount=0,count=0;
+    PSID Derive() {
+        using DeriveFn=BOOL(WINAPI*)(LPCWSTR,PSID**,DWORD*,PSID**,DWORD*);
+        auto fn=reinterpret_cast<DeriveFn>(GetProcAddress(GetModuleHandleW(L"KernelBase.dll"),"DeriveCapabilitySidsFromName"));
+        Check(fn!=nullptr,"find-capability-derivation");
+        Check(fn(L"registryRead",&groups,&groupCount,&capabilities,&count),"derive-registry-read");
+        if(count!=1||!IsValidSid(capabilities[0])||SidText(capabilities[0]).rfind(L"S-1-15-3-",0)!=0)
+            throw Failure{"unexpected-read-capability-sid",ERROR_INVALID_DATA};
+        return capabilities[0];
+    }
+    ~RegistryReadCapability() {
+        if(groups){for(DWORD i=0;i<groupCount;i++)LocalFree(groups[i]);LocalFree(groups);}
+        if(capabilities){for(DWORD i=0;i<count;i++)LocalFree(capabilities[i]);LocalFree(capabilities);}
+    }
+};
 struct JobAttrs {
     Handle job; SECURITY_CAPABILITIES caps{}; DWORD optOut=1; // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
-    Bytes buf; LPPROC_THREAD_ATTRIBUTE_LIST list{};
-    JobAttrs(PSID package,bool lpac,HANDLE* inherit=nullptr) {
+    Bytes buf; LPPROC_THREAD_ATTRIBUTE_LIST list{};SID_AND_ATTRIBUTES granted{};
+    JobAttrs(PSID package,bool lpac,HANDLE* inherit=nullptr,PSID singleCap=nullptr) {
         job.h=CreateJobObjectW(nullptr,nullptr); Check(job.h!=nullptr,"create-job");
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{}; limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         Check(SetInformationJobObject(job.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits)),"set-job-limits");
@@ -276,7 +292,8 @@ struct JobAttrs {
         Check(UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job.h,sizeof(job.h),nullptr,nullptr),"attach-job");
         if(inherit)Check(UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(HANDLE),nullptr,nullptr),"inherit-only-clock-writer");
         if(package) {
-            caps.AppContainerSid=package; // no network or other capabilities
+            caps.AppContainerSid=package;
+            if(singleCap){granted.Sid=singleCap;granted.Attributes=SE_GROUP_ENABLED;caps.Capabilities=&granted;caps.CapabilityCount=1;}
             Check(UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,&caps,sizeof(caps),nullptr,nullptr),"set-lowbox");
         }
         if(lpac) Check(UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,&optOut,sizeof(optOut),nullptr,nullptr),"set-lpac");
@@ -297,7 +314,7 @@ bool TokenCanRead(HANDLE imp,const wstring& allowed) {
     Check(AccessCheck(descriptor.p,imp,1,&mapping,reinterpret_cast<PRIVILEGE_SET*>(priv),&size,&granted,&accept),"suspended-token-access-check");
     return accept && (granted&1);
 }
-DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation,HANDLE originalToken) {
+DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation,HANDLE originalToken,PSID singleCap=nullptr) {
     Handle token; Check(OpenProcessToken(process,TOKEN_QUERY|TOKEN_DUPLICATE,&token.h),"query-child-token");
     auto in=Info(token.h,TokenIsAppContainer);
     if((*reinterpret_cast<DWORD*>(in.data())!=0)!=(package!=nullptr)) return 0x21000001;
@@ -307,7 +324,12 @@ DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation,HANDLE
     if(!EqualSid(reinterpret_cast<TOKEN_USER*>(original.data())->User.Sid,reinterpret_cast<TOKEN_USER*>(issued.data())->User.Sid))return 0x21000008;
     auto child=Info(token.h,TokenAppContainerSid),cap=Info(token.h,TokenCapabilities);
     if(!EqualSid(reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(child.data())->TokenAppContainer,package)) return 0x21000002;
-    if(reinterpret_cast<TOKEN_GROUPS*>(cap.data())->GroupCount!=0) return 0x21000003;
+    auto rights=reinterpret_cast<TOKEN_GROUPS*>(cap.data());
+    if(rights->GroupCount!=(singleCap?1u:0u))return 0x21000003;
+    if(singleCap&&(!EqualSid(rights->Groups[0].Sid,singleCap)||!(rights->Groups[0].Attributes&SE_GROUP_ENABLED)||
+       (rights->Groups[0].Attributes&SE_GROUP_USE_FOR_DENY_ONLY)))return 0x21000003;
+    Handle imp;Check(DuplicateToken(token.h,SecurityImpersonation,&imp.h),"duplicate-suspended-token");
+    if(!TokenCanRead(imp.h,SidText(package))||TokenCanRead(imp.h,L"S-1-15-2-1")==lpac)return 0x21000009;
     DWORD low=0,returned=0;
     if(GetTokenInformation(token.h,TokenIsLessPrivilegedAppContainer,&low,sizeof(low),&returned)){
         if(returned!=sizeof(low)||(low!=0)!=lpac)return 0x21000004;
@@ -317,13 +339,11 @@ DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation,HANDLE
         if(err!=ERROR_INVALID_PARAMETER)return err|0x24000000u;
         // Diagnostic only. Windows can omit this token info class. Require the
         // independent AAP file access difference between the two real tokens.
-        Handle imp;Check(DuplicateToken(token.h,SecurityImpersonation,&imp.h),"duplicate-suspended-token");
-        if(!TokenCanRead(imp.h,SidText(package))||TokenCanRead(imp.h,L"S-1-15-2-1")==lpac)return 0x21000009;
         attestation=3;
     }
     return 0;
 }
-DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
+DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original,PSID package,bool lpac,HANDLE backing,PSID singleCap) {
     DWORD maxSeen=0;Handle child;auto self=PathOfSelf();
     for(int i=0;i<100&&!child.h;i++){
         struct {DWORD assigned;DWORD listed;ULONG_PTR pids[32];} members{};
@@ -340,13 +360,15 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
     }
     if(!child.h)return 0x2c000000u|maxSeen;
     BOOL member=FALSE; if(!IsProcessInJob(child.h,attrs.job.h,&member) || !member)return 0x21000006;
+    DWORD childAttest=0;
+    if(package){DWORD proof=TokenProof(child.h,package,lpac,childAttest,backing,singleCap);if(proof)return proof;}
     Check(CloseHandle(attrs.job.h),"close-tree-job");attrs.job.h=nullptr;
     DWORD parent=WaitForSingleObject(proc.h,5000),desc=WaitForSingleObject(child.h,5000);
     return parent==WAIT_OBJECT_0 && desc==WAIT_OBJECT_0?0:0x2e000000u|(parent!=WAIT_OBJECT_0?1u:0u)|(desc!=WAIT_OBJECT_0?2u:0u);
 }
-DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false,NestedTrace::Session* trace=nullptr,bool detached=false) {
+DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false,NestedTrace::Session* trace=nullptr,bool detached=false,PSID singleCap=nullptr) {
     if(trace)trace->PrepareClock();
-    JobAttrs job(package,lpac,trace?&trace->clockWrite.h:nullptr);
+    JobAttrs job(package,lpac,trace?&trace->clockWrite.h:nullptr,singleCap);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
     auto cmd=L"\""+exe+L"\""+(op==L"managed"?L"":L" --"+(op==L"broker-tree"?L"sleep":op));
     if(trace)cmd+=L" "+std::to_wstring(reinterpret_cast<ULONG_PTR>(trace->clockWrite.h));
@@ -360,7 +382,7 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
     if(impersonate)Check(RevertToSelf(),"restore-after-create");
     if(!created)return creationError|0x22000000u;
     Handle proc,thread; proc.h=info.hProcess; thread.h=info.hThread; pid=info.dwProcessId;
-    DWORD proof=TokenProof(proc.h,package,lpac,attestation,primary);
+    DWORD proof=TokenProof(proc.h,package,lpac,attestation,primary,singleCap);
     if(proof)return proof;
     if(trace)trace->Start(pid);
     if(ResumeThread(thread.h)==static_cast<DWORD>(-1))return GetLastError()|0x23000000u;
@@ -373,12 +395,12 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
         if(impersonate)Check(RevertToSelf(),"restore-second-worker");
         if(!ok)return 0x32000000u|error;
         Handle secondProc,secondThread;secondProc.h=second.hProcess;secondThread.h=second.hThread;
-        DWORD otherAttest=0,proof2=TokenProof(secondProc.h,package,lpac,otherAttest,primary);
+        DWORD otherAttest=0,proof2=TokenProof(secondProc.h,package,lpac,otherAttest,primary,singleCap);
         if(proof2||otherAttest!=attestation)return proof2?proof2:0x2100000a;
         if(ResumeThread(secondThread.h)!=1)return 0x33000000u|GetLastError();
-        return Tree(proc,job,pid);
+        return Tree(proc,job,pid,package,lpac,primary,singleCap);
     }
-    if(op==L"tree"||op==L"tree-explicit"||op==L"tree-default"||op==L"tree-trace")return Tree(proc,job,pid);
+    if(op==L"tree"||op==L"tree-explicit"||op==L"tree-default"||op==L"tree-trace")return Tree(proc,job,pid,package,lpac,primary,singleCap);
     if(WaitForSingleObject(proc.h,25000)!=WAIT_OBJECT_0)return WAIT_TIMEOUT;
     DWORD code=0; Check(GetExitCodeProcess(proc.h,&code),"probe-exit");return code;
 }
@@ -584,13 +606,23 @@ int Matrix() {
         DWORD controlPid=0,controlAttest=0;
         DWORD controlCode=Probe(primary.h,nullptr,false,L"tree",root,work,desktop.name.c_str(),safeChild.data(),controlPid,controlAttest);
         fprintf(report.get(),"ordinary-nested pid=%lu code=%lu\n",controlPid,controlCode);fflush(report.get());
-        DWORD altPid=0,altAttest=0;
-        DWORD alt=Probe(primary.h,package.p,true,L"tree-default",root,work,desktop.name.c_str(),safeChild.data(),altPid,altAttest,true,nullptr,true);
-        fprintf(report.get(),"detached-nested pid=%lu attest=%lu code=%lu\n",altPid,altAttest,alt);fflush(report.get());
-        NestedTrace::Session trace;DWORD pid=0,attest=0;
-        DWORD code=Probe(primary.h,package.p,true,L"tree-trace",root,work,desktop.name.c_str(),safeChild.data(),pid,attest,true,&trace);
-        trace.Report(report.get());
-        fprintf(report.get(),"trace-result pid=%lu attest=%lu code=%lu\n",pid,attest,code);fflush(report.get());
+        RegistryReadCapability registry;
+        PSID cap=registry.Derive();
+        for(bool withRead:{false,true}) {
+            for(const wchar_t* op:{L"cng",L"managed",L"tree",L"workspace",L"workerfile",L"credential",L"credential-write",L"ledger",
+                                L"outside-profile",L"common-temp",L"broad-low",L"packages-low",L"user-registry",L"package-registry",L"detached-work"}) {
+                if(!wcscmp(op,L"workspace"))DeleteFileW((work+L"\\verified.dat").c_str());
+                DWORD pid=0,attest=0,code=0;
+                try{code=Probe(primary.h,package.p,true,op,root,work,desktop.name.c_str(),safeChild.data(),pid,attest,true,nullptr,false,withRead?cap:nullptr);}
+                catch(const Failure& e){code=e.error|0x24000000u;}
+                if(!wcscmp(op,L"workspace")&&!code){
+                    Handle check;check.h=CreateFileW((work+L"\\verified.dat").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+                    char data[8]{};DWORD n=0;
+                    if(check.h==INVALID_HANDLE_VALUE||!ReadFile(check.h,data,8,&n,nullptr)||n!=8||memcmp(data,"verified",8))code=0x21000007;
+                }
+                fprintf(report.get(),"cap-row mode=%s op=%ls pid=%lu attest=%lu code=%lu\n",withRead?"registry-read":"baseline",op,pid,attest,code);fflush(report.get());
+            }
+        }
         return 0;
     } catch (const Failure& e) {
         fprintf(report.get(),"failure stage=%s code=%lu\n",e.stage,e.error); return 1;
