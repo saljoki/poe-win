@@ -3,6 +3,7 @@
 param([Parameter(Mandatory)][string]$Payload,[Parameter(Mandatory)][string]$StubPayload)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot
+. (Join-Path $PSScriptRoot NativeDrillPlan.ps1)
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 if (Get-ScheduledTask -TaskName 'PoeWin-OvernightDrill' -ErrorAction SilentlyContinue) { throw 'Drill task name is occupied.' }
 $state=Join-Path $root state
@@ -73,14 +74,11 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
             $task=Get-ScheduledTask -TaskPath '\' -TaskName $name
             $info=Get-ScheduledTaskInfo -InputObject $task
             $facts+=('{0}={1}/0x{2:X8}' -f $name,$task.State,$info.LastTaskResult)
+            $inProgress=Test-PoeDrillTaskPending $task.State $info.LastRunTime $started $info.LastTaskResult
             if ($name -eq 'PoeWin-OvernightDrill') {
-                $pending=($task.State -in @('Running','Queued') -or $info.LastRunTime -lt $started)
+                $pending=$inProgress
                 $result=$info.LastTaskResult
-            # Get-ScheduledTask and Get-ScheduledTaskInfo are separate snapshots.
-            # A transitioning task can report Ready with a success/status code
-            # from its running or queued activation.
-            } elseif ($task.State -eq 'Ready' -and $info.LastRunTime -ge $started -and
-                $info.LastTaskResult -notin @(0,0x41300,0x41301,0x41303,0x41325)) {
+            } elseif ($task.State -eq 'Ready' -and !$inProgress -and $info.LastTaskResult -ne 0) {
                 $failedAgent=$true
             }
         }
