@@ -21,9 +21,8 @@ internal sealed class WorkerDesktop : IDisposable
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    internal WorkerDesktop(WindowsIdentity identity, SecurityIdentifier restriction)
+    internal WorkerDesktop(SecurityIdentifier logon, SecurityIdentifier restriction)
     {
-        var logon = LogonSid(identity.AccessToken);
         string name = "PoeWorker-" + Guid.NewGuid().ToString("N");
         // GR/GW/GX permit USER32 initialization but exclude WRITE_DAC and WRITE_OWNER.
         string acl = $"D:P(A;;GA;;;SY)(A;;GRGWGX;;;{logon.Value})(A;;GRGWGX;;;{restriction.Value})";
@@ -64,7 +63,7 @@ internal sealed class WorkerDesktop : IDisposable
     // WindowsIdentity.Groups omits groups marked SE_GROUP_LOGON_ID. TokenLogonSid
     // returns the group for this particular logon, even for a newly created token.
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    static SecurityIdentifier LogonSid(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token)
+    internal static SecurityIdentifier LogonSid(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token)
     {
         const int tokenLogonSid = 28;
         const uint logonId = 0xc0000000;

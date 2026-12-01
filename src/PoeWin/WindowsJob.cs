@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Security.Principal;
+using System.Security.AccessControl;
 using Microsoft.Win32.SafeHandles;
 
 namespace PoeWin;
@@ -41,8 +42,9 @@ internal sealed class WindowsJob : IDisposable
                 var sid = identity.User?.Value ?? throw new InvalidDataException("Missing worker SID");
                 if (Path.GetFileName(workspace) != "work-" + sid) throw new InvalidDataException("Worker SID changed");
                 var restriction = new SecurityIdentifier("S-1-9-" + sid["S-1-5-".Length..]);
-                using var restricted = WriteRestricted(token, restriction);
-                instance.desktop = new WorkerDesktop(identity, restriction);
+                var logon = WorkerDesktop.LogonSid(identity.AccessToken);
+                using var restricted = WriteRestricted(token, restriction, logon);
+                instance.desktop = new WorkerDesktop(logon, restriction);
                 string args = seconds == 0 ? $"test-worker {id}" : $"fixture {id} {seconds}";
                 instance.Spawn(restricted, app, workspace, args);
             }
@@ -52,28 +54,47 @@ internal sealed class WindowsJob : IDisposable
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    static SafeFileHandle WriteRestricted(SafeFileHandle token, SecurityIdentifier restriction)
+    static unsafe SafeFileHandle WriteRestricted(SafeFileHandle token, SecurityIdentifier restriction, SecurityIdentifier logon)
     {
-        byte[] bytes = new byte[restriction.BinaryLength];
+        // The fresh logon SID is needed for Windows' per-session kernel objects.
+        // Only the install-specific restriction is granted on the workspace.
+        byte[] bytes = new byte[restriction.BinaryLength + logon.BinaryLength];
         restriction.GetBinaryForm(bytes, 0);
-        var sid = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-        try
+        logon.GetBinaryForm(bytes, restriction.BinaryLength);
+        fixed (byte* ptr = bytes)
         {
-            var group = new SidAndAttributes { Sid = sid.AddrOfPinnedObject() };
-            // DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED. Writable ACLs must also
-            // grant the installation's restricting SID access.
+            var groups = new[] {
+                new SidAndAttributes { Sid = (IntPtr)ptr },
+                new SidAndAttributes { Sid = (IntPtr)(ptr + restriction.BinaryLength) }
+            };
             Check(CreateRestrictedToken(token, 0x01 | 0x08, 0, IntPtr.Zero, 0, IntPtr.Zero,
-                1, ref group, out var restricted), "Create write-restricted worker token");
-            return restricted;
+                (uint)groups.Length, groups, out var restricted), "Create write-restricted worker token");
+            try
+            {
+                // Let the new process reopen kernel objects it creates with default security.
+                // These ACEs apply to newly created objects only.
+                var acl = new RawSecurityDescriptor($"D:(A;;GA;;;SY)(A;;GA;;;{logon.Value})(A;;GA;;;{restriction.Value})").DiscretionaryAcl!;
+                var aclBytes = new byte[acl.BinaryLength];
+                acl.GetBinaryForm(aclBytes, 0);
+                fixed (byte* buffer = aclBytes)
+                {
+                    IntPtr defaultAcl = (IntPtr)buffer;
+                    Check(SetTokenInformation(restricted, 6, ref defaultAcl, IntPtr.Size), "Set worker default ACL");
+                }
+                return restricted;
+            }
+            catch { restricted.Dispose(); throw; }
         }
-        finally { sid.Free(); }
     }
+
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool SetTokenInformation(SafeFileHandle token, int kind, ref IntPtr data, int size);
 
     [StructLayout(LayoutKind.Sequential)]
     struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
     [DllImport("advapi32", SetLastError=true)]
     static extern bool CreateRestrictedToken(SafeFileHandle token, uint flags, uint disabled, IntPtr disabledSids,
-        uint deleted, IntPtr privileges, uint count, ref SidAndAttributes restriction, out SafeFileHandle result);
+        uint deleted, IntPtr privileges, uint count, [In] SidAndAttributes[] restrictions, out SafeFileHandle result);
 
     internal static WindowsJob StartConsole(string app, string directory, string arguments, LiveTerminal? terminal = null)
     {
