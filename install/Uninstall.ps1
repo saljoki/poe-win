@@ -16,27 +16,42 @@ try {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
         }
     }
+    . (Join-Path $PSScriptRoot WorkerPackage.ps1)
+    $root=Split-Path $state
+    $packageSid=$null
+    $markers=@(Get-ChildItem -LiteralPath $state -Filter 'worker-package-grant-*' -File)
+    foreach ($marker in $markers) {
+        if ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+            $marker.Name -cnotmatch '\Aworker-package-grant-[a-fA-F0-9]{64}\z' -or $marker.Length -gt 256) {
+            throw 'Unrecognized worker package grant marker.'
+        }
+        $sid=[IO.File]::ReadAllText($marker.FullName)
+        if ($sid -cnotmatch '\AS-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or ($packageSid -and $packageSid -cne $sid)) {
+            throw 'Worker package grant receipts disagree.'
+        }
+        $packageSid=$sid
+    }
     if ([IO.File]::Exists((Join-Path $state 'worker-package.json'))) {
         if (-not $user) {throw 'Worker package owner is missing; preserved its registration and data.'}
-        . (Join-Path $PSScriptRoot WorkerPackage.ps1)
         $helper=[IO.File]::ReadAllText((Join-Path $state 'worker-package-version'))
         $record=[IO.File]::ReadAllText((Join-Path $state 'worker-package.json')) | ConvertFrom-Json
-        if ($record.WorkerSid -cne $user.SID.Value -or $record.PackageSid -cnotmatch '\AS-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z') {
-            throw 'Refused an unexpected worker package during cleanup.'
-        }
-        $package=[Security.Principal.SecurityIdentifier]$record.PackageSid
-        $root=Split-Path $state
-        foreach ($marker in @(Get-ChildItem -LiteralPath $state -Filter 'worker-package-grant-*' -File)) {
-            if ($marker.Name -cnotmatch '\Aworker-package-grant-([a-fA-F0-9]{64})\z' -or
-                [IO.File]::ReadAllText($marker.FullName) -cne $package.Value) {throw 'Unrecognized worker package grant marker.'}
-            $app=Join-Path $root $Matches[1]
+        if ($record.WorkerSid -cne $user.SID.Value -or $record.PackageSid -cnotmatch '\AS-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or
+            ($packageSid -and $packageSid -cne $record.PackageSid)) {throw 'Refused an unexpected worker package during cleanup.'}
+        $packageSid=$record.PackageSid
+        # Retirement may require the installed image for a suspended token.
+        # Keep the version grants until the protected registration is removed.
+        Invoke-PoeWorkerPackage $state $helper retire
+    }
+    if ($packageSid) {
+        $package=[Security.Principal.SecurityIdentifier]$packageSid
+        Remove-PoeWorkerRead (Join-Path $root 'test-input') $package
+        Remove-PoeWorkerRead $root $package
+        foreach ($marker in $markers) {
+            $app=Join-Path $root $marker.Name.Substring('worker-package-grant-'.Length)
             Remove-PoeWorkerRead $app $package
             Remove-PoeWorkerRead (Join-Path $app 'PoeWin.exe') $package
             [IO.File]::Delete($marker.FullName)
         }
-        Remove-PoeWorkerRead (Join-Path $root 'test-input') $package
-        Remove-PoeWorkerRead $root $package
-        Invoke-PoeWorkerPackage $state $helper retire
     }
     foreach ($name in @('PoeWin-Console','PoeWin-Interactive')) {
         $rule=Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue

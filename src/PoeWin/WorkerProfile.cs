@@ -26,11 +26,13 @@ internal sealed record WorkerRegistration(string WorkerSid, Guid Installation, s
 {
     internal bool ValidRegistryPhase() => RegistryPhase switch
     {
-        null or "fresh" => RegistryTree == null,
-        "sealing" or "sealed" => Phase is "active" or "retaining" &&
-            RegistryTree != null && Regex.IsMatch(RegistryTree, @"\A[0-9A-F]{64}\z"),
+        null or "fresh" => RegistryTree == null && Phase is not ("restoring" or "restored"),
+        "sealing" or "sealed" => Phase is "active" or "restoring" && ValidTree(),
+        "restored" => Phase is "restored" or "retaining" && ValidTree(),
         _ => false
     };
+
+    bool ValidTree() => RegistryTree != null && Regex.IsMatch(RegistryTree, @"\A[0-9A-F]{64}\z");
 
     internal static string NameFor(string workerSid, Guid installation)
     {
@@ -117,7 +119,7 @@ internal sealed class WorkerProfile : IDisposable
             r.PackageSid != Derive(r.PackageName) ||
             (r.Phase switch {
                 "registering" or "conflict" => r.DirectoryId != null,
-                "active" or "retaining" => r.DirectoryId == null || !Regex.IsMatch(r.DirectoryId,@"\A[0-9A-F]{48}\z"),
+                "active" or "restoring" or "restored" or "retaining" => r.DirectoryId == null || !Regex.IsMatch(r.DirectoryId,@"\A[0-9A-F]{48}\z"),
                 _ => true
             }))
             throw new InvalidDataException("Worker package receipt does not match the installed identity");
@@ -233,13 +235,46 @@ internal sealed class WorkerProfile : IDisposable
         using var keys = WorkerPrivateRegistry.Discover(verifiedImpersonation, new SecurityIdentifier(worker), package);
         if (r.RegistryPhase == "fresh")
         {
+            keys.CaptureBaseline(state,r);
             r=r with { RegistryPhase="sealing", RegistryTree=keys.Fingerprint };
             Save(state,r);
         }
         if (r.RegistryTree != keys.Fingerprint)
             throw new InvalidDataException("Worker registry inventory differs from the protected receipt");
-        keys.EnsureDenials(apply:r.RegistryPhase=="sealing");
+        keys.Reconcile(state,r,restore:false,allowChanges:r.RegistryPhase=="sealing");
         if (r.RegistryPhase=="sealing") Save(state,r with {RegistryPhase="sealed"});
+    }
+
+    // Called under the same supervisor lock that excludes ordinary launches.
+    // Keep the package registered, its executable accessible, and its workspace
+    // in place until a separately attested, never-resumed helper has restored
+    // the exact descriptor of every key. The marker survives supervisor death.
+    internal bool BeginRegistryRetirement(string state)
+    {
+        var r=Read(state);
+        if (r.Phase=="restoring") return true;
+        if (r.RegistryPhase is not ("sealing" or "sealed")) return false;
+        if (r.Phase!="active") throw new InvalidDataException("Conflicting worker registry retirement state");
+        Save(state,r with {Phase="restoring"});
+        return true;
+    }
+
+    internal WorkerDirectory OpenRetirementWorkspace(string state,out string packageSid)
+    {
+        var r=Read(state);
+        if (r.Phase!="restoring") throw new InvalidOperationException("Worker registry restoration was not started");
+        packageSid=r.PackageSid;
+        return WorkerDirectory.Open(Path.Combine(ResolveRoot(r),"AC"),expectedParentId:r.DirectoryId);
+    }
+
+    internal void RestoreRegistryForRetirement(string state,SafeAccessTokenHandle verifiedImpersonation,SecurityIdentifier package)
+    {
+        var r=Read(state);
+        if (r.Phase!="restoring" || r.PackageSid!=package.Value)
+            throw new InvalidDataException("Unexpected package registry restoration");
+        using var keys=WorkerPrivateRegistry.Discover(verifiedImpersonation,new SecurityIdentifier(worker),package);
+        keys.Reconcile(state,r,restore:true,allowChanges:true);
+        Save(state,r with {Phase="restored",RegistryPhase="restored"});
     }
 
     // A same-volume directory rename by handle retains all data, including
@@ -256,10 +291,11 @@ internal sealed class WorkerProfile : IDisposable
         // A fresh collision was explicitly refused, so no foreign registration
         // is removed during uninstall.
         if (r.Phase=="conflict") { File.Delete(Receipt(state)); return; }
-        if (r.Phase is not ("active" or "retaining")) throw new InvalidOperationException("Incomplete profile enrollment requires recovery");
+        if (r.RegistryPhase is "sealing" or "sealed" || r.Phase is not ("active" or "restored" or "retaining"))
+            throw new InvalidOperationException("Restore the worker package registry before removing its registration");
         string source=Path.Combine(PackageStore(),r.PackageName), archive=Path.Combine(state,"retained-"+r.PackageName);
         using var destination=WorkerDirectory.Open(state);
-        if (r.Phase=="active")
+        if (r.Phase is "active" or "restored")
         {
             if (!string.Equals(ResolveRoot(r),source,StringComparison.OrdinalIgnoreCase)) throw new IOException("Unexpected registered package location");
             using var original=WorkerDirectory.Open(source);
@@ -282,6 +318,7 @@ internal sealed class WorkerProfile : IDisposable
         // Removal may already have completed before a lost receipt update.
         // Only tolerate absence after verifying the original archived object.
         if (hr!=unchecked((int)0x80070002) && hr!=unchecked((int)0x80070003)) CheckResult(hr,"Unregister worker package");
+        File.Delete(WorkerPrivateRegistry.ReceiptPath(state,r));
         File.Delete(Receipt(state));
     }
 

@@ -5,6 +5,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 
 namespace PoeWin;
@@ -108,25 +109,87 @@ internal sealed class WorkerPrivateRegistry : IDisposable
         return sd;
     }
 
-    internal void EnsureDenials(bool apply)
+    // The administrator-only receipt contains descriptors and hashes of key
+    // names. It never contains registry values or an address to open.
+    sealed record Baseline(Guid Installation,string PackageSid,string Tree,Dictionary<string,byte[]> Nodes);
+    const int MaxReceipt = 256 * 1024;
+    internal static string ReceiptPath(string state,WorkerRegistration r) =>
+        Path.Combine(state,"worker-registry-"+r.Installation.ToString("N")+".json");
+
+    static string Id(Node node) => Convert.ToHexString(SHA256.HashData(Encoding.Unicode.GetBytes(node.Path)));
+    static byte[] Bytes(GenericSecurityDescriptor sd)
     {
-        // Children were opened before mutation, component by component with
-        // OPEN_LINK. Explicit noninheriting denies never re-ACL other objects.
-        foreach (var node in nodes.AsEnumerable().Reverse())
+        byte[] bytes=new byte[sd.BinaryLength];
+        sd.GetBinaryForm(bytes,0);
+        return bytes;
+    }
+
+    static bool Same(RawSecurityDescriptor a,RawSecurityDescriptor b)
+    {
+        if (a.Owner!=b.Owner || a.DiscretionaryAcl==null || b.DiscretionaryAcl==null ||
+            (a.ControlFlags & ControlFlags.DiscretionaryAclProtected)!=(b.ControlFlags & ControlFlags.DiscretionaryAclProtected))
+            return false;
+        var acl=a.DiscretionaryAcl;var other=b.DiscretionaryAcl;
+        if (acl.BinaryLength!=other.BinaryLength) return false;
+        byte[] first=new byte[acl.BinaryLength],second=new byte[other.BinaryLength];
+        acl.GetBinaryForm(first,0);other.GetBinaryForm(second,0);
+        return first.AsSpan().SequenceEqual(second);
+    }
+
+    internal void CaptureBaseline(string state,WorkerRegistration r)
+    {
+        string path=ReceiptPath(state,r);
+        // A crash can leave this snapshot before the enrollment phase advances.
+        // Never overwrite the saved originals with partially sealed DACLs.
+        try { ReadBaseline(state,r); return; }
+        catch (FileNotFoundException) {}
+        var captured=nodes.ToDictionary(Id,n=>Bytes(Security(n.Key)),StringComparer.Ordinal);
+        string content=JsonSerializer.Serialize(new Baseline(r.Installation,r.PackageSid,Fingerprint,captured));
+        if (content.Length>MaxReceipt) throw new InvalidDataException("Worker registry baseline exceeds its bound");
+        RunStore.Atomic(path,content);
+    }
+
+    Baseline ReadBaseline(string state,WorkerRegistration r)
+    {
+        using var file=File.OpenRead(ReceiptPath(state,r));
+        if(file.Length<=0 || file.Length>MaxReceipt) throw new InvalidDataException("Invalid worker registry baseline size");
+        var saved=JsonSerializer.Deserialize<Baseline>(file);
+        if(saved==null || saved.Installation!=r.Installation || saved.PackageSid!=r.PackageSid ||
+            saved.Tree!=Fingerprint || saved.Nodes==null || saved.Nodes.Count!=nodes.Count || nodes.Any(n=>!saved.Nodes.ContainsKey(Id(n))))
+            throw new InvalidDataException("Worker registry baseline does not match the verified package");
+        return saved;
+    }
+
+    internal void Reconcile(string state,WorkerRegistration r,bool restore,bool allowChanges)
+    {
+        if (r.RegistryTree!=Fingerprint) throw new InvalidDataException("Worker registry inventory differs from the protected receipt");
+        var saved=ReadBaseline(state,r);
+        var changes=new List<(Node Node,RawSecurityDescriptor Desired)>();
+        // Preflight all nodes. A partially completed change may contain either
+        // exact receipt state, but a third-party edit is never overwritten.
+        foreach(var node in nodes.AsEnumerable().Reverse())
         {
-            var sd=Security(node.Key);
-            if (sd.Owner!=node.Owner) throw new IOException("Worker registry owner changed");
-            if (!SetDenials(sd,worker,package,node.Owner,apply)) continue;
-            byte[] bytes=new byte[sd.BinaryLength];
-            sd.GetBinaryForm(bytes,0);
-            Check(RegSetKeySecurity(node.Key,DaclInfo,bytes),"Seal worker registry");
-            var confirmed=Security(node.Key);
-            if (confirmed.Owner!=node.Owner) throw new IOException("Worker registry owner changed");
-            SetDenials(confirmed,worker,package,node.Owner,false);
+            byte[] baseline=saved.Nodes[Id(node)];
+            if(baseline==null || baseline.Length is 0 or > 65536) throw new InvalidDataException("Invalid worker registry descriptor");
+            var original=new RawSecurityDescriptor(baseline,0);
+            if(original.Owner!=node.Owner || original.DiscretionaryAcl==null) throw new InvalidDataException("Worker registry owner changed");
+            var locked=new RawSecurityDescriptor(baseline,0);
+            SetDenials(locked,worker,package,node.Owner,true);
+            var actual=Security(node.Key);
+            var desired=restore?original:locked;
+            if (Same(actual,desired)) continue;
+            if (!allowChanges || !Same(actual,restore?locked:original))
+                throw new InvalidDataException("Worker registry security differs from the exact enrolled descriptor");
+            changes.Add((node,desired));
         }
-        // Flush the hive once per enrollment, before its independent file
-        // receipt advances to sealed. A partial run replays the same denies.
-        if (apply) Check(RegFlushKey(nodes[0].Key),"Persist worker registry seal");
+        foreach (var change in changes)
+        {
+            Check(RegSetKeySecurity(change.Node.Key,DaclInfo,Bytes(change.Desired)),
+                restore?"Restore worker registry for retirement":"Seal worker registry");
+            if(!Same(Security(change.Node.Key),change.Desired)) throw new IOException("Worker registry security readback failed");
+        }
+        // The next durable file phase must never precede writes to the hive.
+        if (allowChanges) Check(RegFlushKey(nodes[0].Key),"Persist worker registry security");
     }
 
     internal static bool SetDenials(RawSecurityDescriptor sd,SecurityIdentifier worker, SecurityIdentifier package,
