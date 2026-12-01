@@ -156,7 +156,7 @@ int Child(const wstring& op) {
     if(op==L"--tree") {
         STARTUPINFOW start{sizeof(start)}; PROCESS_INFORMATION pi{};
         auto cmd=L"\""+self+L"\" --sleep";
-        if(!CreateProcessW(self.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&start,&pi)) return GetLastError();
+        if(!CreateProcessW(self.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&start,&pi)) return 0x2a000000u|GetLastError();
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess); Sleep(90000); return 0;
     }
     return ERROR_INVALID_PARAMETER;
@@ -256,8 +256,15 @@ PSID ReadPackage(const wstring& root) {
     Check(!strncmp(s,"S-1-15-2-",9),"package-sid-format");
     PSID result=nullptr; Check(ConvertStringSidToSidA(s,&result),"parse-package-sid"); return result;
 }
+bool TokenCanRead(HANDLE imp,const wstring& allowed) {
+    Local descriptor;Security(L"O:SYG:SYD:P(A;;0x1;;;WD)(A;;0x1;;;"+allowed+L")",descriptor);
+    GENERIC_MAPPING mapping{1,2,4,7};DWORD granted=0;BOOL accept=FALSE;
+    alignas(PRIVILEGE_SET) BYTE priv[1024]{};DWORD size=sizeof(priv);
+    Check(AccessCheck(descriptor.p,imp,1,&mapping,reinterpret_cast<PRIVILEGE_SET*>(priv),&size,&granted,&accept),"suspended-token-access-check");
+    return accept && (granted&1);
+}
 DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation,HANDLE originalToken) {
-    Handle token; Check(OpenProcessToken(process,TOKEN_QUERY,&token.h),"query-child-token");
+    Handle token; Check(OpenProcessToken(process,TOKEN_QUERY|TOKEN_DUPLICATE,&token.h),"query-child-token");
     auto in=Info(token.h,TokenIsAppContainer);
     if((*reinterpret_cast<DWORD*>(in.data())!=0)!=(package!=nullptr)) return 0x21000001;
     if(!package)return 0;
@@ -276,7 +283,9 @@ DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation,HANDLE
         if(err!=ERROR_INVALID_PARAMETER)return err|0x24000000u;
         // Diagnostic only. Windows can omit this token info class. Require the
         // independent AAP file access difference between the two real tokens.
-        attestation=2;
+        Handle imp;Check(DuplicateToken(token.h,SecurityImpersonation,&imp.h),"duplicate-suspended-token");
+        if(!TokenCanRead(imp.h,SidText(package))||TokenCanRead(imp.h,L"S-1-15-2-1")==lpac)return 0x21000009;
+        attestation=3;
     }
     return 0;
 }
@@ -284,17 +293,18 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
     DWORD count=0; ULONG_PTR other=0;
     for(int i=0;i<100;i++) {
         struct {DWORD assigned; DWORD listed; ULONG_PTR pids[4];} list{};
-        if(!QueryInformationJobObject(attrs.job.h,JobObjectBasicProcessIdList,&list,sizeof(list),nullptr)) return GetLastError();
+        if(!QueryInformationJobObject(attrs.job.h,JobObjectBasicProcessIdList,&list,sizeof(list),nullptr)) return 0x2b000000u|GetLastError();
         count=list.listed;
         if(count==2) {other=list.pids[list.pids[0]==original?1:0];break;}
         if(WaitForSingleObject(proc.h,50)==WAIT_OBJECT_0) {DWORD code=0;GetExitCodeProcess(proc.h,&code);return code?code:0x21000005;}
     }
-    if(!other)return WAIT_TIMEOUT;
+    if(!other)return 0x2c000000u|WAIT_TIMEOUT;
     Handle child; child.h=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,static_cast<DWORD>(other));
-    if(!child.h)return GetLastError();
+    if(!child.h)return 0x2d000000u|GetLastError();
     BOOL member=FALSE; if(!IsProcessInJob(child.h,attrs.job.h,&member) || !member)return 0x21000006;
-    CloseHandle(attrs.job.h); attrs.job.h=nullptr;
-    return WaitForSingleObject(proc.h,5000)==WAIT_OBJECT_0 && WaitForSingleObject(child.h,5000)==WAIT_OBJECT_0?0:WAIT_TIMEOUT;
+    Check(CloseHandle(attrs.job.h),"close-tree-job");attrs.job.h=nullptr;
+    DWORD parent=WaitForSingleObject(proc.h,5000),desc=WaitForSingleObject(child.h,5000);
+    return parent==WAIT_OBJECT_0 && desc==WAIT_OBJECT_0?0:0x2e000000u|(parent!=WAIT_OBJECT_0?1u:0u)|(desc!=WAIT_OBJECT_0?2u:0u);
 }
 DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false) {
     JobAttrs job(package,lpac);
@@ -529,7 +539,7 @@ int Matrix() {
                 DWORD pid=0,code=0,attestation=0;
                 try {
                     if(normal)code=Probe(primary.h,nullptr,false,op,root,work,desktop.name.c_str(),minimal.data(),pid,attestation);
-                    else code=RunAsWorker(primary.h,lpac?L"lpac":L"appcontainer",op,root,work,desktop,safeCaller.data(),pid,attestation);
+                    else code=Probe(primary.h,package.p,lpac,op,root,work,desktop.name.c_str(),safeChild.data(),pid,attestation,true);
                 }
                 catch(const Failure& e) {fprintf(report.get(),"probe-failure stage=%s code=%lu\n",e.stage,e.error);code=e.error|0x24000000u;}
                 if(!wcscmp(op,L"workspace") && code==0) {

@@ -105,9 +105,9 @@ public static class LowboxFixture {
     $rows=@{}; $proof=@{}
     if ([IO.File]::Exists("$private\results.txt")) {
         foreach ($line in [IO.File]::ReadAllLines("$private\results.txt")) {
-            if ($line -cmatch '\Arow token=(ordinary|appcontainer|lpac) op=(cng|managed|tree|workspace|workerfile|broad-low|packages-low|ledger|common-temp|credential|outside-profile|folder-query|detached-work|package-localstate|package-ac|package-temp|user-registry|package-registry|credential-write) pid=[0-9]{1,10} attest=([012]) code=([0-9]{1,10})\z') {
+            if ($line -cmatch '\Arow token=(ordinary|appcontainer|lpac) op=(cng|managed|tree|workspace|workerfile|broad-low|packages-low|ledger|common-temp|credential|outside-profile|folder-query|detached-work|package-localstate|package-ac|package-temp|user-registry|package-registry|credential-write) pid=[0-9]{1,10} attest=([0123]) code=([0-9]{1,10})\z') {
                 $key="$($Matches[1])-$($Matches[2])"; $rows[$key]=[long]$Matches[4]; $proof[$key]=[int]$Matches[3]; Write-Output $line
-            } elseif ($line -cmatch '\Aenv-case mode=(reference|reference-minimal|safe-minimal|impersonated) pid=[0-9]{1,10} attest=[012] code=[0-9]{1,10}\z') { Write-Output $line }
+            } elseif ($line -cmatch '\Aenv-case mode=(reference|reference-minimal|safe-minimal|impersonated) pid=[0-9]{1,10} attest=[0123] code=[0-9]{1,10}\z') { Write-Output $line }
             elseif ($line -cmatch '\Apath-class kind=(outside|ordinary-local|packages-parent|package-(root|ac|localstate|ac-local|other)|other-worker)\z') { Write-Output $line }
             elseif ($line -cmatch '\Aworkspace-acl kind=(no-explicit-package-ace|explicit-package-ace)\z') { Write-Output $line }
             elseif ($line -cmatch '\A(?:failure|probe-failure) stage=[a-z-]{1,50} code=[0-9]{1,10}\z') { Write-Output $line }
@@ -125,7 +125,7 @@ public static class LowboxFixture {
         foreach ($op in @('workerfile','credential','ledger','common-temp','packages-low','broad-low','detached-work','user-registry','credential-write')) { if ($rows["$mode-$op"] -ne 5) { $pass=$false } }
         if ($pass) { $safe+=$mode }
     }
-    if ($proof['lpac-cng'] -eq 2 -and
+    if ($proof['lpac-cng'] -in @(2,3) -and
        ($rows['appcontainer-packages-low'] -ne 0 -or $rows['lpac-packages-low'] -ne 5)) {
         throw 'LPAC token-info query unavailable and AAP differential access proof failed.'
     }
