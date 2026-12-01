@@ -218,8 +218,9 @@ public sealed class RunStore(string state)
             diff=r.TryGetProperty("diff",out var d) && d.ValueKind==JsonValueKind.Object ? d.Clone() : (JsonElement?)null })).Where(x=>x!=null).ToArray();
         var scorecard = history.Window(Scorecard.DefaultDays);
         Atomic(Path.Combine(view,"scorecard.json"),JsonSerializer.Serialize(history,Scorecard.Json));
+        var pause=new OperatorReports(state).PauseDetails();
         Atomic(Path.Combine(view,"overview.json"),JsonSerializer.Serialize(new {
-            updated=DateTimeOffset.UtcNow,systemPaused=new OperatorReports(state).SystemPaused,current=Current()?.Id,queue,runs=recent,
+            updated=DateTimeOffset.UtcNow,systemPaused=pause.Paused,hardPauseReason=pause.Reason,current=Current()?.Id,queue,runs=recent,
             scorecard=JsonSerializer.SerializeToElement(scorecard.Nights,Scorecard.Json),
             scorecard_totals=JsonSerializer.SerializeToElement(scorecard.Totals,Scorecard.Json),health,queueOk }));
     }

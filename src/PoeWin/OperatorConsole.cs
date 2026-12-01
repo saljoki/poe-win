@@ -206,13 +206,13 @@ public static class OperatorConsole
     const string Page="""
     <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Poe operator console</title><link rel="stylesheet" href="/console.css">
-    <header><h1>Poe</h1><p id="status" role="status">Loading…</p>
+    <header><h1>Poe</h1><p id="status" role="status">Loading…</p><p id="pausereason" hidden></p>
     <div class="actions"><button id="pause">Pause</button> <button id="resume">Resume dashboard pause</button>
     <button id="cancel" disabled>Cancel current run</button></div></header>
     <nav><a href="#overview">Overview</a><a href="#pipeline">Pipeline</a><a href="#runs">Runs</a><a href="#scorecard">Scorecard</a><a href="#health">Health</a></nav>
     <main>
     <section id="overview"><h2>Needs you</h2><ul id="needs"></ul><h2>Plans awaiting approval</h2><div id="plans"></div>
-      <h2>Health</h2><div id="strip" class="strip"></div></section>
+      <h2>Health</h2><div id="strip" class="strip"></div><h2>Scheduled tasks</h2><ul id="schedule"></ul></section>
     <section id="pipeline"><h2>Pipeline</h2><div id="board" class="board"></div></section>
     <section id="runs"><h2>Recent runs</h2><label>Repository <select id="runrepo"><option value="">All repositories</option></select></label><div class="scroll"><table><thead><tr><th>Run</th><th>Repository</th><th>Status</th><th>Summary</th><th>Diff</th><th>PR</th></tr></thead><tbody id="runrows"></tbody></table></div></section>
     <dialog id="runlog" aria-labelledby="runname"><form method="dialog"><button autofocus>Close</button></form>
@@ -242,7 +242,7 @@ public static class OperatorConsole
     #runlog::backdrop{background:rgb(0 0 0 / 65%)}#runlog form{float:right}#runevents li{margin:.5rem 0}
     .bars{display:flex;align-items:flex-end;gap:4px;height:120px;border-bottom:1px solid var(--line)}.bar{flex:1;display:flex;flex-direction:column-reverse;height:100%}
     dl.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px}.metrics div{padding:8px;background:var(--panel);border-radius:8px}.metrics dd{margin:3px 0;font-size:18px}
-    li,.card,td,dd,h3{overflow-wrap:anywhere}.stale{color:var(--coral);font-weight:600}
+    #pausereason,li,.card,td,dd,h3{overflow-wrap:anywhere}.stale{color:var(--coral);font-weight:600}
     @media (max-width:560px){dl{grid-template-columns:1fr}dt{margin-top:6px}}
     .seg-ok{background:var(--teal)}.seg-fail{background:var(--coral)}dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px}dt{color:var(--muted)}
     """;
@@ -295,6 +295,11 @@ public static class OperatorConsole
       el('totals').replaceChildren(...metrics.map(([label,value])=>{const group=make('div');group.append(make('dt',label),make('dd',value));return group;}));
       el('nightrows').replaceChildren(...[...n].reverse().map(x=>{const tr=make('tr');tr.append(make('th',x.date),...['builds_ok','builds_fail','reviews','prs_opened'].map(k=>make('td',x[k]??'—')));return tr;}));}
     function health(h){const pills=[];const dl=[];
+      const tasks=Array.isArray(h?.schedule)?h.schedule:null;
+      const when=x=>new Date(x).toLocaleString();
+      el('schedule').replaceChildren(...(tasks?.length?tasks.map(task=>make('li',task.name+' · '+
+        (!task.enabled?'Disabled':task.next?'Next '+when(task.next):'No scheduled time')+
+        (task.last?' · Last '+when(task.last):''))):[make('li',tasks?'No scheduled tasks':'Schedule unavailable')]));
       if(!h){el('strip').replaceChildren(make('span','No health report yet','pill'));el('healthlist').replaceChildren();return;}
       for(const [k,v] of Object.entries(h.net||{}))pills.push(make('span',k,'pill '+(v?'ok':'bad')));
       if(h.power)pills.push(make('span',(h.power.ac_online?'AC':'Battery')+(h.power.battery_pct!=null?' '+h.power.battery_pct+'%':''),'pill '+(h.power.ac_online?'ok':'bad')));
@@ -314,6 +319,7 @@ public static class OperatorConsole
         el('status').replaceChildren(make('span',(v.paused?'Paused':'Running')+' · '+(current||'Idle')+' · '+
           (age==null?'update time unknown':age<1?'updated just now':'updated '+age+' min ago')));
         if(age==null||age>15)el('status').append(make('span',' · stale: the coordinator may not be running','stale'));
+        const reason=el('pausereason');reason.textContent=v.hardPauseReason||'';reason.hidden=!reason.textContent;
         if(v.queueOk===false)el('status').append(make('span',' · queue unreadable','stale'));
         const q=v.queue||[];
         for(const [f,arg] of [[plans,q.filter(x=>x.state==='awaiting_plan'&&x.plan)],[needs,q],[board,q],[runs,v.runs||[]],[scorecard,v],[health,v.health]]){

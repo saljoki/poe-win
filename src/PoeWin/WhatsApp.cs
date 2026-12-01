@@ -11,6 +11,52 @@ internal sealed record ChatStatus(string? creator, long? last_poll_at, string? l
 
 internal static class WhatsApp
 {
+    // Task Scheduler can record a nonzero action result without relaunching
+    // it. The foreground supervisor therefore owns the child restart budget.
+    internal static int Supervise(Func<uint> launch, Func<TimeSpan> elapsed, Action<TimeSpan> wait, Action exhausted)
+    {
+        var restarts=new Queue<TimeSpan>();
+        while(true)
+        {
+            uint result;
+            try { result=launch(); }
+            catch(System.ComponentModel.Win32Exception e) {result=unchecked((uint)e.NativeErrorCode);}
+            var now=elapsed();
+            while(restarts.Count>0 && now-restarts.Peek()>=TimeSpan.FromMinutes(10)) restarts.Dequeue();
+            if(restarts.Count==5)
+            {
+                exhausted();
+                return result==0 ? 1067 : unchecked((int)result);
+            }
+            wait(TimeSpan.FromSeconds(30));
+            restarts.Enqueue(elapsed());
+        }
+    }
+
+    // Separate this fixed one-byte advisory from the channel's creator and
+    // polling receipt. Losing an advisory must not mask the CLI exit status.
+    internal static void SetRestartLimit(string dir,bool exhausted)
+    {
+        try
+        {
+            using var file=new FileStream(Path.Combine(dir,"restart.status"),FileMode.Open,FileAccess.Write,FileShare.ReadWrite);
+            if(file.Length!=1) return;
+            file.WriteByte(exhausted?(byte)1:(byte)0);
+            file.Flush(true);
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException) {}
+    }
+
+    internal static bool RestartLimited(string dir)
+    {
+        try
+        {
+            using var file=OperatorFile.OpenRead(Path.Combine(dir,"restart.status"),FileShare.ReadWrite);
+            return file.Length==1 && file.ReadByte()==1;
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException) {return false;}
+    }
+
     public static int Lease(string directory)
     {
         Directory.CreateDirectory(directory);
@@ -48,7 +94,8 @@ internal static class WhatsApp
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return null; }
     }
 
-    internal static string? Health(ChatStatus? status, long now) => status?.last_error switch
+    internal static string? Health(ChatStatus? status, long now,bool restartLimited=false) =>
+        restartLimited ? "WhatsApp chat restart limit reached" : status?.last_error switch
     {
         "key rejected" => "WhatsApp key rejected",
         "poll conflict (409)" => "WhatsApp poll conflict",

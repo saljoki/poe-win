@@ -42,9 +42,13 @@ static class Program
                 string dir = Path.Combine(Home,"whatsapp");
                 string cli = File.ReadAllText(Path.Combine(dir,"claude.path"));
                 string flags = $"--strict-mcp-config --mcp-config \"{Path.Combine(dir,"mcp.json")}\" --setting-sources \"\" --disable-slash-commands --tools mcp__whatsapp__send --allowedTools mcp__whatsapp__send --dangerously-load-development-channels server:whatsapp";
-                using var chat = WindowsJob.StartConsole(cli,dir,flags);
-                chat.Exited(-1);
-                return checked((int)chat.ExitCode());
+                WhatsApp.SetRestartLimit(dir,false);
+                var clock=Stopwatch.StartNew();
+                return WhatsApp.Supervise(() => {
+                    using var chat=WindowsJob.StartConsole(cli,dir,flags);
+                    chat.Exited(-1);
+                    return chat.ExitCode();
+                },()=>clock.Elapsed,Thread.Sleep,()=>WhatsApp.SetRestartLimit(dir,true));
             }
             if (args is ["whatsapp-key"])
             {
