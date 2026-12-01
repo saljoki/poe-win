@@ -3,6 +3,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      drill:
+        description: Offline fixture scope
+        type: choice
+        options: [All, Pilot, Overnight, WhatsApp, Live]
+        default: All
       runner:
         description: Disposable Windows test runner
         type: choice
@@ -55,10 +60,12 @@ jobs:
       - name: Publish self-contained Windows x64 fixture stubs
         run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
       - name: Run offline Task Scheduler and account drills
+        env:
+          DRILL: ${{ inputs.drill || 'All' }}
         shell: powershell
         run: |
           . ./tests/NativeDrillPlan.ps1
-          foreach ($stage in Get-PoeNativeDrillPlan -Drill All -Payload ./out -StubPayload ./out-stubs) {
+          foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
             Write-Host "Running $($stage.Name)"
             $arguments=$stage.Arguments
             & (Join-Path ./tests $stage.Script) @arguments
