@@ -23,8 +23,7 @@ internal sealed class WorkerDesktop : IDisposable
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     internal WorkerDesktop(WindowsIdentity identity, SecurityIdentifier restriction)
     {
-        var logon = identity.Groups?.OfType<SecurityIdentifier>().SingleOrDefault(s => s.IsWellKnown(WellKnownSidType.LogonIdsSid));
-        if (logon == null) throw new InvalidOperationException("Worker token lacks a logon SID");
+        var logon = LogonSid(identity.AccessToken);
         string name = "PoeWorker-" + Guid.NewGuid().ToString("N");
         // GR/GW/GX permit USER32 initialization but exclude WRITE_DAC and WRITE_OWNER.
         string acl = $"D:P(A;;GA;;;SY)(A;;GRGWGX;;;{logon.Value})(A;;GRGWGX;;;{restriction.Value})";
@@ -52,6 +51,36 @@ internal sealed class WorkerDesktop : IDisposable
         catch { Dispose(); throw; }
         finally { LocalFree(descriptor); }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct TokenLogonGroup { public uint Count; public IntPtr Sid; public uint Attributes; }
+
+    // WindowsIdentity.Groups omits groups marked SE_GROUP_LOGON_ID. TokenLogonSid
+    // returns the group for this particular logon, even for a newly created token.
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static SecurityIdentifier LogonSid(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token)
+    {
+        const int tokenLogonSid = 28;
+        const uint logonId = 0xc0000000;
+        GetTokenInformation(token, tokenLogonSid, IntPtr.Zero, 0, out int size);
+        Require(Marshal.GetLastWin32Error() == 122, "Size worker logon SID");
+        if (size < Marshal.SizeOf<TokenLogonGroup>() || size > 65536)
+            throw new InvalidDataException("Invalid worker logon SID size");
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            Require(GetTokenInformation(token, tokenLogonSid, buffer, size, out _), "Read worker logon SID");
+            var group = Marshal.PtrToStructure<TokenLogonGroup>(buffer);
+            if (group.Count != 1 || group.Sid == IntPtr.Zero || (group.Attributes & logonId) != logonId)
+                throw new InvalidDataException("Worker token lacks a logon SID");
+            return new SecurityIdentifier(group.Sid);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool GetTokenInformation(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token,
+        int kind, IntPtr buffer, int length, out int returned);
 
     public void Dispose()
     {
