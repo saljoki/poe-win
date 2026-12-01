@@ -1,0 +1,160 @@
+using System.Net;
+using System.Text.Json;
+using PoeWin;
+
+internal static class DailyTriageChecks
+{
+    sealed class CiService : HttpMessageHandler
+    {
+        public readonly List<string> Paths=[];
+        internal bool ExerciseLimits;
+        internal Action? FirstRequest;
+        internal readonly StalledBody Stalled = new();
+        protected override HttpResponseMessage Send(HttpRequestMessage request,CancellationToken token)
+        {
+            var uri=request.RequestUri!;
+            if(request.Method!=HttpMethod.Get || uri.Scheme!="https" || uri.Host!="api.github.com" ||
+               request.Headers.Authorization?.ToString()!="Bearer synthetic-read-token" || request.Content!=null)
+                throw new Exception("CI attempted an unexpected request");
+            if(Paths.Count==0) FirstRequest?.Invoke();
+            Paths.Add(uri.PathAndQuery);
+            string repo=uri.AbsolutePath.Split('/')[3];
+            if(ExerciseLimits && repo=="cancelled") return new(HttpStatusCode.OK){Content=Stalled};
+            if(ExerciseLimits && repo=="pending") return new(HttpStatusCode.OK){Content=new ByteArrayContent(new byte[512*1024+1])};
+            if(repo=="denied") return new(HttpStatusCode.Forbidden){Content=new StringContent("secret-server-body")};
+            if(uri.AbsolutePath=="/repos/sample/"+repo)
+                return Json(new {full_name="sample/"+repo,default_branch="release/r&d"});
+            if (uri.PathAndQuery!=$"/repos/sample/{repo}/actions/runs?per_page=1&branch=release%2Fr%26d")
+                throw new Exception("CI did not use the API default branch");
+            object[] rows=repo switch
+            {
+                "red" or "cancelled" or "timedout" or "startup"=>[new {
+                    conclusion=repo switch {"red"=>"failure","cancelled"=>"cancelled","timedout"=>"timed_out",_=>"startup_failure"},
+                    id=273,html_url="https://example.invalid/private-canary"}],
+                "pending"=>[new {conclusion=(string?)null}],
+                "ok"=>[new {conclusion="success"}],
+                _=>[]
+            };
+            return Json(new {workflow_runs=rows});
+        }
+        static HttpResponseMessage Json(object data)=>new(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(data))};
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r,CancellationToken t)=>Task.FromResult(Send(r,t));
+    }
+
+    sealed class StalledBody : HttpContent
+    {
+        internal bool Cancelled;
+        protected override bool TryComputeLength(out long length) {length=0;return false;}
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            throw new InvalidOperationException("CI body read omitted cancellation");
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken token)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(2), token); }
+            catch(OperationCanceledException) when(token.IsCancellationRequested) { Cancelled=true;throw; }
+        }
+    }
+
+    internal static void Run(string directory,Action<bool,string> check)
+    {
+        string state=Directory.CreateDirectory(Path.Combine(directory,"triage-cases","state")).FullName;
+        string targets=Directory.CreateDirectory(Path.Combine(state,"targets")).FullName;
+        foreach(string repo in new[]{"red","denied","noruns","pending","ok","cancelled","timedout","startup"})
+            File.WriteAllText(Path.Combine(targets,repo+".json"),JsonSerializer.Serialize(new Target("sample/"+repo,"staging",["src"],@"C:\Tools\test.exe",[])));
+        DateTimeOffset now=new(2026,12,1,12,0,0,TimeSpan.Zero);
+        string ledger=Path.Combine(state,"ledger.jsonl");
+        string Row(string job,string status,string? mode=null,string? verdict=null,DateTimeOffset? at=null,int prNumber=1) =>
+            JsonSerializer.Serialize(new {job,status,mode,pr=new {number=prNumber},verdict,started=at??now,summary="secret-agent-text"});
+        File.WriteAllText(ledger,string.Join('\n',new[]{
+            Row("build","ok","new",at:now.AddHours(-24)),Row("build","ok","revise"),Row("build","ok","fix"),Row("build","ok","new",prNumber:0),Row("build","fail","new"),
+            Row("build","ok","new",at:now.AddHours(-24).AddTicks(-1)),Row("build","ok","new",at:now.AddSeconds(1)),
+            Row("review","ok",verdict:"approve"),Row("review","ok",verdict:"changes"),Row("review","ok",verdict:"block"),
+            """{"job":"\uD800","started":"2026-12-01T12:00:00Z"}""", "{torn",Row("build","ok","new")}));
+        var options=new JsonSerializerOptions {PropertyNamingPolicy=JsonNamingPolicy.SnakeCaseLower};
+        var health=new HealthReport(now,true,"secret-health-message",new(7),new(){["github"]=false,["secret-host"]=false},
+            [],new(false,50),new(now.AddHours(2).ToString("O"),null),new("unknown","unknown"),new("test","test"));
+        File.WriteAllText(Path.Combine(state,"health.json"),JsonSerializer.Serialize(health,options));
+        var sha=new string('a',40);
+        QueueEntry Entry(string spec,string status,DateTimeOffset updated)=>new("red","sample","specs/"+spec+".md",sha,now.AddDays(-20)){
+            State=status,Branch="poe/"+spec,Updated=updated,PublishedHead=sha,PublishedRun="build-red-20261201-1000-abcd",Pr=new(1,"https://github.com/sample/red/pull/1")};
+        var entries=new[]{Entry("withdrawn","withdrawn",now),Entry("aging","awaiting_human",now.AddDays(-7)),
+            Entry("young","awaiting_human",now.AddDays(-7).AddTicks(1)),Entry("closed","closed",now.AddDays(-30)),Entry("done","done",now.AddDays(-30))};
+        File.WriteAllText(Path.Combine(state,"queue.json"),JsonSerializer.Serialize(entries.ToDictionary(e=>e.Repo+":"+e.Spec),options));
+        var service=new CiService();
+        HttpClient Open() => GitHubRepository.Client("synthetic-read-token",new CiService());
+        string report=new OperatorReports(state).Triage(()=>GitHubRepository.Client("synthetic-read-token",service),now);
+        check(report.Contains("Last 24h: builds ok=4 fail=1, reviews approve=1 changes=1 block=1, PRs opened=2"),
+            "daily triage counts UTC boundaries, new PRs and verdicts while skipping undecodable, torn or future ledger rows");
+        check(report.Contains("paused, network github, AC lost, disk 7 GB, claude limited until") &&
+            report.Contains("additional issue in the health report") && !report.Contains("secret-") && !report.Contains("private-canary"),
+            "triage reports health faults without forwarding hostnames, agent text, raw health fields or server bodies");
+        check(report.Contains("Withdrawn\nsample/red specs/withdrawn.md https://github.com/sample/red/pull/1") &&
+            report.Contains("Stale branches\nsample/red poe/aging") && !report.Contains("poe/young") && !report.Contains("poe/closed") &&
+            !report.Contains("poe/done") && report.Contains("awaiting_human specs/young.md"),"withdrawn work and stale active branches appear separately from operator actions");
+        check(report.Contains("sample/red RED failure https://github.com/sample/red/actions/runs/273") &&
+            report.Contains("sample/pending pending") && report.Contains("sample/ok success") && report.Contains("sample/noruns none") &&
+            report.Contains("sample/cancelled RED cancelled") && report.Contains("sample/timedout RED timed_out") &&
+            report.Contains("sample/startup RED startup_failure") && report.Contains("sample/denied unavailable") && service.Paths.Count==15 && !report.Contains("synthetic-read-token"),
+            "default-branch CI uses authenticated reads, a canonical red-run link and per-repo failure isolation");
+        string gate=Path.Combine(state,"enrollment.lock");
+        using(var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+        {
+            string concurrent=new OperatorReports(state).Triage(()=>throw new Exception("Read publisher during enrollment"),now);
+            check(concurrent.Contains("CI enrollment unavailable") && concurrent.Contains("Last 24h: builds ok=4"),
+                "daily triage writes the local report without opening a publisher during an enrollment update");
+        }
+        var switching=new CiService();
+        string targetFile=Path.Combine(targets,"red.json");
+        string original=File.ReadAllText(targetFile);
+        switching.FirstRequest=()=>
+        {
+            using var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+            File.WriteAllText(targetFile,original.Replace("sample/red","sample/replacement",StringComparison.Ordinal));
+        };
+        try
+        {
+            using var overnight=new RunStore(state).Lock();
+            bool credentialProtected=false;
+            HttpClient OpenDuringSnapshot()
+            {
+                try { using var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None); }
+                catch(IOException) { credentialProtected=true; }
+                return GitHubRepository.Client("synthetic-read-token",switching);
+            }
+            var snapshot=DailyTriage.Ci(state,OpenDuringSnapshot);
+            check(credentialProtected && snapshot.Any(row=>row.StartsWith("sample/red RED",StringComparison.Ordinal)) &&
+                switching.Paths.All(path=>!path.Contains("replacement")) && File.ReadAllText(targetFile)!=original,
+                "CI pairs the publisher with one target generation, releases enrollment before HTTP, and runs during an overnight job");
+        }
+        finally {File.WriteAllText(targetFile,original);}
+        var limitedService = new CiService { ExerciseLimits = true };
+        using var limited = GitHubRepository.Client("synthetic-read-token",limitedService);
+        limited.Timeout = TimeSpan.FromMilliseconds(150);
+        string limitsReport = new OperatorReports(state).Triage(()=>limited,now);
+        check(limitedService.Stalled.Cancelled && limitsReport.Contains("sample/cancelled unavailable") &&
+            limitsReport.Contains("sample/pending unavailable") && limitsReport.Contains("sample/red RED failure") &&
+            limitsReport.Contains("Last 24h: builds ok=4"), "stalled and oversized CI bodies leave later repos and local triage available");
+
+        var backlog = Enumerable.Range(0,160).Select(n=>Entry("pending-"+n,"awaiting_human",now));
+        File.WriteAllText(Path.Combine(state,"queue.json"),JsonSerializer.Serialize(entries.Concat(backlog).ToDictionary(e=>e.Repo+":"+e.Spec),options));
+        string full = new OperatorReports(state).Triage(Open,now);
+        string chat = DailyTriage.Notification(full);
+        check(full.Length>Notifier.MaxText && chat.Length<=Notifier.MaxText && chat.Contains("Needs you: 162") &&
+            chat.Contains("withdrawn: 1") && chat.Contains("stale branches: 1") && chat.Contains("red CI: 4") &&
+            chat.Contains("sample/red RED failure https://github.com/sample/red/actions/runs/273") &&
+            chat.EndsWith("More entries in state/triage.txt",StringComparison.Ordinal) &&
+            File.ReadAllText(Path.Combine(state,"triage.txt")).Contains("Stale branches"),
+            "long triage notification keeps section counts and red links with a complete local report");
+        check(DailyTriage.Notification(report)==report, "short triage notifications retain the full report");
+        File.WriteAllText(Path.Combine(state,"health.json"),"{broken");
+        string degraded=new OperatorReports(state).Triage(null,now);
+        check(degraded.Contains("Health unreadable") && degraded.Contains("sample/red unavailable") &&
+            degraded.Contains("Last 24h: builds ok=4") && File.ReadAllText(Path.Combine(state,"triage.txt")).Contains("Health unreadable"),
+            "triage retains local results and writes its file when health or publisher access is unavailable");
+        File.Delete(ledger);
+        check(DailyTriage.RecentRuns(new RunStore(state),now).Contains("builds ok=0"),"missing first-run ledger has no daily activity");
+        Directory.CreateDirectory(ledger);
+        string unreadable=new OperatorReports(state).Triage(Open,now);
+        check(unreadable.Contains("Last 24h: ledger unreadable") && unreadable.Contains("sample/red RED failure"),
+            "a non-file ledger is reported unavailable without suppressing CI");
+    }
+}

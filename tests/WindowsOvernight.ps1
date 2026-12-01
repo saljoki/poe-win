@@ -13,6 +13,10 @@ foreach ($name in $fixtureUsers) { if (Get-LocalUser -Name $name -ErrorAction Si
 & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 $users=@();$credentials=@();$taskCreated=$false
 try {
+    # Assert the fixture is offline before distributing its fake publisher key.
+    if (@((Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Triage).Triggers | Where-Object {$_}).Count) {
+        throw 'Unexpected daily triage trigger during an on-demand fixture.'
+    }
     foreach ($name in $fixtureUsers) {
         $pass=ConvertTo-SecureString (([guid]::NewGuid().ToString('N'))+'aA1!') -AsPlainText -Force
         $users+=New-LocalUser -Name $name -Password $pass
