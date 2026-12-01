@@ -54,8 +54,56 @@ internal static class DailyTriageChecks
         }
     }
 
+    static void GenerationPaths(string home,Action<bool,string> check)
+    {
+        string state=Directory.CreateDirectory(Path.Combine(home,"triage-generation-paths")).FullName;
+        string active=Path.Combine(state,"targets"), previous=active+".previous";
+        string legacy=Path.Combine(state,"target.json");
+        string target=JsonSerializer.Serialize(new Target("sample/stale","main",["src"],@"C:\Tools\fixture.exe",[]));
+        string Result() => DailyTriage.Ci(state,()=>throw new Exception("Opened the publisher for an invalid target generation")).Single();
+
+        check(Result()=="No repositories configured","a genuinely missing target catalog is reported as unconfigured");
+        File.WriteAllText(active,"damaged");
+        check(Result()=="CI enrollment unavailable","a regular file at the active directory is reported as unavailable");
+        Directory.CreateDirectory(previous);
+        File.WriteAllText(Path.Combine(previous,"old.json"),target);
+        check(Result()=="CI enrollment unavailable","an invalid active generation cannot select a stale previous repository");
+        File.Delete(active);
+        Directory.Delete(previous,true);
+        File.WriteAllText(previous,"damaged");
+        File.WriteAllText(legacy,target);
+        check(Result()=="CI enrollment unavailable","an invalid previous generation cannot select the legacy repository");
+        File.Delete(previous);
+
+        if (!OperatingSystem.IsWindows() && Environment.UserName!="root")
+        {
+            Directory.CreateDirectory(active);
+            var mode=File.GetUnixFileMode(active);
+            try
+            {
+                File.SetUnixFileMode(active,UnixFileMode.None);
+                check(Result()=="CI enrollment unavailable","an unreadable active directory cannot select the legacy repository");
+            }
+            finally {File.SetUnixFileMode(active,mode); Directory.Delete(active);}
+        }
+        string linked=Directory.CreateDirectory(Path.Combine(state,"other")).FullName;
+        File.WriteAllText(Path.Combine(linked,"old.json"),target);
+        foreach(string selected in new[]{active,previous})
+        {
+            try {Directory.CreateSymbolicLink(selected,linked);}
+            catch(UnauthorizedAccessException) when(OperatingSystem.IsWindows())
+            {
+                Console.WriteLine("SKIP target directory symbolic-link fixtures require Windows symlink privileges");
+                return;
+            }
+            check(Result()=="CI enrollment unavailable","a selected linked "+Path.GetFileName(selected)+" directory is refused");
+            Directory.Delete(selected);
+        }
+    }
+
     internal static void Run(string directory,Action<bool,string> check)
     {
+        GenerationPaths(directory,check);
         string state=Directory.CreateDirectory(Path.Combine(directory,"triage-cases","state")).FullName;
         string targets=Directory.CreateDirectory(Path.Combine(state,"targets")).FullName;
         foreach(string repo in new[]{"red","denied","noruns","pending","ok","cancelled","timedout","startup"})
