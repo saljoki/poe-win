@@ -112,7 +112,7 @@ public sealed class NativeJobs(string home,string password,Target target) : IOve
             !string.Equals(Path.GetExtension(start.FileName),".exe",StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Expected an installed "+phase+" .exe");
         foreach (string arg in arguments) start.ArgumentList.Add(arg);
-        foreach (string key in new[]{"DOTNET_CLI_HOME","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES","npm_config_cache","TEMP","TMP"})
+        foreach (string key in new[]{"DOTNET_CLI_HOME","DOTNET_BUNDLE_EXTRACT_BASE_DIR","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES","npm_config_cache","TEMP","TMP"})
             start.Environment[key]=Directory.CreateDirectory(Path.Combine(scratch,key)).FullName;
         start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"]="1";
         using var proc=Process.Start(start) ?? throw new IOException("Could not start "+phase);

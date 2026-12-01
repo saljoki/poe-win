@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using System.Security.AccessControl;
 using Microsoft.Win32.SafeHandles;
 
 namespace PoeWin;
@@ -11,7 +12,6 @@ internal static class WorkerPackageToken
 {
     // TOKEN_INFORMATION_CLASS and PROC_THREAD_ATTRIBUTE values are from the Windows SDK.
     const int TokenIsAppContainer = 29, TokenCapabilities = 30, TokenAppContainerSid = 31;
-    const int TokenIsLessPrivilegedAppContainer = 46;
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct SecurityCapabilities
@@ -26,16 +26,49 @@ internal static class WorkerPackageToken
     {
         if (!IsProcessInJob(process, job, out bool member)) throw new Win32Exception(Marshal.GetLastWin32Error());
         if (!member) throw new InvalidDataException("Worker was created outside the supervisor job");
-        if (!OpenProcessToken(process, 0x0008, out var token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (!OpenProcessToken(process, 0x0008 | 0x0002, out var token)) throw new Win32Exception(Marshal.GetLastWin32Error());
         using (token)
         {
             bool identityValid = Query(token, 1, (data, length) => length >= IntPtr.Size && HasSid(data, worker)) &&
                 Query(token, TokenAppContainerSid, (data, length) => length >= IntPtr.Size && HasSid(data, package));
             if (!identityValid || !WordIs(token, TokenIsAppContainer, 1) ||
-                !WordIs(token, TokenIsLessPrivilegedAppContainer, 1) || !WordIs(token, TokenCapabilities, 0))
+                !WordIs(token, TokenCapabilities, 0))
                 throw new InvalidDataException("Windows did not apply the requested worker isolation");
+            // Test the actual suspended token against two descriptors. Windows
+            // Server may reject TokenIsLessPrivilegedAppContainer with error 87.
+            if (!DuplicateToken(token, 2, out var impersonation)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            using (impersonation)
+            {
+                if (!GrantsRead(impersonation, package.Value) || GrantsRead(impersonation, "S-1-15-2-1"))
+                    throw new InvalidDataException("Worker token failed the package access boundary");
+            }
         }
     }
+
+    // These are private, immutable in-memory descriptors. Everyone satisfies the
+    // normal user check. The package half of an LPAC token must match its own SID
+    // and exclude the All Application Packages group.
+    static bool GrantsRead(SafeAccessTokenHandle token, string allowedPackage)
+    {
+        const uint read = 1;
+        var descriptor = new RawSecurityDescriptor($"O:SYG:SYD:(A;;0x1;;;WD)(A;;0x1;;;{allowedPackage})");
+        byte[] bytes = new byte[descriptor.BinaryLength];
+        descriptor.GetBinaryForm(bytes, 0);
+        var mapping = new GenericMapping { Read=read, Write=2, Execute=4, All=7 };
+        byte[] privileges = new byte[1024];
+        uint length = (uint)privileges.Length;
+        if (!AccessCheck(bytes, token, read, ref mapping, privileges, ref length, out uint granted, out bool allowed))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return allowed && (granted & read) != 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct GenericMapping { public uint Read, Write, Execute, All; }
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool AccessCheck([In] byte[] descriptor, SafeAccessTokenHandle token, uint requested,
+        ref GenericMapping mapping, [Out] byte[] privileges, ref uint size, out uint granted, out bool allowed);
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool DuplicateToken(SafeAccessTokenHandle token, int level, out SafeAccessTokenHandle result);
 
     static bool HasSid(IntPtr data, SecurityIdentifier expected)
     {

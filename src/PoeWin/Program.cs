@@ -211,7 +211,7 @@ static class Program
                 catch (UnauthorizedAccessException) { }
             }
             stage = FixtureStage.Readiness;
-            using (var marker = new FileStream(Path.Combine(Environment.CurrentDirectory,id+".ready"),
+            using (var marker = new FileStream(Path.Combine(Path.GetTempPath(),id+".ready"),
                 FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                 marker.Write("workspace write verified"u8);
             stage = FixtureStage.Child;

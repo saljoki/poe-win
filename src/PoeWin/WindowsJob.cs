@@ -51,7 +51,10 @@ internal sealed class WindowsJob : IDisposable
                 instance.desktop = new WorkerDesktop(logon, package);
                 string args = output == null ? $"fixture {id} {seconds}" :
                     FormattableString.Invariant($"test-worker {id} {output.DangerousGetHandle().ToInt64()}");
-                instance.Spawn(token, app, instance.work.Path, args, output:output, worker:worker, package:package);
+                string installed = Path.GetDirectoryName(app) ?? throw new InvalidDataException("Missing worker binary directory");
+                string environment = WorkerEnvironment.Build(instance.profile.UserProfileDirectory, instance.work.Path, installed);
+                instance.Spawn(token, app, installed, args, output:output, worker:worker, package:package,
+                    workerEnvironment:environment);
             }
             return instance;
         }
@@ -73,7 +76,7 @@ internal sealed class WindowsJob : IDisposable
         catch { instance.Dispose(); throw; }
     }
 
-    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null)
+    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null, string? workerEnvironment = null)
     {
         IntPtr size = IntPtr.Zero;
         int count = 1 + (terminal == null ? 0 : 1) + (output == null ? 0 : 1) + (package == null ? 0 : 2);
@@ -81,11 +84,7 @@ internal sealed class WindowsJob : IDisposable
         if (size == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         var attributes = Marshal.AllocHGlobal(size);
         var jobPointer = Marshal.AllocHGlobal(IntPtr.Size);
-        // Do not give the worker the supervisor's environment or credentials.
-        string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
-        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        string env = $"DOTNET_BUNDLE_EXTRACT_BASE_DIR={workspace}\0PATH={system}\0SystemRoot={windows}\0TEMP={workspace}\0TMP={workspace}\0WINDIR={windows}\0\0";
-        var environment = Marshal.StringToHGlobalUni(env);
+        IntPtr environment = workerEnvironment == null ? IntPtr.Zero : Marshal.StringToHGlobalUni(workerEnvironment);
         IntPtr sid = IntPtr.Zero;
         bool initialized = false;
         try
@@ -122,8 +121,17 @@ internal sealed class WindowsJob : IDisposable
             var command = new StringBuilder($"\"{app}\" {arguments}");
             ProcessInfo info;
             if (token != null)
-                Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, output != null,
-                    0x00080000 | 0x00000400 | 0x08000000 | 0x4, environment, workspace, ref start, out info), "Start worker");
+            {
+                if (!OperatingSystem.IsWindows() || environment == IntPtr.Zero) throw new InvalidOperationException("Missing worker environment");
+                // Windows resolves package metadata in the current user's context.
+                // Impersonate only during creation, then inspect the suspended child as supervisor.
+                using var identity = new WindowsIdentity(token.DangerousGetHandle());
+                info = WindowsIdentity.RunImpersonated(identity.AccessToken, () => {
+                    Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, output != null,
+                        0x00080000 | 0x00000400 | 0x08000000 | 0x4, environment, workspace, ref start, out var child), "Start worker");
+                    return child;
+                });
+            }
             else
                 // EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE. The scheduled account
                 // keeps its own profile and the TUI gets console handles even when signed out.
