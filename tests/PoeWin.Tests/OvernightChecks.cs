@@ -278,7 +278,6 @@ static class OvernightChecks
     {
         string home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin");
         string state=Path.Combine(home,"state");
-        string sid=File.ReadAllText(Path.Combine(state,"worker.sid"));
         string password=Console.ReadLine()!;
         var configured=TargetCatalog.Load(state).Values.ToArray();
         if (configured.Length!=2) throw new Exception("Expected two installed offline target configs");
@@ -287,7 +286,7 @@ static class OvernightChecks
         using var http1=new HttpClient(first);
         using var http2=new HttpClient(second);
         Pipeline Pipe(Target t,HttpClient http) => new(state,t,new GitHubRepository(http,t),
-            new NativeJobs(home,Path.Combine(home,"work-"+sid),password,t));
+            new NativeJobs(home,password,t));
         var coordinator=new Coordinator(state,[Pipe(configured[0],http1),Pipe(configured[1],http2)]);
         using var guard=new RunStore(state).Lock();
         string phase=Path.Combine(state,"drill-phase");

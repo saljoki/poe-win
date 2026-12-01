@@ -11,7 +11,7 @@ public sealed record TestBundle(Dictionary<string,Source> Files,string Executabl
     string? SetupExecutable=null,string[]? SetupArguments=null);
 
 [SupportedOSPlatform("windows")]
-public sealed class NativeJobs(string home,string workspace,string password,Target target) : IOvernightJobs
+public sealed class NativeJobs(string home,string password,Target target) : IOvernightJobs
 {
     static readonly JsonSerializerOptions Response = new() { PropertyNameCaseInsensitive=true,
         UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
@@ -80,7 +80,7 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
         {
             string version=File.ReadAllText(Path.Combine(home,"state","version"));
             if (!Regex.IsMatch(version,@"\A[A-Fa-f0-9]{64}\z")) throw new InvalidDataException("Invalid installed version");
-            using var job=WindowsJob.Launch(password,Path.Combine(home,version,"PoeWin.exe"),workspace,run.Id,0,output.Writer);
+            using var job=WindowsJob.Launch(password,Path.Combine(home,version,"PoeWin.exe"),Path.Combine(home,"state"),run.Id,0,output.Writer);
             output.Started();
             var watch=Stopwatch.StartNew();
             // Setup gets its own 15-minute budget, as Linux gives SETUP_CMD its own timeout.

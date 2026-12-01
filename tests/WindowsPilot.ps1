@@ -3,6 +3,7 @@
 param([Parameter(Mandatory)][string]$Payload)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
+. (Join-Path $PSScriptRoot FixtureProcesses.ps1)
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 if ((Test-Path -LiteralPath $root) -or (Get-LocalUser -Name PoeWinWorker -ErrorAction SilentlyContinue)) {
     throw 'This drill requires a clean, disposable Windows machine.'
@@ -36,20 +37,16 @@ function Begin-Fixture([int]$Seconds) {
             } catch [IO.IOException] { }
         }
     } 'Supervisor did not write journal'
-    $ready = Join-Path $work "$id.ready"
-    $pidsText = Wait-For {
+    $fixture = Wait-For {
         # A completed run cannot subsequently produce its readiness marker. Report
         # its coordinator-owned diagnostic while the disposable state still exists.
         $ended=Get-Content -LiteralPath "$state\ledger.jsonl" -Tail 8 | ForEach-Object {
             try { $_ | ConvertFrom-Json } catch { }
         } | Where-Object { $_.id -eq $id }
         if ($ended -and $ended.status -eq 'fail') { throw "Fixture $id failed before readiness: $($ended.summary)" }
-        if ([IO.File]::Exists($ready)) {
-            $line = [IO.File]::ReadAllText($ready)
-            if ($line -match '^\d+ \d+$') { $line }
-        }
+        Get-FixtureProcesses $exe $id
     } "Restricted fixture did not start child for $id"
-    return @{ Id=$id; Pids=$pidsText.Split(' ') }
+    return @{ Id=$id; Pids=@($fixture.Parent,$fixture.Child) }
 }
 function Assert-End($Run,[string]$Status,[string]$Reason) {
     Wait-For {
@@ -68,7 +65,6 @@ function Assert-End($Run,[string]$Status,[string]$Reason) {
 & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 try {
     & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
-    $work = Join-Path $root ('work-' + [IO.File]::ReadAllText("$state\worker.sid"))
     $exe = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version"))) 'PoeWin.exe'
     $run = Begin-Fixture 3
     Assert-End $run 'ok' 'passed access checks'

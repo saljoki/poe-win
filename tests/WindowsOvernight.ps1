@@ -21,6 +21,15 @@ try {
     [IO.Directory]::CreateDirectory($stub)|Out-Null
     Get-ChildItem -LiteralPath $StubPayload -File|Copy-Item -Destination $stub
     $exe=Join-Path $stub 'PoeWin.Tests.exe'
+    # The test publishes and owns this executable. Model the operator's explicit
+    # read/execute grant on an installed test tool and its dependencies.
+    . (Join-Path $repo 'install/WorkerPackage.ps1')
+    $registration=Get-Content -LiteralPath "$state\worker-package.json" -Raw | ConvertFrom-Json
+    $package=[Security.Principal.SecurityIdentifier]$registration.PackageSid
+    Grant-PoeWorkerRead $stub $package Traverse
+    foreach ($inputFile in Get-ChildItem -LiteralPath $stub -File) {
+        Grant-PoeWorkerRead $inputFile.FullName $package ReadAndExecute
+    }
     $target=@{Repository='sample/demo';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test');SetupExe=$exe;SetupArgs=@('--native-setup')}
     [IO.File]::WriteAllText("$state\drill-target.json",($target|ConvertTo-Json))
     $target.Repository='sample/second'
