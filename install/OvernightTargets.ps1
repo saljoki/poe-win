@@ -1,12 +1,31 @@
+# Triage snapshots the targets and publisher under this same file lock.
+# Keep it out of the overnight pipeline and release it before remote requests.
+function Invoke-PoeEnrollmentUpdate([string]$State,[scriptblock]$Update) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            $snapshot = [IO.File]::Open((Join-Path $State 'enrollment.lock'),'OpenOrCreate','ReadWrite','None')
+            break
+        } catch [IO.IOException] {
+            $code = $_.Exception.GetBaseException().HResult -band 0xffff
+            if ($code -notin @(32,33,11) -or $timer.Elapsed.TotalSeconds -ge 3) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    try { & $Update } finally { $snapshot.Dispose() }
+}
+
 # Stage a complete generation under the protected state directory. The caller holds supervisor.lock.
 function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nullable[int]]$MaxUnits,[byte[]]$Cipher,[scriptblock]$Enroll) {
-    Restore-PoeOvernightActivation $State
     $dest = Join-Path $State 'targets'
     $previous = "$dest.previous"
     $legacy = Join-Path $State 'target.json'
     $archive = "$legacy.migrated"
-    if ([IO.Directory]::Exists($previous) -and -not [IO.Directory]::Exists($dest)) {
-        [IO.Directory]::Move($previous,$dest)
+    Invoke-PoeEnrollmentUpdate $State {
+        Restore-PoeOvernightActivation $State
+        if ([IO.Directory]::Exists($previous) -and -not [IO.Directory]::Exists($dest)) {
+            [IO.Directory]::Move($previous,$dest)
+        }
     }
     $stage = Join-Path $State ('targets-stage-' + [guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($stage) | Out-Null
@@ -72,8 +91,10 @@ function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nulla
         # Both batch logons and the owned task registrations must succeed before
         # the coordinator can select this target generation and its publisher.
         & $Enroll
-        Publish-PoeOvernightActivation $State $candidates $stagedSettings $Cipher
-        if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Delete($previous,$true) }
+        Invoke-PoeEnrollmentUpdate $State {
+            Publish-PoeOvernightActivation $State $candidates $stagedSettings $Cipher
+            if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Delete($previous,$true) }
+        }
     } finally { if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage,$true) } }
 }
 

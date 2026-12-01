@@ -158,7 +158,7 @@ public sealed class OperatorReports(string state)
     struct PowerStatus { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
     [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out PowerStatus status);
 
-    public string Triage(HttpClient? github=null,DateTimeOffset? at=null)
+    public string Triage(Func<HttpClient?>? openPublisher=null,DateTimeOffset? at=null)
     {
         var now=at ?? DateTimeOffset.UtcNow;
         var entries = new QueueStore(state).Read();
@@ -171,7 +171,7 @@ public sealed class OperatorReports(string state)
         var withdrawn=entries.Values.Where(e=>e.State=="withdrawn").OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Spec,StringComparer.Ordinal).ToArray();
         var stale=entries.Values.Where(e=>e.State is not ("done" or "closed") && QueueStore.IsPoeBranch(e.Branch) && e.Updated<=now.AddDays(-7))
             .OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Branch,StringComparer.Ordinal).ToArray();
-        var ci=DailyTriage.Ci(state,github).ToArray();
+        var ci=DailyTriage.Ci(state,openPublisher);
         // Preserve every section's count before any potentially long spec list.
         text.Add($"Needs you: {groups.Sum(g=>g.Count())} · withdrawn: {withdrawn.Length} · stale branches: {stale.Length} · red CI: {ci.Count(line=>line.Contains(" RED ",StringComparison.Ordinal))}");
         text.Add("Default-branch CI");

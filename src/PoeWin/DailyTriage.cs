@@ -7,7 +7,7 @@ namespace PoeWin;
 
 internal static class DailyTriage
 {
-    internal static HttpClient? PublisherClient(string state)
+    static HttpClient? PublisherClient(string state)
     {
         try
         {
@@ -19,14 +19,23 @@ internal static class DailyTriage
         { return null; }
     }
 
-    internal static IEnumerable<string> Ci(string state,HttpClient? github)
+    internal static string[] Ci(string state,Func<HttpClient?>? openPublisher)
     {
-        if(!Directory.Exists(Path.Combine(state,"targets")) && !Directory.Exists(Path.Combine(state,"targets.previous")) &&
-           !File.Exists(Path.Combine(state,"target.json"))) return ["No repositories configured"];
         IReadOnlyDictionary<string,Target> targets;
-        try { targets=TargetCatalog.Load(state); }
+        HttpClient? publisher;
+        try
+        {
+            // Keep the client and target names from one committed enrollment.
+            // The installer can replace them again while the HTTP calls run.
+            using var snapshot=File.Open(Path.Combine(state,"enrollment.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+            targets=TargetCatalog.Load(state,allowUnconfigured:true);
+            if(targets.Count==0) return ["No repositories configured"];
+            publisher=openPublisher==null ? PublisherClient(state) : openPublisher();
+        }
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
-        { return ["Target configuration unreadable"]; }
+        { return ["CI enrollment unavailable"]; }
+
+        using var github=publisher;
         return targets.Values.Select(target=>
         {
             string status="unavailable";
@@ -38,7 +47,7 @@ internal static class DailyTriage
                 { /* One denied or unavailable repo does not suppress the local digest or later repositories. */ }
             }
             return $"{target.Repository} {status}";
-        });
+        }).ToArray();
     }
 
     internal static string Health(HealthReport? report,bool exists)

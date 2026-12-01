@@ -93,8 +93,7 @@ static class Program
                     string triage;
                     try
                     {
-                        using var github=DailyTriage.PublisherClient(State);
-                        triage=new OperatorReports(State).Triage(github);
+                        triage=new OperatorReports(State).Triage();
                     }
                     catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or InvalidDataException or UnauthorizedAccessException)
                     {
