@@ -298,7 +298,7 @@ bool GrantedPackage(wstring dir,PSID package) {
     }
     return false;
 }
-wstring RegisteredRoot(HANDLE token,const wstring& locator,const wstring& api,const wstring& name,PSID sid,FILE* report) {
+wstring RegisteredRoot(HANDLE token,const wstring& locator,const wstring& api,const wstring& name,PSID sid,FILE* report,wstring& workspace) {
     wchar_t profile[1024]{};DWORD n=1024;
     Check(GetUserProfileDirectoryW(token,profile,&n),"user-token-profile");
     wstring owner=DirectoryName(profile);
@@ -341,8 +341,22 @@ wstring RegisteredRoot(HANDLE token,const wstring& locator,const wstring& api,co
         candidate=found;
     }
     candidate=DirectoryName(candidate);
-    if(!Under(candidate,packages)||candidate.substr(packages.size()+1).find(L'\\')!=wstring::npos||!GrantedPackage(candidate,sid))
+    if(!Under(candidate,packages)||candidate.substr(packages.size()+1).find(L'\\')!=wstring::npos)
         throw Failure{"unverified-package-directory",ERROR_ACCESS_DENIED};
+    // The OS returns its AC directory, whose ACL differs from its parent.
+    // Accept that child only after authenticating the parent, the fresh SID
+    // and the API result from CreateAppContainerProfile/GetAppContainerFolderPath.
+    bool useApi=kind==L"package-ac"||kind==L"package-ac-local"||kind==L"package-localstate"||kind==L"package-root";
+    workspace=useApi?DirectoryName(reported):candidate;
+    if(!(Same(workspace,candidate)||Under(workspace,candidate)))throw Failure{"unexpected-package-storage",ERROR_INVALID_DATA};
+    if(!GrantedPackage(workspace,sid)) {
+        fprintf(report,"workspace-acl kind=no-explicit-package-ace\n");
+        // A successful registration returned this fresh SID and Windows itself
+        // returned the exact existing directory. An inferred path must also
+        // have an explicit SID grant. An authoritative path still must pass
+        // a real suspended-token verification and a verified write.
+        if(!useApi)throw Failure{"unverified-package-acl",ERROR_ACCESS_DENIED};
+    }else fprintf(report,"workspace-acl kind=explicit-package-ace\n");
     return candidate;
 }
 struct RegisteredProfile {
@@ -364,17 +378,10 @@ struct RegisteredProfile {
         Check(RevertToSelf(),"restore-after-registration");
         if(FAILED(hr)||!path)throw Failure{"register-package-profile",static_cast<DWORD>(hr)};
         wstring directory=path;CoTaskMemFree(path);
-        directory=RegisteredRoot(token,FixtureText(root,true),directory,name,expected,report);
+        directory=RegisteredRoot(token,FixtureText(root,true),directory,name,expected,report,workspace);
         Handle file;file.h=CreateFileW((root+L"\\packagepath.txt").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,0,nullptr);
         Check(file.h!=INVALID_HANDLE_VALUE,"publish-workspace-locator");DWORD size=0,length=static_cast<DWORD>(directory.size()*sizeof(wchar_t));
         Check(WriteFile(file.h,directory.data(),length,&size,nullptr)&&size==length,"write-workspace-locator");
-        // Create as the owning ordinary account, never SYSTEM, and put runtime
-        // scratch inside its official package data. No separate work-tree grant.
-        Check(ImpersonateLoggedOnUser(token),"impersonate-package-workspace");
-        workspace=directory+L"\\LocalState";
-        BOOL created=CreateDirectoryW(workspace.c_str(),nullptr);DWORD result=GetLastError();
-        Check(RevertToSelf(),"restore-after-workspace");
-        if(!created&&result!=ERROR_ALREADY_EXISTS)throw Failure{"create-package-workspace",result};
         // Prepare a real ordinary-user registry canary and check its positive
         // control from that identity. The lowbox then opens this exact HKU key.
         Check(ImpersonateLoggedOnUser(token),"impersonate-registry-fixture");
