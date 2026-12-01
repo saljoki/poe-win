@@ -16,7 +16,7 @@ DWORD Operation(const wstring& op) {
     if(op==L"seed"||op==L"cleanup")access|=KEY_SET_VALUE|KEY_CREATE_SUB_KEY;
     if(op==L"set-root")access=KEY_SET_VALUE;
     if(op==L"root-delete")access=DELETE;
-    if(op==L"owner")access=WRITE_OWNER;
+    if(op==L"owner")access=READ_CONTROL|WRITE_OWNER;
     if(op==L"dacl")access=READ_CONTROL|WRITE_DAC;
     Key base;HRESULT hr=GetAppContainerRegistryLocation(access,&base.h);
     if(FAILED(hr))return FailureCode(hr);
@@ -37,7 +37,7 @@ DWORD Operation(const wstring& op) {
         return err?err:CheckValue(child.h);
     }
     if(op==L"set-root")return Write(base.h,blocked);
-    if(op==L"root-delete"||op==L"owner")return 0; // access masks alone are the requested negative
+    if(op==L"root-delete")return 0; // never remove the fixture root in the mutation probe
     if(op==L"dacl"||op==L"child-dacl"){
         Key child;HKEY chosen=base.h;
         if(op==L"child-dacl"){LONG err=RegOpenKeyExW(base.h,childName,REG_OPTION_OPEN_LINK,READ_CONTROL|WRITE_DAC,&child.h);if(err)return err;chosen=child.h;}
@@ -48,7 +48,13 @@ DWORD Operation(const wstring& op) {
     if(op==L"create"){
         Key created;DWORD disposition=0;return RegCreateKeyExW(base.h,blocked,0,nullptr,0,KEY_READ,nullptr,&created.h,&disposition);
     }
-    if(op==L"child-owner"){Key child;return RegOpenKeyExW(base.h,childName,REG_OPTION_OPEN_LINK,WRITE_OWNER,&child.h);}
+    if(op==L"owner"||op==L"child-owner"){
+        Key sub;HKEY chosen=base.h;
+        if(op==L"child-owner"){LONG err=RegOpenKeyExW(base.h,childName,REG_OPTION_OPEN_LINK,READ_CONTROL|WRITE_OWNER,&sub.h);if(err)return err;chosen=sub.h;}
+        DWORD n=0;RegGetKeySecurity(chosen,OWNER_SECURITY_INFORMATION,nullptr,&n);if(!n||n>65536)return ERROR_INVALID_DATA;
+        Bytes saved(n);LONG err=RegGetKeySecurity(chosen,OWNER_SECURITY_INFORMATION,saved.data(),&n);
+        return err?err:RegSetKeySecurity(chosen,OWNER_SECURITY_INFORMATION,saved.data());
+    }
     if(op==L"child-set"){
         Key child;LONG err=RegOpenKeyExW(base.h,childName,REG_OPTION_OPEN_LINK,KEY_SET_VALUE,&child.h);
         return err?err:Write(child.h,blocked);
@@ -95,18 +101,17 @@ struct Guard {
         BOOL present=FALSE,def=FALSE;PACL old=nullptr;Check(GetSecurityDescriptorDacl(saved.data(),&present,&old,&def),"original-registry-dacl");
         if(!present||!old)throw Failure{"unexpected-private-registry-dacl",ERROR_INVALID_DATA};
         Local ownerRights;Check(ConvertStringSidToSidW(L"S-1-3-4",reinterpret_cast<PSID*>(&ownerRights.p)),"owner-rights-sid");
-        // Denial only. OWNER RIGHTS prevents an owning ordinary user from
-        // using the implicit owner WRITE_DAC permission on these two keys.
-        PSID subject[]={user,package,ownerRights.p};
-        EXPLICIT_ACCESSW rules[3]{};
-        for(unsigned i=0;i<3;i++){
-            rules[i].grfAccessMode=DENY_ACCESS;
-            rules[i].grfAccessPermissions=i==2?WRITE_DAC:KEY_SET_VALUE|KEY_CREATE_SUB_KEY|KEY_CREATE_LINK|DELETE|WRITE_DAC|WRITE_OWNER;
-            rules[i].grfInheritance=NO_INHERITANCE;
-            BuildTrusteeWithSidW(&rules[i].Trustee,subject[i]);
-        }
+        // Deny the mutation mask only to this install's exact package. An
+        // OWNER RIGHTS read-control ACE suppresses ownership's implicit
+        // WRITE_DAC without denying rights already granted to the plain owner.
+        EXPLICIT_ACCESSW rules[2]{};
+        rules[0].grfAccessMode=DENY_ACCESS;
+        rules[0].grfAccessPermissions=KEY_SET_VALUE|KEY_CREATE_SUB_KEY|KEY_CREATE_LINK|DELETE|WRITE_DAC|WRITE_OWNER;
+        BuildTrusteeWithSidW(&rules[0].Trustee,package);
+        rules[1].grfAccessMode=GRANT_ACCESS;rules[1].grfAccessPermissions=READ_CONTROL;
+        BuildTrusteeWithSidW(&rules[1].Trustee,ownerRights.p);
         PSID owner=nullptr;Check(GetSecurityDescriptorOwner(saved.data(),&owner,&def)&&owner,"private-registry-owner");
-        DWORD trustees=(EqualSid(owner,user)||EqualSid(owner,package))?3:2;
+        DWORD trustees=(EqualSid(owner,user)||EqualSid(owner,package))?2:1;
         Local next;Status(SetEntriesInAclW(trustees,rules,old,reinterpret_cast<PACL*>(&next.p)),"construct-private-registry-dacl");
         SECURITY_DESCRIPTOR sd;Check(InitializeSecurityDescriptor(&sd,SECURITY_DESCRIPTOR_REVISION),"initialize-private-registry-dacl");
         Check(SetSecurityDescriptorDacl(&sd,TRUE,static_cast<PACL>(next.p),FALSE),"attach-private-registry-dacl");
