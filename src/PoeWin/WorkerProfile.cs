@@ -247,6 +247,11 @@ internal sealed class WorkerProfile : IDisposable
     internal void Retire(string state)
     {
         var r=Read(state);
+        // Windows can remove the profile mapping before reporting access
+        // denied if deregistration is attempted against the sealed registry.
+        // Preserve both the mapping and the directory for verified retirement.
+        if (r.RegistryPhase is "sealing" or "sealed")
+            throw new InvalidOperationException("The worker registry must complete its verified retirement before removing the package");
         if (r.Phase=="registering") r=Provision(state);
         // A fresh collision was explicitly refused, so no foreign registration
         // is removed during uninstall.
