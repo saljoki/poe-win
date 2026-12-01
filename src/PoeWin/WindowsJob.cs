@@ -12,6 +12,7 @@ internal sealed class WindowsJob : IDisposable
 {
     readonly SafeFileHandle job;
     SafeFileHandle? process;
+    WorkerDesktop? desktop;
     WindowsJob(SafeFileHandle job) => this.job = job;
 
     static void Check(bool ok, string operation)
@@ -41,6 +42,7 @@ internal sealed class WindowsJob : IDisposable
                 if (Path.GetFileName(workspace) != "work-" + sid) throw new InvalidDataException("Worker SID changed");
                 var restriction = new SecurityIdentifier("S-1-9-" + sid["S-1-5-".Length..]);
                 using var restricted = WriteRestricted(token, restriction);
+                instance.desktop = new WorkerDesktop(identity, restriction);
                 string args = seconds == 0 ? $"test-worker {id}" : $"fixture {id} {seconds}";
                 instance.Spawn(restricted, app, workspace, args);
             }
@@ -113,6 +115,7 @@ internal sealed class WindowsJob : IDisposable
                 Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20016, terminal.Handle,
                     (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Attach live terminal");
             var start = new StartupEx { Info = new Startup { Size = Marshal.SizeOf<StartupEx>() }, Attributes = attributes };
+            start.Info.Desktop = desktop?.PathPointer ?? IntPtr.Zero;
             var command = new StringBuilder($"\"{app}\" {arguments}");
             ProcessInfo info;
             if (token != null)
@@ -154,7 +157,7 @@ internal sealed class WindowsJob : IDisposable
         return code;
     }
 
-    public void Dispose() { job.Dispose(); process?.Dispose(); }
+    public void Dispose() { job.Dispose(); process?.Dispose(); desktop?.Dispose(); }
 
     [StructLayout(LayoutKind.Sequential)]
     struct BasicLimits
