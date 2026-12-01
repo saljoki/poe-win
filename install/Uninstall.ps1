@@ -10,10 +10,56 @@ try {
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { '' }
     $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-Live','PoeWin-LiveSetup','PoeWin-WhatsApp')
+    $restoreTask='PoeWin-RestoreWorkerRegistry'
+    Assert-PoeTask $restoreTask $taskTag
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
+        }
+    }
+    . (Join-Path $PSScriptRoot WorkerPackage.ps1)
+    $root=Split-Path $state
+    $packageSid=$null
+    $markers=@(Get-ChildItem -LiteralPath $state -Filter 'worker-package-grant-*' -File)
+    foreach ($marker in $markers) {
+        if ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+            $marker.Name -cnotmatch '\Aworker-package-grant-[a-fA-F0-9]{64}\z' -or $marker.Length -gt 256) {
+            throw 'Unrecognized worker package grant marker.'
+        }
+        $sid=[IO.File]::ReadAllText($marker.FullName)
+        if ($sid -cnotmatch '\AS-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or ($packageSid -and $packageSid -cne $sid)) {
+            throw 'Worker package grant receipts disagree.'
+        }
+        $packageSid=$sid
+    }
+    if ([IO.File]::Exists((Join-Path $state 'worker-package.json'))) {
+        if (-not $user) {throw 'Worker package owner is missing; preserved its registration and data.'}
+        $helper=[IO.File]::ReadAllText((Join-Path $state 'worker-package-version'))
+        $record=[IO.File]::ReadAllText((Join-Path $state 'worker-package.json')) | ConvertFrom-Json
+        if ($record.WorkerSid -cne $user.SID.Value -or $record.PackageSid -cnotmatch '\AS-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or
+            ($packageSid -and $packageSid -cne $record.PackageSid)) {throw 'Refused an unexpected worker package during cleanup.'}
+        $packageSid=$record.PackageSid
+        # Retirement may require the installed image for a suspended token.
+        # Keep the version grants until the protected registration is removed.
+        if ((Invoke-PoeWorkerPackage $state $helper prepare-retire) -ceq 'restore') {
+            Restore-PoeWorkerRegistry $state $helper $taskTag
+        }
+        Invoke-PoeWorkerPackage $state $helper retire
+    }
+    Assert-PoeTask $restoreTask $taskTag
+    if (Get-ScheduledTask -TaskPath '\' -TaskName $restoreTask -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $restoreTask -Confirm:$false
+    }
+    if ($packageSid) {
+        $package=[Security.Principal.SecurityIdentifier]$packageSid
+        Remove-PoeWorkerRead (Join-Path $root 'test-input') $package
+        Remove-PoeWorkerRead $root $package
+        foreach ($marker in $markers) {
+            $app=Join-Path $root $marker.Name.Substring('worker-package-grant-'.Length)
+            Remove-PoeWorkerRead $app $package
+            Remove-PoeWorkerRead (Join-Path $app 'PoeWin.exe') $package
+            [IO.File]::Delete($marker.FullName)
         }
     }
     foreach ($name in @('PoeWin-Console','PoeWin-Interactive')) {
@@ -32,6 +78,6 @@ try {
         [IO.File]::Delete("$state\live.sid")
     }
     if ($user) { Remove-LocalUser -SID $user.SID }
-    foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','telegram.dpapi','chat.sid','operator.sid','task-owner')) { [IO.File]::Delete((Join-Path $state $name)) }
+    foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','telegram.dpapi','chat.sid','operator.sid','task-owner','worker-package-version')) { [IO.File]::Delete((Join-Path $state $name)) }
 } finally { $guard.Dispose() }
 Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace and versioned binaries retained for operator inspection.'

@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Security.Principal;
+using System.Runtime.Versioning;
 using Microsoft.Win32.SafeHandles;
 
 namespace PoeWin;
@@ -12,14 +13,36 @@ internal sealed class WindowsJob : IDisposable
 {
     readonly SafeFileHandle job;
     SafeFileHandle? process;
+    WorkerDesktop? desktop;
+    WorkerProfile? profile;
+    WorkerDirectory? work;
     WindowsJob(SafeFileHandle job) => this.job = job;
 
     static void Check(bool ok, string operation)
     {
-        if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), operation);
+        if (!ok)
+        {
+            int code = Marshal.GetLastWin32Error();
+            throw new Win32Exception(code, $"{operation} (Win32 {code})");
+        }
     }
 
-    internal static WindowsJob Launch(string password, string app, string workspace, string id, int seconds)
+    [SupportedOSPlatform("windows")]
+    internal static WindowsJob Launch(string password, string app, string state, string id, int seconds, SafePipeHandle? output = null)
+    {
+        if ((seconds == 0) != (output != null)) throw new ArgumentException("Repository tests require a diagnostic pipe");
+        return StartWorker(password, app, state, id, seconds, output, restoreRegistry:false);
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static void RestoreRegistry(string password, string state)
+    {
+        string app = Environment.ProcessPath ?? throw new InvalidOperationException("Missing installed worker image");
+        using var suspended = StartWorker(password, app, state, "", 0, null, restoreRegistry:true);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static WindowsJob StartWorker(string password, string app, string state, string id, int seconds, SafePipeHandle? output, bool restoreRegistry)
     {
         var handle = CreateJobObjectW(IntPtr.Zero, null);
         Check(!handle.IsInvalid, "CreateJobObject");
@@ -31,43 +54,27 @@ internal sealed class WindowsJob : IDisposable
             Check(LogonUserW("PoeWinWorker", ".", password, 2, 0, out var token), "Log on worker");
             using (token)
             {
-                if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
                 using var identity = new WindowsIdentity(token.DangerousGetHandle());
-                var sid = identity.User?.Value ?? throw new InvalidDataException("Missing worker SID");
-                if (Path.GetFileName(workspace) != "work-" + sid) throw new InvalidDataException("Worker SID changed");
-                var restriction = new SecurityIdentifier("S-1-9-" + sid["S-1-5-".Length..]);
-                using var restricted = WriteRestricted(token, restriction);
-                string args = seconds == 0 ? $"test-worker {id}" : $"fixture {id} {seconds}";
-                instance.Spawn(restricted, app, workspace, args);
+                var worker = identity.User ?? throw new InvalidDataException("Missing worker SID");
+                string expected = File.ReadAllText(Path.Combine(state,"worker.sid"));
+                instance.profile = WorkerProfile.Load(token, expected);
+                string packageSid;
+                instance.work = restoreRegistry ? instance.profile.OpenRetirementWorkspace(state, out packageSid)
+                    : instance.profile.OpenWorkspace(state, out packageSid);
+                var package = new SecurityIdentifier(packageSid);
+                var logon = WorkerDesktop.LogonSid(identity.AccessToken);
+                instance.desktop = new WorkerDesktop(logon, package);
+                string args = restoreRegistry ? "fixture-child" : output == null ? $"fixture {id} {seconds}" :
+                    FormattableString.Invariant($"test-worker {id} {output.DangerousGetHandle().ToInt64()}");
+                string installed = Path.GetDirectoryName(app) ?? throw new InvalidDataException("Missing worker binary directory");
+                string environment = WorkerEnvironment.Build(instance.profile.UserProfileDirectory, instance.work.Path, installed);
+                instance.Spawn(token, app, installed, args, output:output, worker:worker, package:package,
+                    workerEnvironment:environment, workerState:state, restoreRegistry:restoreRegistry);
             }
             return instance;
         }
         catch { instance.Dispose(); throw; }
     }
-
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    static SafeFileHandle WriteRestricted(SafeFileHandle token, SecurityIdentifier restriction)
-    {
-        byte[] bytes = new byte[restriction.BinaryLength];
-        restriction.GetBinaryForm(bytes, 0);
-        var sid = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-        try
-        {
-            var group = new SidAndAttributes { Sid = sid.AddrOfPinnedObject() };
-            // DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED. Writable ACLs must also
-            // grant the installation's restricting SID access.
-            Check(CreateRestrictedToken(token, 0x01 | 0x08, 0, IntPtr.Zero, 0, IntPtr.Zero,
-                1, ref group, out var restricted), "Create write-restricted worker token");
-            return restricted;
-        }
-        finally { sid.Free(); }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
-    [DllImport("advapi32", SetLastError=true)]
-    static extern bool CreateRestrictedToken(SafeFileHandle token, uint flags, uint disabled, IntPtr disabledSids,
-        uint deleted, IntPtr privileges, uint count, ref SidAndAttributes restriction, out SafeFileHandle result);
 
     internal static WindowsJob StartConsole(string app, string directory, string arguments, LiveTerminal? terminal = null)
     {
@@ -84,19 +91,17 @@ internal sealed class WindowsJob : IDisposable
         catch { instance.Dispose(); throw; }
     }
 
-    void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null)
+    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null, string? workerEnvironment = null, string? workerState = null, bool restoreRegistry = false)
     {
         IntPtr size = IntPtr.Zero;
-        int count = terminal == null ? 1 : 2;
+        int count = 1 + (terminal == null ? 0 : 1) + (output == null ? 0 : 1) + (package == null ? 0 : 2);
         InitializeProcThreadAttributeList(IntPtr.Zero, count, 0, ref size);
         if (size == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         var attributes = Marshal.AllocHGlobal(size);
         var jobPointer = Marshal.AllocHGlobal(IntPtr.Size);
-        // Do not give the worker the supervisor's environment or credentials.
-        string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
-        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        string env = $"PATH={system}\0SystemRoot={windows}\0TEMP={workspace}\0TMP={workspace}\0WINDIR={windows}\0\0";
-        var environment = Marshal.StringToHGlobalUni(env);
+        IntPtr environment = workerEnvironment == null ? IntPtr.Zero : Marshal.StringToHGlobalUni(workerEnvironment);
+        IntPtr sid = IntPtr.Zero, capSid = IntPtr.Zero;
+        SecurityIdentifier? registryRead = null;
         bool initialized = false;
         try
         {
@@ -108,12 +113,50 @@ internal sealed class WindowsJob : IDisposable
             if (terminal != null)
                 Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20016, terminal.Handle,
                     (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Attach live terminal");
+            IntPtr writer = output?.DangerousGetHandle() ?? IntPtr.Zero;
+            if (output != null)
+                Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20002, (IntPtr)(&writer),
+                    (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Allow only the diagnostic pipe handle");
+            WorkerPackageToken.SecurityCapabilities caps = default;
+            WorkerPackageToken.Group capability = default;
+            uint optOut = 1; // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
+            if (package != null)
+            {
+                if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+                byte[] binary = new byte[package.BinaryLength];
+                package.GetBinaryForm(binary, 0);
+                sid = Marshal.AllocHGlobal(binary.Length);
+                Marshal.Copy(binary, 0, sid, binary.Length);
+                caps.AppContainerSid = sid;
+                registryRead = WorkerRegistryCapability.Resolve();
+                byte[] capBytes = new byte[registryRead.BinaryLength];
+                registryRead.GetBinaryForm(capBytes, 0);
+                capSid = Marshal.AllocHGlobal(capBytes.Length);
+                Marshal.Copy(capBytes, 0, capSid, capBytes.Length);
+                capability = new WorkerPackageToken.Group { Sid=capSid, Attributes=4 };
+                caps.CapabilityCount = 1;
+                caps.Capabilities = (IntPtr)(&capability);
+                Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20009, (IntPtr)(&caps),
+                    (IntPtr)sizeof(WorkerPackageToken.SecurityCapabilities), IntPtr.Zero, IntPtr.Zero), "Apply worker package identity");
+                Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x2000F, (IntPtr)(&optOut),
+                    (IntPtr)sizeof(uint), IntPtr.Zero, IntPtr.Zero), "Apply least-privileged AppContainer policy");
+            }
             var start = new StartupEx { Info = new Startup { Size = Marshal.SizeOf<StartupEx>() }, Attributes = attributes };
+            start.Info.Desktop = desktop?.PathPointer ?? IntPtr.Zero;
             var command = new StringBuilder($"\"{app}\" {arguments}");
             ProcessInfo info;
             if (token != null)
-                Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, false,
-                    0x00080000 | 0x00000400 | 0x08000000, environment, workspace, ref start, out info), "Start worker");
+            {
+                if (!OperatingSystem.IsWindows() || environment == IntPtr.Zero) throw new InvalidOperationException("Missing worker environment");
+                // Windows resolves package metadata in the current user's context.
+                // Impersonate only during creation, then inspect the suspended child as supervisor.
+                using var identity = new WindowsIdentity(token.DangerousGetHandle());
+                info = WindowsIdentity.RunImpersonated(identity.AccessToken, () => {
+                    Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, output != null,
+                        0x00080000 | 0x00000400 | 0x08000000 | 0x4, environment, workspace, ref start, out var child), "Start worker");
+                    return child;
+                });
+            }
             else
                 // EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE. The scheduled account
                 // keeps its own profile and the TUI gets console handles even when signed out.
@@ -121,6 +164,21 @@ internal sealed class WindowsJob : IDisposable
                     terminal == null ? 0x00080000u | 0x00000010u : 0x00080000u, IntPtr.Zero, workspace, ref start, out info), "Start console");
             process = new SafeFileHandle(info.Process, true);
             using var thread = new SafeFileHandle(info.Thread, true);
+            if (token != null)
+            {
+                if (!OperatingSystem.IsWindows() || worker == null || package == null || registryRead == null || profile == null || workerState == null)
+                    throw new InvalidDataException("Missing worker isolation identity");
+                using var verified=WorkerPackageToken.OpenVerified(process, job, worker, package, registryRead);
+                if (restoreRegistry)
+                {
+                    profile.RestoreRegistryForRetirement(workerState, verified, package);
+                    return; // The helper supplies a token only. Dispose terminates its suspended process.
+                }
+                profile.EnsureRegistrySealed(workerState, verified, package);
+                WindowsIdentity.RunImpersonated(verified,WorkerPackageToken.VerifyPrivateRegistry);
+                if (ResumeThread(thread) != 1) throw new InvalidOperationException("Could not resume the verified worker");
+            }
+            GC.KeepAlive(output);
             GC.KeepAlive(job);
         }
         finally
@@ -128,6 +186,8 @@ internal sealed class WindowsJob : IDisposable
             if (initialized) DeleteProcThreadAttributeList(attributes);
             Marshal.FreeHGlobal(attributes);
             Marshal.FreeHGlobal(jobPointer);
+            Marshal.FreeHGlobal(sid);
+            Marshal.FreeHGlobal(capSid);
             Marshal.FreeHGlobal(environment);
         }
     }
@@ -150,7 +210,44 @@ internal sealed class WindowsJob : IDisposable
         return code;
     }
 
-    public void Dispose() { job.Dispose(); process?.Dispose(); }
+    public void Dispose()
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows() && profile != null && !job.IsClosed)
+            {
+                // Keep the profile loaded while the kernel terminates every descendant.
+                Check(TerminateJobObject(job, 1), "Stop worker job");
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                while (true)
+                {
+                    Check(QueryInformationJobObject(job, 1, out var accounting, Marshal.SizeOf<Accounting>(), IntPtr.Zero),
+                        "Wait for worker descendants");
+                    if (accounting.ActiveProcesses == 0) break;
+                    if (elapsed.Elapsed >= TimeSpan.FromSeconds(10)) throw new TimeoutException("Worker descendants did not exit");
+                    Thread.Sleep(20);
+                }
+            }
+        }
+        finally
+        {
+            job.Dispose();
+            process?.Dispose();
+            desktop?.Dispose();
+            if (OperatingSystem.IsWindows()) { work?.Dispose(); profile?.Dispose(); }
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Accounting
+    {
+        public long User, Kernel, PeriodUser, PeriodKernel;
+        public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+    }
+    [DllImport("kernel32", SetLastError=true)] static extern uint ResumeThread(SafeFileHandle thread);
+    [DllImport("kernel32", SetLastError=true)] static extern bool TerminateJobObject(SafeFileHandle job, uint code);
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, out Accounting data, int size, IntPtr returned);
 
     [StructLayout(LayoutKind.Sequential)]
     struct BasicLimits

@@ -33,7 +33,7 @@ function Account-Sid([PSCredential]$Credential) {
     }
     return $sid
 }
-function Set-ReaderDirectory([string]$Name,[Security.Principal.SecurityIdentifier]$Reader) {
+function Set-ReaderDirectory([string]$Name,[Security.Principal.SecurityIdentifier[]]$Reader) {
     $path = Join-Path $root $Name
     [IO.Directory]::CreateDirectory($path) | Out-Null
     if ((Get-Item -Force -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refused reparse point $path" }
@@ -42,7 +42,9 @@ function Set-ReaderDirectory([string]$Name,[Security.Principal.SecurityIdentifie
     foreach ($sid in @($sysSid,$adminSid)) {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
     }
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($Reader,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
+    foreach ($sid in $Reader) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
+    }
     Set-Acl -LiteralPath $path -AclObject $acl
 }
 $authorSid = Account-Sid $Author
@@ -75,7 +77,12 @@ try {
         $action = New-ScheduledTaskAction -Execute "$app\PoeWin.exe" -Argument "agent $role" -WorkingDirectory "$root\agent-$role"
         Register-ScheduledTask -TaskName "PoeWin-$role" -Action $action -User $credential.UserName -Password $credential.GetNetworkCredential().Password -RunLevel Limited -Description $tag -Settings $settings -Force | Out-Null
     }
-    Set-ReaderDirectory 'test-input' $worker
+    $package=[IO.File]::ReadAllText("$state\worker-package.json") | ConvertFrom-Json
+    if ($package.Phase -cne 'active' -or $package.WorkerSid -cne $worker.Value -or
+        $package.PackageSid -cnotmatch '\AS-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z') {
+        throw 'Refusing an invalid repository worker registration.'
+    }
+    Set-ReaderDirectory 'test-input' @($worker,[Security.Principal.SecurityIdentifier]$package.PackageSid)
     Add-Type -AssemblyName System.Security
     $secret = (New-Object PSCredential 'publisher',$GitHubToken).GetNetworkCredential().Password
     $bytes = [Text.Encoding]::UTF8.GetBytes($secret)

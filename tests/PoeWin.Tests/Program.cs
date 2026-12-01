@@ -12,6 +12,7 @@ if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
     status.Write("offline console and status ACL verified"u8);
     return;
 }
+if (args is ["--native-worker-profile"] && OperatingSystem.IsWindows()) { WorkerProfileChecks.NativeLifecycle(); return; }
 if (args is ["--lease", var leaseDir]) { WhatsApp.Lease(leaseDir); return; }
 if (args is ["--native-overnight"] && OperatingSystem.IsWindows()) { OvernightChecks.NativeScheduledDrill(); return; }
 if (args is ["--native-setup"] && OperatingSystem.IsWindows())
@@ -34,7 +35,19 @@ if (OvernightChecks.CliStub(args)) return;
 var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
+    AtomicFileChecks.Run(dir, Check);
+    WorkerProfileChecks.Run(dir, Check);
+    if (OperatingSystem.IsWindows())
+    {
+        DiagnosticPipeChecks.Run(Check);
+        var abandoned = new TestOutput();
+        var unpassed = abandoned.Writer;
+        abandoned.Dispose();
+        Check(unpassed.IsClosed, "an aborted worker launch closes its inheritable pipe handle");
+    }
     RunLogChecks.Run();
+    ScorecardChecks.Run(Check);
+    ScorecardChecks.MergeReceipts(dir, Check);
     WhatsAppChecks.Run(Check);
     LiveChecks.Run(dir);
     var store = new RunStore(dir);

@@ -19,6 +19,7 @@ $state=Join-Path $root state
 $proof=Join-Path $state 'release-proof.json'
 $installer=Join-Path (Split-Path $PSScriptRoot) 'install\Install.ps1'
 $taskName='PoeWin-ReleaseSignout'
+. (Join-Path $PSScriptRoot FixtureProcesses.ps1)
 function Save-Proof($Data) {
     $tmp=$proof+'.tmp'
     [IO.File]::WriteAllText($tmp,($Data | ConvertTo-Json -Depth 5))
@@ -105,8 +106,7 @@ if ($Phase -eq 'ArmReboot') {
     $data.interruptedId=Wait-Until {
         if ([IO.File]::Exists("$state\current.json")) {
             $run=Get-Content -Raw -LiteralPath "$state\current.json" | ConvertFrom-Json
-            $sid=[IO.File]::ReadAllText("$state\worker.sid")
-            if ($run.status -eq 'running' -and [IO.File]::Exists("$root\work-$sid\$($run.id).ready")) { $run.id }
+            if ($run.status -eq 'running' -and (Get-FixtureProcesses (Join-Path $root "$($data.version)\PoeWin.exe") $run.id)) { $run.id }
         }
     } 'Fixture and descendant did not become ready'
     $data.bootBefore=([DateTimeOffset]$os.LastBootUpTime).ToString('O')
