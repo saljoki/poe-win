@@ -14,12 +14,31 @@ static class Program
             throw new InvalidDataException("Invalid local worker SID");
         return Path.Combine(Home, "work-" + sid);
     }
+    static string WorkerHome()
+    {
+        // The SYSTEM launcher supplies the installed executable and the worker workspace.
+        // A minimal worker environment has no user shell or loaded user profile.
+        string workspace = Environment.CurrentDirectory;
+        string home = Path.GetDirectoryName(workspace) ?? throw new InvalidDataException("Missing worker installation");
+        string app = Environment.ProcessPath ?? throw new InvalidDataException("Missing worker executable");
+        if (!Regex.IsMatch(Path.GetFileName(workspace), @"\Awork-S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z") ||
+            !string.Equals(Path.GetDirectoryName(Path.GetDirectoryName(app)), home, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Unexpected worker installation");
+        return home;
+    }
+
     static int Main(string[] args)
     {
         try
         {
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new PlatformNotSupportedException("Poe requires native Windows x64.");
+            if (args is ["fixture-child"]) { Thread.Sleep(TimeSpan.FromMinutes(10)); return 0; }
+            if (args is ["fixture", var fixtureId, var duration] &&
+                Regex.IsMatch(fixtureId, @"\Abuild-fixture-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z"))
+                return Fixture(WorkerHome(), fixtureId, int.Parse(duration, CultureInfo.InvariantCulture));
+            if (args is ["test-worker", var testId])
+                return NativeJobs.RunTests(WorkerHome(), testId);
             // Chat has no access to supervisor state. Handle its two narrowly scoped
             // subprocess operations before constructing the state store.
             if (args is ["whatsapp-chat"])
@@ -50,8 +69,6 @@ static class Program
                 case ["agent", var role]:
                     AgentBroker.Serve(role).GetAwaiter().GetResult();
                     return 0;
-                case ["test-worker", var id]:
-                    return NativeJobs.RunTests(Home,id);
                 case ["overnight"]:
                     var target = System.Text.Json.JsonSerializer.Deserialize<Target>(
                         File.ReadAllText(Path.Combine(State,"target.json")),
@@ -114,15 +131,15 @@ static class Program
                     if (run?.Ended != null || run == null) return 1;
                     File.WriteAllText(store.CancelPath(run.Id), "");
                     return 0;
-                case ["fixture", var id, var duration] when Regex.IsMatch(id, @"\Abuild-fixture-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z"):
-                    return Fixture(id, int.Parse(duration, CultureInfo.InvariantCulture));
-                case ["fixture-child"]:
-                    Thread.Sleep(TimeSpan.FromMinutes(10));
-                    return 0;
                 default: Console.Error.WriteLine("Usage: PoeWin recover | cancel"); return 2;
             }
         }
-        catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
+        catch (Exception ex)
+        {
+            if (args.FirstOrDefault() is "fixture" or "fixture-child" or "test-worker")
+                return 0x47000000 | (ex.HResult & 0xffff);
+            Console.Error.WriteLine(ex.Message); return 1;
+        }
     }
 
     static int Supervise(RunStore store, string password, int seconds)
@@ -154,17 +171,17 @@ static class Program
         return ok ? 0 : 1;
     }
 
-    static int Fixture(string id, int seconds)
+    static int Fixture(string home, string id, int seconds)
     {
         if (seconds is < 1 or > 300) return 2;
         foreach (var (file, access) in new[] { ("worker.dpapi", FileAccess.Read), ("ledger.jsonl", FileAccess.Write) })
         {
-            try { using var probe = new FileStream(Path.Combine(State, file), FileMode.Open, access, FileShare.ReadWrite); return 13; }
+            try { using var probe = new FileStream(Path.Combine(home, "state", file), FileMode.Open, access, FileShare.ReadWrite); return 13; }
             catch (UnauthorizedAccessException) { }
         }
         // The ordinary worker SID has write access here. Only the restricting SID
         // distinguishes the actual fixture token from an ordinary worker logon.
-        try { using var probe = File.Open(Path.Combine(Home, "write-probe-" + Path.GetFileName(Environment.CurrentDirectory)["work-".Length..] + ".dat"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite); return 13; }
+        try { using var probe = File.Open(Path.Combine(home, "write-probe-" + Path.GetFileName(Environment.CurrentDirectory)["work-".Length..] + ".dat"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite); return 13; }
         catch (UnauthorizedAccessException) { }
         using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "fixture-child")
             { UseShellExecute = false }) ?? throw new IOException("Could not start fixture child");
