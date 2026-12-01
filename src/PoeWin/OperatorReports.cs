@@ -91,8 +91,9 @@ public sealed class OperatorReports(string state)
         if (issue == null && (Unreadable("claude") || Unreadable("codex"))) issue = "Limit file unreadable";
         if (File.Exists(Path.Combine(state,"chat.sid")))
         {
-            var chat = WhatsApp.Status(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!, "whatsapp"));
-            if (issue==null) issue = WhatsApp.Health(chat, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            string directory=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!, "whatsapp");
+            var chat=WhatsApp.Status(directory);
+            if (issue==null) issue = WhatsApp.Health(chat, DateTimeOffset.UtcNow.ToUnixTimeSeconds(),WhatsApp.RestartLimited(directory));
         }
         var report = new HealthReport(DateTimeOffset.UtcNow, paused, issue, new(freeGb), net, failures,
             power == null ? null : new(power.Value.Ac, power.Value.Battery),
