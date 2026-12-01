@@ -41,19 +41,42 @@ public sealed class RunStore(string state)
         catch (FileNotFoundException) { return null; }
     }
 
-    internal static void Atomic(string path, string value)
+    internal static void Atomic(string path, string value, Action<int>? waitForRetry = null)
     {
         string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        bool created = false;
         try
         {
             using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                created = true;
                 output.Write(Encoding.UTF8.GetBytes(value));
                 output.Flush(true);
             }
-            File.Move(tmp, path, true);
+            // Readers without FILE_SHARE_DELETE can temporarily prevent an NTFS rename.
+            // Retry only the replacement, using the same flushed file for every attempt.
+            for (int retries = 0; ; retries++)
+            {
+                try { File.Move(tmp, path, true); return; }
+                catch (Exception ex) when (retries < 20 && OperatingSystem.IsWindows() &&
+                    ex is IOException or UnauthorizedAccessException &&
+                    (uint)ex.HResult is 0x80070005 or 0x80070020 or 0x80070021)
+                {
+                    waitForRetry ??= Thread.Sleep;
+                    waitForRetry(100);
+                }
+            }
         }
-        finally { File.Delete(tmp); }
+        catch
+        {
+            if (created)
+            {
+                // A cleanup failure must not hide the original write or rename error.
+                try { File.Delete(tmp); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+            throw;
+        }
     }
 
     public Run Begin(string job = "build", string repo = "fixture", string spec = "fixture", string agent = "fixture", string? mode = "new")
