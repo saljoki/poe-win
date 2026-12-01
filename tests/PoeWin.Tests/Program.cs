@@ -59,6 +59,7 @@ var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
     AtomicFileChecks.Run(dir, Check);
+    GitHubResponseChecks.Run(Check);
     WorkerProfileChecks.Run(dir, Check);
     if (OperatingSystem.IsWindows())
     {
@@ -73,6 +74,7 @@ try
     ScorecardChecks.MergeReceipts(dir, Check);
     WhatsAppChecks.Run(Check);
     LiveChecks.Run(dir);
+    DailyTriageChecks.Run(dir,Check);
     var store = new RunStore(dir);
     using (store.Lock())
     {
@@ -284,6 +286,23 @@ try
     using (var h = JsonDocument.Parse(File.ReadAllText(Path.Combine(hdir, "health.json"))))
         Check(h.RootElement.GetProperty("issue").GetString() == "Limit file unreadable" && ProviderStop.Blocked(hdir, "codex") == "limit" &&
             h.RootElement.GetProperty("auth").GetProperty("claude").GetString() == "unknown", "a corrupt limit file is reported and defers the provider instead of crashing");
+    foreach (string marker in new[]{"overnight-roles-pending","overnight-rollback"})
+    {
+        string path=Path.Combine(hdir,marker);
+        if (marker=="overnight-rollback") Directory.CreateDirectory(path); else File.WriteAllText(path,"");
+        int alerts=hsink.Texts.Count;
+        hreports.Health(net,hnote,(true,38));
+        hreports.Health(net,hnote,(true,38));
+        using var reported=JsonDocument.Parse(File.ReadAllText(Path.Combine(hdir,"health.json")));
+        Check(reported.RootElement.GetProperty("issue").GetString()=="Overnight enrollment incomplete" &&
+            hsink.Texts.Skip(alerts).Count(t=>t.Contains("Overnight enrollment incomplete",StringComparison.Ordinal))==1,
+            marker+" records an incomplete enrollment and alerts once");
+        if (Directory.Exists(path)) Directory.Delete(path); else File.Delete(path);
+        hreports.Health(net,hnote,(true,38));
+        using var recovered=JsonDocument.Parse(File.ReadAllText(Path.Combine(hdir,"health.json")));
+        Check(recovered.RootElement.GetProperty("issue").GetString()=="Limit file unreadable",
+            "clearing "+marker+" restores the underlying health report");
+    }
     File.WriteAllText(Path.Combine(hdir, "health.json"), "{}");
     var before = hsink.Texts.Count;
     new OperatorReports(hdir).Health(net, hnote, (true, 38));

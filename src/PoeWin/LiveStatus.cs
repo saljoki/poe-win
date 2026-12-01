@@ -27,7 +27,7 @@ internal sealed record LiveStatus(DateTimeOffset Updated, Dictionary<string, Liv
             var bytes = new byte[length];
             stream.ReadExactly(bytes);
             var doc = JsonSerializer.Deserialize<LiveStatus>(bytes, Json);
-            if (doc == null || doc.Updated > now || now - doc.Updated > TimeSpan.FromMinutes(5) ||
+            if (doc == null || doc.Updated - now > TimeSpan.FromSeconds(5) || now - doc.Updated > TimeSpan.FromMinutes(5) ||
                 doc.Repos.Count != stopped.Count || doc.Repos.Any(r => !stopped.ContainsKey(r.Key) ||
                 r.Value is not { Restarts: >= 0 } || r.Value.State is not ("running" or "stopped" or "needs_setup" or "backoff"))) return stopped;
             return doc.Repos;
@@ -98,8 +98,9 @@ internal sealed class LiveRetry
     internal void Exited(TimeSpan now, int code)
     {
         while (recent.TryPeek(out var old) && now - old >= TimeSpan.FromMinutes(10)) recent.Dequeue();
-        string state = code == LiveLane.NeedsSetup ? "needs_setup" : recent.Count >= 5 ? "stopped" : "backoff";
-        Next = state == "backoff" ? now + TimeSpan.FromSeconds(2 << recent.Count) : null;
+        string state = code == LiveLane.NeedsSetup ? "needs_setup" : "backoff";
+        Next = code == LiveLane.NeedsSetup ? null : recent.Count >= 5 ? recent.Peek() + TimeSpan.FromMinutes(10)
+            : now + TimeSpan.FromSeconds(2 << recent.Count);
         Status = Status with { State = state, LastExit = code };
     }
 }

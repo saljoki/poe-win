@@ -1,3 +1,7 @@
+function Get-PoeVersionedPayload([string]$Root,[string]$Version) {
+    if ($Version -cnotmatch '\A[A-Fa-f0-9]{64}\z') { throw 'Invalid installed version' }
+    return Join-Path $Root $Version
+}
 function Assert-TailnetEndpoint([string]$Address,[int]$Port) {
     $ip=[Net.IPAddress]::Parse($Address)
     $octets=$ip.GetAddressBytes()

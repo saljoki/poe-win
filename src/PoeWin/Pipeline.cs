@@ -206,7 +206,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             r = runs.Checkpoint(r, RunPhase.Publishing);
             var pull=Publish(active,r);
             if (pull.State=="review") pull=CloseSuperseded(pull);
-            runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
+            runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr, PrOpened=active.Pr==null && pull.Pr!=null },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
             return pull.State!="building";
         }
         catch { runs.Finish(r,"fail","Publication reconciliation requires retry"); throw; }
@@ -341,7 +341,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         catch (Exception ex)
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
-            if (ex is not RepositoryUnavailable && !reports.Paused && !runs.Cancelled(run.Id) && current.State == "ready" && current.PlanRequired && current.PlanSha == null)
+            if (ex is not (RepositoryUnavailable or GitHubRateLimit) && !reports.Paused && !runs.Cancelled(run.Id) && current.State == "ready" && current.PlanRequired && current.PlanSha == null)
                 if (Act(current,"plan-failed").State=="failed")
                     notify.Send("Planning failed "+QueueStore.MaxPlanFailures+" times: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Planning stopped; inspect supervisor diagnostics");
@@ -430,7 +430,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 result = CloseSuperseded(result);
                 if (diff.Insertions+diff.Deletions > target.MaxDiffLines) BestEffortLabel(result,"poe-too-big");
             }
-            runs.Finish(run with { Branch=branch, Pr=result.Pr, Diff=diff },result.State=="review"?"ok":"deferred","Tests passed; publication state: "+result.State);
+            runs.Finish(run with { Branch=branch, Pr=result.Pr, PrOpened=e.Pr==null && result.Pr!=null, Diff=diff },result.State=="review"?"ok":"deferred","Tests passed; publication state: "+result.State);
         }
         catch (ProviderStop stop)
         {
@@ -444,7 +444,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
             if (current.State == "building" && current.RunId == run.Id && current.PublishIntent == null)
-                if (Act(current,ex is RepositoryUnavailable || reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id).State=="failed" && ex is not CredentialRefused)
+                if (Act(current,ex is RepositoryUnavailable or GitHubRateLimit || reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id).State=="failed" && ex is not CredentialRefused)
                     notify.Send("Build failed "+QueueStore.MaxAttempts+" times: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Build stopped; inspect supervisor diagnostics");
             throw;

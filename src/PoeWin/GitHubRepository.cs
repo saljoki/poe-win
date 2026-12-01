@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 namespace PoeWin;
 
 public sealed class RepositoryUnavailable(string message) : HttpRequestException(message);
+internal sealed class GitHubRateLimit(HttpStatusCode status) : HttpRequestException("GitHub API rate limit",null,status);
 
 // The publisher deals exclusively in Git data. No checkout, hooks, repository
 // commands or agent processes run in the credential-bearing coordinator.
@@ -33,9 +34,11 @@ public sealed class GitHubRepository : IRepository
         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(clear); }
     }
 
-    public static HttpClient Client(string token)
+    public static HttpClient Client(string token) => Client(token,new HttpClientHandler { AllowAutoRedirect=false });
+
+    internal static HttpClient Client(string token,HttpMessageHandler transport)
     {
-        var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false }) { Timeout=TimeSpan.FromMinutes(2) };
+        var http = new HttpClient(transport) { Timeout=TimeSpan.FromMinutes(2) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",token);
         http.DefaultRequestHeaders.UserAgent.ParseAdd("PoeWin/1");
         http.DefaultRequestHeaders.Add("X-GitHub-Api-Version","2022-11-28");
@@ -48,9 +51,14 @@ public sealed class GitHubRepository : IRepository
         if (body != null) req.Content = new StringContent(JsonSerializer.Serialize(body), System.Text.Encoding.UTF8,"application/json");
         using var response = http.Send(req,HttpCompletionOption.ResponseHeadersRead);
         if (missing && response.StatusCode == HttpStatusCode.NotFound) return default;
-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
+        if (response.StatusCode == HttpStatusCode.TooManyRequests ||
+            response.StatusCode == HttpStatusCode.Forbidden && (response.Headers.Contains("Retry-After") ||
+                response.Headers.TryGetValues("X-RateLimit-Remaining",out var remaining) && remaining.Any(n=>n.Trim()=="0")))
+            throw new GitHubRateLimit(response.StatusCode);
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ||
+            response.StatusCode == HttpStatusCode.NotFound && path.Length==0)
             throw new RepositoryUnavailable($"GitHub denied {method} {path.Split('?')[0]} ({(int)response.StatusCode})");
-        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"GitHub {method} {path.Split('?')[0]} returned {(int)response.StatusCode}");
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"GitHub {method} {path.Split('?')[0]} returned {(int)response.StatusCode}",null,response.StatusCode);
         using var input = response.Content.ReadAsStream();
         using var memory = new MemoryStream();
         var buffer = new byte[32*1024];
@@ -73,6 +81,74 @@ public sealed class GitHubRepository : IRepository
         var result = Get("");
         if (!string.Equals(Text(result,"full_name"),target.Repository,StringComparison.OrdinalIgnoreCase))
             throw new RepositoryUnavailable("Unexpected repository identity");
+    }
+
+    internal string DefaultHeadCi()
+    {
+        // The full repository check shares a deadline across metadata, head lookup and run pages.
+        using var deadline = new CancellationTokenSource(http.Timeout);
+        var repo = CiRead(root.TrimEnd('/'),deadline.Token);
+        if (!string.Equals(Text(repo,"full_name"),target.Repository,StringComparison.OrdinalIgnoreCase))
+            throw new RepositoryUnavailable("Unexpected repository identity");
+        string branch = Text(repo,"default_branch");
+        if (!Regex.IsMatch(branch,@"\A[^\p{C}\s]{1,255}\z")) throw new InvalidDataException("Invalid default branch");
+        if (branch.Contains('\\') || branch.Split('/').Any(part => part is "" or "." or ".."))
+            throw new InvalidDataException("Invalid default branch path");
+        var reference = CiRead(root+"git/ref/heads/"+RefPath(branch),deadline.Token);
+        var commit = reference.GetProperty("object");
+        if (Text(reference,"ref")!="refs/heads/"+branch || Text(commit,"type")!="commit")
+            throw new InvalidDataException("Unexpected default branch reference");
+        string head = Sha(commit);
+        // Filtered Actions searches expose up to 1,000 runs. Small pages fit the bounded reader.
+        const int pageSize=10, maxRuns=1000;
+        var latest = new Dictionary<long,(long Number,int Attempt,long Id,string Outcome)>();
+        var runIds = new HashSet<long>();
+        for (int page=1; page<=maxRuns/pageSize; page++)
+        {
+            var result = CiRead(root+$"actions/runs?head_sha={head}&per_page={pageSize}&page={page}",deadline.Token);
+            var runs = result.GetProperty("workflow_runs");
+            int total = result.GetProperty("total_count").GetInt32();
+            if (total<0 || total>maxRuns || runs.GetArrayLength()>pageSize) break;
+            foreach (var run in runs.EnumerateArray())
+            {
+                if (Text(run,"head_sha")!=head) throw new InvalidDataException("Unexpected workflow head");
+                long workflow = run.GetProperty("workflow_id").GetInt64();
+                long number = run.GetProperty("run_number").GetInt64();
+                int attempt = run.GetProperty("run_attempt").GetInt32();
+                long id = run.GetProperty("id").GetInt64();
+                if (workflow<=0 || number<=0 || attempt<=0 || id<=0 || !runIds.Add(id))
+                    throw new InvalidDataException("Invalid or repeated workflow run");
+                if (latest.TryGetValue(workflow,out var prior) && (number,attempt).CompareTo((prior.Number,prior.Attempt))<=0)
+                    continue;
+                string outcome = Text(run,"status")=="completed" ? Text(run,"conclusion") : "pending";
+                latest[workflow] = (number,attempt,id,outcome);
+            }
+            if (runIds.Count==total)
+            {
+                var outcomes = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var run in latest.Values)
+                {
+                    if (run.Outcome is "failure" or "timed_out" or "startup_failure")
+                        return $"RED {run.Outcome} https://github.com/{target.Repository}/actions/runs/{run.Id}";
+                    outcomes.Add(run.Outcome is "pending" or "success" or "neutral" or "skipped" or "cancelled" or "action_required" or "stale"
+                        ? run.Outcome : "unknown");
+                }
+                if (outcomes.Contains("pending")) return "pending";
+                return outcomes.Count switch { 0=>"none", 1=>outcomes.Min!, _=>"mixed ("+string.Join(", ",outcomes)+")" };
+            }
+            if (runs.GetArrayLength()!=pageSize || runIds.Count>total) break;
+        }
+        throw new InvalidDataException("Incomplete workflow run list");
+    }
+
+    JsonElement CiRead(string url,CancellationToken cancellation)
+    {
+        using var response = http.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,cancellation).GetAwaiter().GetResult();
+        response.EnsureSuccessStatusCode();
+        response.Content.LoadIntoBufferAsync(512 * 1024,cancellation).GetAwaiter().GetResult();
+        using var content = response.Content.ReadAsStream();
+        using var document = JsonDocument.Parse(content);
+        return document.RootElement.Clone();
     }
 
     public Snapshot Snapshot(string revision)

@@ -42,12 +42,16 @@ internal sealed record Scorecard(ScoreNight[] Nights, ScoreTotals[] Totals)
             catch (InvalidOperationException) { return null; }
         }
 
+        var publications = new PublicationHistory();
         foreach (var row in rows)
         {
             if (row.ValueKind != JsonValueKind.Object || !row.TryGetProperty("started", out var stamp) ||
-                stamp.ValueKind != JsonValueKind.String || !stamp.TryGetDateTimeOffset(out var time) || ByDate(time) is not {} day) continue;
-            string? status = Text(row, "status");
-            switch (Text(row, "job"))
+                stamp.ValueKind != JsonValueKind.String || !stamp.TryGetDateTimeOffset(out var time) ||
+                DateOnly.FromDateTime(time.LocalDateTime)>today) continue;
+            string? job = Text(row,"job"), status = Text(row,"status");
+            bool firstReceipt = job=="build" && status=="ok" && publications.FirstReceipt(row,Text(row,"repo"));
+            if (ByDate(time) is not {} day) continue;
+            switch (job)
             {
                 case "build":
                     string? mode = Text(row, "mode");
@@ -55,9 +59,7 @@ internal sealed record Scorecard(ScoreNight[] Nights, ScoreTotals[] Totals)
                     if (status == "fail") day.Fail++;
                     if (status != "ok") break;
                     day.Ok++;
-                    if (mode is "new" or "fix" && row.TryGetProperty("pr", out var pr) && pr.ValueKind == JsonValueKind.Object &&
-                        pr.TryGetProperty("number", out var number) && number.ValueKind == JsonValueKind.Number &&
-                        number.TryGetInt32(out var n) && n > 0) day.Opened++;
+                    if (firstReceipt && mode is ("new" or "fix")) day.Opened++;
                     if (row.TryGetProperty("duration_s", out var value) && value.ValueKind == JsonValueKind.Number &&
                         value.TryGetDouble(out var seconds) && double.IsFinite(seconds) && seconds >= 0) day.Seconds.Add(seconds);
                     break;

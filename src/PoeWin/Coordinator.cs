@@ -5,6 +5,8 @@ namespace PoeWin;
 
 internal sealed record Work(Pipeline Pipeline, QueueEntry Entry, int Priority, Snapshot Tip);
 
+internal sealed class ActivationFailure(string message) : Exception(message);
+
 internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets, Notifier? notifier = null)
 {
     readonly RunStore runs = new(state);
@@ -12,14 +14,16 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
     readonly HashSet<Pipeline> deferred = [];
 
     readonly HashSet<string> inaccessible = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> ownerConflicts = new(StringComparer.OrdinalIgnoreCase);
     void RecordAccess() => RunStore.Atomic(Path.Combine(state,"target-access.json"),
-        JsonSerializer.Serialize(inaccessible.Order(StringComparer.Ordinal)));
+        JsonSerializer.Serialize(new TargetAccessReport(inaccessible.Order(StringComparer.Ordinal).ToArray(),
+            ownerConflicts.Order(StringComparer.Ordinal).ToArray())));
 
-    void Skip(Pipeline target, string? reason=null)
+    void Skip(Pipeline target, QueueOwnerConflict? conflict=null)
     {
         deferred.Add(target);
-        if (inaccessible.Add(target.Repository))
-            (notifier ?? new Notifier(state)).Send(reason ?? "Publisher cannot access repository " + target.Repository + ". Skipped for this activation.");
+        if ((conflict==null ? inaccessible : ownerConflicts).Add(target.Repository))
+            (notifier ?? new Notifier(state)).Send(conflict?.Message ?? "Publisher cannot access repository " + target.Repository + ". Skipped for this activation.");
         RecordAccess();
     }
 
@@ -31,40 +35,71 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
         if (reports.Paused) return 0;
         var available = new List<Pipeline>();
         inaccessible.Clear();
+        ownerConflicts.Clear();
         deferred.Clear();
-        foreach (var target in targets)
+        var failures = new List<string>();
+        void DeferFailed(Pipeline target, Exception error)
         {
-            try { target.CheckQueueOwner(); }
-            catch (QueueOwnerConflict ex)
-            {
-                Skip(target,ex.Message);
-                continue;
-            }
-            try { target.VerifyAccess(); available.Add(target); }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-            {
-                Skip(target);
-            }
+            deferred.Add(target);
+            // Repository content, external error messages and credentials must not enter alerts.
+            string cause = error is GitHubRateLimit ? "GitHub API rate limit" : error.GetType().Name;
+            failures.Add(target.Repository + " (" + cause + ")");
         }
-        RecordAccess();
+
         int units=0;
-        while (units < maxUnits)
+        string? summary=null;
+        try
         {
-            try { if (!Tick(available)) break; }
-            catch (ProviderStop) { /* Pipeline recorded this provider's stop for every target. */ }
-            units++;
+            foreach (var target in targets)
+            {
+                try { target.CheckQueueOwner(); }
+                catch (QueueOwnerConflict ex)
+                {
+                    Skip(target,ex);
+                    continue;
+                }
+                try { target.VerifyAccess(); available.Add(target); }
+                catch (RepositoryUnavailable) { Skip(target); }
+                catch (Exception ex) when (IsTargetFailure(ex)) { DeferFailed(target,ex); }
+            }
+            RecordAccess();
+            while (units < maxUnits)
+            {
+                Pipeline? current = null;
+                try { if (!Tick(available,out current)) break; }
+                catch (ProviderStop) { /* Pipeline recorded this provider's stop for every target. */ }
+                catch (Exception ex) when (current != null && IsTargetFailure(ex)) { DeferFailed(current,ex); }
+                units++;
+            }
         }
+        finally
+        {
+            if (failures.Count!=0)
+            {
+                summary="Overnight work failed for "+string.Join(", ",failures)+".";
+                (notifier ?? new Notifier(state)).Send(summary);
+            }
+        }
+        if (summary!=null) throw new ActivationFailure(summary);
         return units;
     }
 
-    internal bool Tick(IReadOnlyList<Pipeline> available)
+    // An HTTP deadline is local to this target. Operator pause and cancellation stop the activation.
+    static bool IsTargetFailure(Exception ex) => ex is not (ProviderStop or OperationCanceledException) ||
+        ex is TaskCanceledException { InnerException: TimeoutException };
+
+    internal bool Tick(IReadOnlyList<Pipeline> available) => Tick(available,out _);
+
+    bool Tick(IReadOnlyList<Pipeline> available, out Pipeline? current)
     {
+        current = null;
         runs.Recover();
         if (reports.Paused) return false;
         ApplyDecisions();
         var eligible=available.Where(p => !deferred.Contains(p)).ToArray();
         foreach (var pipeline in eligible)
         {
+            current = pipeline;
             if (pipeline.Active is not { PublishIntent: not null } active) continue;
             try { if (!pipeline.Reconcile(active)) deferred.Add(pipeline); }
             catch (RepositoryUnavailable) { Skip(pipeline); }
@@ -74,9 +109,11 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
         var all=new List<Work>();
         foreach (var pipeline in eligible)
         {
+            current = pipeline;
             try { all.AddRange(pipeline.Discover().ToArray()); }
             catch (RepositoryUnavailable) { Skip(pipeline); }
         }
+        current = null;
         var next=ProviderStop.Blocked(state,"claude")==null
             ? all.Where(w=>w.Entry.State=="review").OrderBy(w=>w.Entry.Updated).ThenBy(w=>w.Entry.Repo,StringComparer.Ordinal)
                 .ThenBy(w=>w.Entry.Spec,StringComparer.Ordinal).FirstOrDefault()
@@ -86,6 +123,7 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
                 .ThenBy(w=>w.Priority).ThenBy(w=>w.Entry.Created).ThenBy(w=>w.Entry.Repo,StringComparer.Ordinal)
                 .ThenBy(w=>w.Entry.Spec,StringComparer.Ordinal).FirstOrDefault();
         if (next==null) return false;
+        current = next.Pipeline;
         try { next.Pipeline.Execute(next); }
         catch (RepositoryUnavailable) { Skip(next.Pipeline); }
         return true;

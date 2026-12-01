@@ -101,13 +101,16 @@ static class Program
                     return new Notifier(State).Send("Test alert. Alerts are working.") ? 0 : 1;
                 case ["triage"]:
                     string triage;
-                    try { triage = new OperatorReports(State).Triage(); }
+                    try
+                    {
+                        triage=new OperatorReports(State).Triage();
+                    }
                     catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or InvalidDataException or UnauthorizedAccessException)
                     {
-                        new Notifier(State).Send("Triage could not read the queue. Inspect queue.json from the administrator console.");
+                        new Notifier(State).Send("Triage could not read its local state. Inspect the administrator console.");
                         throw;
                     }
-                    new Notifier(State).Send(triage);
+                    new Notifier(State).Send(DailyTriage.Notification(triage));
                     return 0;
                 case ["queue", _, _, "approve-plan" or "reject-plan", var digest, .. var noteWords] when (args[3]=="approve-plan") == (noteWords.Length==0):
                     // Applied by the coordinator with the console decisions, so rejection feedback is kept.

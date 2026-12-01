@@ -5,7 +5,7 @@ namespace PoeWin;
 
 internal static class LiveSetup
 {
-    static async Task<string> ReadCapped(StreamReader stream)
+    internal static async Task<string> ReadOutput(TextReader stream, bool discard)
     {
         var buffer = new char[512];
         var result = new System.Text.StringBuilder();
@@ -13,6 +13,7 @@ internal static class LiveSetup
         bool truncated = false;
         while ((n = await stream.ReadAsync(buffer)) > 0)
         {
+            if (discard) continue;
             int keep = Math.Min(n, 4096 - result.Length);
             if (keep < n) truncated = true;
             result.Append(buffer, 0, keep);
@@ -21,7 +22,7 @@ internal static class LiveSetup
         return result.ToString();
     }
 
-    static async Task<(int Code, string Output, string Error)> Git(string exe, string cwd, string? input, params string[] args)
+    static async Task<(int Code, string Output, string Error)> Git(string exe, string cwd, string? input, string[] args, bool discardOutput = false)
     {
         var start = new ProcessStartInfo(exe) { WorkingDirectory = cwd, UseShellExecute = false, RedirectStandardInput = true,
             RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true };
@@ -30,14 +31,15 @@ internal static class LiveSetup
         start.Environment["GIT_TERMINAL_PROMPT"] = "0";
         foreach (var arg in args) start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new IOException("Could not start Git");
-        var stdout = ReadCapped(process.StandardOutput);
-        var stderr = ReadCapped(process.StandardError);
+        var stdout = ReadOutput(process.StandardOutput, discardOutput);
+        var stderr = ReadOutput(process.StandardError, discardOutput);
         if (input != null) await process.StandardInput.WriteAsync(input);
         process.StandardInput.Close();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(8));
         try { await process.WaitForExitAsync(timeout.Token); }
         catch (OperationCanceledException) { process.Kill(entireProcessTree:true); throw new IOException("Live Git operation timed out"); }
-        return (process.ExitCode, await stdout, await stderr);
+        var output = await Task.WhenAll(stdout, stderr);
+        return (process.ExitCode, output[0], output[1]);
     }
 
     // GCM reports a cache miss on GitHub as an interactive-logon refusal when
@@ -67,7 +69,7 @@ internal static class LiveSetup
         var config = LiveConfig.Read(home, true);
         config.RequireLiveUser();
         string git = config.GitExe ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Git","cmd","git.exe");
-        await CheckCredentials(config.Repos.Values, input => Git(git, LiveLane.Profile, input, "credential-manager", "get"));
+        await CheckCredentials(config.Repos.Values, input => Git(git, LiveLane.Profile, input, ["credential-manager", "get"]));
         if (!File.Exists(LiveLane.Claude(config))) throw new FileNotFoundException("Install Claude for PoeWinLive first");
         string parent = Path.Combine(LiveLane.Profile, "poe-live");
         Directory.CreateDirectory(parent);
@@ -77,12 +79,12 @@ internal static class LiveSetup
             string origin = "https://github.com/" + repository + ".git";
             if (!Directory.Exists(clone))
             {
-                var created = await Git(git, parent, null, "-c", "credential.helper=", "clone", "--", origin, name);
+                var created = await Git(git, parent, null, ["-c", "credential.helper=", "clone", "--quiet", "--", origin, name], discardOutput: true);
                 if (created.Code != 0) throw new IOException("Cannot clone " + name + ". For a private repo, pre-seed its full clone from an offline bundle.");
             }
-            var remote = await Git(git, clone, null, "remote", "get-url", "origin");
-            var shallow = await Git(git, clone, null, "rev-parse", "--is-shallow-repository");
-            var top = await Git(git, clone, null, "rev-parse", "--show-toplevel");
+            var remote = await Git(git, clone, null, ["remote", "get-url", "origin"]);
+            var shallow = await Git(git, clone, null, ["rev-parse", "--is-shallow-repository"]);
+            var top = await Git(git, clone, null, ["rev-parse", "--show-toplevel"]);
             if (remote.Code != 0 || !string.Equals(remote.Output.Trim(), origin, StringComparison.OrdinalIgnoreCase) ||
                 shallow.Code != 0 || shallow.Output.Trim() != "false" || top.Code != 0 ||
                 !string.Equals(Path.GetFullPath(top.Output.Trim()), clone, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(Path.Combine(clone, ".git")))

@@ -18,9 +18,12 @@ if ($ownedPilot -and $installer.Parameters.ContainsKey('OnDemand')) {
     throw 'Install the offline on-demand pilot first; a recurring network health task is unsuitable for this drill.'
 }
 $fixture="$state\targets\live-drill.json"
-if ([IO.File]::Exists($fixture)) { throw 'Live drill target exists.' }
+$replacement="$state\targets\live-replacement.json"
+$failedClone="$state\targets\live-failed-clone.json"
+if ([IO.File]::Exists($fixture) -or [IO.File]::Exists($replacement) -or [IO.File]::Exists($failedClone)) { throw 'Live drill target exists.' }
 $stub=Join-Path $root ('offline-live-'+[guid]::NewGuid().ToString('N'))
 $user=$null
+$uninstalled=$false
 try {
     $pw=ConvertTo-SecureString (([guid]::NewGuid().ToString('N'))+'aA1!') -AsPlainText -Force
     $user=New-LocalUser -Name PoeWinLive -Password $pw
@@ -52,34 +55,94 @@ try {
     if ($task.Principal.LogonType -ne 'Password' -or $task.Principal.RunLevel -ne 'Limited' -or
         $task.Settings.MultipleInstances -ne 'IgnoreNew') { throw 'Wrong scheduled-task principal or settings.' }
     $liveProfile=(Get-CimInstance Win32_UserProfile|Where-Object SID -eq $user.SID.Value).LocalPath
-    $pidFile="$liveProfile\poe-live\live-drill\live-stub-pids"
-    $watch=[Diagnostics.Stopwatch]::StartNew()
-    do {
-        Start-Sleep -Milliseconds 400
-        try { $data=[IO.File]::ReadAllText($status)|ConvertFrom-Json } catch { $data=$null }
-        if ($watch.Elapsed.TotalMinutes -gt 2) {
-            $info=Get-ScheduledTaskInfo -TaskName PoeWin-Live
-            $taskState=(Get-ScheduledTask -TaskName PoeWin-Live).State
-            $summary='no valid fixture heartbeat'
-            if ($data -and $data.repos.'live-drill'.state -in @('running','backoff','needs_setup','stopped')) {
-                $row=$data.repos.'live-drill'
-                $summary="state=$($row.state), restarts=$([int]$row.restarts), exit=$([int]$row.last_exit)"
-            }
-            throw "Live fixture timed out: scheduler=$taskState, result=$($info.LastTaskResult), $summary."
-        }
-    } until ($data -and $data.repos.'live-drill'.state -eq 'running' -and
-        $data.repos.'live-drill'.restarts -eq 2 -and $data.repos.'live-drill'.last_exit -eq 18 -and [IO.File]::Exists($pidFile))
-    $processes=@([IO.File]::ReadAllText($pidFile).Split(' ')|ForEach-Object { Get-Process -Id ([int]$_) -ErrorAction Stop })
-    # Open handles while the fixture still lives, so PID reuse cannot affect the stop assertion.
-    foreach ($process in $processes) { $null=$process.Handle }
-    Stop-ScheduledTask -TaskPath '\' -TaskName PoeWin-Live
-    foreach ($process in $processes) {
-        if (-not $process.WaitForExit(10000)) { throw 'Task stop left a live CLI or descendant running.' }
-        $process.Dispose()
+    if ($task.Settings.RestartCount -ne 3 -or [Xml.XmlConvert]::ToTimeSpan($task.Settings.RestartInterval) -ne [TimeSpan]::FromMinutes(1)) {
+        throw 'Live supervisor crash retries are not configured.'
     }
-    Write-Output 'PASS native signed-out live task, terminal, two restarts, status and descendant cleanup'
+    function Wait-LiveProcessTree([string]$Name) {
+        $pidFile="$liveProfile\poe-live\$Name\live-stub-pids"
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 400
+            try { $data=[IO.File]::ReadAllText($status)|ConvertFrom-Json } catch { $data=$null }
+            $row=$null
+            if ($data -and $data.repos -and @($data.repos.PSObject.Properties.Name).Count -eq 1) {
+                $property=$data.repos.PSObject.Properties[$Name]
+                if ($property) { $row=$property.Value }
+            }
+            if ($watch.Elapsed.TotalMinutes -gt 2) {
+                $info=Get-ScheduledTaskInfo -TaskName PoeWin-Live
+                $taskState=(Get-ScheduledTask -TaskName PoeWin-Live).State
+                $summary=if ($row) { "state=$($row.state), restarts=$($row.restarts), exit=$($row.last_exit)" } else { 'no matching fixture heartbeat' }
+                throw "Live fixture timed out: scheduler=$taskState, result=$($info.LastTaskResult), $summary."
+            }
+        } until ($row -and $row.state -ceq 'running' -and $row.restarts -eq 2 -and $row.last_exit -eq 18 -and [IO.File]::Exists($pidFile))
+        # Pin each process handle before the installer stops the task to prevent PID reuse.
+        foreach ($idText in [IO.File]::ReadAllText($pidFile).Split(' ')) {
+            $process=Get-Process -Id ([int]$idText) -ErrorAction Stop
+            $null=$process.Handle
+            $process
+        }
+    }
+    function Confirm-LiveTreeExited($Processes) {
+        foreach ($process in $Processes) {
+            try { if (-not $process.WaitForExit(10000)) {throw 'Live task left a CLI or descendant running.'} }
+            finally {$process.Dispose()}
+        }
+    }
+    $firstTree=@(Wait-LiveProcessTree 'live-drill')
+    [IO.File]::WriteAllText($failedClone,($target|ConvertTo-Json))
+    $previous=[IO.File]::ReadAllText("$root\live\config.json")
+    try {
+        & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-failed-clone') -ClaudeExe $exe -GitExe $exe -SetupTimeoutMinutes 2
+        throw 'A noisy failed clone was activated.'
+    } catch { if ($_.Exception.Message -notlike 'Live setup exited *') { throw } }
+    if ([IO.File]::ReadAllText("$root\live\config.json") -cne $previous) { throw 'Failed clone replaced the active configuration.' }
+    Confirm-LiveTreeExited $firstTree
+    $target.Repository='sample/replacement'
+    [IO.File]::WriteAllText($replacement,($target|ConvertTo-Json))
+    & {
+        # Exercise the scheduler retry window deterministically after setup finished.
+        $observed=@{restart=$false;stop=$false}
+        function Stop-ScheduledTask {
+            [CmdletBinding()]param([string]$TaskPath,[string]$TaskName)
+            ScheduledTasks\Stop-ScheduledTask @PSBoundParameters
+            if ($TaskName -ceq 'PoeWin-Live' -and $observed.restart) { $observed.stop=$true }
+        }
+        function Unregister-ScheduledTask {
+            [CmdletBinding(SupportsShouldProcess)]param([string]$TaskPath,[string]$TaskName)
+            ScheduledTasks\Unregister-ScheduledTask @PSBoundParameters
+            if ($TaskName -ceq 'PoeWin-LiveSetup') {
+                $observed.restart=$true
+                Start-ScheduledTask -TaskPath '\' -TaskName 'PoeWin-Live'
+                $watch=[Diagnostics.Stopwatch]::StartNew()
+                while ((Get-ScheduledTask -TaskPath '\' -TaskName 'PoeWin-Live').State -ne 'Running') {
+                    if ($watch.Elapsed.TotalSeconds -gt 20) { throw 'Prior Live task did not restart during re-enrollment.' }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
+        }
+        & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-replacement') -ClaudeExe $exe -GitExe $exe -SetupTimeoutMinutes 2
+        if (-not $observed.stop) { throw 'Re-enrollment did not stop the prior task after it restarted.' }
+    }
+    $secondTree=@(Wait-LiveProcessTree 'live-replacement')
+    Write-Output 'PASS reenrollment stops the old session tree and starts only the replacement repository'
+    if ($ownedPilot) {
+        & "$repo\install\Uninstall.ps1"
+        $uninstalled=$true
+        if ([IO.File]::Exists($status)) { throw 'Uninstall left the Live-writable heartbeat.' }
+        if (Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Live -ErrorAction SilentlyContinue) {throw 'Uninstall left the Live task registered.'}
+    } else {
+        # An existing pilot belongs to the enclosing matrix. Exercise the same owned-stop path.
+        . "$repo\install\TaskOwnership.ps1"
+        Stop-PoeOwnedLive ([IO.File]::ReadAllText("$state\task-owner"))
+        . "$repo\install\LiveEnrollment.ps1"
+        Remove-PoeOwnedLiveStatus $state (Split-Path $status)
+        if ([IO.File]::Exists($status)) { throw 'Owned status survived Live cleanup.' }
+    }
+    Confirm-LiveTreeExited $secondTree
+    Write-Output 'PASS native Live permissions, task lifecycle, heartbeat and descendant cleanup'
 } finally {
-    if ($user) {
+    if ($user -and -not $uninstalled) {
         $tag=[IO.File]::ReadAllText("$state\task-owner")
         foreach ($name in @('PoeWin-Live','PoeWin-LiveSetup')) {
             $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
@@ -91,9 +154,11 @@ try {
         [IO.File]::Delete("$root\live\config.json")
         [IO.File]::Delete("$root\live\pending.json")
         [IO.File]::Delete("$state\live.sid")
-        Remove-LocalUser -SID $user.SID
     }
+    if ($user) {Remove-LocalUser -SID $user.SID}
     [IO.File]::Delete($fixture)
+    [IO.File]::Delete($replacement)
+    [IO.File]::Delete($failedClone)
     if ([IO.Directory]::Exists($stub)) { [IO.Directory]::Delete($stub,$true) }
-    if ($ownedPilot) { & "$repo\install\Uninstall.ps1" }
+    if ($ownedPilot -and -not $uninstalled) { & "$repo\install\Uninstall.ps1" }
 }

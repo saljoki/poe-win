@@ -23,13 +23,15 @@ internal static class TargetCatalog
             throw new InvalidDataException("MaxUnitsPerRun must be an integer from 1 to 16");
     }
 
-    internal static IReadOnlyDictionary<string,Target> Load(string state)
+    internal static bool EnrollmentIncomplete(string state) =>
+        OperatorConsole.Present(Path.Combine(state,"overnight-rollback")) || OperatorConsole.Present(Path.Combine(state,"overnight-roles-pending"));
+
+    internal static IReadOnlyDictionary<string,Target> Load(string state, bool allowUnconfigured=false)
     {
-        if (OperatorConsole.Present(Path.Combine(state,"overnight-rollback")) || OperatorConsole.Present(Path.Combine(state,"overnight-roles-pending")))
+        if (EnrollmentIncomplete(state))
             throw new InvalidDataException("Incomplete overnight enrollment. Rerun Enable-Overnight to recover the previous settings.");
-        // A crash between Windows directory renames leaves the complete old generation here.
-        string directory=Path.Combine(state,"targets");
-        if (!Directory.Exists(directory) && Directory.Exists(directory+".previous")) directory+=".previous";
+        string active=Path.Combine(state,"targets");
+        string? directory=GenerationDirectory(active);
         var entries=new SortedDictionary<string,Target>(StringComparer.Ordinal);
         var repoNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -50,14 +52,25 @@ internal static class TargetCatalog
                 throw new InvalidDataException("Duplicate target or colliding repository name");
         }
 
-        if (Directory.Exists(directory))
+        if (directory!=null)
         {
-            if (File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) throw new InvalidDataException("Invalid targets directory");
             foreach (var file in Directory.EnumerateFiles(directory,"*.json")) Add(Path.GetFileNameWithoutExtension(file),file);
         }
+        else if (allowUnconfigured && !OperatorConsole.Present(Path.Combine(state,"target.json"))) return entries;
         else Add("default",Path.Combine(state,"target.json"));
         if (entries.Count==0) throw new InvalidDataException("Configure at least one target");
         return entries;
+    }
+
+    static string? GenerationDirectory(string path)
+    {
+        FileAttributes attributes;
+        try { attributes=File.GetAttributes(path); }
+        catch(FileNotFoundException) { return null; }
+        catch(DirectoryNotFoundException) { return null; }
+        if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+            throw new InvalidDataException("Invalid targets directory");
+        return path;
     }
 
     static bool Exe(string path) => Regex.IsMatch(path,@"\A[A-Za-z]:\\(?:[^<>:""/\\|?*\x00-\x1f]+\\)*[^<>:""/\\|?*\x00-\x1f]+\.exe\z",RegexOptions.IgnoreCase) &&

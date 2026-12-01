@@ -1,6 +1,24 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace PoeWin;
+
+internal sealed record TargetAccessReport(
+    [property: JsonPropertyName("inaccessible")] string[] Inaccessible,
+    [property: JsonPropertyName("owner_conflicts")] string[] OwnerConflicts)
+{
+    internal static TargetAccessReport Read(Stream input)
+    {
+        using var document=JsonDocument.Parse(input);
+        var root=document.RootElement;
+        // The earlier report stored only inaccessible repositories as an array.
+        var report=root.ValueKind==JsonValueKind.Array
+            ? new TargetAccessReport(root.Deserialize<string[]>()!,[])
+            : root.Deserialize<TargetAccessReport>();
+        return report is { Inaccessible: not null, OwnerConflicts: not null }
+            ? report : throw new JsonException("Incomplete target access report");
+    }
+}
 
 public sealed record HealthDisk(long FreeGb);
 public sealed record HealthPower(bool AcOnline, int? BatteryPct);
@@ -70,17 +88,21 @@ public sealed class OperatorReports(string state)
         try { _ = new QueueStore(state).Read(); }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidDataException)
         { issue = "Queue unreadable"; }
-        var inaccessible=Path.Combine(state,"target-access.json");
-        if (File.Exists(inaccessible))
+        string? enrollmentIssue=null;
+        try { if (TargetCatalog.EnrollmentIncomplete(state)) enrollmentIssue="Overnight enrollment incomplete"; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { enrollmentIssue="Overnight enrollment unreadable"; }
+        if (enrollmentIssue!=null) issue=issue==null ? enrollmentIssue : issue+"; "+enrollmentIssue;
+        try
         {
-            try
-            {
-                using var access=new FileStream(inaccessible,FileMode.Open,FileAccess.Read,FileShare.Read | FileShare.Delete);
-                var names=JsonSerializer.Deserialize<string[]>(access);
-                if (names is {Length:>0}) issue=string.Join("; ",new[]{issue,"Inaccessible repositories: "+string.Join(", ",names)}.OfType<string>());
-            }
-            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { issue ??= "Target access report unreadable"; }
+            using var access=new FileStream(Path.Combine(state,"target-access.json"),FileMode.Open,FileAccess.Read,FileShare.Read | FileShare.Delete);
+            var accessReport=TargetAccessReport.Read(access);
+            if (accessReport.Inaccessible.Length>0)
+                issue=string.Join("; ",new[]{issue,"Inaccessible repositories: "+string.Join(", ",accessReport.Inaccessible)}.OfType<string>());
+            if (accessReport.OwnerConflicts.Length>0)
+                issue=string.Join("; ",new[]{issue,"Queue owner conflicts: "+string.Join(", ",accessReport.OwnerConflicts)}.OfType<string>());
         }
+        catch (FileNotFoundException) { }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { issue ??= "Target access report unreadable"; }
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(state))!);
         long freeGb = drive.AvailableFreeSpace / 1073741824;
         var previous = Previous();
@@ -122,9 +144,10 @@ public sealed class OperatorReports(string state)
             yield return q.AcOnline ? "Mains power restored." : "Mains power lost; running on battery" + (q.BatteryPct is int b ? $" ({b}%)." : ".");
         foreach (var (name, row) in now.Live ?? [])
         {
-            if (before?.Live is not { } prior || !prior.TryGetValue(name, out var old) || old.State == row.State) continue;
-            if (old.State == "running") yield return $"Live repo {name}: {row.State}.";
-            else if (row.State == "running") yield return $"Live repo {name}: recovered.";
+            string? priorState = before?.Live?.GetValueOrDefault(name)?.State;
+            if (priorState == row.State) continue;
+            if (row.State == "needs_setup" || priorState == "running") yield return $"Live repo {name}: {row.State}.";
+            else if (priorState != null && row.State == "running") yield return $"Live repo {name}: recovered.";
         }
         foreach (var (name, n) in now.NetFailures)
         {
@@ -201,14 +224,25 @@ public sealed class OperatorReports(string state)
     struct PowerStatus { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
     [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out PowerStatus status);
 
-    public string Triage()
+    public string Triage(Func<HttpClient?>? openPublisher=null,DateTimeOffset? at=null)
     {
+        var now=at ?? DateTimeOffset.UtcNow;
         var entries = new QueueStore(state).Read();
-        var text = new List<string> { $"Poe triage {DateTimeOffset.UtcNow:u}", Paused ? "Jobs paused" : "Jobs enabled" };
+        var text = new List<string> { $"Poe triage {now:u}", Paused ? "Jobs paused" : "Jobs enabled",
+            DailyTriage.Health(Previous(),File.Exists(Path.Combine(state,"health.json"))),DailyTriage.RecentRuns(new RunStore(state),now) };
         foreach (string provider in new[]{"codex","claude"})
             if (ProviderStop.Blocked(state,provider) is string why) text.Add(provider+" subscription: "+why);
         var groups=entries.Values.Where(e=>e.PublishIntent!=null || e.State is "failed" or "awaiting_human" or "held" or "awaiting_plan")
             .GroupBy(e=>e.Owner+"/"+e.Repo).OrderBy(g=>g.Key,StringComparer.Ordinal).ToArray();
+        var withdrawn=entries.Values.Where(e=>e.State=="withdrawn").OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Spec,StringComparer.Ordinal).ToArray();
+        var stale=entries.Values.Where(e=>e.State is not ("done" or "closed") && QueueStore.IsPoeBranch(e.Branch) && e.Updated<=now.AddDays(-7))
+            .OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Branch,StringComparer.Ordinal).ToArray();
+        var ci=DailyTriage.Ci(state,openPublisher);
+        // Preserve every section's count before any potentially long spec list.
+        text.Add($"Needs you: {groups.Sum(g=>g.Count())} · withdrawn: {withdrawn.Length} · stale branches: {stale.Length} · red CI: {ci.Count(line=>line.Contains(" RED ",StringComparison.Ordinal))}");
+        text.Add("Default-branch CI");
+        text.AddRange(ci.OrderByDescending(line=>line.Contains(" RED ",StringComparison.Ordinal)));
+        text.Add("Needs you");
         foreach (var group in groups)
         {
             text.Add(group.Key);
@@ -217,6 +251,10 @@ public sealed class OperatorReports(string state)
                     $"{entry.State} {entry.Spec} {entry.Pr?.Url}".TrimEnd());
         }
         if (groups.Length==0) text.Add("No queue entries need attention");
+        text.Add("Withdrawn");
+        text.AddRange(withdrawn.Select(e=>$"{e.Owner}/{e.Repo} {e.Spec} {e.Pr?.Url ?? "(no PR)"}").DefaultIfEmpty("None"));
+        text.Add("Stale branches");
+        text.AddRange(stale.Select(e=>$"{e.Owner}/{e.Repo} {e.Branch} updated {e.Updated:u} ({e.State})").DefaultIfEmpty("None"));
         RunStore.Atomic(Path.Combine(state, "triage.txt"), string.Join(Environment.NewLine, text) + Environment.NewLine);
         return string.Join("\n", text);
     }
