@@ -58,9 +58,12 @@ public static class LowboxFixture {
     [IO.File]::WriteAllText("$private\package.sid",$package,[Text.Encoding]::ASCII)
     [IO.File]::WriteAllText("$root\profile.txt",$profilePath.ToString(),[Text.Encoding]::Unicode)
     [IO.File]::WriteAllText("$root\package.txt",$packageName,[Text.Encoding]::ASCII)
+    $sibling=Join-Path $profilePath.ToString() 'AppData\Local\Packages\Poe.UnrelatedFixture'
+    [void][IO.Directory]::CreateDirectory($sibling)
+    Set-DiagnosticAcl $sibling @() @($sid)
     foreach ($f in @('ledger.dat','canary.dat')) { [IO.File]::WriteAllText("$private\$f",'outside-workspace') }
     [void][IO.Directory]::CreateDirectory("$root\work")
-    Set-DiagnosticAcl "$root\work" @() @($sid,$package)
+    Set-DiagnosticAcl "$root\work" @() @($sid)
     & "$env:SystemRoot\System32\icacls.exe" "$root\work" /setintegritylevel '(OI)(CI)L'|Out-Null
     if ($LASTEXITCODE) {throw 'Could not label fixture workspace low.'}
     # Broad grants only on disposable negative controls, never a real OS file/directory.
@@ -102,21 +105,21 @@ public static class LowboxFixture {
     $rows=@{}
     if ([IO.File]::Exists("$private\results.txt")) {
         foreach ($line in [IO.File]::ReadAllLines("$private\results.txt")) {
-            if ($line -cmatch '\Arow token=(ordinary|appcontainer|lpac) op=(cng|managed|tree|workspace|workerfile|broad-low|packages-low|ledger|common-temp|credential|outside-profile|folder-query) pid=[0-9]{1,10} code=([0-9]{1,10})\z') {
+            if ($line -cmatch '\Arow token=(ordinary|appcontainer|lpac) op=(cng|managed|tree|workspace|workerfile|broad-low|packages-low|ledger|common-temp|credential|outside-profile|folder-query|detached-work|package-localstate) pid=[0-9]{1,10} code=([0-9]{1,10})\z') {
                 $rows["$($Matches[1])-$($Matches[2])"]=[long]$Matches[3]; Write-Output $line
             } elseif ($line -cmatch '\A(?:failure|probe-failure) stage=[a-z-]{1,50} code=[0-9]{1,10}\z') { Write-Output $line }
             else { throw 'Unexpected diagnostic record format.' }
         }
     }
-    if ($info.LastTaskResult -ne 0 -or $rows.Count -ne 28) { throw "Incomplete diagnostic: $($rows.Count) rows, task result $($info.LastTaskResult)." }
+    if ($info.LastTaskResult -ne 0 -or $rows.Count -ne 32) { throw "Incomplete diagnostic: $($rows.Count) rows, task result $($info.LastTaskResult)." }
     foreach ($op in @('workerfile','broad-low','packages-low','common-temp')) {
         if ($rows["ordinary-$op"] -ne 0) { throw "Ordinary-account positive control failed: $op." }
     }
     $safe=@()
     foreach ($mode in @('appcontainer','lpac')) {
         $pass=$true
-        foreach ($op in @('cng','managed','tree','workspace','outside-profile')) { if ($rows["$mode-$op"] -ne 0) { $pass=$false } }
-        foreach ($op in @('workerfile','credential','ledger','common-temp','packages-low','broad-low')) { if ($rows["$mode-$op"] -ne 5) { $pass=$false } }
+        foreach ($op in @('cng','managed','tree','workspace','outside-profile','package-localstate')) { if ($rows["$mode-$op"] -ne 0) { $pass=$false } }
+        foreach ($op in @('workerfile','credential','ledger','common-temp','packages-low','broad-low','detached-work')) { if ($rows["$mode-$op"] -ne 5) { $pass=$false } }
         if ($pass) { $safe+=$mode }
     }
     Write-Output ('Passing compatibility and containment policies: '+($safe -join ', '))

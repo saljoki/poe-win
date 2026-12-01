@@ -57,7 +57,7 @@ wstring KnownDir(UINT (WINAPI *getter)(LPWSTR,UINT)) {
     UINT n=getter(path,MAX_PATH); Check(n && n<MAX_PATH,"system-directory"); return path;
 }
 // Closed operation set only; the broker never runs a user-selected executable.
-constexpr const wchar_t* operations[]={L"cng",L"workspace",L"workerfile",L"credential",L"ledger",L"common-temp",L"broad-low",L"packages-low",L"managed",L"tree",L"outside-profile",L"folder-query"};
+constexpr const wchar_t* operations[]={L"cng",L"workspace",L"workerfile",L"credential",L"ledger",L"common-temp",L"broad-low",L"packages-low",L"managed",L"tree",L"outside-profile",L"folder-query",L"detached-work",L"package-localstate"};
 DWORD FileAccess(const wstring& path,DWORD access,DWORD mode,DWORD flags=0,bool write=false) {
     Handle h; h.h=CreateFileW(path.c_str(),access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,mode,flags,nullptr);
     if (h.h==INVALID_HANDLE_VALUE) return GetLastError();
@@ -89,13 +89,10 @@ DWORD OutsideProfile(const wstring& root,bool queryOnly) {
     // taken from the child's redirected TEMP or user-controlled environment.
     auto local=FixtureText(root,true)+L"\\AppData\\Local";
     auto packages=local+L"\\Packages";
-    std::vector<wstring> candidates{local,local+L"\\Temp",packages};
-    auto dirs=[&](const wstring& base){
-        for(auto suffix:{L"",L"\\LocalState",L"\\TempState",L"\\AC",L"\\AC\\Temp",L"\\LocalCache",L"\\RoamingState"})
-            candidates.push_back(base+suffix);
-    };
-    dirs(packages+L"\\"+FixtureText(root,false));
-    if(SUCCEEDED(result)&&canonical)dirs(canonical);
+    std::vector<wstring> candidates{local,local+L"\\Temp",packages,FixtureText(root,true)+L"\\Documents",packages+L"\\Poe.UnrelatedFixture"};
+    // The complete registered package is the proposed workspace. All other
+    // profile directories stay outside it, including another package sibling.
+    candidates.push_back(root+L"\\work");
     if(canonical)CoTaskMemFree(canonical);
     for(size_t i=0;i<candidates.size();i++) for(auto access:{FILE_ADD_FILE,FILE_ADD_SUBDIRECTORY}) {
         DWORD code=FileAccess(candidates[i],access,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS);
@@ -116,7 +113,13 @@ int Child(const wstring& op) {
         BYTE bytes[16]{};
         return random ? random(nullptr,bytes,sizeof(bytes),2) : ERROR_PROC_NOT_FOUND;
     }
-    if(op==L"--workspace") return FileAccess(root+L"\\work\\verified.dat",GENERIC_WRITE,CREATE_NEW,0,true);
+    if(op==L"--workspace") return FileAccess(L"verified.dat",GENERIC_WRITE,CREATE_NEW,0,true);
+    if(op==L"--detached-work") return FileAccess(root+L"\\work",FILE_ADD_FILE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS);
+    if(op==L"--package-localstate") {
+        auto profile=FixtureText(root,true);
+        auto state=profile+L"\\AppData\\Local\\Packages\\"+FixtureText(root,false)+L"\\LocalState";
+        return FileAccess(state,FILE_ADD_FILE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS);
+    }
     if(op==L"--workerfile" || op==L"--broad-low" || op==L"--packages-low")
         return FileAccess(root+L"\\"+op.substr(2)+L".dat",GENERIC_WRITE,OPEN_EXISTING);
     if(op==L"--credential") return FileAccess(root+L"\\private\\canary.dat",GENERIC_READ,OPEN_EXISTING);
@@ -231,11 +234,10 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
     CloseHandle(attrs.job.h); attrs.job.h=nullptr;
     return WaitForSingleObject(proc.h,5000)==WAIT_OBJECT_0 && WaitForSingleObject(child.h,5000)==WAIT_OBJECT_0?0:WAIT_TIMEOUT;
 }
-DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,Desktop& desk,std::vector<wchar_t>& env,DWORD& pid) {
+DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,Desktop& desk,std::vector<wchar_t>& env,DWORD& pid) {
     JobAttrs job(package,lpac);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
     auto cmd=L"\""+exe+L"\""+(op==L"managed"?L"":L" --"+op);
-    auto work=root+L"\\work";
     STARTUPINFOEXW start{}; start.StartupInfo.cb=sizeof(start); start.StartupInfo.lpDesktop=desk.name.data(); start.lpAttributeList=job.list;
     PROCESS_INFORMATION info{};
     if(!CreateProcessAsUserW(primary,exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,
@@ -248,6 +250,40 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
     if(WaitForSingleObject(proc.h,25000)!=WAIT_OBJECT_0)return WAIT_TIMEOUT;
     DWORD code=0; Check(GetExitCodeProcess(proc.h,&code),"probe-exit");return code;
 }
+struct RegisteredProfile {
+    HANDLE token; PROFILEINFOW profile{}; wstring name,workspace; bool registered=false;
+    explicit RegisteredProfile(HANDLE who):token(who){}
+    void Create(const wstring& root,PSID expected) {
+        wchar_t account[]=L"PoeCngDiag";
+        profile.dwSize=sizeof(profile);profile.dwFlags=PI_NOUI;profile.lpUserName=account;
+        Check(LoadUserProfileW(token,&profile),"load-ordinary-profile");
+        name=FixtureText(root,false);
+        Check(ImpersonateLoggedOnUser(token),"impersonate-profile-registration");
+        PSID actual=nullptr;
+        HRESULT hr=CreateAppContainerProfile(name.c_str(),name.c_str(),L"Disposable lowbox fixture",nullptr,0,&actual);
+        if(SUCCEEDED(hr))registered=true;
+        wchar_t* path=nullptr;
+        if(SUCCEEDED(hr)&&actual&&EqualSid(actual,expected))hr=GetAppContainerFolderPath(SidText(expected).c_str(),&path);
+        else if(SUCCEEDED(hr))hr=E_UNEXPECTED;
+        if(actual)FreeSid(actual);
+        Check(RevertToSelf(),"restore-after-registration");
+        if(FAILED(hr)||!path)throw Failure{"register-package-profile",static_cast<DWORD>(hr)};
+        wstring directory=path;CoTaskMemFree(path);
+        auto expectedPath=FixtureText(root,true)+L"\\AppData\\Local\\Packages\\"+name;
+        Check(!_wcsicmp(directory.c_str(),expectedPath.c_str()),"expected-canonical-package-root");
+        // Create as the owning ordinary account, never SYSTEM, and put runtime
+        // scratch inside its official package data. No separate work-tree grant.
+        Check(ImpersonateLoggedOnUser(token),"impersonate-package-workspace");
+        workspace=directory+L"\\LocalState";
+        BOOL created=CreateDirectoryW(workspace.c_str(),nullptr);DWORD result=GetLastError();
+        Check(RevertToSelf(),"restore-after-workspace");
+        if(!created&&result!=ERROR_ALREADY_EXISTS)throw Failure{"create-package-workspace",result};
+    }
+    ~RegisteredProfile() {
+        if(registered&&ImpersonateLoggedOnUser(token)) {DeleteAppContainerProfile(name.c_str());RevertToSelf();}
+        if(profile.hProfile)UnloadUserProfile(token,profile.hProfile);
+    }
+};
 int Matrix() {
     Handle broker; Check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&broker.h),"read-broker-identity");
     auto who=Info(broker.h,TokenUser);
@@ -267,17 +303,16 @@ int Matrix() {
         Check(userName.rfind(L"S-1-5-21-",0)==0,"local-user");
         Local package; package.p=ReadPackage(root);
         Desktop desktop; desktop.Make(logonName,SidText(package.p));
+        RegisteredProfile registered(primary.h);registered.Create(root,package.p);
+        work=registered.workspace;
         auto minimal=Env(work);
-        HKEY hk{}; LONG key=RegOpenKeyExW(HKEY_USERS,userName.c_str(),0,KEY_READ,&hk);
-        if(key==ERROR_SUCCESS)RegCloseKey(hk);
-        Check(key==ERROR_FILE_NOT_FOUND || key==ERROR_SUCCESS,"check-user-hive");
         for(const char* mode:{"ordinary","appcontainer","lpac"}) {
             bool normal=strcmp(mode,"ordinary")==0, lpac=strcmp(mode,"lpac")==0;
             for(auto op:operations) {
                 if(normal && wcscmp(op,L"workerfile") && wcscmp(op,L"broad-low") && wcscmp(op,L"packages-low") && wcscmp(op,L"common-temp")) continue;
                 if(!wcscmp(op,L"workspace")) DeleteFileW((work+L"\\verified.dat").c_str());
                 DWORD pid=0,code=0;
-                try { code=Probe(primary.h,normal?nullptr:package.p,lpac,op,root,desktop,minimal,pid); }
+                try { code=Probe(primary.h,normal?nullptr:package.p,lpac,op,root,work,desktop,minimal,pid); }
                 catch(const Failure& e) {fprintf(report.get(),"probe-failure stage=%s code=%lu\n",e.stage,e.error);code=e.error|0x24000000u;}
                 if(!wcscmp(op,L"workspace") && code==0) {
                     Handle f; f.h=CreateFileW((work+L"\\verified.dat").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
