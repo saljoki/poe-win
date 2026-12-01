@@ -8,12 +8,38 @@ public sealed record HealthLimits(string? ClaudeUntil, string? CodexUntil);
 public sealed record HealthAuth(string Claude, string Codex);
 public sealed record HealthVersions(string Claude, string Codex);
 public sealed record HealthReport(DateTimeOffset Updated, bool Paused, string? Issue, HealthDisk Disk, Dictionary<string,bool> Net,
-    Dictionary<string,int> NetFailures, HealthPower? Power, HealthLimits Limits, HealthAuth Auth, HealthVersions Versions, Dictionary<string, LiveRepoStatus>? Live = null);
+    Dictionary<string,int> NetFailures, HealthPower? Power, HealthLimits Limits, HealthAuth Auth, HealthVersions Versions, Dictionary<string, LiveRepoStatus>? Live = null)
+{
+    public IReadOnlyList<TaskTime>? Schedule {get;init;}
+}
 
 public sealed class OperatorReports(string state)
 {
     internal string LiveStatusPath { get; init; } = LiveStatus.FilePath;
     public bool SystemPaused => Present("PAUSE") || Present("hard-pause");
+
+    internal (bool Paused,string? Reason) PauseDetails()
+    {
+        const string unavailable="Administrator pause: reason unavailable";
+        try
+        {
+            if(!Present("hard-pause")) return (Present("PAUSE"),null);
+            using var file=OperatorFile.OpenRead(Path.Combine(state,"hard-pause"),FileShare.ReadWrite|FileShare.Delete);
+            if(file.Length>1024) return (true,unavailable);
+            using var reader=new StreamReader(file,new System.Text.UTF8Encoding(false,true),detectEncodingFromByteOrderMarks:false);
+            char[] bounded=new char[202];
+            int count=reader.ReadBlock(bounded,0,bounded.Length);
+            if (reader.Peek()!=-1) return (true,unavailable);
+            string reason=new string(bounded,0,count);
+            if(reason.EndsWith("\r\n",StringComparison.Ordinal)) reason=reason[..^2];
+            else if(reason.EndsWith('\n')) reason=reason[..^1];
+            if(reason.Length is 0 or >200 || reason.Any(char.IsControl) || !OperatorConsole.ValidNote(reason))
+                return (true,unavailable);
+            return (true,reason);
+        }
+        catch(Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException)
+        {return (true,unavailable);}
+    }
     public bool Paused => SystemPaused ||
         OperatorConsole.Present(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!,"operator-controls","PAUSE"));
 
@@ -81,7 +107,8 @@ public sealed class OperatorReports(string state)
             power == null ? null : new(power.Value.Ac, power.Value.Battery),
             new(Until("claude"), Until("codex")),
             new(ProviderStop.Blocked(state,"claude") ?? "unknown", ProviderStop.Blocked(state,"codex") ?? "unknown"),
-            new(Version("Reviewer"), Version("Author")), live);
+            new(Version("Reviewer"), Version("Author")), live)
+            {Schedule=OperatingSystem.IsWindows()?TaskSchedule.Read(state):null};
         // Alerts go out before the state write (Linux §6.1), and only on change.
         notify ??= new Notifier(state);
         foreach (string change in Changes(previous, report)) notify.Send(change);

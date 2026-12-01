@@ -213,8 +213,9 @@ public sealed class RunStore(string state)
         JsonElement? health=null;
         try { using var h=JsonDocument.Parse(File.ReadAllText(Path.Combine(state,"health.json"))); health=h.RootElement.Clone(); }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
+        var pause=new OperatorReports(state).PauseDetails();
         Atomic(Path.Combine(view,"overview.json"),JsonSerializer.Serialize(new {
-            updated=DateTimeOffset.UtcNow,systemPaused=new OperatorReports(state).SystemPaused,current=Current()?.Id,queue,runs=recent,
+            updated=DateTimeOffset.UtcNow,systemPaused=pause.Paused,hardPauseReason=pause.Reason,current=Current()?.Id,queue,runs=recent,
             scorecard=nights,health,queueOk }));
     }
 
