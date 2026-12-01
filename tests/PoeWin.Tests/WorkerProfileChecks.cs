@@ -24,6 +24,20 @@ internal static class WorkerProfileChecks
                 if (packageSid!=registration.PackageSid) throw new Exception("Unexpected package SID from active workspace");
                 File.WriteAllText(Path.Combine(workspace,"poe-owned-evidence.txt"),"drill evidence");
             }
+            // Simulate a lost uninstall while the new registration is sealed.
+            // Direct retirement must refuse before moving the directory or
+            // disturbing the OS mapping. This fixture never edited a real DACL.
+            var sealedRecord = registration with {RegistryPhase="sealed",RegistryTree=new string('A',64)};
+            RunStore.Atomic(receipt,System.Text.Json.JsonSerializer.Serialize(sealedRecord));
+            if(!owner.BeginRegistryRetirement(state) || !owner.BeginRegistryRetirement(state))
+                throw new Exception("Registry restoration phase was not replayable");
+            try { using var running=owner.OpenWorkspace(state,out _);throw new Exception("Resumed a retiring worker"); }
+            catch(InvalidOperationException) {}
+            try { owner.Retire(state);throw new Exception("Unregistered a sealed profile"); }
+            catch(InvalidOperationException) {}
+            if (!Directory.Exists(workspace) || !File.Exists(receipt))
+                throw new Exception("Early retirement moved the package or its ownership record");
+            RunStore.Atomic(receipt,System.Text.Json.JsonSerializer.Serialize(registration));
             owner.Retire(state);
             retained=Path.Combine(state,"retained-"+registration.PackageName,"AC","poe-owned-evidence.txt");
             if (File.Exists(receipt) || Directory.Exists(workspace) || File.ReadAllText(retained)!="drill evidence")
@@ -84,11 +98,14 @@ internal static class WorkerProfileChecks
         string digest=new string('A',64);
         check(fresh.ValidRegistryPhase() && (fresh with {RegistryPhase=null}).ValidRegistryPhase() &&
             (fresh with {RegistryPhase="sealing",RegistryTree=digest}).ValidRegistryPhase() &&
-            (fresh with {RegistryPhase="sealed",RegistryTree=digest,Phase="retaining"}).ValidRegistryPhase(),
+            (fresh with {RegistryPhase="sealed",RegistryTree=digest,Phase="restoring"}).ValidRegistryPhase() &&
+            (fresh with {RegistryPhase="restored",RegistryTree=digest,Phase="retaining"}).ValidRegistryPhase(),
             "new, retiring and legacy enrollment receipts retain their distinct registry provenance");
         check(!(fresh with {RegistryTree=digest}).ValidRegistryPhase() &&
             !(fresh with {RegistryPhase="sealed"}).ValidRegistryPhase() &&
             !(fresh with {RegistryPhase="sealed",RegistryTree=digest,Phase="registering"}).ValidRegistryPhase() &&
+            !(fresh with {RegistryPhase="sealed",RegistryTree=digest,Phase="retaining"}).ValidRegistryPhase() &&
+            !(fresh with {RegistryPhase="restored",RegistryTree=digest,Phase="active"}).ValidRegistryPhase() &&
             !(fresh with {RegistryPhase="pending"}).ValidRegistryPhase(),
             "incomplete or inconsistent registry seal receipts refuse");
         if (!OperatingSystem.IsWindows()) return;
