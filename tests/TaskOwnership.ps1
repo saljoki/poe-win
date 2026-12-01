@@ -37,3 +37,5 @@ try {
     try { Assert-PoeRoles -Root $rootFixture -ChatId 'worker'; throw 'Accepted worker as chat' } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
     Write-Output 'PASS chat role separation in both setup orders'
 } finally { [IO.Directory]::Delete($rootFixture,$true) }
+
+& (Join-Path $PSScriptRoot BatchLogon.ps1)

@@ -191,6 +191,7 @@ try
         "marker notes are bounded, valid UTF-8 and visible text only");
     Check(OperatorConsole.ValidNote(new string('n', 4000)) && !OperatorConsole.ValidNote(new string('n', 4001)) &&
         !OperatorConsole.ValidNote("a\ud800b") && OperatorConsole.ValidNote("ok 🙂") && !OperatorConsole.ValidNote("   "), "note length and encoding limits");
+    OperatorFileChecks.Run(mdir, Check);
     Directory.Delete(mdir, true);
     Plan("ready", new string('8', 40), "plan");
     for (int n = 1; n <= QueueStore.MaxPlanRevisions; n++) { Plan("planned", new string((char)('a' + n % 6), 64)); Plan("reject-plan", new string((char)('a' + n % 6), 64)); }
