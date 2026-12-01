@@ -37,7 +37,8 @@ internal sealed class WindowsJob : IDisposable
                 if (Path.GetFileName(workspace) != "work-" + sid) throw new InvalidDataException("Worker SID changed");
                 var restriction = new SecurityIdentifier("S-1-9-" + sid["S-1-5-".Length..]);
                 using var restricted = WriteRestricted(token, restriction);
-                instance.Spawn(restricted, app, workspace, id, seconds);
+                string args = seconds == 0 ? $"test-worker {id}" : $"fixture {id} {seconds}";
+                instance.Spawn(restricted, app, workspace, args);
             }
             return instance;
         }
@@ -68,7 +69,22 @@ internal sealed class WindowsJob : IDisposable
     static extern bool CreateRestrictedToken(SafeFileHandle token, uint flags, uint disabled, IntPtr disabledSids,
         uint deleted, IntPtr privileges, uint count, ref SidAndAttributes restriction, out SafeFileHandle result);
 
-    void Spawn(SafeFileHandle token, string app, string workspace, string id, int seconds)
+    internal static WindowsJob StartConsole(string app, string directory, string arguments)
+    {
+        var handle = CreateJobObjectW(IntPtr.Zero, null);
+        Check(!handle.IsInvalid, "Create console job");
+        var instance = new WindowsJob(handle);
+        try
+        {
+            var limits = new Limits { Basic = new BasicLimits { Flags = 0x2000 } };
+            Check(SetInformationJobObject(handle, 9, ref limits, Marshal.SizeOf<Limits>()), "Configure console job");
+            instance.Spawn(null, app, directory, arguments);
+            return instance;
+        }
+        catch { instance.Dispose(); throw; }
+    }
+
+    void Spawn(SafeFileHandle? token, string app, string workspace, string arguments)
     {
         IntPtr size = IntPtr.Zero;
         InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
@@ -89,10 +105,16 @@ internal sealed class WindowsJob : IDisposable
             Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x2000D, jobPointer,
                 (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Assign process to job");
             var start = new StartupEx { Info = new Startup { Size = Marshal.SizeOf<StartupEx>() }, Attributes = attributes };
-            var command = new StringBuilder(seconds == 0 ? $"\"{app}\" test-worker {id}" : $"\"{app}\" fixture {id} {seconds}");
-            Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, false,
-                0x00080000 | 0x00000400 | 0x08000000, environment, workspace, ref start, out var info),
-                "Start fixture as worker");
+            var command = new StringBuilder($"\"{app}\" {arguments}");
+            ProcessInfo info;
+            if (token != null)
+                Check(CreateProcessAsUserW(token, app, command, IntPtr.Zero, IntPtr.Zero, false,
+                    0x00080000 | 0x00000400 | 0x08000000, environment, workspace, ref start, out info), "Start worker");
+            else
+                // EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE. The scheduled account
+                // keeps its own profile and the TUI gets console handles even when signed out.
+                Check(CreateProcessW(app, command, IntPtr.Zero, IntPtr.Zero, false,
+                    0x00080000 | 0x00000010, IntPtr.Zero, workspace, ref start, out info), "Start console");
             process = new SafeFileHandle(info.Process, true);
             using var thread = new SafeFileHandle(info.Thread, true);
             GC.KeepAlive(job);
@@ -105,6 +127,10 @@ internal sealed class WindowsJob : IDisposable
             Marshal.FreeHGlobal(environment);
         }
     }
+
+    [DllImport("kernel32", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern bool CreateProcessW(string app, StringBuilder command, IntPtr sa, IntPtr ta, bool inherit,
+        uint flags, IntPtr env, string directory, ref StartupEx startup, out ProcessInfo info);
 
     internal bool Exited(int milliseconds)
     {

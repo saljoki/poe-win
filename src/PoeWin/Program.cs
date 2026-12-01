@@ -20,6 +20,24 @@ static class Program
         {
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new PlatformNotSupportedException("Poe requires native Windows x64.");
+            // Chat has no access to supervisor state. Handle its two narrowly scoped
+            // subprocess operations before constructing the state store.
+            if (args is ["whatsapp-chat"])
+            {
+                string dir = Path.Combine(Home,"whatsapp");
+                string cli = File.ReadAllText(Path.Combine(dir,"claude.path"));
+                string flags = $"--strict-mcp-config --mcp-config \"{Path.Combine(dir,"mcp.json")}\" --setting-sources \"\" --disable-slash-commands --tools mcp__whatsapp__send --allowedTools mcp__whatsapp__send --dangerously-load-development-channels server:whatsapp";
+                using var chat = WindowsJob.StartConsole(cli,dir,flags);
+                chat.Exited(-1);
+                return checked((int)chat.ExitCode());
+            }
+            if (args is ["whatsapp-key"])
+            {
+                Console.WriteLine(WhatsApp.Key(Path.Combine(Home,"whatsapp")));
+                return 0;
+            }
+            if (args is ["whatsapp-lease"])
+                return WhatsApp.Lease(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PoeWinWhatsApp"));
             var store = new RunStore(State);
             switch (args)
             {
