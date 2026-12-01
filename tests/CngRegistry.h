@@ -61,7 +61,9 @@ DWORD Operation(const wstring& op) {
 struct Guard {
     // Never persist a raw HKEY or a system registry path. These retained handles
     // permit recovery even if the tested ACL prevents later API discovery.
-    Key root,child;Bytes rootBefore,childBefore;bool rootApplied=false,childApplied=false;
+    struct Node {wstring path;Key handle;Bytes before,locked;bool applied=false;};
+    std::vector<wstring> pristine;
+    std::vector<std::unique_ptr<Node>> nodes;
     FILE* report{};
     static HKEY OpenFresh(HANDLE process) {
         Handle subject;Check(OpenProcessToken(process,TOKEN_QUERY|TOKEN_DUPLICATE,&subject.h),"open-registry-package-token");
@@ -96,44 +98,93 @@ struct Guard {
             rules[i].grfInheritance=NO_INHERITANCE;
             BuildTrusteeWithSidW(&rules[i].Trustee,subject[i]);
         }
-        Local next;Status(SetEntriesInAclW(3,rules,old,reinterpret_cast<PACL*>(&next.p)),"construct-private-registry-dacl");
+        PSID owner=nullptr;Check(GetSecurityDescriptorOwner(saved.data(),&owner,&def)&&owner,"private-registry-owner");
+        DWORD trustees=(EqualSid(owner,user)||EqualSid(owner,package))?3:2;
+        Local next;Status(SetEntriesInAclW(trustees,rules,old,reinterpret_cast<PACL*>(&next.p)),"construct-private-registry-dacl");
         SECURITY_DESCRIPTOR sd;Check(InitializeSecurityDescriptor(&sd,SECURITY_DESCRIPTOR_REVISION),"initialize-private-registry-dacl");
         Check(SetSecurityDescriptorDacl(&sd,TRUE,static_cast<PACL>(next.p),FALSE),"attach-private-registry-dacl");
         Status(RegSetKeySecurity(key,DACL_SECURITY_INFORMATION,&sd),"apply-private-registry-dacl");
     }
-    static void Children(HKEY key,bool parent){
-        DWORD count=0;Status(RegQueryInfoKeyW(key,nullptr,nullptr,nullptr,&count,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr),"count-private-registry-children");
-        if(count!=(parent?1u:0u))throw Failure{"unexpected-private-registry-children",count};
+    static void CheckLink(HKEY key){
         DWORD type=0;LONG err=RegQueryValueExW(key,L"SymbolicLinkValue",nullptr,&type,nullptr,nullptr);
         if(err!=ERROR_FILE_NOT_FOUND)throw Failure{"private-registry-link-refused",static_cast<DWORD>(err)};
-        if(parent){
-            wchar_t name[128]{};DWORD n=128;Status(RegEnumKeyExW(key,0,name,&n,nullptr,nullptr,nullptr,nullptr),"check-owned-registry-child");
-            if(_wcsicmp(name,childName))throw Failure{"foreign-private-registry-child",ERROR_INVALID_DATA};
+    }
+    static void Walk(HKEY parent,const wstring& path,unsigned depth,std::vector<wstring>& paths) {
+        CheckLink(parent);
+        if(depth>4||paths.size()>=32)throw Failure{"private-registry-census-bound",ERROR_BUFFER_OVERFLOW};
+        paths.push_back(path);
+        DWORD count=0;Status(RegQueryInfoKeyW(parent,nullptr,nullptr,nullptr,&count,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr),"count-owned-registry-children");
+        if(count>32)throw Failure{"private-registry-child-bound",count};
+        for(DWORD i=0;i<count;i++){
+            wchar_t name[129]{};DWORD n=129;
+            Status(RegEnumKeyExW(parent,i,name,&n,nullptr,nullptr,nullptr,nullptr),"enumerate-owned-registry-child");
+            if(!n||n>128||wcschr(name,L'\\'))throw Failure{"invalid-private-key-name",ERROR_INVALID_DATA};
+            Key sub;Status(RegOpenKeyExW(parent,name,REG_OPTION_OPEN_LINK,KEY_READ,&sub.h),"open-unfollowed-registry-child");
+            Walk(sub.h,path.empty()?name:path+L"\\"+name,depth+1,paths);
         }
     }
-    void Apply(HANDLE process,PSID worker,PSID package){
-        root.h=OpenFresh(process);Status(CheckValue(root.h),"private-root-ownership-canary");Children(root.h,true);
-        Status(RegOpenKeyExW(root.h,childName,REG_OPTION_OPEN_LINK,KEY_READ|WRITE_DAC,&child.h),"open-owned-registry-child");
-        Status(CheckValue(child.h),"private-child-ownership-canary");Children(child.h,false);
-        rootBefore=Snapshot(root.h);childBefore=Snapshot(child.h);
-        PSID rootOwner=nullptr,childOwner=nullptr;BOOL def=FALSE;
-        Check(GetSecurityDescriptorOwner(rootBefore.data(),&rootOwner,&def)&&rootOwner&&GetSecurityDescriptorOwner(childBefore.data(),&childOwner,&def)&&childOwner,"private-key-owner");
-        auto ownerKind=[&](PSID sid){return EqualSid(sid,worker)?"worker":EqualSid(sid,package)?"package":
-            IsWellKnownSid(sid,WinLocalSystemSid)?"system":IsWellKnownSid(sid,WinBuiltinAdministratorsSid)?"administrators":"other";};
-        fprintf(report,"private-owners root=%s child=%s\n",ownerKind(rootOwner),ownerKind(childOwner));fflush(report);
-        Deny(child.h,childBefore,worker,package);childApplied=true;
-        Deny(root.h,rootBefore,worker,package);rootApplied=true;
+    static std::vector<wstring> Census(HKEY root) {std::vector<wstring> r;Walk(root,L"",0,r);std::sort(r.begin(),r.end());return r;}
+    void Before(HANDLE process){
+        Key scoped;scoped.h=OpenFresh(process);pristine=Census(scoped.h);
+        if(std::any_of(pristine.begin(),pristine.end(),[](const auto& s){return !_wcsicmp(s.c_str(),childName);}))throw Failure{"preexisting-fixture-subkey",ERROR_ALREADY_EXISTS};
+        fprintf(report,"private-census pristine=%zu\n",pristine.size());fflush(report);
     }
-    void RestoreFresh(HANDLE process) {
-        Key fresh;fresh.h=OpenFresh(process);Status(CheckValue(fresh.h),"reacquired-root-canary");
-        Key sub;Status(RegOpenKeyExW(fresh.h,childName,REG_OPTION_OPEN_LINK,KEY_READ|WRITE_DAC,&sub.h),"reacquire-owned-registry-child");
-        Status(CheckValue(sub.h),"reacquired-child-canary");
-        Status(RegSetKeySecurity(sub.h,DACL_SECURITY_INFORMATION,childBefore.data()),"restore-reacquired-child-dacl");childApplied=false;
-        Status(RegSetKeySecurity(fresh.h,DACL_SECURITY_INFORMATION,rootBefore.data()),"restore-reacquired-root-dacl");rootApplied=false;
+    static HKEY OpenRelative(HKEY root,const wstring& path) {
+        // Reopen strictly one component at a time; never let an intermediate
+        // symbolic key resolve a path outside this package.
+        HKEY prior=root;size_t start=0;
+        do{
+            auto stop=path.find(L'\\',start);
+            auto component=path.substr(start,stop-start);
+            Key next;
+            LONG err=RegOpenKeyExW(prior,component.c_str(),REG_OPTION_OPEN_LINK,KEY_READ|WRITE_DAC,&next.h);
+            if(prior!=root)RegCloseKey(prior);
+            Status(err,"acquire-owned-registry-node");CheckLink(next.h);
+            if(next.h==root)throw Failure{"nonindependent-private-handle",ERROR_INVALID_HANDLE};
+            prior=next.h;next.h=nullptr;
+            if(stop==wstring::npos)break;
+            start=stop+1;
+        }while(true);
+        return prior;
     }
-    ~Guard(){
-        if(childApplied)RegSetKeySecurity(child.h,DACL_SECURITY_INFORMATION,childBefore.data());
-        if(rootApplied)RegSetKeySecurity(root.h,DACL_SECURITY_INFORMATION,rootBefore.data());
+    static PSID Owner(Bytes& sd){PSID who=nullptr;BOOL def=FALSE;Check(GetSecurityDescriptorOwner(sd.data(),&who,&def)&&who,"read-private-key-owner");return who;}
+    static bool SameSecurity(Bytes& a,Bytes& b){
+        if(!EqualSid(Owner(a),Owner(b)))return false;
+        BOOL p1=FALSE,p2=FALSE,d=FALSE;PACL x=nullptr,y=nullptr;
+        if(!GetSecurityDescriptorDacl(a.data(),&p1,&x,&d)||!GetSecurityDescriptorDacl(b.data(),&p2,&y,&d)||p1!=p2||!x||!y)return false;
+        return x->AclSize==y->AclSize && memcmp(x,y,x->AclSize)==0;
     }
+    void Apply(HANDLE process,PSID user,PSID package){
+        Key scoped;scoped.h=OpenFresh(process);Status(CheckValue(scoped.h),"private-root-ownership-canary");
+        auto expected=pristine;expected.push_back(childName);std::sort(expected.begin(),expected.end());
+        if(Census(scoped.h)!=expected)throw Failure{"private-registry-inventory-changed",ERROR_INVALID_DATA};
+        // Descendants first. Keep one no-follow handle, DACL and owner per
+        // node until verification/cleanup. No rights are newly granted.
+        std::sort(expected.begin(),expected.end(),[](const auto& a,const auto& b){return a.size()>b.size();});
+        for(const auto& name:expected){
+            auto node=std::make_unique<Node>();node->path=name;node->handle.h=OpenRelative(scoped.h,name);
+            if(name==childName)Status(CheckValue(node->handle.h),"private-child-ownership-canary");
+            node->before=Snapshot(node->handle.h);auto who=Owner(node->before);
+            const char* kind=EqualSid(who,user)?"worker":EqualSid(who,package)?"package":IsWellKnownSid(who,WinLocalSystemSid)?"system":IsWellKnownSid(who,WinBuiltinAdministratorsSid)?"administrators":"other";
+            fprintf(report,"private-node index=%zu owner=%s\n",nodes.size(),kind);fflush(report);
+            if(!strcmp(kind,"other"))throw Failure{"unrecognized-private-registry-owner",ERROR_INVALID_OWNER};
+            nodes.push_back(std::move(node));
+        }
+        for(auto& n:nodes){Deny(n->handle.h,n->before,user,package);n->applied=true;n->locked=Snapshot(n->handle.h);}
+    }
+    void RestoreFresh(HANDLE process){
+        Key scoped;scoped.h=OpenFresh(process);Status(CheckValue(scoped.h),"reacquired-root-canary");
+        auto expected=pristine;expected.push_back(childName);std::sort(expected.begin(),expected.end());
+        if(Census(scoped.h)!=expected)throw Failure{"retirement-inventory-changed",ERROR_INVALID_DATA};
+        for(auto& n:nodes) {
+            Key fresh;fresh.h=OpenRelative(scoped.h,n->path);auto current=Snapshot(fresh.h);
+            if(!SameSecurity(current,n->locked))throw Failure{"private-node-security-changed",ERROR_INVALID_SECURITY_DESCR};
+            Status(RegSetKeySecurity(fresh.h,DACL_SECURITY_INFORMATION,n->before.data()),"restore-exact-private-node");
+            auto restored=Snapshot(fresh.h);if(!SameSecurity(restored,n->before))throw Failure{"private-node-restore-mismatch",ERROR_INVALID_SECURITY_DESCR};
+            n->applied=false;
+        }
+    }
+    void CloseHandles(){for(auto& n:nodes)if(n->handle.h){RegCloseKey(n->handle.h);n->handle.h=nullptr;}}
+    ~Guard(){for(auto& n:nodes)if(n->applied&&n->handle.h)RegSetKeySecurity(n->handle.h,DACL_SECURITY_INFORMATION,n->before.data());}
 };
 }
