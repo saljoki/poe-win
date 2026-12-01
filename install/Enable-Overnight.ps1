@@ -19,6 +19,7 @@ $worker = [Security.Principal.SecurityIdentifier]([IO.File]::ReadAllText("$state
 $sysSid = [Security.Principal.SecurityIdentifier]'S-1-5-18'
 $adminSid = [Security.Principal.SecurityIdentifier]'S-1-5-32-544'
 . (Join-Path $PSScriptRoot TaskOwnership.ps1)
+. (Join-Path $PSScriptRoot BatchLogon.ps1)
 
 function Account-Sid([PSCredential]$Credential) {
     $sid = ([Security.Principal.NTAccount]$Credential.UserName).Translate([Security.Principal.SecurityIdentifier])
@@ -67,6 +68,8 @@ try {
     . (Join-Path $PSScriptRoot RoleIdentity.ps1)
     Assert-PoeRoles -Root $root -AuthorId $authorSid.Value -ReviewerId $reviewerSid.Value
     foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')) { Assert-PoeTask $name $tag }
+    Enable-PoeBatchLogon $state $authorSid $Author
+    Enable-PoeBatchLogon $state $reviewerSid $Reviewer
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 13)
     foreach ($entry in @(@('Author',$Author,$authorSid,$CodexExe),@('Reviewer',$Reviewer,$reviewerSid,$ClaudeExe))) {
         $role,$credential,$sid,$exe = $entry
@@ -91,4 +94,6 @@ try {
     $principal = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
     Register-ScheduledTask -TaskName PoeWin-Overnight -Action $run -Principal $principal -Description $tag @schedule -Settings $settings -Force | Out-Null
-} finally { $guard.Dispose() }
+} finally {
+    try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }
+}
