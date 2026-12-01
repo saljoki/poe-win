@@ -18,7 +18,8 @@ foreach ($file in @('PoeWin.dll', 'PoeWin.runtimeconfig.json')) {
 }
 $tasks = @('PoeWin-Fixture', 'PoeWin-Recover', 'PoeWin-Health', 'PoeWin-Triage')
 $existing = Test-Path -LiteralPath $root
-if ($existing -and -not (Test-Path -LiteralPath (Join-Path $state 'installation.id') -PathType Leaf)) {
+$identityFile=Join-Path $state 'installation.id'
+if ($existing -and (-not [IO.File]::Exists($identityFile) -or [IO.File]::ReadAllText($identityFile) -cne 'PoeWin-v1')) {
     throw "Unrecognized installation at $root. Inspect from the console."
 }
 function Assert-PlainDirectory([string]$Path) {
@@ -42,6 +43,15 @@ function New-PrivateAcl {
 Set-Acl -LiteralPath $state -AclObject (New-PrivateAcl)
 $guard = [IO.File]::Open((Join-Path $state 'supervisor.lock'),'OpenOrCreate','ReadWrite','None')
 try {
+    if (-not $existing) {
+        # Publish ownership before creating the account or registering the
+        # package. A later failure can then use the normal retry or uninstall.
+        $id=[IO.File]::Open($identityFile,'CreateNew','Write','None')
+        try {
+            $bytes=[Text.Encoding]::ASCII.GetBytes('PoeWin-v1')
+            $id.Write($bytes,0,$bytes.Length); $id.Flush($true)
+        } finally { $id.Dispose() }
+    }
     . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { 'PoeWin:' + [guid]::NewGuid() }
@@ -74,23 +84,8 @@ try {
     if ((Get-LocalGroupMember -SID $adminSid).SID.Value -contains $user.SID.Value) {
         throw 'Refusing an administrator worker.'
     }
-    $work = Join-Path $root ('work-' + $user.SID.Value)
-    $newWork = -not (Test-Path -LiteralPath $work)
-    Assert-PlainDirectory $work
-    $acl = New-PrivateAcl
-    # Allow creating workspace entries; only the children receive Modify.
-    $restrict = [Security.Principal.SecurityIdentifier]('S-1-9-' + $user.SID.Value.Substring('S-1-5-'.Length))
-    foreach ($sid in @($user.SID, $restrict)) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'ReadAndExecute,WriteData,AppendData','Allow'))
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Modify','ContainerInherit,ObjectInherit','InheritOnly','Allow'))
-    }
-    if ($newWork) { Set-Acl -LiteralPath $work -AclObject $acl }
-    else {
-        $grants = (Get-Acl -LiteralPath $work).GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])
-        if ($restrict.Value -notin @($grants | ForEach-Object { $_.IdentityReference.Value })) {
-            throw 'Legacy worker workspace: archive its contents and move the directory aside before upgrading.'
-        }
-    }
+    # Older work-<SID> directories are retained for inspection. The LPAC
+    # receives no ACL there. Its sole workspace is the registered package store.
     $probe = Join-Path $root ('write-probe-' + $user.SID.Value + '.dat')
     if (-not [IO.File]::Exists($probe)) {
         [IO.File]::Open($probe, 'CreateNew', 'Write', 'None').Dispose()
@@ -107,12 +102,18 @@ try {
     Assert-PlainDirectory $app
     foreach ($file in $files) { Copy-Item -LiteralPath (Join-Path $payloadPath $file) -Destination (Join-Path $app $file) -Force }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Supervise.ps1') -Destination $app -Force
+    . (Join-Path $PSScriptRoot WorkerPackage.ps1)
+    [IO.File]::WriteAllText((Join-Path $state 'worker-package-version'),$key)
+    $package=Invoke-PoeWorkerPackage $state $key provision
+    [IO.File]::WriteAllText((Join-Path $state ("worker-package-grant-"+$key)),$package.Value)
+    Grant-PoeWorkerRead $root $package Traverse
+    Grant-PoeWorkerRead $app $package Traverse
+    Grant-PoeWorkerRead (Join-Path $app 'PoeWin.exe') $package ReadAndExecute
     foreach ($entry in @(@('ledger.jsonl',''), @('duration','3'))) {
         $path = Join-Path $state $entry[0]
         if (-not [IO.File]::Exists($path)) { [IO.File]::WriteAllText($path,$entry[1]) }
     }
     $sysPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-    [IO.File]::WriteAllText((Join-Path $state 'installation.id'),'PoeWin-v1')
     . (Join-Path $PSScriptRoot 'PilotTasks.ps1')
     Register-PoePilotTasks -App $app -PowerShell $sysPS -Tag $taskTag -OnDemand:$OnDemand
     [IO.File]::WriteAllText((Join-Path $state 'version'),$key)

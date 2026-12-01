@@ -7,11 +7,11 @@ using System.Text.RegularExpressions;
 
 namespace PoeWin;
 
-public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,string OutputPipe,
+public sealed record TestBundle(Dictionary<string,Source> Files,string Executable,string[] Arguments,
     string? SetupExecutable=null,string[]? SetupArguments=null);
 
 [SupportedOSPlatform("windows")]
-public sealed class NativeJobs(string home,string workspace,string password,Target target) : IOvernightJobs
+public sealed class NativeJobs(string home,string password,Target target) : IOvernightJobs
 {
     static readonly JsonSerializerOptions Response = new() { PropertyNameCaseInsensitive=true,
         UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
@@ -74,13 +74,14 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
     public void Test(Run run,Dictionary<string,Source> files)
     {
         string input=Path.Combine(home,"test-input",run.Id+".json");
-        using var output=new TestOutput(File.ReadAllText(Path.Combine(home,"state","worker.sid")));
-        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,output.Name,target.SetupExe,target.SetupArgs)));
+        using var output=new TestOutput();
+        RunStore.Atomic(input,JsonSerializer.Serialize(new TestBundle(files,target.TestExe,target.TestArgs,target.SetupExe,target.SetupArgs)));
         try
         {
             string version=File.ReadAllText(Path.Combine(home,"state","version"));
             if (!Regex.IsMatch(version,@"\A[A-Fa-f0-9]{64}\z")) throw new InvalidDataException("Invalid installed version");
-            using var job=WindowsJob.Launch(password,Path.Combine(home,version,"PoeWin.exe"),workspace,run.Id,0);
+            using var job=WindowsJob.Launch(password,Path.Combine(home,version,"PoeWin.exe"),Path.Combine(home,"state"),run.Id,0,output.Writer);
+            output.Started();
             var watch=Stopwatch.StartNew();
             // Setup gets its own 15-minute budget, as Linux gives SETUP_CMD its own timeout.
             var budget=TimeSpan.FromMinutes(target.SetupExe==null ? 15 : 30);
@@ -91,11 +92,7 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
                 if (watch.Elapsed>budget) throw new RepositoryTestFailure($"Setup and tests exceeded {budget.TotalMinutes:0} minutes and were stopped");
             }
             uint exit=job.ExitCode();
-            if (exit!=0)
-            {
-                string diagnostic=output.Finish();
-                throw new RepositoryTestFailure(diagnostic,exit,output.Connected);
-            }
+            if (exit!=0) throw new RepositoryTestFailure(output.Finish(),exit,output.Connected);
         }
         finally { File.Delete(input); }
     }
@@ -111,10 +108,17 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
             !string.Equals(Path.GetExtension(start.FileName),".exe",StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Expected an installed "+phase+" .exe");
         foreach (string arg in arguments) start.ArgumentList.Add(arg);
-        foreach (string key in new[]{"DOTNET_CLI_HOME","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES","npm_config_cache","TEMP","TMP"})
+        foreach (string key in new[]{"DOTNET_CLI_HOME","DOTNET_BUNDLE_EXTRACT_BASE_DIR","USERPROFILE","APPDATA","LOCALAPPDATA","NUGET_PACKAGES","npm_config_cache","TEMP","TMP"})
             start.Environment[key]=Directory.CreateDirectory(Path.Combine(scratch,key)).FullName;
         start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"]="1";
-        using var proc=Process.Start(start) ?? throw new IOException("Could not start "+phase);
+        Process? started;
+        try { started=Process.Start(start); }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            int phaseCode=phase=="setup" ? 0x48010000 : 0x48020000;
+            return (phaseCode | (ex.NativeErrorCode & 0xffff), "", $"Windows could not start {phase} (error {ex.NativeErrorCode}).");
+        }
+        using var proc=started ?? throw new IOException("Could not start "+phase);
         var stdout=SubscriptionCli.ReadTail(proc.StandardOutput,CancellationToken.None);
         var stderr=SubscriptionCli.ReadTail(proc.StandardError,CancellationToken.None);
         proc.WaitForExit();
@@ -135,15 +139,12 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
         { Console.Error.WriteLine("Test scratch cleanup incomplete: "+ex.GetType().Name); }
     }
 
-    public static int RunTests(string home,string id)
+    public static int RunTests(string home,string id,string writerHandle)
     {
         if (!Regex.IsMatch(id,@"\Abuild-[a-z0-9-]+-[0-9]{8}-[0-9]{4}-[a-f0-9]{4}\z")) throw new ArgumentException("Invalid test run ID");
         var bundle=JsonSerializer.Deserialize<TestBundle>(File.ReadAllText(Path.Combine(home,"test-input",id+".json")),Response)!;
         ProjectFiles.Validate(bundle.Files);
-        if (!Regex.IsMatch(bundle.OutputPipe,@"\APoeWin\.Test\.[0-9a-f]{32}\z")) throw new InvalidDataException("Invalid output channel");
-        using var channel=new NamedPipeClientStream(".",bundle.OutputPipe,PipeAccessRights.WriteData | PipeAccessRights.Synchronize,PipeOptions.None,
-            System.Security.Principal.TokenImpersonationLevel.Identification,HandleInheritability.None);
-        channel.Connect(5000);
+        using var channel=TestOutput.AdoptWriter(writerHandle);
         using var writer=new StreamWriter(channel,new UTF8Encoding(false));
         string root=Directory.CreateTempSubdirectory("PoeWin-test-").FullName;
         string scratch=Directory.CreateTempSubdirectory("PoeWin-scratch-").FullName;

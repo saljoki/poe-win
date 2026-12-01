@@ -25,7 +25,7 @@ internal sealed class WorkerDesktop : IDisposable
     {
         string name = "PoeWorker-" + Guid.NewGuid().ToString("N");
         // GR/GW/GX permit USER32 initialization but exclude WRITE_DAC and WRITE_OWNER.
-        string acl = $"D:P(A;;GA;;;SY)(A;;GRGWGX;;;{logon.Value})(A;;GRGWGX;;;{restriction.Value})";
+        string acl = $"D:P(A;;GA;;;SY)(A;;GRGWGX;;;{logon.Value})(A;;GRGWGX;;;{restriction.Value})S:(ML;;NW;;;LW)";
         Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, out var descriptor, out _), "Build worker desktop ACL");
         try
         {

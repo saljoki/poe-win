@@ -10,8 +10,7 @@ foreach ($lane in @('Pilot','Overnight','WhatsApp','Live')) {
     $entry=$plan[-1]
     if ($plan.Count -ne 2 -or $plan[0].Script -ne 'TaskOwnership.ps1' -or
         $entry.Script -cne "Windows$lane.ps1" -or $entry.Arguments.Payload -ne 'payload' -or
-        $entry.Arguments.ContainsKey('StubPayload') -ne ($lane -ne 'Pilot') -or
-        ($lane -ne 'Pilot' -and $entry.Arguments.StubPayload -ne 'stubs')) { throw "Wrong plan for $lane" }
+        $entry.Arguments.StubPayload -ne 'stubs') { throw "Wrong plan for $lane" }
 }
 Write-Output 'PASS Sandbox and workflow select the scheduled offline drills in clean-install order'
 

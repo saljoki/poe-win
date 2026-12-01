@@ -135,6 +135,9 @@ static class OvernightChecks
         }).ToArray();
         Check(jobs.SequenceEqual(["beta/build","beta/review","alpha/build","alpha/review"]) &&
             queue.Read().Values.Any(e=>e.Spec=="specs/extra.md" && e.State=="ready"),"higher priority builds first, review beats build, and remaining work waits");
+        string replay=Directory.CreateDirectory(Path.Combine(home,"multi-replay","state")).FullName;
+        TwoTargetReplay(replay,targets,_ => new Jobs());
+        Check(true,"the two-target overnight drill reconciles lost draft and review replies without duplicates");
         var report=new OperatorReports(state).Triage();
         Check(report.Contains("sample/alpha") && report.Contains("sample/beta"),"triage groups multiple repository names");
 
@@ -278,43 +281,47 @@ static class OvernightChecks
     {
         string home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin");
         string state=Path.Combine(home,"state");
-        string sid=File.ReadAllText(Path.Combine(state,"worker.sid"));
-        string password=Console.ReadLine()!;
+        string password=WorkerPassword.Read(Console.OpenStandardInput());
         var configured=TargetCatalog.Load(state).Values.ToArray();
-        if (configured.Length!=2) throw new Exception("Expected two installed offline target configs");
-        using var first=new RepoService(configured[0].Repository,false);
-        using var second=new RepoService(configured[1].Repository,false);
-        using var http1=new HttpClient(first);
-        using var http2=new HttpClient(second);
-        Pipeline Pipe(Target t,HttpClient http) => new(state,t,new GitHubRepository(http,t),
-            new NativeJobs(home,Path.Combine(home,"work-"+sid),password,t));
-        var coordinator=new Coordinator(state,[Pipe(configured[0],http1),Pipe(configured[1],http2)]);
-        using var guard=new RunStore(state).Lock();
         string phase=Path.Combine(state,"drill-phase");
         File.WriteAllText(phase,"coordinator entered");
-        int units;
-        try { units=coordinator.Run(TargetCatalog.MaxUnits(state)); }
+        try { TwoTargetReplay(state,configured,t => new NativeJobs(home,password,t)); }
         catch (Exception ex)
         {
-            // Record only the exception class/code. Never relay CLI output or credentials.
             string result=(ex as RepositoryTestFailure)?.WorkerResult ?? $"0x{ex.HResult:X8}";
             File.WriteAllText(phase,$"coordinator failed {ex.GetType().Name}: {result}");
             throw;
         }
-        File.WriteAllText(phase,$"checked {units} units");
-        if (units!=4 ||
-            new QueueStore(state).Read().Values.Count(e=>e.State=="awaiting_human")!=2 ||
+        File.WriteAllText(phase,"verified both repositories and publication replay");
+    }
+
+    static void TwoTargetReplay(string state,Target[] configured,Func<Target,IOvernightJobs> jobs)
+    {
+        if (configured.Length!=2) throw new Exception("Expected two offline target configs");
+        using var first=new RepoService(configured[0].Repository,true);
+        using var second=new RepoService(configured[1].Repository,false);
+        using var http1=new HttpClient(first);
+        using var http2=new HttpClient(second);
+        Pipeline Pipe(Target t,HttpClient http) => new(state,t,new GitHubRepository(http,t),
+            jobs(t));
+        var coordinator=new Coordinator(state,[Pipe(configured[0],http1),Pipe(configured[1],http2)]);
+        using var guard=new RunStore(state).Lock();
+        // The first fixture repository loses the reply after its draft and
+        // review are each recorded remotely. New activations must reconcile
+        // both receipts and still process the second target exactly once.
+        foreach(string expected in new[]{"Simulated response loss after creation","Simulated loss after review submission"})
+        {
+            try { coordinator.Run(TargetCatalog.MaxUnits(state)); throw new Exception("Expected lost publication or review response"); }
+            catch(HttpRequestException ex) when(ex.Message==expected) {}
+        }
+        coordinator.Run(TargetCatalog.MaxUnits(state));
+        if (new QueueStore(state).Read().Values.Count(e=>e.State=="awaiting_human")!=2 ||
             first.PrCreated!=1 || second.PrCreated!=1 || first.ReviewPosts!=1 || second.ReviewPosts!=1)
-            throw new Exception("Two-target Windows native overnight drill failed");
+            throw new Exception("Two-target overnight replay drill failed");
     }
     public static void DeniedCredential()
     {
-        // The fixture installer publishes these stubs directly below PoeWin. The
-        // restricted test account has no shell profile for resolving known folders.
-        var directory=Directory.GetParent(Environment.ProcessPath ?? throw new InvalidDataException("Missing fixture executable"));
-        if (directory?.Name != "offline-stubs" || directory.Parent?.Name != "PoeWin")
-            throw new InvalidDataException("Expected the installed offline fixture executable");
-        string state=Path.Combine(directory.Parent.FullName,"state");
+        string state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin","state");
         foreach (var name in new[]{"worker.dpapi","publisher.dpapi"})
         {
             try { using var f=File.OpenRead(Path.Combine(state,name)); throw new Exception("Credential accessible to child"); }
@@ -382,7 +389,9 @@ static class OvernightChecks
         repo.CloseSuperseded(entry,old); repo.CloseSuperseded(entry,old);
         Check(gh.Comments.Count==1 && gh.Comments[0].Contains("Superseded by #8") && gh.Closes==2,"superseded PR gets one comment and is closed idempotently");
         gh.OldState="closed"; int calls=gh.Comments.Count+gh.Closes;
-        repo.CloseSuperseded(entry,old);
+        Check(!repo.CloseSuperseded(entry,old),"unmerged closed predecessor is not counted as merged");
+        gh.OldMerged = true;
+        Check(repo.CloseSuperseded(entry,old),"previously merged predecessor is reported to the queue");
         Check(gh.Comments.Count+gh.Closes==calls,"an already closed PR is left alone");
         repo.AddLabel(entry,"poe-too-big"); repo.AddLabel(entry,"poe-hold");
         Check(gh.Labels.SequenceEqual(["poe-too-big","poe-hold"]),"labels go to the published PR");
@@ -392,14 +401,14 @@ static class OvernightChecks
 
     sealed class LifecycleService : HttpMessageHandler
     {
-        public readonly List<string> Comments=[], Labels=[]; public int Closes; public string OldState="open";
+        public readonly List<string> Comments=[], Labels=[]; public int Closes; public string OldState="open"; public bool OldMerged;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken cancel) => Task.FromResult(Send(req,cancel));
         protected override HttpResponseMessage Send(HttpRequestMessage req,CancellationToken cancel)
         {
             string path=req.RequestUri!.AbsolutePath["/repos/sample/demo/".Length..], method=req.Method.Method;
             var body=req.Content==null?default:JsonSerializer.Deserialize<JsonElement>(req.Content.ReadAsStringAsync(cancel).Result);
             object output;
-            if (method=="GET" && path=="pulls/5") output=new { state=OldState,head=new { @ref="poe/old" } };
+            if (method=="GET" && path=="pulls/5") output=new { state=OldState,merged_at=OldMerged ? "2026-11-20T00:00:00Z" : null,head=new { @ref="poe/old" } };
             else if (method=="GET" && path=="issues/5/comments") output=Comments.Select(c=>new { body=c }).ToArray();
             else if (method=="POST" && path=="issues/5/comments") { Comments.Add(body.GetProperty("body").GetString()!); output=new { id=1 }; }
             else if (method=="PATCH" && path=="pulls/5" && body.GetProperty("state").GetString()=="closed") { Closes++; output=new { number=5 }; }

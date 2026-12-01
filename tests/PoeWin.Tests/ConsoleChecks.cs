@@ -42,6 +42,27 @@ static class ConsoleChecks
         if (OperatorConsole.Authorized(server,server.GetCertHashString(HashAlgorithmName.SHA256))) throw new Exception("Accepted server-only cert");
         Console.WriteLine("PASS expired and wrong-EKU certificate rejection");
         Check(Request("/overview"),200,"authorized dashboard snapshot");
+        Check(Request("/api/scorecard"),503,"scorecard reports an unpublished snapshot");
+        var scoreState = Directory.CreateDirectory(Path.Combine(home,"state")).FullName;
+        var scoreRows = Enumerable.Range(1,61).Select(n => System.Text.Json.JsonSerializer.Serialize(
+            new { id = "score-" + n, job = "build", status = "ok", started = DateTimeOffset.Now.AddDays(-1), duration_s = 120, mode = "new" }));
+        File.WriteAllLines(Path.Combine(scoreState,"ledger.jsonl"), scoreRows);
+        new RunStore(scoreState).ExportOverview();
+        var historical = Request("/api/scorecard"); historical.Request.QueryString = new QueryString("?days=2");
+        Check(historical,200,"authenticated historical scorecard");
+        historical.Response.Body.Position = 0;
+        using (var score = System.Text.Json.JsonDocument.Parse(historical.Response.Body))
+        {
+            var data = score.RootElement;
+            if (data.GetProperty("days").GetInt32()!=2 || data.GetProperty("nights").GetArrayLength()!=2 ||
+                data.GetProperty("nights")[0].GetProperty("builds_ok").GetInt32()!=61 ||
+                data.GetProperty("totals").GetProperty("median_build_minutes").GetDouble()!=2 ||
+                data.GetProperty("totals").GetProperty("approve_rate_first_pass").ValueKind!=System.Text.Json.JsonValueKind.Null)
+                throw new Exception("Scorecard did not preserve history beyond the recent runs drawer");
+        }
+        // Restore the active-run fixture for control tests after the coordinator export.
+        File.WriteAllText(Path.Combine(view,"overview.json"),"{\"systemPaused\":false,\"current\":\""+id+"\",\"runs\":[],\"queue\":[]}");
+        var locked = Request("/api/scorecard"); locked.Connection.ClientCertificate=null; Check(locked,403,"scorecard requires the pinned operator certificate");
         var css=Request("/console.css");Check(css,200,"dashboard stylesheet is served");
         if (!css.Response.Headers.ContentSecurityPolicy.ToString().Contains("style-src 'self'") || css.Response.Headers["Referrer-Policy"]!="no-referrer")
             throw new Exception("Missing CSP style-src or Referrer-Policy");

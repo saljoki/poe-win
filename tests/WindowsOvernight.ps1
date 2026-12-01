@@ -22,6 +22,15 @@ try {
     [IO.Directory]::CreateDirectory($stub)|Out-Null
     Get-ChildItem -LiteralPath $StubPayload -File|Copy-Item -Destination $stub
     $exe=Join-Path $stub 'PoeWin.Tests.exe'
+    # The test publishes and owns this executable. Model the operator's explicit
+    # read/execute grant on an installed test tool and its dependencies.
+    . (Join-Path $repo 'install/WorkerPackage.ps1')
+    $registration=Get-Content -LiteralPath "$state\worker-package.json" -Raw | ConvertFrom-Json
+    $package=[Security.Principal.SecurityIdentifier]$registration.PackageSid
+    Grant-PoeWorkerRead $stub $package Traverse
+    foreach ($inputFile in Get-ChildItem -LiteralPath $stub -File) {
+        Grant-PoeWorkerRead $inputFile.FullName $package ReadAndExecute
+    }
     $target=@{Repository='sample/demo';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test');SetupExe=$exe;SetupArgs=@('--native-setup')}
     [IO.File]::WriteAllText("$state\drill-target.json",($target|ConvertTo-Json))
     $target.Repository='sample/second'
@@ -79,7 +88,7 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
         if ($watch.Elapsed.TotalMinutes -gt 5) { throw "Offline native integration timed out. $progress" }
     } while ($pending)
     if ($result -ne 0) { throw "Offline native integration exited $result. $progress" }
-    Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories and independent verdicts'
+    Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories, draft and review replay, and independent verdicts'
 } catch {
     Write-Output ("Overnight failed: " + $_.Exception.Message)
     throw
