@@ -63,8 +63,9 @@ internal sealed class WorkerProfile : IDisposable
                 throw new InvalidDataException("Refusing a different worker identity");
             if (initialize)
             {
-                int hr=CreateProfile(worker,Account,new StringBuilder(32768),32768);
-                if (hr!=unchecked((int)0x800700B7)) Marshal.ThrowExceptionForHR(hr);
+                const int maxPath=260; // Use the character count verified by the native CreateProfile drill.
+                int hr=CreateProfile(worker,Account,new StringBuilder(maxPath),maxPath);
+                if (hr!=unchecked((int)0x800700B7)) CheckResult(hr,"Create ordinary worker profile");
             }
             var profile = new ProfileInfo { Size=(uint)Marshal.SizeOf<ProfileInfo>(), Flags=1, User=Account };
             if (!LoadUserProfileW(token, ref profile)) throw Error("Load worker profile");
@@ -91,6 +92,11 @@ internal sealed class WorkerProfile : IDisposable
         int code=Marshal.GetLastWin32Error();
         return new Win32Exception(code,$"{operation} (Win32 {code})");
     }
+    static void CheckResult(int hr,string stage)
+    {
+        if (hr<0) throw new IOException($"{stage} (HRESULT 0x{(uint)hr:X8})",hr);
+    }
+
     static string Receipt(string state) => Path.Combine(state,"worker-package.json");
     static void Save(string state, WorkerRegistration record) => RunStore.Atomic(Receipt(state), JsonSerializer.Serialize(record));
 
@@ -112,7 +118,7 @@ internal sealed class WorkerProfile : IDisposable
 
     static string Derive(string name)
     {
-        Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(name, out var sid));
+        CheckResult(DeriveAppContainerSidFromAppContainerName(name, out var sid),"Derive worker package SID");
         try { return new SecurityIdentifier(sid).Value; }
         finally { FreeSid(sid); }
     }
@@ -135,7 +141,7 @@ internal sealed class WorkerProfile : IDisposable
     string ResolveRoot(WorkerRegistration r)
     {
         string root=WindowsIdentity.RunImpersonated(token,() => {
-            Marshal.ThrowExceptionForHR(GetAppContainerFolderPath(r.PackageSid,out var value));
+            CheckResult(GetAppContainerFolderPath(r.PackageSid,out var value),"Locate registered worker package");
             try { return Marshal.PtrToStringUni(value) ?? throw new InvalidDataException("Missing registered package path"); }
             finally { Marshal.FreeCoTaskMem(value); }
         });
@@ -188,7 +194,7 @@ internal sealed class WorkerProfile : IDisposable
                 throw new InvalidOperationException("Refusing an existing worker package without an ownership receipt");
             }
         }
-        else Marshal.ThrowExceptionForHR(hr);
+        else CheckResult(hr,"Register worker package");
 
         string root=ResolveRoot(r);
         using var package=WorkerDirectory.Open(root);
@@ -240,7 +246,7 @@ internal sealed class WorkerProfile : IDisposable
         int hr=WindowsIdentity.RunImpersonated(token,() => DeleteAppContainerProfile(r.PackageName));
         // Removal may already have completed before a lost receipt update.
         // Only tolerate absence after verifying the original archived object.
-        if (hr!=unchecked((int)0x80070002) && hr!=unchecked((int)0x80070003)) Marshal.ThrowExceptionForHR(hr);
+        if (hr!=unchecked((int)0x80070002) && hr!=unchecked((int)0x80070003)) CheckResult(hr,"Unregister worker package");
         File.Delete(Receipt(state));
     }
 
