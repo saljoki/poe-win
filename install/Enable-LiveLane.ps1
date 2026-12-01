@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][PSCredential]$Live,
     [Parameter(Mandatory)][ValidateCount(1,8)][string[]]$Repos,
     [string]$ClaudeExe,
-    [string]$GitExe
+    [string]$GitExe,
+    [ValidateRange(1,70)][int]$SetupTimeoutMinutes=70
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -51,7 +52,7 @@ try {
     # The batch logon owns the profile, GCM lookup, clone and trust writes.
     # An administrator never opens the account's Git or Claude configuration.
     $action=New-ScheduledTaskAction -Execute "$payload\PoeWin.exe" -Argument live-setup -WorkingDirectory $dir
-    $short=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 70)
+    $short=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes $SetupTimeoutMinutes)
     Register-ScheduledTask -TaskName $setupTask -Action $action -Settings $short @registration|Out-Null
     try {
         $before=(Get-ScheduledTaskInfo -TaskName $setupTask).LastRunTime
@@ -60,13 +61,17 @@ try {
         while ((Get-Date) -le $before.AddSeconds(1)) { Start-Sleep -Milliseconds 250 }
         Start-ScheduledTask -TaskName $setupTask
         $watch=[Diagnostics.Stopwatch]::StartNew()
+        $started=$false
         do {
             Start-Sleep -Milliseconds 500
             $info=Get-ScheduledTaskInfo -TaskName $setupTask
             $current=(Get-ScheduledTask -TaskName $setupTask).State
-            if ($watch.Elapsed.TotalMinutes -gt 70) { throw 'Live setup timed out.' }
+            if ($current -eq 'Running' -or $info.LastRunTime -gt $before) { $started=$true }
+            if ((-not $started -and $watch.Elapsed.TotalSeconds -gt 60) -or $watch.Elapsed.TotalMinutes -gt $SetupTimeoutMinutes) {
+                throw "Live setup timed out. Scheduler state=$current, started=$started, result=$($info.LastTaskResult)."
+            }
         } while ($info.LastRunTime -le $before -or $current -in @('Running','Queued'))
-        if ($info.LastTaskResult -ne 0) { throw 'Live setup failed. Check the empty GitHub GCM store, clone origin and Claude executable as PoeWinLive.' }
+        if ($info.LastTaskResult -ne 0) { throw "Live setup exited $($info.LastTaskResult). Check the empty GitHub GCM store, clone origin and Claude executable as PoeWinLive." }
     } finally {
         Stop-ScheduledTask -TaskName $setupTask -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $setupTask -Confirm:$false

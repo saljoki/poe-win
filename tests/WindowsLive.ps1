@@ -31,7 +31,7 @@ try {
     $target=@{Repository='sample/live';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test')}
     [IO.Directory]::CreateDirectory("$state\targets")|Out-Null
     [IO.File]::WriteAllText($fixture,($target|ConvertTo-Json))
-    & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-drill') -ClaudeExe $exe -GitExe $exe
+    & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-drill') -ClaudeExe $exe -GitExe $exe -SetupTimeoutMinutes 2
     $task=Get-ScheduledTask -TaskName PoeWin-Live
     if ($task.Principal.LogonType -ne 'Password' -or $task.Principal.RunLevel -ne 'Limited' -or
         $task.Settings.MultipleInstances -ne 'IgnoreNew') { throw 'Wrong scheduled-task principal or settings.' }
@@ -41,7 +41,16 @@ try {
     do {
         Start-Sleep -Milliseconds 400
         try { $data=[IO.File]::ReadAllText($status)|ConvertFrom-Json } catch { $data=$null }
-        if ($watch.Elapsed.TotalMinutes -gt 2) { throw 'Live task failed to start, restart twice and write status.' }
+        if ($watch.Elapsed.TotalMinutes -gt 2) {
+            $info=Get-ScheduledTaskInfo -TaskName PoeWin-Live
+            $taskState=(Get-ScheduledTask -TaskName PoeWin-Live).State
+            $summary='no valid fixture heartbeat'
+            if ($data -and $data.repos.'live-drill'.state -in @('running','backoff','needs_setup','stopped')) {
+                $row=$data.repos.'live-drill'
+                $summary="state=$($row.state), restarts=$([int]$row.restarts), exit=$([int]$row.last_exit)"
+            }
+            throw "Live fixture timed out: scheduler=$taskState, result=$($info.LastTaskResult), $summary."
+        }
     } until ($data -and $data.repos.'live-drill'.state -eq 'running' -and
         $data.repos.'live-drill'.restarts -eq 2 -and $data.repos.'live-drill'.last_exit -eq 18 -and [IO.File]::Exists($pidFile))
     $processes=@([IO.File]::ReadAllText($pidFile).Split(' ')|ForEach-Object { Get-Process -Id ([int]$_) -ErrorAction Stop })
