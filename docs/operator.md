@@ -17,6 +17,14 @@ Open the HTTPS address printed by the installer and select the client certificat
 
 Select a run ID in **Runs** to open its coordinator log. Each entry shows when the coordinator entered a phase, so you can see whether an interrupted build reached testing or publication. The protected journal carries these events across a restart. The console snapshot includes up to 16 timestamped events for each of the 50 most recent completed runs. An older run can have an empty log. Each message comes from a fixed list of coordinator events. Repository files, agent transcripts and test output stay out of the drawer.
 
+### Scorecard
+
+The console shows 14 local calendar days through the last coordinator snapshot. Each night includes successful and failed builds, all review runs, and PRs opened by successful new or fix builds. A revision of an existing PR does not count as a new PR. The authenticated endpoint `GET /api/scorecard?days=14` serves the same metrics for up to 366 days.
+
+Build success divides successful builds by successful plus failed builds. Review approval divides approvals by all recorded approve, changes and block decisions, matching the Linux `approve_rate_first_pass` field. Auto-revisions count revision build attempts. Median build time uses recorded durations of successful builds. Empty denominators and missing durations return null.
+
+PRs merged counts distinct observed merges by repository and PR number, dated when the coordinator first observed the merge. This includes merged superseded PRs. Receipts survive subsequent spec revisions and reconciliation retries. On upgrade, a retained done entry supplies its last recorded observation time. Merges already discarded by an older queue cannot be reconstructed. An unreadable queue makes the merge count unavailable.
+
 ## Interactive SSH
 
 The optional second listener requires the Windows OpenSSH Server capability and an ordinary local operator account. Give it an option-free ed25519 public key. The script uses a dedicated config, host key, task, Tailscale address and firewall rule. It validates the effective public-key-only configuration before registering the listener. Existing Windows SSH configuration is independent.

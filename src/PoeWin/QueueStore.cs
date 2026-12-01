@@ -19,6 +19,10 @@ public sealed record QueueEntry(string Repo, string Owner, string Spec, string S
     public DateTimeOffset Updated { get; init; } = Created;
     [JsonRequired] public PublishIntent? PublishIntent { get; init; }
     public Pull? Pr { get; init; }
+    // First coordinator observation of an actual merge. Keep this across spec revisions.
+    public Dictionary<int, DateTimeOffset>? MergedPulls { get; init; }
+    [JsonIgnore] internal IReadOnlyDictionary<int, DateTimeOffset> ObservedMerges =>
+        MergedPulls ?? (State == "done" && Pr != null ? new() { [Pr.Number] = Updated } : []);
     public string? PublishedRun { get; init; }
     public string? PublishedHead { get; init; }
     public string? LastReviewedSha { get; init; }
@@ -96,6 +100,7 @@ public sealed class QueueStore(string directory)
             intent.Branch != e.Branch || !IsSha(intent.Head))) return false;
         if (e.Supersedes is {} olds && (olds.Length is 0 or > 16 || olds.Any(old => old.Number < 1 || (e.Pr != null && old.Number == e.Pr.Number) ||
             !string.Equals(old.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{old.Number}", StringComparison.OrdinalIgnoreCase)))) return false;
+        if (e.MergedPulls?.Any(m => m.Key < 1 || m.Value == default) == true) return false;
         if (e.ReviewFailures < 0 || e.PlanFailures < 0 || e.PlanRevisions < 0) return false;
         if (e.Pr is {} pr && (pr.Number < 1 || !IsSha(e.PublishedHead) || !BuildId(e.PublishedRun) ||
             !string.Equals(pr.Url, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr.Number}", StringComparison.OrdinalIgnoreCase))) return false;
@@ -114,6 +119,9 @@ public sealed class QueueStore(string directory)
         entries.TryGetValue(key, out var e);
         var now = DateTimeOffset.UtcNow;
         if (e != null) Require(string.Equals(e.Owner, parts[0], StringComparison.OrdinalIgnoreCase), "Repository owner differs");
+        // Upgrade old committed "done" receipts before any update changes their timestamp or PR.
+        if (e is { State: "done", Pr: not null, MergedPulls: null })
+            e = e with { MergedPulls = new(e.ObservedMerges) };
         if (action is ["ready", _] or ["ready", _, "plan"])
         {
             string sha = action[1];
@@ -133,7 +141,7 @@ public sealed class QueueStore(string directory)
             var pending = (e?.Supersedes ?? []).ToList();
             if (e?.Pr != null && e.State is not ("done" or "closed") && !pending.Any(p => p.Number == e.Pr.Number)) pending.Add(e.Pr);
             Pull[]? superseded = pending.Count == 0 ? null : pending.TakeLast(16).ToArray();
-            e = new QueueEntry(parts[1], parts[0], spec, sha, e?.Created ?? now) { PlanRequired = plan, Supersedes = superseded };
+            e = new QueueEntry(parts[1], parts[0], spec, sha, e?.Created ?? now) { PlanRequired = plan, Supersedes = superseded, MergedPulls = e?.MergedPulls };
         }
         else
         {
@@ -145,6 +153,7 @@ public sealed class QueueStore(string directory)
             }
             e = Transition(e, action, now);
         }
+        if (e.State == "done" && e.Pr != null) e = RecordMerge(e, e.Pr.Number, now);
         entries[key] = e with { Updated = now };
         RunStore.Atomic(QueuePath, JsonSerializer.Serialize(entries, Json));
         return entries[key];
@@ -177,6 +186,8 @@ public sealed class QueueStore(string directory)
                 // Attempts count failures only (Linux Poe H7): reaching review restores the full retry budget.
                 return Idle(e, "review") with { PublishedHead = head, PublishedRun = run, PublishIntent = null, Attempts = 0, ReviewFailures = 0,
                     Pr = new Pull(pr, $"https://github.com/{e.Owner}/{e.Repo}/pull/{pr}") };
+            case ["superseded-merged", var oldNumber] when int.TryParse(oldNumber, out int old) && e.Supersedes?.Any(p => p.Number == old) == true:
+                return RecordMerge(e, old, now);
             case ["superseded"] when e.Supersedes != null && e.State != "building": return e with { Supersedes = null };
             case ["review-failed"] when e.State == "review":
                 return e with { ReviewFailures = e.ReviewFailures + 1,
@@ -207,6 +218,13 @@ public sealed class QueueStore(string directory)
             case ["withdraw"] when e.State != "building": return Idle(e,"withdrawn") with { PrevState=e.State=="held"?e.PrevState:e.State is "ready" or "review" or "revise" or "awaiting_human" or "awaiting_plan"?e.State:null };
             default: throw new InvalidOperationException("Queue transition refused from " + e.State);
         }
+    }
+
+    static QueueEntry RecordMerge(QueueEntry entry, int pr, DateTimeOffset observed)
+    {
+        var history = entry.MergedPulls ?? [];
+        if (history.ContainsKey(pr)) return entry;
+        return entry with { MergedPulls = new(history) { [pr] = observed } };
     }
 
     static QueueEntry Idle(QueueEntry e, string state) => e with { State = state, PrevState = null, RunId = null, Started = null };
