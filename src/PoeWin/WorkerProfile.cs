@@ -317,18 +317,51 @@ internal sealed class WorkerProfile : IDisposable
         File.Delete(Receipt(state));
     }
 
+    // The parent retains supervisor.lock while Task Scheduler performs restoration.
+    // This second lock also serializes a surviving helper with a retried installer.
+    static FileStream RetirementLock(string state) => new(Path.Combine(state,"worker-retirement.lock"),
+        FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+
+    internal static void RestoreAsSystem(string state)
+    {
+        using var caller=WindowsIdentity.GetCurrent();
+        if(caller.User?.IsWellKnown(WellKnownSidType.LocalSystemSid)!=true)
+            throw new UnauthorizedAccessException("Worker registry restoration requires SYSTEM");
+        using var guard=RetirementLock(state);
+        string version=File.ReadAllText(Path.Combine(state,"worker-package-version"));
+        if(!Regex.IsMatch(version,@"\A[0-9A-Fa-f]{64}\z") ||
+            !string.Equals(Environment.ProcessPath,Path.Combine(Path.GetDirectoryName(state)!,version,"PoeWin.exe"),StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Unexpected registry restoration executable");
+        string errorFile=Path.Combine(state,"worker-retirement-error");
+        File.Delete(errorFile);
+        byte[] clear=Notifier.Unprotect(File.ReadAllBytes(Path.Combine(state,"worker.dpapi")));
+        try
+        {
+            using var input=new MemoryStream(clear,false);
+            WindowsJob.RestoreRegistry(WorkerPassword.Read(input),state);
+        }
+        catch(Exception e)
+        {
+            // Log only fixed program metadata for the administrator running uninstall.
+            string method=e.TargetSite?.Name??"unknown";
+            if (!Regex.IsMatch(method,@"\A[A-Za-z0-9_]{1,80}\z")) method="unknown";
+            int code=e is Win32Exception w ? w.NativeErrorCode : e.HResult;
+            RunStore.Atomic(errorFile,$"{e.GetType().Name} in {method} (0x{code:X8})");
+            throw;
+        }
+        finally {CryptographicOperations.ZeroMemory(clear);}
+    }
+
     internal static int Setup(string state,string operation)
     {
-        if (operation is not ("provision" or "retire")) throw new ArgumentException("Unknown worker package operation");
+        using var guard=RetirementLock(state);
+        if (operation is not ("provision" or "prepare-retire" or "retire")) throw new ArgumentException("Unknown worker package operation");
         string expected=File.ReadAllText(Path.Combine(state,"worker.sid"));
         string password=WorkerPassword.Read(Console.OpenStandardInput());
         using var owner=Logon(password,expected,initialize:operation=="provision");
         if (operation=="provision") Console.WriteLine(owner.Provision(state).PackageSid);
-        else
-        {
-            if (owner.BeginRegistryRetirement(state)) WindowsJob.RestoreRegistry(password,state);
-            owner.Retire(state);
-        }
+        else if (operation=="prepare-retire") Console.WriteLine(owner.BeginRegistryRetirement(state)?"restore":"ready");
+        else owner.Retire(state);
         return 0;
     }
 
