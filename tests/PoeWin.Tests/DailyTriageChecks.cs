@@ -43,10 +43,10 @@ internal static class DailyTriageChecks
             File.WriteAllText(Path.Combine(targets,repo+".json"),JsonSerializer.Serialize(new Target("sample/"+repo,"staging",["src"],@"C:\Tools\test.exe",[])));
         DateTimeOffset now=new(2026,12,1,12,0,0,TimeSpan.Zero);
         string ledger=Path.Combine(state,"ledger.jsonl");
-        string Row(string job,string status,string? mode=null,string? verdict=null,DateTimeOffset? at=null) =>
-            JsonSerializer.Serialize(new {job,status,mode,pr=new {number=1},verdict,started=at??now,summary="secret-agent-text"});
+        string Row(string job,string status,string? mode=null,string? verdict=null,DateTimeOffset? at=null,int prNumber=1) =>
+            JsonSerializer.Serialize(new {job,status,mode,pr=new {number=prNumber},verdict,started=at??now,summary="secret-agent-text"});
         File.WriteAllText(ledger,string.Join('\n',new[]{
-            Row("build","ok","new",at:now.AddHours(-24)),Row("build","ok","revise"),Row("build","fail","new"),
+            Row("build","ok","new",at:now.AddHours(-24)),Row("build","ok","revise"),Row("build","ok","fix"),Row("build","ok","new",prNumber:0),Row("build","fail","new"),
             Row("build","ok","new",at:now.AddHours(-24).AddTicks(-1)),Row("build","ok","new",at:now.AddSeconds(1)),
             Row("review","ok",verdict:"approve"),Row("review","ok",verdict:"changes"),Row("review","ok",verdict:"block"),
             "{torn",Row("build","ok","new")}));
@@ -63,7 +63,7 @@ internal static class DailyTriageChecks
         var service=new CiService();
         using var http=GitHubRepository.Client("synthetic-read-token",service);
         string report=new OperatorReports(state).Triage(http,now);
-        check(report.Contains("Last 24h: builds ok=2 fail=1, reviews approve=1 changes=1 block=1, PRs opened=1"),
+        check(report.Contains("Last 24h: builds ok=4 fail=1, reviews approve=1 changes=1 block=1, PRs opened=2"),
             "daily triage counts UTC boundaries, new PRs and verdicts while skipping torn or future ledger rows");
         check(report.Contains("paused, network github, AC lost, disk 7 GB, claude limited until") &&
             report.Contains("additional issue in the health report") && !report.Contains("secret-") && !report.Contains("private-canary"),
@@ -79,7 +79,7 @@ internal static class DailyTriageChecks
         File.WriteAllText(Path.Combine(state,"health.json"),"{broken");
         string degraded=new OperatorReports(state).Triage(null,now);
         check(degraded.Contains("Health unreadable") && degraded.Contains("sample/red unavailable") &&
-            degraded.Contains("Last 24h: builds ok=2") && File.ReadAllText(Path.Combine(state,"triage.txt")).Contains("Health unreadable"),
+            degraded.Contains("Last 24h: builds ok=4") && File.ReadAllText(Path.Combine(state,"triage.txt")).Contains("Health unreadable"),
             "triage retains local results and writes its file when health or publisher access is unavailable");
     }
 }
