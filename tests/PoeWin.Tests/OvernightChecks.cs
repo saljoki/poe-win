@@ -297,7 +297,8 @@ static class OvernightChecks
         catch (Exception ex)
         {
             // Record only the exception class/code. Never relay CLI output or credentials.
-            File.WriteAllText(phase,$"coordinator failed {ex.GetType().Name} 0x{ex.HResult:X8}");
+            string result=(ex as RepositoryTestFailure)?.WorkerResult ?? $"0x{ex.HResult:X8}";
+            File.WriteAllText(phase,$"coordinator failed {ex.GetType().Name}: {result}");
             throw;
         }
         File.WriteAllText(phase,$"checked {units} units");

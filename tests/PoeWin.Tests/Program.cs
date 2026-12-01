@@ -207,6 +207,9 @@ try
         FixtureFailure.Describe((uint)FixtureFailure.Code(FixtureStage.Credential))=="Fixture could read the worker credential" &&
         FixtureFailure.Describe(0xc0000135).Contains("0xC0000135"),
         "fixture failures retain stage and native codes without exporting exception text");
+    Check(new RepositoryTestFailure("private child output",0xc0000142).WorkerResult=="worker exit 0xC0000142, output pipe unconnected" &&
+        new RepositoryTestFailure("private child output",1,true).WorkerResult=="worker exit 0x00000001, output pipe connected",
+        "native repository-test status retains OS evidence independently of child output");
     OperatorFileChecks.Run(mdir, Check);
     Directory.Delete(mdir, true);
     Plan("ready", new string('8', 40), "plan");

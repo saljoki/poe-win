@@ -6,9 +6,12 @@ using System.Text;
 
 namespace PoeWin;
 
-public sealed class RepositoryTestFailure(string diagnostic) : Exception("Repository test failed")
+public sealed class RepositoryTestFailure(string diagnostic, uint? workerExit = null, bool outputConnected = false) : Exception("Repository test failed")
 {
     public string Diagnostic { get; }=diagnostic;
+    // This diagnostic may be shown to an operator; keep child-supplied output separate.
+    internal string? WorkerResult => workerExit.HasValue
+        ? $"worker exit 0x{workerExit.Value:X8}, output pipe {(outputConnected ? "connected" : "unconnected")}" : null;
 }
 
 [SupportedOSPlatform("windows")]
@@ -18,6 +21,7 @@ internal sealed class TestOutput : IDisposable
     readonly NamedPipeServerStream server;
     readonly CancellationTokenSource lifetime=new();
     readonly Task<string> read;
+    internal volatile bool Connected;
 
     internal TestOutput(string worker)
     {
@@ -35,6 +39,7 @@ internal sealed class TestOutput : IDisposable
     async Task<string> Read()
     {
         await server.WaitForConnectionAsync(lifetime.Token);
+        Connected=true;
         using var reader=new StreamReader(server,Encoding.UTF8,leaveOpen:true);
         return await SubscriptionCli.ReadTail(reader,lifetime.Token);
     }

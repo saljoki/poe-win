@@ -90,7 +90,12 @@ public sealed class NativeJobs(string home,string workspace,string password,Targ
                     throw new OperationCanceledException("Test cancelled");
                 if (watch.Elapsed>budget) throw new RepositoryTestFailure($"Setup and tests exceeded {budget.TotalMinutes:0} minutes and were stopped");
             }
-            if (job.ExitCode()!=0) throw new RepositoryTestFailure(output.Finish());
+            uint exit=job.ExitCode();
+            if (exit!=0)
+            {
+                string diagnostic=output.Finish();
+                throw new RepositoryTestFailure(diagnostic,exit,output.Connected);
+            }
         }
         finally { File.Delete(input); }
     }
