@@ -93,14 +93,44 @@ internal static class LiveLane
         }
     }
 
+    enum Escape { Text, Start, Csi, Osc, OscEnd }
+
     internal static async Task<bool> SetupPrompt(TextReader reader)
     {
         var buffer = new char[1024];
         string overlap = "";
+        Escape escape = Escape.Text;
         int n;
         while ((n = await reader.ReadAsync(buffer)) > 0)
         {
-            string chunk = overlap + new string(buffer, 0, n);
+            // ConPTY emits VT. Formatting can split a prompt, and terminal titles
+            // can contain arbitrary text that was never presented as a prompt.
+            var plain = new System.Text.StringBuilder(overlap);
+            for (int i = 0; i < n; i++)
+            {
+                char c = buffer[i];
+                switch (escape)
+                {
+                    case Escape.Text:
+                        if (c == '\u001b') escape = Escape.Start;
+                        else plain.Append(c);
+                        break;
+                    case Escape.Start:
+                        escape = c switch { '[' => Escape.Csi, ']' => Escape.Osc, _ => Escape.Text };
+                        break;
+                    case Escape.Csi:
+                        if (c is >= '@' and <= '~') escape = Escape.Text;
+                        break;
+                    case Escape.Osc:
+                        if (c == '\a') escape = Escape.Text;
+                        else if (c == '\u001b') escape = Escape.OscEnd;
+                        break;
+                    case Escape.OscEnd:
+                        escape = c == '\\' ? Escape.Text : Escape.Osc;
+                        break;
+                }
+            }
+            string chunk = plain.ToString();
             if (chunk.Contains("workspace not trusted", StringComparison.OrdinalIgnoreCase) ||
                 chunk.Contains("enable remote control?", StringComparison.OrdinalIgnoreCase)) return true;
             overlap = chunk.Length > 24 ? chunk[^24..] : chunk;

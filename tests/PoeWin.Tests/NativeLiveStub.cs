@@ -20,7 +20,9 @@ internal static class NativeLiveStub
         switch (args)
         {
             case ["credential-manager","get"]:
-                if (Console.In.ReadToEnd() != "protocol=https\nhost=github.com\n\n") throw new Exception("Wrong GCM query");
+                if (Console.In.ReadToEnd() is not ("protocol=https\nhost=github.com\n\n" or
+                    "protocol=https\nhost=github.com\npath=sample/live\n\n" or "protocol=https\nhost=github.com\npath=sample/live.git\n\n"))
+                    throw new Exception("Wrong GCM query");
                 return true;
             case ["-c","credential.helper=","clone","--",var origin,var name]:
                 var git = Directory.CreateDirectory(Path.Combine(cwd,name,".git"));
