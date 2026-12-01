@@ -27,6 +27,10 @@ DWORD Operation(const wstring& op) {
         if(err||created!=REG_CREATED_NEW_KEY)return err?err:ERROR_ALREADY_EXISTS;
         return Write(child.h,value);
     }
+    if(op==L"absent"){
+        DWORD n=0;LONG err=RegQueryValueExW(base.h,value,nullptr,nullptr,nullptr,&n);
+        return err==ERROR_FILE_NOT_FOUND?0:err?err:ERROR_ALREADY_EXISTS;
+    }
     if(op==L"read"){
         if(DWORD err=CheckValue(base.h))return err;
         Key child;LONG err=RegOpenKeyExW(base.h,childName,REG_OPTION_OPEN_LINK,KEY_QUERY_VALUE,&child.h);
@@ -64,10 +68,9 @@ struct Guard {
     struct Node {wstring path;Key handle;Bytes before,locked;bool applied=false;};
     std::vector<wstring> pristine;
     std::vector<std::unique_ptr<Node>> nodes;
-    FILE* report{};
-    static HKEY OpenFresh(HANDLE process) {
-        Handle subject;Check(OpenProcessToken(process,TOKEN_QUERY|TOKEN_DUPLICATE,&subject.h),"open-registry-package-token");
-        Check(ImpersonateLoggedOnUser(subject.h),"impersonate-registry-package");
+    FILE* report{};Handle recoveryIdentity;
+    static HKEY OpenFromToken(HANDLE subject) {
+        Check(ImpersonateLoggedOnUser(subject),"impersonate-registry-package");
         Key scoped;HRESULT hr=GetAppContainerRegistryLocation(KEY_READ,&scoped.h);
         Check(RevertToSelf(),"restore-after-registry-discovery");
         if(FAILED(hr))throw Failure{"discover-private-registry",FailureCode(hr)};
@@ -77,6 +80,10 @@ struct Guard {
         Status(RegOpenKeyExW(scoped.h,L"",REG_OPTION_OPEN_LINK,KEY_READ|WRITE_DAC,&admin),"reopen-exact-private-registry");
         if(admin==scoped.h)scoped.h=nullptr;
         return admin;
+    }
+    static HKEY OpenFresh(HANDLE process){
+        Handle token;Check(OpenProcessToken(process,TOKEN_QUERY|TOKEN_DUPLICATE,&token.h),"open-registry-package-token");
+        return OpenFromToken(token.h);
     }
     static Bytes Snapshot(HKEY key){
         DWORD n=0;auto flags=DACL_SECURITY_INFORMATION|OWNER_SECURITY_INFORMATION;
@@ -155,6 +162,7 @@ struct Guard {
         return x->AclSize==y->AclSize && memcmp(x,y,x->AclSize)==0;
     }
     void Apply(HANDLE process,PSID user,PSID package){
+        Check(OpenProcessToken(process,TOKEN_QUERY|TOKEN_DUPLICATE,&recoveryIdentity.h),"retain-authenticated-recovery-identity");
         Key scoped;scoped.h=OpenFresh(process);Status(CheckValue(scoped.h),"private-root-ownership-canary");
         auto expected=pristine;expected.push_back(childName);std::sort(expected.begin(),expected.end());
         if(Census(scoped.h)!=expected)throw Failure{"private-registry-inventory-changed",ERROR_INVALID_DATA};
@@ -173,7 +181,7 @@ struct Guard {
         for(auto& n:nodes){Deny(n->handle.h,n->before,user,package);n->applied=true;n->locked=Snapshot(n->handle.h);}
     }
     void RestoreFresh(HANDLE process){
-        Key scoped;scoped.h=OpenFresh(process);Status(CheckValue(scoped.h),"reacquired-root-canary");
+        Key scoped;scoped.h=process?OpenFresh(process):OpenFromToken(recoveryIdentity.h);Status(CheckValue(scoped.h),"reacquired-root-canary");
         auto expected=pristine;expected.push_back(childName);std::sort(expected.begin(),expected.end());
         if(Census(scoped.h)!=expected)throw Failure{"retirement-inventory-changed",ERROR_INVALID_DATA};
         for(auto& n:nodes) {

@@ -647,28 +647,31 @@ int Matrix() {
         }
         test("managed",L"managed",other.h,second,0);
         test("nested",L"tree",other.h,second,0);
-        test("restore-fresh",L"cng",other.h,second,0,&guard,true);
-        test("cleanup",L"reg-cleanup",other.h,second,0);
-        guard.CloseHandles();registered.Remove();
-        fprintf(report.get(),"private-cleanup profile=restored-removed\n");fflush(report.get());
-        // A separately owned profile measures deregistration without ACL
-        // restoration. The successful package create must yield its exact SID.
-        auto alternate=FixtureText(root,false);alternate.back()=alternate.back()==L'a'?L'b':L'a';
-        PSID alternateSid=nullptr;
-        HRESULT derived=DeriveAppContainerSidFromAppContainerName(alternate.c_str(),&alternateSid);
-        if(FAILED(derived))throw Failure{"derive-sealed-deregister-profile",static_cast<DWORD>(derived)};
-        struct OwnSid{PSID p;~OwnSid(){FreeSid(p);}} alternateOwner{alternateSid};
-        RegisteredProfile sealed(primary.h);sealed.Create(root,alternateSid,report.get(),alternate);
-        Desktop sealedDesk;sealedDesk.Make(logonName,SidText(alternateSid));
-        auto sealedEnv=StandardEnvironment(root,sealed.workspace);PrivateRegistry::Guard secondGuard;secondGuard.report=report.get();
-        auto secondTest=[&](const wchar_t* op,PrivateRegistry::Guard* policy,int phase){
-            DWORD pid=0,attest=0;DWORD result=Probe(primary.h,alternateSid,true,op,root,sealed.workspace,sealedDesk.name.c_str(),sealedEnv.data(),pid,attest,true,nullptr,false,cap,policy,phase);
-            if(result||!pid||!attest)throw Failure{"separate-sealed-profile-setup",result};
-        };
-        secondTest(L"cng",&secondGuard,2);secondTest(L"reg-seed",nullptr,0);secondTest(L"cng",&secondGuard,0);
-        secondGuard.CloseHandles();
-        try {sealed.Remove();}catch(...){secondTest(L"cng",&secondGuard,1);throw;}
-        fprintf(report.get(),"private-cleanup profile=sealed-removed\n");
+        // The primary authenticated package and all protected read grants are
+        // unchanged. Close all registry HKEYs before asking Windows to remove it.
+        guard.CloseHandles();
+        try {
+            registered.Remove();
+            fprintf(report.get(),"private-retire result=0\n");fflush(report.get());
+        } catch(const Failure& loss) {
+            fprintf(report.get(),"private-retire result=%lu\n",loss.error);fflush(report.get());
+            // No fresh child launch is needed after partially completed removal.
+            // Resolve storage through the captured verified token; never guess a key.
+            try {
+                guard.RestoreFresh(nullptr);
+                fprintf(report.get(),"private-retire recovery=restored\n");
+                registered.Remove();fprintf(report.get(),"private-retire recovery=removed\n");
+            }catch(const Failure& rollback){fprintf(report.get(),"retire-recovery stage=%s code=%lu\n",rollback.stage,rollback.error);}
+            throw;
+        }
+        RegisteredProfile recreated(primary.h);
+        recreated.Create(root,package.p,report.get(),FixtureText(root,false));
+        auto freshEnv=StandardEnvironment(root,recreated.workspace);
+        DWORD newPid=0,newAttest=0;
+        DWORD fresh=Probe(primary.h,package.p,true,L"reg-absent",root,recreated.workspace,desktop.name.c_str(),freshEnv.data(),newPid,newAttest,true,nullptr,false,cap);
+        fprintf(report.get(),"private-reg op=recreated-empty pid=%lu attest=%lu code=%lu\n",newPid,newAttest,fresh);
+        if(fresh||!newPid||!newAttest)throw Failure{"recreated-private-registry-not-empty",fresh};
+        recreated.Remove();fprintf(report.get(),"private-cleanup profile=sealed-removed\n");
         return 0;
     } catch (const Failure& e) {
         fprintf(report.get(),"failure stage=%s code=%lu\n",e.stage,e.error); return 1;

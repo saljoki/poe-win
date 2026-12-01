@@ -105,7 +105,7 @@ public static class LowboxFixture {
     $clean=$false
     if(![IO.File]::Exists("$private\results.txt")){throw "Registry diagnostic produced no records. Task result $($info.LastTaskResult)."}
     foreach($line in [IO.File]::ReadAllLines("$private\results.txt")){
-        if($line -cmatch '\A(private-reg op=[a-z-]+ pid=[0-9]+ attest=[013] code=[0-9]+|private-cleanup profile=(restored-removed|sealed-removed)|private-census pristine=[0-9]+|private-node index=[0-9]+ owner=(worker|package|system|administrators|other)|ordinary-nested pid=[0-9]+ code=[0-9]+|path-class kind=package-ac|workspace-acl kind=explicit-package-ace|failure stage=[a-z-]+ code=[0-9]+)\z'){
+        if($line -cmatch '\A(private-reg op=[a-z-]+ pid=[0-9]+ attest=[013] code=[0-9]+|private-cleanup profile=(restored-removed|sealed-removed)|private-retire result=[0-9]+|private-retire recovery=(restored|removed)|retire-recovery stage=[a-z-]+ code=[0-9]+|private-census pristine=[0-9]+|private-node index=[0-9]+ owner=(worker|package|system|administrators|other)|ordinary-nested pid=[0-9]+ code=[0-9]+|path-class kind=package-ac|workspace-acl kind=explicit-package-ace|failure stage=[a-z-]+ code=[0-9]+)\z'){
             Write-Output $line
             if($line -ceq 'private-cleanup profile=sealed-removed'){$clean=$true}
         }else{throw 'Unrecognized registry diagnostic record.'}
