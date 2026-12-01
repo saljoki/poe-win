@@ -3,13 +3,21 @@ using PoeWin;
 
 if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
 {
-    if (Console.IsInputRedirected || Console.IsOutputRedirected || !args.Contains("server:whatsapp"))
-        throw new Exception("Missing chat console or channel");
-    try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); throw new Exception("Chat read worker credential"); }
+    // Fixed stage codes keep account/profile details and exceptions out of the task log.
+    Environment.ExitCode = Console.IsInputRedirected ? 61 : Console.IsOutputRedirected ? 62 :
+        !args.Contains("server:whatsapp") ? 63 : 0;
+    if (Environment.ExitCode != 0) return;
+    try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); Environment.ExitCode=64; return; }
     catch (UnauthorizedAccessException) { }
-    using var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.Read);
-    status.SetLength(0);
-    status.Write("offline console and status ACL verified"u8);
+    catch (IOException) { Environment.ExitCode=65; return; }
+    try
+    {
+        using var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite);
+        status.SetLength(0);
+        status.Write("offline console and status ACL verified"u8);
+    }
+    catch (UnauthorizedAccessException) { Environment.ExitCode=66; }
+    catch (IOException) { Environment.ExitCode=67; }
     return;
 }
 if (args is ["--lease", var leaseDir]) { WhatsApp.Lease(leaseDir); return; }

@@ -17,10 +17,18 @@ try {
     $fixture=Join-Path $stub PoeWin.Tests.exe
     & "$repo\install\Enable-WhatsApp.ps1" -Chat ([PSCredential]::new("$env:COMPUTERNAME\PoeWinChat",$password)) -NodeExe $fixture -ClaudeExe $fixture -AgentKey (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
     $clock=[Diagnostics.Stopwatch]::StartNew()
-    while ([IO.File]::ReadAllText("$root\whatsapp\status.json") -ne 'offline console and status ACL verified') {
-        if ($clock.Elapsed.TotalSeconds -gt 60) { throw 'Offline signed-out task identity, console or status ACL probe failed' }
+    do {
+        $stream=[IO.File]::Open("$root\whatsapp\status.json",'Open','Read','ReadWrite')
+        try {
+            $reader=New-Object IO.StreamReader($stream)
+            try { $ok=$reader.ReadToEnd() -eq 'offline console and status ACL verified' } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+        if ($ok) { break }
+        if ($clock.Elapsed.TotalSeconds -gt 60) { $taskInfo=Get-ScheduledTaskInfo -TaskName PoeWin-WhatsApp
+            $task=(Get-ScheduledTask -TaskName PoeWin-WhatsApp).State
+            throw ("Offline chat probe failed. Task {0}, exit 0x{1:X8}, last start {2}." -f $task,$taskInfo.LastTaskResult,$taskInfo.LastRunTime) }
         Start-Sleep -Milliseconds 300
-    }
+    } while ($true)
     Write-Output 'PASS chat account console, protected state and shared status write'
 } finally {
     Stop-ScheduledTask PoeWin-WhatsApp -ErrorAction SilentlyContinue
