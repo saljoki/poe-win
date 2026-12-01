@@ -8,6 +8,7 @@ internal static class DailyTriageChecks
     {
         public readonly List<string> Paths=[];
         internal bool ExerciseLimits;
+        internal Action? FirstRequest;
         internal readonly StalledBody Stalled = new();
         protected override HttpResponseMessage Send(HttpRequestMessage request,CancellationToken token)
         {
@@ -15,6 +16,7 @@ internal static class DailyTriageChecks
             if(request.Method!=HttpMethod.Get || uri.Scheme!="https" || uri.Host!="api.github.com" ||
                request.Headers.Authorization?.ToString()!="Bearer synthetic-read-token" || request.Content!=null)
                 throw new Exception("CI attempted an unexpected request");
+            if(Paths.Count==0) FirstRequest?.Invoke();
             Paths.Add(uri.PathAndQuery);
             string repo=uri.AbsolutePath.Split('/')[3];
             if(ExerciseLimits && repo=="cancelled") return new(HttpStatusCode.OK){Content=Stalled};
@@ -78,8 +80,8 @@ internal static class DailyTriageChecks
             Entry("young","awaiting_human",now.AddDays(-7).AddTicks(1)),Entry("closed","closed",now.AddDays(-30)),Entry("done","done",now.AddDays(-30))};
         File.WriteAllText(Path.Combine(state,"queue.json"),JsonSerializer.Serialize(entries.ToDictionary(e=>e.Repo+":"+e.Spec),options));
         var service=new CiService();
-        using var http=GitHubRepository.Client("synthetic-read-token",service);
-        string report=new OperatorReports(state).Triage(http,now);
+        HttpClient Open() => GitHubRepository.Client("synthetic-read-token",new CiService());
+        string report=new OperatorReports(state).Triage(()=>GitHubRepository.Client("synthetic-read-token",service),now);
         check(report.Contains("Last 24h: builds ok=4 fail=1, reviews approve=1 changes=1 block=1, PRs opened=2"),
             "daily triage counts UTC boundaries, new PRs and verdicts while skipping undecodable, torn or future ledger rows");
         check(report.Contains("paused, network github, AC lost, disk 7 GB, claude limited until") &&
@@ -93,17 +95,48 @@ internal static class DailyTriageChecks
             report.Contains("sample/cancelled RED cancelled") && report.Contains("sample/timedout RED timed_out") &&
             report.Contains("sample/startup RED startup_failure") && report.Contains("sample/denied unavailable") && service.Paths.Count==15 && !report.Contains("synthetic-read-token"),
             "default-branch CI uses authenticated reads, a canonical red-run link and per-repo failure isolation");
+        string gate=Path.Combine(state,"enrollment.lock");
+        using(var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+        {
+            string concurrent=new OperatorReports(state).Triage(()=>throw new Exception("Read publisher during enrollment"),now);
+            check(concurrent.Contains("CI enrollment unavailable") && concurrent.Contains("Last 24h: builds ok=4"),
+                "daily triage writes the local report without opening a publisher during an enrollment update");
+        }
+        var switching=new CiService();
+        string targetFile=Path.Combine(targets,"red.json");
+        string original=File.ReadAllText(targetFile);
+        switching.FirstRequest=()=>
+        {
+            using var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+            File.WriteAllText(targetFile,original.Replace("sample/red","sample/replacement",StringComparison.Ordinal));
+        };
+        try
+        {
+            using var overnight=new RunStore(state).Lock();
+            bool credentialProtected=false;
+            HttpClient OpenDuringSnapshot()
+            {
+                try { using var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None); }
+                catch(IOException) { credentialProtected=true; }
+                return GitHubRepository.Client("synthetic-read-token",switching);
+            }
+            var snapshot=DailyTriage.Ci(state,OpenDuringSnapshot);
+            check(credentialProtected && snapshot.Any(row=>row.StartsWith("sample/red RED",StringComparison.Ordinal)) &&
+                switching.Paths.All(path=>!path.Contains("replacement")) && File.ReadAllText(targetFile)!=original,
+                "CI pairs the publisher with one target generation, releases enrollment before HTTP, and runs during an overnight job");
+        }
+        finally {File.WriteAllText(targetFile,original);}
         var limitedService = new CiService { ExerciseLimits = true };
         using var limited = GitHubRepository.Client("synthetic-read-token",limitedService);
         limited.Timeout = TimeSpan.FromMilliseconds(150);
-        string limitsReport = new OperatorReports(state).Triage(limited,now);
+        string limitsReport = new OperatorReports(state).Triage(()=>limited,now);
         check(limitedService.Stalled.Cancelled && limitsReport.Contains("sample/cancelled unavailable") &&
             limitsReport.Contains("sample/pending unavailable") && limitsReport.Contains("sample/red RED failure") &&
             limitsReport.Contains("Last 24h: builds ok=4"), "stalled and oversized CI bodies leave later repos and local triage available");
 
         var backlog = Enumerable.Range(0,160).Select(n=>Entry("pending-"+n,"awaiting_human",now));
         File.WriteAllText(Path.Combine(state,"queue.json"),JsonSerializer.Serialize(entries.Concat(backlog).ToDictionary(e=>e.Repo+":"+e.Spec),options));
-        string full = new OperatorReports(state).Triage(http,now);
+        string full = new OperatorReports(state).Triage(Open,now);
         string chat = DailyTriage.Notification(full);
         check(full.Length>Notifier.MaxText && chat.Length<=Notifier.MaxText && chat.Contains("Needs you: 162") &&
             chat.Contains("withdrawn: 1") && chat.Contains("stale branches: 1") && chat.Contains("red CI: 4") &&
@@ -120,7 +153,7 @@ internal static class DailyTriageChecks
         File.Delete(ledger);
         check(DailyTriage.RecentRuns(new RunStore(state),now).Contains("builds ok=0"),"missing first-run ledger has no daily activity");
         Directory.CreateDirectory(ledger);
-        string unreadable=new OperatorReports(state).Triage(http,now);
+        string unreadable=new OperatorReports(state).Triage(Open,now);
         check(unreadable.Contains("Last 24h: ledger unreadable") && unreadable.Contains("sample/red RED failure"),
             "a non-file ledger is reported unavailable without suppressing CI");
     }

@@ -26,7 +26,7 @@ internal static class TargetCatalog
     internal static bool EnrollmentIncomplete(string state) =>
         OperatorConsole.Present(Path.Combine(state,"overnight-rollback")) || OperatorConsole.Present(Path.Combine(state,"overnight-roles-pending"));
 
-    internal static IReadOnlyDictionary<string,Target> Load(string state)
+    internal static IReadOnlyDictionary<string,Target> Load(string state, bool allowUnconfigured=false)
     {
         if (EnrollmentIncomplete(state))
             throw new InvalidDataException("Incomplete overnight enrollment. Rerun Enable-Overnight to recover the previous settings.");
@@ -58,6 +58,7 @@ internal static class TargetCatalog
                 throw new InvalidDataException("Invalid targets directory");
             foreach (var file in Directory.EnumerateFiles(directory,"*.json")) Add(Path.GetFileNameWithoutExtension(file),file);
         }
+        else if (allowUnconfigured && !OperatorConsole.Present(Path.Combine(state,"target.json"))) return entries;
         else Add("default",Path.Combine(state,"target.json"));
         if (entries.Count==0) throw new InvalidDataException("Configure at least one target");
         return entries;

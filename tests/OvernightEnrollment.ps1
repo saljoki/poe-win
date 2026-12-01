@@ -60,6 +60,19 @@ try {
     [IO.Directory]::Move((Candidate),$targets)
     [IO.File]::WriteAllBytes((Join-Path $state 'publisher.dpapi'),[byte[]](7,8,9))
     [IO.File]::Move($access,(Join-Path $journal 'target-access.json'))
+    # An actual reader holding its snapshot must exclude installer recovery.
+    $snapshot = [IO.File]::Open((Join-Path $state 'enrollment.lock'),'OpenOrCreate','ReadWrite','None')
+    try {
+        $blocked = $false
+        try { Set-PoeTargets $state $root @('unreached.json') $null ([byte[]](1)) {} }
+        catch [IO.IOException] {
+            if (($_.Exception.GetBaseException().HResult -band 0xffff) -notin @(32,33,11)) { throw }
+            $blocked = $true
+        }
+        if (-not $blocked -or -not [IO.Directory]::Exists($journal) -or
+            [IO.File]::Exists((Join-Path $targets 'old.json'))) { throw 'Enrollment recovery raced a triage snapshot.' }
+    } finally { $snapshot.Dispose() }
+    Write-Output 'PASS a concurrent triage snapshot excludes installer recovery before it changes any active files'
     Restore-PoeOvernightActivation $state
     Restore-PoeOvernightActivation $state
     Confirm-Old
