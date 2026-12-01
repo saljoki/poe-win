@@ -1,6 +1,6 @@
 name: Windows native pilot
 on:
-  push:
+  pull_request:
   workflow_dispatch:
     inputs:
       runner:
@@ -13,8 +13,27 @@ on:
 permissions:
   contents: read
 jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet run --project tests/PoeWin.Tests -c Release
+      - shell: pwsh
+        run: |
+          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
+            $errors = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            if ($errors) { throw ($errors -join [Environment]::NewLine) }
+          }
+          ./tests/TaskOwnership.ps1
   fixture:
-    if: github.event_name != 'workflow_dispatch' || inputs.runner != 'poe-win11-disposable' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: portable
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'windows-2025' }}
     timeout-minutes: 15
     steps:
