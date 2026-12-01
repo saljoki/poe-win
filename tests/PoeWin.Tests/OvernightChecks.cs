@@ -248,7 +248,9 @@ static class OvernightChecks
         repo.CloseSuperseded(entry,old); repo.CloseSuperseded(entry,old);
         Check(gh.Comments.Count==1 && gh.Comments[0].Contains("Superseded by #8") && gh.Closes==2,"superseded PR gets one comment and is closed idempotently");
         gh.OldState="closed"; int calls=gh.Comments.Count+gh.Closes;
-        repo.CloseSuperseded(entry,old);
+        Check(!repo.CloseSuperseded(entry,old),"unmerged closed predecessor is not counted as merged");
+        gh.OldMerged = true;
+        Check(repo.CloseSuperseded(entry,old),"previously merged predecessor is reported to the queue");
         Check(gh.Comments.Count+gh.Closes==calls,"an already closed PR is left alone");
         repo.AddLabel(entry,"poe-too-big"); repo.AddLabel(entry,"poe-hold");
         Check(gh.Labels.SequenceEqual(["poe-too-big","poe-hold"]),"labels go to the published PR");
@@ -258,14 +260,14 @@ static class OvernightChecks
 
     sealed class LifecycleService : HttpMessageHandler
     {
-        public readonly List<string> Comments=[], Labels=[]; public int Closes; public string OldState="open";
+        public readonly List<string> Comments=[], Labels=[]; public int Closes; public string OldState="open"; public bool OldMerged;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken cancel) => Task.FromResult(Send(req,cancel));
         protected override HttpResponseMessage Send(HttpRequestMessage req,CancellationToken cancel)
         {
             string path=req.RequestUri!.AbsolutePath["/repos/sample/demo/".Length..], method=req.Method.Method;
             var body=req.Content==null?default:JsonSerializer.Deserialize<JsonElement>(req.Content.ReadAsStringAsync(cancel).Result);
             object output;
-            if (method=="GET" && path=="pulls/5") output=new { state=OldState,head=new { @ref="poe/old" } };
+            if (method=="GET" && path=="pulls/5") output=new { state=OldState,merged_at=OldMerged ? "2026-11-20T00:00:00Z" : null,head=new { @ref="poe/old" } };
             else if (method=="GET" && path=="issues/5/comments") output=Comments.Select(c=>new { body=c }).ToArray();
             else if (method=="POST" && path=="issues/5/comments") { Comments.Add(body.GetProperty("body").GetString()!); output=new { id=1 }; }
             else if (method=="PATCH" && path=="pulls/5" && body.GetProperty("state").GetString()=="closed") { Closes++; output=new { number=5 }; }

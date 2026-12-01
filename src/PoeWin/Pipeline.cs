@@ -28,7 +28,7 @@ public interface IRepository
     string Feedback(QueueEntry entry);
     void ConsumeRevisionRequest(QueueEntry entry);
     void AddLabel(QueueEntry entry, string label);
-    void CloseSuperseded(QueueEntry entry, Pull old);
+    bool CloseSuperseded(QueueEntry entry, Pull old); // true if the old PR was already merged
 }
 public sealed class StaleReview(string message) : InvalidOperationException(message);
 public sealed record DiffStat(int Files, int Insertions, int Deletions)
@@ -254,7 +254,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
     QueueEntry CloseSuperseded(QueueEntry e)
     {
         if (e.Supersedes is not {} olds || e.Pr == null) return e;
-        foreach (var old in olds) remote.CloseSuperseded(e,old);
+        foreach (var old in olds)
+            if (remote.CloseSuperseded(e,old)) e = Act(e,"superseded-merged",old.Number.ToString(System.Globalization.CultureInfo.InvariantCulture));
         return Act(e,"superseded");
     }
 

@@ -86,6 +86,20 @@ public static class OperatorConsole
                     ctx.Response.ContentType="text/css; charset=utf-8"; await ctx.Response.WriteAsync(Css); return;
                 case "/console.js":
                     ctx.Response.ContentType="text/javascript; charset=utf-8"; await ctx.Response.WriteAsync(Script); return;
+                case "/api/scorecard":
+                    try
+                    {
+                        using var input = OperatorFile.OpenRead(Path.Combine(view, "scorecard.json"), FileShare.Read | FileShare.Delete);
+                        var history = JsonSerializer.Deserialize<Scorecard>(input, Scorecard.Json);
+                        if (history is not { Nights.Length: Scorecard.MaxDays, Totals.Length: Scorecard.MaxDays })
+                            throw new InvalidDataException("Incomplete scorecard");
+                        int days = Scorecard.Days(ctx.Request.Query["days"].ToString());
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.WriteAsync(JsonSerializer.Serialize(history.Window(days), Scorecard.Json));
+                    }
+                    catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+                    { ctx.Response.StatusCode = 503; }
+                    return;
                 case "/overview":
                     using (var snapshot=ReadView(view))
                     {
@@ -203,7 +217,11 @@ public static class OperatorConsole
     <section id="runs"><h2>Recent runs</h2><div class="scroll"><table><thead><tr><th>Run</th><th>Status</th><th>Summary</th><th>Diff</th><th>PR</th></tr></thead><tbody id="runrows"></tbody></table></div></section>
     <dialog id="runlog" aria-labelledby="runname"><form method="dialog"><button autofocus>Close</button></form>
       <h2 id="runname"></h2><h3>Coordinator log</h3><ol id="runevents"></ol></dialog>
-    <section id="scorecard"><h2>Last 14 days</h2><div id="bars" class="bars"></div><p id="totals" class="muted"></p></section>
+    <section id="scorecard"><h2>Last 14 days</h2><dl id="totals" class="metrics"></dl>
+      <h3>Nightly builds</h3><div id="bars" class="bars" aria-hidden="true"></div>
+      <p class="muted"><span class="ok">Passed</span> · <span class="bad">Failed</span></p>
+      <details><summary>Nightly breakdown</summary><div class="scroll"><table><thead><tr><th>Date</th><th>Passed</th><th>Failed</th>
+        <th>Reviews</th><th>PRs opened</th></tr></thead><tbody id="nightrows"></tbody></table></div></details></section>
     <section id="health"><h2>Health details</h2><dl id="healthlist"></dl></section>
     </main><script src="/console.js" defer></script></html>
     """;
@@ -223,6 +241,7 @@ public static class OperatorConsole
     #runlog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;max-width:min(90vw,42rem)}
     #runlog::backdrop{background:rgb(0 0 0 / 65%)}#runlog form{float:right}#runevents li{margin:.5rem 0}
     .bars{display:flex;align-items:flex-end;gap:4px;height:120px;border-bottom:1px solid var(--line)}.bar{flex:1;display:flex;flex-direction:column-reverse;height:100%}
+    dl.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px}.metrics div{padding:8px;background:var(--panel);border-radius:8px}.metrics dd{margin:3px 0;font-size:18px}
     li,.card,td,dd,h3{overflow-wrap:anywhere}.stale{color:var(--coral);font-weight:600}
     @media (max-width:560px){dl{grid-template-columns:1fr}dt{margin-top:6px}}
     .seg-ok{background:var(--teal)}.seg-fail{background:var(--coral)}dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px}dt{color:var(--muted)}
@@ -259,11 +278,15 @@ public static class OperatorConsole
       const d=x.diff&&Number.isFinite(x.diff.insertions)&&Number.isFinite(x.diff.deletions)?('+'+x.diff.insertions+' −'+x.diff.deletions):'';
       tr.append(runButton(x),make('td',x.status+(x.verdict?' · '+x.verdict:''),x.status==='ok'?'ok':x.status==='fail'?'bad':''),make('td',x.summary),make('td',d));
       const td=make('td');td.append(link(x.pr));tr.append(td);return tr;}));}
-    function scorecard(n){const max=Math.max(1,...n.map(x=>x.builds_ok+x.builds_fail));
+    function scorecard(v){const n=v.scorecard||[],t=v.scorecard_totals||{};const max=Math.max(1,...n.map(x=>x.builds_ok+x.builds_fail));
       el('bars').replaceChildren(...n.map(x=>{const b=make('div',null,'bar');b.setAttribute('aria-label',x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed');b.title=x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed, '+x.reviews+' reviews';
         for(const [k,c] of [['builds_ok','seg-ok'],['builds_fail','seg-fail']]){const s=make('div',null,c);s.style.height=(100*x[k]/max)+'%';b.append(s);}return b;}));
-      const ok=n.reduce((a,x)=>a+x.builds_ok,0),fail=n.reduce((a,x)=>a+x.builds_fail,0),rev=n.reduce((a,x)=>a+x.reviews,0),ap=n.reduce((a,x)=>a+x.approvals,0);
-      el('totals').textContent='Builds '+ok+' ok / '+fail+' failed'+(ok+fail?' ('+Math.round(100*ok/(ok+fail))+'% success)':'')+' · reviews '+rev+' ('+ap+' approved)';}
+      const percent=x=>Number.isFinite(x)?new Intl.NumberFormat(undefined,{style:'percent',maximumFractionDigits:1}).format(x):null;
+      const metrics=[['Build success',percent(t.build_success_rate)??(t.build_success_rate===null?'No completed builds':'Unavailable')],['Review approval',percent(t.approve_rate_first_pass)??(t.approve_rate_first_pass===null?'No decisions':'Unavailable')],
+        ['Auto-revisions',t.auto_revisions??'Unavailable'],['PRs merged',t.prs_merged??'Unavailable'],
+        ['Median successful build',Number.isFinite(t.median_build_minutes)?new Intl.NumberFormat(undefined,{maximumFractionDigits:2}).format(t.median_build_minutes)+' min':t.median_build_minutes===null?'No durations':'Unavailable']];
+      el('totals').replaceChildren(...metrics.map(([label,value])=>{const group=make('div');group.append(make('dt',label),make('dd',value));return group;}));
+      el('nightrows').replaceChildren(...[...n].reverse().map(x=>{const tr=make('tr');tr.append(make('th',x.date),...['builds_ok','builds_fail','reviews','prs_opened'].map(k=>make('td',x[k]??'—')));return tr;}));}
     function health(h){const pills=[];const dl=[];
       if(!h){el('strip').replaceChildren(make('span','No health report yet','pill'));el('healthlist').replaceChildren();return;}
       for(const [k,v] of Object.entries(h.net||{}))pills.push(make('span',k,'pill '+(v?'ok':'bad')));
@@ -286,7 +309,7 @@ public static class OperatorConsole
         if(age==null||age>15)el('status').append(make('span',' · stale: the coordinator may not be running','stale'));
         if(v.queueOk===false)el('status').append(make('span',' · queue unreadable','stale'));
         const q=v.queue||[];
-        for(const [f,arg] of [[plans,q.filter(x=>x.state==='awaiting_plan'&&x.plan)],[needs,q],[board,q],[runs,v.runs||[]],[scorecard,v.scorecard||[]],[health,v.health]]){
+        for(const [f,arg] of [[plans,q.filter(x=>x.state==='awaiting_plan'&&x.plan)],[needs,q],[board,q],[runs,v.runs||[]],[scorecard,v],[health,v.health]]){
           try{f(arg);}catch(e){console.error(e);}
         }
       } catch(e){el('status').textContent=e.message;el('cancel').disabled=true;}
