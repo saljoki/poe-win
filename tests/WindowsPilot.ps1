@@ -28,6 +28,12 @@ function Begin-Fixture([int]$Seconds) {
     } 'Supervisor did not write journal'
     $ready = Join-Path $work "$id.ready"
     $pidsText = Wait-For {
+        # A completed run cannot subsequently produce its readiness marker. Report
+        # its coordinator-owned diagnostic while the disposable state still exists.
+        $ended=Get-Content -LiteralPath "$state\ledger.jsonl" -Tail 8 | ForEach-Object {
+            try { $_ | ConvertFrom-Json } catch { }
+        } | Where-Object { $_.id -eq $id }
+        if ($ended -and $ended.status -eq 'fail') { throw "Fixture $id failed before readiness: $($ended.summary)" }
         if ([IO.File]::Exists($ready)) {
             $line = [IO.File]::ReadAllText($ready)
             if ($line -match '^\d+ \d+$') { $line }

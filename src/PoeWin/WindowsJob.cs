@@ -16,7 +16,11 @@ internal sealed class WindowsJob : IDisposable
 
     static void Check(bool ok, string operation)
     {
-        if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), operation);
+        if (!ok)
+        {
+            int code = Marshal.GetLastWin32Error();
+            throw new Win32Exception(code, $"{operation} (Win32 {code})");
+        }
     }
 
     internal static WindowsJob Launch(string password, string app, string workspace, string id, int seconds)
