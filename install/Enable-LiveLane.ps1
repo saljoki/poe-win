@@ -11,6 +11,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot TaskOwnership.ps1)
 . (Join-Path $PSScriptRoot RoleIdentity.ps1)
+. (Join-Path $PSScriptRoot BatchLogon.ps1)
 . (Join-Path $PSScriptRoot OperatorCommon.ps1)
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 $state=Join-Path $root state
@@ -43,6 +44,7 @@ try {
         if ($repository -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9][A-Za-z0-9_-]{0,99}\z') { throw "Invalid full repository name for $name" }
         $selected[$name]=$repository
     }
+    Enable-PoeBatchLogon $state $sid $Live
     Set-OperatorDirectory $dir $sid
     $cfg=@{Sid=$sid.Value;ClaudeExe=$(if($ClaudeExe){$ClaudeExe});GitExe=$(if($GitExe){$GitExe});Repos=$selected}
     $pending="$dir\pending.json"
