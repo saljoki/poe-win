@@ -204,6 +204,31 @@ std::vector<wchar_t> Env(const wstring& work) {
     for (const auto& var:vars) {result.insert(result.end(),var.begin(),var.end());result.push_back(0);}
     result.push_back(0); return result;
 }
+struct UserEnvironment {
+    void* block{};~UserEnvironment(){if(block)DestroyEnvironmentBlock(block);}
+    void Make(HANDLE token){Check(CreateEnvironmentBlock(&block,token,FALSE),"create-os-user-environment");}
+};
+std::vector<wchar_t> StandardEnvironment(const wstring& root,const wstring& temp) {
+    auto original=FixtureText(root,true),windows=KnownDir(GetWindowsDirectoryW),system=KnownDir(GetSystemDirectoryW);
+    auto drive=windows.substr(0,2);auto pos=root.find_last_of(L'\\');auto programs=root.substr(0,pos);
+    wchar_t computer[256]{};DWORD n=256;Check(GetComputerNameW(computer,&n),"known-computer-name");
+    if(original.size()<4||original[1]!=L':'||programs.size()<4||windows.size()<4)throw Failure{"trusted-environment-path",ERROR_INVALID_DATA};
+    // All paths come from the protected fixture, owning profile or machine.
+    // No user/machine-defined runtime hooks, networking settings or tokens.
+    std::vector<wstring> vars{
+      L"ALLUSERSPROFILE="+drive+L"\\ProgramData",L"APPDATA="+original+L"\\AppData\\Roaming",
+      L"CommonProgramFiles="+programs+L"\\Common Files",L"CommonProgramFiles(x86)="+drive+L"\\Program Files (x86)\\Common Files",
+      L"CommonProgramW6432="+programs+L"\\Common Files",L"COMPUTERNAME="+wstring(computer),L"ComSpec="+system+L"\\cmd.exe",
+      L"DOTNET_BUNDLE_EXTRACT_BASE_DIR="+temp,L"HOMEDRIVE="+original.substr(0,2),L"HOMEPATH="+original.substr(2),
+      L"LOCALAPPDATA="+original+L"\\AppData\\Local",L"OS=Windows_NT",L"PATH="+system,L"ProgramData="+drive+L"\\ProgramData",
+      L"ProgramFiles="+programs,L"ProgramFiles(x86)="+drive+L"\\Program Files (x86)",L"ProgramW6432="+programs,
+      L"PUBLIC="+original.substr(0,original.find_last_of(L'\\'))+L"\\Public",
+      L"SystemDrive="+drive,L"SystemRoot="+windows,L"TEMP="+temp,L"TMP="+temp,L"USERDOMAIN="+wstring(computer),
+      L"USERNAME=PoeCngDiag",L"USERPROFILE="+original,L"WINDIR="+windows};
+    std::sort(vars.begin(),vars.end(),[](const auto& a,const auto& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
+    std::vector<wchar_t> out;for(const auto& var:vars){out.insert(out.end(),var.begin(),var.end());out.push_back(0);}
+    out.push_back(0);return out;
+}
 struct JobAttrs {
     Handle job; SECURITY_CAPABILITIES caps{}; DWORD optOut=1; // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
     Bytes buf; LPPROC_THREAD_ATTRIBUTE_LIST list{};
@@ -231,13 +256,13 @@ PSID ReadPackage(const wstring& root) {
     Check(!strncmp(s,"S-1-15-2-",9),"package-sid-format");
     PSID result=nullptr; Check(ConvertStringSidToSidA(s,&result),"parse-package-sid"); return result;
 }
-DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation) {
+DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation,HANDLE originalToken) {
     Handle token; Check(OpenProcessToken(process,TOKEN_QUERY,&token.h),"query-child-token");
     auto in=Info(token.h,TokenIsAppContainer);
     if((*reinterpret_cast<DWORD*>(in.data())!=0)!=(package!=nullptr)) return 0x21000001;
     if(!package)return 0;
     Handle caller; Check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&caller.h),"query-ordinary-broker");
-    auto original=Info(caller.h,TokenUser),issued=Info(token.h,TokenUser);
+    auto original=Info(originalToken?originalToken:caller.h,TokenUser),issued=Info(token.h,TokenUser);
     if(!EqualSid(reinterpret_cast<TOKEN_USER*>(original.data())->User.Sid,reinterpret_cast<TOKEN_USER*>(issued.data())->User.Sid))return 0x21000008;
     auto child=Info(token.h,TokenAppContainerSid),cap=Info(token.h,TokenCapabilities);
     if(!EqualSid(reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(child.data())->TokenAppContainer,package)) return 0x21000002;
@@ -271,18 +296,21 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
     CloseHandle(attrs.job.h); attrs.job.h=nullptr;
     return WaitForSingleObject(proc.h,5000)==WAIT_OBJECT_0 && WaitForSingleObject(child.h,5000)==WAIT_OBJECT_0?0:WAIT_TIMEOUT;
 }
-DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,std::vector<wchar_t>& env,DWORD& pid,DWORD& attestation) {
+DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,void* env,DWORD& pid,DWORD& attestation,bool impersonate=false) {
     JobAttrs job(package,lpac);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
     auto cmd=L"\""+exe+L"\""+(op==L"managed"?L"":L" --"+op);
     STARTUPINFOEXW start{}; start.StartupInfo.cb=sizeof(start); start.StartupInfo.lpDesktop=const_cast<wchar_t*>(desktop); start.lpAttributeList=job.list;
     PROCESS_INFORMATION info{};
     DWORD flags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW|CREATE_SUSPENDED;
-    BOOL created=primary?CreateProcessAsUserW(primary,exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env.data(),work.c_str(),&start.StartupInfo,&info):
-        CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env.data(),work.c_str(),&start.StartupInfo,&info);
-    if(!created)return GetLastError()|0x22000000u;
+    if(impersonate)Check(ImpersonateLoggedOnUser(primary),"impersonate-worker-create");
+    BOOL created=primary?CreateProcessAsUserW(primary,exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env,work.c_str(),&start.StartupInfo,&info):
+        CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env,work.c_str(),&start.StartupInfo,&info);
+    DWORD creationError=GetLastError();
+    if(impersonate)Check(RevertToSelf(),"restore-after-create");
+    if(!created)return creationError|0x22000000u;
     Handle proc,thread; proc.h=info.hProcess; thread.h=info.hThread; pid=info.dwProcessId;
-    DWORD proof=TokenProof(proc.h,package,lpac,attestation);
+    DWORD proof=TokenProof(proc.h,package,lpac,attestation,primary);
     if(proof)return proof;
     if(ResumeThread(thread.h)==static_cast<DWORD>(-1))return GetLastError()|0x23000000u;
     if(op==L"tree")return Tree(proc,job,pid);
@@ -292,22 +320,25 @@ DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstrin
 struct RelayResult { DWORD pid,attestation,result; };
 struct View{RelayResult* p{};~View(){if(p)UnmapViewOfFile(p);}};
 int Relay(const wstring& mode,const wstring& op,const wstring& numeric) {
-    if(!(mode==L"appcontainer"||mode==L"lpac")||!std::any_of(std::begin(operations),std::end(operations),[&](auto name){return op==name;})||
+    if(!(mode==L"appcontainer"||mode==L"lpac"||mode==L"reference"||mode==L"reference-minimal"||mode==L"safe-minimal")||!std::any_of(std::begin(operations),std::end(operations),[&](auto name){return op==name;})||
        numeric.empty()||numeric.size()>20||numeric.find_first_not_of(L"0123456789")!=wstring::npos)return ERROR_INVALID_PARAMETER;
     HANDLE shared=reinterpret_cast<HANDLE>(_wcstoui64(numeric.c_str(),nullptr,10));
     Check(SetHandleInformation(shared,HANDLE_FLAG_INHERIT,0),"disable-relay-map-inheritance");
     View view;view.p=static_cast<RelayResult*>(MapViewOfFile(shared,FILE_MAP_WRITE,0,0,sizeof(RelayResult)));
     Check(view.p!=nullptr,"map-relay-result");
     auto self=PathOfSelf(),root=self.substr(0,self.rfind(L'\\'));wchar_t cwd[1024]{};
-    DWORD n=GetCurrentDirectoryW(1024,cwd);Check(n>0&&n<1024,"relay-workspace");
+    DWORD n=GetCurrentDirectoryW(1024,cwd);Check(n>0&&n<1024&&!_wcsicmp(cwd,root.c_str()),"protected-relay-workspace");
+    auto work=WorkspaceLocator(root)+L"\\AC";
     PSID sid=nullptr;HRESULT hr=DeriveAppContainerSidFromAppContainerName(FixtureText(root,false).c_str(),&sid);
     if(FAILED(hr))return hr;
-    auto env=Env(cwd);
-    try {view.p->result=Probe(nullptr,sid,mode==L"lpac",op,root,cwd,nullptr,env,view.p->pid,view.p->attestation);}
+    auto env=(mode==L"reference-minimal"||mode==L"safe-minimal")?Env(work):StandardEnvironment(root,work);
+    UserEnvironment reference;
+    if(mode==L"reference") {Handle owner;Check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE,&owner.h),"reference-owner-token");reference.Make(owner.h);}
+    try {view.p->result=Probe(nullptr,sid,mode!=L"appcontainer",op,root,work,nullptr,reference.block?reference.block:env.data(),view.p->pid,view.p->attestation);}
     catch(const Failure& e){view.p->result=e.error|0x24000000u;}
     FreeSid(sid);return 0;
 }
-DWORD RunAsWorker(HANDLE token,const wstring& mode,const wstring& op,const wstring& root,const wstring& work,Desktop& desk,std::vector<wchar_t>& env,DWORD& pid,DWORD& attestation) {
+DWORD RunAsWorker(HANDLE token,const wstring& mode,const wstring& op,const wstring& root,const wstring& work,Desktop& desk,void* env,DWORD& pid,DWORD& attestation) {
     // The SYSTEM parent chooses the protected executable and operation. The
     // ordinary broker receives one small, anonymous result mapping. Its own
     // fixed child has handle inheritance disabled.
@@ -327,7 +358,7 @@ DWORD RunAsWorker(HANDLE token,const wstring& mode,const wstring& op,const wstri
     auto exe=root+L"\\probe.exe",cmd=L"\""+exe+L"\" --relay "+mode+L" "+op+L" "+std::to_wstring(reinterpret_cast<ULONG_PTR>(shared.h));
     STARTUPINFOEXW start{};start.StartupInfo.cb=sizeof(start);start.StartupInfo.lpDesktop=desk.name.data();start.lpAttributeList=list;PROCESS_INFORMATION info{};
     if(ok)ok=CreateProcessAsUserW(token,exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,
-        env.data(),work.c_str(),&start.StartupInfo,&info)!=FALSE;
+        env,root.c_str(),&start.StartupInfo,&info)!=FALSE;
     DWORD error=GetLastError();DeleteProcThreadAttributeList(list);
     if(!ok)throw Failure{"start-ordinary-relay",error};
     Handle proc,thread;proc.h=info.hProcess;thread.h=info.hThread;
@@ -480,7 +511,16 @@ int Matrix() {
         Desktop desktop; desktop.Make(logonName,SidText(package.p));
         RegisteredProfile registered(primary.h);registered.Create(root,package.p,report.get());
         work=registered.workspace;
-        auto minimal=Env(work);
+        auto minimal=Env(work),safeCaller=StandardEnvironment(root,root),safeChild=StandardEnvironment(root,work);
+        UserEnvironment reference;reference.Make(primary.h);
+        for(const wchar_t* variant:{L"reference",L"reference-minimal",L"safe-minimal",L"impersonated"}) {
+            DWORD pid=0,attest=0,code=0;
+            try {
+                if(!wcscmp(variant,L"impersonated"))code=Probe(primary.h,package.p,true,L"cng",root,work,desktop.name.c_str(),safeChild.data(),pid,attest,true);
+                else code=RunAsWorker(primary.h,variant,L"cng",root,work,desktop,!wcsncmp(variant,L"reference",9)?reference.block:safeCaller.data(),pid,attest);
+            }catch(const Failure& e){code=e.error|0x24000000u;}
+            fprintf(report.get(),"env-case mode=%ls pid=%lu attest=%lu code=%lu\n",variant,pid,attest,code);fflush(report.get());
+        }
         for(const char* mode:{"ordinary","appcontainer","lpac"}) {
             bool normal=strcmp(mode,"ordinary")==0, lpac=strcmp(mode,"lpac")==0;
             for(auto op:operations) {
@@ -488,8 +528,8 @@ int Matrix() {
                 if(!wcscmp(op,L"workspace")) DeleteFileW((work+L"\\verified.dat").c_str());
                 DWORD pid=0,code=0,attestation=0;
                 try {
-                    if(normal)code=Probe(primary.h,nullptr,false,op,root,work,desktop.name.c_str(),minimal,pid,attestation);
-                    else code=RunAsWorker(primary.h,lpac?L"lpac":L"appcontainer",op,root,work,desktop,minimal,pid,attestation);
+                    if(normal)code=Probe(primary.h,nullptr,false,op,root,work,desktop.name.c_str(),minimal.data(),pid,attestation);
+                    else code=RunAsWorker(primary.h,lpac?L"lpac":L"appcontainer",op,root,work,desktop,safeCaller.data(),pid,attestation);
                 }
                 catch(const Failure& e) {fprintf(report.get(),"probe-failure stage=%s code=%lu\n",e.stage,e.error);code=e.error|0x24000000u;}
                 if(!wcscmp(op,L"workspace") && code==0) {
