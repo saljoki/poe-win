@@ -23,7 +23,7 @@ public sealed class OperatorReports(string state)
     }
 
     public static readonly (string Name, string Url)[] Targets =
-        [("github","https://api.github.com"),("anthropic","https://api.anthropic.com"),("openai","https://chatgpt.com"),("telegram","https://api.telegram.org")];
+        [("github","https://api.github.com"),("anthropic","https://api.anthropic.com"),("openai","https://chatgpt.com"),("telegram","https://api.telegram.org"),("whatsapp","https://api.whatsapp.com")];
 
     // Linux Poe §7.4. Health never takes the build lock and remains available during a pause.
     // network: injectable for tests; power: null where the platform reports none.
@@ -52,6 +52,11 @@ public sealed class OperatorReports(string state)
             failures[name] = ok ? 0 : (previous?.NetFailures?.GetValueOrDefault(name) ?? 0) + 1;
         power ??= OperatingSystem.IsWindows() ? WindowsPower() : null;
         if (issue == null && (Unreadable("claude") || Unreadable("codex"))) issue = "Limit file unreadable";
+        if (File.Exists(Path.Combine(state,"chat.sid")))
+        {
+            var chat = WhatsApp.Status(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!, "whatsapp"));
+            if (issue==null) issue = WhatsApp.Health(chat, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        }
         var report = new HealthReport(DateTimeOffset.UtcNow, paused, issue, new(freeGb), net, failures,
             power == null ? null : new(power.Value.Ac, power.Value.Battery),
             new(Until("claude"), Until("codex")),
@@ -84,12 +89,12 @@ public sealed class OperatorReports(string state)
     }
 
     // Any HTTP response counts as reachable, as on Linux.
-    static Dictionary<string,bool> Probe(HttpMessageHandler? network)
+    Dictionary<string,bool> Probe(HttpMessageHandler? network)
     {
         // No redirects, as Linux curl: the named host's own answer decides.
         using var http = network == null ? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) : new HttpClient(network, false);
         http.Timeout = TimeSpan.FromSeconds(6);
-        var checks = Targets.Select(t => (t.Name, Task: Reachable(http, t.Url))).ToArray();
+        var checks = Targets.Where(t => t.Name switch { "whatsapp" => File.Exists(Path.Combine(state,"chat.sid")), "telegram" => File.Exists(Path.Combine(state,"telegram.dpapi")), _ => true }).Select(t => (t.Name, Task: Reachable(http, t.Url))).ToArray();
         return checks.ToDictionary(c => c.Name, c => c.Task.GetAwaiter().GetResult());
     }
     static async Task<bool> Reachable(HttpClient http, string url)

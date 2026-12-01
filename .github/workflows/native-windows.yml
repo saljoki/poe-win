@@ -23,6 +23,10 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet run --project tests/PoeWin.Tests -c Release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/whatsapp.test.mjs
       - shell: pwsh
         run: |
           Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
@@ -58,3 +62,6 @@ jobs:
       - name: Run native overnight integration with local accounts
         shell: powershell
         run: ./tests/WindowsOvernight.ps1 -Payload ./out -StubPayload ./out-stubs
+      - name: Check chat console and account permissions offline
+        shell: powershell
+        run: ./tests/WindowsWhatsApp.ps1 -Payload ./out -StubPayload ./out-stubs

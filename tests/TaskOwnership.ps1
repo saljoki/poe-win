@@ -28,3 +28,12 @@ try {
     Assert-PoeRoles -Root $tmp -ReviewerId 'reviewer'
     Write-Output 'PASS role separation in either setup order'
 } finally { [IO.Directory]::Delete($tmp,$true) }
+$rootFixture=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+try {
+    [IO.Directory]::CreateDirectory("$rootFixture/state") | Out-Null
+    [IO.File]::WriteAllText("$rootFixture/state/worker.sid",'worker')
+    [IO.File]::WriteAllText("$rootFixture/state/chat.sid",'chat')
+    try { Assert-PoeRoles -Root $rootFixture -ReviewerId 'chat'; throw 'Accepted chat as reviewer' } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
+    try { Assert-PoeRoles -Root $rootFixture -ChatId 'worker'; throw 'Accepted worker as chat' } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
+    Write-Output 'PASS chat role separation in both setup orders'
+} finally { [IO.Directory]::Delete($rootFixture,$true) }
