@@ -1,9 +1,10 @@
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Payload)
+param([Parameter(Mandatory)][string]$Payload,[Parameter(Mandatory)][string]$StubPayload)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 . (Join-Path $PSScriptRoot FixtureProcesses.ps1)
+. (Join-Path $PSScriptRoot WorkerPackageEnrollment.ps1)
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 if ((Test-Path -LiteralPath $root) -or (Get-LocalUser -Name PoeWinWorker -ErrorAction SilentlyContinue)) {
     throw 'This drill requires a clean, disposable Windows machine.'
@@ -62,8 +63,11 @@ function Assert-End($Run,[string]$Status,[string]$Reason) {
         [IO.File]::ReadAllText("$state\dashboard.html").Contains($Run.Id)
     } 'Dashboard or scheduled task did not settle' | Out-Null
 }
+$priorSid=Test-PoeFailedFreshEnrollment $repo
 & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 try {
+    Test-PoeRecoveredEnrollment $state $priorSid
+    Test-PoePackageReplay $state $StubPayload
     & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
     $exe = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version"))) 'PoeWin.exe'
     $run = Begin-Fixture 3

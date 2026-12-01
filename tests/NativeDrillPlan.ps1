@@ -6,8 +6,7 @@ function Get-PoeNativeDrillPlan(
     [pscustomobject]@{Name='task-ownership';Script='TaskOwnership.ps1';Arguments=@{}}
     foreach ($lane in @('Pilot','Overnight','WhatsApp','Live')) {
         if ($Drill -ne 'All' -and $Drill -ne $lane) { continue }
-        $arguments=@{Payload=$Payload}
-        if ($lane -ne 'Pilot') { $arguments.StubPayload=$StubPayload }
+        $arguments=@{Payload=$Payload;StubPayload=$StubPayload}
         [pscustomobject]@{Name=$lane.ToLowerInvariant();Script="Windows$lane.ps1";Arguments=$arguments}
     }
 }
