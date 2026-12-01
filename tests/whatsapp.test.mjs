@@ -50,8 +50,12 @@ class Client {
     this.waiters = new Map()
     this.nextId = 1
     this.proc = spawn(process.execPath, [CHANNEL], {
-      env: { ...process.env, POE_HOME: home, POE_CONF_DIR: conf, POE_LOCK_DIR: path.join(home, 'state'), POE_WA_BASE_URL: `${base}/agent/v1`, ...extraEnv },
+      env: { PATH:process.env.PATH, HOME:home, DOTNET_CLI_HOME:home, DOTNET_NOLOGO:'1', DOTNET_CLI_TELEMETRY_OPTOUT:'1', POE_HOME: home, POE_CONF_DIR: conf, POE_LOCK_DIR: path.join(home, 'state'), POE_WA_BASE_URL: `${base}/agent/v1`, ...extraEnv },
       stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    this.proc.on('exit', () => {
+      for (const waiter of this.waiters.values()) waiter.reject(new Error('Channel exited: ' + this.stderr))
+      this.waiters.clear()
     })
     clients.push(this)
     this.proc.stderr.on('data', (d) => { this.stderr += d })
@@ -59,15 +63,21 @@ class Client {
       const msg = JSON.parse(line)
       if (msg.method === 'notifications/claude/channel') this.channel.push(msg.params)
       else if (msg.id !== undefined && this.waiters.has(msg.id)) {
-        this.waiters.get(msg.id)(msg)
+        this.waiters.get(msg.id).resolve(msg)
         this.waiters.delete(msg.id)
       }
     })
   }
   request(method, params) {
     const id = this.nextId++
-    this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
-    return new Promise((r) => this.waiters.set(id, r))
+    return new Promise((resolve,reject) => {
+      const timer = setTimeout(() => { this.waiters.delete(id); reject(new Error('Timeout waiting for '+method+': '+this.stderr)) }, 20000)
+      this.waiters.set(id, {
+        resolve(value) {clearTimeout(timer);resolve(value)},
+        reject(error) {clearTimeout(timer);reject(error)}
+      })
+      this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params })+'\n')
+    })
   }
   async init() {
     const r = await this.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } })
@@ -77,7 +87,7 @@ class Client {
   send(args) { return this.request('tools/call', { name: 'send', arguments: args }) }
   state() { try { return JSON.parse(fs.readFileSync(path.join(this.home, 'state/whatsapp.json'), 'utf8')) } catch { return {} } }
   async stop() {
-    if (this.proc.exitCode !== null) return
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null) return
     const done = new Promise((r) => this.proc.once('exit', r))
     this.proc.kill('SIGTERM')
     await done
