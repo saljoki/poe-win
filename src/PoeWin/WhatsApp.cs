@@ -38,7 +38,7 @@ internal static class WhatsApp
     {
         try
         {
-            using var f = OperatorFile.OpenRead(Path.Combine(dir,"status.json"));
+            using var f = OperatorFile.OpenRead(Path.Combine(dir,"status.json"),FileShare.ReadWrite);
             if (f.Length is 0 or > 512) return null;
             byte[] bytes = new byte[(int)f.Length];
             f.ReadExactly(bytes);

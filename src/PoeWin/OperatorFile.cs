@@ -18,16 +18,16 @@ internal static class OperatorFile
             Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
     }
 
-    internal static FileStream OpenRead(string path)
+    internal static FileStream OpenRead(string path, FileShare share = FileShare.Read)
     {
         if (!OperatingSystem.IsWindows())
         {
             if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) throw new IOException("Linked file");
-            return File.OpenRead(path);
+            return new FileStream(path,FileMode.Open,FileAccess.Read,share);
         }
         // Read only the regular file addressed under the protected parent directory.
         // Request the reparse point itself and validate the very same OS handle.
-        var handle=CreateFileW(path,0x80000000,3,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
+        var handle=CreateFileW(path,0x80000000,(uint)share,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
         if (handle.IsInvalid || GetFileType(handle)!=1 || !GetFileInformationByHandle(handle,out var info) ||
             (info.Attributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Directory))!=0 || info.Links!=1)
         {
