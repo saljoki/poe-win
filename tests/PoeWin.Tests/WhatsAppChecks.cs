@@ -19,9 +19,20 @@ internal static class WhatsAppChecks
     }
     internal static void Run(Action<bool,string> check)
     {
-        check(WhatsApp.ScheduledExit(0)==1067,"a clean end of a scheduled chat asks Task Scheduler to restart it");
-        check(WhatsApp.ScheduledExit(17)==17 && unchecked((uint)WhatsApp.ScheduledExit(0xc0000142))==0xc0000142,
-            "a failed chat preserves the original process exit code for scheduler diagnostics");
+        int starts=0,stops=0;
+        var elapsed=TimeSpan.Zero;
+        var waits=new List<TimeSpan>();
+        int outcome=WhatsApp.Supervise(()=>{
+            starts++;
+            if(starts==4) elapsed+=TimeSpan.FromMinutes(11);
+            return starts==9?0xc0000142u:0u;
+        },()=>elapsed,t=>{elapsed+=t;waits.Add(t);},()=>stops++);
+        check(starts==9 && stops==1 && waits.Count==8 && waits.All(t=>t==TimeSpan.FromSeconds(30)) &&
+            unchecked((uint)outcome)==0xc0000142u,"chat retries clean exits, resets its budget after a healthy session, and retains the final error code");
+        starts=0;elapsed=TimeSpan.Zero;
+        outcome=WhatsApp.Supervise(()=>{starts++;return 0;},()=>elapsed,t=>elapsed+=t,()=>{});
+        check(starts==6 && outcome==1067 && WhatsApp.Health(new(null,null,"restart limit"),1000)=="WhatsApp chat restart limit reached",
+            "chat stops after five restarts in ten minutes and reports its exhausted budget");
         foreach (var (status,body,expected) in new[]{(429,"{}",2),(503,"{\"error\":{\"code\":131016}}",2),
             (500,"{}",1),(503,"{\"error\":{\"code\":999}}",1),(403,"{}",1)})
         {

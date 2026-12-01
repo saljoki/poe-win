@@ -7,7 +7,7 @@ if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
         throw new Exception("Missing chat console or channel");
     try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); throw new Exception("Chat read worker credential"); }
     catch (UnauthorizedAccessException) { }
-    // The installed chat task owns retries. End the first trusted stub cleanly
+    // The foreground supervisor owns retries. End the first trusted stub cleanly
     // and keep its replacement alive so a second start proves real supervision.
     bool first;
     using (var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.Read))

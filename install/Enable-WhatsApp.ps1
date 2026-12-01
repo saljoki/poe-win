@@ -67,7 +67,7 @@ try {
     # console in the scheduled logon session; it has no repository tools.
     [IO.File]::WriteAllText("$dir\claude.path",$ClaudeExe,$enc)
     $action=New-ScheduledTaskAction -Execute "$dir\PoeWin.exe" -Argument whatsapp-chat -WorkingDirectory $dir
-    $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 2)
+    $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
     Register-ScheduledTask -TaskName PoeWin-WhatsApp -Action $action -User $Chat.UserName -Password $Chat.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -Description $tag -Force | Out-Null
     Start-ScheduledTask -TaskName PoeWin-WhatsApp
 } finally {

@@ -11,11 +11,37 @@ internal sealed record ChatStatus(string? creator, long? last_poll_at, string? l
 
 internal static class WhatsApp
 {
-    // The scheduled lane should stay online until the operator stops its task.
-    // A CLI that returned on its own needs Task Scheduler's bounded restart
-    // even if it considered that individual conversation successful.
-    internal static int ScheduledExit(uint childCode) =>
-        childCode == 0 ? 1067 /* ERROR_PROCESS_ABORTED */ : unchecked((int)childCode);
+    // Task Scheduler can record a nonzero action result without relaunching
+    // it. The foreground supervisor therefore owns the child restart budget.
+    internal static int Supervise(Func<uint> launch, Func<TimeSpan> elapsed, Action<TimeSpan> wait, Action exhausted)
+    {
+        var restarts=new Queue<TimeSpan>();
+        while(true)
+        {
+            uint result;
+            try { result=launch(); }
+            catch(System.ComponentModel.Win32Exception e) {result=unchecked((uint)e.NativeErrorCode);}
+            var now=elapsed();
+            while(restarts.Count>0 && now-restarts.Peek()>=TimeSpan.FromMinutes(10)) restarts.Dequeue();
+            if(restarts.Count==5)
+            {
+                exhausted();
+                return result==0 ? 1067 : unchecked((int)result);
+            }
+            wait(TimeSpan.FromSeconds(30));
+            restarts.Enqueue(elapsed());
+        }
+    }
+
+    internal static void ReportExhaustion(string dir)
+    {
+        var prior=Status(dir);
+        var status=new ChatStatus(prior?.creator,prior?.last_poll_at,"restart limit");
+        using var file=new FileStream(Path.Combine(dir,"status.json"),FileMode.Open,FileAccess.Write,FileShare.ReadWrite);
+        file.SetLength(0);
+        JsonSerializer.Serialize(file,status);
+        file.Flush(true);
+    }
 
     public static int Lease(string directory)
     {
@@ -56,6 +82,7 @@ internal static class WhatsApp
 
     internal static string? Health(ChatStatus? status, long now) => status?.last_error switch
     {
+        "restart limit" => "WhatsApp chat restart limit reached",
         "key rejected" => "WhatsApp key rejected",
         "poll conflict (409)" => "WhatsApp poll conflict",
         _ when status?.last_poll_at is not long seen || seen < now-300 || seen > now+120 => "WhatsApp poll stale",

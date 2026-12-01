@@ -16,9 +16,8 @@ try {
     Get-ChildItem -LiteralPath $StubPayload -File|Copy-Item -Destination $stub
     $fixture=Join-Path $stub PoeWin.Tests.exe
     & "$repo\install\Enable-WhatsApp.ps1" -Chat ([PSCredential]::new("$env:COMPUTERNAME\PoeWinChat",$password)) -NodeExe $fixture -ClaudeExe $fixture -AgentKey (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
-    $settings=(Get-ScheduledTask -TaskName PoeWin-WhatsApp).Settings
-    if ($settings.RestartCount -ne 5 -or [Xml.XmlConvert]::ToTimeSpan($settings.RestartInterval) -ne [TimeSpan]::FromMinutes(2)) {
-        throw 'Unexpected scheduled chat retry limit or interval.'
+    if ((Get-ScheduledTask -TaskName PoeWin-WhatsApp).Settings.RestartCount -gt 0) {
+        throw 'Task Scheduler must not multiply the chat supervisor restart budget.'
     }
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do {
@@ -28,13 +27,13 @@ try {
             try {$observed=$reader.ReadToEnd()} finally {$reader.Dispose()}
         } finally {$stream.Dispose()}
         if ($observed -ceq 'offline second chat is running') {break}
-        if ($clock.Elapsed.TotalMinutes -gt 4) {
+        if ($clock.Elapsed.TotalMinutes -gt 2) {
             $info=Get-ScheduledTaskInfo -TaskName PoeWin-WhatsApp
-            throw ('Chat did not restart after a clean exit. Last task result 0x{0:X8}.' -f $info.LastTaskResult)
+            throw ('Chat did not restart after a clean exit. Supervisor task result 0x{0:X8}.' -f $info.LastTaskResult)
         }
         Start-Sleep -Milliseconds 300
     } while ($true)
-    Write-Output 'PASS chat account console, protected state, status write and scheduled retry after clean exit'
+    Write-Output 'PASS chat account console, protected state, status write and a supervised replacement after clean exit'
 } finally {
     Stop-ScheduledTask PoeWin-WhatsApp -ErrorAction SilentlyContinue
     $stopping=[Diagnostics.Stopwatch]::StartNew()
