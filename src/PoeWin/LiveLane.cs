@@ -73,7 +73,8 @@ internal static class LiveLane
                                 "remote-control --spawn worktree --capacity 3 --name poe-" + name, terminal), terminal); }
                             catch { terminal.Dispose(); throw; }
                         }
-                        catch (Exception e) when (e is Win32Exception or IOException or UnauthorizedAccessException) { retry.Exited(now, 1); }
+                        catch (Win32Exception e) { retry.Exited(now, e.NativeErrorCode); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { retry.Exited(now, e.HResult); }
                         changed = true;
                     }
                 }
