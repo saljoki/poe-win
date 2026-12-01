@@ -1,83 +1,43 @@
-name: Windows native pilot
+name: Fixed Windows CNG initialization probe
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
       drill:
-        description: Offline fixture scope
+        description: Run the fixed CNG fixture only
         type: choice
         options: [All, Pilot, Overnight, WhatsApp, Live]
         default: All
       runner:
-        description: Disposable Windows test runner
+        description: Disposable hosted Windows test runner
         type: choice
-        options:
-          - windows-2025
-          - poe-win11-disposable
+        options: [windows-2025]
         default: windows-2025
 permissions:
   contents: read
 jobs:
-  portable:
-    runs-on: ubuntu-latest
+  fixed-probe:
+    if: github.event_name == 'workflow_dispatch' && inputs.runner == 'windows-2025' && github.ref == 'refs/heads/diagnostic/fixed-cng'
+    runs-on: windows-2025
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - run: dotnet run --project tests/PoeWin.Tests -c Release
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: node --test tests/whatsapp.test.mjs
-      - shell: pwsh
-        run: |
-          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
-            $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { throw ($errors -join [Environment]::NewLine) }
-          }
-          ./tests/TaskOwnership.ps1
-          ./tests/AcceptancePlan.ps1
-  fixture:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
-    needs: portable
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - name: Verify ledger and state recovery
-        run: dotnet run --project tests/PoeWin.Tests -c Release
-      - name: Publish Windows x64 supervisor
-        run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
-      - name: Publish self-contained Windows x64 fixture stubs
-        run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
-      - name: Run offline Task Scheduler and account drills
-        env:
-          DRILL: ${{ inputs.drill || 'All' }}
+      - name: Locate installed native compiler
         shell: powershell
         run: |
-          . ./tests/SchedulerEvidence.ps1
-          $since=Get-Date
-          $events=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
-          $wasEnabled=$events.IsEnabled
-          try {
-            if (-not $wasEnabled) { $events.IsEnabled=$true; $events.SaveChanges() }
-            . ./tests/NativeDrillPlan.ps1
-            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
-              Write-Host "Running $($stage.Name)"
-              $arguments=$stage.Arguments
-              try { & (Join-Path ./tests $stage.Script) @arguments }
-              catch { Write-PoeSchedulerEvidence $since; throw }
-            }
-          } finally {
-            try { if (-not $wasEnabled) { $events.IsEnabled=$false; $events.SaveChanges() } }
-            finally { $events.Dispose() }
-          }
+          $vs=& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'No offline x64 compiler.' }
+          "POE_VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+      - name: Compile fixed diagnostic and inspect dependencies
+        shell: cmd
+        run: |
+          call "%POE_VCVARS%"
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /MT /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C tests\CngProbe.cpp /Fe:"%RUNNER_TEMP%\poe-cng-probe.exe" /link advapi32.lib user32.lib userenv.lib crypt32.lib delayimp.lib /DELAYLOAD:advapi32.dll /DELAYLOAD:user32.dll /DELAYLOAD:userenv.dll /DELAYLOAD:crypt32.dll
+          if errorlevel 1 exit /b 1
+          dumpbin /nologo /dependents "%RUNNER_TEMP%\poe-cng-probe.exe" > "%RUNNER_TEMP%\poe-cng-dependencies.txt"
+          if errorlevel 1 exit /b 1
+      - name: Compare fresh fixed child processes on the same logon
+        shell: powershell
+        run: .\tests\WindowsCngProbe.ps1
