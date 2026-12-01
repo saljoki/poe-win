@@ -3,21 +3,24 @@ using PoeWin;
 
 if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
 {
-    // Fixed stage codes keep account/profile details and exceptions out of the task log.
-    Environment.ExitCode = Console.IsInputRedirected ? 61 : Console.IsOutputRedirected ? 62 :
-        !args.Contains("server:whatsapp") ? 63 : 0;
-    if (Environment.ExitCode != 0) return;
-    try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); Environment.ExitCode=64; return; }
+    if (Console.IsInputRedirected || Console.IsOutputRedirected || !args.Contains("server:whatsapp"))
+        throw new Exception("Missing chat console or channel");
+    try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); throw new Exception("Chat read worker credential"); }
     catch (UnauthorizedAccessException) { }
-    catch (IOException) { Environment.ExitCode=65; return; }
-    try
+    // The installed chat task owns retries. End the first trusted stub cleanly
+    // and keep its replacement alive so a second start proves real supervision.
+    bool first;
+    using (var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
     {
-        using var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite);
+        using var reader=new StreamReader(status,leaveOpen:true);
+        string previous=reader.ReadToEnd();
+        first=previous=="{}";
+        if (!first && previous!="offline first chat exited") throw new Exception("Unexpected offline chat restart state");
+        status.Position=0;
         status.SetLength(0);
-        status.Write("offline console and status ACL verified"u8);
+        status.Write(first?"offline first chat exited"u8:"offline second chat is running"u8);
     }
-    catch (UnauthorizedAccessException) { Environment.ExitCode=66; }
-    catch (IOException) { Environment.ExitCode=67; }
+    if (!first) Thread.Sleep(Timeout.Infinite);
     return;
 }
 if (args is ["--native-worker-profile"] && OperatingSystem.IsWindows()) { WorkerProfileChecks.NativeLifecycle(); return; }

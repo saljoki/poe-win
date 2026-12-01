@@ -44,7 +44,7 @@ static class Program
                 string flags = $"--strict-mcp-config --mcp-config \"{Path.Combine(dir,"mcp.json")}\" --setting-sources \"\" --disable-slash-commands --tools mcp__whatsapp__send --allowedTools mcp__whatsapp__send --dangerously-load-development-channels server:whatsapp";
                 using var chat = WindowsJob.StartConsole(cli,dir,flags);
                 chat.Exited(-1);
-                return checked((int)chat.ExitCode());
+                return WhatsApp.ScheduledExit(chat.ExitCode());
             }
             if (args is ["whatsapp-key"])
             {

@@ -19,6 +19,9 @@ internal static class WhatsAppChecks
     }
     internal static void Run(Action<bool,string> check)
     {
+        check(WhatsApp.ScheduledExit(0)==1067,"a clean end of a scheduled chat asks Task Scheduler to restart it");
+        check(WhatsApp.ScheduledExit(17)==17 && unchecked((uint)WhatsApp.ScheduledExit(0xc0000142))==0xc0000142,
+            "a failed chat preserves the original process exit code for scheduler diagnostics");
         foreach (var (status,body,expected) in new[]{(429,"{}",2),(503,"{\"error\":{\"code\":131016}}",2),
             (500,"{}",1),(503,"{\"error\":{\"code\":999}}",1),(403,"{}",1)})
         {
