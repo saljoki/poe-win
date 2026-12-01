@@ -231,15 +231,28 @@ PSID ReadPackage(const wstring& root) {
     Check(!strncmp(s,"S-1-15-2-",9),"package-sid-format");
     PSID result=nullptr; Check(ConvertStringSidToSidA(s,&result),"parse-package-sid"); return result;
 }
-DWORD TokenProof(HANDLE process,PSID package,bool lpac) {
+DWORD TokenProof(HANDLE process,PSID package,bool lpac,DWORD& attestation) {
     Handle token; Check(OpenProcessToken(process,TOKEN_QUERY,&token.h),"query-child-token");
     auto in=Info(token.h,TokenIsAppContainer);
     if((*reinterpret_cast<DWORD*>(in.data())!=0)!=(package!=nullptr)) return 0x21000001;
     if(!package)return 0;
-    auto child=Info(token.h,TokenAppContainerSid),cap=Info(token.h,TokenCapabilities),mode=Info(token.h,TokenIsLessPrivilegedAppContainer);
+    Handle caller; Check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&caller.h),"query-ordinary-broker");
+    auto original=Info(caller.h,TokenUser),issued=Info(token.h,TokenUser);
+    if(!EqualSid(reinterpret_cast<TOKEN_USER*>(original.data())->User.Sid,reinterpret_cast<TOKEN_USER*>(issued.data())->User.Sid))return 0x21000008;
+    auto child=Info(token.h,TokenAppContainerSid),cap=Info(token.h,TokenCapabilities);
     if(!EqualSid(reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(child.data())->TokenAppContainer,package)) return 0x21000002;
     if(reinterpret_cast<TOKEN_GROUPS*>(cap.data())->GroupCount!=0) return 0x21000003;
-    if((*reinterpret_cast<DWORD*>(mode.data())!=0)!=lpac) return 0x21000004;
+    DWORD low=0,returned=0;
+    if(GetTokenInformation(token.h,TokenIsLessPrivilegedAppContainer,&low,sizeof(low),&returned)){
+        if(returned!=sizeof(low)||(low!=0)!=lpac)return 0x21000004;
+        attestation=1;
+    }else{
+        DWORD err=GetLastError();
+        if(err!=ERROR_INVALID_PARAMETER)return err|0x24000000u;
+        // Diagnostic only. Windows can omit this token info class. Require the
+        // independent AAP file access difference between the two real tokens.
+        attestation=2;
+    }
     return 0;
 }
 DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
@@ -258,21 +271,69 @@ DWORD Tree(Handle& proc,JobAttrs& attrs,DWORD original) {
     CloseHandle(attrs.job.h); attrs.job.h=nullptr;
     return WaitForSingleObject(proc.h,5000)==WAIT_OBJECT_0 && WaitForSingleObject(child.h,5000)==WAIT_OBJECT_0?0:WAIT_TIMEOUT;
 }
-DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,Desktop& desk,std::vector<wchar_t>& env,DWORD& pid) {
+DWORD Probe(HANDLE primary,PSID package,bool lpac,const wstring& op,const wstring& root,const wstring& work,const wchar_t* desktop,std::vector<wchar_t>& env,DWORD& pid,DWORD& attestation) {
     JobAttrs job(package,lpac);
     auto exe=root+(op==L"managed"?L"\\CngManagedProbe.exe":L"\\probe.exe");
     auto cmd=L"\""+exe+L"\""+(op==L"managed"?L"":L" --"+op);
-    STARTUPINFOEXW start{}; start.StartupInfo.cb=sizeof(start); start.StartupInfo.lpDesktop=desk.name.data(); start.lpAttributeList=job.list;
+    STARTUPINFOEXW start{}; start.StartupInfo.cb=sizeof(start); start.StartupInfo.lpDesktop=const_cast<wchar_t*>(desktop); start.lpAttributeList=job.list;
     PROCESS_INFORMATION info{};
-    if(!CreateProcessAsUserW(primary,exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,
-          EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW|CREATE_SUSPENDED,env.data(),work.c_str(),&start.StartupInfo,&info)) return GetLastError()|0x22000000u;
+    DWORD flags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW|CREATE_SUSPENDED;
+    BOOL created=primary?CreateProcessAsUserW(primary,exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env.data(),work.c_str(),&start.StartupInfo,&info):
+        CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,flags,env.data(),work.c_str(),&start.StartupInfo,&info);
+    if(!created)return GetLastError()|0x22000000u;
     Handle proc,thread; proc.h=info.hProcess; thread.h=info.hThread; pid=info.dwProcessId;
-    DWORD proof=TokenProof(proc.h,package,lpac);
+    DWORD proof=TokenProof(proc.h,package,lpac,attestation);
     if(proof)return proof;
     if(ResumeThread(thread.h)==static_cast<DWORD>(-1))return GetLastError()|0x23000000u;
     if(op==L"tree")return Tree(proc,job,pid);
     if(WaitForSingleObject(proc.h,25000)!=WAIT_OBJECT_0)return WAIT_TIMEOUT;
     DWORD code=0; Check(GetExitCodeProcess(proc.h,&code),"probe-exit");return code;
+}
+struct RelayResult { DWORD pid,attestation,result; };
+struct View{RelayResult* p{};~View(){if(p)UnmapViewOfFile(p);}};
+int Relay(const wstring& mode,const wstring& op,const wstring& numeric) {
+    if(!(mode==L"appcontainer"||mode==L"lpac")||!std::any_of(std::begin(operations),std::end(operations),[&](auto name){return op==name;})||
+       numeric.empty()||numeric.size()>20||numeric.find_first_not_of(L"0123456789")!=wstring::npos)return ERROR_INVALID_PARAMETER;
+    HANDLE shared=reinterpret_cast<HANDLE>(_wcstoui64(numeric.c_str(),nullptr,10));
+    Check(SetHandleInformation(shared,HANDLE_FLAG_INHERIT,0),"disable-relay-map-inheritance");
+    View view;view.p=static_cast<RelayResult*>(MapViewOfFile(shared,FILE_MAP_WRITE,0,0,sizeof(RelayResult)));
+    Check(view.p!=nullptr,"map-relay-result");
+    auto self=PathOfSelf(),root=self.substr(0,self.rfind(L'\\'));wchar_t cwd[1024]{};
+    DWORD n=GetCurrentDirectoryW(1024,cwd);Check(n>0&&n<1024,"relay-workspace");
+    PSID sid=nullptr;HRESULT hr=DeriveAppContainerSidFromAppContainerName(FixtureText(root,false).c_str(),&sid);
+    if(FAILED(hr))return hr;
+    auto env=Env(cwd);
+    try {view.p->result=Probe(nullptr,sid,mode==L"lpac",op,root,cwd,nullptr,env,view.p->pid,view.p->attestation);}
+    catch(const Failure& e){view.p->result=e.error|0x24000000u;}
+    FreeSid(sid);return 0;
+}
+DWORD RunAsWorker(HANDLE token,const wstring& mode,const wstring& op,const wstring& root,const wstring& work,Desktop& desk,std::vector<wchar_t>& env,DWORD& pid,DWORD& attestation) {
+    // The SYSTEM parent chooses the protected executable and operation. The
+    // ordinary broker receives one small, anonymous result mapping. Its own
+    // fixed child has handle inheritance disabled.
+    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};Handle shared;
+    shared.h=CreateFileMappingW(INVALID_HANDLE_VALUE,&sa,PAGE_READWRITE,0,sizeof(RelayResult),nullptr);
+    Check(shared.h!=nullptr,"create-relay-map");View view;
+    view.p=static_cast<RelayResult*>(MapViewOfFile(shared.h,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(RelayResult)));
+    Check(view.p!=nullptr,"read-relay-result");view.p->result=0x28000001;
+    Handle job;job.h=CreateJobObjectW(nullptr,nullptr);Check(job.h!=nullptr,"create-relay-job");
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    Check(SetInformationJobObject(job.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits)),"bound-relay-tree");
+    SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,2,0,&size);Bytes buffer(size);
+    auto list=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+    Check(InitializeProcThreadAttributeList(list,2,0,&size),"init-relay-attrs");
+    bool ok=UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job.h,sizeof(job.h),nullptr,nullptr)&&
+        UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,&shared.h,sizeof(shared.h),nullptr,nullptr);
+    auto exe=root+L"\\probe.exe",cmd=L"\""+exe+L"\" --relay "+mode+L" "+op+L" "+std::to_wstring(reinterpret_cast<ULONG_PTR>(shared.h));
+    STARTUPINFOEXW start{};start.StartupInfo.cb=sizeof(start);start.StartupInfo.lpDesktop=desk.name.data();start.lpAttributeList=list;PROCESS_INFORMATION info{};
+    if(ok)ok=CreateProcessAsUserW(token,exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,
+        env.data(),work.c_str(),&start.StartupInfo,&info)!=FALSE;
+    DWORD error=GetLastError();DeleteProcThreadAttributeList(list);
+    if(!ok)throw Failure{"start-ordinary-relay",error};
+    Handle proc,thread;proc.h=info.hProcess;thread.h=info.hThread;
+    if(WaitForSingleObject(proc.h,35000)!=WAIT_OBJECT_0)return WAIT_TIMEOUT;
+    DWORD code=0;Check(GetExitCodeProcess(proc.h,&code),"ordinary-relay-result");
+    pid=view.p->pid;attestation=view.p->attestation;return code?code:view.p->result;
 }
 wstring DirectoryName(const wstring& path) {
     Handle h;h.h=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -425,15 +486,18 @@ int Matrix() {
             for(auto op:operations) {
                 if(normal && wcscmp(op,L"workerfile") && wcscmp(op,L"broad-low") && wcscmp(op,L"packages-low") && wcscmp(op,L"common-temp") && wcscmp(op,L"user-registry")) continue;
                 if(!wcscmp(op,L"workspace")) DeleteFileW((work+L"\\verified.dat").c_str());
-                DWORD pid=0,code=0;
-                try { code=Probe(primary.h,normal?nullptr:package.p,lpac,op,root,work,desktop,minimal,pid); }
+                DWORD pid=0,code=0,attestation=0;
+                try {
+                    if(normal)code=Probe(primary.h,nullptr,false,op,root,work,desktop.name.c_str(),minimal,pid,attestation);
+                    else code=RunAsWorker(primary.h,lpac?L"lpac":L"appcontainer",op,root,work,desktop,minimal,pid,attestation);
+                }
                 catch(const Failure& e) {fprintf(report.get(),"probe-failure stage=%s code=%lu\n",e.stage,e.error);code=e.error|0x24000000u;}
                 if(!wcscmp(op,L"workspace") && code==0) {
                     Handle f; f.h=CreateFileW((work+L"\\verified.dat").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
                     char value[8]{};DWORD n=0;
                     if(f.h==INVALID_HANDLE_VALUE || !ReadFile(f.h,value,8,&n,nullptr) || n!=8 || memcmp(value,"verified",8))code=0x21000007;
                 }
-                fprintf(report.get(),"row token=%s op=%ls pid=%lu code=%lu\n",mode,op,pid,code);fflush(report.get());
+                fprintf(report.get(),"row token=%s op=%ls pid=%lu attest=%lu code=%lu\n",mode,op,pid,attestation,code);fflush(report.get());
             }
         }
         return 0;
@@ -443,6 +507,7 @@ int Matrix() {
 }
 }
 int wmain(int argc,wchar_t** argv) {
+    if(argc==5 && !wcscmp(argv[1],L"--relay")){try{return Relay(argv[2],argv[3],argv[4]);}catch(const Failure& e){return e.error|0x24000000u;}}
     if(argc==2 && wcsncmp(argv[1],L"--",2)==0 && wcscmp(argv[1],L"--matrix")) {try {return Child(argv[1]);} catch (...) {return 0x25000000;} }
     if(argc==2 && !wcscmp(argv[1],L"--matrix")) { try { return Matrix(); } catch (...) {return 2;} }
     return 3;
