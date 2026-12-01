@@ -10,6 +10,17 @@ using Microsoft.Win32.SafeHandles;
 
 namespace PoeWin;
 
+internal static class WorkerPassword
+{
+    // Decode the pipe independently of the console's OEM code page. Windows
+    // PowerShell hosts may default to an encoding with a UTF-8 preamble.
+    internal static string Read(Stream input)
+    {
+        using var reader=new StreamReader(input,new UTF8Encoding(false,true),detectEncodingFromByteOrderMarks:true,leaveOpen:true);
+        return reader.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
+    }
+}
+
 internal sealed record WorkerRegistration(string WorkerSid, Guid Installation, string PackageName,
     string PackageSid, string? DirectoryId, string Phase)
 {
@@ -75,7 +86,11 @@ internal sealed class WorkerProfile : IDisposable
         return new WorkerProfile(copy,expectedWorker);
     }
 
-    static Win32Exception Error(string operation) => new(Marshal.GetLastWin32Error(),operation);
+    static Win32Exception Error(string operation)
+    {
+        int code=Marshal.GetLastWin32Error();
+        return new Win32Exception(code,$"{operation} (Win32 {code})");
+    }
     static string Receipt(string state) => Path.Combine(state,"worker-package.json");
     static void Save(string state, WorkerRegistration record) => RunStore.Atomic(Receipt(state), JsonSerializer.Serialize(record));
 
@@ -212,8 +227,9 @@ internal sealed class WorkerProfile : IDisposable
             if (original.Id!=r.DirectoryId) throw new IOException("Worker package directory identity changed");
             original.Rename(archive);
         }
-        // The storage tree has already been secured under the private state
-        // directory. Unregister only the per-user mapping under that identity.
+        // This moves the tree without rewriting descendant ACLs. Existing
+        // descendant permissions remain until their owning identity is retired.
+        // Unregister only the verified per-user mapping under its owner.
         using var saved=WorkerDirectory.Open(archive);
         if (saved.Id!=r.DirectoryId || WorkerDirectory.Exists(source)) throw new IOException("Ambiguous worker package archive");
         int hr=WindowsIdentity.RunImpersonated(token,() => DeleteAppContainerProfile(r.PackageName));
@@ -227,7 +243,7 @@ internal sealed class WorkerProfile : IDisposable
     {
         if (operation is not ("provision" or "retire")) throw new ArgumentException("Unknown worker package operation");
         string expected=File.ReadAllText(Path.Combine(state,"worker.sid"));
-        string password=Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
+        string password=WorkerPassword.Read(Console.OpenStandardInput());
         using var owner=Logon(password,expected,initialize:operation=="provision");
         if (operation=="provision") Console.WriteLine(owner.Provision(state).PackageSid);
         else owner.Retire(state);

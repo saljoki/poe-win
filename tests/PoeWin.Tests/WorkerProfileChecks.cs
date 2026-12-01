@@ -7,7 +7,7 @@ internal static class WorkerProfileChecks
     {
         string installed=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin","state");
         string sid=File.ReadAllText(Path.Combine(installed,"worker.sid"));
-        string secret=Console.ReadLine() ?? throw new InvalidDataException("Missing disposable worker credential");
+        string secret=WorkerPassword.Read(Console.OpenStandardInput());
         // A second, unique receipt creates a distinct package for this test.
         // Do not modify the pilot's registered package or active receipt.
         string state=Directory.CreateDirectory(Path.Combine(installed,"profile-drill-"+Guid.NewGuid().ToString("N"))).FullName;
@@ -42,6 +42,13 @@ internal static class WorkerProfileChecks
 
     internal static void Run(string directory,Action<bool,string> check)
     {
+        const string testValue="synthetic+fixture/1";
+        var ascii=System.Text.Encoding.ASCII.GetBytes(testValue+"\r\n");
+        byte[] preamble=[0xef,0xbb,0xbf];
+        using(var plain=new MemoryStream(ascii))
+        using(var bom=new MemoryStream([..preamble,..ascii]))
+            check(WorkerPassword.Read(plain)==testValue && WorkerPassword.Read(bom)==testValue,
+                "worker credential input preserves generated ASCII with or without a PowerShell UTF-8 preamble");
         const string sid="S-1-5-21-111-222-333-1001";
         var installation=Guid.NewGuid();
         var name=WorkerRegistration.NameFor(sid,installation);

@@ -35,6 +35,7 @@ function Test-PoePackageReplay([string]$State,[string]$StubPayload) {
     $program=Join-Path (Resolve-Path -LiteralPath $StubPayload).ProviderPath 'PoeWin.Tests.exe'
     $clear=[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes("$State\worker.dpapi"),$null,'LocalMachine')
     try {
+        $OutputEncoding=[Text.Encoding]::ASCII
         [Text.Encoding]::UTF8.GetString($clear) | & $program --native-worker-profile
         if($LASTEXITCODE) {throw 'Worker registration and retention replay drill failed.'}
     } finally { [Array]::Clear($clear,0,$clear.Length) }

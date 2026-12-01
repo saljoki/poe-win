@@ -6,6 +6,9 @@ function Invoke-PoeWorkerPackage([string]$State,[string]$Version,[ValidateSet('p
     $key=Join-Path $State 'worker.dpapi'
     $clear=[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($key),$null,'LocalMachine')
     try {
+        # The installation generates an ASCII-only password. Set native stdin
+        # encoding here so an embedding PowerShell host cannot add a preamble.
+        $OutputEncoding=[Text.Encoding]::ASCII
         $result=@([Text.Encoding]::UTF8.GetString($clear) | & $payload worker-package $Operation)
         if ($LASTEXITCODE -ne 0) { throw "Worker package $Operation failed. Worker identity and package data were retained." }
     } finally { [Array]::Clear($clear,0,$clear.Length) }
