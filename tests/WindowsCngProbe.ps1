@@ -66,14 +66,14 @@ try {
     $count=0
     if ([IO.File]::Exists("$private\results.txt")) {
         foreach ($line in [IO.File]::ReadAllLines("$private\results.txt")) {
-            if ($line -cmatch '\Arow token=(ordinary|production|extra-write-restricted|extra-restricted-code) hive=(absent|loaded|unloaded) env=(minimal|profile-paths) pid=([0-9]{1,10}) load=([0-9]{1,10})\z') {
+            if ($line -cmatch '\Arow token=(ordinary|production|extra-write-restricted|extra-restricted-code) hive=(absent|loaded|unloaded) env=(minimal|profile-paths|machine-paths|windows-paths) pid=([0-9]{1,10}) load=([0-9]{1,10})\z') {
                 $childIds+=[int]$Matches[4]; $count++; Write-Output $line
             } elseif ($line -cmatch '\Aendpoints token=(ordinary|production) CNG=[0-9]{1,10} KsecDD=[0-9]{1,10}\z' -or
                 $line -cmatch '\Afailure stage=[a-z-]{1,50} code=[0-9]{1,10}\z') { Write-Output $line }
             else { throw 'Unexpected diagnostic record format.' }
         }
     }
-    if ($info.LastTaskResult -ne 0 -or $count -ne 16) { throw "Incomplete diagnostic: $count rows, task result $($info.LastTaskResult)." }
+    if ($info.LastTaskResult -ne 0 -or $count -ne 20) { throw "Incomplete diagnostic: $count rows, task result $($info.LastTaskResult)." }
 } finally {
     if ($registered) {
         Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue

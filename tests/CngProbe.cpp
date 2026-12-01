@@ -130,16 +130,19 @@ struct Profile {
     }
     ~Profile() { if(pi.hProfile) UnloadUserProfile(token,pi.hProfile); }
 };
-std::vector<wchar_t> Env(const wstring& work,HANDLE profileToken) {
+std::vector<wchar_t> Env(const wstring& work,HANDLE profileToken,bool machinePaths=false,bool userPaths=true) {
     auto system=KnownDir(GetSystemDirectoryW), windows=KnownDir(GetWindowsDirectoryW);
     std::vector<wstring> vars{L"PATH="+system,L"SystemRoot="+windows,L"TEMP="+work,L"TMP="+work,L"WINDIR="+windows};
     if (profileToken) {
         void* raw=nullptr;
         Check(CreateEnvironmentBlock(&raw,profileToken,FALSE),"profile-environment");
-        // Only the three named profile paths travel to the fixed probe.
-        for (auto p=static_cast<const wchar_t*>(raw);*p;p+=wcslen(p)+1)
-            for (auto n:{L"APPDATA=",L"LOCALAPPDATA=",L"USERPROFILE="})
+        // Inherit neither the broker environment nor any credential/provider variables.
+        for (auto p=static_cast<const wchar_t*>(raw);*p;p+=wcslen(p)+1) {
+            if (userPaths) for (auto n:{L"APPDATA=",L"LOCALAPPDATA=",L"USERPROFILE="})
                 if (!_wcsnicmp(p,n,wcslen(n))) vars.emplace_back(p);
+            if (machinePaths) for (auto n:{L"ALLUSERSPROFILE=",L"ProgramData=",L"SystemDrive=",L"ProgramFiles="})
+                if (!_wcsnicmp(p,n,wcslen(n))) vars.emplace_back(p);
+        }
         DestroyEnvironmentBlock(raw);
     }
     std::sort(vars.begin(),vars.end(),[](const wstring& a,const wstring& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
@@ -222,9 +225,15 @@ int Matrix() {
             Probe(code.h,"extra-restricted-code",hive,layout,app,work,desktop,job,env,report.get());
         };
         run("absent","minimal",minimal);
+        auto machineEnv=Env(work,primary.h,true,false);
+        Probe(primary.h,"ordinary","absent","machine-paths",app,work,desktop,job,machineEnv,report.get());
+        Probe(restricted.h,"production","absent","machine-paths",app,work,desktop,job,machineEnv,report.get());
         Endpoints(primary.h,"ordinary",report.get()); Endpoints(restricted.h,"production",report.get());
         profile.Load(); run("loaded","minimal",minimal);
         auto profEnv=Env(work,primary.h); run("loaded","profile-paths",profEnv);
+        auto windowsEnv=Env(work,primary.h,true,true);
+        Probe(primary.h,"ordinary","loaded","windows-paths",app,work,desktop,job,windowsEnv,report.get());
+        Probe(restricted.h,"production","loaded","windows-paths",app,work,desktop,job,windowsEnv,report.get());
         profile.Unload(); run("unloaded","minimal",minimal);
         return 0;
     } catch (const Failure& e) {
