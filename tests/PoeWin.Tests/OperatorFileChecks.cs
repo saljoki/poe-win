@@ -17,10 +17,12 @@ internal static class OperatorFileChecks
             check(Pipeline.MarkerNote(original)==null && Pipeline.MarkerNote(link)==null,"hard-linked notes refused through either name");
             File.Delete(link);
         }
-        else
+        try { File.CreateSymbolicLink(link,original); }
+        catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows())
         {
-            File.CreateSymbolicLink(link,original);
-            check(Pipeline.MarkerNote(link)==null,"linked operator note refused");
+            Console.WriteLine("SKIP symbolic-link note fixture requires Windows symlink privileges");
+            return;
         }
+        check(Pipeline.MarkerNote(link)==null,"symbolic-link operator note refused");
     }
 }
