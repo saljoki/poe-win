@@ -22,8 +22,9 @@ internal sealed record LiveStatus(DateTimeOffset Updated, Dictionary<string, Liv
         {
             using var handle = StatusHandle(path, false);
             using var stream = new FileStream(handle, FileAccess.Read);
-            if (stream.Length is 0 or > 4096) return stopped;
-            var bytes = new byte[stream.Length];
+            long length = stream.Length;
+            if (length is 0 or > 4096) return stopped;
+            var bytes = new byte[length];
             stream.ReadExactly(bytes);
             var doc = JsonSerializer.Deserialize<LiveStatus>(bytes, Json);
             if (doc == null || doc.Updated > now || now - doc.Updated > TimeSpan.FromMinutes(5) ||
