@@ -61,6 +61,20 @@ try {
         throw 'Failed reenrollment changed an active target, budget, publisher credential, role or scheduled task.'
     }
     Write-Output 'PASS bad reviewer password preserves the previous enrollment and registered tasks'
+    $scheduleJson=& "$root\offline-stubs\PoeWin.Tests.exe" --native-schedule-report
+    if ($LASTEXITCODE) {throw 'Native task schedule read failed.'}
+    $schedule=$scheduleJson | ConvertFrom-Json
+    foreach ($label in @('Fixture','Health','Triage','Overnight')) {
+        $entry=@($schedule | Where-Object Name -ceq $label)
+        if ($entry.Count -ne 1) {throw "Owned $label task is absent from the operator schedule."}
+        $next=(Get-ScheduledTaskInfo -TaskName ("PoeWin-"+$label) -TaskPath '\').NextRunTime
+        if ($next -and $next.Year -ge 2000) {
+            if (!$entry[0].Next -or [Math]::Abs((([DateTimeOffset]$entry[0].Next).UtcDateTime-$next.ToUniversalTime()).TotalSeconds) -gt 1) {
+                throw "Incorrect next run time for $label."
+            }
+        } elseif ($entry[0].Next) {throw "On-demand $label task has an invented run time."}
+    }
+    Write-Output 'PASS operator schedule agrees with Task Scheduler for four owned tasks'
     $script=@'
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security
