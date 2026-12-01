@@ -35,6 +35,8 @@ internal sealed class WorkerDesktop : IDisposable
             {
                 var previous = GetProcessWindowStation();
                 Require(previous != IntPtr.Zero, "Get coordinator window station");
+                var previousDesktop = GetThreadDesktop(GetCurrentThreadId());
+                Require(previousDesktop != IntPtr.Zero, "Get coordinator thread desktop");
                 // CWF_CREATE_ONLY rejects an existing named station.
                 station = CreateWindowStationW(name, 1, 0x10000000, ref security);
                 Require(station != IntPtr.Zero, "Create worker window station");
@@ -44,7 +46,11 @@ internal sealed class WorkerDesktop : IDisposable
                     desktop = CreateDesktopW("Default", IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, ref security);
                     Require(desktop != IntPtr.Zero, "Create worker desktop");
                 }
-                finally { Require(SetProcessWindowStation(previous), "Restore coordinator window station"); }
+                finally
+                {
+                    Require(SetProcessWindowStation(previous), "Restore coordinator window station");
+                    Require(SetThreadDesktop(previousDesktop), "Restore coordinator thread desktop");
+                }
             }
             PathPointer = Marshal.StringToHGlobalUni(name + @"\Default");
         }
@@ -95,6 +101,9 @@ internal sealed class WorkerDesktop : IDisposable
     [DllImport("advapi32", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
     static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, out uint size);
     [DllImport("kernel32")] static extern IntPtr LocalFree(IntPtr pointer);
+    [DllImport("kernel32")] static extern uint GetCurrentThreadId();
+    [DllImport("user32", SetLastError=true)] static extern IntPtr GetThreadDesktop(uint threadId);
+    [DllImport("user32", SetLastError=true)] static extern bool SetThreadDesktop(IntPtr desktop);
     [DllImport("user32", SetLastError=true)] static extern IntPtr GetProcessWindowStation();
     [DllImport("user32", SetLastError=true)] static extern bool SetProcessWindowStation(IntPtr station);
     [DllImport("user32", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
