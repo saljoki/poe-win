@@ -50,7 +50,14 @@ internal sealed record LiveStatus(DateTimeOffset Updated, Dictionary<string, Liv
             return File.OpenHandle(path, FileMode.Open, write ? FileAccess.Write : FileAccess.Read, FileShare.Read);
         // The supervisor can modify this one file. SYSTEM never follows a reparse
         // point, reads a device, or traverses an extra hard link supplied by that SID.
-        var handle = CreateFileW(path, write ? 0x40000000u : 0x80000000u, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        SafeFileHandle handle;
+        for (int attempt = 0; ; attempt++)
+        {
+            handle = CreateFileW(path, write ? 0x40000000u : 0x80000000u, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+            if (!handle.IsInvalid || Marshal.GetLastWin32Error() != 32 || attempt == 3) break;
+            handle.Dispose();
+            Thread.Sleep(15);
+        }
         if (handle.IsInvalid || GetFileType(handle) != 1 || !GetFileInformationByHandle(handle, out var info) ||
             (info.Attributes & (0x400u | 0x10u)) != 0 || info.Links != 1)
         {

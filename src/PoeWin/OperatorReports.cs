@@ -12,6 +12,7 @@ public sealed record HealthReport(DateTimeOffset Updated, bool Paused, string? I
 
 public sealed class OperatorReports(string state)
 {
+    internal string LiveStatusPath { get; init; } = LiveStatus.FilePath;
     public bool SystemPaused => Present("PAUSE") || Present("hard-pause");
     public bool Paused => SystemPaused ||
         OperatorConsole.Present(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!,"operator-controls","PAUSE"));
@@ -72,7 +73,7 @@ public sealed class OperatorReports(string state)
         string home = Path.GetDirectoryName(Path.GetFullPath(state))!;
         if (File.Exists(Path.Combine(home, "live", "config.json")))
         {
-            try { live = LiveStatus.Read(LiveStatus.FilePath, LiveConfig.Read(home).Repos.Keys, DateTimeOffset.UtcNow); }
+            try { live = LiveStatus.Read(LiveStatusPath, LiveConfig.Read(home).Repos.Keys, DateTimeOffset.UtcNow); }
             catch (Exception e) when (e is JsonException or IOException or InvalidDataException or UnauthorizedAccessException)
             { issue ??= "Live configuration unreadable"; }
         }

@@ -10,8 +10,14 @@ internal static class LiveSetup
         var buffer = new char[512];
         var result = new System.Text.StringBuilder();
         int n;
+        bool truncated = false;
         while ((n = await stream.ReadAsync(buffer)) > 0)
-            if (result.Length < 4096) result.Append(buffer, 0, Math.Min(n, 4096 - result.Length));
+        {
+            int keep = Math.Min(n, 4096 - result.Length);
+            if (keep < n) truncated = true;
+            result.Append(buffer, 0, keep);
+        }
+        if (truncated) throw new InvalidDataException("Git diagnostic exceeds the enrollment limit");
         return result.ToString();
     }
 
@@ -42,14 +48,26 @@ internal static class LiveSetup
                        error.Contains("Cannot show a prompt", StringComparison.OrdinalIgnoreCase) ||
                        error.Contains("interaction has been disabled", StringComparison.OrdinalIgnoreCase))));
 
+    internal static async Task CheckCredentials(IEnumerable<string> repositories, Func<string,Task<(int Code,string Output,string Error)>> query)
+    {
+        // GCM supports both host-scoped and path-scoped credentials. Check the
+        // two GitHub URL spellings before any checkout or profile modifications.
+        IEnumerable<string> paths = repositories.SelectMany(repo => new[] {repo, repo + ".git"}).Prepend("");
+        foreach (string path in paths)
+        {
+            string entry = "protocol=https\nhost=github.com\n" + (path.Length == 0 ? "" : "path=" + path + "\n") + "\n";
+            var result = await query(entry);
+            if (!NoCredential(result.Code, result.Output, result.Error))
+                throw new InvalidDataException("Could not confirm an empty GitHub credential store for PoeWinLive");
+        }
+    }
+
     internal static async Task Prepare(string home)
     {
         var config = LiveConfig.Read(home, true);
         config.RequireLiveUser();
         string git = config.GitExe ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Git","cmd","git.exe");
-        var credentials = await Git(git, LiveLane.Profile, "protocol=https\nhost=github.com\n\n", "credential-manager", "get");
-        if (!NoCredential(credentials.Code, credentials.Output, credentials.Error))
-            throw new InvalidDataException("Could not confirm an empty GitHub credential store for PoeWinLive");
+        await CheckCredentials(config.Repos.Values, input => Git(git, LiveLane.Profile, input, "credential-manager", "get"));
         if (!File.Exists(LiveLane.Claude(config))) throw new FileNotFoundException("Install Claude for PoeWinLive first");
         string parent = Path.Combine(LiveLane.Profile, "poe-live");
         Directory.CreateDirectory(parent);
