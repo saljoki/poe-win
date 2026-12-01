@@ -31,6 +31,19 @@ internal sealed class WindowsJob : IDisposable
     internal static WindowsJob Launch(string password, string app, string state, string id, int seconds, SafePipeHandle? output = null)
     {
         if ((seconds == 0) != (output != null)) throw new ArgumentException("Repository tests require a diagnostic pipe");
+        return StartWorker(password, app, state, id, seconds, output, restoreRegistry:false);
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static void RestoreRegistry(string password, string state)
+    {
+        string app = Environment.ProcessPath ?? throw new InvalidOperationException("Missing installed worker image");
+        using var suspended = StartWorker(password, app, state, "", 0, null, restoreRegistry:true);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static WindowsJob StartWorker(string password, string app, string state, string id, int seconds, SafePipeHandle? output, bool restoreRegistry)
+    {
         var handle = CreateJobObjectW(IntPtr.Zero, null);
         Check(!handle.IsInvalid, "CreateJobObject");
         var instance = new WindowsJob(handle);
@@ -45,16 +58,18 @@ internal sealed class WindowsJob : IDisposable
                 var worker = identity.User ?? throw new InvalidDataException("Missing worker SID");
                 string expected = File.ReadAllText(Path.Combine(state,"worker.sid"));
                 instance.profile = WorkerProfile.Load(token, expected);
-                instance.work = instance.profile.OpenWorkspace(state, out string packageSid);
+                string packageSid;
+                instance.work = restoreRegistry ? instance.profile.OpenRetirementWorkspace(state, out packageSid)
+                    : instance.profile.OpenWorkspace(state, out packageSid);
                 var package = new SecurityIdentifier(packageSid);
                 var logon = WorkerDesktop.LogonSid(identity.AccessToken);
                 instance.desktop = new WorkerDesktop(logon, package);
-                string args = output == null ? $"fixture {id} {seconds}" :
+                string args = restoreRegistry ? "fixture-child" : output == null ? $"fixture {id} {seconds}" :
                     FormattableString.Invariant($"test-worker {id} {output.DangerousGetHandle().ToInt64()}");
                 string installed = Path.GetDirectoryName(app) ?? throw new InvalidDataException("Missing worker binary directory");
                 string environment = WorkerEnvironment.Build(instance.profile.UserProfileDirectory, instance.work.Path, installed);
                 instance.Spawn(token, app, installed, args, output:output, worker:worker, package:package,
-                    workerEnvironment:environment, workerState:state);
+                    workerEnvironment:environment, workerState:state, restoreRegistry:restoreRegistry);
             }
             return instance;
         }
@@ -76,7 +91,7 @@ internal sealed class WindowsJob : IDisposable
         catch { instance.Dispose(); throw; }
     }
 
-    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null, string? workerEnvironment = null, string? workerState = null)
+    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null, string? workerEnvironment = null, string? workerState = null, bool restoreRegistry = false)
     {
         IntPtr size = IntPtr.Zero;
         int count = 1 + (output == null ? 0 : 1) + (package == null ? 0 : 2);
@@ -151,6 +166,11 @@ internal sealed class WindowsJob : IDisposable
                 if (!OperatingSystem.IsWindows() || worker == null || package == null || registryRead == null || profile == null || workerState == null)
                     throw new InvalidDataException("Missing worker isolation identity");
                 using var verified=WorkerPackageToken.OpenVerified(process, job, worker, package, registryRead);
+                if (restoreRegistry)
+                {
+                    profile.RestoreRegistryForRetirement(workerState, verified, package);
+                    return; // The helper supplies a token only. Dispose terminates its suspended process.
+                }
                 profile.EnsureRegistrySealed(workerState, verified, package);
                 WindowsIdentity.RunImpersonated(verified,WorkerPackageToken.VerifyPrivateRegistry);
                 if (ResumeThread(thread) != 1) throw new InvalidOperationException("Could not resume the verified worker");
