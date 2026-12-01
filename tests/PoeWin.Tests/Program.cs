@@ -1,6 +1,18 @@
 using System.Text.Json;
 using PoeWin;
 
+if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
+{
+    if (Console.IsInputRedirected || Console.IsOutputRedirected || !args.Contains("server:whatsapp"))
+        throw new Exception("Missing chat console or channel");
+    try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); throw new Exception("Chat read worker credential"); }
+    catch (UnauthorizedAccessException) { }
+    using var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.Read);
+    status.SetLength(0);
+    status.Write("offline console and status ACL verified"u8);
+    return;
+}
+if (args is ["--lease", var leaseDir]) { WhatsApp.Lease(leaseDir); return; }
 if (args is ["--native-overnight"] && OperatingSystem.IsWindows()) { OvernightChecks.NativeScheduledDrill(); return; }
 if (args is ["--native-setup"] && OperatingSystem.IsWindows())
 {
@@ -22,6 +34,7 @@ var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
     RunLogChecks.Run();
+    WhatsAppChecks.Run(Check);
     var store = new RunStore(dir);
     using (store.Lock())
     {

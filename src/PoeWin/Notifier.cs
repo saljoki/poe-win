@@ -43,7 +43,7 @@ public sealed class Notifier
     [DllImport("crypt32.dll", SetLastError = true)]
     static extern bool CryptUnprotectData(ref Blob input, IntPtr description, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out Blob output);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
-    static byte[] Unprotect(byte[] cipher)
+    internal static byte[] Unprotect(byte[] cipher)
     {
         var handle = GCHandle.Alloc(cipher, GCHandleType.Pinned);
         try
@@ -65,6 +65,24 @@ public sealed class Notifier
     }
 
     public bool Send(string text)
+    {
+        bool telegram = SendTelegram(text);
+        string dir = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!, "whatsapp");
+        if (!File.Exists(Path.Combine(state,"chat.sid"))) return telegram;
+        try
+        {
+            bool sent = WhatsApp.Send(WhatsApp.Key(dir), WhatsApp.Status(dir)?.creator, text, handler);
+            if (!sent) Console.Error.WriteLine("WhatsApp alert not delivered");
+            return sent || telegram;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("WhatsApp alert not sent: " + ex.GetType().Name);
+            return telegram;
+        }
+    }
+
+    bool SendTelegram(string text)
     {
         try
         {
