@@ -45,3 +45,14 @@ foreach ($name in $production.Keys) {
     }
 }
 Write-Output 'PASS production schedules and trigger-free on-demand actions'
+
+# This job routes repository code onto a self-hosted Windows machine. Keep the gate
+# in the workflow, where it runs before GitHub assigns a runner.
+$workflow=[IO.File]::ReadAllLines((Join-Path $PSScriptRoot '../.github/workflows/native-windows.yml'))
+$guard="    if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))"
+$job=[Array]::IndexOf($workflow,'  fixture:')
+if ($job -lt 0 -or $workflow[$job+1] -cne $guard -or
+    $workflow[($job+1)..($workflow.Length-1)] -cnotcontains '    runs-on: ${{ inputs.runner }}') {
+    throw 'Native job must require manual branch dispatch and reserve self-hosted execution for main'
+}
+Write-Output 'PASS hosted branch dispatch and main-only self-hosted execution guard'
