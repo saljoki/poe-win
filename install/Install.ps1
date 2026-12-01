@@ -18,7 +18,8 @@ foreach ($file in @('PoeWin.dll', 'PoeWin.runtimeconfig.json')) {
 }
 $tasks = @('PoeWin-Fixture', 'PoeWin-Recover', 'PoeWin-Health', 'PoeWin-Triage')
 $existing = Test-Path -LiteralPath $root
-if ($existing -and -not (Test-Path -LiteralPath (Join-Path $state 'installation.id') -PathType Leaf)) {
+$identityFile=Join-Path $state 'installation.id'
+if ($existing -and (-not [IO.File]::Exists($identityFile) -or [IO.File]::ReadAllText($identityFile) -cne 'PoeWin-v1')) {
     throw "Unrecognized installation at $root. Inspect from the console."
 }
 function Assert-PlainDirectory([string]$Path) {
@@ -42,6 +43,15 @@ function New-PrivateAcl {
 Set-Acl -LiteralPath $state -AclObject (New-PrivateAcl)
 $guard = [IO.File]::Open((Join-Path $state 'supervisor.lock'),'OpenOrCreate','ReadWrite','None')
 try {
+    if (-not $existing) {
+        # Publish ownership before creating the account or registering the
+        # package. A later failure can then use the normal retry or uninstall.
+        $id=[IO.File]::Open($identityFile,'CreateNew','Write','None')
+        try {
+            $bytes=[Text.Encoding]::ASCII.GetBytes('PoeWin-v1')
+            $id.Write($bytes,0,$bytes.Length); $id.Flush($true)
+        } finally { $id.Dispose() }
+    }
     . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { 'PoeWin:' + [guid]::NewGuid() }
@@ -104,7 +114,6 @@ try {
         if (-not [IO.File]::Exists($path)) { [IO.File]::WriteAllText($path,$entry[1]) }
     }
     $sysPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-    [IO.File]::WriteAllText((Join-Path $state 'installation.id'),'PoeWin-v1')
     . (Join-Path $PSScriptRoot 'PilotTasks.ps1')
     Register-PoePilotTasks -App $app -PowerShell $sysPS -Tag $taskTag -OnDemand:$OnDemand
     [IO.File]::WriteAllText((Join-Path $state 'version'),$key)

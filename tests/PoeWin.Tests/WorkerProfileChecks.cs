@@ -2,6 +2,44 @@ using PoeWin;
 
 internal static class WorkerProfileChecks
 {
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal static void NativeLifecycle()
+    {
+        string installed=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin","state");
+        string sid=File.ReadAllText(Path.Combine(installed,"worker.sid"));
+        string secret=Console.ReadLine() ?? throw new InvalidDataException("Missing disposable worker credential");
+        // A second, unique receipt creates a distinct package for this test.
+        // Do not modify the pilot's registered package or active receipt.
+        string state=Directory.CreateDirectory(Path.Combine(installed,"profile-drill-"+Guid.NewGuid().ToString("N"))).FullName;
+        string receipt=Path.Combine(state,"worker-package.json");
+        string retained,workspace;
+        WorkerRegistration registration;
+        using (var owner=WorkerProfile.Logon(secret,sid))
+        {
+            registration=owner.Provision(state);
+            if (owner.Provision(state)!=registration) throw new Exception("Installer rerun replaced the package identity");
+            using (var checkedWorkspace=owner.OpenWorkspace(state,out string packageSid))
+            {
+                workspace=checkedWorkspace.Path;
+                if (packageSid!=registration.PackageSid) throw new Exception("Unexpected package SID from active workspace");
+                File.WriteAllText(Path.Combine(workspace,"poe-owned-evidence.txt"),"drill evidence");
+            }
+            owner.Retire(state);
+            retained=Path.Combine(state,"retained-"+registration.PackageName,"AC","poe-owned-evidence.txt");
+            if (File.Exists(receipt) || Directory.Exists(workspace) || File.ReadAllText(retained)!="drill evidence")
+                throw new Exception("Retirement lost the evidence or left the active workspace");
+            // Reconstitute the precise durable state after deregistration but
+            // before receipt deletion, then release/reacquire the user's hive.
+            RunStore.Atomic(receipt,System.Text.Json.JsonSerializer.Serialize(registration with {Phase="retaining"}));
+        }
+        using (var retry=WorkerProfile.Logon(secret,sid)) retry.Retire(state);
+        if(File.Exists(receipt) || File.ReadAllText(retained)!="drill evidence")
+            throw new Exception("Interrupted worker retirement could not be replayed");
+        // Leave the short private archive for operator inspection. Do not walk
+        // arbitrary profile-generated junctions as an administrator on cleanup.
+        Console.WriteLine("PASS worker package rerun, retained archive and replay after OS deregistration");
+    }
+
     internal static void Run(string directory,Action<bool,string> check)
     {
         const string sid="S-1-5-21-111-222-333-1001";

@@ -206,12 +206,7 @@ internal sealed class WorkerProfile : IDisposable
             if (WorkerDirectory.Exists(archive)) throw new IOException("Worker retention destination already exists");
             r=r with {Phase="retaining"}; Save(state,r);
         }
-        if (WorkerDirectory.Exists(archive))
-        {
-            using var saved=WorkerDirectory.Open(archive);
-            if (saved.Id!=r.DirectoryId || WorkerDirectory.Exists(source)) throw new IOException("Ambiguous worker package archive");
-        }
-        else
+        if (!WorkerDirectory.Exists(archive))
         {
             using var original=WorkerDirectory.Open(source,forRename:true);
             if (original.Id!=r.DirectoryId) throw new IOException("Worker package directory identity changed");
@@ -219,7 +214,12 @@ internal sealed class WorkerProfile : IDisposable
         }
         // The storage tree has already been secured under the private state
         // directory. Unregister only the per-user mapping under that identity.
-        WindowsIdentity.RunImpersonated(token,() => Marshal.ThrowExceptionForHR(DeleteAppContainerProfile(r.PackageName)));
+        using var saved=WorkerDirectory.Open(archive);
+        if (saved.Id!=r.DirectoryId || WorkerDirectory.Exists(source)) throw new IOException("Ambiguous worker package archive");
+        int hr=WindowsIdentity.RunImpersonated(token,() => DeleteAppContainerProfile(r.PackageName));
+        // Removal may already have completed before a lost receipt update.
+        // Only tolerate absence after verifying the original archived object.
+        if (hr!=unchecked((int)0x80070002) && hr!=unchecked((int)0x80070003)) Marshal.ThrowExceptionForHR(hr);
         File.Delete(Receipt(state));
     }
 
@@ -237,9 +237,11 @@ internal sealed class WorkerProfile : IDisposable
     public void Dispose()
     {
         if (hive==IntPtr.Zero) return;
-        if (!UnloadUserProfile(token,hive)) throw Error("Unload worker profile");
-        hive=IntPtr.Zero;
-        token.Dispose();
+        try
+        {
+            if (!UnloadUserProfile(token,hive)) throw Error("Unload worker profile");
+        }
+        finally { hive=IntPtr.Zero; token.Dispose(); }
     }
 
     [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
