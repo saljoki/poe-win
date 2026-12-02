@@ -460,13 +460,14 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         var run = runs.Begin("review",e.Repo,e.Spec,jobs.ReviewerProvider,null) with { Pr=e.Pr, Branch=e.Branch };
         try
         {
-            run = runs.Checkpoint(run, RunPhase.Reviewing);
             var pr = remote.Inspect(e);
             if (pr.Head != e.PublishedHead || pr.State != "open" || pr.Held) throw new StaleReview("Review head changed");
             string draft=FeedbackPath(e)+".review.json";
             var intent=File.Exists(draft)?JsonSerializer.Deserialize<ReviewIntent>(File.ReadAllText(draft)):null;
-            if (intent?.Head==pr.Head) run = runs.Checkpoint(run with { Agent=AgentRole.ProviderFor("Reviewer",intent.Provider) },RunPhase.Reviewing);
-            Assessment assessment=intent?.Head==pr.Head ? intent.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
+            bool replay=intent?.Head==pr.Head;
+            if (replay) run=run with { Agent=AgentRole.ProviderFor("Reviewer",intent!.Provider) };
+            run = runs.Checkpoint(run, RunPhase.Reviewing);
+            Assessment assessment=replay ? intent!.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
             // The verdict text is published; credential-like text never leaves the box.
             assessment=assessment with { Reason=SecretScan.Withhold(assessment.Reason,assessment.Verdict) };
             if (assessment.Verdict is not ("approve" or "changes" or "block") || assessment.Reason.Length is 0 or > 4096)

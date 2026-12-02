@@ -60,7 +60,13 @@ internal static class AntigravityCli
             return result.Text;
         }
         catch (Exception) when (cancel.IsCancellationRequested) { throw new OperationCanceledException(cancel); }
-        finally { Stop(); }
+        finally
+        {
+            Stop();
+            // Windows holds the current directory until termination completes.
+            // Reap the process before the caller removes the per-turn directory.
+            await process.WaitForExitAsync(CancellationToken.None);
+        }
 
         async Task SendPrompt()
         {

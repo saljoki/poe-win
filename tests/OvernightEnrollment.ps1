@@ -1,5 +1,17 @@
 # Cross-platform disk transaction with synthetic bytes and disposable fixture paths.
 $ErrorActionPreference = 'Stop'
+$command=Get-Command (Join-Path $PSScriptRoot '../install/Enable-Overnight.ps1')
+foreach ($expected in @(@('Author','CodexExe','codex'),@('Reviewer','ClaudeExe','claude'))) {
+    $role,$oldName,$default=$expected
+    $parameter=$command.Parameters[$role+'Provider']
+    $allowed=@($parameter.Attributes | Where-Object {$_ -is [Management.Automation.ValidateSetAttribute]} | ForEach-Object {$_.ValidValues})
+    $declaration=$command.ScriptBlock.Ast.ParamBlock.Parameters | Where-Object {$_.Name.VariablePath.UserPath -eq $role+'Provider'}
+    if ($command.Parameters[$role+'Exe'].Aliases -notcontains $oldName -or
+        $allowed.Count -ne 2 -or $allowed -cnotcontains $default -or $allowed -cnotcontains 'antigravity' -or
+        $declaration.DefaultValue.Value -cne $default) { throw "Incompatible enrollment options for $role" }
+}
+Write-Output 'PASS existing author/reviewer executable names and provider defaults remain valid'
+
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../install/OvernightTargets.ps1')
 $root = Join-Path ([IO.Path]::GetTempPath()) ('poe-enroll-'+[guid]::NewGuid().ToString('N'))
