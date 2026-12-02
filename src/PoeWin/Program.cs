@@ -125,16 +125,31 @@ static class Program
                 case ["supervise"]:
                     using (store.Lock())
                     {
-                        store.Recover();
-                        if (new OperatorReports(State).Paused)
+                        var diagnostic = Path.Combine(State,"fixture-error.json");
+                        try
                         {
-                            store.Finish(store.Begin(), "paused", "Jobs paused by operator");
-                            return 0;
+                            store.Recover();
+                            int result=0;
+                            if (new OperatorReports(State).Paused)
+                                store.Finish(store.Begin(), "paused", "Jobs paused by operator");
+                            else
+                            {
+                                string password = Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
+                                int seconds = int.Parse(File.ReadAllText(Path.Combine(State, "duration")), CultureInfo.InvariantCulture);
+                                if (seconds is < 1 or > 300) throw new InvalidDataException("Fixture duration must be 1..300 seconds");
+                                result=Supervise(store,password,seconds);
+                            }
+                            if (result==0) File.Delete(diagnostic);
+                            return result;
                         }
-                        string password = Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
-                        int seconds = int.Parse(File.ReadAllText(Path.Combine(State, "duration")), CultureInfo.InvariantCulture);
-                        if (seconds is < 1 or > 300) throw new InvalidDataException("Fixture duration must be 1..300 seconds");
-                        return Supervise(store, password, seconds);
+                        catch (Exception ex)
+                        {
+                            // Export only runtime metadata, under the same lock as successful cleanup.
+                            try { RunStore.Atomic(diagnostic,System.Text.Json.JsonSerializer.Serialize(new {
+                                method=ex.TargetSite?.Name, code=ex.HResult })); }
+                            catch (Exception io) when (io is IOException or UnauthorizedAccessException) { }
+                            throw;
+                        }
                     }
                 case ["recover"]:
                     using (store.Lock()) { store.Recover(); store.Render(); }
@@ -149,14 +164,6 @@ static class Program
         }
         catch (Exception ex)
         {
-            if (args is ["supervise"])
-            {
-                // The scheduled fixture has no terminal. Export only runtime
-                // metadata, since exception messages can contain paths or input.
-                try { RunStore.Atomic(Path.Combine(State,"fixture-error.json"),System.Text.Json.JsonSerializer.Serialize(new {
-                    method=ex.TargetSite?.Name, code=ex.HResult })); }
-                catch (Exception io) when (io is IOException or UnauthorizedAccessException) { }
-            }
             if (args.FirstOrDefault() is "fixture" or "fixture-child" or "test-worker")
             {
                 var cause=ex.GetBaseException();
