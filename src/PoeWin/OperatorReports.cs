@@ -69,6 +69,10 @@ public sealed class OperatorReports(string state)
         try { _ = new QueueStore(state).Read(); }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidDataException)
         { issue = "Queue unreadable"; }
+        string? enrollmentIssue=null;
+        try { if (TargetCatalog.EnrollmentIncomplete(state)) enrollmentIssue="Overnight enrollment incomplete"; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { enrollmentIssue="Overnight enrollment unreadable"; }
+        if (enrollmentIssue!=null) issue=issue==null ? enrollmentIssue : issue+"; "+enrollmentIssue;
         var inaccessible=Path.Combine(state,"target-access.json");
         if (File.Exists(inaccessible))
         {

@@ -23,11 +23,14 @@ internal static class TargetCatalog
             throw new InvalidDataException("MaxUnitsPerRun must be an integer from 1 to 16");
     }
 
+    internal static bool EnrollmentIncomplete(string state) =>
+        OperatorConsole.Present(Path.Combine(state,"overnight-rollback")) || OperatorConsole.Present(Path.Combine(state,"overnight-roles-pending"));
+
     internal static IReadOnlyDictionary<string,Target> Load(string state)
     {
-        if (OperatorConsole.Present(Path.Combine(state,"overnight-rollback")) || OperatorConsole.Present(Path.Combine(state,"overnight-roles-pending")))
+        if (EnrollmentIncomplete(state))
             throw new InvalidDataException("Incomplete overnight enrollment. Rerun Enable-Overnight to recover the previous settings.");
-        // A crash between Windows directory renames leaves the complete old generation here.
+        // Older installer versions could leave targets.previous between directory renames.
         string directory=Path.Combine(state,"targets");
         if (!Directory.Exists(directory) && Directory.Exists(directory+".previous")) directory+=".previous";
         var entries=new SortedDictionary<string,Target>(StringComparer.Ordinal);
