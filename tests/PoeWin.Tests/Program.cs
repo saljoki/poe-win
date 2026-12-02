@@ -68,6 +68,7 @@ try
     ScorecardChecks.MergeReceipts(dir, Check);
     WhatsAppChecks.Run(Check);
     LiveChecks.Run(dir);
+    DailyTriageChecks.Run(dir,Check);
     var store = new RunStore(dir);
     using (store.Lock())
     {

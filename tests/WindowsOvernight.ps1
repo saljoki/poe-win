@@ -12,6 +12,10 @@ foreach ($name in $fixtureUsers) { if (Get-LocalUser -Name $name -ErrorAction Si
 & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
 $users=@();$credentials=@();$taskCreated=$false
 try {
+    # Assert the fixture is offline before distributing its fake publisher key.
+    if (@((Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Triage).Triggers | Where-Object {$_}).Count) {
+        throw 'Unexpected daily triage trigger during an on-demand fixture.'
+    }
     foreach ($name in $fixtureUsers) {
         $pass=ConvertTo-SecureString (([guid]::NewGuid().ToString('N'))+'aA1!') -AsPlainText -Force
         $users+=New-LocalUser -Name $name -Password $pass
@@ -35,6 +39,11 @@ try {
     $target.Repository='sample/second'
     [IO.File]::WriteAllText("$state\drill-second.json",($target|ConvertTo-Json))
     & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json","$state\drill-second.json" -Author $credentials[0] -Reviewer $credentials[1] -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
+    $limit=(Get-ScheduledTask -TaskPath '\' -TaskName 'PoeWin-Overnight').Settings.ExecutionTimeLimit
+    if ([Xml.XmlConvert]::ToTimeSpan($limit) -ne [TimeSpan]::FromHours(2)) {
+        throw 'Overnight task does not enforce the documented two-hour ceiling.'
+    }
+    Write-Output 'PASS overnight task enforces the two-hour ceiling'
     # Attempt to replace every enrollment input. The second account fails its
     # real Windows password logon before a new generation or task is published.
     function Get-EnrollmentEvidence {
@@ -75,11 +84,6 @@ try {
         } elseif ($entry[0].Next) {throw "On-demand $label task has an invented run time."}
     }
     Write-Output 'PASS operator schedule agrees with Task Scheduler for four owned tasks'
-    $limit=(Get-ScheduledTask -TaskPath '\' -TaskName 'PoeWin-Overnight').Settings.ExecutionTimeLimit
-    if ([Xml.XmlConvert]::ToTimeSpan($limit) -ne [TimeSpan]::FromHours(2)) {
-        throw 'Overnight task does not enforce the documented two-hour ceiling.'
-    }
-    Write-Output 'PASS overnight task enforces the two-hour ceiling'
     $script=@'
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security

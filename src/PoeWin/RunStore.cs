@@ -14,8 +14,25 @@ public sealed record Run(string Id, DateTimeOffset Started, DateTimeOffset? Ende
     public string? Mode { get; init; } = "new";
     public string? Branch { get; init; }
     public Pull? Pr { get; init; }
+    public bool? PrOpened { get; init; }
     public string? Verdict { get; init; }
     public DiffStat? Diff { get; init; }
+}
+
+// Reconciliation used to record mode=fix for both new and existing PRs. Consume ledger
+// rows in append order, including those before the report window, to recognize an existing PR.
+internal sealed class PublicationHistory
+{
+    readonly HashSet<(string Repo,int Number)> seen = [];
+
+    internal bool FirstReceipt(JsonElement row,string? repo)
+    {
+        if (!row.TryGetProperty("pr",out var pr) || pr.ValueKind!=JsonValueKind.Object ||
+            !pr.TryGetProperty("number",out var number) || number.ValueKind!=JsonValueKind.Number ||
+            !number.TryGetInt32(out int n) || n<=0) return false;
+        bool first = seen.Add((repo?.ToUpperInvariant() ?? "",n));
+        return first && (!row.TryGetProperty("pr_opened",out var opened) || opened.ValueKind!=JsonValueKind.False);
+    }
 }
 
 public sealed class RunStore(string state)
@@ -102,13 +119,20 @@ public sealed class RunStore(string state)
     static string? Id(JsonElement row) =>
         row.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
 
-    IEnumerable<JsonElement> Rows()
+    internal IEnumerable<JsonElement> Rows(bool completeOnly=false)
     {
-        if (!File.Exists(Ledger)) yield break;
-        using var input = new FileStream(Ledger, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        FileStream opened;
+        try { opened = new FileStream(Ledger, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); }
+        catch (FileNotFoundException) { yield break; }
+        using var input = opened;
         using var reader = new StreamReader(input);
         while (reader.ReadLine() is string line)
         {
+            if(completeOnly && reader.EndOfStream)
+            {
+                byte[] last=new byte[1];
+                if(input.Position==0 || RandomAccess.Read(input.SafeFileHandle,last,input.Position-1)!=1 || last[0]!=(byte)'\n') yield break;
+            }
             JsonDocument doc;
             try { doc = JsonDocument.Parse(line); }
             catch (JsonException) { continue; }
@@ -149,7 +173,7 @@ public sealed class RunStore(string state)
                     run.Id, run.Job, run.Repo, run.Spec, key = run.Repo + ":" + run.Spec,
                     run.Agent, run.Mode, run.Started, run.Ended,
                     duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
-                    run.Status, run.Branch, run.Pr,
+                    run.Status, run.Branch, run.Pr, run.PrOpened,
                     tests = run.Job is "review" or "plan" ? "none" : run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = run.Diff, run.Verdict,
                     run.Summary, run.Events, log_dir = run.Id
                 };
