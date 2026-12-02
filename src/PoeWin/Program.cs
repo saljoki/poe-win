@@ -60,6 +60,12 @@ static class Program
             var store = new RunStore(State);
             switch (args)
             {
+                case ["live"]:
+                    LiveLane.Serve(Home);
+                    return 0;
+                case ["live-setup"]:
+                    LiveSetup.Prepare(Home).GetAwaiter().GetResult();
+                    return 0;
                 case ["console"]:
                     OperatorConsole.Serve(Home);
                     return 0;

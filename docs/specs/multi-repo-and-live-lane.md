@@ -79,7 +79,7 @@ Goal (Linux §9): Ata can start and steer Claude Code sessions on the box from t
   - Registers the `PoeWin-Live` scheduled task. It runs as the live account at startup, whether or not anyone is signed in, with a password logon type and `MultipleInstances IgnoreNew`.
 - The task runs `PoeWin.exe live` as the live account. It must:
   - start one `claude.exe remote-control --spawn worktree --capacity 3 --name poe-<target>` per configured repo, in its clone, inside a kill-on-close Job Object (reuse `WindowsJob`);
-  - restart any child that exits, with backoff: at most 5 restarts per 10 minutes per repo, then stop retrying that repo and write `state`-independent status (see B3);
+  - restart an exited child at most five times per repository in a rolling ten-minute window. When the budget is full, report `backoff` and retry as soon as the oldest restart leaves the window. Write `state`-independent status (see B3);
   - stay in the foreground, so Task Scheduler owns the tree, and exit cleanly when the task is stopped.
 - First run needs a TTY. `claude remote-control` asks "Enable Remote Control?" once.
   - Document a one-time step: sign in as `PoeWinLive`, run the command in each clone, and answer yes.

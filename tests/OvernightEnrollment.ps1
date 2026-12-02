@@ -9,6 +9,22 @@ try {
     [IO.File]::WriteAllText((Join-Path $targets 'old.json'),'old-target')
     [IO.File]::WriteAllText((Join-Path $state 'overnight.json'),'old-budget')
     [IO.File]::WriteAllBytes((Join-Path $state 'publisher.dpapi'),[byte[]](1,2,3))
+    Assert-PoeActiveOvernightEnrollment $state
+    foreach ($name in @('overnight-roles-pending','overnight-rollback')) {
+        $path = Join-Path $state $name
+        if ($name -eq 'overnight-rollback') { [void][IO.Directory]::CreateDirectory($path) }
+        else { [IO.File]::WriteAllText($path,'') }
+        $refused = $false
+        try { Assert-PoeActiveOvernightEnrollment $state }
+        catch { if ($_.Exception.Message -notlike 'Incomplete overnight enrollment*') { throw }; $refused=$true }
+        if (-not $refused) { throw "Live accepted the pending enrollment marker $name." }
+        if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) } else { [IO.File]::Delete($path) }
+    }
+    $refused = $false
+    try { Assert-PoeActiveOvernightEnrollment (Join-Path $root 'missing-state') }
+    catch { if ($_.Exception.Message -notlike 'Cannot verify overnight enrollment*') { throw }; $refused=$true }
+    if (-not $refused) { throw 'Live accepted an unreadable enrollment location.' }
+    Write-Output 'PASS Live target selection refuses both overnight markers and unreadable marker paths'
     $access = Join-Path $state 'target-access.json'
     [IO.File]::WriteAllText($access,'old-access')
     function Candidate {

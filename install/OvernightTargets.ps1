@@ -1,3 +1,13 @@
+# Called under supervisor.lock by consumers before reading any overnight target.
+function Assert-PoeActiveOvernightEnrollment([string]$State) {
+    foreach ($name in @('overnight-roles-pending','overnight-rollback')) {
+        try { $null = [IO.File]::GetAttributes((Join-Path $State $name)) }
+        catch [IO.FileNotFoundException] { continue }
+        catch { throw 'Cannot verify overnight enrollment. Recover it with Enable-Overnight before enrolling Live.' }
+        throw 'Incomplete overnight enrollment. Recover it with Enable-Overnight before enrolling Live.'
+    }
+}
+
 # Stage a complete generation under the protected state directory. The caller holds supervisor.lock.
 function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nullable[int]]$MaxUnits,[byte[]]$Cipher,[scriptblock]$Enroll) {
     Restore-PoeOvernightActivation $State

@@ -9,10 +9,11 @@ try {
     . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { '' }
-    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-WhatsApp')
+    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-Live','PoeWin-LiveSetup','PoeWin-WhatsApp')
     $restoreTask='PoeWin-RestoreWorkerRegistry'
     Assert-PoeTask $restoreTask $taskTag
-    foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
+    foreach ($name in $tasks) { Assert-PoeTask $name $taskTag -AllowRunningLive:($name -ceq 'PoeWin-Live') }
+    Stop-PoeOwnedLive $taskTag
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
@@ -70,6 +71,15 @@ try {
     Remove-PoeBatchGrants $state
     $waKey=Join-Path (Split-Path $state) 'whatsapp/key.dpapi'
     if ([IO.File]::Exists($waKey)) { [IO.File]::Delete($waKey) }
+    . (Join-Path $PSScriptRoot LiveEnrollment.ps1)
+    Remove-PoeOwnedLiveStatus $state (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PoeWin')
+    if ([IO.File]::Exists("$state\live.sid")) {
+        $root=Split-Path $state
+        [IO.File]::Delete("$root\live\config.json")
+        [IO.File]::Delete("$root\live\pending.json")
+        # Keep the protected ProgramData directory and its ownership record for a reinstall.
+        [IO.File]::Delete("$state\live.sid")
+    }
     if ($user) { Remove-LocalUser -SID $user.SID }
     . (Join-Path $PSScriptRoot OvernightTargets.ps1)
     Restore-PoeOvernightActivation $state

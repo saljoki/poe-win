@@ -26,13 +26,14 @@ public sealed record HealthLimits(string? ClaudeUntil, string? CodexUntil);
 public sealed record HealthAuth(string Claude, string Codex);
 public sealed record HealthVersions(string Claude, string Codex);
 public sealed record HealthReport(DateTimeOffset Updated, bool Paused, string? Issue, HealthDisk Disk, Dictionary<string,bool> Net,
-    Dictionary<string,int> NetFailures, HealthPower? Power, HealthLimits Limits, HealthAuth Auth, HealthVersions Versions)
+    Dictionary<string,int> NetFailures, HealthPower? Power, HealthLimits Limits, HealthAuth Auth, HealthVersions Versions, Dictionary<string, LiveRepoStatus>? Live = null)
 {
     public IReadOnlyList<TaskTime>? Schedule {get;init;}
 }
 
 public sealed class OperatorReports(string state)
 {
+    internal string LiveStatusPath { get; init; } = LiveStatus.FilePath;
     public bool SystemPaused => Present("PAUSE") || Present("hard-pause");
 
     internal (bool Paused,string? Reason) PauseDetails()
@@ -117,11 +118,19 @@ public sealed class OperatorReports(string state)
             var chat=WhatsApp.Status(directory);
             if (issue==null) issue = WhatsApp.Health(chat, DateTimeOffset.UtcNow.ToUnixTimeSeconds(),WhatsApp.RestartLimited(directory));
         }
+        Dictionary<string, LiveRepoStatus>? live = null;
+        string home = Path.GetDirectoryName(Path.GetFullPath(state))!;
+        if (File.Exists(Path.Combine(home, "live", "config.json")))
+        {
+            try { live = LiveStatus.Read(LiveStatusPath, LiveConfig.Read(home).Repos.Keys, DateTimeOffset.UtcNow); }
+            catch (Exception e) when (e is JsonException or IOException or InvalidDataException or UnauthorizedAccessException)
+            { issue ??= "Live configuration unreadable"; }
+        }
         var report = new HealthReport(DateTimeOffset.UtcNow, paused, issue, new(freeGb), net, failures,
             power == null ? null : new(power.Value.Ac, power.Value.Battery),
             new(Until("claude"), Until("codex")),
             new(ProviderStop.Blocked(state,"claude") ?? "unknown", ProviderStop.Blocked(state,"codex") ?? "unknown"),
-            new(Version("Reviewer"), Version("Author")))
+            new(Version("Reviewer"), Version("Author")), live)
             {Schedule=OperatingSystem.IsWindows()?TaskSchedule.Read(state):null};
         // Alerts go out before the state write (Linux §6.1), and only on change.
         notify ??= new Notifier(state);
@@ -133,6 +142,13 @@ public sealed class OperatorReports(string state)
     {
         if (before?.Power is { } p && now.Power is { } q && p.AcOnline != q.AcOnline)
             yield return q.AcOnline ? "Mains power restored." : "Mains power lost; running on battery" + (q.BatteryPct is int b ? $" ({b}%)." : ".");
+        foreach (var (name, row) in now.Live ?? [])
+        {
+            string? priorState = before?.Live?.GetValueOrDefault(name)?.State;
+            if (priorState == row.State) continue;
+            if (row.State == "needs_setup" || priorState == "running") yield return $"Live repo {name}: {row.State}.";
+            else if (priorState != null && row.State == "running") yield return $"Live repo {name}: recovered.";
+        }
         foreach (var (name, n) in now.NetFailures)
         {
             if (n == 2) yield return $"Network check failing twice in a row: {name}.";

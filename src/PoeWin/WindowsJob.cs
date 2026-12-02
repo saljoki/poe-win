@@ -76,7 +76,7 @@ internal sealed class WindowsJob : IDisposable
         catch { instance.Dispose(); throw; }
     }
 
-    internal static WindowsJob StartConsole(string app, string directory, string arguments)
+    internal static WindowsJob StartConsole(string app, string directory, string arguments, LiveTerminal? terminal = null)
     {
         var handle = CreateJobObjectW(IntPtr.Zero, null);
         Check(!handle.IsInvalid, "Create console job");
@@ -85,16 +85,16 @@ internal sealed class WindowsJob : IDisposable
         {
             var limits = new Limits { Basic = new BasicLimits { Flags = 0x2000 } };
             Check(SetInformationJobObject(handle, 9, ref limits, Marshal.SizeOf<Limits>()), "Configure console job");
-            instance.Spawn(null, app, directory, arguments);
+            instance.Spawn(null, app, directory, arguments, terminal);
             return instance;
         }
         catch { instance.Dispose(); throw; }
     }
 
-    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null, string? workerEnvironment = null, string? workerState = null, bool restoreRegistry = false)
+    unsafe void Spawn(SafeFileHandle? token, string app, string workspace, string arguments, LiveTerminal? terminal = null, SafePipeHandle? output = null, SecurityIdentifier? worker = null, SecurityIdentifier? package = null, string? workerEnvironment = null, string? workerState = null, bool restoreRegistry = false)
     {
         IntPtr size = IntPtr.Zero;
-        int count = 1 + (output == null ? 0 : 1) + (package == null ? 0 : 2);
+        int count = 1 + (terminal == null ? 0 : 1) + (output == null ? 0 : 1) + (package == null ? 0 : 2);
         InitializeProcThreadAttributeList(IntPtr.Zero, count, 0, ref size);
         if (size == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         var attributes = Marshal.AllocHGlobal(size);
@@ -110,6 +110,9 @@ internal sealed class WindowsJob : IDisposable
             Marshal.WriteIntPtr(jobPointer, job.DangerousGetHandle());
             Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x2000D, jobPointer,
                 (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Assign process to job");
+            if (terminal != null)
+                Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20016, terminal.Handle,
+                    (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Attach live terminal");
             IntPtr writer = output?.DangerousGetHandle() ?? IntPtr.Zero;
             if (output != null)
                 Check(UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20002, (IntPtr)(&writer),
@@ -158,7 +161,7 @@ internal sealed class WindowsJob : IDisposable
                 // EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE. The scheduled account
                 // keeps its own profile and the TUI gets console handles even when signed out.
                 Check(CreateProcessW(app, command, IntPtr.Zero, IntPtr.Zero, false,
-                    0x00080000u | 0x00000010u, IntPtr.Zero, workspace, ref start, out info), "Start console");
+                    terminal == null ? 0x00080000u | 0x00000010u : 0x00080000u, IntPtr.Zero, workspace, ref start, out info), "Start console");
             process = new SafeFileHandle(info.Process, true);
             using var thread = new SafeFileHandle(info.Thread, true);
             if (token != null)

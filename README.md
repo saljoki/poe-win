@@ -75,3 +75,5 @@ Health updates the protected health.json every ten minutes, including during pau
 ## Overnight and remote operation
 
 Configure the [overnight pipeline](docs/overnight.md) after the native release drills. The [operator guide](docs/operator.md) covers the certificate-authenticated tailnet dashboard, run controls, optional interactive SSH and local recovery.
+
+The [live lane guide](docs/live.md) covers independent, signed-out Claude Remote Control sessions in full repository clones under the dedicated PoeWinLive account.

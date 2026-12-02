@@ -66,3 +66,6 @@ jobs:
       - name: Check chat console and account permissions offline
         shell: powershell
         run: ./tests/WindowsWhatsApp.ps1 -Payload ./out -StubPayload ./out-stubs
+      - name: Verify the signed-out Live supervisor with offline executables
+        shell: powershell
+        run: ./tests/WindowsLive.ps1 -Payload ./out -StubPayload ./out-stubs
