@@ -14,14 +14,16 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
     readonly HashSet<Pipeline> deferred = [];
 
     readonly HashSet<string> inaccessible = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> ownerConflicts = new(StringComparer.OrdinalIgnoreCase);
     void RecordAccess() => RunStore.Atomic(Path.Combine(state,"target-access.json"),
-        JsonSerializer.Serialize(inaccessible.Order(StringComparer.Ordinal)));
+        JsonSerializer.Serialize(new TargetAccessReport(inaccessible.Order(StringComparer.Ordinal).ToArray(),
+            ownerConflicts.Order(StringComparer.Ordinal).ToArray())));
 
-    void Skip(Pipeline target, string? reason=null)
+    void Skip(Pipeline target, QueueOwnerConflict? conflict=null)
     {
         deferred.Add(target);
-        if (inaccessible.Add(target.Repository))
-            (notifier ?? new Notifier(state)).Send(reason ?? "Publisher cannot access repository " + target.Repository + ". Skipped for this activation.");
+        if ((conflict==null ? inaccessible : ownerConflicts).Add(target.Repository))
+            (notifier ?? new Notifier(state)).Send(conflict?.Message ?? "Publisher cannot access repository " + target.Repository + ". Skipped for this activation.");
         RecordAccess();
     }
 
@@ -33,6 +35,7 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
         if (reports.Paused) return 0;
         var available = new List<Pipeline>();
         inaccessible.Clear();
+        ownerConflicts.Clear();
         deferred.Clear();
         var failures = new List<string>();
         void DeferFailed(Pipeline target, Exception error)
@@ -43,34 +46,41 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
             failures.Add(target.Repository + " (" + cause + ")");
         }
 
-        foreach (var target in targets)
-        {
-            try { target.CheckQueueOwner(); }
-            catch (QueueOwnerConflict ex)
-            {
-                Skip(target,ex.Message);
-                continue;
-            }
-            try { target.VerifyAccess(); available.Add(target); }
-            catch (RepositoryUnavailable) { Skip(target); }
-            catch (Exception ex) when (IsTargetFailure(ex)) { DeferFailed(target,ex); }
-        }
-        RecordAccess();
         int units=0;
-        while (units < maxUnits)
+        string? summary=null;
+        try
         {
-            Pipeline? current = null;
-            try { if (!Tick(available,out current)) break; }
-            catch (ProviderStop) { /* Pipeline recorded this provider's stop for every target. */ }
-            catch (Exception ex) when (current != null && IsTargetFailure(ex)) { DeferFailed(current,ex); }
-            units++;
+            foreach (var target in targets)
+            {
+                try { target.CheckQueueOwner(); }
+                catch (QueueOwnerConflict ex)
+                {
+                    Skip(target,ex);
+                    continue;
+                }
+                try { target.VerifyAccess(); available.Add(target); }
+                catch (RepositoryUnavailable) { Skip(target); }
+                catch (Exception ex) when (IsTargetFailure(ex)) { DeferFailed(target,ex); }
+            }
+            RecordAccess();
+            while (units < maxUnits)
+            {
+                Pipeline? current = null;
+                try { if (!Tick(available,out current)) break; }
+                catch (ProviderStop) { /* Pipeline recorded this provider's stop for every target. */ }
+                catch (Exception ex) when (current != null && IsTargetFailure(ex)) { DeferFailed(current,ex); }
+                units++;
+            }
         }
-        if (failures.Count != 0)
+        finally
         {
-            string message = "Overnight work failed for " + string.Join(", ",failures) + ".";
-            (notifier ?? new Notifier(state)).Send(message);
-            throw new ActivationFailure(message);
+            if (failures.Count!=0)
+            {
+                summary="Overnight work failed for "+string.Join(", ",failures)+".";
+                (notifier ?? new Notifier(state)).Send(summary);
+            }
         }
+        if (summary!=null) throw new ActivationFailure(summary);
         return units;
     }
 

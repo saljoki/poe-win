@@ -101,6 +101,7 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
         if ($watch.Elapsed.TotalMinutes -gt 5) { throw 'Offline native integration timed out' }
     } while ($running -eq 'Running' -or $info.LastRunTime.Year -lt 2000)
     if ($info.LastTaskResult -ne 0) { throw "Offline native integration exited $($info.LastTaskResult)" }
+    if (-not [IO.File]::Exists("$state\target-access.json")) { throw 'Overnight did not record target diagnostics.' }
     Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories, draft and review replay, and independent verdicts'
 } finally {
     if ($taskCreated) {
@@ -111,3 +112,5 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
     & "$repo\install\Uninstall.ps1"
     foreach ($user in $users) { Remove-LocalUser -SID $user.SID }
 }
+if (Test-Path -LiteralPath "$state\target-access.json") { throw 'Uninstall retained stale target diagnostics.' }
+Write-Output 'PASS uninstall removes the last overnight target diagnostics'

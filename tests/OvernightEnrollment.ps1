@@ -25,6 +25,8 @@ try {
     catch { if ($_.Exception.Message -notlike 'Cannot verify overnight enrollment*') { throw }; $refused=$true }
     if (-not $refused) { throw 'Live accepted an unreadable enrollment location.' }
     Write-Output 'PASS Live target selection refuses both overnight markers and unreadable marker paths'
+    $access = Join-Path $state 'target-access.json'
+    [IO.File]::WriteAllText($access,'old-access')
     function Candidate {
         $dir = [IO.Directory]::CreateDirectory((Join-Path $root 'next')).FullName
         [IO.File]::WriteAllText((Join-Path $dir 'new.json'),'new-target')
@@ -34,6 +36,7 @@ try {
         if ([IO.File]::ReadAllText((Join-Path $targets 'old.json')) -cne 'old-target' -or
             [IO.File]::Exists((Join-Path $targets 'new.json')) -or
             [IO.File]::ReadAllText((Join-Path $state 'overnight.json')) -cne 'old-budget' -or
+            [IO.File]::ReadAllText($access) -cne 'old-access' -or
             [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $state 'publisher.dpapi'))) -cne 'AQID') {
             throw 'The previous enrollment was not restored.'
         }
@@ -56,16 +59,17 @@ try {
     [IO.Directory]::Move($targets,(Join-Path $journal 'targets'))
     [IO.Directory]::Move((Candidate),$targets)
     [IO.File]::WriteAllBytes((Join-Path $state 'publisher.dpapi'),[byte[]](7,8,9))
+    [IO.File]::Move($access,(Join-Path $journal 'target-access.json'))
     Restore-PoeOvernightActivation $state
     Restore-PoeOvernightActivation $state
     Confirm-Old
-    Write-Output 'PASS interrupted publication restores the previous complete enrollment before retry'
+    Write-Output 'PASS interrupted publication restores the previous complete enrollment and target health report before retry'
 
     [IO.File]::WriteAllText($settings,'new-budget')
     Publish-PoeOvernightActivation $state (Candidate) $settings ([byte[]](4,5,6))
     if ([IO.File]::ReadAllText((Join-Path $targets 'new.json')) -cne 'new-target' -or
         [IO.File]::ReadAllText((Join-Path $state 'overnight.json')) -cne 'new-budget' -or
         [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $state 'publisher.dpapi'))) -cne 'BAUG' -or
-        @(Get-ChildItem -LiteralPath $state -Directory -Filter 'overnight-*').Count -ne 0) { throw 'Incomplete enrollment commit.' }
-    Write-Output 'PASS successful activation commits all replacement inputs and retires temporary credentials'
+        [IO.File]::Exists($access) -or @(Get-ChildItem -LiteralPath $state -Directory -Filter 'overnight-*').Count -ne 0) { throw 'Incomplete enrollment commit.' }
+    Write-Output 'PASS successful activation commits all replacement inputs and retires stale health and temporary credentials'
 } finally { if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root,$true) } }

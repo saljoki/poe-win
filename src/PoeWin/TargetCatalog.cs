@@ -30,9 +30,7 @@ internal static class TargetCatalog
     {
         if (EnrollmentIncomplete(state))
             throw new InvalidDataException("Incomplete overnight enrollment. Rerun Enable-Overnight to recover the previous settings.");
-        // Older installer versions could leave targets.previous between directory renames.
         string directory=Path.Combine(state,"targets");
-        if (!Directory.Exists(directory) && Directory.Exists(directory+".previous")) directory+=".previous";
         var entries=new SortedDictionary<string,Target>(StringComparer.Ordinal);
         var repoNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -53,9 +51,11 @@ internal static class TargetCatalog
                 throw new InvalidDataException("Duplicate target or colliding repository name");
         }
 
-        if (Directory.Exists(directory))
+        if (OperatorConsole.Present(directory))
         {
-            if (File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) throw new InvalidDataException("Invalid targets directory");
+            var attributes=File.GetAttributes(directory);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new InvalidDataException("Invalid targets directory");
             foreach (var file in Directory.EnumerateFiles(directory,"*.json")) Add(Path.GetFileNameWithoutExtension(file),file);
         }
         else Add("default",Path.Combine(state,"target.json"));

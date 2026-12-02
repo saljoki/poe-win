@@ -1,6 +1,24 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace PoeWin;
+
+internal sealed record TargetAccessReport(
+    [property: JsonPropertyName("inaccessible")] string[] Inaccessible,
+    [property: JsonPropertyName("owner_conflicts")] string[] OwnerConflicts)
+{
+    internal static TargetAccessReport Read(Stream input)
+    {
+        using var document=JsonDocument.Parse(input);
+        var root=document.RootElement;
+        // The earlier report stored only inaccessible repositories as an array.
+        var report=root.ValueKind==JsonValueKind.Array
+            ? new TargetAccessReport(root.Deserialize<string[]>()!,[])
+            : root.Deserialize<TargetAccessReport>();
+        return report is { Inaccessible: not null, OwnerConflicts: not null }
+            ? report : throw new JsonException("Incomplete target access report");
+    }
+}
 
 public sealed record HealthDisk(long FreeGb);
 public sealed record HealthPower(bool AcOnline, int? BatteryPct);
@@ -74,17 +92,17 @@ public sealed class OperatorReports(string state)
         try { if (TargetCatalog.EnrollmentIncomplete(state)) enrollmentIssue="Overnight enrollment incomplete"; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { enrollmentIssue="Overnight enrollment unreadable"; }
         if (enrollmentIssue!=null) issue=issue==null ? enrollmentIssue : issue+"; "+enrollmentIssue;
-        var inaccessible=Path.Combine(state,"target-access.json");
-        if (File.Exists(inaccessible))
+        try
         {
-            try
-            {
-                using var access=new FileStream(inaccessible,FileMode.Open,FileAccess.Read,FileShare.Read | FileShare.Delete);
-                var names=JsonSerializer.Deserialize<string[]>(access);
-                if (names is {Length:>0}) issue=string.Join("; ",new[]{issue,"Inaccessible repositories: "+string.Join(", ",names)}.OfType<string>());
-            }
-            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { issue ??= "Target access report unreadable"; }
+            using var access=new FileStream(Path.Combine(state,"target-access.json"),FileMode.Open,FileAccess.Read,FileShare.Read | FileShare.Delete);
+            var accessReport=TargetAccessReport.Read(access);
+            if (accessReport.Inaccessible.Length>0)
+                issue=string.Join("; ",new[]{issue,"Inaccessible repositories: "+string.Join(", ",accessReport.Inaccessible)}.OfType<string>());
+            if (accessReport.OwnerConflicts.Length>0)
+                issue=string.Join("; ",new[]{issue,"Queue owner conflicts: "+string.Join(", ",accessReport.OwnerConflicts)}.OfType<string>());
         }
+        catch (FileNotFoundException) { }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { issue ??= "Target access report unreadable"; }
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(state))!);
         long freeGb = drive.AvailableFreeSpace / 1073741824;
         var previous = Previous();
