@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 namespace PoeWin;
 
 public sealed class RepositoryUnavailable(string message) : HttpRequestException(message);
+internal sealed class GitHubRateLimit(HttpStatusCode status) : HttpRequestException("GitHub API rate limit",null,status);
 
 // The publisher deals exclusively in Git data. No checkout, hooks, repository
 // commands or agent processes run in the credential-bearing coordinator.
@@ -48,9 +49,14 @@ public sealed class GitHubRepository : IRepository
         if (body != null) req.Content = new StringContent(JsonSerializer.Serialize(body), System.Text.Encoding.UTF8,"application/json");
         using var response = http.Send(req,HttpCompletionOption.ResponseHeadersRead);
         if (missing && response.StatusCode == HttpStatusCode.NotFound) return default;
-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
+        if (response.StatusCode == HttpStatusCode.TooManyRequests ||
+            response.StatusCode == HttpStatusCode.Forbidden && (response.Headers.Contains("Retry-After") ||
+                response.Headers.TryGetValues("X-RateLimit-Remaining",out var remaining) && remaining.Any(n=>n.Trim()=="0")))
+            throw new GitHubRateLimit(response.StatusCode);
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ||
+            response.StatusCode == HttpStatusCode.NotFound && path.Length==0)
             throw new RepositoryUnavailable($"GitHub denied {method} {path.Split('?')[0]} ({(int)response.StatusCode})");
-        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"GitHub {method} {path.Split('?')[0]} returned {(int)response.StatusCode}");
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"GitHub {method} {path.Split('?')[0]} returned {(int)response.StatusCode}",null,response.StatusCode);
         using var input = response.Content.ReadAsStream();
         using var memory = new MemoryStream();
         var buffer = new byte[32*1024];

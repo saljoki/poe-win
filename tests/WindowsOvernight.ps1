@@ -75,6 +75,11 @@ try {
         } elseif ($entry[0].Next) {throw "On-demand $label task has an invented run time."}
     }
     Write-Output 'PASS operator schedule agrees with Task Scheduler for four owned tasks'
+    $limit=(Get-ScheduledTask -TaskPath '\' -TaskName 'PoeWin-Overnight').Settings.ExecutionTimeLimit
+    if ([Xml.XmlConvert]::ToTimeSpan($limit) -ne [TimeSpan]::FromHours(2)) {
+        throw 'Overnight task does not enforce the documented two-hour ceiling.'
+    }
+    Write-Output 'PASS overnight task enforces the two-hour ceiling'
     $script=@'
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security

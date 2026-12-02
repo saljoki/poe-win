@@ -94,6 +94,7 @@ static class OvernightChecks
         }
         Check(true,"rejects invalid Windows paths and protected edits");
         MultiTarget(state,Check);
+        FailedTargetIsolation(state,Check);
         PlanApproval(state,Check);
         Lifecycle(Check);
         var leakState=Directory.CreateDirectory(Path.Combine(state,"credential-case")).FullName;
@@ -239,6 +240,51 @@ static class OvernightChecks
         try { TargetCatalog.MaxUnits(state); throw new Exception("Accepted excessive cap"); } catch (InvalidDataException) { }
     }
 
+    static void FailedTargetIsolation(string home, Action<bool,string> check)
+    {
+        var alpha = Target with { Repository="sample/alpha" };
+        var beta = Target with { Repository="sample/beta" };
+        foreach (string fault in new[]{"test","tree","reconcile","cancel"})
+        {
+            string state = Directory.CreateDirectory(Path.Combine(home,"target-"+fault,"state")).FullName;
+            var queue = new QueueStore(state);
+            using var a = new RepoService(alpha.Repository,false) { UnsupportedEntry=fault=="tree", ForeignRef=fault=="reconcile" };
+            using var b = new RepoService(beta.Repository,false) { SpecBody=SpecText.Replace("priority: 1","priority: 3") };
+            using var httpA = new HttpClient(a);
+            using var httpB = new HttpClient(b);
+            var jobsA = new Jobs { FailTest=fault=="test" };
+            using var sink = new TelegramSink();
+            var notify = new Notifier(state,sink,new("123456:"+new string('T',35),"-1001"));
+            var night = new Coordinator(state,[
+                new Pipeline(state,alpha,new GitHubRepository(httpA,alpha),jobsA),
+                new Pipeline(state,beta,new GitHubRepository(httpB,beta),new Jobs())],notify);
+            if (fault=="cancel")
+            {
+                var store = new RunStore(state);
+                jobsA.ReviewAction = () => File.WriteAllText(store.CancelPath(store.Current()!.Id),"");
+                try { night.Run(4); throw new Exception("Operator cancellation was swallowed"); }
+                catch (OperationCanceledException) { }
+                check(b.PrCreated==0 && sink.Texts.Count==0,"operator cancellation stops the entire activation");
+                continue;
+            }
+            if (fault=="reconcile")
+            {
+                const string run = "build-alpha-20261122-0100-abcd";
+                queue.Apply(alpha.Repository,Spec,"ready",ProjectFiles.Blob(Encoding.UTF8.GetBytes(SpecText)));
+                queue.Apply(alpha.Repository,Spec,"claim",run);
+                queue.Apply(alpha.Repository,Spec,"tested",run,"poe/pending",Built);
+            }
+            try { night.Run(2); throw new Exception("Activation succeeded with a failed target: "+fault); }
+            catch (ActivationFailure ex) when (ex.Message.Contains(alpha.Repository,StringComparison.Ordinal)) { }
+            check(queue.Read()["beta:"+Spec].State=="review" && b.PrCreated==1 && b.ReviewPosts==0 &&
+                sink.Texts.Count==1 && sink.Texts[0].Contains(alpha.Repository),
+                fault+" failure counts one unit, alerts once for alpha, and beta builds in the same activation");
+            if (fault=="test") check(queue.Read()["alpha:"+Spec].Attempts==1,"failed target retains its build attempt");
+            if (fault=="reconcile") check(queue.Read()["alpha:"+Spec].PublishIntent?.Head==Built,
+                "foreign branch head leaves the original tested intent pending");
+        }
+    }
+
     static void PlanApproval(string home,Action<bool,string> Check)
     {
         string state=Directory.CreateDirectory(Path.Combine(home,"plan-case")).FullName;
@@ -311,11 +357,16 @@ static class OvernightChecks
         // The first fixture repository loses the reply after its draft and
         // review are each recorded remotely. New activations must reconcile
         // both receipts and still process the second target exactly once.
-        foreach(string expected in new[]{"Simulated response loss after creation","Simulated loss after review submission"})
+        void RunWithLostReply()
         {
-            try { coordinator.Run(TargetCatalog.MaxUnits(state)); throw new Exception("Expected lost publication or review response"); }
-            catch(HttpRequestException ex) when(ex.Message==expected) {}
+            try { coordinator.Run(TargetCatalog.MaxUnits(state)); throw new Exception("Expected a failed activation"); }
+            catch (ActivationFailure ex) when (ex.Message.Contains(configured[0].Repository + " (HttpRequestException)")) { }
         }
+        RunWithLostReply();
+        if (second.PrCreated!=1 || second.ReviewPosts!=1 || first.PrCreated!=1 || first.ReviewPosts!=0 ||
+            !new QueueStore(state).Read().Values.Any(e=>e.Owner+"/"+e.Repo==configured[1].Repository && e.State=="awaiting_human"))
+            throw new Exception("The second target must complete in the first activation despite the lost draft reply");
+        RunWithLostReply();
         coordinator.Run(TargetCatalog.MaxUnits(state));
         if (new QueueStore(state).Read().Values.Count(e=>e.State=="awaiting_human")!=2 ||
             first.PrCreated!=1 || second.PrCreated!=1 || first.ReviewPosts!=1 || second.ReviewPosts!=1)
@@ -436,7 +487,7 @@ static class OvernightChecks
 
     sealed class RepoService(string repository="sample/demo",bool loseReplies=true) : HttpMessageHandler
     {
-        public bool Inaccessible,ContentsDenied,ExtraSpec; public int Calls,PrCreated,ReviewPosts; string? reviewBody; public bool Drift,Merged,Held; string? branch;
+        public bool Inaccessible,ContentsDenied,ExtraSpec,UnsupportedEntry,ForeignRef; public int Calls,PrCreated,ReviewPosts; string? reviewBody; public bool Drift,Merged,Held; string? branch;
         public string SpecBody=SpecText;
         protected override HttpResponseMessage Send(HttpRequestMessage req,CancellationToken cancel)
         {
@@ -461,6 +512,7 @@ static class OvernightChecks
             else if (path=="git/trees/"+Tree1 || path=="git/trees/"+Tree2)
             {
                 var files=new Dictionary<string,string>{{Spec,SpecBody},{"src/result.txt",path.EndsWith(Tree1)?"old":"new"}};
+                if (UnsupportedEntry) files.Add("docs/read me.txt","old");
                 if (ExtraSpec) files.Add("specs/extra.md",ExtraText);
                 output=new {truncated=false,tree=files.Select(x=>new {path=x.Key,type="blob",mode="100644",sha=ProjectFiles.Blob(Encoding.UTF8.GetBytes(x.Value)),size=Encoding.UTF8.GetByteCount(x.Value)})};
             }
@@ -473,8 +525,8 @@ static class OvernightChecks
             else if (method=="POST" && path=="git/commits" && body.GetProperty("parents")[0].GetString()==Base) output=new {sha=Built};
             else if (path.StartsWith("git/ref/heads/poe/"))
             {
-                if (branch==null) return new(HttpStatusCode.NotFound);
-                output=Ref(Built);
+                if (branch==null && !ForeignRef) return new(HttpStatusCode.NotFound);
+                output=Ref(ForeignRef?Other:Built);
             }
             else if (method=="POST" && path=="git/refs" && body.GetProperty("sha").GetString()==Built)
             {

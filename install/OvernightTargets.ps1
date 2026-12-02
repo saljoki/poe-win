@@ -12,6 +12,7 @@ function Assert-PoeActiveOvernightEnrollment([string]$State) {
 function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nullable[int]]$MaxUnits,[byte[]]$Cipher,[scriptblock]$Enroll) {
     Restore-PoeOvernightActivation $State
     $dest = Join-Path $State 'targets'
+    # Recover an older installer's directory swap when upgrading.
     $previous = "$dest.previous"
     $legacy = Join-Path $State 'target.json'
     $archive = "$legacy.migrated"
