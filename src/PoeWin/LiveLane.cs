@@ -96,14 +96,17 @@ internal static class LiveLane
 
     enum Escape { Text, Start, Csi, Osc, OscEnd }
 
-    internal static async Task<bool> SetupPrompt(TextReader reader)
+    internal static async Task<bool> SetupPrompt(TextReader reader, Func<TimeSpan>? elapsed = null)
     {
+        var clock = Stopwatch.StartNew();
+        elapsed ??= () => clock.Elapsed;
         var buffer = new char[1024];
         string overlap = "";
         Escape escape = Escape.Text;
         int n;
         while ((n = await reader.ReadAsync(buffer)) > 0)
         {
+            if (elapsed() >= TimeSpan.FromMinutes(1)) return false;
             // ConPTY emits VT. Formatting can split a prompt, and terminal titles
             // can contain arbitrary text that was never presented as a prompt.
             var plain = new System.Text.StringBuilder(overlap);

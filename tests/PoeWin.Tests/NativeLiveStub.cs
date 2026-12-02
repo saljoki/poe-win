@@ -21,7 +21,8 @@ internal static class NativeLiveStub
         {
             case ["credential-manager","get"]:
                 if (Console.In.ReadToEnd() is not ("protocol=https\nhost=github.com\n\n" or
-                    "protocol=https\nhost=github.com\npath=sample/live\n\n" or "protocol=https\nhost=github.com\npath=sample/live.git\n\n"))
+                    "protocol=https\nhost=github.com\npath=sample/live\n\n" or "protocol=https\nhost=github.com\npath=sample/live.git\n\n" or
+                    "protocol=https\nhost=github.com\npath=sample/replacement\n\n" or "protocol=https\nhost=github.com\npath=sample/replacement.git\n\n"))
                     throw new Exception("Wrong GCM query");
                 return true;
             case ["-c","credential.helper=","clone","--",var origin,var name]:
@@ -34,7 +35,7 @@ internal static class NativeLiveStub
                 Console.WriteLine("false"); return true;
             case ["rev-parse","--show-toplevel"]:
                 Console.WriteLine(cwd); return true;
-            case ["remote-control","--spawn","worktree","--capacity","3","--name","poe-live-drill"]:
+            case ["remote-control","--spawn","worktree","--capacity","3","--name","poe-live-drill" or "poe-live-replacement"]:
                 if (Console.IsOutputRedirected || Console.IsInputRedirected || Console.IsErrorRedirected)
                     throw new Exception("CLI requires a terminal");
                 string config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".claude.json");

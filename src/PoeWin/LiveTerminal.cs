@@ -39,12 +39,9 @@ internal sealed class LiveTerminal : IDisposable
         {
             try
             {
-                if (await LiveLane.SetupPrompt(output))
-                {
-                    detected.TrySetResult(true);
-                    var discard = new char[1024];
-                    while (await output.ReadAsync(discard) != 0) { }
-                }
+                detected.TrySetResult(await LiveLane.SetupPrompt(output));
+                var discard = new char[1024];
+                while (await output.ReadAsync(discard) != 0) { }
             }
             catch (IOException) { }
             finally { detected.TrySetResult(false); }

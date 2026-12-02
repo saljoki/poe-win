@@ -20,7 +20,7 @@ The default binaries are `%ProgramFiles%\Git\cmd\git.exe` and the live user's `%
 claude remote-control --spawn worktree --capacity 3 --name poe-alpha
 ```
 
-5. From elevated PowerShell, stop and restart `PoeWin-Live` after approval. A `needs_setup` status means the CLI still requires that account's trust or enablement. A repeatedly exiting CLI backs off after 2, 4, 8, 16 and 32 seconds, then stops after five restarts within ten minutes. Inspect the clone and login as the live user before restarting the task. Stop the task before reconfiguring or uninstalling. User-owned clones, login and preferences remain in the profile.
+5. After approval, stop and start `PoeWin-Live` from elevated PowerShell. A session in `needs_setup` waits for this operator action. Other exits enter `backoff`: restart delays begin at 2, 4, 8, 16 and 32 seconds. At five restarts in ten minutes, the next attempt waits until the oldest restart leaves the window. Task Scheduler can retry a failed supervisor three times at one-minute intervals. Re-enrollment and uninstall stop the owned Live task and wait for it to leave Running before modifying the enrollment. User-owned clones, login and preferences stay in the profile.
 
 ### Private repositories and publication
 
@@ -31,10 +31,20 @@ git clone D:\transfer\alpha.bundle "$env:USERPROFILE\poe-live\alpha"
 git -C "$env:USERPROFILE\poe-live\alpha" remote set-url origin https://github.com/OWNER/REPOSITORY.git
 ```
 
-Enrollment checks the full clone, repository root and origin. It refuses a GitHub credential returned by GCM and any lookup failure it cannot identify as an empty, non-interactive store. The live account cannot read the coordinator's publishing credentials or state. The actor running Git in that profile controls any credentials subsequently configured by the operator. Poe installs no plugins, hooks, MCP servers or chat integrations in this profile. The WhatsApp chat account is separate.
+Enrollment checks the full clone, repository root and origin. It refuses a GitHub credential returned by GCM and any lookup failure it cannot identify as an empty, non-interactive store. The live account cannot read the coordinator's publishing credentials or state. The check covers Git Credential Manager only, at enrollment. Git’s file-based credential store, SSH keys and URL rewrites, a separate push URL, GitHub CLI login, credential helpers other than GCM, and environment tokens are outside its scope. Keep the dedicated profile free of these credentials. A bundle-seeded private clone has no authenticated fetch after enrollment. Supply a refreshed bundle from a trusted checkout when it needs new objects. Poe installs no plugins, hooks, MCP servers or chat integrations in this profile. The WhatsApp chat account is separate.
 
 ### What health reads
 
-The supervisor holds a kill-on-close Windows Job Object for each CLI and its descendants. It uses a private Windows pseudoconsole so the CLI gets real terminal handles in its scheduled logon session. It examines terminal output only for setup prompts, then discards it. It publishes fixed status values, restart counts and exit codes in `%ProgramData%\PoeWin\live-status.json`. The live SID can modify this one file. The coordinator checks its schema, size, configured target names and five-minute freshness. Stale, absent or invalid status reads as stopped. The Health task sends alerts when a running repo stops or enters backoff or setup, and when it recovers.
+The supervisor holds a kill-on-close Windows Job Object for each CLI and its descendants. It uses a private Windows pseudoconsole so the CLI gets real terminal handles in its scheduled logon session. It checks terminal output for consent or workspace-trust prompts during the first minute. It continues draining the terminal for the life of the process. It publishes fixed status values, restart counts and exit codes in `%ProgramData%\PoeWin\live-status.json`. The live SID can modify this one file. The coordinator checks its schema, size, configured target names and five-minute freshness. Stale, absent or invalid status reads as stopped. The Health task sends alerts when a running repo stops or enters backoff or setup, and when it recovers.
 
 Run `tests/WindowsLive.ps1 -Payload <published-win-x64> -StubPayload <published-test-stubs>` on a disposable Windows machine with offline, on-demand pilot tasks. The fixture exercises Task Scheduler, the ordinary SID, terminal handles, restart reporting and descendant cleanup without contacting any provider.
+
+
+## Real-client Windows 11 pilot
+
+Record the Windows build, installed Claude CLI version, and pass or fail for each check. Use a disposable repo and the dedicated Live account. Keep transcripts and credentials out of the evidence.
+
+- Enroll a clean clone. Verify that the installed Claude client recognizes the project trust entry in `.claude.json`. With Remote Control approval outstanding, check whether the actual prompt is detected through the scheduled pseudoconsole within one minute and the dashboard reports `needs_setup`. Complete consent interactively, restart the task and open the expected session from the operator’s Claude app.
+- Keep the session open past one minute. Confirm ordinary session output containing the words “enable remote control?” leaves the session running.
+- With Internet access temporarily unavailable, start the Live task and record whether this CLI exits or waits. Restore the connection after ten minutes and confirm the session becomes usable from the app without a manual task restart. If the CLI exits repeatedly, verify the heartbeat stays in `backoff` through the retry window and then recovers.
+- Re-enroll with a different target while Live is running. Confirm the old CLI tree exits and the new target alone appears in the heartbeat and the app. Sign out, then reboot the disposable Windows 11 machine and confirm the selected session returns. Uninstall while it is running and confirm the task and session processes exit.

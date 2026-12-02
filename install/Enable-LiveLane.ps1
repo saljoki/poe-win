@@ -35,7 +35,7 @@ try {
     $tag=[IO.File]::ReadAllText("$state\task-owner")
     $task='PoeWin-Live'
     $setupTask='PoeWin-LiveSetup'
-    Assert-PoeTask $task $tag
+    Assert-PoeTask $task $tag -AllowRunningLive
     Assert-PoeTask $setupTask $tag
     $targets="$state\targets"
     if (-not [IO.Directory]::Exists($targets) -and [IO.Directory]::Exists("$targets.previous")) { $targets="$targets.previous" }
@@ -47,13 +47,14 @@ try {
         if ($repository -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9][A-Za-z0-9_-]{0,99}\z') { throw "Invalid full repository name for $name" }
         $selected[$name]=$repository
     }
+    $payload=Get-PoeVersionedPayload $root ([IO.File]::ReadAllText("$state\version"))
     $manageBatch=$true
     Enable-PoeBatchLogon $state $sid $Live
+    Stop-PoeOwnedLive $tag
     Set-OperatorDirectory $dir $sid
     $cfg=@{Sid=$sid.Value;ClaudeExe=$(if($ClaudeExe){$ClaudeExe});GitExe=$(if($GitExe){$GitExe});Repos=$selected}
     $pending="$dir\pending.json"
     [IO.File]::WriteAllText($pending,($cfg|ConvertTo-Json -Depth 4 -Compress))
-    $payload=Join-Path $root ([IO.File]::ReadAllText("$state\version"))
     $registration=@{User=$Live.UserName;Password=$Live.GetNetworkCredential().Password;RunLevel='Limited';Description=$tag;Force=$true}
     # The batch logon owns the profile, GCM lookup, clone and trust writes.
     # An administrator never opens the account's Git or Claude configuration.
@@ -120,7 +121,7 @@ try {
     if ([IO.File]::Exists($config)) { [IO.File]::Replace($pending,$config,$null) } else { [IO.File]::Move($pending,$config) }
     [IO.File]::WriteAllText("$state\live.sid",$sid.Value)
     $action=New-ScheduledTaskAction -Execute "$payload\PoeWin.exe" -Argument live -WorkingDirectory $dir
-    $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName $task -Action $action -Settings $settings -Trigger (New-ScheduledTaskTrigger -AtStartup) @registration|Out-Null
     Start-ScheduledTask -TaskName $task
     Write-Output 'Started PoeWin-Live. Complete the one-time Remote Control approval in each clone as PoeWinLive.'

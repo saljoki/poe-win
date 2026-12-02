@@ -12,7 +12,8 @@ try {
     $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-Live','PoeWin-LiveSetup','PoeWin-WhatsApp')
     $restoreTask='PoeWin-RestoreWorkerRegistry'
     Assert-PoeTask $restoreTask $taskTag
-    foreach ($name in $tasks) { Assert-PoeTask $name $taskTag }
+    foreach ($name in $tasks) { Assert-PoeTask $name $taskTag -AllowRunningLive:($name -ceq 'PoeWin-Live') }
+    Stop-PoeOwnedLive $taskTag
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false

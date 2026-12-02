@@ -15,9 +15,40 @@ Assert-PoeTask 'PoeWin-Fixture' $tag
 $fixtureTasks[0].State = 'Running'
 Expect-Refusal 'busy'
 Write-Output 'PASS task ownership: empty, foreign, owned and busy'
+& {
+    $task=[pscustomobject]@{TaskPath='\';TaskName='PoeWin-Live';Description='foreign';State='Running'}
+    $calls=@{stops=0;polls=0}
+    function Get-ScheduledTask {
+        [CmdletBinding()] param()
+        if ($calls.stops -and ++$calls.polls -ge 2) { $task.State='Ready' }
+        $task
+    }
+    function Stop-ScheduledTask {
+        [CmdletBinding()] param($TaskName,$TaskPath)
+        if ($TaskName -cne 'PoeWin-Live' -or $TaskPath -cne '\') { throw 'Stopped an unexpected task.' }
+        $calls.stops++
+    }
+    try { Stop-PoeOwnedLive $tag; throw 'Stopped a foreign Live task.' }
+    catch { if ($_.Exception.Message -notlike '*unowned*') {throw} }
+    if ($calls.stops) { throw 'Foreign task was stopped.' }
+    $task.Description=$tag
+    Assert-PoeTask 'PoeWin-Live' $tag -AllowRunningLive
+    Stop-PoeOwnedLive $tag
+    Stop-PoeOwnedLive $tag
+    if ($calls.stops -ne 1 -or $calls.polls -lt 2 -or $task.State -ne 'Ready') { throw 'Did not wait for the running Live task or stopped it twice.' }
+    Write-Output 'PASS only owned Live tasks stop, polling until the current run exits'
+}
 . (Join-Path $PSScriptRoot '../install/RoleIdentity.ps1')
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 try {
+    . (Join-Path $PSScriptRoot '../install/OperatorCommon.ps1')
+    $hash='A0'*32
+    if ((Get-PoeVersionedPayload $tmp $hash) -cne (Join-Path $tmp $hash)) {throw 'Valid installed version refused.'}
+    foreach ($bad in @(('../'+$hash),($hash+[Environment]::NewLine),($hash.Substring(1)),('g'*64))) {
+        try { Get-PoeVersionedPayload $tmp $bad; throw 'Accepted invalid installed version.' }
+        catch { if ($_.Exception.Message -cne 'Invalid installed version') {throw} }
+    }
+    Write-Output 'PASS Live payload lookup accepts exactly a 64-digit hexadecimal version'
     [IO.Directory]::CreateDirectory("$tmp/state")|Out-Null
     [IO.Directory]::CreateDirectory("$tmp/agent-Author")|Out-Null
     [IO.File]::WriteAllText("$tmp/state/worker.sid",'worker')

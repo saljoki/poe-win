@@ -20,7 +20,14 @@ internal static class LiveChecks
             retry.Exited(t, 1);
             t += TimeSpan.FromSeconds(2 << i);
         }
-        Check(retry.Status.State == "stopped" && retry.Next == null, "sixth exit exhausts five restarts");
+        var firstSlot = TimeSpan.FromSeconds(602);
+        Check(retry.Status.State == "backoff" && retry.Next == firstSlot, "five actual restarts defer until the oldest leaves the ten-minute window");
+        retry.Starting(firstSlot);
+        retry.Exited(firstSlot, 1);
+        Check(retry.Status.Restarts == 6 && retry.Next == TimeSpan.FromSeconds(606), "a continuing outage recovers one restart slot at a time");
+        retry.Starting(retry.Next!.Value);
+        retry.Exited(TimeSpan.FromSeconds(606), LiveLane.NeedsSetup);
+        Check(retry.Status.State == "needs_setup" && retry.Next == null, "a setup prompt overrides even a full restart window");
         var later = new LiveRetry();
         later.Starting(TimeSpan.Zero);
         later.Exited(TimeSpan.Zero, 2);
@@ -30,6 +37,10 @@ internal static class LiveChecks
         later.Starting(later.Next!.Value);
         later.Exited(TimeSpan.FromMinutes(12), LiveLane.NeedsSetup);
         Check(later.Status.State == "needs_setup" && later.Next == null, "setup refusal stops retrying");
+        const string consent = "Enable Remote Control?";
+        Check(LiveLane.SetupPrompt(new StringReader(consent), () => TimeSpan.FromSeconds(59)).Result &&
+            !LiveLane.SetupPrompt(new StringReader(consent), () => TimeSpan.FromMinutes(1)).Result,
+            "only startup output before the one-minute cutoff can request setup");
         foreach (var prompt in new[]{"Workspace not trusted","Enable Remote Control?"})
             Check(LiveLane.SetupPrompt(new StringReader(new string('x',1018) + prompt)).Result, "streaming recognition across chunks: " + prompt);
         Check(!LiveLane.SetupPrompt(new StringReader("Claude ready")).Result, "regular CLI output does not signal setup");

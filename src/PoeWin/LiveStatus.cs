@@ -98,8 +98,9 @@ internal sealed class LiveRetry
     internal void Exited(TimeSpan now, int code)
     {
         while (recent.TryPeek(out var old) && now - old >= TimeSpan.FromMinutes(10)) recent.Dequeue();
-        string state = code == LiveLane.NeedsSetup ? "needs_setup" : recent.Count >= 5 ? "stopped" : "backoff";
-        Next = state == "backoff" ? now + TimeSpan.FromSeconds(2 << recent.Count) : null;
+        string state = code == LiveLane.NeedsSetup ? "needs_setup" : "backoff";
+        Next = code == LiveLane.NeedsSetup ? null : recent.Count >= 5 ? recent.Peek() + TimeSpan.FromMinutes(10)
+            : now + TimeSpan.FromSeconds(2 << recent.Count);
         Status = Status with { State = state, LastExit = code };
     }
 }
