@@ -1,0 +1,59 @@
+# Cross-platform disk transaction with synthetic bytes and disposable fixture paths.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot '../install/OvernightTargets.ps1')
+$root = Join-Path ([IO.Path]::GetTempPath()) ('poe-enroll-'+[guid]::NewGuid().ToString('N'))
+try {
+    $state = [IO.Directory]::CreateDirectory((Join-Path $root 'state')).FullName
+    $targets = [IO.Directory]::CreateDirectory((Join-Path $state 'targets')).FullName
+    [IO.File]::WriteAllText((Join-Path $targets 'old.json'),'old-target')
+    [IO.File]::WriteAllText((Join-Path $state 'overnight.json'),'old-budget')
+    [IO.File]::WriteAllBytes((Join-Path $state 'publisher.dpapi'),[byte[]](1,2,3))
+    $access = Join-Path $state 'target-access.json'
+    [IO.File]::WriteAllText($access,'old-access')
+    function Candidate {
+        $dir = [IO.Directory]::CreateDirectory((Join-Path $root 'next')).FullName
+        [IO.File]::WriteAllText((Join-Path $dir 'new.json'),'new-target')
+        return $dir
+    }
+    function Confirm-Old {
+        if ([IO.File]::ReadAllText((Join-Path $targets 'old.json')) -cne 'old-target' -or
+            [IO.File]::Exists((Join-Path $targets 'new.json')) -or
+            [IO.File]::ReadAllText((Join-Path $state 'overnight.json')) -cne 'old-budget' -or
+            [IO.File]::ReadAllText($access) -cne 'old-access' -or
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $state 'publisher.dpapi'))) -cne 'AQID') {
+            throw 'The previous enrollment was not restored.'
+        }
+    }
+    $settings = Join-Path $root 'new-budget'
+    $failed = $false
+    try { Publish-PoeOvernightActivation $state (Candidate) $settings ([byte[]](4,5,6)) }
+    catch { if ($_.Exception.GetBaseException() -isnot [IO.FileNotFoundException]) { throw }; $failed=$true }
+    if (-not $failed) { throw 'Missing staged settings should fail after the target swap.' }
+    Confirm-Old
+    Write-Output 'PASS a failed target swap preserves the previous target, budget and publisher'
+
+    # Interrupt after the old target directory has moved and the new credential
+    # has landed, then recover twice to exercise idempotent restart.
+    $journal = [IO.Directory]::CreateDirectory((Join-Path $state 'overnight-rollback')).FullName
+    foreach ($name in @('publisher.dpapi','overnight.json')) {
+        [IO.File]::Copy((Join-Path $state $name),(Join-Path $journal $name))
+    }
+    [IO.File]::WriteAllText((Join-Path $journal 'had-targets'),'')
+    [IO.Directory]::Move($targets,(Join-Path $journal 'targets'))
+    [IO.Directory]::Move((Candidate),$targets)
+    [IO.File]::WriteAllBytes((Join-Path $state 'publisher.dpapi'),[byte[]](7,8,9))
+    [IO.File]::Move($access,(Join-Path $journal 'target-access.json'))
+    Restore-PoeOvernightActivation $state
+    Restore-PoeOvernightActivation $state
+    Confirm-Old
+    Write-Output 'PASS interrupted publication restores the previous complete enrollment and target health report before retry'
+
+    [IO.File]::WriteAllText($settings,'new-budget')
+    Publish-PoeOvernightActivation $state (Candidate) $settings ([byte[]](4,5,6))
+    if ([IO.File]::ReadAllText((Join-Path $targets 'new.json')) -cne 'new-target' -or
+        [IO.File]::ReadAllText((Join-Path $state 'overnight.json')) -cne 'new-budget' -or
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $state 'publisher.dpapi'))) -cne 'BAUG' -or
+        [IO.File]::Exists($access) -or @(Get-ChildItem -LiteralPath $state -Directory -Filter 'overnight-*').Count -ne 0) { throw 'Incomplete enrollment commit.' }
+    Write-Output 'PASS successful activation commits all replacement inputs and retires stale health and temporary credentials'
+} finally { if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root,$true) } }

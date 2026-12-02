@@ -32,7 +32,35 @@ try {
     }
     $target=@{Repository='sample/demo';Base='main';EditRoots=@('src');TestExe=$exe;TestArgs=@('--native-test');SetupExe=$exe;SetupArgs=@('--native-setup')}
     [IO.File]::WriteAllText("$state\drill-target.json",($target|ConvertTo-Json))
-    & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json" -Author $credentials[0] -Reviewer $credentials[1] -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
+    $target.Repository='sample/second'
+    [IO.File]::WriteAllText("$state\drill-second.json",($target|ConvertTo-Json))
+    & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json","$state\drill-second.json" -Author $credentials[0] -Reviewer $credentials[1] -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
+    # Attempt to replace every enrollment input. The second account fails its
+    # real Windows password logon before a new generation or task is published.
+    function Get-EnrollmentEvidence {
+        foreach ($path in @("$state\overnight.json","$state\publisher.dpapi","$root\agent-Author\role.json","$root\agent-Reviewer\role.json") +
+                @(Get-ChildItem -LiteralPath "$state\targets" -File | Sort-Object Name | ForEach-Object { $_.FullName })) {
+            (Get-FileHash -LiteralPath $path).Hash
+        }
+        foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')) {
+            Export-ScheduledTask -TaskPath '\' -TaskName $name
+        }
+    }
+    $before = @(Get-EnrollmentEvidence) -join [Environment]::NewLine
+    $target.Repository = 'sample/replacement'
+    [IO.File]::WriteAllText("$state\drill-replacement.json",($target | ConvertTo-Json))
+    $wrong = [PSCredential]::new($credentials[1].UserName,(ConvertTo-SecureString ([guid]::NewGuid().ToString('N')) -AsPlainText -Force))
+    $refused = $false
+    try {
+        & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-replacement.json" -MaxUnitsPerRun 9 -Author $credentials[0] -Reviewer $wrong -CodexExe $exe -ClaudeExe $exe -GitHubToken (ConvertTo-SecureString 'different-offline-canary' -AsPlainText -Force)
+    } catch {
+        if ($_.Exception.Message -notmatch 'Batch logon preflight failed.*Win32 1326') { throw }
+        $refused = $true
+    }
+    if (-not $refused -or (Test-Path -LiteralPath "$state\overnight-roles-pending") -or $before -cne (@(Get-EnrollmentEvidence) -join [Environment]::NewLine)) {
+        throw 'Failed reenrollment changed an active target, budget, publisher credential, role or scheduled task.'
+    }
+    Write-Output 'PASS bad reviewer password preserves the previous enrollment and registered tasks'
     $scheduleJson=& "$root\offline-stubs\PoeWin.Tests.exe" --native-schedule-report
     if ($LASTEXITCODE) {throw 'Native task schedule read failed.'}
     $schedule=$scheduleJson | ConvertFrom-Json
@@ -47,6 +75,11 @@ try {
         } elseif ($entry[0].Next) {throw "On-demand $label task has an invented run time."}
     }
     Write-Output 'PASS operator schedule agrees with Task Scheduler for four owned tasks'
+    $limit=(Get-ScheduledTask -TaskPath '\' -TaskName 'PoeWin-Overnight').Settings.ExecutionTimeLimit
+    if ([Xml.XmlConvert]::ToTimeSpan($limit) -ne [TimeSpan]::FromHours(2)) {
+        throw 'Overnight task does not enforce the documented two-hour ceiling.'
+    }
+    Write-Output 'PASS overnight task enforces the two-hour ceiling'
     $script=@'
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security
@@ -68,7 +101,8 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
         if ($watch.Elapsed.TotalMinutes -gt 5) { throw 'Offline native integration timed out' }
     } while ($running -eq 'Running' -or $info.LastRunTime.Year -lt 2000)
     if ($info.LastTaskResult -ne 0) { throw "Offline native integration exited $($info.LastTaskResult)" }
-    Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, draft replay and independent verdict'
+    if (-not [IO.File]::Exists("$state\target-access.json")) { throw 'Overnight did not record target diagnostics.' }
+    Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories, draft and review replay, and independent verdicts'
 } finally {
     if ($taskCreated) {
         Stop-ScheduledTask 'PoeWin-OvernightDrill' -ErrorAction SilentlyContinue
@@ -78,3 +112,5 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
     & "$repo\install\Uninstall.ps1"
     foreach ($user in $users) { Remove-LocalUser -SID $user.SID }
 }
+if (Test-Path -LiteralPath "$state\target-access.json") { throw 'Uninstall retained stale target diagnostics.' }
+Write-Output 'PASS uninstall removes the last overnight target diagnostics'

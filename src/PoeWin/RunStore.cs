@@ -205,7 +205,7 @@ public sealed class RunStore(string state)
         }
         var history = Scorecard.Build(DashboardRows(), queueOk ? entries.Values : null, DateOnly.FromDateTime(DateTime.Today));
         var recent=last.Reverse().Select(r=>Safe(()=>(object)new {
-            id=Id(r),job=S(r,"job"),spec=S(r,"spec"),status=r.TryGetProperty("status",out var st)?st.ToString():"",
+            id=Id(r),job=S(r,"job"),repo=S(r,"repo"),spec=S(r,"spec"),status=r.TryGetProperty("status",out var st)?st.ToString():"",
             summary=Short(r.TryGetProperty("summary",out var msg)?msg.ToString():""),started=S(r,"started"),ended=S(r,"ended"),
             pr=PrUrl(r),verdict=S(r,"verdict"),events=RunDiagnostics.Export(r).ToArray(),
             diff=r.TryGetProperty("diff",out var d) && d.ValueKind==JsonValueKind.Object ? d.Clone() : (JsonElement?)null })).Where(x=>x!=null).ToArray();
@@ -223,9 +223,9 @@ public sealed class RunStore(string state)
         static string Cell(JsonElement r, string key) => r.TryGetProperty(key, out var val)
             ? WebUtility.HtmlEncode(val.ToString()) : "";
         var rows = Rows().TakeLast(50).Reverse().Select(r =>
-            $"<tr><td>{Cell(r,"id")}</td><td>{Cell(r,"status")}</td><td>{Cell(r,"summary")}</td></tr>");
+            $"<tr><td>{Cell(r,"id")}</td><td>{Cell(r,"repo")}</td><td>{Cell(r,"status")}</td><td>{Cell(r,"summary")}</td></tr>");
         Atomic(Dashboard, "<!doctype html><html lang=en><meta charset=utf-8><title>Poe runs</title>" +
-            "<h1>Recent Poe runs</h1><table><thead><tr><th>Run</th><th>Status</th><th>Result</th></tr></thead>" +
+            "<h1>Recent Poe runs</h1><table><thead><tr><th>Run</th><th>Repository</th><th>Status</th><th>Result</th></tr></thead>" +
             "<tbody>" + string.Join("\n", rows) + "</tbody></table></html>");
     }
 }

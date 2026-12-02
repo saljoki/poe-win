@@ -69,18 +69,22 @@ static class Program
                 case ["agent", var role]:
                     AgentBroker.Serve(role).GetAwaiter().GetResult();
                     return 0;
+                case ["validate-targets", var stage] when Regex.IsMatch(stage,@"\Atargets-stage-[a-f0-9]{32}\z"):
+                    foreach (var candidate in TargetCatalog.Load(Path.Combine(State,stage)).Values)
+                        new QueueStore(State).CheckRepositoryOwner(candidate.Repository);
+                    TargetCatalog.MaxUnits(Path.Combine(State,stage));
+                    return 0;
                 case ["overnight"]:
-                    var target = System.Text.Json.JsonSerializer.Deserialize<Target>(
-                        File.ReadAllText(Path.Combine(State,"target.json")),
-                        new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive=true, RespectNullableAnnotations=true,
-                            RespectRequiredConstructorParameters=true,
-                            UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow }) ?? throw new InvalidDataException("Missing target");
                     string workerPassword = Console.ReadLine() ?? throw new InvalidDataException("Missing worker credential");
-                    using (var http = GitHubRepository.Client(Console.ReadLine() ?? throw new InvalidDataException("Missing publishing token")))
+                    using (store.Lock())
                     {
-                        var pipeline = new Pipeline(State,target,new GitHubRepository(http,target),
-                            new NativeJobs(Home,workerPassword,target));
-                        for (int tick=0; tick<4 && pipeline.Tick(); tick++) { }
+                        var targets=TargetCatalog.Load(State);
+                        using var http = GitHubRepository.Publisher(State);
+                        var pipelines=new List<Pipeline>();
+                        foreach (var target in targets.Values)
+                            pipelines.Add(new Pipeline(State,target,new GitHubRepository(http,target),
+                                new NativeJobs(Home,workerPassword,target)));
+                        new Coordinator(State,pipelines).Run(TargetCatalog.MaxUnits(State));
                     }
                     return 0;
                 case ["health"]:

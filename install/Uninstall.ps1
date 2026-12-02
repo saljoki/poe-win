@@ -71,6 +71,8 @@ try {
     $waKey=Join-Path (Split-Path $state) 'whatsapp/key.dpapi'
     if ([IO.File]::Exists($waKey)) { [IO.File]::Delete($waKey) }
     if ($user) { Remove-LocalUser -SID $user.SID }
-    foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','telegram.dpapi','chat.sid','operator.sid','task-owner','worker-package-version')) { [IO.File]::Delete((Join-Path $state $name)) }
+    . (Join-Path $PSScriptRoot OvernightTargets.ps1)
+    Restore-PoeOvernightActivation $state
+    foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','telegram.dpapi','chat.sid','operator.sid','task-owner','worker-package-version','overnight-roles-pending','target-access.json')) { [IO.File]::Delete((Join-Path $state $name)) }
 } finally { $guard.Dispose() }
 Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace and versioned binaries retained for operator inspection.'

@@ -5,6 +5,9 @@ using System.Text.RegularExpressions;
 
 namespace PoeWin;
 
+public sealed class RepositoryUnavailable(string message) : HttpRequestException(message);
+internal sealed class GitHubRateLimit(HttpStatusCode status) : HttpRequestException("GitHub API rate limit",null,status);
+
 // The publisher deals exclusively in Git data. No checkout, hooks, repository
 // commands or agent processes run in the credential-bearing coordinator.
 public sealed class GitHubRepository : IRepository
@@ -24,6 +27,13 @@ public sealed class GitHubRepository : IRepository
         root = "https://api.github.com/repos/" + target.Repository + "/";
     }
 
+    internal static HttpClient Publisher(string state)
+    {
+        byte[] clear=Notifier.Unprotect(File.ReadAllBytes(Path.Combine(state,"publisher.dpapi")));
+        try { return Client(System.Text.Encoding.UTF8.GetString(clear)); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(clear); }
+    }
+
     public static HttpClient Client(string token)
     {
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false }) { Timeout=TimeSpan.FromMinutes(2) };
@@ -35,11 +45,18 @@ public sealed class GitHubRepository : IRepository
 
     JsonElement Request(HttpMethod method, string path, object? body=null, bool missing=false)
     {
-        using var req = new HttpRequestMessage(method,path=="user"?"https://api.github.com/user":root+path);
+        using var req = new HttpRequestMessage(method,path=="user"?"https://api.github.com/user":path.Length==0?root.TrimEnd('/'):root+path);
         if (body != null) req.Content = new StringContent(JsonSerializer.Serialize(body), System.Text.Encoding.UTF8,"application/json");
         using var response = http.Send(req,HttpCompletionOption.ResponseHeadersRead);
         if (missing && response.StatusCode == HttpStatusCode.NotFound) return default;
-        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"GitHub {method} {path.Split('?')[0]} returned {(int)response.StatusCode}");
+        if (response.StatusCode == HttpStatusCode.TooManyRequests ||
+            response.StatusCode == HttpStatusCode.Forbidden && (response.Headers.Contains("Retry-After") ||
+                response.Headers.TryGetValues("X-RateLimit-Remaining",out var remaining) && remaining.Any(n=>n.Trim()=="0")))
+            throw new GitHubRateLimit(response.StatusCode);
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ||
+            response.StatusCode == HttpStatusCode.NotFound && path.Length==0)
+            throw new RepositoryUnavailable($"GitHub denied {method} {path.Split('?')[0]} ({(int)response.StatusCode})");
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"GitHub {method} {path.Split('?')[0]} returned {(int)response.StatusCode}",null,response.StatusCode);
         using var input = response.Content.ReadAsStream();
         using var memory = new MemoryStream();
         var buffer = new byte[32*1024];
@@ -56,6 +73,13 @@ public sealed class GitHubRepository : IRepository
     static string RefPath(string branch) => string.Join('/',branch.Split('/').Select(Uri.EscapeDataString));
     JsonElement Get(string path) => Request(HttpMethod.Get,path);
     JsonElement Post(string path,object value) => Request(HttpMethod.Post,path,value);
+
+    public void VerifyAccess()
+    {
+        var result = Get("");
+        if (!string.Equals(Text(result,"full_name"),target.Repository,StringComparison.OrdinalIgnoreCase))
+            throw new RepositoryUnavailable("Unexpected repository identity");
+    }
 
     public Snapshot Snapshot(string revision)
     {

@@ -214,7 +214,7 @@ public static class OperatorConsole
     <section id="overview"><h2>Needs you</h2><ul id="needs"></ul><h2>Plans awaiting approval</h2><div id="plans"></div>
       <h2>Health</h2><div id="strip" class="strip"></div><h2>Scheduled tasks</h2><ul id="schedule"></ul></section>
     <section id="pipeline"><h2>Pipeline</h2><div id="board" class="board"></div></section>
-    <section id="runs"><h2>Recent runs</h2><div class="scroll"><table><thead><tr><th>Run</th><th>Status</th><th>Summary</th><th>Diff</th><th>PR</th></tr></thead><tbody id="runrows"></tbody></table></div></section>
+    <section id="runs"><h2>Recent runs</h2><label>Repository <select id="runrepo"><option value="">All repositories</option></select></label><div class="scroll"><table><thead><tr><th>Run</th><th>Repository</th><th>Status</th><th>Summary</th><th>Diff</th><th>PR</th></tr></thead><tbody id="runrows"></tbody></table></div></section>
     <dialog id="runlog" aria-labelledby="runname"><form method="dialog"><button autofocus>Close</button></form>
       <h2 id="runname"></h2><h3>Coordinator log</h3><ol id="runevents"></ol></dialog>
     <section id="scorecard"><h2>Last 14 days</h2><dl id="totals" class="metrics"></dl>
@@ -255,7 +255,7 @@ public static class OperatorConsole
     const LABELS={ready:'Ready',awaiting_plan:'Plan review',building:'Building',review:'Review',revise:'Revise',awaiting_human:'Awaiting you',failed:'Failed',held:'Held',done:'Done',closed:'Closed',withdrawn:'Withdrawn'};
     function list(id,items){el(id).replaceChildren(...(items.length?items:[make('li','Nothing here','muted')]));}
     function needs(q){return list('needs',q.filter(x=>['awaiting_human','failed','held','awaiting_plan'].includes(x.state)).map(x=>{
-      const li=make('li');li.append(make('span',(LABELS[x.state]||x.state)+' · '+x.spec+' '),link(x.pr));return li;}));}
+      const li=make('li');li.append(make('span',(LABELS[x.state]||x.state)+' · '+(x.repo?x.repo+' · ':'')+x.spec+' '),link(x.pr));return li;}));}
     function board(q){const week=Date.now()-7*864e5;el('board').replaceChildren(...Object.keys(LABELS).map(state=>{
       const items=q.filter(x=>x.state===state&&(!['done','closed','withdrawn'].includes(state)||Date.parse(x.updated)>week));
       const col=make('div',null,'col');col.append(make('h3',LABELS[state]+' ('+items.length+')'+(['done','closed','withdrawn'].includes(state)?' · last 7 days':'')));
@@ -274,10 +274,17 @@ public static class OperatorConsole
       };
       cell.append(button);return cell;
     }
-    function runs(r){el('runrows').replaceChildren(...r.map(x=>{const tr=make('tr');
+    let latestRuns=[];
+    function runs(r){latestRuns=r;const select=el('runrepo'),selected=select.value;
+      const names=[...new Set(r.map(x=>x.repo).filter(Boolean))].sort();
+      const option=(name,value)=>{const o=make('option',name);o.value=value;return o;};
+      select.replaceChildren(option('All repositories',''),...names.map(n=>option(n,n)));
+      if(names.includes(selected))select.value=selected;
+      el('runrows').replaceChildren(...r.filter(x=>!select.value||x.repo===select.value).map(x=>{const tr=make('tr');
       const d=x.diff&&Number.isFinite(x.diff.insertions)&&Number.isFinite(x.diff.deletions)?('+'+x.diff.insertions+' −'+x.diff.deletions):'';
-      tr.append(runButton(x),make('td',x.status+(x.verdict?' · '+x.verdict:''),x.status==='ok'?'ok':x.status==='fail'?'bad':''),make('td',x.summary),make('td',d));
+      tr.append(runButton(x),make('td',x.repo||'—'),make('td',x.status+(x.verdict?' · '+x.verdict:''),x.status==='ok'?'ok':x.status==='fail'?'bad':''),make('td',x.summary),make('td',d));
       const td=make('td');td.append(link(x.pr));tr.append(td);return tr;}));}
+    el('runrepo').onchange=()=>runs(latestRuns);
     function scorecard(v){const n=v.scorecard||[],t=v.scorecard_totals||{};const max=Math.max(1,...n.map(x=>x.builds_ok+x.builds_fail));
       el('bars').replaceChildren(...n.map(x=>{const b=make('div',null,'bar');b.setAttribute('aria-label',x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed');b.title=x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed, '+x.reviews+' reviews';
         for(const [k,c] of [['builds_ok','seg-ok'],['builds_fail','seg-fail']]){const s=make('div',null,c);s.style.height=(100*x[k]/max)+'%';b.append(s);}return b;}));

@@ -17,6 +17,7 @@ public sealed record ReviewIntent(string Head,Assessment Assessment);
 public sealed record RemotePull(int Number, string Head, string State, bool Merged, bool Held = false, bool RevisionRequested = false);
 public interface IRepository
 {
+    void VerifyAccess();
     Snapshot Snapshot(string revision);
     string Stage(Snapshot parent, Edit[] edits, string spec);
     RemotePull Publish(QueueEntry entry,Action beforeWrite);
@@ -184,31 +185,36 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         if (reports.Paused || runs.Cancelled(run.Id)) throw new OperationCanceledException("Operator stopped run");
     }
 
-    // One bounded unit per call; the scheduler invokes this repeatedly. Every
-    // external write with a visible branch/PR occurs after the tested receipt.
+    internal string Repository => target.Repository;
+    internal void CheckQueueOwner() => queue.CheckRepositoryOwner(target.Repository);
+    internal void VerifyAccess() => remote.VerifyAccess();
+
+    // The single-target entry point shares the same scheduler used by overnight.
     public bool Tick()
     {
         using var guard = runs.Lock();
-        runs.Recover();
-        if (reports.Paused) return false;
-        var active = Entries().FirstOrDefault(e => e.State == "building");
-        if (active != null)
+        return new Coordinator(state, [this]).Tick([this]);
+    }
+
+    internal QueueEntry? Active => Entries().SingleOrDefault(e => e.State == "building");
+
+    internal bool Reconcile(QueueEntry active)
+    {
+        var r = runs.Begin("build",active.Repo,active.Spec,"publisher","fix");
+        try
         {
-            if (active.PublishIntent == null) Act(active,"recover",active.RunId!);
-            else
-            {
-                var r = runs.Begin("build",active.Repo,active.Spec,"publisher","fix");
-                try
-                {
-                    r = runs.Checkpoint(r, RunPhase.Publishing);
-                    var pull=Publish(active,r);
-                    if (pull.State=="review") pull=CloseSuperseded(pull);
-                    runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
-                    return pull.State!="building";
-                }
-                catch { runs.Finish(r,"fail","Publication reconciliation requires retry"); throw; }
-            }
+            r = runs.Checkpoint(r, RunPhase.Publishing);
+            var pull=Publish(active,r);
+            if (pull.State=="review") pull=CloseSuperseded(pull);
+            runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
+            return pull.State!="building";
         }
+        catch { runs.Finish(r,"fail","Publication reconciliation requires retry"); throw; }
+    }
+
+    internal IEnumerable<Work> Discover()
+    {
+        if (Active is {} interrupted) Act(interrupted,"recover",interrupted.RunId!);
         var tip = remote.Snapshot(target.Base);
         var ready = new Dictionary<string,int>();
         foreach (var (path,src) in tip.Files)
@@ -232,15 +238,16 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 else if (pull.RevisionRequested && e.State=="awaiting_human") Act(e,"revise");
             }
         }
-        ConsumePlanDecisions();
-        var review = Entries().FirstOrDefault(e => e.State == "review");
-        if (review != null && ProviderStop.Blocked(state,"claude")==null) { Review(review); return true; }
-        var next = Entries().Where(e => e.State is "ready" or "revise").OrderBy(e => ready.GetValueOrDefault(e.Spec,5))
-            .ThenBy(e => e.Spec,StringComparer.Ordinal).FirstOrDefault();
-        if (next == null || ProviderStop.Blocked(state,"codex")!=null) return false;
-        if (next.PlanRequired && !next.PlanApproved) Plan(next,tip);
-        else Build(next,tip);
-        return true;
+        foreach (var entry in Entries().Where(e => e.State is "review" or "revise" or "ready"))
+            yield return new Work(this, entry, ready.GetValueOrDefault(entry.Spec,5), tip);
+    }
+
+    internal void Execute(Work work)
+    {
+        var entry=work.Entry;
+        if (entry.State=="review") Review(entry);
+        else if (entry.PlanRequired && !entry.PlanApproved) Plan(entry,work.Tip);
+        else Build(entry,work.Tip);
     }
 
     // A lost label must not fail a published build; the alert carries the signal.
@@ -261,12 +268,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
 
     // The console identity can only create marker files (holding at most a note) named for the exact
     // plan digest it was shown; the coordinator applies them under the queue lock.
-    void ConsumePlanDecisions()
+    internal void ConsumePlanDecisions(HashSet<string> markers)
     {
-        if (!Directory.Exists(Controls)) return;
-        var markers = Directory.EnumerateFiles(Controls,"*-plan-*").Select(f => Path.GetFileName(f))
-            .Where(n => Regex.IsMatch(n,@"\A(?:approve|reject)-plan-[0-9a-f]{64}\z")).ToHashSet(StringComparer.Ordinal);
-        if (markers.Count == 0) return;
         foreach (var e in Entries().Where(x => x.State == "awaiting_plan").ToArray())
         {
             // A change request without a valid note is discarded: the note is required (Linux §10).
@@ -291,13 +294,6 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 File.Delete(PlanFeedbackPath(e)); File.Delete(PlanNotePath(e));
             }
         }
-        // Best effort: a marker the console is still holding open is retried on the next activation.
-        foreach (string name in markers)
-        {
-            try { File.Delete(Path.Combine(Controls,name)); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        }
-        runs.ExportOverview();
     }
 
     // The marker is operator-written: refuse links and oversize files, and use the note only if it is valid text.
@@ -342,10 +338,10 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             runs.Finish(run,stop.Status,stop.Message);
             throw;
         }
-        catch
+        catch (Exception ex)
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
-            if (!reports.Paused && !runs.Cancelled(run.Id) && current.State == "ready" && current.PlanRequired && current.PlanSha == null)
+            if (ex is not (RepositoryUnavailable or GitHubRateLimit) && !reports.Paused && !runs.Cancelled(run.Id) && current.State == "ready" && current.PlanRequired && current.PlanSha == null)
                 if (Act(current,"plan-failed").State=="failed")
                     notify.Send("Planning failed "+QueueStore.MaxPlanFailures+" times: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Planning stopped; inspect supervisor diagnostics");
@@ -448,7 +444,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         {
             var current = Entries().Single(x => x.Spec == e.Spec);
             if (current.State == "building" && current.RunId == run.Id && current.PublishIntent == null)
-                if (Act(current,reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id).State=="failed" && ex is not CredentialRefused)
+                if (Act(current,ex is RepositoryUnavailable or GitHubRateLimit || reports.Paused || runs.Cancelled(run.Id) ? "recover" : "failed",run.Id).State=="failed" && ex is not CredentialRefused)
                     notify.Send("Build failed "+QueueStore.MaxAttempts+" times: "+Name(e)+". Edit the spec to retry.");
             runs.Finish(run,"fail","Build stopped; inspect supervisor diagnostics");
             throw;
