@@ -139,6 +139,30 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
     if ($result -ne 0) { throw "Offline native integration exited $result. $progress" }
     if (-not [IO.File]::Exists("$state\target-access.json")) { throw 'Overnight did not record target diagnostics.' }
     Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories, draft and review replay, and independent verdicts'
+
+    & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json","$state\drill-second.json" -Author $credentials[0] -Reviewer $credentials[1] -AuthorExe $exe -ReviewerExe $exe -AuthorProvider antigravity -ReviewerProvider antigravity -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
+    foreach ($role in @('Author','Reviewer')) {
+        $settings=Get-Content -Raw -LiteralPath "$root\agent-$role\role.json" | ConvertFrom-Json
+        if ($settings.Provider -cne 'antigravity' -or $settings.Executable -cne $exe) { throw "Incorrect $role provider enrollment" }
+    }
+    $previous=(Get-ScheduledTaskInfo 'PoeWin-OvernightDrill').LastRunTime
+    $script=@'
+$homeDir=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
+& "$homeDir\offline-stubs\PoeWin.Tests.exe" --native-antigravity-roles
+exit $LASTEXITCODE
+'@
+    [IO.File]::WriteAllText("$state\drill.ps1",$script)
+    $started=(Get-Date).AddSeconds(-1)
+    Start-ScheduledTask 'PoeWin-OvernightDrill'
+    $watch.Restart()
+    do {
+        Start-Sleep -Seconds 1
+        $task=Get-ScheduledTask -TaskName 'PoeWin-OvernightDrill'
+        $info=Get-ScheduledTaskInfo -InputObject $task
+        if ($watch.Elapsed.TotalMinutes -gt 3) { throw 'Antigravity broker fixture timed out' }
+    } while ($info.LastRunTime -le $previous -or (Test-PoeDrillTaskPending $task.State $info.LastRunTime $started $info.LastTaskResult))
+    if ($info.LastTaskResult -ne 0) { throw "Antigravity broker fixture exited $($info.LastTaskResult)" }
+    Write-Output 'PASS both ordinary agent accounts run the offline Antigravity CLI through their authenticated pipes'
 } catch {
     Write-Output ("Overnight failed: " + $_.Exception.Message)
     throw

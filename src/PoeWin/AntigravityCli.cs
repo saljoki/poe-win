@@ -16,6 +16,7 @@ internal static class AntigravityCli
 
     internal static async Task<string> Run(ProcessStartInfo start, string prompt, CancellationToken cancel)
     {
+        AntigravityProfile.CheckWorkspace(start.WorkingDirectory);
         // Keep the native login profile, OS paths and locale. In particular, never inherit
         // cloud API credentials, model endpoints, plugin paths or CLI configuration overrides.
         string[] keep = ["APPDATA","LOCALAPPDATA","USERPROFILE","HOME","USERNAME","USERDOMAIN","HOMEDRIVE",
@@ -23,6 +24,13 @@ internal static class AntigravityCli
             "LANG","LC_ALL","PROGRAMDATA","ProgramFiles","ProgramFiles(x86)","CommonProgramFiles"];
         foreach (string name in start.Environment.Keys.ToArray())
             if (!keep.Contains(name, StringComparer.OrdinalIgnoreCase)) start.Environment.Remove(name);
+        if (OperatingSystem.IsWindows())
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            start.Environment["USERPROFILE"] = start.Environment["HOME"] = home;
+            start.Environment["APPDATA"] = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            start.Environment["LOCALAPPDATA"] = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        }
         foreach (string arg in new[] {"--input-format","stream-json","--output-format","stream-json",
             "--disable-slash-commands","--model",Model,"--settings",Settings})
             start.ArgumentList.Add(arg);
@@ -33,7 +41,7 @@ internal static class AntigravityCli
         try
         {
             var stderr = SubscriptionCli.ReadTail(process.StandardError, cancel);
-            var response = ReadResponse(process.StandardOutput, cancel);
+            var response = ReadResponse(process.StandardOutput, start.WorkingDirectory, cancel);
             var input = SendPrompt();
             // A bad stream must stop the child even while a long prompt is still being written.
             await Task.WhenAny(input, response);
@@ -45,12 +53,13 @@ internal static class AntigravityCli
             cancel.ThrowIfCancellationRequested();
             if (process.ExitCode != 0 || result.Text == null)
             {
-                string status = ProviderStop.Classify(result.Error + "\n" + diagnostics);
+                string status = ClassifyFailure(result.Error + "\n" + diagnostics);
                 if (status is "auth" or "limit") throw new ProviderStop("antigravity", status);
                 throw new InvalidDataException("Antigravity did not complete the requested turn");
             }
             return result.Text;
         }
+        catch (Exception) when (cancel.IsCancellationRequested) { throw new OperationCanceledException(cancel); }
         finally { Stop(); }
 
         async Task SendPrompt()
@@ -61,7 +70,17 @@ internal static class AntigravityCli
         }
     }
 
-    static async Task<(string? Text, string? Error)> ReadResponse(StreamReader stream, CancellationToken cancel)
+    static string ClassifyFailure(string diagnostics)
+    {
+        if (diagnostics.Contains("RESOURCE_EXHAUSTED", StringComparison.OrdinalIgnoreCase)) return "limit";
+        if (diagnostics.Contains("UNAUTHENTICATED", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("not authenticated", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("authentication required", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("please sign in", StringComparison.OrdinalIgnoreCase)) return "auth";
+        return ProviderStop.Classify(diagnostics);
+    }
+
+    static async Task<(string? Text, string? Error)> ReadResponse(StreamReader stream, string cwd, CancellationToken cancel)
     {
         var line = new StringBuilder();
         char[] buffer = new char[8192];
@@ -90,20 +109,26 @@ internal static class AntigravityCli
         void ParseEvent()
         {
             if (finished) throw new InvalidDataException("Unexpected data after the Antigravity result");
-            using var record = JsonDocument.Parse(line.ToString());
+            using var record = JsonDocument.Parse(line.ToString(), new JsonDocumentOptions { AllowDuplicateProperties=false });
             line.Clear();
             var root = record.RootElement;
             switch (root.GetProperty("event").GetString())
             {
                 case "init" when !initialized:
-                    if (root.GetProperty("init").GetProperty("permission_mode").GetString() != "strict")
+                    var init = root.GetProperty("init");
+                    if (!init.TryGetProperty("model", out var model) || model.GetString() is not (Model or "Gemini 4 Neon (High)"))
+                        throw new InvalidDataException("Antigravity did not select the pinned model");
+                    var actual = init.GetProperty("cwd").GetString();
+                    if (!string.Equals(actual, cwd, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                        throw new InvalidDataException("Antigravity did not use the isolated working directory");
+                    if (init.GetProperty("permission_mode").GetString() != "strict")
                         throw new InvalidDataException("Antigravity did not apply strict permissions");
                     initialized = true;
                     break;
                 case "step_update" when initialized:
                     var step = root.GetProperty("step_update");
                     if (step.GetProperty("step_type").GetString() is not ("user_input" or "agent_response" or "checkpoint")
-                        || step.TryGetProperty("tool_info", out _) || step.TryGetProperty("subagent_info", out _))
+                        || step.TryGetProperty("tool_name", out _) || step.TryGetProperty("tool_info", out _) || step.TryGetProperty("subagent_info", out _))
                         throw new InvalidDataException("Unexpected action during text-only Antigravity turn");
                     break;
                 case "result":

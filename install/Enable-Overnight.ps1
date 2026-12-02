@@ -6,10 +6,12 @@ param(
     [ValidateRange(1,16)][int]$MaxUnitsPerRun,
     [Parameter(Mandatory)][PSCredential]$Author,
     [Parameter(Mandatory)][PSCredential]$Reviewer,
-    [Parameter(Mandatory)][string]$CodexExe,
-    [Parameter(Mandatory)][string]$ClaudeExe,
+    [Parameter(Mandatory)][Alias('CodexExe')][string]$AuthorExe,
+    [Parameter(Mandatory)][Alias('ClaudeExe')][string]$ReviewerExe,
     [Parameter(Mandatory)][SecureString]$GitHubToken,
-    [switch]$OnDemand
+    [switch]$OnDemand,
+    [ValidateSet('codex','antigravity')][string]$AuthorProvider='codex',
+    [ValidateSet('claude','antigravity')][string]$ReviewerProvider='claude'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -71,8 +73,8 @@ try {
         }
         return $file.FullName
     }
-    $authorPath = Get-AgentExecutable $CodexExe
-    $reviewerPath = Get-AgentExecutable $ClaudeExe
+    $authorPath = Get-AgentExecutable $AuthorExe
+    $reviewerPath = Get-AgentExecutable $ReviewerExe
     $package=[IO.File]::ReadAllText("$state\worker-package.json") | ConvertFrom-Json
     if ($package.Phase -cne 'active' -or $package.WorkerSid -cne $worker.Value -or
         $package.PackageSid -cnotmatch '\AS-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z') {
@@ -90,10 +92,10 @@ try {
         # fails, keep overnight stopped until a full reenrollment succeeds.
         [IO.File]::WriteAllText((Join-Path $state 'overnight-roles-pending'),'')
         $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 13)
-        foreach ($entry in @(@('Author',$Author,$authorSid,$authorPath),@('Reviewer',$Reviewer,$reviewerSid,$reviewerPath))) {
-            $role,$credential,$sid,$path = $entry
+        foreach ($entry in @(@('Author',$Author,$authorSid,$authorPath,$AuthorProvider),@('Reviewer',$Reviewer,$reviewerSid,$reviewerPath,$ReviewerProvider))) {
+            $role,$credential,$sid,$path,$provider = $entry
             Set-ReaderDirectory "agent-$role" $sid
-            [IO.File]::WriteAllText("$root\agent-$role\role.json", (@{Sid=$sid.Value;Executable=$path} | ConvertTo-Json -Compress))
+            [IO.File]::WriteAllText("$root\agent-$role\role.json", (@{Sid=$sid.Value;Executable=$path;Provider=$provider.ToLowerInvariant()} | ConvertTo-Json -Compress))
             $action = New-ScheduledTaskAction -Execute "$app\PoeWin.exe" -Argument "agent $role" -WorkingDirectory "$root\agent-$role"
             Register-ScheduledTask -TaskName "PoeWin-$role" -Action $action -User $credential.UserName -Password $credential.GetNetworkCredential().Password -RunLevel Limited -Description $tag -Settings $settings -Force | Out-Null
         }

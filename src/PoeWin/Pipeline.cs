@@ -13,7 +13,7 @@ public sealed record Source(string Mode, byte[] Bytes);
 public sealed record Snapshot(string Head, string Tree, Dictionary<string,Source> Files);
 public sealed record Edit(string Path, string? Content);
 public sealed record Assessment(string Verdict, string Reason);
-public sealed record ReviewIntent(string Head,Assessment Assessment);
+public sealed record ReviewIntent(string Head,Assessment Assessment,string? Provider = null);
 public sealed record RemotePull(int Number, string Head, string State, bool Merged, bool Held = false, bool RevisionRequested = false);
 public interface IRepository
 {
@@ -25,7 +25,7 @@ public interface IRepository
     bool SpecCurrent(QueueEntry entry);
     RemotePull Inspect(QueueEntry entry);
     Snapshot ReviewBase(QueueEntry entry);
-    void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite);
+    void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite,string provider = "claude");
     string Feedback(QueueEntry entry);
     void ConsumeRevisionRequest(QueueEntry entry);
     void AddLabel(QueueEntry entry, string label);
@@ -66,6 +66,8 @@ public sealed record DiffStat(int Files, int Insertions, int Deletions)
 }
 public interface IOvernightJobs
 {
+    string AuthorProvider => "codex";
+    string ReviewerProvider => "claude";
     Edit[] Author(QueueEntry entry, Snapshot parent, string feedback);
     string Plan(QueueEntry entry, Snapshot parent, string rejectedPlan, string? operatorNote);
     void Test(Run run, Dictionary<string,Source> files);
@@ -186,6 +188,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
     }
 
     internal string Repository => target.Repository;
+    internal bool AuthorAvailable => ProviderStop.Blocked(state,jobs.AuthorProvider)==null;
+    internal bool ReviewerAvailable => ProviderStop.Blocked(state,jobs.ReviewerProvider)==null;
     internal void CheckQueueOwner() => queue.CheckRepositoryOwner(target.Repository);
     internal void VerifyAccess() => remote.VerifyAccess();
 
@@ -314,7 +318,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
     }
     void Plan(QueueEntry e, Snapshot tip)
     {
-        var run = runs.Begin("plan",e.Repo,e.Spec,"codex","plan");
+        var run = runs.Begin("plan",e.Repo,e.Spec,jobs.AuthorProvider,"plan");
         try
         {
             string rejectedPlan = File.Exists(PlanFeedbackPath(e)) ? File.ReadAllText(PlanFeedbackPath(e)) : "";
@@ -376,7 +380,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
 
     void Build(QueueEntry e, Snapshot tip)
     {
-        var run = runs.Begin("build",e.Repo,e.Spec,"codex",e.State == "revise" ? "revise" : e.Attempts > 0 ? "fix" : "new");
+        var run = runs.Begin("build",e.Repo,e.Spec,jobs.AuthorProvider,e.State == "revise" ? "revise" : e.Attempts > 0 ? "fix" : "new");
         try
         {
             Act(e,"claim",run.Id);
@@ -453,7 +457,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
 
     void Review(QueueEntry e)
     {
-        var run = runs.Begin("review",e.Repo,e.Spec,"claude",null) with { Pr=e.Pr, Branch=e.Branch };
+        var run = runs.Begin("review",e.Repo,e.Spec,jobs.ReviewerProvider,null) with { Pr=e.Pr, Branch=e.Branch };
         try
         {
             run = runs.Checkpoint(run, RunPhase.Reviewing);
@@ -461,6 +465,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             if (pr.Head != e.PublishedHead || pr.State != "open" || pr.Held) throw new StaleReview("Review head changed");
             string draft=FeedbackPath(e)+".review.json";
             var intent=File.Exists(draft)?JsonSerializer.Deserialize<ReviewIntent>(File.ReadAllText(draft)):null;
+            if (intent?.Head==pr.Head) run = runs.Checkpoint(run with { Agent=AgentRole.ProviderFor("Reviewer",intent.Provider) },RunPhase.Reviewing);
             Assessment assessment=intent?.Head==pr.Head ? intent.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
             // The verdict text is published; credential-like text never leaves the box.
             assessment=assessment with { Reason=SecretScan.Withhold(assessment.Reason,assessment.Verdict) };
@@ -474,8 +479,8 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                     throw new StaleReview("Review became stale");
             }
             Verify();
-            RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment)));
-            remote.SubmitReview(e,assessment,Verify);
+            RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment,run.Agent)));
+            remote.SubmitReview(e,assessment,Verify,run.Agent);
             Verify();
             RunStore.Atomic(FeedbackPath(e),assessment.Reason);
             run = runs.Checkpoint(run, RunPhase.RecordingReview);

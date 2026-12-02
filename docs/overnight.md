@@ -46,7 +46,7 @@ For example, to keep Codex as the author and enroll Antigravity as the reviewer,
 -AuthorExe 'C:\Tools\codex.exe' -ReviewerProvider antigravity -ReviewerExe 'C:\Users\PoeReviewer\AppData\Local\agy\bin\agy.exe'
 ```
 
-For an Antigravity author, use `-AuthorProvider antigravity -AuthorExe <path-to-agy.exe>`. Keep dedicated, separate Windows accounts even when both roles use Antigravity. Sign in as each account separately. Keep these profiles free of plugins, hooks, MCP servers and custom settings that change execution or billing.
+For an Antigravity author, use `-AuthorProvider antigravity -AuthorExe <path-to-agy.exe>`. Keep dedicated, separate Windows accounts even when both roles use Antigravity. Sign in as each account separately. Keep these profiles free of plugins, hooks, MCP servers and custom settings that change execution or billing. Poe checks the profile before each invocation. Keep other applications out of the role account while overnight jobs are running.
 
 Poe sends one prompt on stdin from a fresh temporary directory. It pins strict tool permissions and denies filesystem, URL, command and MCP actions. It disables slash commands and quota overage credits, and accepts only a completed text response. A tool step or a failed turn stops the job. Antigravity can store conversation data in the role account’s native profile. After renewing an expired login, run `PoeWin.exe login-restored antigravity` as administrator. Enrollment applies to overnight planning, builds and reviews. The WhatsApp and live-session integrations have separate CLI requirements.
 

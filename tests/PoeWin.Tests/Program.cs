@@ -37,6 +37,7 @@ if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
 }
 if (args is ["--native-worker-profile"] && OperatingSystem.IsWindows()) { WorkerProfileChecks.NativeLifecycle(); return; }
 if (args is ["--lease", var leaseDir]) { WhatsApp.Lease(leaseDir); return; }
+if (args is ["--native-antigravity-roles"] && OperatingSystem.IsWindows()) { await OvernightChecks.NativeAntigravityRoles(); return; }
 if (args is ["--native-overnight"] && OperatingSystem.IsWindows()) { OvernightChecks.NativeScheduledDrill(); return; }
 if (args is ["--native-setup"] && OperatingSystem.IsWindows())
 {
@@ -331,7 +332,7 @@ try
         File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"), "corrupt queue is preserved and reported");
     Console.WriteLine("PASS exclusive supervisor lock");
     AntigravityProfileChecks.Run(dir, Check);
-    AntigravityChecks.Run(Check);
+    AntigravityChecks.Run(dir, Check);
     OvernightChecks.Run(Path.Combine(dir,"overnight"));
     ConsoleChecks.Run(Path.Combine(dir,"console"));
 }

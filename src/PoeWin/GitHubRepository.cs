@@ -301,11 +301,12 @@ public sealed class GitHubRepository : IRepository
         return feedback.Length<=16384 ? feedback : feedback[^16384..];
     }
 
-    public void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite)
+    public void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite,string provider = "claude")
     {
         long self=Get("user").GetProperty("id").GetInt64();
         string marker=$"<!-- poe-win-review {entry.SpecSha} {entry.PublishedHead} -->";
-        string body=$"{marker}\nIndependent Claude review of `{entry.PublishedHead}` **{assessment.Verdict}**\n\n<pre>{WebUtility.HtmlEncode(assessment.Reason)}</pre>";
+        string reviewer=AgentRole.ProviderFor("Reviewer",provider)=="antigravity" ? "Antigravity" : "Claude";
+        string body=$"{marker}\nIndependent {reviewer} review of `{entry.PublishedHead}` **{assessment.Verdict}**\n\n<pre>{WebUtility.HtmlEncode(assessment.Reason)}</pre>";
         string route="pulls/"+entry.Pr!.Number+"/reviews";
         for (int page=1;page<=10;page++)
         {

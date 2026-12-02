@@ -22,12 +22,13 @@ internal sealed record TargetAccessReport(
 
 public sealed record HealthDisk(long FreeGb);
 public sealed record HealthPower(bool AcOnline, int? BatteryPct);
-public sealed record HealthLimits(string? ClaudeUntil, string? CodexUntil);
-public sealed record HealthAuth(string Claude, string Codex);
-public sealed record HealthVersions(string Claude, string Codex);
+public sealed record HealthLimits(string? ClaudeUntil, string? CodexUntil, string? AntigravityUntil=null);
+public sealed record HealthAuth(string Claude, string Codex, [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? Antigravity=null);
+public sealed record HealthVersions(string Claude, string Codex, [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? Antigravity=null);
 public sealed record HealthReport(DateTimeOffset Updated, bool Paused, string? Issue, HealthDisk Disk, Dictionary<string,bool> Net,
     Dictionary<string,int> NetFailures, HealthPower? Power, HealthLimits Limits, HealthAuth Auth, HealthVersions Versions, Dictionary<string, LiveRepoStatus>? Live = null)
 {
+    public Dictionary<string,string>? RoleProviders { get; init; }
     public IReadOnlyList<TaskTime>? Schedule {get;init;}
 }
 
@@ -111,7 +112,7 @@ public sealed class OperatorReports(string state)
         foreach (var (name, ok) in net)
             failures[name] = ok ? 0 : (previous?.NetFailures?.GetValueOrDefault(name) ?? 0) + 1;
         power ??= OperatingSystem.IsWindows() ? WindowsPower() : null;
-        if (issue == null && (Unreadable("claude") || Unreadable("codex"))) issue = "Limit file unreadable";
+        if (issue == null && (Unreadable("claude") || Unreadable("codex") || Unreadable("antigravity"))) issue = "Limit file unreadable";
         if (File.Exists(Path.Combine(state,"chat.sid")))
         {
             string directory=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!, "whatsapp");
@@ -126,12 +127,36 @@ public sealed class OperatorReports(string state)
             catch (Exception e) when (e is JsonException or IOException or InvalidDataException or UnauthorizedAccessException)
             { issue ??= "Live configuration unreadable"; }
         }
+        var roles=new Dictionary<string,(string Provider,string Version)>();
+        foreach (string role in new[]{"Author","Reviewer"})
+        {
+            try
+            {
+                var config=AgentRole.Read(home,role);
+                roles[role]=(config.Provider!,Version(config.Executable));
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
+            { issue ??= "Agent role configuration unreadable"; }
+        }
+        string? ProviderVersion(string provider)
+        {
+            var matching=roles.Where(x=>x.Value.Provider==provider).ToArray();
+            var versions=matching.Select(x=>x.Value.Version).Distinct().ToArray();
+            return versions.Length switch
+            {
+                0 => null,
+                1 => versions[0],
+                _ => string.Join(", ",matching.Select(x=>x.Key+" "+x.Value.Version))
+            };
+        }
+        string? agyStatus=ProviderStop.Blocked(state,"antigravity"), agyVersion=ProviderVersion("antigravity");
         var report = new HealthReport(DateTimeOffset.UtcNow, paused, issue, new(freeGb), net, failures,
             power == null ? null : new(power.Value.Ac, power.Value.Battery),
-            new(Until("claude"), Until("codex")),
-            new(ProviderStop.Blocked(state,"claude") ?? "unknown", ProviderStop.Blocked(state,"codex") ?? "unknown"),
-            new(Version("Reviewer"), Version("Author")), live)
-            {Schedule=OperatingSystem.IsWindows()?TaskSchedule.Read(state):null};
+            new(Until("claude"), Until("codex"), Until("antigravity")),
+            new(ProviderStop.Blocked(state,"claude") ?? "unknown", ProviderStop.Blocked(state,"codex") ?? "unknown", agyStatus ?? (agyVersion==null?null:"unknown")),
+            new(ProviderVersion("claude") ?? "not configured", ProviderVersion("codex") ?? "not configured", agyVersion), live)
+            {RoleProviders=roles.ToDictionary(r=>r.Key.ToLowerInvariant(),r=>r.Value.Provider),Schedule=OperatingSystem.IsWindows()?TaskSchedule.Read(state):null};
         // Alerts go out before the state write (Linux §6.1), and only on change.
         notify ??= new Notifier(state);
         foreach (string change in Changes(previous, report)) notify.Send(change);
@@ -199,15 +224,11 @@ public sealed class OperatorReports(string state)
     }
 
     // Read from the installed binary's version resource; the CLI is never executed as SYSTEM.
-    string Version(string role)
+    static string Version(string exe)
     {
         try
         {
-            string file = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!, "agent-" + role, "role.json");
-            if (!File.Exists(file)) return "not configured";
-            using var roleDoc = JsonDocument.Parse(File.ReadAllText(file));
-            var exe = roleDoc.RootElement.GetProperty("Executable").GetString();
-            if (exe == null || !File.Exists(exe)) return "missing";
+            if (!File.Exists(exe)) return "missing";
             var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe);
             return info.ProductVersion ?? info.FileVersion ?? "unknown";
         }
@@ -230,7 +251,7 @@ public sealed class OperatorReports(string state)
         var entries = new QueueStore(state).Read();
         var text = new List<string> { $"Poe triage {now:u}", Paused ? "Jobs paused" : "Jobs enabled",
             DailyTriage.Health(Previous(),File.Exists(Path.Combine(state,"health.json"))),DailyTriage.RecentRuns(new RunStore(state),now) };
-        foreach (string provider in new[]{"codex","claude"})
+        foreach (string provider in new[]{"codex","claude","antigravity"})
             if (ProviderStop.Blocked(state,provider) is string why) text.Add(provider+" subscription: "+why);
         var groups=entries.Values.Where(e=>e.PublishIntent!=null || e.State is "failed" or "awaiting_human" or "held" or "awaiting_plan")
             .GroupBy(e=>e.Owner+"/"+e.Repo).OrderBy(g=>g.Key,StringComparer.Ordinal).ToArray();

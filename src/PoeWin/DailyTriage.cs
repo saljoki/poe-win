@@ -60,7 +60,7 @@ internal static class DailyTriage
             if(report.Net.TryGetValue(name,out bool ok) && !ok) flags.Add("network "+name);
         if(report.Power?.AcOnline==false) flags.Add("AC lost");
         if(report.Disk.FreeGb<10) flags.Add($"disk {report.Disk.FreeGb} GB");
-        foreach(var (provider,until) in new[]{("claude",report.Limits.ClaudeUntil),("codex",report.Limits.CodexUntil)})
+        foreach(var (provider,until) in new[]{("claude",report.Limits.ClaudeUntil),("codex",report.Limits.CodexUntil),("antigravity",report.Limits.AntigravityUntil)})
             if(until!=null) flags.Add(DateTimeOffset.TryParse(until,CultureInfo.InvariantCulture,DateTimeStyles.None,out var end)?
                 $"{provider} limited until {end:u}":provider+" limit unreadable");
         if (report.Live!=null)
@@ -76,7 +76,7 @@ internal static class DailyTriage
                 string label = issue switch
                 {
                     "Queue unreadable" or "Pause state unreadable" or "Limit file unreadable" or "Target access report unreadable" or
-                    "Overnight enrollment incomplete" or "Overnight enrollment unreadable" or "WhatsApp chat restart limit reached" or
+                    "Agent role configuration unreadable" or "Overnight enrollment incomplete" or "Overnight enrollment unreadable" or "WhatsApp chat restart limit reached" or
                     "WhatsApp poll stale" or "WhatsApp key rejected" or "WhatsApp poll conflict" or "Live configuration unreadable" => issue,
                     _ when issue.StartsWith("Inaccessible repositories: ",StringComparison.Ordinal) => "Inaccessible repositories",
                     _ when issue.StartsWith("Queue owner conflicts: ",StringComparison.Ordinal) => "Queue owner conflicts",

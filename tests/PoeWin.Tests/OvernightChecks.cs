@@ -97,6 +97,7 @@ static class OvernightChecks
         FailedTargetIsolation(state,Check);
         RateLimitedAttempts(state,Check);
         PlanApproval(state,Check);
+        ProviderEnrollment(state,Check);
         Lifecycle(Check);
         var leakState=Directory.CreateDirectory(Path.Combine(state,"credential-case")).FullName;
         string token="gh"+"p_"+new string('A',36);
@@ -339,6 +340,71 @@ static class OvernightChecks
         }
     }
 
+    static void ProviderEnrollment(string root,Action<bool,string> check)
+    {
+        var home=Directory.CreateDirectory(Path.Combine(root,"provider-enrollment")).FullName;
+        string state=Directory.CreateDirectory(Path.Combine(home,"state")).FullName;
+        string Role(string role) => Path.Combine(Directory.CreateDirectory(Path.Combine(home,"agent-"+role)).FullName,"role.json");
+        File.WriteAllText(Role("Author"),"""{ "Sid":"user-a", "Executable":"missing.exe" }""");
+        File.WriteAllText(Role("Reviewer"),"""{ "Sid":"user-b", "Executable":"missing.exe" }""");
+        check(AgentRole.Read(home,"Author").Provider=="codex" && AgentRole.Read(home,"Reviewer").Provider=="claude",
+            "legacy role enrollment selects Codex and Claude");
+        foreach (var (role,provider) in new[]{("Author","claude"),("Reviewer","codex"),("Author","typo"),("../Author","antigravity")})
+        {
+            try { AgentRole.ProviderFor(role,provider); throw new Exception("Accepted invalid role/provider"); }
+            catch (InvalidDataException) { }
+        }
+        foreach (string role in new[]{"Author","Reviewer"})
+            File.WriteAllText(Role(role),JsonSerializer.Serialize(new AgentRole(role,"missing.exe","antigravity")));
+        var jobs=new Jobs { AuthorProvider=AgentRole.Read(home,"Author").Provider!, ReviewerProvider=AgentRole.Read(home,"Reviewer").Provider! };
+        using var handler=new RepoService();
+        using var http=new HttpClient(handler);
+        var pipe=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs);
+        new ProviderStop("codex","auth").Record(state);
+        new ProviderStop("claude","auth").Record(state);
+        jobs.AuthorStop=new ProviderStop("antigravity","auth");
+        try { pipe.Tick(); throw new Exception("Author login stop was lost"); } catch (ProviderStop stop) when (stop.Provider=="antigravity") { }
+        check(jobs.Authors==1 && !pipe.Tick() && File.Exists(Path.Combine(state,"auth-antigravity")),
+            "Antigravity signs in under its own hold and other subscriptions do not block it");
+        var reports=new OperatorReports(state);
+        new ProviderStop("antigravity","limit").Record(state);
+        reports.Health(new FakeNet(),power:(true,100));
+        using(var report=JsonDocument.Parse(File.ReadAllText(Path.Combine(state,"health.json"))))
+        {
+            var health=report.RootElement;
+            check(health.GetProperty("role_providers").GetProperty("author").GetString()=="antigravity" &&
+                health.GetProperty("role_providers").GetProperty("reviewer").GetString()=="antigravity" &&
+                health.GetProperty("auth").GetProperty("antigravity").GetString()=="auth" &&
+                health.GetProperty("limits").GetProperty("antigravity_until").GetString()!=null &&
+                health.GetProperty("versions").GetProperty("antigravity").GetString()=="missing" &&
+                health.GetProperty("versions").GetProperty("claude").GetString()=="not configured" &&
+                reports.Triage().Contains("antigravity limited until") && reports.Triage().Contains("antigravity subscription: auth"),
+                "health and triage attribute the agent versions, limit and authentication to Antigravity");
+        }
+        File.Delete(Path.Combine(state,"auth-antigravity")); File.Delete(Path.Combine(state,"limit-antigravity")); jobs.AuthorStop=null;
+        try { pipe.Tick(); throw new Exception("Expected lost draft response"); } catch (HttpRequestException) { }
+        check(pipe.Tick(),"Antigravity draft recovers while Codex and Claude are held");
+        new ProviderStop("antigravity","limit").Record(state);
+        check(!pipe.Tick() && jobs.Reviews==0,"Antigravity review respects its own subscription limit");
+        File.Delete(Path.Combine(state,"limit-antigravity"));
+        try { pipe.Tick(); throw new Exception("Expected lost review response"); } catch (HttpRequestException) { }
+        check(jobs.Reviews==1 && handler.ReviewBody?.Contains("Independent Antigravity review")==true,"published verdict names the enrolled reviewer");
+        File.Delete(Path.Combine(state,"auth-claude")); jobs.ReviewerProvider="claude";
+        check(pipe.Tick() && handler.ReviewPosts==1 && jobs.Reviews==1,"re-enrollment preserves original reviewer for durable verdict replay");
+        bool Attributed(string job) => new RunStore(state).Rows().Any(row=>row.GetProperty("job").GetString()==job &&
+            row.GetProperty("agent").GetString()=="antigravity");
+        check(Attributed("build") && Attributed("review"),"build and review ledger retain the actual provider after recovery");
+
+        handler.SpecBody="""
+            ---
+            poe: ready
+            poe-plan: required
+            ---
+            Replace old with new.
+            """;
+        check(pipe.Tick() && Attributed("plan"),"planning uses the configured author provider");
+    }
+
     static void PlanApproval(string home,Action<bool,string> Check)
     {
         string state=Directory.CreateDirectory(Path.Combine(home,"plan-case")).FullName;
@@ -435,6 +501,18 @@ static class OvernightChecks
             first.PrCreated!=1 || second.PrCreated!=1 || first.ReviewPosts!=1 || second.ReviewPosts!=1)
             throw new Exception("Two-target overnight replay drill failed");
     }
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static async Task NativeAntigravityRoles()
+    {
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        string author=await AgentBroker.Request("Author","Implement the ready spec (offline provider enrollment fixture).",timeout.Token);
+        string reviewer=await AgentBroker.Request("Reviewer","Independently review the edit (offline provider enrollment fixture).",timeout.Token);
+        var edits=JsonSerializer.Deserialize<Edit[]>(author,new JsonSerializerOptions {PropertyNameCaseInsensitive=true});
+        var assessment=JsonSerializer.Deserialize<Assessment>(reviewer,new JsonSerializerOptions {PropertyNameCaseInsensitive=true});
+        if (edits is not [{Path:"src/result.txt",Content:"new"}] || assessment is not {Verdict:"approve",Reason:"fixture review"})
+            throw new InvalidDataException("Unexpected provider fixture response");
+    }
+
     public static void DeniedCredential()
     {
         string state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin","state");
@@ -467,6 +545,8 @@ static class OvernightChecks
 
     sealed class Jobs : IOvernightJobs
     {
+        public string AuthorProvider {get;set;}="codex";
+        public string ReviewerProvider {get;set;}="claude";
         public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits; public bool BadVerdict;
         public string Plan(QueueEntry e,Snapshot s,string rejectedPlan,string? operatorNote)
         {
@@ -550,7 +630,7 @@ static class OvernightChecks
 
     sealed class RepoService(string repository="sample/demo",bool loseReplies=true) : HttpMessageHandler
     {
-        public bool Inaccessible,ContentsDenied,ExtraSpec,UnsupportedEntry,ForeignRef; public int Calls,PrCreated,ReviewPosts; string? reviewBody; public bool Drift,Merged,Held; string? branch;
+        public bool Inaccessible,ContentsDenied,ExtraSpec,UnsupportedEntry,ForeignRef; public int Calls,PrCreated,ReviewPosts; public string? ReviewBody; public bool Drift,Merged,Held; string? branch;
         public string SpecBody=SpecText;
         public string? RateLimitedPath;
         protected override HttpResponseMessage Send(HttpRequestMessage req,CancellationToken cancel)
@@ -609,12 +689,12 @@ static class OvernightChecks
             { PrCreated++; if (loseReplies) throw new HttpRequestException("Simulated response loss after creation"); output=Pr(); }
             else if (path=="pulls/7/reviews" && method=="POST" && body.GetProperty("commit_id").GetString()==Built)
             {
-                ReviewPosts++; reviewBody=body.GetProperty("body").GetString();
+                ReviewPosts++; ReviewBody=body.GetProperty("body").GetString();
                 if (loseReplies) throw new HttpRequestException("Simulated loss after review submission");
                 output=new {id=42};
             }
             else if (path=="pulls/7/reviews") output=ReviewPosts==0 ? Array.Empty<object>() :
-                new[]{new {user=new {id=42},commit_id=Built,body=reviewBody}};
+                new[]{new {user=new {id=42},commit_id=Built,body=ReviewBody}};
             else if (path=="pulls/7") output=Pr();
             else if (path=="compare/main..."+Built) output=new {merge_base_commit=new {sha=Base}};
             else throw new Exception("Unexpected fixture request "+method+" "+path);
