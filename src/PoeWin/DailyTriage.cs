@@ -93,7 +93,7 @@ internal static class DailyTriage
     {
         int buildsOk=0, buildsFailed=0, opened=0, approve=0, changes=0, block=0;
         var cutoff=now.AddHours(-24);
-        var knownPulls=new HashSet<(string Repo,int Number)>();
+        var publications=new PublicationHistory();
         try
         {
             foreach(var row in store.Rows(completeOnly:true))
@@ -108,22 +108,14 @@ internal static class DailyTriage
                 }
                 if(!DateTimeOffset.TryParse(Field("started"),CultureInfo.InvariantCulture,DateTimeStyles.None,out var started) ||
                     started>now) continue;
-                // Older publisher/fix rows do not say whether reconciliation reused a PR.
-                // A prior publication or review receipt identifies it even outside the daily window.
-                bool firstReceipt=false;
-                string? repo=Field("repo");
-                if (repo!=null && row.TryGetProperty("pr",out var pr) && pr.ValueKind==JsonValueKind.Object &&
-                    pr.TryGetProperty("number",out var number) && number.ValueKind==JsonValueKind.Number &&
-                    number.TryGetInt32(out int n) && n>0)
-                    firstReceipt=knownPulls.Add((repo.ToUpperInvariant(),n));
+                bool firstReceipt=publications.FirstReceipt(row,Field("repo"));
                 if (started<cutoff) continue;
                 if(Field("job")=="build")
                 {
                     if(Field("status")=="ok")
                     {
                         buildsOk++;
-                        if (firstReceipt && Field("mode") is ("new" or "fix") &&
-                            (!row.TryGetProperty("pr_opened",out var receipt) || receipt.ValueKind!=JsonValueKind.False)) opened++;
+                        if (firstReceipt && Field("mode") is ("new" or "fix")) opened++;
                     }
                     else if(Field("status")=="fail") buildsFailed++;
                 }

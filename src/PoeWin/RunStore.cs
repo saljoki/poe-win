@@ -19,6 +19,22 @@ public sealed record Run(string Id, DateTimeOffset Started, DateTimeOffset? Ende
     public DiffStat? Diff { get; init; }
 }
 
+// Reconciliation used to record mode=fix for both new and existing PRs. Consume ledger
+// rows in append order, including those before the report window, to recognize an existing PR.
+internal sealed class PublicationHistory
+{
+    readonly HashSet<(string Repo,int Number)> seen = [];
+
+    internal bool FirstReceipt(JsonElement row,string? repo)
+    {
+        if (!row.TryGetProperty("pr",out var pr) || pr.ValueKind!=JsonValueKind.Object ||
+            !pr.TryGetProperty("number",out var number) || number.ValueKind!=JsonValueKind.Number ||
+            !number.TryGetInt32(out int n) || n<=0) return false;
+        bool first = repo==null || seen.Add((repo.ToUpperInvariant(),n));
+        return first && (!row.TryGetProperty("pr_opened",out var opened) || opened.ValueKind!=JsonValueKind.False);
+    }
+}
+
 public sealed class RunStore(string state)
 {
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };

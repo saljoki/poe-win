@@ -166,6 +166,9 @@ internal static class DailyTriageChecks
             Row("build","ok","fix",prNumber:1,repo:"another",prOpened:true)]);
         check(DailyTriage.RecentRuns(new RunStore(legacy),now).EndsWith("PRs opened=1"),
             "a publisher retry counts a first publication, and excludes existing PRs across days and repositories");
+        var history=Scorecard.Build(new RunStore(legacy).Rows(),[],DateOnly.FromDateTime(now.LocalDateTime));
+        check(history.Window(1).Nights.Single().PrsOpened==1,
+            "scorecard and daily triage agree on historical publisher retries and repository-local PR numbers");
         string gate=Path.Combine(state,"enrollment.lock");
         using(var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
         {
