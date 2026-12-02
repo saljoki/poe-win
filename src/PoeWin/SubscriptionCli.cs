@@ -6,7 +6,7 @@ namespace PoeWin;
 public static class SubscriptionCli
 {
     const int Limit=8*1024*1024;
-    public static async Task<string> Invoke(string role,string executable,string prompt,CancellationToken cancel)
+    public static async Task<string> Invoke(string role,string executable,string prompt,CancellationToken cancel,string? provider=null)
     {
         string cwd=Directory.CreateTempSubdirectory("PoeWin-agent-").FullName;
         try
@@ -14,6 +14,8 @@ public static class SubscriptionCli
             string output=Path.Combine(cwd,"last.json");
             var start=new ProcessStartInfo(executable) { WorkingDirectory=cwd,UseShellExecute=false,
                 RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardInputEncoding=new UTF8Encoding(false) };
+            provider=AgentRole.ProviderFor(role,provider);
+            if (provider=="antigravity") return await AntigravityCli.Run(start,prompt,cancel);
             string[] args=role=="Author" ? ["exec","--skip-git-repo-check","--sandbox","read-only","--ephemeral",
                 "--ignore-user-config","--ignore-rules","--disable","apps","--disable","multi_agent",
                 "--disable","unified_exec","-c","web_search=\"disabled\"","--disable","shell_tool","--output-last-message",output,"-"] :
@@ -32,7 +34,7 @@ public static class SubscriptionCli
                 if (proc.ExitCode!=0)
                 {
                     string status=ProviderStop.Classify(await stderr+"\n"+await stdout);
-                    if (status!="fail") throw new ProviderStop(role=="Author"?"codex":"claude",status);
+                    if (status!="fail") throw new ProviderStop(provider,status);
                     throw new InvalidOperationException("Native agent returned failure");
                 }
                 if (role=="Reviewer") return await stdout;

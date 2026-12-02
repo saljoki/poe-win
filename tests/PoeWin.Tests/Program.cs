@@ -54,7 +54,7 @@ if (args is ["--native-test"] && OperatingSystem.IsWindows())
     File.WriteAllText("test-workspace-write","ok"); return;
 }
 if (NativeLiveStub.Run(args)) return;
-if (OvernightChecks.CliStub(args)) return;
+if (AntigravityChecks.Stub(args) || OvernightChecks.CliStub(args)) return;
 var dir = Directory.CreateTempSubdirectory().FullName;
 try
 {
@@ -330,6 +330,8 @@ try
     Check(File.ReadAllText(Path.Combine(dir,"queue.json")) == "{torn" &&
         File.ReadAllText(Path.Combine(dir,"health.json")).Contains("Queue unreadable"), "corrupt queue is preserved and reported");
     Console.WriteLine("PASS exclusive supervisor lock");
+    AntigravityProfileChecks.Run(dir, Check);
+    AntigravityChecks.Run(Check);
     OvernightChecks.Run(Path.Combine(dir,"overnight"));
     ConsoleChecks.Run(Path.Combine(dir,"console"));
 }
