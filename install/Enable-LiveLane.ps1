@@ -118,7 +118,12 @@ try {
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Modify','Allow'))
     Set-Acl -LiteralPath $status -AclObject $acl
     $config="$dir\config.json"
-    if ([IO.File]::Exists($config)) { [IO.File]::Replace($pending,$config,$null) } else { [IO.File]::Move($pending,$config) }
+    if ([IO.File]::Exists($config)) {
+        # Windows PowerShell binds $null to an empty string for this parameter.
+        [IO.File]::Replace($pending,$config,[System.Management.Automation.Language.NullString]::Value)
+    } else {
+        [IO.File]::Move($pending,$config)
+    }
     [IO.File]::WriteAllText("$state\live.sid",$sid.Value)
     $action=New-ScheduledTaskAction -Execute "$payload\PoeWin.exe" -Argument live -WorkingDirectory $dir
     $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
