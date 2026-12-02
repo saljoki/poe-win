@@ -2,13 +2,8 @@
 function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nullable[int]]$MaxUnits,[byte[]]$Cipher,[scriptblock]$Enroll) {
     Restore-PoeOvernightActivation $State
     $dest = Join-Path $State 'targets'
-    # Recover an older installer's directory swap when upgrading.
-    $previous = "$dest.previous"
     $legacy = Join-Path $State 'target.json'
     $archive = "$legacy.migrated"
-    if ([IO.Directory]::Exists($previous) -and -not [IO.Directory]::Exists($dest)) {
-        [IO.Directory]::Move($previous,$dest)
-    }
     $stage = Join-Path $State ('targets-stage-' + [guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     $candidates = Join-Path $stage 'targets'
@@ -74,7 +69,6 @@ function Set-PoeTargets([string]$State, [string]$App, [string[]]$Sources, [Nulla
         # the coordinator can select this target generation and its publisher.
         & $Enroll
         Publish-PoeOvernightActivation $State $candidates $stagedSettings $Cipher
-        if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Delete($previous,$true) }
     } finally { if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage,$true) } }
 }
 
@@ -95,6 +89,8 @@ function Restore-PoeOvernightActivation([string]$State) {
         else { [IO.File]::Delete($live) }
     }
     $dest = Join-Path $State 'targets'
+    $access = Join-Path $pending 'target-access.json'
+    if ([IO.File]::Exists($access)) { [IO.File]::Move($access,(Join-Path $State 'target-access.json')) }
     $old = Join-Path $pending 'targets'
     if ([IO.Directory]::Exists($old)) {
         if ([IO.Directory]::Exists($dest)) { [IO.Directory]::Delete($dest,$true) }
@@ -130,6 +126,10 @@ function Publish-PoeOvernightActivation([string]$State,[string]$Candidates,[stri
         [IO.File]::Copy($Settings,(Join-Path $State 'overnight.json'),$true)
         [IO.File]::WriteAllBytes((Join-Path $State 'publisher.dpapi'),$Cipher)
         if ([IO.File]::Exists($legacy)) { [IO.File]::Move($legacy,"$legacy.migrated") }
+        # Retire health observations from the old generation at the same commit.
+        $access = Join-Path $State 'target-access.json'
+        try { [IO.File]::Move($access,(Join-Path $pending 'target-access.json')) }
+        catch [IO.FileNotFoundException] { }
         # One rename marks the entire enrollment active.
         [IO.Directory]::Move($pending,$retired)
     } catch {
