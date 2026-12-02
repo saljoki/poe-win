@@ -11,14 +11,9 @@ internal static class DailyTriage
     {
         try
         {
-            byte[] clear=Notifier.Unprotect(File.ReadAllBytes(Path.Combine(state,"publisher.dpapi")));
-            try
-            {
-                var http=GitHubRepository.Client(Encoding.UTF8.GetString(clear));
-                http.Timeout=TimeSpan.FromSeconds(8);
-                return http;
-            }
-            finally { CryptographicOperations.ZeroMemory(clear); }
+            var http=GitHubRepository.Publisher(state);
+            http.Timeout=TimeSpan.FromSeconds(8);
+            return http;
         }
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or CryptographicException or FormatException)
         { return null; }
