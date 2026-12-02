@@ -43,7 +43,21 @@ public static class SubscriptionCli
             }
             finally { if (!proc.HasExited) proc.Kill(true); }
         }
-        finally { Directory.Delete(cwd,true); }
+        finally { await RemoveTurnDirectory(cwd); }
+    }
+
+    static async Task RemoveTurnDirectory(string path)
+    {
+        // The Windows console host and filesystem filters can retain a sharing lock
+        // briefly even after the child process handle has signaled termination.
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            try { Directory.Delete(path,true); return; }
+            catch (IOException ex) when (OperatingSystem.IsWindows() && (ex.HResult & 0xffff) is 32 or 33
+                && elapsed.Elapsed < TimeSpan.FromSeconds(5))
+            { await Task.Delay(100); }
+        }
     }
     internal static async Task<string> ReadTail(TextReader source,CancellationToken cancel)
     {

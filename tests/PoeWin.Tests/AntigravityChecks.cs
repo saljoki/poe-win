@@ -84,7 +84,7 @@ static class AntigravityChecks
             OvernightChecks.DeniedCredential();
             response=prompt.StartsWith("Implement",StringComparison.Ordinal) ? "[{\"path\":\"src/result.txt\",\"content\":\"new\"}]" : "{\"verdict\":\"approve\",\"reason\":\"fixture review\"}";
         }
-        else if (prompt is not (Multiline or "wrong-policy" or "terminal-only" or "duplicate" or "tool" or "bad-exit"))
+        else if (prompt is not (Multiline or "wrong-policy" or "wrong-model" or "wrong-dir" or "terminal-only" or "duplicate" or "tool" or "bad-exit"))
             throw new Exception("Unexpected prompt");
         var result=new { @event="result",result=new { status="SUCCESS",response } };
         Emit(result);

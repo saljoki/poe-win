@@ -62,10 +62,13 @@ internal static class AntigravityCli
         catch (Exception) when (cancel.IsCancellationRequested) { throw new OperationCanceledException(cancel); }
         finally
         {
-            Stop();
+            // A rejected stream may already be writing its final record and exiting.
+            // Give it a short chance to close normally before terminating a stuck CLI.
+            var exit = process.WaitForExitAsync(CancellationToken.None);
+            if (!exit.IsCompleted && await Task.WhenAny(exit, Task.Delay(200)) != exit) Stop();
             // Windows holds the current directory until termination completes.
             // Reap the process before the caller removes the per-turn directory.
-            await process.WaitForExitAsync(CancellationToken.None);
+            await exit;
         }
 
         async Task SendPrompt()
