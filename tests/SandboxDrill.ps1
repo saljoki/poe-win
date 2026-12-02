@@ -1,6 +1,6 @@
 # Runs inside Windows Sandbox, launched by New-SandboxDrill.ps1. Never run it on a real machine.
 [CmdletBinding()]
-param([ValidateSet('Pilot','Overnight','All')][string]$Drill = 'All')
+param([ValidateSet('Pilot','Overnight','WhatsApp','Live','All')][string]$Drill = 'All')
 $ErrorActionPreference = 'Stop'
 $out = 'C:\poe\out'
 Start-Transcript -LiteralPath (Join-Path $out 'transcript.txt') | Out-Null
@@ -38,12 +38,12 @@ try {
     Copy-Item -LiteralPath 'C:\poe\src' -Destination $work -Recurse -Force
     $result.payload_sha256 = (Get-FileHash -LiteralPath 'C:\poe\payload\PoeWin.exe' -Algorithm SHA256).Hash
     Save
-    $ok = Step 'task-ownership' { & "$work\tests\TaskOwnership.ps1" }
-    if ($Drill -in 'Pilot','All') {
-        $ok = (Step 'pilot-lifecycle' { & "$work\tests\WindowsPilot.ps1" -Payload 'C:\poe\payload' }) -and $ok
-    }
-    if ($Drill -in 'Overnight','All') {
-        $ok = (Step 'overnight-integration' { & "$work\tests\WindowsOvernight.ps1" -Payload 'C:\poe\payload' -StubPayload 'C:\poe\stubs' }) -and $ok
+    . "$work\tests\NativeDrillPlan.ps1"
+    $ok=$true
+    foreach ($stage in Get-PoeNativeDrillPlan -Drill $Drill -Payload 'C:\poe\payload' -StubPayload 'C:\poe\stubs') {
+        $arguments=$stage.Arguments
+        $ok=Step $stage.Name { & (Join-Path "$work\tests" $stage.Script) @arguments }
+        if (-not $ok) { break }
     }
     if ($ok) { $result.status = 'pass' }
 } catch {

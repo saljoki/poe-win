@@ -9,23 +9,29 @@ if (OperatingSystem.IsWindows() && args is ["--native-schedule-report"])
 }
 if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
 {
-    if (Console.IsInputRedirected || Console.IsOutputRedirected || !args.Contains("server:whatsapp"))
-        throw new Exception("Missing chat console or channel");
-    try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); throw new Exception("Chat read worker credential"); }
+    // Fixed stage codes keep account/profile details and exceptions out of the task log.
+    Environment.ExitCode = Console.IsInputRedirected ? 61 : Console.IsOutputRedirected ? 62 :
+        !args.Contains("server:whatsapp") ? 63 : 0;
+    if (Environment.ExitCode != 0) return;
+    try { File.ReadAllBytes(Path.Combine(Environment.CurrentDirectory,"..","state","worker.dpapi")); Environment.ExitCode=64; return; }
     catch (UnauthorizedAccessException) { }
-    // The foreground supervisor owns retries. End the first trusted stub cleanly
-    // and keep its replacement alive so a second start proves real supervision.
+    catch (IOException) { Environment.ExitCode=65; return; }
+    // The foreground supervisor must replace a clean exit. Keep the second
+    // instance alive so the native drill can observe its status and then stop it.
     bool first;
-    using (var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
+    try
     {
-        using var reader=new StreamReader(status,leaveOpen:true);
+        using var status = new FileStream("status.json",FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite);
+        using var reader = new StreamReader(status,leaveOpen:true);
         string previous=reader.ReadToEnd();
         first=previous=="{}";
-        if (!first && previous!="offline first chat exited") throw new Exception("Unexpected offline chat restart state");
+        if (!first && previous!="offline first chat exited") { Environment.ExitCode=68; return; }
         status.Position=0;
         status.SetLength(0);
         status.Write(first?"offline first chat exited"u8:"offline second chat is running"u8);
     }
+    catch (UnauthorizedAccessException) { Environment.ExitCode=66; return; }
+    catch (IOException) { Environment.ExitCode=67; return; }
     if (!first) Thread.Sleep(Timeout.Infinite);
     return;
 }
@@ -242,6 +248,15 @@ try
         "marker notes are bounded, valid UTF-8 and visible text only");
     Check(OperatorConsole.ValidNote(new string('n', 4000)) && !OperatorConsole.ValidNote(new string('n', 4001)) &&
         !OperatorConsole.ValidNote("a\ud800b") && OperatorConsole.ValidNote("ok 🙂") && !OperatorConsole.ValidNote("   "), "note length and encoding limits");
+    var failures = Enum.GetValues<FixtureStage>().Select(stage =>
+        FixtureFailure.Describe((uint)FixtureFailure.Code(stage,new System.ComponentModel.Win32Exception(5,"fixture canary")))).ToArray();
+    Check(failures.Distinct().Count()==failures.Length && failures.All(f=>f.EndsWith("(error 0x0005)") && !f.Contains("fixture canary")) &&
+        FixtureFailure.Describe((uint)FixtureFailure.Code(FixtureStage.Credential))=="Fixture could read the worker credential" &&
+        FixtureFailure.Describe(0xc0000135).Contains("0xC0000135"),
+        "fixture failures retain stage and native codes without exporting exception text");
+    Check(new RepositoryTestFailure("private child output",0xc0000142).WorkerResult=="worker exit 0xC0000142, output pipe unconnected" &&
+        new RepositoryTestFailure("private child output",1,true).WorkerResult=="worker exit 0x00000001, output pipe connected",
+        "native repository-test status retains OS evidence independently of child output");
     OperatorFileChecks.Run(mdir, Check);
     Directory.Delete(mdir, true);
     Plan("ready", new string('8', 40), "plan");

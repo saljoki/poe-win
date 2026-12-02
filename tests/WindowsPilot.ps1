@@ -70,8 +70,16 @@ try {
     Test-PoePackageReplay $state $StubPayload
     & "$repo\install\Install.ps1" -Payload $Payload -OnDemand
     $exe = Join-Path (Join-Path $root ([IO.File]::ReadAllText("$state\version"))) 'PoeWin.exe'
+    $diagnostic=Join-Path $state 'fixture-error.json'
+    [IO.File]::WriteAllText((Join-Path $state 'duration'),'invalid')
+    Start-ScheduledTask 'PoeWin-Fixture'
+    Wait-For { [IO.File]::Exists($diagnostic) -and (Get-ScheduledTask 'PoeWin-Fixture').State -ne 'Running' } 'Failed supervisor did not record its diagnostic' | Out-Null
+    $errorRow=[IO.File]::ReadAllText($diagnostic) | ConvertFrom-Json
+    if (@($errorRow.PSObject.Properties.Name | Sort-Object) -join ',' -ne 'code,method') {throw 'Unexpected diagnostic fields'}
     $run = Begin-Fixture 3
     Assert-End $run 'ok' 'passed access checks'
+    if ([IO.File]::Exists($diagnostic)) {throw 'Successful supervision retained a stale error'}
+    Write-Output 'PASS successful supervision clears the previous fixture diagnostic'
     $run = Begin-Fixture 60
     & $exe cancel
     if ($LASTEXITCODE) { throw 'Cancellation request failed' }

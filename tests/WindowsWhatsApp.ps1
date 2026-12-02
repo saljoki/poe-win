@@ -29,7 +29,8 @@ try {
         if ($observed -ceq 'offline second chat is running') {break}
         if ($clock.Elapsed.TotalMinutes -gt 2) {
             $info=Get-ScheduledTaskInfo -TaskName PoeWin-WhatsApp
-            throw ('Chat did not restart after a clean exit. Supervisor task result 0x{0:X8}.' -f $info.LastTaskResult)
+            $task=(Get-ScheduledTask -TaskName PoeWin-WhatsApp -TaskPath '\').State
+            throw ('Chat did not restart after a clean exit. Task {0}, result 0x{1:X8}, last start {2}.' -f $task,$info.LastTaskResult,$info.LastRunTime)
         }
         Start-Sleep -Milliseconds 300
     } while ($true)

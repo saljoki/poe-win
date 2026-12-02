@@ -394,7 +394,16 @@ static class OvernightChecks
         string state=Path.Combine(home,"state");
         string password=WorkerPassword.Read(Console.OpenStandardInput());
         var configured=TargetCatalog.Load(state).Values.ToArray();
-        TwoTargetReplay(state,configured,t => new NativeJobs(home,password,t));
+        string phase=Path.Combine(state,"drill-phase");
+        File.WriteAllText(phase,"coordinator entered");
+        try { TwoTargetReplay(state,configured,t => new NativeJobs(home,password,t)); }
+        catch (Exception ex)
+        {
+            string result=(ex as RepositoryTestFailure)?.WorkerResult ?? $"0x{ex.HResult:X8}";
+            File.WriteAllText(phase,$"coordinator failed {ex.GetType().Name}: {result}");
+            throw;
+        }
+        File.WriteAllText(phase,"verified both repositories and publication replay");
     }
 
     static void TwoTargetReplay(string state,Target[] configured,Func<Target,IOvernightJobs> jobs)

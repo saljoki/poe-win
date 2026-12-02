@@ -3,6 +3,7 @@
 param([Parameter(Mandatory)][string]$Payload,[Parameter(Mandatory)][string]$StubPayload)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot
+. (Join-Path $PSScriptRoot NativeDrillPlan.ps1)
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 if (Get-ScheduledTask -TaskName 'PoeWin-OvernightDrill' -ErrorAction SilentlyContinue) { throw 'Drill task name is occupied.' }
 $state=Join-Path $root state
@@ -84,29 +85,63 @@ try {
         } elseif ($entry[0].Next) {throw "On-demand $label task has an invented run time."}
     }
     Write-Output 'PASS operator schedule agrees with Task Scheduler for four owned tasks'
+    [IO.File]::WriteAllText("$state\drill-phase",'awaiting SYSTEM bootstrap')
     $script=@'
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security
 $homeDir=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
+[IO.File]::WriteAllText("$homeDir\state\drill-phase",'SYSTEM bootstrap entered')
 $bytes=[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes("$homeDir\state\worker.dpapi"),$null,'LocalMachine')
-try { [Text.Encoding]::UTF8.GetString($bytes) | & "$homeDir\offline-stubs\PoeWin.Tests.exe" --native-overnight; exit $LASTEXITCODE }
+try {
+    [IO.File]::WriteAllText("$homeDir\state\drill-phase",'starting fixture coordinator')
+    [Text.Encoding]::UTF8.GetString($bytes) | & "$homeDir\offline-stubs\PoeWin.Tests.exe" --native-overnight
+    exit $LASTEXITCODE
+}
 finally { [Array]::Clear($bytes,0,$bytes.Length) }
 '@
     [IO.File]::WriteAllText("$state\drill.ps1",$script)
     $action=New-ScheduledTaskAction -Execute (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -Argument ('-NoProfile -NonInteractive -File "{0}\drill.ps1"' -f $state)
     Register-ScheduledTask -TaskName 'PoeWin-OvernightDrill' -Action $action -User SYSTEM -RunLevel Highest|Out-Null
     $taskCreated=$true
+    $started=(Get-Date).AddSeconds(-1)
     Start-ScheduledTask 'PoeWin-OvernightDrill'
     $watch=[Diagnostics.Stopwatch]::StartNew()
+    $lastProgress=''
     do {
         Start-Sleep -Seconds 1
-        $info=Get-ScheduledTaskInfo 'PoeWin-OvernightDrill'
-        $running=(Get-ScheduledTask 'PoeWin-OvernightDrill').State
-        if ($watch.Elapsed.TotalMinutes -gt 5) { throw 'Offline native integration timed out' }
-    } while ($running -eq 'Running' -or $info.LastRunTime.Year -lt 2000)
-    if ($info.LastTaskResult -ne 0) { throw "Offline native integration exited $($info.LastTaskResult)" }
+        $phase='awaiting SYSTEM bootstrap'
+        if ([IO.File]::Exists("$state\drill-phase")) { $phase=[IO.File]::ReadAllText("$state\drill-phase") }
+        $facts=@($phase)
+        if ([IO.File]::Exists("$state\current.json")) {
+            try {
+                $journal=Get-Content -Raw -LiteralPath "$state\current.json" -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop
+                $facts+="journal $($journal.job) phase $(@($journal.events)[-1].code)"
+            } catch { } # The atomic file can disappear on completion.
+        }
+        $failedAgent=$false
+        foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-OvernightDrill')) {
+            $task=Get-ScheduledTask -TaskPath '\' -TaskName $name
+            $info=Get-ScheduledTaskInfo -InputObject $task
+            $facts+=('{0}={1}/0x{2:X8}' -f $name,$task.State,$info.LastTaskResult)
+            $inProgress=Test-PoeDrillTaskPending $task.State $info.LastRunTime $started $info.LastTaskResult
+            if ($name -eq 'PoeWin-OvernightDrill') {
+                $pending=$inProgress
+                $result=$info.LastTaskResult
+            } elseif ($task.State -eq 'Ready' -and !$inProgress -and $info.LastTaskResult -ne 0) {
+                $failedAgent=$true
+            }
+        }
+        $progress=$facts -join ', '
+        if ($progress -ne $lastProgress) { Write-Output $progress; $lastProgress=$progress }
+        if ($failedAgent) { throw "Offline agent task failed. $progress" }
+        if ($watch.Elapsed.TotalMinutes -gt 5) { throw "Offline native integration timed out. $progress" }
+    } while ($pending)
+    if ($result -ne 0) { throw "Offline native integration exited $result. $progress" }
     if (-not [IO.File]::Exists("$state\target-access.json")) { throw 'Overnight did not record target diagnostics.' }
     Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories, draft and review replay, and independent verdicts'
+} catch {
+    Write-Output ("Overnight failed: " + $_.Exception.Message)
+    throw
 } finally {
     if ($taskCreated) {
         Stop-ScheduledTask 'PoeWin-OvernightDrill' -ErrorAction SilentlyContinue
