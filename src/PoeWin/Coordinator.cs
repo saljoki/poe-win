@@ -39,7 +39,8 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
         {
             deferred.Add(target);
             // Repository content, external error messages and credentials must not enter alerts.
-            failures.Add(target.Repository + " (" + error.GetType().Name + ")");
+            string cause = error is GitHubRateLimit ? "GitHub API rate limit" : error.GetType().Name;
+            failures.Add(target.Repository + " (" + cause + ")");
         }
 
         foreach (var target in targets)
