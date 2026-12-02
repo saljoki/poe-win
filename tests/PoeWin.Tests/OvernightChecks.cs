@@ -140,6 +140,8 @@ static class OvernightChecks
         string replay=Directory.CreateDirectory(Path.Combine(home,"multi-replay","state")).FullName;
         TwoTargetReplay(replay,targets,_ => new Jobs());
         Check(true,"the two-target overnight drill reconciles lost draft and review replies without duplicates");
+        Check(new RunStore(replay).Rows().Any(row=>row.GetProperty("agent").GetString()=="publisher" &&
+            row.GetProperty("pr_opened").ValueKind==JsonValueKind.True),"first publication reconciliation records an opened PR");
         var report=new OperatorReports(state).Triage();
         Check(report.Contains("sample/alpha") && report.Contains("sample/beta"),"triage groups multiple repository names");
 
@@ -155,6 +157,9 @@ static class OvernightChecks
         Check(new Coordinator(state,pipelines.Reverse().ToArray(),notifier).Run(1)==1 &&
             queue.Read()["alpha:specs/extra.md"].PlanApproved && queue.Read()["beta:"+Spec].State=="review",
             "plan click applies to another target even when reconciliation consumes the only unit");
+        Check(new RunStore(state).Rows().Any(row=>row.GetProperty("agent").GetString()=="publisher" &&
+            row.GetProperty("repo").GetString()=="beta" && row.GetProperty("pr_opened").ValueKind==JsonValueKind.False),
+            "reconciling a revision records that the PR already existed");
         // Both targets now have work, but a review takes precedence over any pending build.
         var alphaEntry=queue.Read()["alpha:"+Spec];
         const string secondRun="build-alpha-20261201-0900-1235";

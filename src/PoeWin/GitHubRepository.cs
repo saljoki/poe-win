@@ -83,39 +83,56 @@ public sealed class GitHubRepository : IRepository
             throw new RepositoryUnavailable("Unexpected repository identity");
     }
 
-    internal string LatestWorkflow()
+    internal string DefaultHeadCi()
     {
-        var repo=CiRead(root.TrimEnd('/'));
-        if(!string.Equals(Text(repo,"full_name"),target.Repository,StringComparison.OrdinalIgnoreCase))
+        // The full repository check shares a deadline across metadata, head lookup and run pages.
+        using var deadline = new CancellationTokenSource(http.Timeout);
+        var repo = CiRead(root.TrimEnd('/'),deadline.Token);
+        if (!string.Equals(Text(repo,"full_name"),target.Repository,StringComparison.OrdinalIgnoreCase))
             throw new RepositoryUnavailable("Unexpected repository identity");
-        string branch=Text(repo,"default_branch");
-        // The server supplies a branch name, never a URL. Encode the entire
-        // query parameter, including slashes and characters such as & or #.
-        if(!Regex.IsMatch(branch,@"\A[^\p{C}\s]{1,255}\z")) throw new InvalidDataException("Invalid default branch");
-        var runs=CiRead(root+"actions/runs?per_page=1&branch="+Uri.EscapeDataString(branch)).GetProperty("workflow_runs");
-        if(runs.GetArrayLength()==0) return "none";
-        var run=runs[0];
-        string? conclusion=run.GetProperty("conclusion").GetString();
-        return conclusion switch
+        string branch = Text(repo,"default_branch");
+        if (!Regex.IsMatch(branch,@"\A[^\p{C}\s]{1,255}\z")) throw new InvalidDataException("Invalid default branch");
+        var commits = CiRead(root+"commits?per_page=1&sha="+Uri.EscapeDataString(branch),deadline.Token);
+        if (commits.GetArrayLength()!=1) throw new InvalidDataException("Default branch head unavailable");
+        string head = Sha(commits[0]);
+        var conclusions = new SortedSet<string>(StringComparer.Ordinal);
+        bool pending = false;
+        // GitHub caps filtered workflow searches at 1,000 results. An incomplete result cannot establish green.
+        for (int page=1; page<=34; page++)
         {
-            "failure" or "cancelled" or "timed_out" or "startup_failure" =>
-                run.GetProperty("id").TryGetInt64(out long id) && id>0 ?
-                $"RED {conclusion} https://github.com/{target.Repository}/actions/runs/{id}" :
-                throw new InvalidDataException("Invalid workflow run ID"),
-            "success" or "neutral" or "skipped" or "action_required" or "stale" => conclusion,
-            null => "pending",
-            _ => "unknown"
-        };
+            var result = CiRead(root+$"actions/runs?head_sha={head}&per_page=30&page={page}",deadline.Token);
+            var runs = result.GetProperty("workflow_runs");
+            int total = result.GetProperty("total_count").GetInt32();
+            foreach (var run in runs.EnumerateArray())
+            {
+                if (Text(run,"head_sha")!=head) throw new InvalidDataException("Unexpected workflow head");
+                if (Text(run,"status")!="completed") { pending=true; continue; }
+                string conclusion = Text(run,"conclusion");
+                if (conclusion is "failure" or "timed_out" or "startup_failure")
+                {
+                    if (!run.GetProperty("id").TryGetInt64(out long id) || id<=0)
+                        throw new InvalidDataException("Invalid workflow run ID");
+                    return $"RED {conclusion} https://github.com/{target.Repository}/actions/runs/{id}";
+                }
+                conclusions.Add(conclusion is "success" or "neutral" or "skipped" or "cancelled" or "action_required" or "stale"
+                    ? conclusion : "unknown");
+            }
+            int observed = 30*(page-1)+runs.GetArrayLength();
+            if (observed>=total)
+            {
+                if (pending) return "pending";
+                return conclusions.Count switch { 0=>"none", 1=>conclusions.Min!, _=>"mixed ("+string.Join(", ",conclusions)+")" };
+            }
+            if (runs.GetArrayLength()!=30 || observed>=1000) break;
+        }
+        throw new InvalidDataException("Incomplete workflow run list");
     }
 
-    JsonElement CiRead(string url)
+    JsonElement CiRead(string url,CancellationToken cancellation)
     {
-        // Keep one deadline through headers and body. A stalled CI result must leave
-        // time for the next repository and for the local digest to be written.
-        using var deadline = new CancellationTokenSource(http.Timeout);
-        using var response = http.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,deadline.Token).GetAwaiter().GetResult();
+        using var response = http.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,cancellation).GetAwaiter().GetResult();
         response.EnsureSuccessStatusCode();
-        response.Content.LoadIntoBufferAsync(512 * 1024,deadline.Token).GetAwaiter().GetResult();
+        response.Content.LoadIntoBufferAsync(512 * 1024,cancellation).GetAwaiter().GetResult();
         using var content = response.Content.ReadAsStream();
         using var document = JsonDocument.Parse(content);
         return document.RootElement.Clone();

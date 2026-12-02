@@ -24,18 +24,26 @@ internal static class DailyTriageChecks
             if(repo=="denied") return new(HttpStatusCode.Forbidden){Content=new StringContent("secret-server-body")};
             if(uri.AbsolutePath=="/repos/sample/"+repo)
                 return Json(new {full_name="sample/"+repo,default_branch="release/r&d"});
-            if (uri.PathAndQuery!=$"/repos/sample/{repo}/actions/runs?per_page=1&branch=release%2Fr%26d")
-                throw new Exception("CI did not use the API default branch");
+            string head = new('a',40);
+            if (uri.PathAndQuery==$"/repos/sample/{repo}/commits?per_page=1&sha=release%2Fr%26d")
+                return Json(new[]{new {sha=head}});
+            string query = $"/repos/sample/{repo}/actions/runs?head_sha={head}&per_page=30&page=";
+            if (uri.PathAndQuery!=query+"1" && uri.PathAndQuery!=query+"2")
+                throw new Exception("CI did not query the resolved default branch head");
+            object Run(string? conclusion,long id=1) => new { head_sha=head,status=conclusion==null?"in_progress":"completed",
+                conclusion,id,html_url="https://example.invalid/private-canary" };
             object[] rows=repo switch
             {
-                "red" or "cancelled" or "timedout" or "startup"=>[new {
-                    conclusion=repo switch {"red"=>"failure","cancelled"=>"cancelled","timedout"=>"timed_out",_=>"startup_failure"},
-                    id=273,html_url="https://example.invalid/private-canary"}],
-                "pending"=>[new {conclusion=(string?)null}],
-                "ok"=>[new {conclusion="success"}],
-                _=>[]
+                "red" when uri.PathAndQuery==query+"1" => Enumerable.Repeat(Run("success"),30).ToArray(),
+                "red" => [Run("failure",273)],
+                "cancelled" => [Run("cancelled")],
+                "timedout" => [Run("timed_out",273)],
+                "startup" => [Run("startup_failure",273)],
+                "pending" => [Run("success"),Run(null)],
+                "ok" => [Run("success")],
+                _ => []
             };
-            return Json(new {workflow_runs=rows});
+            return Json(new {workflow_runs=rows,total_count=repo=="red"?31:rows.Length});
         }
         static HttpResponseMessage Json(object data)=>new(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(data))};
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r,CancellationToken t)=>Task.FromResult(Send(r,t));
@@ -110,11 +118,11 @@ internal static class DailyTriageChecks
             File.WriteAllText(Path.Combine(targets,repo+".json"),JsonSerializer.Serialize(new Target("sample/"+repo,"staging",["src"],@"C:\Tools\test.exe",[])));
         DateTimeOffset now=new(2026,12,1,12,0,0,TimeSpan.Zero);
         string ledger=Path.Combine(state,"ledger.jsonl");
-        string Row(string job,string status,string? mode=null,string? verdict=null,DateTimeOffset? at=null,int prNumber=1) =>
-            JsonSerializer.Serialize(new {job,status,mode,pr=new {number=prNumber},verdict,started=at??now,summary="secret-agent-text"});
+        string Row(string job,string status,string? mode=null,string? verdict=null,DateTimeOffset? at=null,int prNumber=1,string repo="red",bool? prOpened=null) =>
+            JsonSerializer.Serialize(new {repo,job,status,mode,pr_opened=prOpened,pr=new {number=prNumber},verdict,started=at??now,summary="secret-agent-text"});
         File.WriteAllText(ledger,string.Join('\n',new[]{
-            Row("build","ok","new",at:now.AddHours(-24)),Row("build","ok","revise"),Row("build","ok","fix"),Row("build","ok","new",prNumber:0),Row("build","fail","new"),
-            Row("build","ok","new",at:now.AddHours(-24).AddTicks(-1)),Row("build","ok","new",at:now.AddSeconds(1)),
+            Row("build","ok","new",at:now.AddHours(-24)),Row("build","ok","revise"),Row("build","ok","fix",prNumber:2),Row("build","ok","new",prNumber:0),Row("build","fail","new"),
+            Row("build","ok","new",at:now.AddHours(-24).AddTicks(-1),prNumber:3),Row("build","ok","new",at:now.AddSeconds(1)),
             Row("review","ok",verdict:"approve"),Row("review","ok",verdict:"changes"),Row("review","ok",verdict:"block"),
             """{"job":"\uD800","started":"2026-12-01T12:00:00Z"}""", "{torn",Row("build","ok","new")}));
         var options=new JsonSerializerOptions {PropertyNamingPolicy=JsonNamingPolicy.SnakeCaseLower};
@@ -140,9 +148,24 @@ internal static class DailyTriageChecks
             !report.Contains("poe/done") && report.Contains("awaiting_human specs/young.md"),"withdrawn work and stale active branches appear separately from operator actions");
         check(report.Contains("sample/red RED failure https://github.com/sample/red/actions/runs/273") &&
             report.Contains("sample/pending pending") && report.Contains("sample/ok success") && report.Contains("sample/noruns none") &&
-            report.Contains("sample/cancelled RED cancelled") && report.Contains("sample/timedout RED timed_out") &&
-            report.Contains("sample/startup RED startup_failure") && report.Contains("sample/denied unavailable") && service.Paths.Count==15 && !report.Contains("synthetic-read-token"),
+            report.Contains("sample/cancelled cancelled") && report.Contains("sample/timedout RED timed_out") &&
+            report.Contains("sample/startup RED startup_failure") && report.Contains("sample/denied unavailable") && service.Paths.Count==23 && !report.Contains("synthetic-read-token"),
             "default-branch CI uses authenticated reads, a canonical red-run link and per-repo failure isolation");
+        check(report.Contains("sample/red RED failure https://github.com/sample/red/actions/runs/273") &&
+            !report.Contains("sample/red success"),"a later green workflow cannot hide a failed run on the same head, even across pages");
+        check(report.Contains("sample/pending pending"),"green and in-progress workflows on one head report pending");
+        check(report.Contains("sample/cancelled cancelled") && !report.Contains("sample/cancelled RED"),
+            "a cancelled-only head is reported separately");
+        string issues=DailyTriage.Health(health with {Issue="Queue unreadable; Inaccessible repositories: sample/private; secret-health-message"},true);
+        check(issues.Contains("Queue unreadable, Inaccessible repositories") && !issues.Contains("private") && !issues.Contains("secret-"),
+            "combined health issues retain the queue fault without forwarding raw text");
+        string legacy=Directory.CreateDirectory(Path.Combine(directory,"prior-pr-receipts")).FullName;
+        File.WriteAllLines(Path.Combine(legacy,"ledger.jsonl"),[
+            Row("build","ok","new",at:now.AddDays(-3)),Row("build","ok","fix"), // historical reconciliation of PR 1
+            Row("build","ok","fix",prNumber:9,prOpened:false), // revision of an existing PR, even without earlier rows
+            Row("build","ok","fix",prNumber:1,repo:"another",prOpened:true)]);
+        check(DailyTriage.RecentRuns(new RunStore(legacy),now).EndsWith("PRs opened=1"),
+            "a publisher retry counts a first publication, and excludes existing PRs across days and repositories");
         string gate=Path.Combine(state,"enrollment.lock");
         using(var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
         {
@@ -187,7 +210,7 @@ internal static class DailyTriageChecks
         string full = new OperatorReports(state).Triage(Open,now);
         string chat = DailyTriage.Notification(full);
         check(full.Length>Notifier.MaxText && chat.Length<=Notifier.MaxText && chat.Contains("Needs you: 162") &&
-            chat.Contains("withdrawn: 1") && chat.Contains("stale branches: 1") && chat.Contains("red CI: 4") &&
+            chat.Contains("withdrawn: 1") && chat.Contains("stale branches: 1") && chat.Contains("red CI: 3") &&
             chat.Contains("sample/red RED failure https://github.com/sample/red/actions/runs/273") &&
             chat.EndsWith("More entries in state/triage.txt",StringComparison.Ordinal) &&
             File.ReadAllText(Path.Combine(state,"triage.txt")).Contains("Stale branches"),

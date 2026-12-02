@@ -46,7 +46,7 @@ internal static class DailyTriage
             string status="unavailable";
             if(github!=null)
             {
-                try {status=new GitHubRepository(github,target).LatestWorkflow();}
+                try {status=new GitHubRepository(github,target).DefaultHeadCi();}
                 catch(Exception ex) when(ex is HttpRequestException or OperationCanceledException or IOException or JsonException or
                     InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
                 { /* One denied or unavailable repo does not suppress the local digest or later repositories. */ }
@@ -68,13 +68,21 @@ internal static class DailyTriage
         foreach(var (provider,until) in new[]{("claude",report.Limits.ClaudeUntil),("codex",report.Limits.CodexUntil)})
             if(until!=null) flags.Add(DateTimeOffset.TryParse(until,CultureInfo.InvariantCulture,DateTimeStyles.None,out var end)?
                 $"{provider} limited until {end:u}":provider+" limit unreadable");
-        if(report.Issue!=null) flags.Add(report.Issue switch
+        if (report.Issue!=null)
         {
-            "Queue unreadable" or "Pause state unreadable" or "Limit file unreadable" or "Target access report unreadable" or
-                "WhatsApp poll stale" or "WhatsApp key rejected" or "WhatsApp poll conflict" or "Live configuration unreadable" => report.Issue,
-            _ when report.Issue.Contains("Inaccessible repositories: ",StringComparison.Ordinal) => "Inaccessible repositories",
-            _ => "additional issue in the health report"
-        });
+            foreach (string issue in report.Issue.Split("; ",StringSplitOptions.RemoveEmptyEntries))
+            {
+                string label = issue switch
+                {
+                    "Queue unreadable" or "Pause state unreadable" or "Limit file unreadable" or "Target access report unreadable" or
+                    "Overnight enrollment incomplete" or "Overnight enrollment unreadable" or "WhatsApp chat restart limit reached" or
+                    "WhatsApp poll stale" or "WhatsApp key rejected" or "WhatsApp poll conflict" or "Live configuration unreadable" => issue,
+                    _ when issue.StartsWith("Inaccessible repositories: ",StringComparison.Ordinal) => "Inaccessible repositories",
+                    _ => "additional issue in the health report"
+                };
+                if (!flags.Contains(label)) flags.Add(label);
+            }
+        }
         return flags.Count==0?"Health OK":"Health: "+string.Join(", ",flags);
     }
 
@@ -90,6 +98,7 @@ internal static class DailyTriage
     {
         int buildsOk=0, buildsFailed=0, opened=0, approve=0, changes=0, block=0;
         var cutoff=now.AddHours(-24);
+        var knownPulls=new HashSet<(string Repo,int Number)>();
         try
         {
             foreach(var row in store.Rows(completeOnly:true))
@@ -103,15 +112,23 @@ internal static class DailyTriage
                     catch(InvalidOperationException) { return null; }
                 }
                 if(!DateTimeOffset.TryParse(Field("started"),CultureInfo.InvariantCulture,DateTimeStyles.None,out var started) ||
-                    started<cutoff || started>now) continue;
+                    started>now) continue;
+                // Older publisher/fix rows do not say whether reconciliation reused a PR.
+                // A prior publication or review receipt identifies it even outside the daily window.
+                bool firstReceipt=false;
+                string? repo=Field("repo");
+                if (repo!=null && row.TryGetProperty("pr",out var pr) && pr.ValueKind==JsonValueKind.Object &&
+                    pr.TryGetProperty("number",out var number) && number.ValueKind==JsonValueKind.Number &&
+                    number.TryGetInt32(out int n) && n>0)
+                    firstReceipt=knownPulls.Add((repo.ToUpperInvariant(),n));
+                if (started<cutoff) continue;
                 if(Field("job")=="build")
                 {
                     if(Field("status")=="ok")
                     {
                         buildsOk++;
-                        if(Field("mode") is "new" or "fix" && row.TryGetProperty("pr",out var pr) && pr.ValueKind==JsonValueKind.Object &&
-                            pr.TryGetProperty("number",out var number) && number.ValueKind==JsonValueKind.Number &&
-                            number.TryGetInt32(out int n) && n>0) opened++;
+                        if (firstReceipt && Field("mode") is ("new" or "fix") &&
+                            (!row.TryGetProperty("pr_opened",out var receipt) || receipt.ValueKind!=JsonValueKind.False)) opened++;
                     }
                     else if(Field("status")=="fail") buildsFailed++;
                 }

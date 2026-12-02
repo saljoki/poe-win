@@ -206,7 +206,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             r = runs.Checkpoint(r, RunPhase.Publishing);
             var pull=Publish(active,r);
             if (pull.State=="review") pull=CloseSuperseded(pull);
-            runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
+            runs.Finish(r with { Branch=active.Branch, Pr=pull.Pr, PrOpened=active.Pr==null && pull.Pr!=null },pull.State=="review"?"ok":"deferred","Publication state: "+pull.State);
             return pull.State!="building";
         }
         catch { runs.Finish(r,"fail","Publication reconciliation requires retry"); throw; }
@@ -430,7 +430,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                 result = CloseSuperseded(result);
                 if (diff.Insertions+diff.Deletions > target.MaxDiffLines) BestEffortLabel(result,"poe-too-big");
             }
-            runs.Finish(run with { Branch=branch, Pr=result.Pr, Diff=diff },result.State=="review"?"ok":"deferred","Tests passed; publication state: "+result.State);
+            runs.Finish(run with { Branch=branch, Pr=result.Pr, PrOpened=e.Pr==null && result.Pr!=null, Diff=diff },result.State=="review"?"ok":"deferred","Tests passed; publication state: "+result.State);
         }
         catch (ProviderStop stop)
         {

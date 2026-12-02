@@ -14,6 +14,7 @@ public sealed record Run(string Id, DateTimeOffset Started, DateTimeOffset? Ende
     public string? Mode { get; init; } = "new";
     public string? Branch { get; init; }
     public Pull? Pr { get; init; }
+    public bool? PrOpened { get; init; }
     public string? Verdict { get; init; }
     public DiffStat? Diff { get; init; }
 }
@@ -156,7 +157,7 @@ public sealed class RunStore(string state)
                     run.Id, run.Job, run.Repo, run.Spec, key = run.Repo + ":" + run.Spec,
                     run.Agent, run.Mode, run.Started, run.Ended,
                     duration_s = Math.Max(0, (long)(run.Ended.Value - run.Started).TotalSeconds),
-                    run.Status, run.Branch, run.Pr,
+                    run.Status, run.Branch, run.Pr, run.PrOpened,
                     tests = run.Job is "review" or "plan" ? "none" : run.Status switch { "ok" => "pass", "paused" => "none", _ => "fail" }, diff = run.Diff, run.Verdict,
                     run.Summary, run.Events, log_dir = run.Id
                 };

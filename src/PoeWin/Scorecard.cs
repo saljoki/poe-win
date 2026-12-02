@@ -57,7 +57,8 @@ internal sealed record Scorecard(ScoreNight[] Nights, ScoreTotals[] Totals)
                     day.Ok++;
                     if (mode is "new" or "fix" && row.TryGetProperty("pr", out var pr) && pr.ValueKind == JsonValueKind.Object &&
                         pr.TryGetProperty("number", out var number) && number.ValueKind == JsonValueKind.Number &&
-                        number.TryGetInt32(out var n) && n > 0) day.Opened++;
+                        number.TryGetInt32(out var n) && n > 0 &&
+                        (!row.TryGetProperty("pr_opened",out var receipt) || receipt.ValueKind!=JsonValueKind.False)) day.Opened++;
                     if (row.TryGetProperty("duration_s", out var value) && value.ValueKind == JsonValueKind.Number &&
                         value.TryGetDouble(out var seconds) && double.IsFinite(seconds) && seconds >= 0) day.Seconds.Add(seconds);
                     break;
