@@ -48,10 +48,10 @@ internal sealed record Scorecard(ScoreNight[] Nights, ScoreTotals[] Totals)
             if (row.ValueKind != JsonValueKind.Object || !row.TryGetProperty("started", out var stamp) ||
                 stamp.ValueKind != JsonValueKind.String || !stamp.TryGetDateTimeOffset(out var time) ||
                 DateOnly.FromDateTime(time.LocalDateTime)>today) continue;
-            bool firstReceipt = publications.FirstReceipt(row,Text(row,"repo"));
+            string? job = Text(row,"job"), status = Text(row,"status");
+            bool firstReceipt = job=="build" && status=="ok" && publications.FirstReceipt(row,Text(row,"repo"));
             if (ByDate(time) is not {} day) continue;
-            string? status = Text(row, "status");
-            switch (Text(row, "job"))
+            switch (job)
             {
                 case "build":
                     string? mode = Text(row, "mode");

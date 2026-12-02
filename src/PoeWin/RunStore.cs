@@ -30,7 +30,7 @@ internal sealed class PublicationHistory
         if (!row.TryGetProperty("pr",out var pr) || pr.ValueKind!=JsonValueKind.Object ||
             !pr.TryGetProperty("number",out var number) || number.ValueKind!=JsonValueKind.Number ||
             !number.TryGetInt32(out int n) || n<=0) return false;
-        bool first = repo==null || seen.Add((repo.ToUpperInvariant(),n));
+        bool first = seen.Add((repo?.ToUpperInvariant() ?? "",n));
         return first && (!row.TryGetProperty("pr_opened",out var opened) || opened.ValueKind!=JsonValueKind.False);
     }
 }

@@ -25,25 +25,25 @@ internal static class DailyTriageChecks
             if(uri.AbsolutePath=="/repos/sample/"+repo)
                 return Json(new {full_name="sample/"+repo,default_branch="release/r&d"});
             string head = new('a',40);
-            if (uri.PathAndQuery==$"/repos/sample/{repo}/commits?per_page=1&sha=release%2Fr%26d")
-                return Json(new[]{new {sha=head}});
-            string query = $"/repos/sample/{repo}/actions/runs?head_sha={head}&per_page=30&page=";
+            if (uri.PathAndQuery==$"/repos/sample/{repo}/git/ref/heads/release/r%26d")
+                return Json(new { @ref="refs/heads/release/r&d", @object=new {sha=head,type="commit"} });
+            string query = $"/repos/sample/{repo}/actions/runs?head_sha={head}&per_page=10&page=";
             if (uri.PathAndQuery!=query+"1" && uri.PathAndQuery!=query+"2")
                 throw new Exception("CI did not query the resolved default branch head");
-            object Run(string? conclusion,long id=1) => new { head_sha=head,status=conclusion==null?"in_progress":"completed",
-                conclusion,id,html_url="https://example.invalid/private-canary" };
+            object Run(string? conclusion,long id=1,long workflow=1,long number=1) => new { head_sha=head,workflow_id=workflow,run_number=number,run_attempt=1,status=conclusion==null?"in_progress":"completed",
+                conclusion,id,metadata=repo=="red"?new string('m',20*1024):"",html_url="https://example.invalid/private-canary" };
             object[] rows=repo switch
             {
-                "red" when uri.PathAndQuery==query+"1" => Enumerable.Repeat(Run("success"),30).ToArray(),
-                "red" => [Run("failure",273)],
+                "red" when uri.PathAndQuery==query+"1" => Enumerable.Range(1,10).Select(i=>Run("success",i,1,i)).ToArray(),
+                "red" => [Run("failure",273,2)],
                 "cancelled" => [Run("cancelled")],
                 "timedout" => [Run("timed_out",273)],
                 "startup" => [Run("startup_failure",273)],
-                "pending" => [Run("success"),Run(null)],
-                "ok" => [Run("success")],
+                "pending" => [Run("success"),Run("failure",2,2,1),Run(null,3,2,2)],
+                "ok" => [Run("failure",11,1,2),Run("success",15,1,4),Run("failure",10,1,1)],
                 _ => []
             };
-            return Json(new {workflow_runs=rows,total_count=repo=="red"?31:rows.Length});
+            return Json(new {workflow_runs=rows,total_count=repo=="red"?11:rows.Length});
         }
         static HttpResponseMessage Json(object data)=>new(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(data))};
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r,CancellationToken t)=>Task.FromResult(Send(r,t));
@@ -77,11 +77,11 @@ internal static class DailyTriageChecks
         File.WriteAllText(Path.Combine(previous,"old.json"),target);
         check(Result()=="CI enrollment unavailable","an invalid active generation cannot select a stale previous repository");
         File.Delete(active);
+        check(Result()=="No repositories configured","an orphan targets.previous directory cannot select a repository or publisher");
         Directory.Delete(previous,true);
         File.WriteAllText(previous,"damaged");
         File.WriteAllText(legacy,target);
-        check(Result()=="CI enrollment unavailable","an invalid previous generation cannot select the legacy repository");
-        File.Delete(previous);
+        check(TargetCatalog.Load(state).Single().Value.Repository=="sample/stale","an unrelated previous path cannot block the single-target migration");
 
         if (!OperatingSystem.IsWindows() && Environment.UserName!="root")
         {
@@ -96,17 +96,14 @@ internal static class DailyTriageChecks
         }
         string linked=Directory.CreateDirectory(Path.Combine(state,"other")).FullName;
         File.WriteAllText(Path.Combine(linked,"old.json"),target);
-        foreach(string selected in new[]{active,previous})
+        try {Directory.CreateSymbolicLink(active,linked);}
+        catch(UnauthorizedAccessException) when(OperatingSystem.IsWindows())
         {
-            try {Directory.CreateSymbolicLink(selected,linked);}
-            catch(UnauthorizedAccessException) when(OperatingSystem.IsWindows())
-            {
-                Console.WriteLine("SKIP target directory symbolic-link fixtures require Windows symlink privileges");
-                return;
-            }
-            check(Result()=="CI enrollment unavailable","a selected linked "+Path.GetFileName(selected)+" directory is refused");
-            Directory.Delete(selected);
+            Console.WriteLine("SKIP target directory symbolic-link fixture requires Windows symlink privileges");
+            return;
         }
+        check(Result()=="CI enrollment unavailable","a linked active directory is refused");
+        Directory.Delete(active);
     }
 
     internal static void Run(string directory,Action<bool,string> check)
@@ -118,7 +115,7 @@ internal static class DailyTriageChecks
             File.WriteAllText(Path.Combine(targets,repo+".json"),JsonSerializer.Serialize(new Target("sample/"+repo,"staging",["src"],@"C:\Tools\test.exe",[])));
         DateTimeOffset now=new(2026,12,1,12,0,0,TimeSpan.Zero);
         string ledger=Path.Combine(state,"ledger.jsonl");
-        string Row(string job,string status,string? mode=null,string? verdict=null,DateTimeOffset? at=null,int prNumber=1,string repo="red",bool? prOpened=null) =>
+        string Row(string job,string status,string? mode=null,string? verdict=null,DateTimeOffset? at=null,int prNumber=1,string? repo="red",bool? prOpened=null) =>
             JsonSerializer.Serialize(new {repo,job,status,mode,pr_opened=prOpened,pr=new {number=prNumber},verdict,started=at??now,summary="secret-agent-text"});
         File.WriteAllText(ledger,string.Join('\n',new[]{
             Row("build","ok","new",at:now.AddHours(-24)),Row("build","ok","revise"),Row("build","ok","fix",prNumber:2),Row("build","ok","new",prNumber:0),Row("build","fail","new"),
@@ -153,21 +150,30 @@ internal static class DailyTriageChecks
             "default-branch CI uses authenticated reads, a canonical red-run link and per-repo failure isolation");
         check(report.Contains("sample/red RED failure https://github.com/sample/red/actions/runs/273") &&
             !report.Contains("sample/red success"),"a later green workflow cannot hide a failed run on the same head, even across pages");
-        check(report.Contains("sample/pending pending"),"green and in-progress workflows on one head report pending");
+        check(report.Contains("sample/pending pending"),"a new in-progress run supersedes the same workflow’s failure alongside a separate green workflow");
         check(report.Contains("sample/cancelled cancelled") && !report.Contains("sample/cancelled RED"),
             "a cancelled-only head is reported separately");
-        string issues=DailyTriage.Health(health with {Issue="Queue unreadable; Inaccessible repositories: sample/private; secret-health-message"},true);
-        check(issues.Contains("Queue unreadable, Inaccessible repositories") && !issues.Contains("private") && !issues.Contains("secret-"),
+        check(report.Contains("sample/ok success"),"the latest passing run of the same workflow clears an earlier red, regardless of response order");
+        var liveHealth = DailyTriage.Health(health with {Live=new() {
+            ["private-a"]=new("needs_setup",0,null),["private-b"]=new("backoff",1,1),
+            ["private-c"]=new("stopped",0,null),["private-d"]=new("running",1,0)}},true);
+        check(liveHealth.Contains("Live needs_setup (1)") && liveHealth.Contains("Live backoff (1)") &&
+            liveHealth.Contains("Live stopped (1)") && !liveHealth.Contains("private-") && !liveHealth.Contains("running"),
+            "daily health summarizes non-running Live sessions without forwarding arbitrary names");
+        string issues=DailyTriage.Health(health with {Issue="Queue unreadable; Inaccessible repositories: sample/private; Queue owner conflicts: sample/private; secret-health-message"},true);
+        check(issues.Contains("Queue unreadable, Inaccessible repositories, Queue owner conflicts") && !issues.Contains("private") && !issues.Contains("secret-"),
             "combined health issues retain the queue fault without forwarding raw text");
         string legacy=Directory.CreateDirectory(Path.Combine(directory,"prior-pr-receipts")).FullName;
         File.WriteAllLines(Path.Combine(legacy,"ledger.jsonl"),[
             Row("build","ok","new",at:now.AddDays(-3)),Row("build","ok","fix"), // historical reconciliation of PR 1
             Row("build","ok","fix",prNumber:9,prOpened:false), // revision of an existing PR, even without earlier rows
-            Row("build","ok","fix",prNumber:1,repo:"another",prOpened:true)]);
-        check(DailyTriage.RecentRuns(new RunStore(legacy),now).EndsWith("PRs opened=1"),
+            Row("review","ok",prNumber:1,repo:"another"),Row("build","fail",prNumber:1,repo:"another"),
+            Row("build","ok","fix",prNumber:1,repo:"another",prOpened:true),
+            Row("build","ok","new",repo:null),Row("build","ok","fix",repo:null)]);
+        check(DailyTriage.RecentRuns(new RunStore(legacy),now).EndsWith("PRs opened=2"),
             "a publisher retry counts a first publication, and excludes existing PRs across days and repositories");
         var history=Scorecard.Build(new RunStore(legacy).Rows(),[],DateOnly.FromDateTime(now.LocalDateTime));
-        check(history.Window(1).Nights.Single().PrsOpened==1,
+        check(history.Window(1).Nights.Single().PrsOpened==2,
             "scorecard and daily triage agree on historical publisher retries and repository-local PR numbers");
         string gate=Path.Combine(state,"enrollment.lock");
         using(var writer=File.Open(gate,FileMode.Open,FileAccess.ReadWrite,FileShare.None))

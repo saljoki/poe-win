@@ -92,38 +92,51 @@ public sealed class GitHubRepository : IRepository
             throw new RepositoryUnavailable("Unexpected repository identity");
         string branch = Text(repo,"default_branch");
         if (!Regex.IsMatch(branch,@"\A[^\p{C}\s]{1,255}\z")) throw new InvalidDataException("Invalid default branch");
-        var commits = CiRead(root+"commits?per_page=1&sha="+Uri.EscapeDataString(branch),deadline.Token);
-        if (commits.GetArrayLength()!=1) throw new InvalidDataException("Default branch head unavailable");
-        string head = Sha(commits[0]);
-        var conclusions = new SortedSet<string>(StringComparer.Ordinal);
-        bool pending = false;
-        // GitHub caps filtered workflow searches at 1,000 results. An incomplete result cannot establish green.
-        for (int page=1; page<=34; page++)
+        if (branch.Contains('\\') || branch.Split('/').Any(part => part is "" or "." or ".."))
+            throw new InvalidDataException("Invalid default branch path");
+        var reference = CiRead(root+"git/ref/heads/"+RefPath(branch),deadline.Token);
+        var commit = reference.GetProperty("object");
+        if (Text(reference,"ref")!="refs/heads/"+branch || Text(commit,"type")!="commit")
+            throw new InvalidDataException("Unexpected default branch reference");
+        string head = Sha(commit);
+        // Filtered Actions searches expose up to 1,000 runs. Small pages fit the bounded reader.
+        const int pageSize=10, maxRuns=1000;
+        var latest = new Dictionary<long,(long Number,int Attempt,long Id,string Outcome)>();
+        var runIds = new HashSet<long>();
+        for (int page=1; page<=maxRuns/pageSize; page++)
         {
-            var result = CiRead(root+$"actions/runs?head_sha={head}&per_page=30&page={page}",deadline.Token);
+            var result = CiRead(root+$"actions/runs?head_sha={head}&per_page={pageSize}&page={page}",deadline.Token);
             var runs = result.GetProperty("workflow_runs");
             int total = result.GetProperty("total_count").GetInt32();
+            if (total<0 || total>maxRuns || runs.GetArrayLength()>pageSize) break;
             foreach (var run in runs.EnumerateArray())
             {
                 if (Text(run,"head_sha")!=head) throw new InvalidDataException("Unexpected workflow head");
-                if (Text(run,"status")!="completed") { pending=true; continue; }
-                string conclusion = Text(run,"conclusion");
-                if (conclusion is "failure" or "timed_out" or "startup_failure")
-                {
-                    if (!run.GetProperty("id").TryGetInt64(out long id) || id<=0)
-                        throw new InvalidDataException("Invalid workflow run ID");
-                    return $"RED {conclusion} https://github.com/{target.Repository}/actions/runs/{id}";
-                }
-                conclusions.Add(conclusion is "success" or "neutral" or "skipped" or "cancelled" or "action_required" or "stale"
-                    ? conclusion : "unknown");
+                long workflow = run.GetProperty("workflow_id").GetInt64();
+                long number = run.GetProperty("run_number").GetInt64();
+                int attempt = run.GetProperty("run_attempt").GetInt32();
+                long id = run.GetProperty("id").GetInt64();
+                if (workflow<=0 || number<=0 || attempt<=0 || id<=0 || !runIds.Add(id))
+                    throw new InvalidDataException("Invalid or repeated workflow run");
+                if (latest.TryGetValue(workflow,out var prior) && (number,attempt).CompareTo((prior.Number,prior.Attempt))<=0)
+                    continue;
+                string outcome = Text(run,"status")=="completed" ? Text(run,"conclusion") : "pending";
+                latest[workflow] = (number,attempt,id,outcome);
             }
-            int observed = 30*(page-1)+runs.GetArrayLength();
-            if (observed>=total)
+            if (runIds.Count==total)
             {
-                if (pending) return "pending";
-                return conclusions.Count switch { 0=>"none", 1=>conclusions.Min!, _=>"mixed ("+string.Join(", ",conclusions)+")" };
+                var outcomes = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var run in latest.Values)
+                {
+                    if (run.Outcome is "failure" or "timed_out" or "startup_failure")
+                        return $"RED {run.Outcome} https://github.com/{target.Repository}/actions/runs/{run.Id}";
+                    outcomes.Add(run.Outcome is "pending" or "success" or "neutral" or "skipped" or "cancelled" or "action_required" or "stale"
+                        ? run.Outcome : "unknown");
+                }
+                if (outcomes.Contains("pending")) return "pending";
+                return outcomes.Count switch { 0=>"none", 1=>outcomes.Min!, _=>"mixed ("+string.Join(", ",outcomes)+")" };
             }
-            if (runs.GetArrayLength()!=30 || observed>=1000) break;
+            if (runs.GetArrayLength()!=pageSize || runIds.Count>total) break;
         }
         throw new InvalidDataException("Incomplete workflow run list");
     }

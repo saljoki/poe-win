@@ -63,6 +63,12 @@ internal static class DailyTriage
         foreach(var (provider,until) in new[]{("claude",report.Limits.ClaudeUntil),("codex",report.Limits.CodexUntil)})
             if(until!=null) flags.Add(DateTimeOffset.TryParse(until,CultureInfo.InvariantCulture,DateTimeStyles.None,out var end)?
                 $"{provider} limited until {end:u}":provider+" limit unreadable");
+        if (report.Live!=null)
+            foreach (string state in new[]{"needs_setup","backoff","stopped"})
+            {
+                int affected=report.Live.Values.Count(repo => repo?.State==state);
+                if (affected>0) flags.Add($"Live {state} ({affected})");
+            }
         if (report.Issue!=null)
         {
             foreach (string issue in report.Issue.Split("; ",StringSplitOptions.RemoveEmptyEntries))
@@ -73,6 +79,7 @@ internal static class DailyTriage
                     "Overnight enrollment incomplete" or "Overnight enrollment unreadable" or "WhatsApp chat restart limit reached" or
                     "WhatsApp poll stale" or "WhatsApp key rejected" or "WhatsApp poll conflict" or "Live configuration unreadable" => issue,
                     _ when issue.StartsWith("Inaccessible repositories: ",StringComparison.Ordinal) => "Inaccessible repositories",
+                    _ when issue.StartsWith("Queue owner conflicts: ",StringComparison.Ordinal) => "Queue owner conflicts",
                     _ => "additional issue in the health report"
                 };
                 if (!flags.Contains(label)) flags.Add(label);
@@ -108,18 +115,19 @@ internal static class DailyTriage
                 }
                 if(!DateTimeOffset.TryParse(Field("started"),CultureInfo.InvariantCulture,DateTimeStyles.None,out var started) ||
                     started>now) continue;
-                bool firstReceipt=publications.FirstReceipt(row,Field("repo"));
+                string? job=Field("job"), status=Field("status");
+                bool firstReceipt=job=="build" && status=="ok" && publications.FirstReceipt(row,Field("repo"));
                 if (started<cutoff) continue;
-                if(Field("job")=="build")
+                if(job=="build")
                 {
-                    if(Field("status")=="ok")
+                    if(status=="ok")
                     {
                         buildsOk++;
                         if (firstReceipt && Field("mode") is ("new" or "fix")) opened++;
                     }
-                    else if(Field("status")=="fail") buildsFailed++;
+                    else if(status=="fail") buildsFailed++;
                 }
-                else if(Field("job")=="review")
+                else if(job=="review")
                 {
                     switch(Field("verdict")) {case "approve":approve++;break;case "changes":changes++;break;case "block":block++;break;}
                 }
