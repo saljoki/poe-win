@@ -76,3 +76,4 @@ try {
 } finally { [IO.Directory]::Delete($rootFixture,$true) }
 
 & (Join-Path $PSScriptRoot BatchLogon.ps1)
+& (Join-Path $PSScriptRoot LiveEnrollment.ps1)

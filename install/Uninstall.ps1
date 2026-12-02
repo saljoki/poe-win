@@ -71,6 +71,8 @@ try {
     Remove-PoeBatchGrants $state
     $waKey=Join-Path (Split-Path $state) 'whatsapp/key.dpapi'
     if ([IO.File]::Exists($waKey)) { [IO.File]::Delete($waKey) }
+    . (Join-Path $PSScriptRoot LiveEnrollment.ps1)
+    Remove-PoeOwnedLiveStatus $state (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PoeWin')
     if ([IO.File]::Exists("$state\live.sid")) {
         $root=Split-Path $state
         [IO.File]::Delete("$root\live\config.json")

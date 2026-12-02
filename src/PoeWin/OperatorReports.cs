@@ -126,9 +126,10 @@ public sealed class OperatorReports(string state)
             yield return q.AcOnline ? "Mains power restored." : "Mains power lost; running on battery" + (q.BatteryPct is int b ? $" ({b}%)." : ".");
         foreach (var (name, row) in now.Live ?? [])
         {
-            if (before?.Live is not { } prior || !prior.TryGetValue(name, out var old) || old.State == row.State) continue;
-            if (old.State == "running") yield return $"Live repo {name}: {row.State}.";
-            else if (row.State == "running") yield return $"Live repo {name}: recovered.";
+            string? priorState = before?.Live?.GetValueOrDefault(name)?.State;
+            if (priorState == row.State) continue;
+            if (row.State == "needs_setup" || priorState == "running") yield return $"Live repo {name}: {row.State}.";
+            else if (priorState != null && row.State == "running") yield return $"Live repo {name}: recovered.";
         }
         foreach (var (name, n) in now.NetFailures)
         {

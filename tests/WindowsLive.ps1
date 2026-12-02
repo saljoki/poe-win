@@ -19,7 +19,8 @@ if ($ownedPilot -and $installer.Parameters.ContainsKey('OnDemand')) {
 }
 $fixture="$state\targets\live-drill.json"
 $replacement="$state\targets\live-replacement.json"
-if ([IO.File]::Exists($fixture) -or [IO.File]::Exists($replacement)) { throw 'Live drill target exists.' }
+$failedClone="$state\targets\live-failed-clone.json"
+if ([IO.File]::Exists($fixture) -or [IO.File]::Exists($replacement) -or [IO.File]::Exists($failedClone)) { throw 'Live drill target exists.' }
 $stub=Join-Path $root ('offline-live-'+[guid]::NewGuid().ToString('N'))
 $user=$null
 $uninstalled=$false
@@ -89,20 +90,54 @@ try {
         }
     }
     $firstTree=@(Wait-LiveProcessTree 'live-drill')
+    [IO.File]::WriteAllText($failedClone,($target|ConvertTo-Json))
+    $previous=[IO.File]::ReadAllText("$root\live\config.json")
+    try {
+        & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-failed-clone') -ClaudeExe $exe -GitExe $exe -SetupTimeoutMinutes 2
+        throw 'A noisy failed clone was activated.'
+    } catch { if ($_.Exception.Message -notlike 'Live setup exited *') { throw } }
+    if ([IO.File]::ReadAllText("$root\live\config.json") -cne $previous) { throw 'Failed clone replaced the active configuration.' }
+    Confirm-LiveTreeExited $firstTree
     $target.Repository='sample/replacement'
     [IO.File]::WriteAllText($replacement,($target|ConvertTo-Json))
-    & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-replacement') -ClaudeExe $exe -GitExe $exe -SetupTimeoutMinutes 2
-    Confirm-LiveTreeExited $firstTree
+    & {
+        # Exercise the scheduler retry window deterministically after setup finished.
+        $observed=@{restart=$false;stop=$false}
+        function Stop-ScheduledTask {
+            [CmdletBinding()]param([string]$TaskPath,[string]$TaskName)
+            ScheduledTasks\Stop-ScheduledTask @PSBoundParameters
+            if ($TaskName -ceq 'PoeWin-Live' -and $observed.restart) { $observed.stop=$true }
+        }
+        function Unregister-ScheduledTask {
+            [CmdletBinding(SupportsShouldProcess)]param([string]$TaskPath,[string]$TaskName)
+            ScheduledTasks\Unregister-ScheduledTask @PSBoundParameters
+            if ($TaskName -ceq 'PoeWin-LiveSetup') {
+                $observed.restart=$true
+                Start-ScheduledTask -TaskPath '\' -TaskName 'PoeWin-Live'
+                $watch=[Diagnostics.Stopwatch]::StartNew()
+                while ((Get-ScheduledTask -TaskPath '\' -TaskName 'PoeWin-Live').State -ne 'Running') {
+                    if ($watch.Elapsed.TotalSeconds -gt 20) { throw 'Prior Live task did not restart during re-enrollment.' }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
+        }
+        & "$repo\install\Enable-LiveLane.ps1" -Live $cred -Repos @('live-replacement') -ClaudeExe $exe -GitExe $exe -SetupTimeoutMinutes 2
+        if (-not $observed.stop) { throw 'Re-enrollment did not stop the prior task after it restarted.' }
+    }
     $secondTree=@(Wait-LiveProcessTree 'live-replacement')
     Write-Output 'PASS reenrollment stops the old session tree and starts only the replacement repository'
     if ($ownedPilot) {
         & "$repo\install\Uninstall.ps1"
         $uninstalled=$true
+        if ([IO.File]::Exists($status)) { throw 'Uninstall left the Live-writable heartbeat.' }
         if (Get-ScheduledTask -TaskPath '\' -TaskName PoeWin-Live -ErrorAction SilentlyContinue) {throw 'Uninstall left the Live task registered.'}
     } else {
         # An existing pilot belongs to the enclosing matrix. Exercise the same owned-stop path.
         . "$repo\install\TaskOwnership.ps1"
         Stop-PoeOwnedLive ([IO.File]::ReadAllText("$state\task-owner"))
+        . "$repo\install\LiveEnrollment.ps1"
+        Remove-PoeOwnedLiveStatus $state (Split-Path $status)
+        if ([IO.File]::Exists($status)) { throw 'Owned status survived Live cleanup.' }
     }
     Confirm-LiveTreeExited $secondTree
     Write-Output 'PASS native Live permissions, task lifecycle, heartbeat and descendant cleanup'
@@ -123,6 +158,7 @@ try {
     if ($user) {Remove-LocalUser -SID $user.SID}
     [IO.File]::Delete($fixture)
     [IO.File]::Delete($replacement)
+    [IO.File]::Delete($failedClone)
     if ([IO.Directory]::Exists($stub)) { [IO.Directory]::Delete($stub,$true) }
     if ($ownedPilot -and -not $uninstalled) { & "$repo\install\Uninstall.ps1" }
 }

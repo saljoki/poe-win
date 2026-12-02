@@ -11,7 +11,7 @@ internal static class NativeLiveStub
             Thread.Sleep(TimeSpan.FromMinutes(10));
             return true;
         }
-        if (args is not (["credential-manager", "get"] or ["-c","credential.helper=","clone","--",_,_] or
+        if (args is not (["credential-manager", "get"] or ["-c","credential.helper=","clone","--quiet","--",_,_] or
             ["remote","get-url","origin"] or ["rev-parse", _] or ["remote-control", ..])) return false;
         using var identity = WindowsIdentity.GetCurrent();
         if (!identity.Name.EndsWith("\\PoeWinLive",StringComparison.OrdinalIgnoreCase) ||
@@ -25,7 +25,10 @@ internal static class NativeLiveStub
                     "protocol=https\nhost=github.com\npath=sample/replacement\n\n" or "protocol=https\nhost=github.com\npath=sample/replacement.git\n\n"))
                     throw new Exception("Wrong GCM query");
                 return true;
-            case ["-c","credential.helper=","clone","--",var origin,var name]:
+            case ["-c","credential.helper=","clone","--quiet","--",var origin,var name]:
+                Console.Write(new string('o', 65536));
+                Console.Error.Write(new string('w', 65536));
+                if (name == "live-failed-clone") { Environment.ExitCode = 1; return true; }
                 var git = Directory.CreateDirectory(Path.Combine(cwd,name,".git"));
                 File.WriteAllText(Path.Combine(git.FullName,"origin"),origin);
                 return true;

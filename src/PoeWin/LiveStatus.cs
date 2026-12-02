@@ -27,7 +27,7 @@ internal sealed record LiveStatus(DateTimeOffset Updated, Dictionary<string, Liv
             var bytes = new byte[length];
             stream.ReadExactly(bytes);
             var doc = JsonSerializer.Deserialize<LiveStatus>(bytes, Json);
-            if (doc == null || doc.Updated > now || now - doc.Updated > TimeSpan.FromMinutes(5) ||
+            if (doc == null || doc.Updated - now > TimeSpan.FromSeconds(5) || now - doc.Updated > TimeSpan.FromMinutes(5) ||
                 doc.Repos.Count != stopped.Count || doc.Repos.Any(r => !stopped.ContainsKey(r.Key) ||
                 r.Value is not { Restarts: >= 0 } || r.Value.State is not ("running" or "stopped" or "needs_setup" or "backoff"))) return stopped;
             return doc.Repos;

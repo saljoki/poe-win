@@ -123,7 +123,11 @@ internal static class LiveLane
                         escape = c switch { '[' => Escape.Csi, ']' => Escape.Osc, _ => Escape.Text };
                         break;
                     case Escape.Csi:
-                        if (c is >= '@' and <= '~') escape = Escape.Text;
+                        if (c is >= '@' and <= '~')
+                        {
+                            if (c == 'C') plain.Append(' '); // TUIs advance the cursor between words.
+                            escape = Escape.Text;
+                        }
                         break;
                     case Escape.Osc:
                         if (c == '\a') escape = Escape.Text;
