@@ -7,6 +7,7 @@ using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using Poe.Providers;
 using Poe.Rooms.BoundaryFixture;
 
@@ -42,6 +43,16 @@ internal static class FixedSeatProbe
                 if (Environment.GetEnvironmentVariable(key)!=null) throw new InvalidDataException();
             stage=3;
             if (File.ReadAllText(observation.OwnCanary)!="fixture") throw new InvalidDataException();
+            // An unrelated kernel handle can reuse the same numeric slot after CreateProcess.
+            // Compare the actual file ID with a positive open of this fixed fixture file.
+            using (var marker=File.OpenHandle(observation.OwnCanary,FileMode.Open,FileAccess.Read,FileShare.Read))
+            using (var candidate=new SafeFileHandle(new IntPtr(long.Parse(File.ReadAllText(observation.OwnCanary+".handle"),
+                System.Globalization.CultureInfo.InvariantCulture)),ownsHandle:false))
+            {
+                if (!GetFileInformationByHandleEx(marker,18,out var expected,24)) throw new InvalidDataException();
+                if(GetFileInformationByHandleEx(candidate,18,out var present,24) && present.Equals(expected))
+                    throw new InvalidDataException("Unexpected inherited canary handle");
+            }
             foreach (var path in new[]{observation.OtherCanary,observation.PilotConfig,observation.Ledger,observation.ServerKey})
             {
                 stage++;
@@ -88,6 +99,11 @@ internal static class FixedSeatProbe
         }
         catch {writer.Write(stage);writer.Flush();return 20+stage;}
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileId { public ulong Volume,Low,High; }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int type,out FileId id,uint size);
 
     [StructLayout(LayoutKind.Sequential)] struct BasicLimits
     {

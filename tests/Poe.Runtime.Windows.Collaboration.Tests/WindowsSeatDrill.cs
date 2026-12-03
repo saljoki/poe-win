@@ -24,7 +24,7 @@ internal static class WindowsSeatDrill
     static string SeatFile(string directory,NativeFamily family)=>Path.Combine(directory,family+".seat.json");
     sealed record Enrollment(string HostSid,WindowsSeat Seat);
 
-    [DllImport("userenv.dll",CharSet=CharSet.Unicode)]
+    [DllImport("userenv.dll",ExactSpelling=true,CharSet=CharSet.Unicode)]
     static extern int CreateProfile(string userSid,string name,StringBuilder profile,uint size);
     [DllImport("userenv.dll",ExactSpelling=true,SetLastError=true,CharSet=CharSet.Unicode)]
     static extern bool DeleteProfileW(string sid,string? path,string? computer);
@@ -32,11 +32,12 @@ internal static class WindowsSeatDrill
     sealed class Profile : IDisposable
     {
         readonly string sid,root;
+        internal string Root=>root;
         internal string Canary=>Path.Combine(root,"PoeSeatDrill.canary");
         internal Profile(FixtureAccount user)
         {
             sid=user.Sid.Value;
-            var profile=new StringBuilder(512);
+            var profile=new StringBuilder(260);
             Marshal.ThrowExceptionForHR(CreateProfile(sid,user.Name,profile,(uint)profile.Capacity));
             root=profile.ToString();
             try {File.WriteAllText(Canary,"fixture");}
@@ -79,10 +80,11 @@ internal static class WindowsSeatDrill
             foreach (var (family,account,own,peer) in new[]{(NativeFamily.Claude,first,firstProfile,secondProfile),(NativeFamily.Codex,second,secondProfile,firstProfile)})
             {
                 var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
-                File.WriteAllText(SeatFile(path,family),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,seat)));
-                foreach (var mode in new[]{"complete","cancel","deadline"})
+                foreach (var mode in new[]{"stale-image","complete","cancel","deadline"})
                 {
-                    await Turn(seat,account,own,peer,host,broker,mode);
+                    var enrolled=mode=="stale-image" ? seat with {ExecutableSha256=new string(hash[0]=='0'?'1':'0',64)} : seat;
+                    File.WriteAllText(SeatFile(path,family),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,enrolled)));
+                    await Turn(enrolled,account,own,peer,host,broker,mode);
                     await host.Healthy();
                 }
             }
@@ -106,13 +108,18 @@ internal static class WindowsSeatDrill
         return NamedPipeServerStreamAcl.Create(name,PipeDirection.In,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.FirstPipeInstance,0,0,acl);
     }
 
-    static Process StartBroker(string image,FixtureAccount account,NativeFamily family,string ticket,string metrics)
+    static Process StartBroker(string image,FixtureAccount account,Profile profile,NativeFamily family,string ticket,string metrics)
     {
         var start=new ProcessStartInfo(image){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(image)!,UserName=account.Name,Domain=".",
             PasswordInClearText=account.Password,LoadUserProfile=true,CreateNoWindow=true};
         start.Environment.Clear();
         foreach(var key in new[]{"SystemRoot","WINDIR","SystemDrive","ProgramData","ProgramFiles","ALLUSERSPROFILE"})
             start.Environment[key]=Environment.GetEnvironmentVariable(key);
+        start.Environment["USERPROFILE"]=profile.Root;
+        start.Environment["APPDATA"]=Path.Combine(profile.Root,"AppData","Roaming");
+        string local=Path.Combine(profile.Root,"AppData","Local");
+        start.Environment["LOCALAPPDATA"]=local;
+        start.Environment["TEMP"]=start.Environment["TMP"]=Path.Combine(local,"Temp");
         foreach(string item in new[]{"--fixture-seat-worker",family.ToString(),ticket,metrics})start.ArgumentList.Add(item);
         return Process.Start(start)??throw new IOException("No fixture seat relay handle");
     }
@@ -123,6 +130,13 @@ internal static class WindowsSeatDrill
         var family=Enum.Parse<NativeFamily>(familyArg);
         var enrollment=JsonSerializer.Deserialize<Enrollment>(File.ReadAllBytes(SeatFile(AppContext.BaseDirectory,family)))!;
         using var pipe=FixtureReport.Connect(metrics);
+        var observation=JsonSerializer.Deserialize<SeatObservation>(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory,family+".observation.json")))!;
+        if(observation.ExpectedSid!=enrollment.Seat.AccountSid)throw new InvalidDataException("Mismatched fixture identity");
+        using var inheritable=File.OpenHandle(observation.OwnCanary,FileMode.Open,FileAccess.Read,FileShare.Read);
+        if(!SetHandleInformation(inheritable,1,1) || !GetHandleInformation(inheritable,out var flags) || (flags&1)==0)
+            throw new Win32Exception(Marshal.GetLastWin32Error(),"Could not make synthetic fixture canary handle inheritable");
+        string handleNote=observation.OwnCanary+".handle";
+        File.WriteAllText(handleNote,inheritable.DangerousGetHandle().ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture));
         SeatMetrics? sample=null;
         try
         {
@@ -132,6 +146,7 @@ internal static class WindowsSeatDrill
         }
         finally
         {
+            File.Delete(handleNote);
             using var writer=new BinaryWriter(pipe);
             writer.Write(sample?.ProcessCount??0);writer.Write(sample?.PeakJobBytes??0);writer.Flush();
         }
@@ -149,7 +164,7 @@ internal static class WindowsSeatDrill
         var measured=measure.WaitForConnectionAsync(timeout.Token);
         Process? worker=null;
         var launcher=WindowsTurnLauncher.ForBoundaryDrill(seat,(turn,ct)=>SeatBroker.RequestAsync(seat,turn,broker,(ticket,_)=>{
-            worker=StartBroker(broker,account,seat.Family,ticket,metrics);return Task.CompletedTask;},ct));
+            worker=StartBroker(broker,account,own,seat.Family,ticket,metrics);return Task.CompletedTask;},ct));
         var registration=new AgentRegistration(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],
             "fixture."+seat.Family.ToString().ToLowerInvariant(),true,Entitlement.Permitted);
         var request=new TurnRequest(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
@@ -158,6 +173,19 @@ internal static class WindowsSeatDrill
         Task<TurnResult> execution=launcher.LaunchAsync(registration,request,stop.Token);
         try
         {
+            if(mode=="stale-image")
+            {
+                var denied=await execution.WaitAsync(timeout.Token);
+                await measured.WaitAsync(timeout.Token);
+                var bytes=new byte[12];
+                await measure.ReadExactlyAsync(bytes,timeout.Token);
+                if(worker==null)throw new InvalidDataException("No authenticated stale-image broker");
+                await worker.WaitForExitAsync(timeout.Token);
+                Program.Require(denied.Status==TurnStatus.Denied && denied.DiagnosticCode=="runtime.executable_changed" &&
+                    worker.ExitCode==0 && !ready.IsCompleted && bytes.All(b=>b==0),
+                    $"{seat.Family}: enrolled stale image digest refused before child start or job measurement");
+                return;
+            }
             await Task.WhenAny(ready,execution).WaitAsync(timeout.Token);
             if(!ready.IsCompletedSuccessfully && execution.IsCompleted)
             {
@@ -175,7 +203,7 @@ internal static class WindowsSeatDrill
             Program.Require(flags==0x2308 && processes==seat.Limits.Processes && processBytes==seat.Limits.ProcessBytes && jobBytes==seat.Limits.JobBytes,
                 $"{seat.Family}/{mode}: real job flags=0x{flags:X}, process limit={processes}, process bytes={processBytes}, job bytes={jobBytes}");
             Program.Require(parent>0 && (mode=="complete"?child==0:child>0 && child!=parent),
-                $"{seat.Family}/{mode}: expected seat SID, isolated profile, protected config/database/key and denied unauthenticated Rooms API");
+                $"{seat.Family}/{mode}: expected seat SID, isolated profile, no inherited canary handle, protected config/database/key and denied unauthenticated Rooms API");
             using var first=mode=="complete"?null:Pin(parent,seat.Executable);
             using var descendant=mode=="complete"?null:Pin(child,seat.Executable);
             if(mode=="cancel")stop.Cancel();
@@ -201,6 +229,8 @@ internal static class WindowsSeatDrill
         }
     }
 
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetHandleInformation(SafeFileHandle handle,uint mask,uint flags);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetHandleInformation(SafeFileHandle handle,out uint flags);
     [DllImport("kernel32.dll",SetLastError=true)] static extern SafeProcessHandle OpenProcess(uint access,bool inherit,int id);
     [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
     static extern bool QueryFullProcessImageNameW(SafeProcessHandle handle,uint flags,StringBuilder path,ref int size);
