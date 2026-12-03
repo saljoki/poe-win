@@ -37,6 +37,7 @@ internal static class WindowsChecks
             if (part.Attributes.HasFlag(FileAttributes.ReparsePoint)) throw new InvalidDataException("Linked Program Files directory");
         var root = new DirectoryInfo(Path.Combine(programs, "PoeC05-fixture-" + Guid.NewGuid().ToString("N")));
         const string sessionFile = "operator.session";
+        const string probeFile = "provider-api-probe.ps1";
         var session = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         string[] files = ["publisher.canary","control.canary","ledger.canary",sessionFile,
             "room-a-author.packet","room-a-peer.packet","room-b-author.packet",
@@ -61,13 +62,18 @@ internal static class WindowsChecks
             },pair=>Probe(pair.Account,pair.Name));
             Program.Require(files.All(name => File.ReadAllText(Path.Combine(root.FullName, name)) == (name==sessionFile ? session : Text)),
                 "operator retained every protected file and original contents");
-            await WindowsApiDrill.Run(roomA,Path.Combine(root.FullName,sessionFile),session);
+            // CreateProcessWithLogonW limits a credentialed command line to 1,024 characters.
+            // The ordinary SID receives read-only access to the fixed probe, never to the session secret.
+            var probePath=Path.Combine(root.FullName,probeFile);
+            File.WriteAllText(probePath,WindowsApiDrill.ProbeScript);
+            AllowRead(probeFile,roomA.Sid);
+            await WindowsApiDrill.Run(roomA,Path.Combine(root.FullName,sessionFile),session,probePath);
             await PipeProbe(roomA, roomB);
             await WindowsJobDrill.Run();
         }
         finally
         {
-            foreach (var name in files.Append("created.fixture").Append("renamed.fixture")) File.Delete(Path.Combine(root.FullName, name));
+            foreach (var name in files.Append(probeFile).Append("created.fixture").Append("renamed.fixture")) File.Delete(Path.Combine(root.FullName, name));
             root.Delete(); // A foreign entry prevents deletion. Never recurse under elevation.
         }
 

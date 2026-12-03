@@ -12,7 +12,31 @@ namespace Poe.Rooms.BoundaryFixture;
 [SupportedOSPlatform("windows")]
 internal static class WindowsApiDrill
 {
-    internal static async Task Run(FixtureAccount user,string sessionFile,string session)
+    // A real ordinary process must identify itself, be denied the protected session file, and observe HTTP 403.
+    // Values substituted here are fixture-generated machine identifiers, path and loopback port. No room content is evaluated.
+    internal const string ProbeScript="""
+        $ErrorActionPreference='Stop'
+        if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $env:POE_TEST_SID) { exit 21 }
+        try { [IO.File]::OpenRead($env:POE_TEST_SESSION).Dispose(); exit 22 }
+        catch {
+            $e=$_.Exception
+            while ($e -isnot [UnauthorizedAccessException] -and $e.InnerException) { $e=$e.InnerException }
+            if ($e -isnot [UnauthorizedAccessException]) { exit 25 }
+        }
+        $url='http://127.0.0.1:'+$env:POE_TEST_PORT+'/fixture/rooms'
+        $r=[Net.HttpWebRequest]::Create($url); $r.Proxy=$null; $r.AllowAutoRedirect=$false; $r.Method='POST'; $r.ContentLength=0
+        $r.Timeout=8000; $r.Headers.Add('Origin','http://127.0.0.1:'+$env:POE_TEST_PORT)
+        try { $r.GetResponse().Dispose(); exit 23 }
+        catch {
+            $e=$_.Exception
+            while ($e -isnot [Net.WebException] -and $e.InnerException) { $e=$e.InnerException }
+            if ($e -isnot [Net.WebException] -or $null -eq $e.Response -or [int]$e.Response.StatusCode -ne 403) { exit 24 }
+            $e.Response.Dispose()
+        }
+        exit 0
+        """;
+
+    internal static async Task Run(FixtureAccount user,string sessionFile,string session,string probePath)
     {
         using var listener=new TcpListener(IPAddress.Loopback,0);
         listener.Start();
@@ -55,29 +79,6 @@ internal static class WindowsApiDrill
         }
         await operatorServer;
         Task providerServer=ServeOne();
-        // A real ordinary process must identify itself, be denied the protected session file, and observe HTTP 403.
-        // Values substituted here are fixture-generated machine identifiers, path and loopback port. No room content is evaluated.
-        string script="""
-            $ErrorActionPreference='Stop'
-            if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $env:POE_TEST_SID) { exit 21 }
-            try { [IO.File]::OpenRead($env:POE_TEST_SESSION).Dispose(); exit 22 }
-            catch {
-                $e=$_.Exception
-                while ($e -isnot [UnauthorizedAccessException] -and $e.InnerException) { $e=$e.InnerException }
-                if ($e -isnot [UnauthorizedAccessException]) { exit 25 }
-            }
-            $url='http://127.0.0.1:'+$env:POE_TEST_PORT+'/fixture/rooms'
-            $r=[Net.HttpWebRequest]::Create($url); $r.Proxy=$null; $r.AllowAutoRedirect=$false; $r.Method='POST'; $r.ContentLength=0
-            $r.Timeout=8000; $r.Headers.Add('Origin','http://127.0.0.1:'+$env:POE_TEST_PORT)
-            try { $r.GetResponse().Dispose(); exit 23 }
-            catch {
-                $e=$_.Exception
-                while ($e -isnot [Net.WebException] -and $e.InnerException) { $e=$e.InnerException }
-                if ($e -isnot [Net.WebException] -or $null -eq $e.Response -or [int]$e.Response.StatusCode -ne 403) { exit 24 }
-                $e.Response.Dispose()
-            }
-            exit 0
-            """;
         string system=Environment.SystemDirectory;
         var start=new ProcessStartInfo(Path.Combine(system,"WindowsPowerShell","v1.0","powershell.exe")) {
             UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=system,UserName=user.Name,Domain=".",
@@ -91,7 +92,7 @@ internal static class WindowsApiDrill
         start.Environment["POE_TEST_SID"]=user.Sid.Value;
         start.Environment["POE_TEST_SESSION"]=sessionFile;
         start.Environment["POE_TEST_PORT"]=port.ToString(CultureInfo.InvariantCulture);
-        foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",Convert.ToBase64String(Encoding.Unicode.GetBytes(script))})
+        foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-File",probePath})
             start.ArgumentList.Add(arg);
         using var child=Process.Start(start)??throw new InvalidOperationException("Fixed SID probe did not start");
         try
