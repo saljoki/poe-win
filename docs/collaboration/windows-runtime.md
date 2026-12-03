@@ -205,4 +205,12 @@ The broker hashes the pinned image, creates the process suspended in a non-break
 
 The runtime preserves an unverified cleanup result when cancellation or a deadline occurs. The current room engine can replace this result at durable settlement. Before connecting seats to rooms, the host integration must demonstrate that the persisted turn still says `Unknown/runtime.cleanup_unverified` for both an interrupted turn and an expired one. Enrollment must also prove that the seat SID belongs to a local ordinary account distinct from the operator, the Rooms host and each overnight role.
 
-The disposable Windows drill requires a standalone Windows Server 2025 x64 runner. Publish the boundary test project, its nested SeatFixture project, and PoeWin as single-file self-contained win-x64 executables. Copy only their executable payloads into the same administrator-owned Program Files directory, and run `Poe.Runtime.Windows.Collaboration.Tests.exe --seat-boundary` elevated on that disposable machine. Native evidence and exact commands are recorded in the runtime PR. This exercise does not establish vendor entitlement or Windows 11 Pro sign-out/reboot behavior.
+The disposable Windows drill requires a standalone Windows Server 2025 x64 runner. Publish the boundary test project, its nested SeatFixture project, and PoeWin as single-file self-contained win-x64 executables. Copy only their executable payloads into the same administrator-owned Program Files directory, and run the following commands elevated on that disposable machine:
+
+```powershell
+.\Poe.Runtime.Windows.Collaboration.Tests.exe --seat-scratch
+.\Poe.Runtime.Windows.Collaboration.Tests.exe --seat-boundary
+.\Poe.Runtime.Windows.Collaboration.Tests.exe --disposable-windows
+```
+
+The first verifies private scratch identity and cleanup, the second exercises both enrolled stand-ins, and the third checks the original Windows controls. Native evidence and exact commands are recorded in the runtime PR. This exercise does not establish vendor entitlement or Windows 11 Pro sign-out/reboot behavior.
