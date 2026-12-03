@@ -12,8 +12,15 @@ const {chromium}=require('playwright');
       await page.route('**/*',route=>new URL(route.request().url()).origin===instance.origin ? route.continue() : (external.push(route.request().url()),route.abort()));
       try {
         await page.clock.install();
+        const pauseReason=width===390?'hostStopped':'turnUnknown';
+        await page.route('**/rooms/*/events?*',async route=>{
+          const response=await route.fetch(), body=await response.json();
+          for(const row of body.data.items) if(row.reason==='operatorStart') Object.assign(row,{state:'paused',reason:pauseReason});
+          await route.fulfill({response,json:body});
+        });
         await page.goto(instance.url);
         await page.getByRole('heading',{name:'A durable handoff'}).waitFor();
+        await page.locator('#events').getByText(width===390?/Host stopped during the turn/:/Provider reported an unknown turn outcome/).waitFor();
         const injected='<img src=x onerror="document.body.dataset.injected=1">';
         await page.getByRole('textbox',{name:'Message',exact:true}).fill(injected);
         await page.getByLabel('Message type').selectOption('evidence');

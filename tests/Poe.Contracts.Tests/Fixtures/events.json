@@ -34,8 +34,38 @@
           ]
         },
         "reason": null
+      },
+      {
+        "roomId": "00000000-0000-4000-8000-000000000001",
+        "sequence": 5,
+        "createdUtc": "2026-01-01T00:02:00Z",
+        "kind": "stateChanged",
+        "message": null,
+        "state": "paused",
+        "turn": null,
+        "reason": "hostStopped"
+      },
+      {
+        "roomId": "00000000-0000-4000-8000-000000000001",
+        "sequence": 6,
+        "createdUtc": "2026-01-01T00:02:00Z",
+        "kind": "stateChanged",
+        "message": null,
+        "state": "running",
+        "turn": null,
+        "reason": "operatorStart"
+      },
+      {
+        "roomId": "00000000-0000-4000-8000-000000000001",
+        "sequence": 7,
+        "createdUtc": "2026-01-01T00:02:00Z",
+        "kind": "stateChanged",
+        "message": null,
+        "state": "paused",
+        "turn": null,
+        "reason": "turnUnknown"
       }
     ],
-    "nextCursor": 4
+    "nextCursor": 7
   }
 }

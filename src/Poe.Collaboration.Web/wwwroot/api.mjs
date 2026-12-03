@@ -70,3 +70,10 @@ export async function inventory(path, key, pages, read = request) {
   }
   return {items,more};
 }
+
+
+export function reasonLabel(reason) {
+  if (reason === 'hostStopped') return 'Host stopped during the turn';
+  if (reason === 'turnUnknown') return 'Provider reported an unknown turn outcome';
+  return reason;
+}

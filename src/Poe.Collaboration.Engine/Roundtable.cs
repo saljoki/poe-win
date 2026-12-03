@@ -105,6 +105,6 @@ internal static class Roundtable
     internal static string PauseReason(TurnStatus status) => status switch {
         TurnStatus.UsageLimited=>RoomReasons.UsageLimited, TurnStatus.AuthRequired=>RoomReasons.AuthRequired,
         TurnStatus.TimedOut=>RoomReasons.TimedOut, TurnStatus.Denied=>RoomReasons.Denied,
-        TurnStatus.Unknown=>RoomReasons.RecoveredUnknown, _=>RoomReasons.TurnFailed
+        TurnStatus.Unknown=>RoomReasons.TurnUnknown, _=>RoomReasons.TurnFailed
     };
 }

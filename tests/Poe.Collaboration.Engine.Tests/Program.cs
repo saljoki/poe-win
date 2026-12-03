@@ -141,7 +141,7 @@ async Task Stops()
 {
     foreach (var (status,reason) in new[]{(TurnStatus.AuthRequired,RoomReasons.AuthRequired),(TurnStatus.UsageLimited,RoomReasons.UsageLimited),
         (TurnStatus.Denied,RoomReasons.Denied),(TurnStatus.TimedOut,RoomReasons.TimedOut),(TurnStatus.Failed,RoomReasons.TurnFailed),
-        (TurnStatus.Unknown,RoomReasons.RecoveredUnknown),(TurnStatus.Cancelled,RoomReasons.TurnFailed)})
+        (TurnStatus.Unknown,RoomReasons.TurnUnknown),(TurnStatus.Cancelled,RoomReasons.TurnFailed)})
     {
         var d=NewDriver();var r=await Started(d);
         d.Reply=(_,_)=>Task.FromResult(new TurnResult(status,null,new(0,4),null,[]));
@@ -180,7 +180,8 @@ async Task Interruptions()
         var entered=new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release=new TaskCompletionSource<TurnResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         d.Reply=(_,ct)=>{ entered.SetResult(ct);return release.Task; };
-        var inFlight=d.Step(r); var token=await entered.Task;
+        using var concurrentShutdown=new CancellationTokenSource();
+        var inFlight=d.Step(r,concurrentShutdown.Token); var token=await entered.Task;
         var signalled=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var observe=token.Register(()=>signalled.TrySetResult());
         Check(!await d.Step(r),"concurrent pump refuses a second "+action+" dispatch");
@@ -190,8 +191,12 @@ async Task Interruptions()
         {
             await Act(d,r,RoomAction.Start);Check(!await d.Step(r),"resume waits for settlement before replacement dispatch");
         }
+        concurrentShutdown.Cancel();
         release.SetResult(Answer("late",new(42,0)));await inFlight;
         var h=await History(d,r);
+        Check(h.Any(e=>e.Reason==(action==RoomAction.Pause ? RoomReasons.OperatorPause : RoomReasons.OperatorCancel)) &&
+            h.All(e=>e.Reason!=RoomReasons.HostStopped && e.Turn?.DiagnosticCode!="engine.hostStopped"),
+            "host shutdown does not overwrite concurrent operator "+action);
         Check(token.IsCancellationRequested && !h.Any(e=>e.Message?.Content=="late") &&
             h.Any(e=>e.Turn is {Status:TurnStatus.Cancelled,Usage.InputTokens:42}),action+" signals cancellation, preserves usage and excludes the late answer");
         if (action==RoomAction.Pause)
@@ -201,6 +206,41 @@ async Task Interruptions()
         }
         else Check(!await d.Step(r) && (await Read(d,r)).State==RoomState.Cancelled,"terminal cancellation persists after the provider returns");
     }
+    var host=NewDriver(); var hostRoom=await Started(host);
+    using var shutdown=new CancellationTokenSource();
+    host.Reply=(_,_)=> { shutdown.Cancel(); return Task.FromResult(Answer("too late",new(5,2))); };
+    await host.Step(hostRoom,shutdown.Token);
+    var history=await History(host,hostRoom);
+    Check(history[^1] is {State:RoomState.Paused,Reason:"hostStopped"} &&
+        history[^2].Turn is {Status:TurnStatus.Cancelled,Usage.InputTokens:5,Usage.OutputTokens:2} &&
+        history.All(e=>e.Message?.Content!="too late"),"host cancellation pauses with hostStopped and records Cancelled with measured usage");
+    host.Reopen(recover:true);
+    Check(!await host.Step(hostRoom) && (await History(host,hostRoom)).Length==history.Length,"startup recovery preserves settled hostStopped without redispatch");
+    await Act(host,hostRoom,RoomAction.Start); host.Reply=(_,_)=>Task.FromResult(Answer()); await host.Step(hostRoom);
+    Check(HasSlot(host.Calls[0],host.Calls[1]),"Start after hostStopped dispatches the original slot with a fresh turn ID");
+
+    foreach (bool hostStops in new[]{false,true})
+    {
+        var crash=NewDriver();var interrupted=await Started(crash);
+        using var signal=new CancellationTokenSource();
+        crash.LoseNextTransition=true;
+        crash.Reply=(_,_)=>{
+            if (hostStops) signal.Cancel();
+            return Task.FromResult(new TurnResult(TurnStatus.Unknown,null,null,null,[]));
+        };
+        try { await crash.Step(interrupted,signal.Token); throw new Exception("Expected transition write failure"); } catch(IOException) {}
+        crash.Advance(TimeSpan.FromHours(2));
+        crash.Reopen(recover:true); await crash.Step(interrupted);
+        string expected=hostStops ? RoomReasons.HostStopped : RoomReasons.TurnUnknown;
+        Check((await History(crash,interrupted))[^1] is {State:RoomState.Paused} paused && paused.Reason==expected && crash.Calls.Count==1,
+            "restart after lost pause write preserves "+expected+" beyond the deadline without redispatch");
+    }
+
+    var spoof=NewDriver();var spoofRoom=await Started(spoof);
+    spoof.Reply=(_,_)=>Task.FromResult(new TurnResult(TurnStatus.Cancelled,null,null,"engine.hostStopped",[]));
+    await spoof.Step(spoofRoom);
+    Check((await History(spoof,spoofRoom))[^1].Reason==RoomReasons.TurnFailed,"an adapter cannot claim hostStopped through a diagnostic code");
+
     var t=NewDriver();var timed=await Started(t);
     t.Advance(TimeSpan.FromMinutes(52));await Act(t,timed,RoomAction.Pause);t.Advance(TimeSpan.FromHours(3));
     t.Reopen(); await Act(t,timed,RoomAction.Start); var now=t.Now; t.Advance(TimeSpan.FromMinutes(3));

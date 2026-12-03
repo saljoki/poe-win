@@ -308,6 +308,10 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
             foreach (var item in events)
             {
                 cancellation.ThrowIfCancellationRequested();
+                // Only recovery writes recoveredUnknown. Live pause reasons originate in the scheduler.
+                if (item is StateWrite {Reason:RoomReasons.RecoveredUnknown}) throw new ContractException(ErrorCode.Denied);
+                if (item is StateWrite {Reason:RoomReasons.HostStopped or RoomReasons.TurnUnknown})
+                    Require(mutation.ActorId==Message.SystemSenderId, ErrorCode.Denied);
                 if (item is MessageWrite { SenderKind: SenderKind.Operator } m) Require(m.SenderId == mutation.ActorId, ErrorCode.Denied);
                 room = item switch { StateWrite state => State(q, room, state), MessageWrite msg => Post(q, room, msg), _ => throw new ContractException(ErrorCode.InvalidInput) };
             }

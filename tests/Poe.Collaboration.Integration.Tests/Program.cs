@@ -215,6 +215,75 @@ internal static class Integration
         finally { Directory.Delete(data,true); }
     }
 
+    sealed class BlockingSeat(IProviderAdapter adapter,TaskCompletionSource<TurnRequest> entered) : IProviderAdapter
+    {
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => adapter.DiscoverAsync(ct);
+        public Task<ProviderHealth> HealthAsync(CancellationToken ct) => adapter.HealthAsync(ct);
+        public async Task<TurnResult> InvokeAsync(TurnRequest request,CancellationToken ct)
+        {
+            entered.SetResult(request);
+            await Task.Delay(Timeout.InfiniteTimeSpan,ct);
+            throw new InvalidOperationException("Blocking fixture unexpectedly resumed.");
+        }
+    }
+
+    static async Task CheckHostShutdown(X509Certificate2 server,X509Certificate2 peer)
+    {
+        string data=PrivateDirectory();
+        var options=new RoomsPilot.Options(true,8741,server.GetCertHashString(HashAlgorithmName.SHA256),peer.GetCertHashString(HashAlgorithmName.SHA256));
+        try
+        {
+            Guid roomId;
+            long stoppedVersion;
+            await using (var composition=await RoomsPilot.BuildAsync(options,server,data))
+            {
+                var services=composition.Services;
+                var actor=services.GetRequiredService<Caller>();
+                var db=services.GetRequiredService<IRoomStore>();
+                var inventory=await services.GetRequiredService<RoomService>().ListAgentsAsync(actor,null,2,default);
+                var seats=inventory.Items;
+                var entered=new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var pairs=seats.Select(a=>(a,(IProviderAdapter)new BlockingSeat(NativeAdapter.CreateSynthetic(a.AgentId,a.ProviderId),entered)));
+                var engine=ActivatorUtilities.CreateInstance<RoomService>(services,pairs,RoomsPilot.PolicyVersion);
+                var builder=Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+                builder.Services.AddSingleton<IHostLifetime,ConsoleLifetimeFixture>();
+                builder.Services.AddSingleton(db);
+                builder.Services.AddSingleton(actor);
+                builder.Services.AddSingleton(engine);
+                builder.Services.AddHostedService<RoomsPilot.PilotPump>();
+                using var host=builder.Build();
+                var draft=await engine.CreateRoomAsync(actor,new(Guid.NewGuid(),null,"Shutdown fixture",RoomMode.Roundtable,
+                    [new(seats[0].AgentId,"Author"),new(seats[1].AgentId,"Reviewer")],RoomLimits.Pilot,Classification.NonSensitive),default);
+                roomId=draft.RoomId;
+                var brief=await engine.PostMessageAsync(actor,roomId,new(draft.Version,Guid.NewGuid(),[],MessageKind.Question,null,"Wait for shutdown."),default);
+                await engine.CommandAsync(actor,roomId,RoomAction.Start,new(brief.Version,Guid.NewGuid()),default);
+                await host.StartAsync();
+                var inFlight=await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                await host.StopAsync(timeout.Token);
+                var events=await db.ReadAsync(roomId,0,100,default);
+                Check(events.Items[^1] is {State:RoomState.Paused,Reason:"hostStopped"} &&
+                    events.Items[^2].Turn is {Status:TurnStatus.Cancelled} settled && settled.TurnId==inFlight.TurnId,
+                    "stopping the hosted scheduler during a provider turn durably pauses hostStopped and settles Cancelled");
+                stoppedVersion=events.NextCursor;
+            }
+            await using var next=await RoomsPilot.BuildAsync(options,server,data);
+            var recovery=next.Services.GetRequiredService<RoomsPilot.PilotPump>();
+            await recovery.StartAsync(default);
+            try
+            {
+                var db=next.Services.GetRequiredService<IRoomStore>();
+                var room=await db.GetAsync(roomId,default);
+                var events=await db.ReadAsync(roomId,0,100,default);
+                Check(room.State==RoomState.Paused && room.Version==stoppedVersion && events.Items[^1].Reason==RoomReasons.HostStopped &&
+                    events.Items.Count(e=>e.Kind==EventKind.TurnClaimed)==1,
+                    "host restart preserves settled shutdown reason and claim count without recovery redispatch");
+            }
+            finally { await recovery.StopAsync(default); }
+        }
+        finally { Directory.Delete(data,true); }
+    }
+
     static async Task Run(string data,bool offlineOnly)
     {
         await CheckExit(false, true);
@@ -234,6 +303,7 @@ internal static class Integration
         try { RoomsPilot.FindServerCertificate(new X509Certificate2Collection(server), missingPin); throw new Exception("Absent certificate accepted"); }
         catch (InvalidDataException ex) { Check(ex.Message.Contains(missingPin, StringComparison.Ordinal), "absent pinned server certificate identifies the requested SHA-256"); }
         await CheckStoreRecovery(server,peer);
+        await CheckHostShutdown(server,peer);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();

@@ -42,9 +42,12 @@ public sealed partial class RoomService
         await store.AppendAsync(room.RoomId,room.Version,id,[change],ct);
     }
 
+    const string HostStoppedDiagnostic = "engine.hostStopped";
+
     static string? StopReason(TurnStatus status,string? diagnostic)
     {
         if (status==TurnStatus.Success) return null;
+        if (status==TurnStatus.Cancelled && diagnostic==HostStoppedDiagnostic) return RoomReasons.HostStopped;
         return diagnostic=="engine.policyDenied" ? RoomReasons.PolicyDenied : Roundtable.PauseReason(status);
     }
 
@@ -123,7 +126,7 @@ public sealed partial class RoomService
         if (schedule.OpenTurn.HasValue) return null; // Startup recovery owns abandoned dispatches.
         var deadline=schedule.RunningSince.Value+schedule.Remaining;
         var now=clock.GetUtcNow();
-        if (now>=deadline) { await SystemChange(room,RoomReasons.RoomDeadline,ct); return null; }
+        if (now>=deadline && schedule.PendingStop is not (RoomReasons.HostStopped or RoomReasons.TurnUnknown)) { await SystemChange(room,RoomReasons.RoomDeadline,ct); return null; }
         // A crash can fall between settling the turn and recording its pause. Never
         // redispatch that failed slot until a later explicit operator start exists.
         if (schedule.PendingStop is {} reason)
@@ -231,8 +234,10 @@ public sealed partial class RoomService
             try
             {
                 var finished=clock.GetUtcNow();
-                if (turn.InterruptCallbacks!=null || cancellation.IsCancellationRequested)
+                if (turn.InterruptCallbacks!=null)
                 { result=Stopped(TurnStatus.Cancelled,result.Usage); message=null; }
+                else if (cancellation.IsCancellationRequested)
+                { result=Stopped(TurnStatus.Cancelled,result.Usage,HostStoppedDiagnostic); message=null; }
                 else if (finished>=turn.Request.DeadlineUtc || timeout.IsCancellationRequested)
                 { result=Stopped(TurnStatus.TimedOut,result.Usage); message=null; }
                 pendingCompletion=new(roomId,turn.Request.TurnId,result,message);
@@ -240,7 +245,7 @@ public sealed partial class RoomService
                 if (room.State==RoomState.Running && turn.InterruptCallbacks==null)
                 {
                     string? reason=StopReason(result.Status,result.DiagnosticCode);
-                    if (finished>=turn.RoomDeadline) reason=RoomReasons.RoomDeadline;
+                    if (finished>=turn.RoomDeadline && reason!=RoomReasons.HostStopped) reason=RoomReasons.RoomDeadline;
                     else if (reason==null && turn.FinalSlot)
                         reason=turn.Request.Purpose==TurnPurpose.Synthesis?RoomReasons.SynthesisRecorded:RoomReasons.TurnPlanFinished;
                     if (reason!=null) await SystemChange(room,reason,CancellationToken.None);

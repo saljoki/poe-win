@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
-import {Feed, inventory, prefix, request, roomPath} from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
+import {Feed, inventory, prefix, request, reasonLabel, roomPath} from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
 import {fakeRoomService,roomId} from './fake.mjs';
 const origin='http://127.0.0.1:12345';
 function fixture() {
@@ -109,4 +109,9 @@ test('demo enforces canonical escaped message limits for quotes, controls and su
     const accepted=await post(exact);assert.equal(accepted.status,200);expectedVersion=(await accepted.json()).data.version;
     assert.equal((await post(exact+'a')).status,413);
   }
+});
+
+test('the event feed distinguishes host shutdown from an unknown provider result',()=>{
+  assert.equal(reasonLabel('hostStopped'),'Host stopped during the turn');
+  assert.equal(reasonLabel('turnUnknown'),'Provider reported an unknown turn outcome');
 });

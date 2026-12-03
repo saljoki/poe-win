@@ -144,3 +144,26 @@ Store, engine, adapter, runtime and UI code. Approval routes. Debate and LeadSpe
 8.4 `Reason` is null on `MessagePosted`, `TurnClaimed` and `TurnCompleted` events. `ActionDecided` may carry any valid code.
 
 8.5 Add a check that `StateWrite` refuses the reason `created`.
+
+## 9. Amendment 2
+
+Two pauses are currently recorded under a reason that describes something else.
+
+| Situation | Reason today | Reason after this amendment |
+| --- | --- | --- |
+| The host's cancellation token is signalled while a turn is in flight (host shutdown) | `turnFailed` | `hostStopped` |
+| An adapter returns `TurnStatus.Unknown` for a live turn | `recoveredUnknown` | `turnUnknown` |
+
+1. Add `RoomReasons.HostStopped = "hostStopped"` and `RoomReasons.TurnUnknown = "turnUnknown"`. Both map to `Paused` in `ResultingState`. Both are system-only, with the same transition rule as `turnFailed`.
+2. `recoveredUnknown` is from now on written only by store recovery (`RecoverIncompleteAsync`). Its transition rule is unchanged.
+3. The operator may Start a room paused for either new reason. The interrupted slot is dispatched again under a new turn id, as for any other pause.
+4. An operator pause or cancel during a turn is unchanged (`operatorPause`, `operatorCancel`). Only the host token produces `hostStopped`.
+5. `schemaVersion` stays 1. The change is additive and existing stored events are not rewritten. A binary without this amendment rejects an event carrying a new reason, because `RoomEvent.Validate` requires a known reason. Record in `docs/collaboration/release.md` that rolling back past this amendment needs a database with no such event.
+6. The dashboard shows a plain label for each new reason.
+
+Tests to add:
+
+- Contract: state mapping for both reasons; `StateWrite` accepts them only for `Paused`; an operator command cannot produce them; frozen wire fixtures updated.
+- Engine: host token cancelled mid-turn gives `Paused/hostStopped` with the turn recorded `Cancelled`; adapter `Unknown` gives `Paused/turnUnknown`; restart recovery still gives `recoveredUnknown`; Start after each new reason re-dispatches with a new turn id.
+- Store: both reasons are accepted and replay correctly after reopen.
+- Host integration: stopping the host during a turn leaves the room `Paused/hostStopped`.

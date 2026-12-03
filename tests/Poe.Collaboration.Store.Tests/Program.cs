@@ -150,6 +150,7 @@ internal static class Program
                 using var raw = Raw(dir.FullName); using var busy = raw.BeginTransaction();
                 Refuses(() => Create(db), ErrorCode.Unavailable, "busy database maps to typed Unavailable"); busy.Rollback();
             }
+            AmendmentPauses();
             CrashTests();
             FormatTests();
             UpgradeFormatOne();
@@ -186,6 +187,38 @@ internal static class Program
         }
         finally { directory.Delete(true); }
     }
+    static void AmendmentPauses()
+    {
+        var dir=FixtureDirectory.Create();
+        try
+        {
+            foreach (string reason in new[]{RoomReasons.HostStopped,RoomReasons.TurnUnknown})
+            {
+                Room room;
+                MutationIdentity system;
+                using (var db=new SqliteRoomStore(dir.FullName))
+                {
+                    room=FreshRunning(db);
+                    var cmd=new RoomCommand(room.Version,Guid.NewGuid());
+                    var actor=Identity(cmd.IdempotencyKey,"transition",cmd);
+                    system=actor with {ActorId=Message.SystemSenderId};
+                    var pause=new StateWrite(RoomState.Paused,reason);
+                    Refuses(()=>db.AppendAsync(room.RoomId,room.Version,actor,[pause],None),ErrorCode.Denied,reason+" cannot be written by operator");
+                    Refuses(()=>db.AppendAsync(room.RoomId,room.Version,system,[new StateWrite(RoomState.Paused,RoomReasons.RecoveredUnknown)],None),
+                        ErrorCode.Denied,"only the recovery path can append recoveredUnknown");
+                    room=db.AppendAsync(room.RoomId,room.Version,system,[pause],None).Result;
+                }
+                using var reopened=new SqliteRoomStore(dir.FullName);
+                var before=Events(reopened,room);
+                var receipt=reopened.AppendAsync(room.RoomId,room.Version-1,system,[],None).Result;
+                Check(receipt.State==RoomState.Paused && receipt.Version==room.Version &&
+                    before.Items[^1].Reason==reason && Events(reopened,room).Items.Length==before.Items.Length,
+                    reason+" survives SQLite reopen and receipt replay without an extra event");
+            }
+        }
+        finally { dir.Delete(true); }
+    }
+
     static void VerifyDecisionLifecycle(SqliteRoomStore db, string path)
     {
         var room = FreshRunning(db);

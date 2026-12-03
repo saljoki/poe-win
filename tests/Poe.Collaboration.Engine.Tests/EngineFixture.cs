@@ -23,7 +23,7 @@ internal interface IScenarioDriver
     DateTimeOffset Now { get; }
     void Advance(TimeSpan time);
     void Reopen(bool recover=false);
-    Task<bool> Step(Guid room);
+    Task<bool> Step(Guid room,CancellationToken ct=default);
     void SeedPrivate(Guid room,string text);
     void SeedLegacyGuide(Guid room,string text);
     void ReplayLast(Guid room,bool conflict);
@@ -71,7 +71,7 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
         if (recover) store.RecoverIncompleteAsync(default).GetAwaiter().GetResult();
         service=new(store,this,agents.Select(a=>(a,(IProviderAdapter)new Adapter(a,this))),"pilot-v1",c=>c==Operator,Prompt.ContainsCredential,clock);
     }
-    public Task<bool> Step(Guid room)=>service.StepAsync(Operator,room,default);
+    public Task<bool> Step(Guid room,CancellationToken ct=default)=>service.StepAsync(Operator,room,ct);
     public void SeedLegacyGuide(Guid room,string text)=>store.SeedLegacyGuide(room,text);
     public void SeedPrivate(Guid room,string text)=>store.SeedPrivate(room,text);
     public void ReplayLast(Guid room,bool conflict)=>store.ReplayLast(room,conflict);
