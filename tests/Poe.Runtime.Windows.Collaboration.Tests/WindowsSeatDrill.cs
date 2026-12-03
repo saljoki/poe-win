@@ -194,8 +194,13 @@ internal static class WindowsSeatDrill
     {
         if(familyArg is not ("Claude" or "Codex"))return 2;
         var family=Enum.Parse<NativeFamily>(familyArg);
-        var enrollment=JsonSerializer.Deserialize<Enrollment>(File.ReadAllBytes(SeatFile(AppContext.BaseDirectory,family)))!;
-        using var pipe=FixtureReport.Connect(metrics);
+        Enrollment enrollment;
+        try {enrollment=JsonSerializer.Deserialize<Enrollment>(File.ReadAllBytes(SeatFile(AppContext.BaseDirectory,family)))!;}
+        catch(UnauthorizedAccessException){return 51;}
+        FileStream openPipe;
+        try {openPipe=FixtureReport.Connect(metrics);}
+        catch(Win32Exception e){return e.NativeErrorCode==5?52:53;}
+        using var pipe=openPipe;
         var observation=JsonSerializer.Deserialize<SeatObservation>(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory,family+".observation.json")))!;
         if(observation.ExpectedSid!=enrollment.Seat.AccountSid)throw new InvalidDataException("Mismatched fixture identity");
         using var inheritable=File.OpenHandle(observation.OwnCanary,FileMode.Open,FileAccess.Read,FileShare.Read);
