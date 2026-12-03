@@ -98,23 +98,30 @@ internal static class CredentialChecks
         {
             bool Matches(string text) => text.StartsWith("Unresolved positions from this participant:",StringComparison.Ordinal)
                 && text.Contains("field-marker",StringComparison.Ordinal) || blockReference
-                && text.StartsWith("Additional unresolved positions are recorded on turns ",StringComparison.Ordinal);
+                && text.StartsWith("Additional unresolved positions are recorded on turns ",StringComparison.Ordinal)
+                || text.StartsWith("Clean synthesis\nUnresolved disagreements:",StringComparison.Ordinal);
             var combined=new Fixture(hostScreen:Matches);
             var shared=await Running(combined);
             combined.Reply=(request,_)=>{
                 combined.Prompt.Render(request);
+                if (request.Purpose==TurnPurpose.Synthesis)
+                    return Task.FromResult(new TurnResult(TurnStatus.Success,"Clean synthesis",Usage,null,[]));
                 return Task.FromResult(new TurnResult(TurnStatus.Success,"clean",Usage,null,
-                    request.Purpose==TurnPurpose.Synthesis ? [] : ["field-marker"]));
+                    [..Enumerable.Range(1,4).Select(i=>$"field-marker {request.TurnId:D}/{i}")]));
             };
             while(await combined.Step(shared.RoomId)){}
             var mixed=await combined.Service.EventsAsync(combined.Operator,shared.RoomId,0,100,default);
             var guides=mixed.Items.Select(e=>e.Message).Where(m=>m?.Provenance=="engine.quoted-dissent").Select(m=>m!).ToArray();
             var synthesisId=combined.Calls.Single(c=>c.Purpose==TurnPurpose.Synthesis).TurnId;
-            var originals=mixed.Items.Where(e=>e.Turn?.TurnId!=synthesisId && e.Turn?.Disagreements.Contains("field-marker")==true)
+            var originals=mixed.Items.Where(e=>e.Kind==EventKind.TurnCompleted && e.Turn!.TurnId!=synthesisId)
                 .Select(e=>e.Turn!).ToArray();
-            check(originals.Length>0 && mixed.Items.Last().Reason==RoomReasons.SynthesisRecorded &&
-                mixed.Items.Single(e=>e.Kind==EventKind.TurnCompleted && e.Turn?.TurnId==synthesisId).Turn!.Disagreements.Contains("field-marker"),
-                "an assembled-only match completes synthesis and preserves the original dissent");
+            var originalPositions=originals.SelectMany(t=>t.Disagreements).ToHashSet();
+            var summary=mixed.Items.Single(e=>e.Kind==EventKind.TurnCompleted && e.Turn?.TurnId==synthesisId).Turn!;
+            check(originalPositions.Count==24 && mixed.Items.Last().Reason==RoomReasons.SynthesisRecorded &&
+                summary.Disagreements.Length==16 && summary.Disagreements.Count(originalPositions.Contains)==(blockReference?16:15)
+                && !summary.Disagreements.Any(Matches), "an assembled-only match completes synthesis and preserves bounded public dissent");
+            check(mixed.Items.Single(e=>e.Message?.Kind==MessageKind.Synthesis).Message!.Content=="Clean synthesis",
+                "an unsafe history annotation keeps the screened synthesis answer without the generated text");
             check(blockReference ? guides.Length==0 : guides.Length==2 && guides.All(m=>!Matches(m.Content)) &&
                 originals.All(t=>guides.Single(m=>m.SenderId==t.AgentId).Content.Contains(t.TurnId.ToString("D"))),
                 blockReference ? "a matching citation is withheld without trapping the room" : "only screened source-turn citations enter the synthesis guide");

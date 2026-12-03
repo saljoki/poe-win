@@ -52,14 +52,19 @@ public sealed partial class RoomService
         return true;
     }
 
-    static ImmutableArray<string> SynthesisDisagreements(ImmutableArray<string> current,IReadOnlyList<TurnSummary> sources)
+    ImmutableArray<string> SynthesisDisagreements(ImmutableArray<string> current,IReadOnlyList<TurnSummary> sources)
     {
         // A new disagreement must survive even when all 16 summary entries are in use.
         var own=current.Distinct(StringComparer.Ordinal).ToList();
         var previous=PublicPositions(sources).Except(own,StringComparer.Ordinal).ToArray();
         int space=16-own.Count;
         if (previous.Length<=space) return [..own,..previous];
-        if (space>0) { own.AddRange(previous.Take(space-1)); own.Add(HistoryReference(sources)); }
+        if (space>0)
+        {
+            var reference=HistoryReference(sources);
+            if (Sensitive(reference)) own.AddRange(previous.Take(space));
+            else { own.AddRange(previous.Take(space-1)); own.Add(reference); }
+        }
         return [..own];
     }
 }

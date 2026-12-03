@@ -180,15 +180,25 @@ public sealed partial class RoomService
             (raw with {Reply=null}).Validate();
             if (raw.DiagnosticCode=="reply.sensitive" || SensitiveResult(raw))
                 return (Stopped(TurnStatus.Failed,raw.Usage,"reply.sensitive"),null);
+            var (result,message)=Roundtable.Project(turn.Room,turn.Request,raw);
+            if (result.Answer is {} content && raw.Answer!=content && Sensitive(content))
+                return (Stopped(TurnStatus.Failed,result.Usage,"reply.sensitive"),null);
             if (turn.Request.Purpose==TurnPurpose.Synthesis && raw.Status==TurnStatus.Success)
             {
-                raw=raw with {Disagreements=SynthesisDisagreements(raw.Disagreements,turn.BroadcastHistory)};
+                var summary=SynthesisDisagreements(raw.Disagreements,turn.BroadcastHistory);
+                if (!summary.SequenceEqual(raw.Disagreements))
+                {
+                    if (summary.Any(Sensitive))
+                        return (Stopped(TurnStatus.Failed,result.Usage,"reply.sensitive"),null);
+                    var expanded=Roundtable.Project(turn.Room,turn.Request,raw with {Disagreements=summary});
+                    if (expanded.Result.Answer==result.Answer || !Sensitive(expanded.Result.Answer!))
+                        (result,message)=expanded;
+                    else
+                        // The history annotation is optional. Keep the screened provider reply and
+                        // its original audience; the safe positions remain in structured history.
+                        result=result with {Disagreements=summary};
+                }
             }
-            var (result,message)=Roundtable.Project(turn.Room,turn.Request,raw);
-            // Projection may combine separately clean strings or copy earlier public dissent into a synthesis.
-            if (result.Answer is {} content && raw.Answer!=content && Sensitive(content) ||
-                turn.Request.Purpose==TurnPurpose.Synthesis && result.Disagreements.Any(Sensitive))
-                return (Stopped(TurnStatus.Failed,result.Usage,"reply.sensitive"),null);
             if (result.DiagnosticCode?.StartsWith("engine.",StringComparison.Ordinal)==true)
                 result=result with {DiagnosticCode="provider.diagnostic"};
             return (result,message);
