@@ -60,5 +60,7 @@ jobs:
           }
           if ($env:TRACK -eq '54-credential-screen') {
             dotnet run --project tests/Poe.Providers.Tests -c Release
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            dotnet run --project tests/Poe.Providers.Additional.Tests -c Release
             exit $LASTEXITCODE
           }
