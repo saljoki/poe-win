@@ -38,25 +38,33 @@ await using var app=builder.Build();
 var pipeline=new ApplicationBuilder(app.Services);
 pipeline.UseRouting();
 pipeline.UseEndpoints(routes=>routes.MapRooms(origin,service,
-    h=>ValueTask.FromResult(h.Request.Headers["Test-Operator"]=="synthetic-operator" ? actor : null)));
+    h=>ValueTask.FromResult<Caller?>(h.Request.Headers["Test-Operator"].ToString() switch
+    {
+        "synthetic-operator"=>actor,
+        "reserved-system"=>new Caller(Message.SystemSenderId),
+        _=>null
+    })));
 var dispatch=pipeline.Build();
 const string api=RoomApi.Prefix;
 var roomPath=api+"/rooms/"+service.Room.RoomId;
 int checks=0;
 async Task<byte[]> Send(string path,int expected,byte[]? body=null,string? identity="synthetic-operator",
-    string? from="http://127.0.0.1:8199",string? control="1",string host="127.0.0.1:8199", bool local=true)
+    string? from="http://127.0.0.1:8199",string? control="1",string host="127.0.0.1:8199", bool local=true,
+    string? contentType="application/json",Stream? chunked=null)
 {
     await using var scope=app.Services.CreateAsyncScope();
     var context=new DefaultHttpContext {RequestServices=scope.ServiceProvider};
     var split=path.Split('?',2);
     context.Connection.RemoteIpAddress=local ? IPAddress.Loopback : IPAddress.Parse("192.0.2.1");
     var request=context.Request;
-    request.Method=body==null?"GET":"POST";request.Scheme="http";request.Host=new HostString(host);
+    request.Method=body==null && chunked==null?"GET":"POST";request.Scheme="http";request.Host=new HostString(host);
     request.Path=split[0];if(split.Length>1)request.QueryString=new QueryString("?"+split[1]);
     if(identity!=null)request.Headers["Test-Operator"]=identity;
     if(from!=null)request.Headers.Origin=from;
     if(control!=null)request.Headers["X-Poe-Operator"]=control;
-    if(body!=null){request.Body=new MemoryStream(body);request.ContentType="application/json";}
+    if(body!=null){request.Body=new MemoryStream(body);request.ContentLength=body.Length;}
+    if(chunked!=null){request.Body=chunked;request.Headers.TransferEncoding="chunked";}
+    if(body!=null || chunked!=null)request.ContentType=contentType;
     using var result=new MemoryStream();context.Response.Body=result;
     await dispatch(context);
     if(context.Response.StatusCode!=expected)throw new Exception($"{path} expected {expected}, got {context.Response.StatusCode}: {Encoding.UTF8.GetString(result.ToArray())}");
@@ -87,8 +95,14 @@ foreach(var action in Enum.GetValues<RoomAction>())
 Wire.Decode<Room>(await Send(api+"/rooms",201,FixtureService.Bytes("create-room")));
 Wire.Decode<Room>(await Send(roomPath+"/messages",200,FixtureService.Bytes("post-message")));
 int writes=service.Writes;
+using var chunked=new ChunkedProbe(Wire.MaxFrameBytes+1);
+var oversized=Wire.Decode<ApiError>(await Send(roomPath+"/messages",413,chunked:chunked));
+Check(oversized.Code==ErrorCode.TooLarge && chunked.Delivered==Wire.MaxFrameBytes+1 && !chunked.ReadPastLimit,
+    "streaming cap must refuse the first excess byte without waiting for the rest of the request");
 foreach(var (bytes,code) in new[]{
     (await Send(roomPath+"/pause",401,cmd,identity:null),ErrorCode.Unauthorized),
+    (await Send(roomPath+"/pause",401,cmd,identity:"reserved-system"),ErrorCode.Unauthorized),
+    (await Send(roomPath+"/pause",400,cmd,contentType:"text/plain"),ErrorCode.InvalidInput),
     (await Send(roomPath+"/pause",403,cmd,from:"http://127.0.0.1:8200"),ErrorCode.Denied),
     (await Send(roomPath+"/pause",403,cmd,control:null),ErrorCode.Denied),
     (await Send(api+"/rooms",403,host:"attacker.invalid"),ErrorCode.Denied),
@@ -105,6 +119,30 @@ Check(Wire.Decode<ApiError>(await Send(roomPath,409)).Code==ErrorCode.HostBusy,"
 service.Failure=new InvalidOperationException("private failure detail");
 Check(Wire.Decode<ApiError>(await Send(roomPath,503)).Detail=="Unavailable","private error leaked");
 Console.WriteLine($"PASS {checks} Rooms HTTP and frozen-wire assertions");
+
+// A chunked sender may never terminate. The component must refuse as soon as the frame limit is crossed.
+sealed class ChunkedProbe(int available) : Stream
+{
+    public int Delivered {get; private set;}
+    public bool ReadPastLimit {get; private set;}
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer,CancellationToken cancellationToken=default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if(Delivered==available){ReadPastLimit=true;throw new InvalidOperationException("read beyond the oversized prefix");}
+        int n=Math.Min(Math.Min(1024,buffer.Length),available-Delivered);
+        buffer.Span[..n].Clear();Delivered+=n;return ValueTask.FromResult(n);
+    }
+    public override bool CanRead=>true;
+    public override bool CanSeek=>false;
+    public override bool CanWrite=>false;
+    public override long Length=>throw new NotSupportedException();
+    public override long Position {get=>throw new NotSupportedException();set=>throw new NotSupportedException();}
+    public override int Read(byte[] buffer,int offset,int count)=>throw new NotSupportedException();
+    public override void Flush()=>throw new NotSupportedException();
+    public override long Seek(long offset,SeekOrigin origin)=>throw new NotSupportedException();
+    public override void SetLength(long value)=>throw new NotSupportedException();
+    public override void Write(byte[] buffer,int offset,int count)=>throw new NotSupportedException();
+}
 
 sealed class FixtureService : IRoomService
 {

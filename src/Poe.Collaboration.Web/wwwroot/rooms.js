@@ -191,7 +191,10 @@ async function change(path, fields, room) {
     void refresh(); return true;
   } catch (error) {
     if (error instanceof ApiError && !['invalidResponse','unavailable'].includes(error.code)) attempts.delete(signature);
-    notice(failure(error)); el('create-error').textContent=failure(error);
+    const message=path.endsWith('/messages') && error instanceof ApiError && error.code==='tooLarge'
+      ? 'Shorten your message and send it again. Message text can use up to 16,384 UTF-8 bytes after JSON escaping.'
+      : failure(error);
+    notice(message); el('create-error').textContent=message;
     if (error.code==='staleVersion') await refresh();
     return false;
   } finally { pending=false; toggle(); }
