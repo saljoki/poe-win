@@ -1,0 +1,8 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Named, without a path attachment. Only the trusted system service selects this
+# profile to let its ordinary identity create the nested bubblewrap namespaces.
+profile poe-rooms-linux-fixture flags=(unconfined) {
+  userns,
+}
