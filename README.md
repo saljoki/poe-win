@@ -98,3 +98,7 @@ The [WhatsApp guide](docs/whatsapp.md) covers creator-only chat, the dedicated c
 The [live lane guide](docs/live.md) covers independent, signed-out Claude Remote Control sessions in full repository clones under the dedicated PoeWinLive account.
 
 On an explicitly dispatched native run, choose a single offline drill to diagnose a failed lane on a fresh runner. The default **All** runs the complete sequence.
+
+## Collaboration Rooms pilot
+
+A separate, opt-in `PoeWin.exe rooms` process serves the Rooms dashboard over authenticated loopback HTTPS. Its two read-only synthetic participants can complete a roundtable offline. The existing scheduled jobs continue to use their own state and commands. See the [pilot setup, rollback and release gates](docs/collaboration/release.md).

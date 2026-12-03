@@ -1,3 +1,24 @@
+using System.Net;
+using System.Security.Authentication;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
+using System.Runtime.Versioning;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Poe.Contracts;
+using Poe.Collaboration.Engine;
+using Poe.Collaboration.Store;
+using Poe.Collaboration.Web;
+using Poe.Providers;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
@@ -57,6 +78,8 @@ static class Program
             }
             if (args is ["whatsapp-lease"])
                 return WhatsApp.Lease(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PoeWinWhatsApp"));
+            if (args is ["rooms"])
+                return RoomsPilot.ServeAsync(Path.Combine(Home, "rooms")).GetAwaiter().GetResult();
             var store = new RunStore(State);
             switch (args)
             {
@@ -241,5 +264,206 @@ static class Program
         }
         catch (Exception ex) { return FixtureFailure.Code(stage,ex); }
 
+    }
+}
+
+// Rooms is a separate opt-in process. The existing scheduled jobs never open its configuration or state.
+internal static class RoomsPilot
+{
+    internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate);
+    internal const string PolicyVersion = "pilot.readonly.v1";
+    private static readonly (Guid Agent, Guid Provider)[] Ids = [
+        (new("6df29415-ff36-40ee-8897-e3e732a704d8"), new("452aaa0d-0c76-4d7f-9e87-c23c00471731")),
+        (new("910029a6-8b56-4935-b9ed-6320945fdba3"), new("62aa0723-f3bc-49d7-b41b-eb45b5d66179"))
+    ];
+
+    internal static async Task<int> ServeAsync(string root)
+    {
+        string config = Path.Combine(root, "pilot.json");
+        if (!File.Exists(config)) return Disabled();
+        CheckPrivate(new DirectoryInfo(root));
+        var file = new FileInfo(config);
+        CheckPrivate(file);
+        Options? options;
+        using (var input = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (input.Length > 4096) throw new InvalidDataException("Rooms configuration exceeds 4096 bytes.");
+            options = JsonSerializer.Deserialize<Options>(input, new JsonSerializerOptions {
+                UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false });
+        }
+        if (options is null) throw new InvalidDataException("Invalid Rooms configuration.");
+        if (!options.Enabled) return Disabled();
+        Validate(options);
+        using var certificates = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+        certificates.Open(OpenFlags.ReadOnly);
+        using var server = certificates.Certificates.Single(c => c.HasPrivateKey &&
+            c.GetCertHashString(HashAlgorithmName.SHA256).Equals(options.ServerCertificate, StringComparison.OrdinalIgnoreCase));
+        await using var host = await BuildAsync(options, server, Path.Combine(root, "data"));
+        await host.RunAsync();
+        return 0;
+    }
+
+    static int Disabled()
+    {
+        Console.WriteLine("Rooms pilot disabled.");
+        return 0;
+    }
+
+    static void Validate(Options options)
+    {
+        static bool Pin(string? value) => value is not null && Regex.IsMatch(value, @"\A[0-9a-fA-F]{64}\z");
+        if (!options.Enabled || options.Port is < 1024 or > 65535 || !Pin(options.ServerCertificate) ||
+            !Pin(options.OperatorCertificate) || string.Equals(options.ServerCertificate, options.OperatorCertificate, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Rooms requires a loopback port and two distinct SHA-256 certificate pins.");
+    }
+
+    static void CheckPrivate(FileSystemInfo item)
+    {
+        for (var dir = item as DirectoryInfo ?? ((FileInfo)item).Directory; dir != null; dir = dir.Parent)
+            if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new UnauthorizedAccessException("Linked Rooms configuration directory.");
+        if ((item.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+            throw new UnauthorizedAccessException("Linked Rooms configuration.");
+        if (OperatingSystem.IsWindows()) CheckWindowsAcl(item);
+        else if ((File.GetUnixFileMode(item.FullName) & (UnixFileMode)0x3f) != 0)
+            throw new UnauthorizedAccessException("Shared Rooms configuration.");
+    }
+
+    [SupportedOSPlatform("windows")]
+    static void CheckWindowsAcl(FileSystemInfo entry)
+    {
+        FileSystemSecurity acl = entry is DirectoryInfo dir ? dir.GetAccessControl() : ((FileInfo)entry).GetAccessControl();
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new UnauthorizedAccessException("Missing Rooms account SID.");
+        bool Trusted(SecurityIdentifier sid) => sid.Equals(user) || sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+            sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+        if ((entry is DirectoryInfo && !acl.AreAccessRulesProtected) ||
+            new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl is null ||
+            acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Trusted(owner) ||
+            acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
+                .Any(rule => rule.AccessControlType == AccessControlType.Allow && !Trusted((SecurityIdentifier)rule.IdentityReference)))
+            throw new UnauthorizedAccessException("Rooms configuration requires a private owner and DACL.");
+    }
+
+    private static readonly Lazy<bool> WindowsSqlite = new(() => {
+        NativeLibrary.SetDllImportResolver(typeof(SQLitePCL.SQLite3Provider_winsqlite3).Assembly,
+            (name, assembly, _) => name == "winsqlite3" ? NativeLibrary.Load("winsqlite3.dll", assembly, DllImportSearchPath.System32) : IntPtr.Zero);
+        SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_winsqlite3());
+        SQLitePCL.raw.FreezeProvider();
+        return true;
+    });
+
+    internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data)
+    {
+        Validate(options);
+        if (!server.HasPrivateKey || server.NotBefore.ToUniversalTime() > DateTime.UtcNow ||
+            server.NotAfter.ToUniversalTime() <= DateTime.UtcNow ||
+            !server.GetCertHashString(HashAlgorithmName.SHA256).Equals(options.ServerCertificate, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Rooms server certificate is unavailable or expired.");
+        if (OperatingSystem.IsWindows())
+        {
+            // Use Windows' SQLite only in the Rooms process. No sidecar or native extraction in a restricted worker.
+            _ = WindowsSqlite.Value;
+        }
+        var origin = new Uri($"https://127.0.0.1:{options.Port}/");
+        var actor = new Caller(new Guid(Convert.FromHexString(options.OperatorCertificate).AsSpan(0, 16)));
+        var prompt = new RoomPrompt(SecretScan.Matches);
+        var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions {
+            Args = [], ContentRootPath = AppContext.BaseDirectory, EnvironmentName = Environments.Production });
+        builder.Host.UseConsoleLifetime();
+        builder.Services.AddRouting();
+        builder.Logging.AddSimpleConsole().SetMinimumLevel(LogLevel.Warning);
+        builder.WebHost.UseKestrel(k => {
+            k.AddServerHeader = false;
+            k.Limits.MaxRequestBodySize = Wire.MaxFrameBytes;
+            k.Listen(IPAddress.Loopback, options.Port, listener => listener.UseHttps(new HttpsConnectionAdapterOptions {
+                ServerCertificate = server, ClientCertificateMode = ClientCertificateMode.RequireCertificate,
+                SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                ClientCertificateValidation = (peer, _, _) => OperatorConsole.Authorized(peer, options.OperatorCertificate)
+            }));
+        });
+        builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data));
+        builder.Services.AddSingleton<IRoomPolicy>(new PilotPolicy(actor, prompt));
+        builder.Services.AddSingleton<Func<Caller, bool>>(c => c == actor);
+        builder.Services.AddSingleton<Func<string, bool>>(prompt.ContainsCredential);
+        builder.Services.AddSingleton(actor);
+        var registrations = new List<(AgentRegistration, IProviderAdapter)>();
+        foreach (var (agent, provider) in Ids)
+        {
+            var adapter = NativeAdapter.CreateSynthetic(agent, provider);
+            registrations.Add((await adapter.DiscoverAsync(default), adapter));
+        }
+        builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
+        builder.Services.AddHostedService<PilotPump>();
+        var app = builder.Build();
+        try
+        {
+            var engine = app.Services.GetRequiredService<RoomService>();
+            app.MapRooms(origin, new PilotIngress(engine, prompt), ctx =>
+                ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null));
+            return app;
+        }
+        catch { await app.DisposeAsync(); throw; }
+    }
+
+    internal sealed class PilotPolicy(Caller actor, RoomPrompt prompt) : IRoomPolicy
+    {
+        public Task<PolicyDecision> AuthorizeTurnAsync(Caller caller, Room room, AgentRegistration agent, TurnRequest request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            bool permitted = caller == actor && room.PolicyVersion == PolicyVersion && room.Mode == RoomMode.Roundtable &&
+                room.Classification == Classification.NonSensitive && room.RoomId == request.RoomId && agent.AgentId == request.AgentId &&
+                Ids.Contains((agent.AgentId, agent.ProviderId)) && room.AllowedProviderIds.Contains(agent.ProviderId) &&
+                agent.ExecutionProfile == "fixture.synthetic" && agent.Enabled && agent.PolicyStatus == Entitlement.Permitted &&
+                request.AllowedCapabilities.All(c => c == Capability.StructuredResponse);
+            if (permitted) _ = prompt.Render(request);
+            return Task.FromResult(permitted ? PolicyDecision.Permitted : PolicyDecision.Denied);
+        }
+        public Task<PolicyDecision> AuthorizeToolAsync(Caller caller, ToolRequest request, CancellationToken ct) =>
+            Task.FromResult(PolicyDecision.Denied);
+    }
+
+    sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor) : BackgroundService
+    {
+        public override async Task StartAsync(CancellationToken ct)
+        {
+            await store.RecoverIncompleteAsync(ct);
+            await base.StartAsync(ct);
+        }
+        protected override async Task ExecuteAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                Guid? after = null;
+                while (true)
+                {
+                    var page = await store.ListAsync(after, RoomApi.MaxPageSize, ct);
+                    foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
+                        while (await engine.StepAsync(actor, room.RoomId, ct)) ct.ThrowIfCancellationRequested();
+                    if (page.Items.Length < RoomApi.MaxPageSize) break;
+                    after = page.Items[^1].RoomId;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            }
+        }
+    }
+
+    // Screen HTTP-originated text before it crosses into durable history, including draft titles and roles.
+    sealed class PilotIngress(IRoomService engine, RoomPrompt prompt) : IRoomService
+    {
+        public Task<Room> CreateRoomAsync(Caller c, CreateRoom input, CancellationToken ct)
+        {
+            if (prompt.ContainsCredential(input.Title) || input.Participants.Any(p => prompt.ContainsCredential(p.Role)))
+                throw new ContractException(ErrorCode.Denied);
+            return engine.CreateRoomAsync(c, input, ct);
+        }
+        public Task<Room> PostMessageAsync(Caller c, Guid id, PostMessage input, CancellationToken ct) =>
+            prompt.ContainsCredential(input.Content) ? throw new ContractException(ErrorCode.Denied) : engine.PostMessageAsync(c, id, input, ct);
+        public Task<Inventory<AgentRegistration>> ListAgentsAsync(Caller c, Guid? after, int limit, CancellationToken ct) => engine.ListAgentsAsync(c, after, limit, ct);
+        public Task<Inventory<Room>> ListRoomsAsync(Caller c, Guid? after, int limit, CancellationToken ct) => engine.ListRoomsAsync(c, after, limit, ct);
+        public Task<Room> GetRoomAsync(Caller c, Guid id, CancellationToken ct) => engine.GetRoomAsync(c, id, ct);
+        public Task<Room> CommandAsync(Caller c, Guid id, RoomAction action, RoomCommand input, CancellationToken ct) => engine.CommandAsync(c, id, action, input, ct);
+        public Task<Page<Message>> MessagesAsync(Caller c, Guid id, long after, int limit, CancellationToken ct) => engine.MessagesAsync(c, id, after, limit, ct);
+        public Task<Page<RoomEvent>> EventsAsync(Caller c, Guid id, long after, int limit, CancellationToken ct) => engine.EventsAsync(c, id, after, limit, ct);
     }
 }
