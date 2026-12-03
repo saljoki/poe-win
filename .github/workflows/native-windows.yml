@@ -1,84 +1,52 @@
-name: Windows native pilot
+name: Disposable Ubuntu 24.04 Rooms reboot drill
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
-      drill:
-        description: Offline fixture scope
-        type: choice
-        options: [All, Pilot, Overnight, WhatsApp, Live]
-        default: All
-      runner:
-        description: Disposable Windows test runner
-        type: choice
-        options:
-          - windows-2025
-          - poe-win11-disposable
-        default: windows-2025
+      revision:
+        description: Exact C10 feature-branch head
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
-  portable:
-    runs-on: ubuntu-latest
+  offline-guest:
+    if: github.ref == 'refs/heads/checks/poe2-c10-ubuntu'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      REVISION: ${{ inputs.revision }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
+          path: verification
           persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - run: dotnet run --project tests/PoeWin.Tests -c Release
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: node --test tests/whatsapp.test.mjs
-      - shell: pwsh
-        run: |
-          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
-            $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { throw ($errors -join [Environment]::NewLine) }
-          }
-          ./tests/TaskOwnership.ps1
-          ./tests/AcceptancePlan.ps1
-          ./tests/OvernightEnrollment.ps1
-  fixture:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
-    needs: portable
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 25
-    steps:
       - uses: actions/checkout@v4
         with:
+          ref: feature/poe2-c10
+          path: candidate
           persist-credentials: false
+      - name: Check feature head
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          [[ $REVISION =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD) == "$REVISION" ]]
+          echo "Reviewed C10 revision $REVISION"
+          if [[ ! -f tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh ]]; then
+            echo 'Initial C10 revision precedes the VM driver; using the verification branch driver'
+            cp ../verification/tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh
+          fi
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: Verify ledger and state recovery
-        run: dotnet run --project tests/PoeWin.Tests -c Release
-      - name: Publish Windows x64 supervisor
-        run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
-      - name: Publish self-contained Windows x64 fixture stubs
-        run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
-      - name: Run offline Task Scheduler and account drills
-        env:
-          DRILL: ${{ inputs.drill || 'All' }}
-        shell: powershell
+      - name: Prepare disposable VM build tools
         run: |
-          . ./tests/SchedulerEvidence.ps1
-          $since=Get-Date
-          $events=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
-          $wasEnabled=$events.IsEnabled
-          try {
-            if (-not $wasEnabled) { $events.IsEnabled=$true; $events.SaveChanges() }
-            . ./tests/NativeDrillPlan.ps1
-            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
-              Write-Host "Running $($stage.Name)"
-              $arguments=$stage.Arguments
-              try { & (Join-Path ./tests $stage.Script) @arguments }
-              catch { Write-PoeSchedulerEvidence $since; throw }
-            }
-          } finally {
-            try { if (-not $wasEnabled) { $events.IsEnabled=$false; $events.SaveChanges() } }
-            finally { $events.Dispose() }
-          }
+          set -euo pipefail
+          printf '%s\n' '{"sdk":{"version":"10.0.100","rollForward":"latestFeature","allowPrerelease":false}}' > global.json
+          dotnet --version
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends qemu-system-x86 qemu-utils genisoimage ubuntu-cloudimage-keyring acl
+          if [[ -c /dev/kvm && ! -w /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+      - name: Run two offline guest boots
+        working-directory: candidate
+        run: bash tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh
