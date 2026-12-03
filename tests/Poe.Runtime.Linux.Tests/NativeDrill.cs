@@ -7,6 +7,7 @@ using static Checks;
 
 internal static class NativeDrill
 {
+    sealed record Observed(int Pid, ulong Started, string State);
     const string State = "/var/lib/poe-rooms-linux-drill";
     static string Group(Guid nonce) => Sandbox.Cgroup(nonce);
     static string Boot => File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim();
@@ -41,7 +42,7 @@ internal static class NativeDrill
                 (r, budget, ct) => LinuxTurnLauncher.RunUnitAsync(r, budget, ct, nonce, hold: true), TimeProvider.System);
             var turn = request with { DeadlineUtc = DateTimeOffset.UtcNow.AddSeconds(timeout ? 12 : 70) };
             var task = launcher.LaunchAsync(Agent, turn, cancel.Token);
-            int[] pids = await WaitForTree(nonce, task);
+            var pids = await WaitForTree(nonce, task);
             if (!timeout)
             {
                 Guid peer = Guid.NewGuid();
@@ -65,7 +66,7 @@ internal static class NativeDrill
         return 0;
     }
 
-    static async Task<int[]> WaitForTree(Guid nonce, Task result)
+    static async Task<Observed[]> WaitForTree(Guid nonce, Task result)
     {
         using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         while (!bound.IsCancellationRequested)
@@ -75,14 +76,15 @@ internal static class NativeDrill
             if (File.Exists(file))
             {
                 var pids = File.ReadAllLines(file).Select(int.Parse).ToArray();
-                var child = pids.FirstOrDefault(pid => Command(pid).Contains("--child-fixture", StringComparison.Ordinal));
-                if (child != 0 && pids.Any(pid => Command(pid).Contains("--hold-fixture", StringComparison.Ordinal)))
+                var observed = pids.Select(ReadProcess).OfType<Observed>().Where(p => InGroup(p.Pid, nonce)).ToArray();
+                var child = observed.FirstOrDefault(p => Command(p.Pid).Contains("--child-fixture", StringComparison.Ordinal));
+                if (child != null && observed.Any(p => Command(p.Pid).Contains("--hold-fixture", StringComparison.Ordinal)))
                 {
-                    Check(File.ReadAllText("/proc/" + child + "/status").Split('\n').Any(l => l.StartsWith("Uid:") &&
+                    Check(File.ReadAllText("/proc/" + child.Pid + "/status").Split('\n').Any(l => l.StartsWith("Uid:") &&
                         l.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[1] is var uid && int.Parse(uid) is >= 61184 and <= 65519),
                         "descendant observed under a systemd dynamic UID inside the turn cgroup");
                     Check(Sandbox.LimitsEnforced(Group(nonce)), "actual turn cgroup has finite PID and memory limits and zero swap");
-                    return pids;
+                    return observed;
                 }
             }
             await Task.Delay(50, bound.Token);
@@ -90,9 +92,9 @@ internal static class NativeDrill
         throw new TimeoutException();
     }
 
-    static string ChildUid(int[] pids)
+    static string ChildUid(Observed[] members)
     {
-        int child = pids.Single(pid => Command(pid).Contains("--child-fixture", StringComparison.Ordinal));
+        int child = members.Single(p => Command(p.Pid).Contains("--child-fixture", StringComparison.Ordinal)).Pid;
         return File.ReadLines("/proc/" + child + "/status").Single(s => s.StartsWith("Uid:", StringComparison.Ordinal))
             .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[1];
     }
@@ -102,20 +104,45 @@ internal static class NativeDrill
         try { return File.ReadAllText("/proc/" + pid + "/cmdline"); }
         catch (IOException) { return ""; }
     }
-    static async Task WaitGone(Guid nonce, int[] pids)
+    internal static (ulong Started, string State) ParseStat(string stat)
+    {
+        // comm is parenthesized and may itself contain spaces or closing parentheses.
+        var fields = stat[(stat.LastIndexOf(')') + 2)..].Split(' ');
+        return (ulong.Parse(fields[19], System.Globalization.CultureInfo.InvariantCulture), fields[0]);
+    }
+
+    static Observed? ReadProcess(int pid)
+    {
+        try
+        {
+            var (started, state) = ParseStat(File.ReadAllText($"/proc/{pid}/stat"));
+            return new(pid, started, state);
+        }
+        catch (IOException) when (!Directory.Exists($"/proc/{pid}")) { return null; }
+    }
+
+    static bool InGroup(int pid, Guid nonce)
+    {
+        try { return File.ReadLines($"/proc/{pid}/cgroup").Contains("0::/system.slice/" + Path.GetFileName(Group(nonce))); }
+        catch (IOException) when (!Directory.Exists($"/proc/{pid}")) { return false; }
+    }
+
+    static async Task WaitGone(Guid nonce, Observed[] members)
     {
         var timer = Stopwatch.StartNew();
-        while (Directory.Exists(Group(nonce)) || pids.Any(p => Directory.Exists("/proc/" + p)))
+        while (true)
         {
+            var retained = members.Select(p => (Original: p, Current: ReadProcess(p.Pid)))
+                .Where(pair => pair.Current?.Started == pair.Original.Started).ToArray();
+            if (!Directory.Exists(Group(nonce)) && retained.Length == 0) break;
             if (timer.Elapsed > TimeSpan.FromSeconds(8))
             {
-                foreach (int pid in pids.Where(p => Directory.Exists("/proc/" + p)))
-                    Console.Error.WriteLine("Retained test PID: " + File.ReadAllText($"/proc/{pid}/stat"));
+                foreach (var pair in retained) Console.Error.WriteLine($"Retained test process {pair.Current}");
                 throw new InvalidOperationException("Observed turn process or cgroup still present: " + nonce.ToString("N"));
             }
             await Task.Delay(50);
         }
-        Check(true, "turn cgroup removed and all observed processes gone");
+        Check(true, "turn cgroup removed and all observed process identities gone");
     }
 
     static async Task LeaveClaim()

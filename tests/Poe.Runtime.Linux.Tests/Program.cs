@@ -81,6 +81,8 @@ internal static class Checks
             }
         }
         finally { directory.Delete(true); }
+        string stat = "101 (worker ) name) S " + string.Join(' ', Enumerable.Repeat("0", 18)) + " 120099 0";
+        Check(NativeDrill.ParseStat(stat) == (120099UL, "S"), "process identity uses kernel start time after the full comm field");
         if (!Sandbox.Supported())
             Check((await new LinuxTurnLauncher(req.RoomId, Agent).LaunchAsync(Agent, req, default)).Status == TurnStatus.Denied, "unsupported host has no fallback");
         return 0;
