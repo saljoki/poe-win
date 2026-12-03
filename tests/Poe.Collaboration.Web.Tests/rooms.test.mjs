@@ -37,7 +37,7 @@ test('direct messages have server-assigned identity, stale requests refuse and e
   const first=await call(path+'/messages',body);
   assert.equal(first.status,200);assert.deepEqual(await first.json(),await (await call(path+'/messages',body)).json());
   const rows=(await read(path+'/messages?after='+current.version)).items;
-  assert.equal(rows.length,1);assert.notEqual(rows[0].senderId,sender);assert.equal(rows[0].visibility,'recipients');assert.equal(rows[0].content,body.content);
+  assert.equal(rows.length,1);assert.notEqual(rows[0].senderId,sender);assert.equal(rows[0].senderKind,'operator');assert.equal(rows[0].visibility,'recipients');assert.equal(rows[0].content,body.content);
   const stale=await call(path+'/pause',{expectedVersion:current.version,idempotencyKey:randomUUID()});
   assert.equal(stale.status,409);assert.equal((await stale.json()).data.code,'staleVersion');
 });
@@ -71,14 +71,34 @@ test('creation returns 201, unsupported wire version is typed, and a second acti
   const send=(path,data,schemaVersion=1)=>service(new Request(origin+prefix+path,{method:'POST',headers:{
     Origin:origin,'X-Poe-Operator':'1','Content-Type':'application/json'},body:JSON.stringify({schemaVersion,data})}),true);
   const {read}=fixture(), current=await read(roomPath(roomId));
-  const create={idempotencyKey:randomUUID(),projectId:null,title:'Second discussion',mode:'debate',classification:'nonSensitive',participants:current.participants,limits:current.limits};
+  const create={idempotencyKey:randomUUID(),projectId:null,title:'Second discussion',mode:'roundtable',classification:'nonSensitive',participants:current.participants,limits:current.limits};
   const wrong=await send('/rooms',create,2);
   assert.equal(wrong.status,400);assert.equal((await wrong.json()).data.code,'unsupportedVersion');
+  for (const mode of ['debate','leadSpecialists']) {
+    const denied=await send('/rooms',{...create,mode});
+    assert.equal(denied.status,403);assert.equal((await denied.json()).data.code,'denied');
+  }
   const response=await send('/rooms',create);
   assert.equal(response.status,201);const created=(await response.json()).data;
   assert.equal((await (await send('/rooms',create)).json()).data.roomId,created.roomId);
-  const command=()=>({idempotencyKey:randomUUID(),expectedVersion:created.version});
-  assert.equal((await send(roomPath(created.roomId)+'/start',command())).status,409);
+  let version=created.version;
+  const command=()=>({idempotencyKey:randomUUID(),expectedVersion:version});
+  const start=()=>send(roomPath(created.roomId)+'/start',command());
+  assert.equal((await (await start()).json()).data.code,'invalidState');
+  const brief=await send(roomPath(created.roomId)+'/messages',{...command(),kind:'question',replyTo:null,recipientIds:[],content:'First brief'});
+  version=(await brief.json()).data.version;
+  assert.equal((await (await start()).json()).data.code,'hostBusy');
   assert.equal((await send(roomPath(roomId)+'/pause',{idempotencyKey:randomUUID(),expectedVersion:current.version})).status,200);
-  assert.equal((await send(roomPath(created.roomId)+'/start',command())).status,200);
+  assert.equal((await start()).status,200);
+});
+
+test('demo enforces canonical escaped message limits for quotes, controls and supplementary text',async()=>{
+  for(const [unit,width] of [['"',2],['\u0001',6],['😀',12],['中',3]]){
+    const {call,read}=fixture(), path=roomPath(roomId);
+    let expectedVersion=(await read(path)).version;
+    const exact=unit.repeat(Math.floor(16384/width))+'a'.repeat(16384%width);
+    const post=(content)=>call(path+'/messages',{expectedVersion,idempotencyKey:randomUUID(),recipientIds:[],kind:'review',replyTo:null,content});
+    const accepted=await post(exact);assert.equal(accepted.status,200);expectedVersion=(await accepted.json()).data.version;
+    assert.equal((await post(exact+'a')).status,413);
+  }
 });

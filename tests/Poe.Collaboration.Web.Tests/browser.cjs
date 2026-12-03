@@ -11,14 +11,17 @@ const {chromium}=require('playwright');
       page.on('pageerror',e=>errors.push(e.message));
       await page.route('**/*',route=>new URL(route.request().url()).origin===instance.origin ? route.continue() : (external.push(route.request().url()),route.abort()));
       try {
+        await page.clock.install();
         await page.goto(instance.url);
         await page.getByRole('heading',{name:'A durable handoff'}).waitFor();
         const injected='<img src=x onerror="document.body.dataset.injected=1">';
         await page.getByRole('textbox',{name:'Message',exact:true}).fill(injected);
+        await page.getByLabel('Message type').selectOption('evidence');
         await page.getByLabel('Send to').selectOption({label:'Reviewer'});
         await page.getByRole('button',{name:'Send message'}).click();
         await page.getByText(injected,{exact:true}).waitFor();
         assert.equal(await page.locator('#messages img').count(),0);
+        assert.match(await page.locator('article').filter({hasText:injected}).innerText(),/Operator[\s\S]*Evidence/);
         assert.equal(await page.getByText('to Reviewer',{exact:true}).count(),1);
         assert.match(await page.locator('#budget').innerText(),/72/);
         await page.route('**/api/v1/collaboration/rooms/*/pause', async route=>{
@@ -31,15 +34,52 @@ const {chromium}=require('playwright');
         await page.getByRole('button',{name:'Pause',exact:true}).click();
         await page.getByRole('alert').filter({hasText:'The room changed'}).waitFor();
         await page.getByText('Concurrent operator edit',{exact:true}).waitFor();
+        // Deliver the POST, lose its response, and let a normal poll discover its committed version.
+        const pauseBodies=[];
+        await page.route('**/rooms/*/pause',async route=>{
+          pauseBodies.push(route.request().postDataJSON().data);
+          if(pauseBodies.length===1){assert.equal((await route.fetch()).status(),200);await route.abort();}
+          else await route.continue();
+        });
         await page.getByRole('button',{name:'Pause',exact:true}).click();
-        await page.getByRole('button',{name:'Resume',exact:true}).waitFor();
         await page.getByRole('button',{name:'Resume',exact:true}).click();
-        await page.getByRole('button',{name:'Pause',exact:true}).waitFor();
         await page.getByRole('button',{name:'Pause',exact:true}).click();
         await page.getByRole('button',{name:'Resume',exact:true}).waitFor();
+        assert.equal(pauseBodies.length,2);assert.notEqual(pauseBodies[0].idempotencyKey,pauseBodies[1].idempotencyKey);
+        assert.ok(pauseBodies[1].expectedVersion>pauseBodies[0].expectedVersion);
+        const repeated='Please continue';
+        const repeatedBodies=[], unchangedBodies=[];
+        await page.route('**/rooms/*/messages',async route=>{
+          if(route.request().method()==='POST'){
+            const body=route.request().postDataJSON().data;
+            if(body.content===repeated){
+              repeatedBodies.push(body);
+              if(repeatedBodies.length===1){assert.equal((await route.fetch()).status(),200);await route.abort();return;}
+            }
+            if(body.content==='Retry unchanged'){
+              unchangedBodies.push(body);
+              if(unchangedBodies.length===1){await route.abort();return;}
+            }
+          }
+          await route.continue();
+        });
+        const submit=async value=>{
+          await page.getByRole('textbox',{name:'Message',exact:true}).fill(value);
+          await page.getByRole('button',{name:'Send message'}).click();
+        };
+        await submit(repeated);
+        await page.getByText(repeated,{exact:true}).waitFor();
+        await submit('Different request');await page.getByText('Different request',{exact:true}).waitFor();
+        await submit(repeated);await page.getByText(repeated,{exact:true}).nth(1).waitFor();
+        assert.notEqual(repeatedBodies[0].idempotencyKey,repeatedBodies[1].idempotencyKey);
+        await submit('Retry unchanged');
+        await page.getByRole('alert').filter({hasText:'Connection interrupted'}).waitFor();
+        await submit('Retry unchanged');await page.getByText('Retry unchanged',{exact:true}).waitFor();
+        assert.deepEqual(unchangedBodies[0],unchangedBodies[1]);
         await page.getByRole('button',{name:/Release checklist/}).click();
         await page.getByText('Keep the release checklist short and assign an owner to each check.',{exact:true}).last().waitFor();
         assert.equal(await page.getByRole('button',{name:'Send message'}).isDisabled(),true);
+        assert.equal(await page.locator('article').getByText('System',{exact:true}).count(),1);
         await page.getByRole('button',{name:'New room'}).click();
         const dialog=page.getByRole('dialog',{name:'New room'});
         assert.equal(await page.getByLabel('Room name').evaluate(e=>e===document.activeElement),true);
@@ -49,18 +89,36 @@ const {chromium}=require('playwright');
         await page.keyboard.press('Enter');
         await dialog.getByLabel('Room name').fill('Reading group');
         await dialog.getByLabel('Atlas fixture',{exact:true}).check();
-        await dialog.getByLabel('Room role for Atlas fixture').fill('Reader');
+        await dialog.getByLabel('Room role for Atlas fixture').fill('é'.repeat(65));
         await dialog.getByLabel('Finch fixture',{exact:true}).check();
         await dialog.getByLabel('Room role for Finch fixture').fill('Challenger');
+        assert.deepEqual(await dialog.locator('#mode option').allTextContents(),['Roundtable']);
+        await dialog.getByRole('button',{name:'Create room'}).click();
+        await dialog.getByText(/128 UTF-8 bytes/).waitFor();
+        await dialog.getByLabel('Room role for Atlas fixture').fill('é'.repeat(64));
         await dialog.getByLabel('Rounds',{exact:true}).fill('2');
         await dialog.getByRole('button',{name:'Create room'}).click();
         await page.getByRole('heading',{name:'Reading group'}).waitFor();
+        assert.equal(await page.locator('#messages > :not([role=listitem])').count(),0);
+        assert.equal(await page.locator('#count').getAttribute('aria-live'),'polite');
+        await submit('Initial brief');await page.getByText('Initial brief',{exact:true}).waitFor();
         await page.getByRole('button',{name:'Start',exact:true}).click();
         await page.getByRole('button',{name:'Pause',exact:true}).waitFor();
         await page.getByRole('button',{name:'Cancel',exact:true}).click();
         await page.locator('#room-state').getByText('Cancelled',{exact:true}).waitFor();
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
         assert.equal(await page.getByLabel('Room navigation').isVisible(),true);
+        const missing='ffffffff-ffff-4fff-8fff-ffffffffffff';
+        let missingReads=0;
+        await page.route('**/rooms/'+missing,route=>{missingReads++;return route.continue();});
+        await page.goto(instance.origin+'/collaboration/#'+missing);
+        await page.getByRole('alert').filter({hasText:'This room is unavailable.'}).waitFor();
+        await page.getByRole('heading',{name:'Your workspace'}).waitFor();
+        assert.equal(new URL(page.url()).hash,'');
+        await page.clock.runFor(6000);
+        assert.equal(missingReads,1);assert.equal(await page.locator('#connection').innerText(),'Connected');
+        await page.route('**/agents?*',route=>route.abort());
+        await page.clock.runFor(3000);await page.getByText('Disconnected',{exact:true}).waitFor();
         assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
         console.log('PASS synthetic operator creation, direct message, XSS text, state controls, results and viewport at '+width+'px');
       } finally {await page.close();await instance.close();}

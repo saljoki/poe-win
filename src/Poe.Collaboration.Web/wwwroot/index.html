@@ -24,14 +24,16 @@
       <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title" tabindex="-1">Your workspace</h1></div>
       <div id="actions" class="actions"></div>
     </div>
-    <p id="empty" hidden>Create a room to start a conversation.</p>
+    <p id="empty" hidden>Select a room or create one to start a conversation.</p>
     <div id="room-content" class="room-content" hidden>
       <section class="conversation" aria-label="Conversation">
-        <div class="section-heading"><h2>Conversation</h2><span id="count"></span></div>
+        <div class="section-heading"><h2>Conversation</h2><span id="count" role="status" aria-live="polite"></span></div>
+        <p id="messages-note" class="placeholder"></p>
         <div id="messages" role="list"></div>
         <form id="compose">
           <div class="compose-top"><label for="recipient">Send to</label><select id="recipient"></select></div>
-          <label for="message">Message</label><textarea id="message" rows="3" maxlength="16000" required placeholder="Write a message…"></textarea>
+          <label for="message-kind">Message type</label><select id="message-kind"><option value="question">Question</option><option value="proposal">Proposal</option><option value="challenge">Challenge</option><option value="evidence">Evidence</option><option value="review">Review</option></select>
+          <label for="message">Message</label><textarea id="message" rows="3" maxlength="16384" required placeholder="Write a message…"></textarea>
           <div class="submit-row"><span id="compose-state"></span><button type="submit" class="primary">Send message</button></div>
         </form>
       </section>
@@ -46,15 +48,15 @@
 </div>
 <dialog id="create-dialog" aria-labelledby="create-title">
   <form id="create"><header class="dialog-heading"><h2 id="create-title">New room</h2><button type="button" id="dismiss">Close</button></header>
-    <label for="title">Room name</label><input id="title" required maxlength="120" autocomplete="off">
-    <label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option><option value="debate">Debate</option><option value="leadSpecialists">Lead and specialists</option></select>
+    <label for="title">Room name</label><input id="title" required maxlength="256" autocomplete="off">
+    <label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option></select>
     <fieldset><legend>Participants</legend><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
     <fieldset><legend>Room budget</legend><div class="form-grid">
       <label>Rounds<input type="number" id="rounds" min="1" max="3" value="3" required></label>
-      <label>Total turns<input type="number" id="turns" min="1" max="7" value="7" required></label>
+      <label>Total turns<input type="number" id="turns" min="2" max="7" value="7" required></label>
       <label>Seconds per turn<input type="number" id="turn-seconds" min="1" max="720" value="720" required></label>
       <label>Seconds per room<input type="number" id="room-seconds" min="1" max="3600" value="3600" required></label>
-      <label>Context bytes<input type="number" id="context-bytes" min="1" max="65536" value="65536" required></label>
+      <label>Context bytes<input type="number" id="context-bytes" min="32768" max="65536" value="65536" required></label>
     </div></fieldset>
     <p id="create-error" role="alert"></p><div class="submit-row"><span>Private · Non-sensitive</span><button type="submit" class="primary">Create room</button></div>
   </form>

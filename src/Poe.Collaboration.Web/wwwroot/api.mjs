@@ -4,7 +4,8 @@ const errors = {
   tooLarge: 'The request exceeds the room limit.', unauthorized: 'Operator authorization is required.',
   denied: 'Room policy refused this request.', notFound: 'This room is unavailable.',
   staleVersion: 'The room changed. Review the refreshed room before trying again.',
-  conflict: 'This action conflicts with the current room state.', unavailable: 'The room service is unavailable.'
+  invalidState: 'This action is unavailable in the current room state.', hostBusy: 'Another room is using the host. Pause it before starting this room.',
+  conflict: 'This request conflicts with an earlier action.', unavailable: 'The room service is unavailable.'
 };
 export class ApiError extends Error {
   constructor(code) { super(errors[code] || 'The server returned an unexpected response.'); this.code = code; }

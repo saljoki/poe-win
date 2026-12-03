@@ -328,6 +328,10 @@ dd {
   margin-top:1.5rem;
 }
 
+.compose-top select {
+  min-width:0;
+}
+
 .compose-top {
   justify-content:flex-start;
   margin-bottom:.6rem;
@@ -467,7 +471,7 @@ legend {
   .rail nav {
     grid-column:1/-1;
   }
-  .rail nav h2,.connection {
+  .rail nav h2 {
     display:none;
   }
   .rail nav>div {
@@ -484,7 +488,7 @@ legend {
     display:none;
   }
   .room-content {
-    grid-template-columns:1fr;
+    grid-template-columns:minmax(0,1fr);
   }
   .details {
     border:0;

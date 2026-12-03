@@ -15,6 +15,7 @@ const time = value => {
 const notice = message => { el('notice').textContent = message; el('notice').hidden = !message; };
 const failure = error => error instanceof ApiError ? error.message : 'Connection interrupted. Reconnecting to the room service.';
 let rooms = [], agents = [], selected = null, pending = false, listStamp = '', busy = false;
+let autoSelect = true;
 let roomPages=1, agentPages=1;
 const attempts=new Map();
 const closed = state => ['completed','cancelled','failed'].includes(state);
@@ -29,6 +30,18 @@ function select(id) {
   el('room-mode').textContent = ''; el('room-state').hidden = true; el('empty').hidden = true;
   history.replaceState(null,'','#'+id); listStamp = ''; renderList();
   void refresh();
+}
+function forgetOlderAttempts(room) {
+  for (const [signature, attempt] of attempts) {
+    if (attempt.roomId === room.roomId && attempt.body.expectedVersion < room.version) attempts.delete(signature);
+  }
+}
+function showList() {
+  autoSelect=false; selected=null; listStamp='';
+  history.replaceState(null,'',location.pathname+location.search);
+  el('room-title').textContent='Your workspace'; el('room-mode').textContent='';
+  el('room-state').hidden=true; el('room-content').hidden=true; el('actions').replaceChildren();
+  el('empty').hidden=false; renderList();
 }
 function renderList() {
   const signature = JSON.stringify([selected?.id,rooms]);
@@ -75,17 +88,24 @@ function renderRoom(view) {
   const feedStamp=[view.room.version,view.messageFeed.after,view.eventFeed.after,view.stamp].join('|');
   if (feedStamp===view.feedStamp) return;
   view.feedStamp=feedStamp;
-  const name = id => room.participants.find(p=>p.agentId===id)?.role ?? 'Operator';
+  const name = id => room.participants.find(p=>p.agentId===id)?.role ?? 'Unknown participant';
+  function sender(message) {
+    if (message.senderKind==='operator') return 'Operator';
+    if (message.senderKind==='agent') return name(message.senderId);
+    if (message.senderKind==='system' && message.senderId==='7a1e4d2c-0b9f-4c6e-9d3a-5e8f1b2c3d4e') return 'System';
+    return 'Unknown sender';
+  }
   const rows = view.messages.map(m => {
     const article = document.createElement('article'); article.setAttribute('role','listitem');
-    const byline = text('div','','byline'); byline.append(text('strong',name(m.senderId)));
+    const byline = text('div','','byline'); byline.append(text('strong',sender(m)));
     if (m.recipientIds.length) byline.append(text('small','to '+m.recipientIds.map(name).join(', ')));
     byline.append(text('small',label(m.kind)+' · '+time(m.createdUtc)));
     article.append(byline,text('p',m.content,'body')); return article;
   });
-  el('count').textContent = view.history===1 ? '1 message' : view.history+' messages';
-  if (view.history>rows.length) rows.unshift(text('p','Showing the latest '+rows.length+' messages.','placeholder'));
-  el('messages').replaceChildren(...(rows.length ? rows : [text('p','No messages yet.','placeholder')]));
+  const count=view.history===1 ? '1 message' : view.history+' messages';
+  if (el('count').textContent!==count) el('count').textContent=count;
+  el('messages-note').textContent=!rows.length ? 'No messages yet.' : view.history>rows.length ? 'Showing the latest '+rows.length+' messages.' : '';
+  el('messages').replaceChildren(...rows);
   const limits = room.limits, turns = [...view.turns.values()];
   const values = [['Rounds',Math.max(0,...turns.map(t=>t.round))+' / '+limits.maxRounds], ['Turns',turns.length+' / '+limits.maxTurns],
     ['Per turn',limits.turnTimeoutSeconds+' s'],['Room deadline',limits.roomTimeoutSeconds+' s'],['Context limit',limits.contextBytes+' bytes']];
@@ -113,16 +133,21 @@ async function refresh() {
   const view = selected;
   try {
     const [registry,list] = await Promise.all([inventory('/agents','agentId',agentPages),inventory('/rooms','roomId',roomPages)]);
-    agents = registry.items; rooms = list.items; el('more-rooms').hidden=!list.more; el('more-agents').hidden=!registry.more; renderList();
+    agents = registry.items; rooms = list.items; rooms.forEach(forgetOlderAttempts); el('more-rooms').hidden=!list.more; el('more-agents').hidden=!registry.more; renderList();
     if (!view) {
       const fromUrl = location.hash.slice(1);
-      if (validId(fromUrl) || rooms.length) { select(validId(fromUrl) ? fromUrl : rooms[0].roomId); }
+      if (validId(fromUrl) || (autoSelect && rooms.length)) { select(validId(fromUrl) ? fromUrl : rooms[0].roomId); }
       else { el('empty').hidden=false; el('room-title').textContent='Your workspace'; }
     } else {
       const path = roomPath(view.id);
-      const room = await request(path);
+      let room;
+      try { room=await request(path); }
+      catch (error) {
+        if (view===selected && error instanceof ApiError && error.code==='notFound') showList();
+        throw error;
+      }
       if (room.roomId !== view.id) throw new ApiError('invalidResponse');
-      if (!view.room || room.version >= view.room.version) view.room = room;
+      if (!view.room || room.version >= view.room.version) { view.room = room; forgetOlderAttempts(room); }
       await view.messageFeed.read(path+'/messages',view.id,m=>{
         view.history++; view.messages.push(m); if (view.messages.length>150) view.messages.shift();
         if (m.kind==='synthesis') view.synthesis=m;
@@ -136,7 +161,8 @@ async function refresh() {
     if (el('notice').textContent==='Connection interrupted. Reconnecting to the room service.') notice('');
     el('connection').textContent='Connected'; el('connection').dataset.online='true';
   } catch (error) {
-    el('connection').textContent='Disconnected'; el('connection').dataset.online='false'; notice(failure(error));
+    const connected=error instanceof ApiError;
+    el('connection').textContent=connected?'Connected':'Disconnected'; el('connection').dataset.online=String(connected); notice(failure(error));
   } finally {
     busy=false;
     if (selected!==view) void refresh();
@@ -146,17 +172,18 @@ async function change(path, fields, room) {
   if (pending) return false;
   const view=selected;
   const signature=JSON.stringify([path,fields]);
-  let body=attempts.get(signature);
-  if (!body) {
+  let body=attempts.get(signature)?.body;
+  if (!body || (room && body.expectedVersion!==room.version)) {
     body={...fields,idempotencyKey:crypto.randomUUID()};
     if (room) body.expectedVersion=room.version;
-    attempts.set(signature,body);
+    attempts.set(signature,{roomId:room?.roomId,body});
   }
   pending=true; toggle();
   try {
     const updated=await request(path,body);
-    if (!validId(updated.roomId) || (room && room.roomId!==updated.roomId)) throw new ApiError('invalidResponse');
+    if (!Number.isSafeInteger(updated.version) || updated.version<1 || !validId(updated.roomId) || (room && room.roomId!==updated.roomId)) throw new ApiError('invalidResponse');
     attempts.delete(signature);
+    forgetOlderAttempts(updated);
     if (view===selected) {
       notice('');
       if (room) { if (updated.version>=view.room.version) view.room=updated; renderRoom(view); } else select(updated.roomId);
@@ -173,7 +200,7 @@ el('compose').onsubmit=async event=>{
   event.preventDefault();
   const view=selected, content=el('message').value, recipient=el('recipient').value;
   if (!view?.room || !content.trim()) return;
-  const ok=await change(roomPath(view.id)+'/messages',{recipientIds:recipient?[recipient]:[],kind:'question',replyTo:null,content},view.room);
+  const ok=await change(roomPath(view.id)+'/messages',{recipientIds:recipient?[recipient]:[],kind:el('message-kind').value,replyTo:null,content},view.room);
   if (ok && selected===view && el('message').value===content) el('message').value='';
 };
 el('dismiss').onclick=()=>el('create-dialog').close();
@@ -204,12 +231,13 @@ el('create').onsubmit=async event=>{
   event.preventDefault();
   const participants=[...el('agent-options').querySelectorAll('input:checked')].map(input=>({agentId:input.value,role:input.closest('div').querySelector('.participant-role').value.trim()}));
   if (participants.length!==2 || participants.some(p=>!p.role)) {el('create-error').textContent='Choose two participants and enter a role for each.';return;}
+  if (participants.some(p=>new TextEncoder().encode(p.role).length>128)) {el('create-error').textContent='Each role must fit in 128 UTF-8 bytes. Shorten the role and try again.';return;}
   const limits={maxRounds:el('rounds').valueAsNumber,maxTurns:el('turns').valueAsNumber,turnTimeoutSeconds:el('turn-seconds').valueAsNumber,roomTimeoutSeconds:el('room-seconds').valueAsNumber,contextBytes:el('context-bytes').valueAsNumber};
   if (limits.turnTimeoutSeconds>limits.roomTimeoutSeconds) {el('create-error').textContent='A turn cannot exceed the room deadline.';return;}
   if (await change('/rooms',{projectId:null,title:el('title').value.trim(),mode:el('mode').value,participants,limits,classification:'nonSensitive'},null)) {
     el('create-dialog').close(); el('create').reset();
   }
 };
-window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if (validId(id)) select(id);});
+window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if (validId(id)) select(id); else if (!id) showList();});
 void refresh();
 setInterval(()=>{if(!document.hidden) void refresh();},3000);
