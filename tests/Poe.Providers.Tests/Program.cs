@@ -218,7 +218,19 @@ internal static class Program
                 await process.WaitForExitAsync(reap.Token);
             }
         }
-        finally { Directory.Delete(home,true); }
+        finally
+        {
+            // A just-terminated process can briefly retain its Windows working-directory handle.
+            // Reaping above is mandatory; persistent locks and other I/O errors fail the fixture.
+            var cleanup=Stopwatch.StartNew();
+            while (true)
+            {
+                try { Directory.Delete(home,true); break; }
+                catch (IOException error) when (OperatingSystem.IsWindows() &&
+                    (error.HResult & 0xffff) is 32 or 33 && cleanup.Elapsed<TimeSpan.FromSeconds(5))
+                { await Task.Delay(50); }
+            }
+        }
     }
 
 }
