@@ -33,6 +33,7 @@ internal static class WindowsSeatDrill
     {
         readonly string sid,root;
         internal string Root=>root;
+        internal string Sid=>sid;
         internal string Canary=>Path.Combine(root,"PoeSeatDrill.canary");
         internal Profile(FixtureAccount user)
         {
@@ -56,6 +57,7 @@ internal static class WindowsSeatDrill
             Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
             !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))throw new InvalidOperationException("Disposable hosted administrator runner required.");
         FixtureAccount.RequireStandaloneMachine();
+        ScratchReplacement(identity.User!);
         string input=AppContext.BaseDirectory;
         foreach(string file in new[]{FixtureImage,BrokerImage,"PoeWin.exe"})
             if(!File.Exists(Path.Combine(input,file)))throw new FileNotFoundException("Expected adjacent published executable: "+file);
@@ -80,7 +82,7 @@ internal static class WindowsSeatDrill
             foreach (var (family,account,own,peer) in new[]{(NativeFamily.Claude,first,firstProfile,secondProfile),(NativeFamily.Codex,second,secondProfile,firstProfile)})
             {
                 var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
-                foreach (var mode in new[]{"stale-image","complete","cancel","deadline"})
+                foreach (var mode in new[]{"stale-image","wrong-sid","complete","cancel","deadline"})
                 {
                     var enrolled=mode=="stale-image" ? seat with {ExecutableSha256=new string(hash[0]=='0'?'1':'0',64)} : seat;
                     File.WriteAllText(SeatFile(path,family),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,enrolled)));
@@ -96,6 +98,51 @@ internal static class WindowsSeatDrill
             }
             File.Delete(Path.Combine(path,FixtureImage));File.Delete(Path.Combine(path,BrokerImage));directory.Delete();
         }
+    }
+
+    static void ScratchReplacement(SecurityIdentifier sid)
+    {
+        string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PoeSeatScratchFixture-"+Guid.NewGuid().ToString("N"));
+        var acl=new DirectorySecurity();acl.SetAccessRuleProtection(true,false);
+        acl.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+        new DirectoryInfo(parent).Create(acl);
+        try
+        {
+            using var lease=SeatJob.ScratchLease.Create(parent,sid);
+            string moved=Path.Combine(parent,"original");
+            try
+            {
+                File.WriteAllText(Path.Combine(lease.Path,"original.txt"),"original");
+                using(lease.PinForExecution())
+                {
+                    bool blocked=false;
+                    try {Directory.Move(lease.Path,moved);}
+                    catch(IOException){blocked=true;}
+                    Program.Require(blocked,"active execution pin keeps the original fixture scratch in place");
+                }
+                Directory.Move(lease.Path,moved);
+                Directory.CreateDirectory(lease.Path);
+                File.WriteAllText(Path.Combine(lease.Path,"replacement.txt"),"replacement");
+                bool refused=false;
+                try {lease.Remove();}
+                catch(InvalidDataException){refused=true;}
+                Program.Require(refused && File.ReadAllText(Path.Combine(moved,"original.txt"))=="original" &&
+                    File.ReadAllText(Path.Combine(lease.Path,"replacement.txt"))=="replacement",
+                    "cleanup distinguishes replacement scratch by kernel identity before deleting either fixture");
+            }
+            finally
+            {
+                foreach(string directory in new[]{moved,lease.Path})
+                {
+                    if(!Directory.Exists(directory))continue;
+                    File.Delete(Path.Combine(directory,"original.txt"));File.Delete(Path.Combine(directory,"replacement.txt"));
+                    Directory.Delete(directory);
+                }
+            }
+        }
+        finally {Directory.Delete(parent);}
     }
 
     static NamedPipeServerStream ReportPipe(string name,SecurityIdentifier seat)
@@ -126,6 +173,14 @@ internal static class WindowsSeatDrill
 
     internal static async Task<int> Worker(string familyArg,string ticket,string metrics)
     {
+        try {return await WorkerCore(familyArg,ticket,metrics);}
+        catch(Exception e) {return e switch {FileNotFoundException=>41,DirectoryNotFoundException=>42,
+            UnauthorizedAccessException=>43,TimeoutException=>44,OperationCanceledException=>45,Win32Exception=>46,
+            IOException=>47,InvalidDataException=>48,_=>49};}
+    }
+
+    static async Task<int> WorkerCore(string familyArg,string ticket,string metrics)
+    {
         if(familyArg is not ("Claude" or "Codex"))return 2;
         var family=Enum.Parse<NativeFamily>(familyArg);
         var enrollment=JsonSerializer.Deserialize<Enrollment>(File.ReadAllBytes(SeatFile(AppContext.BaseDirectory,family)))!;
@@ -140,8 +195,9 @@ internal static class WindowsSeatDrill
         SeatMetrics? sample=null;
         try
         {
+            var jobSeat=observation.TestWrongSid?enrollment.Seat with {AccountSid=observation.OtherSid}:enrollment.Seat;
             await SeatBroker.ServeFixtureAsync(ticket,enrollment.HostSid,enrollment.Seat,new RoomPrompt(_=>false),
-                (text,ct)=>SeatJob.RunAsync(enrollment.Seat,text,ct,value=>sample=value),CancellationToken.None);
+                (text,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value),CancellationToken.None);
             return 0;
         }
         finally
@@ -154,8 +210,9 @@ internal static class WindowsSeatDrill
 
     static async Task Turn(WindowsSeat seat,FixtureAccount account,Profile own,Profile peer,SeatDrillHost host,string broker,string mode)
     {
+        Console.WriteLine($"Testing {seat.Family}/{mode}");
         string observation=PipeName(),metrics=PipeName();
-        var layout=new SeatObservation(account.Sid.Value,own.Canary,peer.Canary,host.Config,host.Database,host.KeyFile,host.Pin,host.Port,observation);
+        var layout=new SeatObservation(account.Sid.Value,peer.Sid,mode=="wrong-sid",own.Canary,peer.Canary,host.Config,host.Database,host.KeyFile,host.Pin,host.Port,observation);
         File.WriteAllText(Path.Combine(Path.GetDirectoryName(broker)!,seat.Family+".observation.json"),JsonSerializer.Serialize(layout));
         await using var report=ReportPipe(observation,account.Sid);
         await using var measure=ReportPipe(metrics,account.Sid);
@@ -171,19 +228,33 @@ internal static class WindowsSeatDrill
             mode=="complete"?"fixture-complete":"fixture-hold",new([],false,null),DateTimeOffset.UtcNow.AddSeconds(mode=="deadline"?20:55),[Capability.StructuredResponse]);
         using var stop=new CancellationTokenSource();
         Task<TurnResult> execution=launcher.LaunchAsync(registration,request,stop.Token);
+        string phase="broker activation";
         try
         {
-            if(mode=="stale-image")
+            if(worker==null)throw new InvalidDataException("No fixture relay was activated");
+            var workerExit=worker.WaitForExitAsync(timeout.Token);
+            var early=await Task.WhenAny(workerExit,ready,execution).WaitAsync(timeout.Token);
+            if(early==workerExit && !execution.IsCompleted)
             {
+                try {await execution.WaitAsync(TimeSpan.FromSeconds(2));}
+                catch(TimeoutException){throw new InvalidDataException($"{seat.Family}/{mode}: early relay exit {worker.ExitCode}; metrics-connected={measured.IsCompletedSuccessfully}");}
+            }
+            phase="launcher outcome";
+            if(mode is "stale-image" or "wrong-sid")
+            {
+                var expectedCode=mode=="stale-image"?"runtime.executable_changed":"runtime.attestation_failed";
                 var denied=await execution.WaitAsync(timeout.Token);
+                if(denied.Status!=TurnStatus.Denied || denied.DiagnosticCode!=expectedCode)
+                    throw new InvalidDataException($"{seat.Family}/{mode}: unexpected pre-start outcome {denied.Status}/{denied.DiagnosticCode}; connected={measured.IsCompletedSuccessfully}");
+                phase="pre-start measurement";
                 await measured.WaitAsync(timeout.Token);
                 var bytes=new byte[12];
                 await measure.ReadExactlyAsync(bytes,timeout.Token);
                 if(worker==null)throw new InvalidDataException("No authenticated stale-image broker");
                 await worker.WaitForExitAsync(timeout.Token);
-                Program.Require(denied.Status==TurnStatus.Denied && denied.DiagnosticCode=="runtime.executable_changed" &&
+                Program.Require(denied.Status==TurnStatus.Denied && denied.DiagnosticCode==expectedCode &&
                     worker.ExitCode==0 && !ready.IsCompleted && bytes.All(b=>b==0),
-                    $"{seat.Family}: enrolled stale image digest refused before child start or job measurement");
+                    $"{seat.Family}: {mode} refused before child start or job measurement");
                 return;
             }
             await Task.WhenAny(ready,execution).WaitAsync(timeout.Token);
@@ -192,6 +263,7 @@ internal static class WindowsSeatDrill
                 var missing=await execution;
                 throw new InvalidDataException($"{seat.Family}/{mode}: no attested fixture report ({missing.Status}/{missing.DiagnosticCode}); worker exited={worker?.HasExited}.");
             }
+            phase="child observation";
             await ready;
             using var reader=new BinaryReader(report);
             // Nothing in this fixed stand-in accepts a caller-selected path/command. Read only its bounded observation.
@@ -200,17 +272,23 @@ internal static class WindowsSeatDrill
             if(stage!=0)throw new InvalidDataException($"{seat.Family}/{mode}: fixed boundary probe failed at stage {stage}.");
             int parent=reader.ReadInt32(), child=reader.ReadInt32(); uint flags=reader.ReadUInt32(),processes=reader.ReadUInt32();
             long processBytes=reader.ReadInt64(),jobBytes=reader.ReadInt64();
+            var scratchId=new Guid(reader.ReadBytes(16));
+            string scratchName="PoeRoom-"+scratchId.ToString("N");
+            bool ScratchPresent()=>Directory.EnumerateFileSystemEntries(Path.Combine(own.Root,"AppData","Local"),scratchName).Any();
+            if(mode!="complete")Program.Require(ScratchPresent(),$"{seat.Family}/{mode}: original scratch exists while child is running");
             Program.Require(flags==0x2308 && processes==seat.Limits.Processes && processBytes==seat.Limits.ProcessBytes && jobBytes==seat.Limits.JobBytes,
                 $"{seat.Family}/{mode}: real job flags=0x{flags:X}, process limit={processes}, process bytes={processBytes}, job bytes={jobBytes}");
             Program.Require(parent>0 && (mode=="complete"?child==0:child>0 && child!=parent),
                 $"{seat.Family}/{mode}: expected seat SID, isolated profile, no inherited canary handle, protected config/database/key and denied unauthenticated Rooms API");
             using var first=mode=="complete"?null:Pin(parent,seat.Executable);
             using var descendant=mode=="complete"?null:Pin(child,seat.Executable);
+            phase="verified cleanup";
             if(mode=="cancel")stop.Cancel();
             var result=await execution.WaitAsync(timeout.Token);
             var expected=mode switch{"complete"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,_=>TurnStatus.TimedOut};
             Program.Require(result.Status==expected && (expected!=TurnStatus.Success || result.Answer=="synthetic seat response"),
                 $"{seat.Family}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"})");
+            Program.Require(!ScratchPresent(),$"{seat.Family}/{mode}: own reported scratch removed before profile retirement");
             if(first!=null && descendant!=null)
                 Program.Require(WaitForSingleObject(first,0)==0 && WaitForSingleObject(descendant,0)==0,
                     $"{seat.Family}/{mode}: confirmed exit of both independently pinned process handles");
@@ -221,6 +299,10 @@ internal static class WindowsSeatDrill
             if(worker==null)throw new InvalidOperationException("Missing fixture relay");
             await worker.WaitForExitAsync(timeout.Token);
             Program.Require(worker.ExitCode==0,$"{seat.Family}/{mode}: authenticated relay finished");
+        }
+        catch(OperationCanceledException) when(timeout.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{seat.Family}/{mode}: {phase}; relay={(worker?.HasExited==true ? worker.ExitCode.ToString() : "running")}, metrics={measured.IsCompletedSuccessfully}, child={ready.IsCompletedSuccessfully}, outcome={execution.Status}");
         }
         finally
         {

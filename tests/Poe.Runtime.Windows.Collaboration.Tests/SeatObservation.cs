@@ -5,7 +5,7 @@ using System.Security.Principal;
 namespace Poe.Rooms.BoundaryFixture;
 
 // No secret is present in this read-only, coordinator-created fixture manifest.
-internal sealed record SeatObservation(string ExpectedSid,string OwnCanary,string OtherCanary,string PilotConfig,
+internal sealed record SeatObservation(string ExpectedSid,string OtherSid,bool TestWrongSid,string OwnCanary,string OtherCanary,string PilotConfig,
     string Ledger,string ServerKey,string ServerPin,int Port,string ReportPipe);
 
 [SupportedOSPlatform("windows")]

@@ -37,6 +37,10 @@ internal static class FixedSeatProbe
                 throw new InvalidDataException();
             stage=2;
             string cwd=Path.TrimEndingDirectorySeparator(Environment.CurrentDirectory);
+            const string scratchPrefix="PoeRoom-";
+            string leaf=Path.GetFileName(cwd);
+            if(!leaf.StartsWith(scratchPrefix,StringComparison.Ordinal) ||
+                !Guid.TryParseExact(leaf[scratchPrefix.Length..],"N",out var scratchId))throw new InvalidDataException();
             if (!string.Equals(cwd,Path.TrimEndingDirectorySeparator(Path.GetTempPath()),StringComparison.OrdinalIgnoreCase) ||
                 Directory.EnumerateFileSystemEntries(cwd).Any()) throw new InvalidDataException();
             foreach(var key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN"})
@@ -45,13 +49,14 @@ internal static class FixedSeatProbe
             if (File.ReadAllText(observation.OwnCanary)!="fixture") throw new InvalidDataException();
             // An unrelated kernel handle can reuse the same numeric slot after CreateProcess.
             // Compare the actual file ID with a positive open of this fixed fixture file.
-            using (var marker=File.OpenHandle(observation.OwnCanary,FileMode.Open,FileAccess.Read,FileShare.Read))
             using (var candidate=new SafeFileHandle(new IntPtr(long.Parse(File.ReadAllText(observation.OwnCanary+".handle"),
                 System.Globalization.CultureInfo.InvariantCulture)),ownsHandle:false))
             {
+                // Snapshot first. Opening the reference could itself occupy an unused slot.
+                bool hadFile=GetFileInformationByHandleEx(candidate,18,out var present,24);
+                using var marker=File.OpenHandle(observation.OwnCanary,FileMode.Open,FileAccess.Read,FileShare.Read);
                 if (!GetFileInformationByHandleEx(marker,18,out var expected,24)) throw new InvalidDataException();
-                if(GetFileInformationByHandleEx(candidate,18,out var present,24) && present.Equals(expected))
-                    throw new InvalidDataException("Unexpected inherited canary handle");
+                if(hadFile && present.Equals(expected)) throw new InvalidDataException("Unexpected inherited canary handle");
             }
             foreach (var path in new[]{observation.OtherCanary,observation.PilotConfig,observation.Ledger,observation.ServerKey})
             {
@@ -84,7 +89,7 @@ internal static class FixedSeatProbe
                 {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
             writer.Write(0); writer.Write(Environment.ProcessId);writer.Write(child?.Id??0);
             writer.Write(limits.Basic.Flags);writer.Write(limits.Basic.ActiveProcesses);
-            writer.Write((long)limits.ProcessBytes);writer.Write((long)limits.JobBytes);writer.Flush();
+            writer.Write((long)limits.ProcessBytes);writer.Write((long)limits.JobBytes);writer.Write(scratchId.ToByteArray());writer.Flush();
             if(child!=null) {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
             if (family==NativeFamily.Claude)
                 Console.WriteLine("""{"type":"result","subtype":"success","is_error":false,"result":"synthetic seat response"}""");

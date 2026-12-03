@@ -62,21 +62,26 @@ internal sealed class SeatDrillHost : IDisposable
             ??throw new IOException("No packaged host handle");
         var handler=new SocketsHttpHandler {UseProxy=false,AllowAutoRedirect=false};
         handler.SslOptions.ClientCertificates=new(){client};
-        handler.SslOptions.RemoteCertificateValidationCallback=(_,peer,_,errors)=>peer!=null &&
-            (errors & ~SslPolicyErrors.RemoteCertificateChainErrors)==0 && peer.GetCertHashString(HashAlgorithmName.SHA256)==Pin;
+        handler.SslOptions.CertificateChainPolicy=new X509ChainPolicy {TrustMode=X509ChainTrustMode.CustomRootTrust,RevocationMode=X509RevocationMode.NoCheck};
+        handler.SslOptions.CertificateChainPolicy.CustomTrustStore.Add(server);
         http=new HttpClient(handler){Timeout=TimeSpan.FromSeconds(5)};
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(45));
-        while(true)
+        string last="none";
+        while(!timeout.IsCancellationRequested)
         {
             if(host.HasExited)throw new InvalidOperationException("Packaged Rooms host exit "+host.ExitCode);
-            try {await Healthy();break;}
-            catch(HttpRequestException){await Task.Delay(200,timeout.Token);}
+            try {await Healthy();Program.Require(true,"authenticated operator reached the packaged Rooms API");return;}
+            catch(HttpRequestException e){last=$"{e.HttpRequestError}/{e.GetBaseException().HResult:X8}";}
+            catch(TaskCanceledException){last="connection-timeout";}
+            await Task.Delay(200);
         }
+        throw new IOException("Packaged Rooms API readiness timed out ("+last+")");
     }
 
     static X509Certificate2 MakeCertificate(bool isServer,RSA rsa)
     {
-        var request=new CertificateRequest("CN=Rooms disposable seat drill",rsa,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+        var request=new CertificateRequest(isServer?"CN=Rooms disposable seat server":"CN=Rooms disposable seat client",rsa,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature,true));
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection {new(isServer?"1.3.6.1.5.5.7.3.1":"1.3.6.1.5.5.7.3.2")},true));
         var san=new SubjectAlternativeNameBuilder();san.AddIpAddress(IPAddress.Loopback);request.CertificateExtensions.Add(san.Build());
         return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1),DateTimeOffset.UtcNow.AddHours(1));
