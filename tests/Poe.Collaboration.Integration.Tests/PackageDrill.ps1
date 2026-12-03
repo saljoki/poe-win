@@ -90,8 +90,11 @@ try {
     $start.Environment['POE_FIXTURE_PORT'] = [string]$port
     $start.Environment['POE_FIXTURE_ROOT'] = $rooms
     $start.Environment['POE_FIXTURE_SID'] = $fixtureUser.SID.Value
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript.ToString()))
-    foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded)) { $start.ArgumentList.Add($arg) }
+    # CreateProcessWithLogonW accepts at most 1,024 command-line characters.
+    # The test account can read this fixed script through Program Files and cannot replace it.
+    $probe = Join-Path $root 'rooms-access-fixture.ps1'
+    Set-Content -LiteralPath $probe -Value $childScript.ToString() -Encoding ascii
+    foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive','-File',$probe)) { $start.ArgumentList.Add($arg) }
     $child = [Diagnostics.Process]::Start($start)
     try {
         if (!$child.WaitForExit(30000)) { $child.Kill($true); throw 'Ordinary user probe timed out.' }
