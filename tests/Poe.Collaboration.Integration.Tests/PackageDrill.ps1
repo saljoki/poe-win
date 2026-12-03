@@ -11,6 +11,7 @@ $isolated = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
 $certs = @()
 $process = $null
 $createdRoot = $false
+$fixtureUser = $null
 try {
     $null = New-Item -ItemType Directory -Path $isolated
     $exe = Join-Path $isolated 'PoeWin.exe'
@@ -49,12 +50,49 @@ try {
     if (!$response -or $response.data.items.Count -ne 2 -or !(Test-Path -LiteralPath (Join-Path $data 'rooms.sqlite'))) {
         throw 'The isolated executable did not serve two fixtures from the Rooms store.'
     }
+    # An ordinary Windows principal must also be refused by the actual packaged C06 routes.
+    $password = ConvertTo-SecureString ('aA7!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+    $fixtureUser = New-LocalUser -Name ('rooms' + [guid]::NewGuid().ToString('N').Substring(0, 10)) -Password $password
+    $childScript = {
+        $ErrorActionPreference = 'Stop'
+        if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $env:POE_FIXTURE_SID) { exit 10 }
+        foreach ($name in @('pilot.json', 'data\rooms.sqlite')) {
+            try { [IO.File]::OpenRead([IO.Path]::Combine($env:POE_FIXTURE_ROOT, $name)).Dispose(); exit 11 }
+            catch [UnauthorizedAccessException] { }
+        }
+        $url = 'https://127.0.0.1:' + $env:POE_FIXTURE_PORT + '/api/v1/collaboration/rooms'
+        $code = & "$env:SystemRoot\System32\curl.exe" -ks --noproxy '*' --max-time 10 --no-ssl-auto-client-cert -o NUL -w '%{http_code}' $url
+        if (($LASTEXITCODE -in 35, 55, 56) -or ($LASTEXITCODE -eq 0 -and $code -in '401','403')) { exit 0 }
+        exit 12
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'))
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = [Environment]::SystemDirectory
+    $start.UserName = $fixtureUser.Name
+    $start.Domain = '.'
+    $start.Password = $password
+    $start.Environment.Clear()
+    $start.Environment['SystemRoot'] = $env:SystemRoot
+    $start.Environment['WINDIR'] = $env:SystemRoot
+    $start.Environment['SystemDrive'] = $env:SystemDrive
+    $start.Environment['POE_FIXTURE_PORT'] = [string]$port
+    $start.Environment['POE_FIXTURE_ROOT'] = $rooms
+    $start.Environment['POE_FIXTURE_SID'] = $fixtureUser.SID.Value
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript.ToString()))
+    foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded)) { $start.ArgumentList.Add($arg) }
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        if (!$child.WaitForExit(30000)) { $child.Kill($true); throw 'Ordinary user probe timed out.' }
+        if ($child.ExitCode) { throw "Ordinary user probe failed ($($child.ExitCode))." }
+    } finally { $child.Dispose() }
+    Write-Host 'PASS ordinary Windows account denied configuration, database and actual Rooms API'
     Write-Host 'PASS isolated PoeWin.exe, default-off regression, Windows SQLite and authenticated fixture inventory'
 } finally {
     if ($process) {
         if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
         $process.Dispose()
     }
+    if ($fixtureUser) { Remove-LocalUser -SID $fixtureUser.SID }
     foreach ($cert in $certs) { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey -ErrorAction Continue }
     if ($createdRoot) { Remove-Item -LiteralPath $root -Force -Recurse }
     if (Test-Path -LiteralPath $isolated) { Remove-Item -LiteralPath $isolated -Force -Recurse }
