@@ -111,7 +111,14 @@ internal static class Program
                 var bad = Text("wrong owner") with { SenderId = Guid.NewGuid() };
                 Refuses(() => Append(db, room, "post", Text("rolled back"), bad), ErrorCode.Denied, "bad second append rolls back the batch");
                 Check(db.GetAsync(room.RoomId, None).Result.Version == room.Version, "failed batch exposes no prefix");
+                Refuses(() => Append(db, room, "post", Text("secret") with { RecipientIds = [Guid.NewGuid()], Visibility = Visibility.Recipients }),
+                    ErrorCode.InvalidInput, "nonparticipant directed message is refused");
+                var otherMessage = Events(db, waiting).Items.Last().Message!.MessageId;
+                Refuses(() => Append(db, room, "post", Text("cross room") with { ReplyTo = otherMessage }),
+                    ErrorCode.InvalidInput, "reply target in another room is refused");
                 var req = Request(room);
+                Refuses(() => db.ClaimAsync(req with { Role = Critic.Role }, room.Version, None), ErrorCode.Denied, "claim cannot borrow another role");
+                Refuses(() => db.ClaimAsync(req with { Mode = RoomMode.Debate }, room.Version, None), ErrorCode.Denied, "claim cannot change the room mode");
                 Refuses(() => db.ClaimAsync(req, room.Version - 1, None), ErrorCode.StaleVersion, "claim compares expected version");
                 var claim = db.ClaimAsync(req, room.Version, None).Result; room = claim.Room;
                 Check(claim.Disposition == ClaimDisposition.Acquired && db.ClaimAsync(req, room.Version - 1, None).Result.Disposition == ClaimDisposition.InProgress, "turn claim authorizes only first dispatch");
@@ -119,6 +126,11 @@ internal static class Program
                 Refuses(() => db.ClaimAsync(req with { Round = 2, Purpose = TurnPurpose.PeerReply }, room.Version, None), ErrorCode.Conflict, "changed claim content cannot replay key");
                 room = Append(db, room, "post", Text("operator update during turn"));
                 var msg = Answer(req, "reply"); var result = Success("reply");
+                Refuses(() => db.CompleteAsync(room.RoomId, req.TurnId, result, null, None), ErrorCode.InvalidInput, "successful claim cannot lose its answer");
+                Refuses(() => db.CompleteAsync(room.RoomId, req.TurnId, new(TurnStatus.Denied,null,null,null,[]), msg, None),
+                    ErrorCode.InvalidInput, "unsuccessful claim cannot publish an answer");
+                Refuses(() => db.CompleteAsync(room.RoomId, req.TurnId, result, msg with { SenderId=Critic.AgentId }, None),
+                    ErrorCode.InvalidInput, "only the claimed participant can send its completion");
                 room = db.CompleteAsync(room.RoomId, req.TurnId, result, msg, None).Result;
                 Check(Events(db, room).Items.Count(e => e.Message?.Content == "reply") == 1 &&
                     Events(db, room).Items.Last().Turn?.Usage == result.Usage, "completion using claim survives unrelated version advance");
@@ -130,6 +142,7 @@ internal static class Program
                 Immutable(dir.FullName, "DELETE FROM events", "event delete refused");
                 Immutable(dir.FullName, "INSERT OR REPLACE INTO events SELECT * FROM events LIMIT 1", "event replacement refused");
                 VerifyEffects(db, dir.FullName, later);
+                VerifyDecisionLifecycle(db, dir.FullName);
                 VerifyLate(db, dir.FullName);
                 VerifyBytesAndExport(db);
                 Refuses(() => db.CreateAsync(Operator, null!, Proposal(), None), ErrorCode.InvalidInput, "null create input refused with contract error");
@@ -139,9 +152,88 @@ internal static class Program
             }
             CrashTests();
             FormatTests();
+            UpgradeFormatOne();
         }
         finally { dir.Delete(true); }
         Console.WriteLine($"{passed} store checks passed"); return 0;
+    }
+    static void UpgradeFormatOne()
+    {
+        var directory=FixtureDirectory.Create();
+        try
+        {
+            Room room;
+            ActionDecision pending;
+            using (var db=new SqliteRoomStore(directory.FullName))
+            {
+                room=FreshRunning(db);
+                var turn=Request(room);
+                room=db.ClaimAsync(turn,room.Version,None).Result.Room;
+                var tool=new ToolRequest("fixture.read",room.RoomId,Author.AgentId,turn.TurnId,ImmutableDictionary<string,string>.Empty,ToolEffect.Read,Guid.NewGuid());
+                pending=new(Guid.NewGuid(),room.RoomId,turn.TurnId,tool.IdempotencyKey,tool.ComputeDigest(),room.PolicyVersion,
+                    room.Version,Operator.ActorId,DateTimeOffset.UtcNow.AddHours(1),PolicyDecision.WaitingApproval);
+                room=db.RecordDecisionAsync(pending,None).Result;
+            }
+            // Format 1 contains the original decision, its immutable event and the request-key foreign key.
+            using(var legacy=Raw(directory.FullName))
+                Sql(legacy,"DROP VIEW decision_history; DROP TABLE decision_resolutions; PRAGMA user_version=1");
+            using var upgraded=new SqliteRoomStore(directory.FullName);
+            Check(upgraded.FindDecisionAsync(room.RoomId,pending.IdempotencyKey,None).Result==pending &&
+                upgraded.GetAsync(room.RoomId,None).Result.Version==room.Version,"format 1 upgrade preserves pending decision and room version");
+            var final=pending with {DecisionId=Guid.NewGuid(),Decision=PolicyDecision.Denied,ExpectedRoomVersion=room.Version};
+            Check(upgraded.RecordDecisionAsync(final,None).Result.Version==room.Version+1 &&
+                upgraded.RecordDecisionAsync(pending,None).Result.Version==room.Version,"legacy pending request resolves without rewriting original receipt");
+        }
+        finally { directory.Delete(true); }
+    }
+    static void VerifyDecisionLifecycle(SqliteRoomStore db, string path)
+    {
+        var room = FreshRunning(db);
+        var turn = Request(room);
+        room = db.ClaimAsync(turn, room.Version, None).Result.Room;
+        var actor = new Caller(Author.AgentId);
+        ToolRequest Tool() => new("fixture.read", room.RoomId, Author.AgentId, turn.TurnId, ImmutableDictionary<string,string>.Empty, ToolEffect.Read, Guid.NewGuid());
+        ActionDecision Decision(ToolRequest tool, PolicyDecision state) => new(Guid.NewGuid(), room.RoomId, turn.TurnId, tool.IdempotencyKey,
+            tool.ComputeDigest(),room.PolicyVersion,room.Version,Operator.ActorId,DateTimeOffset.UtcNow.AddHours(1),state);
+        foreach (var state in new[]{ PolicyDecision.Denied, PolicyDecision.Permitted })
+        {
+            var tool=Tool(); var wait=Decision(tool,PolicyDecision.WaitingApproval);
+            var waited=room=db.RecordDecisionAsync(wait,None).Result;
+            Refuses(()=>db.ClaimApprovedActionAsync(actor,tool,None),ErrorCode.Denied,"pending approval refuses an effect");
+            var final=Decision(tool,state);
+            Refuses(()=>db.RecordDecisionAsync(final with { RequestSha256=new string('0',64) },None),ErrorCode.Conflict,"resolution cannot transfer to different request bytes");
+            room=db.RecordDecisionAsync(final,None).Result;
+            var reasons=Events(db,room).Items.Where(e=>e.Kind==EventKind.ActionDecided).TakeLast(2).Select(e=>e.Reason);
+            Check(reasons.SequenceEqual(new[]{"waitingApproval",state==PolicyDecision.Denied?"denied":"permitted"}),"pending and final decisions publish immutable wire reasons");
+            Check(db.FindDecisionAsync(room.RoomId,tool.IdempotencyKey,None).Result==final,"lookup returns the final decision");
+            Check(db.RecordDecisionAsync(wait,None).Result.Version==waited.Version && db.RecordDecisionAsync(final,None).Result.Version==room.Version,
+                "both original and resolved decisions replay their own acknowledgements");
+            Refuses(()=>db.RecordDecisionAsync(Decision(tool,PolicyDecision.Permitted),None),ErrorCode.Conflict,"a final decision cannot change again");
+            if (state==PolicyDecision.Denied)
+                Refuses(()=>db.ClaimApprovedActionAsync(actor,tool,None),ErrorCode.Denied,"a final denial still blocks an effect");
+            else
+            {
+                var acquired=db.ClaimApprovedActionAsync(actor,tool,None).Result;
+                Check(acquired.Disposition==ClaimDisposition.Acquired,"resolved permission can be consumed once");
+                db.CompleteActionAsync(room.RoomId,tool.IdempotencyKey,acquired.ClaimToken!.Value,new(ToolStatus.Success,"ok","ok"),None).Wait();
+            }
+        }
+        Immutable(path,"UPDATE decision_resolutions SET data=x'00'","decision resolution update refused");
+        Immutable(path,"DELETE FROM decision_resolutions","decision resolution delete refused");
+        Immutable(path,"INSERT OR REPLACE INTO decision_resolutions SELECT * FROM decision_resolutions LIMIT 1","decision resolution replacement refused");
+        room=Append(db,room,"pause",new StateWrite(RoomState.Paused,RoomReasons.OperatorPause));
+        var paused=Tool();room=db.RecordDecisionAsync(Decision(paused,PolicyDecision.Permitted),None).Result;
+        Refuses(()=>db.ClaimApprovedActionAsync(actor,paused,None),ErrorCode.Denied,"effect cannot run while room is paused");
+        room=Start(db,room);
+        var interrupted=Tool();room=db.RecordDecisionAsync(Decision(interrupted,PolicyDecision.Permitted),None).Result;
+        Refuses(()=>db.ClaimApprovedActionAsync(actor,interrupted,None),ErrorCode.Denied,"effect cannot use interrupted turn after resume");
+        room=db.CompleteAsync(room.RoomId,turn.TurnId,new(TurnStatus.Cancelled,null,null,null,[]),null,None).Result;
+        turn=Request(room);
+        room=db.ClaimAsync(turn,room.Version,None).Result.Room;
+        room=db.CompleteAsync(room.RoomId,turn.TurnId,Success("done"),Answer(turn,"done"),None).Result;
+        var completed=Tool();room=db.RecordDecisionAsync(Decision(completed,PolicyDecision.Permitted),None).Result;
+        Refuses(()=>db.ClaimApprovedActionAsync(actor,completed,None),ErrorCode.Denied,"effect cannot use a settled turn");
+        Append(db,room,"cancel",new StateWrite(RoomState.Cancelled,RoomReasons.OperatorCancel));
     }
     static void VerifyEffects(SqliteRoomStore db, string path, Room room)
     {
@@ -199,6 +291,8 @@ internal static class Program
             Refuses(() => db.ClaimAsync(Request(room), room.Version, None), ErrorCode.InvalidState, $"new claim on {target} refused");
             Refuses(() => db.ClaimAsync(req, room.Version, None), ErrorCode.InvalidState, $"existing turn cannot be claimed again on {target}");
             var msg = Answer(req, "late " + target); var result = Success(msg.Content);
+            Refuses(()=>db.CompleteAsync(room.RoomId,req.TurnId,new(TurnStatus.Cancelled,null,null,null,[]),msg,None),
+                ErrorCode.InvalidInput,"interrupted failure cannot supply an answer");
             try { room = db.CompleteAsync(room.RoomId, req.TurnId, result, msg, None).Result; }
             catch (Exception e) { throw new Exception($"FAIL late completion in {target} must settle the claim", e); }
             var events = Events(db, room).Items;
@@ -333,7 +427,7 @@ internal static class Program
                     if (stage == "rollback")
                     {
                         using (var tx = raw.BeginTransaction())
-                        { Sql(raw, "CREATE TABLE candidate(id INTEGER); PRAGMA user_version=2", tx); tx.Rollback(); }
+                        { Sql(raw, "CREATE TABLE candidate(id INTEGER); PRAGMA user_version=3", tx); tx.Rollback(); }
                         using var store = new SqliteRoomStore(dir.FullName); Check(Create(store).Version == 1, "rolled-back migration preserves usable schema and version"); continue;
                     }
                     if (stage.StartsWith("foreign", StringComparison.Ordinal)) Sql(raw, "CREATE TABLE foreign_data(id INTEGER)");
@@ -341,7 +435,7 @@ internal static class Program
                     {
                         "foreign-zero" => "PRAGMA user_version=0",
                         "foreign-one" => "PRAGMA user_version=1",
-                        "future" => "PRAGMA user_version=2",
+                        "future" => "PRAGMA user_version=3",
                         _ => "PRAGMA application_id=777"
                     });
                 }
@@ -349,7 +443,7 @@ internal static class Program
                 using var verify = Raw(dir.FullName); using var check = verify.CreateCommand();
                 check.CommandText = stage.StartsWith("foreign", StringComparison.Ordinal) ? "SELECT count(*) FROM sqlite_schema WHERE name='foreign_data'" :
                     stage == "future" ? "PRAGMA user_version" : "PRAGMA application_id";
-                Check((long)check.ExecuteScalar()! == (stage == "future" ? 2 : stage == "wrong-app" ? 777 : 1), stage + " preserved on refusal");
+                Check((long)check.ExecuteScalar()! == (stage == "future" ? 3 : stage == "wrong-app" ? 777 : 1), stage + " preserved on refusal");
             }
             finally { dir.Delete(true); }
         }

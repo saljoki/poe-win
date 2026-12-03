@@ -12,7 +12,7 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
 {
     // ASCII POER. Never adopt an unmarked database from another application.
     private const int ApplicationId = 0x504F4552;
-    private const int Format = 1;
+    private const int Format = 2;
     private readonly string connectionString;
     private readonly FileStream lease;
     private readonly ReaderWriterLockSlim lifetime = new();
@@ -83,13 +83,19 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
             {
                 if (q.Number("PRAGMA application_id") != 0 || q.Number("PRAGMA user_version") != 0 ||
                     q.Number("SELECT count(*) FROM sqlite_schema") != 0) throw new ContractException(ErrorCode.UnsupportedVersion);
-                using var resource = typeof(SqliteRoomStore).Assembly.GetManifestResourceStream("Poe.Collaboration.Store.schema.sql")!;
-                using var reader = new StreamReader(resource);
-                q.Execute(reader.ReadToEnd());
-                q.Execute($"PRAGMA application_id={ApplicationId}; PRAGMA user_version={Format}");
+                ApplySchema(q, "schema.sql");
+                q.Execute($"PRAGMA application_id={ApplicationId}; PRAGMA user_version=1");
             }
-            else if (q.Number("PRAGMA application_id") != ApplicationId || q.Number("PRAGMA user_version") != Format)
-                throw new ContractException(ErrorCode.UnsupportedVersion);
+            if (q.Number("PRAGMA application_id") != ApplicationId) throw new ContractException(ErrorCode.UnsupportedVersion);
+            switch (q.Number("PRAGMA user_version"))
+            {
+                case 1:
+                    ApplySchema(q, "decision-resolutions.sql");
+                    q.Execute($"PRAGMA user_version={Format}");
+                    break;
+                case Format: break;
+                default: throw new ContractException(ErrorCode.UnsupportedVersion);
+            }
             tx.Commit();
             using var journal = db.CreateCommand(); journal.CommandText = "PRAGMA journal_mode=WAL";
             if (!Equals(journal.ExecuteScalar(), "wal")) throw new ContractException(ErrorCode.Unavailable);
@@ -98,6 +104,12 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
         catch (SqliteException e) when (e.SqliteErrorCode is 5 or 6) { throw new ContractException(ErrorCode.Unavailable); }
     }
 
+    private static void ApplySchema(Queries q, string name)
+    {
+        using var resource = typeof(SqliteRoomStore).Assembly.GetManifestResourceStream("Poe.Collaboration.Store." + name)!;
+        using var reader = new StreamReader(resource);
+        q.Execute(reader.ReadToEnd());
+    }
     private sealed class Queries(SqliteTransaction transaction)
     {
         private SqliteCommand Command(string sql, object?[] args)

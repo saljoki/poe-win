@@ -54,13 +54,14 @@ public sealed partial class SqliteRoomStore
                 Require(disposition == ClaimDisposition.Completed && row[3] is string existing && existing == digest, ErrorCode.Conflict);
                 return Decode<Room>(row[4]);
             }
+            Require((result.Status == TurnStatus.Success) == (message != null));
             var agent = Guid.Parse((string)row[1]);
             var round = checked((int)(long)row[2]);
             if (room.State != RoomState.Running || (long)row[5] != 0)
                 result = new(TurnStatus.Cancelled, null, result.Usage, null, []);
             else if (message != null)
             {
-                Require(result.Status == TurnStatus.Success && message.SenderKind == SenderKind.Agent && message.SenderId == agent &&
+                Require(message.SenderKind == SenderKind.Agent && message.SenderId == agent &&
                     message.TurnId == turnId && result.Answer == message.Content);
                 room = Post(q, room, message);
             }
@@ -74,20 +75,30 @@ public sealed partial class SqliteRoomStore
         Required(decision).Validate();
         var room = Load(q, decision.RoomId);
         var bytes = Wire.Encode(decision);
-        var previous = q.One("SELECT data,ack FROM decisions WHERE room=$1 AND key=$2", room.RoomId, decision.IdempotencyKey);
-        if (previous != null) { Require(bytes.AsSpan().SequenceEqual((byte[])previous[0]), ErrorCode.Conflict); return Decode<Room>(previous[1]); }
+        var history = q.Rows("SELECT data,ack FROM decision_history WHERE room=$1 AND key=$2 ORDER BY approval_seq DESC",
+            room.RoomId, decision.IdempotencyKey).ToArray();
+        foreach (var row in history)
+            if (bytes.AsSpan().SequenceEqual((byte[])row[0])) return Decode<Room>(row[1]);
+        bool resolving = history.Length > 0;
+        if (resolving)
+        {
+            var previous = Decode<ActionDecision>(history[0][0]);
+            Require(previous.Decision == PolicyDecision.WaitingApproval && decision.Decision is PolicyDecision.Permitted or PolicyDecision.Denied &&
+                decision.DecisionId != previous.DecisionId && decision.TurnId == previous.TurnId && decision.RequestSha256 == previous.RequestSha256 &&
+                decision.PolicyVersion == previous.PolicyVersion, ErrorCode.Conflict);
+        }
         Expected(room, decision.ExpectedRoomVersion);
         Require(decision.PolicyVersion == room.PolicyVersion, ErrorCode.Denied);
         Require(q.Number("SELECT EXISTS(SELECT 1 FROM turns WHERE room=$1 AND id=$2)", room.RoomId, decision.TurnId) != 0, ErrorCode.NotFound);
-        room = Record(q, room, new(room.RoomId, room.Version + 1, clock.GetUtcNow(), EventKind.ActionDecided, null, null, null, decision.Decision.ToString()));
-        q.Execute("INSERT INTO decisions VALUES($1,$2,$3,$4,$5)", room.RoomId, decision.IdempotencyKey, bytes, room.Version, Wire.Encode(room));
+        room = Record(q, room, new(room.RoomId, room.Version + 1, clock.GetUtcNow(), EventKind.ActionDecided, null, null, null, System.Text.Json.JsonNamingPolicy.CamelCase.ConvertName(decision.Decision.ToString())));
+        q.Execute(resolving ? "INSERT INTO decision_resolutions VALUES($1,$2,$3,$4,$5)" : "INSERT INTO decisions VALUES($1,$2,$3,$4,$5)", room.RoomId, decision.IdempotencyKey, bytes, room.Version, Wire.Encode(room));
         return room;
     });
     public Task<ActionDecision?> FindDecisionAsync(Guid roomId, Guid requestIdempotencyKey, CancellationToken cancellation) => Transaction(cancellation, false, q =>
     {
         Id(roomId);
         Id(requestIdempotencyKey);
-        var r = q.One("SELECT data FROM decisions WHERE room=$1 AND key=$2", roomId, requestIdempotencyKey);
+        var r = q.One("SELECT data FROM decision_history WHERE room=$1 AND key=$2 ORDER BY approval_seq DESC LIMIT 1", roomId, requestIdempotencyKey);
         return r == null ? null : Decode<ActionDecision>(r[0]);
     });
     public Task<EffectClaim> ClaimApprovedActionAsync(Caller caller, ToolRequest request, CancellationToken cancellation) => Transaction(cancellation, true, q =>
@@ -104,7 +115,7 @@ public sealed partial class SqliteRoomStore
                 prior[3] is byte[] bytes ? Wire.Decode<ToolResult>(bytes) : null);
         }
         Require(caller.ActorId == request.AgentId && room.Participants.Any(p => p.AgentId == request.AgentId), ErrorCode.Denied);
-        var row = q.One("SELECT data,approval_seq FROM decisions WHERE room=$1 AND key=$2", room.RoomId, request.IdempotencyKey)
+        var row = q.One("SELECT data,approval_seq FROM decision_history WHERE room=$1 AND key=$2 ORDER BY approval_seq DESC LIMIT 1", room.RoomId, request.IdempotencyKey)
             ?? throw new ContractException(ErrorCode.Denied);
         var d = Decode<ActionDecision>(row[0]);
         Require(d.RequestSha256 == digest && d.TurnId == request.TurnId && d.PolicyVersion == room.PolicyVersion &&

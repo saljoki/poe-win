@@ -9,6 +9,6 @@
   <ItemGroup>
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
-    <EmbeddedResource Include="schema.sql" />
+    <EmbeddedResource Include="schema.sql;decision-resolutions.sql" />
   </ItemGroup>
 </Project>
