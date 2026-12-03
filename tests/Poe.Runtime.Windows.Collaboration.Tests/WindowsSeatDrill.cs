@@ -50,14 +50,25 @@ internal static class WindowsSeatDrill
         }
     }
 
-    internal static async Task Run()
+    static void RequireDisposable(WindowsIdentity identity)
     {
-        using var identity=WindowsIdentity.GetCurrent();
         if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
             Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
             !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))throw new InvalidOperationException("Disposable hosted administrator runner required.");
         FixtureAccount.RequireStandaloneMachine();
+    }
+
+    internal static void RunScratch()
+    {
+        using var identity=WindowsIdentity.GetCurrent();
+        RequireDisposable(identity);
         ScratchReplacement(identity.User!);
+    }
+
+    internal static async Task Run()
+    {
+        using var identity=WindowsIdentity.GetCurrent();
+        RequireDisposable(identity);
         string input=AppContext.BaseDirectory;
         foreach(string file in new[]{FixtureImage,BrokerImage,"PoeWin.exe"})
             if(!File.Exists(Path.Combine(input,file)))throw new FileNotFoundException("Expected adjacent published executable: "+file);

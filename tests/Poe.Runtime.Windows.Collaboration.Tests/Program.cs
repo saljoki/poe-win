@@ -11,6 +11,7 @@ internal static class Program
         try
         {
             if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); return 0; }
+            if (args is ["--seat-scratch"] && OperatingSystem.IsWindows()) { WindowsSeatDrill.RunScratch(); return 0; }
             if (args is ["--seat-boundary"] && OperatingSystem.IsWindows()) { await WindowsSeatDrill.Run(); return 0; }
             if (args is ["--fixture-seat-worker",var family,var ticket,var metrics] && OperatingSystem.IsWindows())
                 return await WindowsSeatDrill.Worker(family,ticket,metrics);
@@ -20,7 +21,7 @@ internal static class Program
                 await WindowsChecks.Run();
                 return 0;
             }
-            Console.Error.WriteLine("Use no arguments for portable checks. --disposable-windows requires an elevated disposable Windows machine.");
+            Console.Error.WriteLine("Use no arguments for portable checks. Native --disposable-windows, --seat-boundary and --seat-scratch require elevated disposable Windows.");
             return 2;
         }
         catch (Exception e)
