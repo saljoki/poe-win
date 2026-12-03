@@ -53,12 +53,12 @@ internal static class WindowsChecks
         try
         {
             foreach (var name in files) File.WriteAllText(Path.Combine(root.FullName, name), name==sessionFile ? session : Text);
-            foreach (var (who, pair) in new[]{(roomA,"room-a-author"),(peerA,"room-a-peer"),(roomB,"room-b-author")})
+            var pairs=new[]{(Account:roomA,Name:"room-a-author"),(Account:peerA,Name:"room-a-peer"),(Account:roomB,Name:"room-b-author")};
+            Program.ProbeFinalGrants(pairs,pair=>
             {
-                AllowRead(pair+".packet",who.Sid);
-                AllowRead(pair+".login",who.Sid);
-                Probe(who,pair);
-            }
+                AllowRead(pair.Name+".packet",pair.Account.Sid);
+                AllowRead(pair.Name+".login",pair.Account.Sid);
+            },pair=>Probe(pair.Account,pair.Name));
             Program.Require(files.All(name => File.ReadAllText(Path.Combine(root.FullName, name)) == (name==sessionFile ? session : Text)),
                 "operator retained every protected file and original contents");
             await WindowsApiDrill.Run(roomA,Path.Combine(root.FullName,sessionFile),session);

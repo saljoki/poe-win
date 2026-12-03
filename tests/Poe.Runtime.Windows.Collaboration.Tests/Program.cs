@@ -54,8 +54,33 @@ internal static class Program
         }
     }
 
+    // An early negative read can pass simply because a later ACL has not yet
+    // been installed. Every reader must observe the final set of grants.
+    internal static void ProbeFinalGrants<T>(IReadOnlyList<T> pairs,Action<T> grant,Action<T> probe)
+    {
+        foreach (var pair in pairs) grant(pair);
+        foreach (var pair in pairs) probe(pair);
+    }
+
     static async Task PortableChecks()
     {
+        var owners=new HashSet<string>(StringComparer.Ordinal);
+        var simulatedGrants=new HashSet<(string Reader,string Owner)>();
+        var views=new List<int>();
+        var leaks=new List<(string Reader,string Owner)>();
+        ProbeFinalGrants(new[]{"room-a-author","room-a-peer","room-b-author"},owner=>
+        {
+            owners.Add(owner);
+            simulatedGrants.Add((owner,owner));
+            if (owner=="room-b-author") simulatedGrants.Add(("room-a-author",owner));
+        },reader=>
+        {
+            views.Add(owners.Count);
+            leaks.AddRange(simulatedGrants.Where(g=>g.Reader==reader && g.Owner!=reader));
+        });
+        Require(views.SequenceEqual([3,3,3]) && leaks.SequenceEqual([("room-a-author","room-b-author")]),
+            "every SID probes final grants and detects a late cross-room read in the portable matrix");
+
         var command = new RoomCommand(1, Guid.NewGuid());
         byte[] encoded = Wire.Encode(command);
         foreach (int size in new[] {encoded.Length, Wire.MaxFrameBytes})
