@@ -414,9 +414,17 @@ internal static class Program
                 }
                 if (stage.StartsWith("linked-", StringComparison.Ordinal))
                 {
-                    if (OperatingSystem.IsWindows()) { Console.WriteLine("SKIP portable symbolic-link fixtures require Windows fixture privileges"); continue; }
                     string link = Path.Combine(dir.FullName, stage == "linked-dir" ? "linked" : "rooms.sqlite");
-                    if (stage == "linked-dir") Directory.CreateSymbolicLink(link, dir.FullName); else File.CreateSymbolicLink(link, Path.Combine(dir.FullName, "missing"));
+                    try
+                    {
+                        if (stage == "linked-dir") Directory.CreateSymbolicLink(link, dir.CreateSubdirectory("target").FullName);
+                        else File.CreateSymbolicLink(link, Path.Combine(dir.FullName, "missing"));
+                    }
+                    catch (IOException ex) when (OperatingSystem.IsWindows() && ex.HResult == unchecked((int)0x80070522))
+                    {
+                        Console.WriteLine($"SKIP {stage}: Windows refused fixture symlink creation (ERROR_PRIVILEGE_NOT_HELD, 1314)");
+                        continue;
+                    }
                     try { using var db = new SqliteRoomStore(stage == "linked-dir" ? link : dir.FullName); throw new Exception("linked path accepted"); }
                     catch (UnauthorizedAccessException) { Check(true, stage + " refused before SQLite opens"); }
                     continue;
