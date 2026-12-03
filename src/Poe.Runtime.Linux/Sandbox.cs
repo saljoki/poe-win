@@ -44,7 +44,6 @@ internal static class Sandbox
             "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
             "--property=ProtectHome=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
             "--property=PrivateNetwork=yes", "--property=ProtectControlGroups=yes",
-            "--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes",
             "--property=RestrictSUIDSGID=yes", "--property=CapabilityBoundingSet=",
             "--property=KillMode=control-group", "--property=SendSIGKILL=yes",
             "--property=TimeoutStopSec=2s", "--property=TasksMax=32", "--property=MemoryMax=256M",
@@ -63,7 +62,7 @@ internal static class Sandbox
             "libgcc_s.so.1", "libstdc++.so.6", "librt.so.1", "libz.so.1" })
             Add("--ro-bind", libs + name, libs + name);
         Add("--ro-bind", "/lib64/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2",
-            "--ro-bind", InstalledWorker, "/worker", "--proc", "/proc", "--dev", "/dev",
+            "--ro-bind", InstalledWorker, "/worker", "--proc", "/proc", "--remount-ro", "/proc", "--dev", "/dev",
             "--size", "16777216", "--tmpfs", "/tmp", "--remount-ro", "/", "--chdir", "/tmp",
             "--", "/worker", hold ? "--hold-fixture" : "--fixture");
         return info;
