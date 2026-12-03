@@ -5,6 +5,8 @@ namespace Poe.Collaboration.Channels;
 
 public enum ChatChannel { Telegram, WhatsApp }
 public sealed record Destination(ChatChannel Channel,string Account,string Creator);
+// Write-ahead attribution for the local host. Confirm acceptance against the canonical post receipt.
+public sealed record IngressAudit(ChatChannel Channel,Guid ActorId,Guid RoomId,Guid PostKey);
 public enum ChannelResult { Ignored, Denied, Duplicate, Selected, Posted, Delivered, Stale, Unavailable }
 public enum RoomPermission { Select, Status, Reply, ShowMessage }
 

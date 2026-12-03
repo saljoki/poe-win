@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -18,17 +19,24 @@ public sealed class RoomChannel : IDisposable
     readonly Func<Destination,Caller,Guid,RoomPermission,long?,bool> permitted;
     readonly Func<Destination,string,CancellationToken,Task> send;
     readonly Func<Destination,Caller,Message,bool>? approveExport;
+    readonly FrozenDictionary<string,Guid> aliases;
+    readonly bool acknowledgeCommands;
+    readonly Func<IngressAudit,CancellationToken,Task>? recordIngress;
     readonly TimeProvider clock;
     readonly SemaphoreSlim gate=new(1);
     Task? inFlight;
     ReceiptBook? receipts;
     Guid? selected;
+    long lastSelectionTime=-1;
+    bool ambiguousSelectionOrder;
     bool disposed;
 
     public RoomChannel(Destination destination,Caller actor,IRoomService rooms,string receiptDirectory,
         Func<Destination,Caller,Guid,RoomPermission,long?,bool> permitted,
         Func<Destination,string,CancellationToken,Task> send,Func<bool>? enabled=null,TimeProvider? clock=null,
-        Func<Destination,Caller,Message,bool>? approveExport=null)
+        Func<Destination,Caller,Message,bool>? approveExport=null,
+        IReadOnlyDictionary<string,Guid>? roomAliases=null,bool acknowledgeCommands=false,
+        Func<IngressAudit,CancellationToken,Task>? recordIngress=null)
     {
         ArgumentNullException.ThrowIfNull(destination);
         ArgumentNullException.ThrowIfNull(actor);
@@ -39,6 +47,10 @@ public sealed class RoomChannel : IDisposable
         this.destination=destination;this.actor=actor;this.rooms=rooms??throw new ArgumentNullException(nameof(rooms));
         directory=receiptDirectory;this.permitted=permitted??throw new ArgumentNullException(nameof(permitted));
         this.send=send??throw new ArgumentNullException(nameof(send));
+        aliases=(roomAliases??new Dictionary<string,Guid>()).ToFrozenDictionary(StringComparer.Ordinal);
+        if(aliases.Any(entry=>!ValidAlias(entry.Key) || entry.Value==Guid.Empty))
+            throw new ArgumentException("Invalid local room alias",nameof(roomAliases));
+        this.acknowledgeCommands=acknowledgeCommands;this.recordIngress=recordIngress;
         this.approveExport=approveExport;this.enabled=enabled??(()=>false);this.clock=clock??TimeProvider.System;
     }
 
@@ -60,79 +72,138 @@ public sealed class RoomChannel : IDisposable
             if(message==null)return ChannelResult.Ignored;
             if(message.Sender!=destination.Creator)return ChannelResult.Denied;
             if(!message.Text.StartsWith("/room ",StringComparison.Ordinal))return ChannelResult.Ignored;
-            long now=clock.GetUtcNow().ToUnixTimeSeconds();
-            if(message.UnixTime<now-MaxAgeSeconds || message.UnixTime>now+MaxSkewSeconds)return ChannelResult.Stale;
-            if(Encoding.UTF8.GetByteCount(message.Text)>MaxTextBytes)return ChannelResult.Denied;
-            var parts=message.Text.Split(' ',4,StringSplitOptions.None);
-            if(parts.Length<3 || !Guid.TryParseExact(parts[1],"D",out var id) || id==Guid.Empty)return ChannelResult.Denied;
-            var action=parts[2];long? sequence=null;
-            if(action=="show" && parts.Length==4 && long.TryParse(parts[3],NumberStyles.None,CultureInfo.InvariantCulture,out var seq) &&
-               seq is >=1 and <=Wire.MaxExactInteger) sequence=seq;
-            var permission=action switch {
-                "select" when parts.Length==3=>RoomPermission.Select,
-                "status" when parts.Length==3=>RoomPermission.Status,
-                "reply" when parts.Length==4 && !string.IsNullOrWhiteSpace(parts[3])=>RoomPermission.Reply,
-                "show" when sequence.HasValue=>RoomPermission.ShowMessage,
-                _=>(RoomPermission?)null};
-            if(permission==null)return ChannelResult.Denied;
-
-            byte[] key=ReceiptBook.Hash(destination.Channel.ToString(),destination.Account,destination.Creator,message.Id);
-            receipts??=new(directory,destination);
-            if(receipts.Claim(Convert.ToHexStringLower(key),message.UnixTime,now) is {} refusal) return refusal;
-            if(permission==RoomPermission.Select)selected=null;
-            else if(selected!=id)return ChannelResult.Denied;
-            bool Authorized()=>enabled() && permitted(destination,actor,id,RoomPermission.Select,null) &&
-                (permission==RoomPermission.Select || permitted(destination,actor,id,permission.Value,sequence));
-            if(!Authorized())return ChannelResult.Denied;
             using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             deadline.CancelAfter(TimeSpan.FromSeconds(5));
             var ct=deadline.Token;
-            var room=await Track(rooms.GetRoomAsync(actor,id,ct)).WaitAsync(ct);
-            room.Validate();
-            if(room.RoomId!=id || room.Classification!=Classification.NonSensitive || !Authorized())return ChannelResult.Denied;
-            if(permission==RoomPermission.Select){selected=id;return ChannelResult.Selected;}
-            if(permission==RoomPermission.Reply)
+            ChannelResult result;
+            try {result=await Execute(message,ct);}
+            catch(ContractException e){result=e.Code==ErrorCode.StaleVersion ? ChannelResult.Stale : ChannelResult.Denied;}
+            string? ack=result switch {
+                ChannelResult.Selected=>"Room selected.",
+                ChannelResult.Posted=>"Reply posted.",
+                ChannelResult.Denied=>"Command refused. Check the selection and local permissions.",
+                ChannelResult.Stale=>"Command expired or the room changed. Send a fresh command.",
+                ChannelResult.Duplicate=>"Already received. Check the original outcome before retrying.",
+                _=>null};
+            if(acknowledgeCommands && ack!=null && !ct.IsCancellationRequested)
             {
-                var post=new PostMessage(room.Version,new Guid(key.AsSpan(0,16),bigEndian:true),[],MessageKind.Question,null,parts[3]);
-                post.Validate();
-                var updated=await Track(rooms.PostMessageAsync(actor,id,post,ct)).WaitAsync(ct);
-                updated.Validate();
-                return updated.RoomId==id ? ChannelResult.Posted : ChannelResult.Unavailable;
+                // An acknowledgement is best effort. A transport failure cannot change a committed outcome.
+                try
+                {
+                    if(enabled()){inFlight=send(destination,ack,ct);await inFlight.WaitAsync(ct);}
+                }
+                catch(Exception e) when(e is not OutOfMemoryException){ObserveLateFault();}
             }
-            string text;
-            if(permission==RoomPermission.ShowMessage)
-            {
-                long wanted=sequence!.Value;
-                var page=await Track(rooms.MessagesAsync(actor,id,wanted-1,1,ct)).WaitAsync(ct);
-                page.Validate();
-                if(page.Items is not [var item] || item.RoomId!=id || item.Sequence!=wanted || item.Visibility!=Visibility.Room ||
-                   item.RecipientIds.Length!=0 || Encoding.UTF8.GetByteCount(item.Content)>MaxTextBytes ||
-                   approveExport?.Invoke(destination,actor,item)!=true)return ChannelResult.Denied;
-                text=item.Content;
-            }
-            else text=$"Room {id:D}: {room.State} (version {room.Version.ToString(CultureInfo.InvariantCulture)}).";
-            if(!Authorized())return ChannelResult.Denied;
-            inFlight=send(destination,text,ct);
-            await inFlight.WaitAsync(ct);
-            return ChannelResult.Delivered;
+            return result;
         }
         catch(OperationCanceledException)
         {
-            // A receiver may stop waiting while the service or transport still owns the operation.
-            // Keep its account lease, bound outstanding work to one, and observe a later fault.
-            if(inFlight is {} operation)
-                _=operation.ContinueWith(static t=>{_=t.Exception;},CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously|TaskContinuationOptions.OnlyOnFaulted,TaskScheduler.Default);
+            ObserveLateFault();
             if(cancellation.IsCancellationRequested)throw;
             return ChannelResult.Unavailable;
         }
-        catch(ContractException e) {return e.Code==ErrorCode.StaleVersion ? ChannelResult.Stale : ChannelResult.Denied;}
         catch(Exception e) when(e is not OutOfMemoryException) {return ChannelResult.Unavailable;}
         finally
         {
             if(inFlight?.IsCompleted==true)inFlight=null;
             gate.Release();
         }
+    }
+
+    void ObserveLateFault()
+    {
+        if(inFlight is {} operation)
+            _=operation.ContinueWith(static t=>{_=t.Exception;},CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously|TaskContinuationOptions.OnlyOnFaulted,TaskScheduler.Default);
+    }
+
+    static bool ValidAlias(string alias)=>alias.Length is >=1 and <=24 && alias[0] is >= 'a' and <= 'z' &&
+        alias.All(c=>c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-');
+
+    async Task<ChannelResult> Execute(Delivery message,CancellationToken ct)
+    {
+        long now=clock.GetUtcNow().ToUnixTimeSeconds();
+        if(message.UnixTime<now-MaxAgeSeconds || message.UnixTime>now+MaxSkewSeconds)return ChannelResult.Stale;
+        if(Encoding.UTF8.GetByteCount(message.Text)>MaxTextBytes)return ChannelResult.Denied;
+        string command=message.Text[6..];
+        Guid? target=selected;
+        bool implicitTarget=true;
+        int space=command.IndexOf(' ');
+        if(space>0 && Guid.TryParseExact(command[..space],"D",out var explicitId))
+        {
+            implicitTarget=false;target=explicitId;command=command[(space+1)..];
+        }
+        else if(command.StartsWith("select ",StringComparison.Ordinal))
+        {
+            target=aliases.GetValueOrDefault(command[7..]);command="select";
+        }
+        else if(command=="select")return ChannelResult.Denied;
+        space=command.IndexOf(' ');
+        string action=space<0 ? command : command[..space];
+        string? argument=space<0 ? null : command[(space+1)..];
+        long? sequence=null;
+        if(action=="show" && long.TryParse(argument,NumberStyles.None,CultureInfo.InvariantCulture,out var seq) &&
+            seq is >=1 and <=Wire.MaxExactInteger)sequence=seq;
+        var permission=action switch {
+            "select" when argument==null=>RoomPermission.Select,
+            "status" when argument==null=>RoomPermission.Status,
+            "reply" when !string.IsNullOrWhiteSpace(argument)=>RoomPermission.Reply,
+            "show" when sequence.HasValue=>RoomPermission.ShowMessage,
+            _=>(RoomPermission?)null};
+        if(permission==null)return ChannelResult.Denied;
+        byte[] key=ReceiptBook.Hash(destination.Channel.ToString(),destination.Account,destination.Creator,message.Id);
+        receipts??=new(directory,destination);
+        if(receipts.Claim(Convert.ToHexStringLower(key),message.UnixTime,now) is {} refusal)return refusal;
+        if(permission==RoomPermission.Select)
+        {
+            if(message.UnixTime<lastSelectionTime)return ChannelResult.Stale;
+            // Provider timestamps have one-second resolution. Two different selections in a second
+            // cannot establish a safe shorthand destination until a later explicit selection.
+            ambiguousSelectionOrder=message.UnixTime==lastSelectionTime && (ambiguousSelectionOrder || selected!=target);
+            lastSelectionTime=message.UnixTime;
+            selected=null;
+        }
+        if(target is not {} id || id==Guid.Empty || (permission!=RoomPermission.Select && selected!=id))return ChannelResult.Denied;
+        if(permission!=RoomPermission.Select && implicitTarget && (ambiguousSelectionOrder || message.UnixTime<=lastSelectionTime))
+            return ChannelResult.Stale;
+        bool Authorized()=>enabled() && permitted(destination,actor,id,RoomPermission.Select,null) &&
+            (permission==RoomPermission.Select || permitted(destination,actor,id,permission.Value,sequence));
+        if(!Authorized())return ChannelResult.Denied;
+        var room=await Track(rooms.GetRoomAsync(actor,id,ct)).WaitAsync(ct);
+        room.Validate();
+        if(room.RoomId!=id || room.Classification!=Classification.NonSensitive || !Authorized())return ChannelResult.Denied;
+        if(permission==RoomPermission.Select){selected=id;return ChannelResult.Selected;}
+        if(permission==RoomPermission.Reply)
+        {
+            var post=new PostMessage(room.Version,new Guid(key.AsSpan(0,16),bigEndian:true),[],MessageKind.Question,null,argument!);
+            post.Validate();
+            if(recordIngress!=null)
+            {
+                var audit=new IngressAudit(destination.Channel,actor.ActorId,id,post.IdempotencyKey);
+                inFlight=recordIngress(audit,ct);await inFlight.WaitAsync(ct);
+                ct.ThrowIfCancellationRequested();
+                if(!Authorized())return ChannelResult.Denied;
+            }
+            var updated=await Track(rooms.PostMessageAsync(actor,id,post,ct)).WaitAsync(ct);
+            updated.Validate();
+            return updated.RoomId==id ? ChannelResult.Posted : ChannelResult.Unavailable;
+        }
+        string text;
+        if(permission==RoomPermission.ShowMessage)
+        {
+            long wanted=sequence!.Value;
+            var page=await Track(rooms.MessagesAsync(actor,id,wanted-1,1,ct)).WaitAsync(ct);
+            page.Validate();
+            if(page.Items is not [var item] || item.RoomId!=id || item.Sequence!=wanted || item.Visibility!=Visibility.Room ||
+               item.RecipientIds.Length!=0 || Encoding.UTF8.GetByteCount(item.Content)>MaxTextBytes ||
+               approveExport?.Invoke(destination,actor,item)!=true)return ChannelResult.Denied;
+            text=item.Content;
+        }
+        else text=$"Room {id:D}: {room.State} (version {room.Version.ToString(CultureInfo.InvariantCulture)}).";
+        if(!Authorized())return ChannelResult.Denied;
+        inFlight=send(destination,text,ct);
+        await inFlight.WaitAsync(ct);
+        return ChannelResult.Delivered;
     }
 
     Task<T> Track<T>(Task<T> operation)

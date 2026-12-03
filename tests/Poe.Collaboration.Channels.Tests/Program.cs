@@ -214,4 +214,146 @@ async Task Run(ChatChannel kind,string dir)
     using var corrupt=Open();int before=service.Reads;
     await Expect(corrupt,Frame(Cmd(room1,"select")),ChannelResult.Unavailable,"damaged receipt state refuses the lane");
     Check(service.Reads==before,lane+": damaged receipt store cannot reach room service");
+    await PhoneChecks();
+
+    async Task PhoneChecks()
+    {
+        string scratch=Directory.CreateDirectory(Path.Combine(dir,"phone")).FullName;
+        string spool=Directory.CreateDirectory(Path.Combine(scratch,"receipts")).FullName;
+        var phone=new ServiceDouble();
+        var sent=new List<string>();var audit=new List<IngressAudit>();bool active=true,replyAllowed=true,failSend=false,failAudit=false,revokeOnAudit=false;
+        var aliases=new Dictionary<string,Guid>{{"work",room1},{"other",room2}};
+        bool Allow(Destination d,Caller c,Guid r,RoomPermission op,long? seq)=>
+            d==dest && c==actor && (r==room1 || r==room2) && (op!=RoomPermission.Reply || replyAllowed);
+        Task Ack(Destination d,string text,CancellationToken ct)
+        {
+            if(d!=dest)throw new Exception("wrong acknowledgement destination");
+            ct.ThrowIfCancellationRequested();if(failSend)throw new IOException("synthetic acknowledgement outage");
+            sent.Add(text);return Task.CompletedTask;
+        }
+        Task Record(IngressAudit entry,CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if(failAudit)throw new IOException("synthetic audit outage");
+            audit.Add(entry);if(revokeOnAudit)replyAllowed=false;return Task.CompletedTask;
+        }
+        RoomChannel Phone(string path)=>new(dest,actor,phone,path,Allow,Ack,()=>active,clock,
+            (_,_,m)=>m.Content=="approved message",aliases,true,Record);
+        long initialSelectionTime=clock.Now;
+        byte[] At(string command,long when,int? eventId=null)=>Frame(command,eventId,o=>{
+            if(kind==ChatChannel.Telegram)o["message"]!["date"]=when;
+            else o["timestamp"]=when.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        });
+        var phoneReply=At("/room reply phone input",initialSelectionTime+1,9901);
+        const string denied="Command refused. Check the selection and local permissions.";
+        const string stale="Command expired or the room changed. Send a fresh command.";
+        const string duplicate="Already received. Check the original outcome before retrying.";
+        Guid captured;
+        using(var routed=Phone(spool))
+        {
+            async Task Result(byte[] frame,ChannelResult result,string ack,string title)
+            {
+                int count=sent.Count;
+                await Expect(routed,frame,result,title);
+                Check(sent.Count==count+1 && sent[^1]==ack,lane+": "+title+" exact creator acknowledgment");
+            }
+            var valid=Frame("/room select work");
+            byte[] Padded(int size)
+            {
+                var bytes=new byte[size];valid.CopyTo(bytes,0);
+                bytes.AsSpan(valid.Length).Fill((byte)' ');return bytes;
+            }
+            await Expect(routed,Padded(32769),ChannelResult.Ignored,"valid JSON one byte beyond 32 KiB never routes");
+            if(kind==ChatChannel.Telegram)
+            {
+                foreach(var (name,change) in new (string,Action<JsonObject>)[] {
+                    ("via_bot",o=>o["message"]!["via_bot"]=new JsonObject{["id"]=888,["is_bot"]=true,["first_name"]="fixture"}),
+                    ("sender_chat",o=>o["message"]!["sender_chat"]=new JsonObject{["id"]=-99,["type"]="channel"}),
+                    ("bot sender",o=>o["message"]!["from"]!["is_bot"]=true),
+                    ("different private chat",o=>o["message"]!["chat"]!["id"]=999)})
+                    await Expect(routed,Frame("/room select work",change:change),ChannelResult.Ignored,"private routing rejects "+name);
+            }
+            await Expect(routed,Frame("/room select work"),ChannelResult.Denied,"unverified event has no acknowledgment",false);
+            await Expect(routed,Frame("/room select work",change:o=>{
+                if(kind==ChatChannel.Telegram){o["message"]!["from"]!["id"]=321;o["message"]!["chat"]!["id"]=321;}
+                else o["from"]="321";
+            }),ChannelResult.Denied,"wrong creator has no acknowledgment");
+            await Expect(routed,Frame("something else"),ChannelResult.Ignored,"ordinary conversation has no acknowledgment");
+            active=false;await Expect(routed,Frame("/room status"),ChannelResult.Denied,"disabled enrollment has no acknowledgment");
+            active=true;Check(sent.Count==0 && phone.Reads==0,lane+": no acknowledgments or service reads before creator, enrollment and frame checks");
+            aliases["work"]=room2;
+            await Result(Padded(32768),ChannelResult.Selected,"Room selected.","exactly 32 KiB selects enrolled alias");
+            aliases["work"]=room1;
+            clock.Now++;await Result(phoneReply,ChannelResult.Posted,"Reply posted.","selected reply uses local alias snapshot");
+            var posted=phone.Posts.Single();
+            captured=posted.Post.IdempotencyKey;
+            Check(posted.Room==room1 && posted.Post.Content=="phone input" && audit.SequenceEqual([new(kind,actor.ActorId,room1,captured)]),
+                lane+": local ingress evidence joins authenticated source, actor and room to canonical post key");
+            await Result(phoneReply,ChannelResult.Duplicate,duplicate,"duplicate reports receipt without a second outcome");
+            Check(phone.Posts.Count==1 && audit.Count==1,lane+": duplicate does not repeat write-ahead audit or mutation");
+            await Result(Frame("/room status"),ChannelResult.Delivered,$"Room {room1:D}: Running (version 5).","selected status sends only disclosed status");
+            phone.History[(room1,4)]=phone.Row(room1,4,"approved message");
+            await Result(Frame("/room show 4"),ChannelResult.Delivered,"approved message","selected show sends only approved message");
+            var expired=Frame("/room reply old");clock.Now+=301;
+            await Result(expired,ChannelResult.Stale,"Command expired or the room changed. Send a fresh command.","expired reply has fixed advice");
+            clock.Now-=301;
+            await Result(Frame("/room select not-enrolled"),ChannelResult.Denied,denied,"unknown alias refused");
+            await Result(Frame("/room reply after failed switch"),ChannelResult.Denied,denied,"failed alias selection clears previous route");
+            clock.Now++;
+            await Result(Frame("/room select other"),ChannelResult.Selected,"Room selected.","second alias is selectable");
+            long switched=clock.Now;clock.Now++;
+            await Result(At("/room reply delayed from work",switched-1),ChannelResult.Stale,stale,"late shorthand cannot cross a room switch");
+            await Result(At("/room reply ambiguous",switched),ChannelResult.Stale,stale,"same-second shorthand cannot cross a room switch");
+            await Result(At("/room select work",switched-1),ChannelResult.Stale,stale,"late selection cannot steal newer route");
+            await Result(Frame(Cmd(room1,"reply explicit")),ChannelResult.Denied,denied,"conflicting explicit target cannot fall back to current alias");
+            replyAllowed=false;await Result(Frame("/room reply revoked"),ChannelResult.Denied,denied,"short reply checks current grants");
+            replyAllowed=true;failAudit=true;await Expect(routed,Frame("/room reply audit unavailable"),ChannelResult.Unavailable,"failed audit prevents remote steering");
+            Check(phone.Posts.Count==1,lane+": audit is durable before service post");
+            failAudit=false;revokeOnAudit=true;
+            await Result(Frame("/room reply revoked while saving attribution"),ChannelResult.Denied,denied,"authorization rechecked after recording the ingress");
+            Check(phone.Posts.Count==1,lane+": revoked audit intent has no committed post");
+            revokeOnAudit=false;replyAllowed=true;failSend=true;
+            await Expect(routed,Frame("/room reply confirmation lost"),ChannelResult.Posted,"ack outage preserves a committed post");
+            Check(phone.Posts[^1].Room==room2 && phone.Posts[^1].Post.IdempotencyKey!=captured,lane+": distinct event keys and selected room on switch");
+            failSend=false;
+            await Result(At("/room select work",switched),ChannelResult.Selected,"Room selected.","explicit selection accepts a same-second switch");
+            await Result(Frame("/room reply uncertain route"),ChannelResult.Stale,stale,"two same-second selections require a later selection for shorthand");
+            await Result(Frame("/room select other"),ChannelResult.Selected,"Room selected.","later selection restores ordered short commands");
+            clock.Now++;phone.FailAfterAppend=true;
+            await Expect(routed,Frame("/room reply uncertain"),ChannelResult.Unavailable,"unknown service outcome stays indeterminate");
+            Check(audit[^1].PostKey==phone.Posts[^1].Post.IdempotencyKey,lane+": write-ahead source survives lost canonical response");
+            phone.FailAfterAppend=false;
+        }
+        using(var restarted=Phone(spool))
+        {
+            var missed=Frame("/room reply before reselection");
+            await Expect(restarted,missed,ChannelResult.Denied,"restart refuses implicit posting before selection");
+            Check(sent[^1]==denied,lane+": restart reports the selection requirement");
+            await Expect(restarted,Frame("/room select work"),ChannelResult.Selected,"restart can select mnemonic");
+            await Expect(restarted,missed,ChannelResult.Duplicate,"restart refusal consumed its event");
+            clock.Now++;await Expect(restarted,Frame("/room reply fresh"),ChannelResult.Posted,"fresh event after selection succeeds");
+        }
+        using(var separate=Phone(Directory.CreateDirectory(Path.Combine(scratch,"other-journal")).FullName))
+        {
+            await Expect(separate,At("/room select work",initialSelectionTime),ChannelResult.Selected,"independent empty test journal");
+            await Expect(separate,phoneReply,ChannelResult.Posted,"same transport event reaches canonical service after journal reset");
+            Check(phone.Posts[^1].Post.IdempotencyKey==captured,lane+": same transport event derives identical canonical idempotency key across independent journals");
+        }
+        var linked=Path.Combine(scratch,"linked-parent");
+        var file=Directory.GetFiles(spool,"*.json").Single();
+        var snapshot=File.ReadAllBytes(file);
+        try {Directory.CreateSymbolicLink(linked,scratch);}
+        catch(Exception e) when(OperatingSystem.IsWindows() && (e is UnauthorizedAccessException || e is IOException && (e.HResult&0xffff)==1314))
+        {Console.WriteLine("SKIP "+lane+": creating symlinks requires Windows Developer Mode or SeCreateSymbolicLinkPrivilege");return;}
+        using(var viaLink=Phone(Path.Combine(linked,"receipts")))
+            await Expect(viaLink,Frame("/room select work"),ChannelResult.Unavailable,"linked receipt directory ancestor refuses");
+        Directory.Delete(linked);
+        string original=file+".original";File.Move(file,original);File.CreateSymbolicLink(file,original);
+        using(var viaLink=Phone(spool))
+            await Expect(viaLink,Frame("/room select work"),ChannelResult.Unavailable,"linked journal file refuses");
+        Check(File.ReadAllBytes(original).SequenceEqual(snapshot) && (File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0,
+            lane+": rejected links preserve target's original receipt bytes");
+        File.Delete(file);File.Move(original,file);
+    }
+
 }
