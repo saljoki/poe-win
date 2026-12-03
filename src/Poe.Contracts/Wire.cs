@@ -1,0 +1,107 @@
+using System.Collections.Immutable;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Poe.Contracts;
+
+public interface IContract { void Validate(); }
+
+public enum ErrorCode { InvalidInput, UnsupportedVersion, TooLarge, Unauthorized, Denied, NotFound, StaleVersion, Conflict, Unavailable }
+public sealed class ContractException(ErrorCode code) : Exception(code.ToString())
+{
+    public ErrorCode Code { get; } = code;
+}
+
+// Only Decode / Encode implement the versioned boundary. Domain callers can also
+// validate constructed values before crossing an in-process trust boundary.
+public static class Wire
+{
+    public const int Version = 1;
+    public const int MaxFrameBytes = 1 << 20;
+    private sealed record Envelope<T>(int SchemaVersion, T Data);
+    internal static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false,
+        RespectNullableAnnotations = true,
+        RespectRequiredConstructorParameters = true,
+        MaxDepth = 32,
+        Converters = { new UtcTimestampConverter(), new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, allowIntegerValues:false) }
+    };
+
+    public static byte[] Encode<T>(T value) where T : IContract
+    {
+        value.Validate();
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new Envelope<object>(Version,value), Options);
+        if (bytes.Length > MaxFrameBytes) throw new ContractException(ErrorCode.TooLarge);
+        return bytes;
+    }
+
+    public static T Decode<T>(ReadOnlySpan<byte> bytes) where T : IContract
+    {
+        if (bytes.Length > MaxFrameBytes) throw new ContractException(ErrorCode.TooLarge);
+        try
+        {
+            var envelope = JsonSerializer.Deserialize<Envelope<JsonElement>>(bytes, Options);
+            if (envelope == null) throw new ContractException(ErrorCode.InvalidInput);
+            if (envelope.SchemaVersion != Version) throw new ContractException(ErrorCode.UnsupportedVersion);
+            var value = envelope.Data.Deserialize<T>(Options);
+            if (value == null) throw new ContractException(ErrorCode.InvalidInput);
+            value.Validate();
+            return value;
+        }
+        catch (JsonException) { throw new ContractException(ErrorCode.InvalidInput); }
+    }
+}
+
+internal sealed class UtcTimestampConverter : JsonConverter<DateTimeOffset>
+{
+    public override DateTimeOffset Read(ref Utf8JsonReader reader,Type type,JsonSerializerOptions options)
+    {
+        if (reader.TokenType!=JsonTokenType.String || reader.GetString() is not { } text ||
+            !(text.EndsWith('Z') || text.EndsWith("+00:00",StringComparison.Ordinal)) ||
+            !reader.TryGetDateTimeOffset(out var value) || value.Offset!=TimeSpan.Zero)
+            throw new JsonException("Expected an explicit UTC timestamp");
+        return value;
+    }
+    public override void Write(Utf8JsonWriter writer,DateTimeOffset value,JsonSerializerOptions options)
+    {
+        Check.Utc(value);
+        writer.WriteStringValue(value.UtcDateTime);
+    }
+}
+
+internal static class Check
+{
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    internal static void Require(bool condition)
+    {
+        if (!condition) throw new ContractException(ErrorCode.InvalidInput);
+    }
+    internal static void Text(string value,int max)
+    {
+        Require(!string.IsNullOrWhiteSpace(value));
+        try { if (Utf8.GetByteCount(value)>max) throw new ContractException(ErrorCode.TooLarge); }
+        catch (EncoderFallbackException) { throw new ContractException(ErrorCode.InvalidInput); }
+    }
+    internal static void Code(string value)
+    {
+        Text(value,128);
+        Require(value.All(c=>char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_'));
+    }
+    internal static void Id(Guid id) => Require(id!=Guid.Empty);
+    internal static void Utc(DateTimeOffset instant) => Require(instant!=default && instant.Offset==TimeSpan.Zero);
+    internal static void List<T>(ImmutableArray<T> items,int max)
+    {
+        Require(!items.IsDefault);
+        if (items.Length>max) throw new ContractException(ErrorCode.TooLarge);
+        Require(items.All(item=>item is not null));
+    }
+    internal static void Ids(ImmutableArray<Guid> ids,int max)
+    {
+        List(ids,max);
+        Require(ids.All(id=>id!=Guid.Empty) && ids.Distinct().Count()==ids.Length);
+    }
+}

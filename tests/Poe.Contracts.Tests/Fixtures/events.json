@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "data": {
+    "items": [
+      {
+        "roomId": "00000000-0000-4000-8000-000000000001",
+        "sequence": 4,
+        "createdUtc": "2026-01-01T00:01:00Z",
+        "kind": "turnCompleted",
+        "message": null,
+        "state": null,
+        "turn": {
+          "turnId": "00000000-0000-4000-8000-000000000020",
+          "agentId": "00000000-0000-4000-8000-00000000000b",
+          "round": 2,
+          "status": "success",
+          "diagnosticCode": null,
+          "usage": {
+            "inputTokens": 30,
+            "outputTokens": null
+          },
+          "disagreements": [
+            "Recovery assumptions differ."
+          ]
+        },
+        "reason": null
+      }
+    ],
+    "nextCursor": 4
+  }
+}

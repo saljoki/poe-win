@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "data": {
+    "roomId": "00000000-0000-4000-8000-000000000001",
+    "projectId": null,
+    "title": "Compare two local designs",
+    "mode": "roundtable",
+    "participants": [
+      {
+        "agentId": "00000000-0000-4000-8000-00000000000a",
+        "role": "author"
+      },
+      {
+        "agentId": "00000000-0000-4000-8000-00000000000b",
+        "role": "critic"
+      }
+    ],
+    "limits": {
+      "maxRounds": 3,
+      "maxTurns": 7,
+      "turnTimeoutSeconds": 720,
+      "roomTimeoutSeconds": 3600,
+      "contextBytes": 65536
+    },
+    "classification": "nonSensitive",
+    "state": "running",
+    "version": 4,
+    "policyVersion": "pilot-v1",
+    "visibility": "room",
+    "allowedProviderIds": [
+      "00000000-0000-4000-8000-00000000000c"
+    ]
+  }
+}

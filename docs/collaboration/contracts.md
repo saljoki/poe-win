@@ -1,0 +1,52 @@
+# Poe Rooms contract v1
+
+The C01 assembly defines the boundary between host, scheduler, store, runtime and provider. Each component references only `Poe.Contracts` and the .NET 10 platform. C11 owns host composition, CI and the main project's references. Run the contract examples with `dotnet run --project tests/Poe.Contracts.Tests -c Release`. The fixtures contain synthetic data and can be used independently of the example provider. [Epic #32](https://github.com/saljoki/poe-win/issues/32) · [Golden fixtures](../../tests/Poe.Contracts.Tests/Fixtures)
+
+## Serialization
+
+Use `Wire.Encode<T>` and `Wire.Decode<T>` at v1 JSON boundaries. The envelope has exactly two fields, `schemaVersion` (integer 1) and `data` (the concrete DTO). The constructor parameters of the sealed records define their JSON members in lower camel case. Nullable fields are explicit JSON nulls unless the constructor defines a default. Enums serialize as lower camel case strings. Unknown members, duplicate keys, unsupported versions, unknown statuses and integer enum values fail validation. Keep recorded v1 payloads as v1. A contract change needs a reviewed C01 change with migration or compatibility examples before integration.
+
+Use opaque, nonempty UUIDs for entity IDs and idempotency keys. Model IDs, policy versions, audit provenance codes and executor profile names come from trusted registration. `CreatedUtc`, deadlines and expiry timestamps require explicit UTC, with Z or +00:00. The wire frame limit is 1 MiB, including its envelope. A transport checks its length before allocating and while reading chunked bodies. Text limits count UTF-8 bytes. Use contract validation on incoming data and on service-constructed values before persistence or dispatch. Shape validation cannot establish identity, membership, entitlement or freshness.
+
+## Scheduling and visibility
+
+A private room belongs to its authenticated operator and may have a project. Exactly two distinct registered agents participate in v1. Their role names apply only within that room. The server snapshots the policy version and allowed providers when it creates the room. The pilot uses Roundtable and NonSensitive data. Additional modes and classifications have reserved enum values. A service must deny an unsupported choice explicitly. A disabled registration, missing policy or entitlement other than Permitted blocks dispatch. Administrative callers authenticate outside the contract. Provider diagnostics use stable codes and never carry raw client output, credentials or hidden reasoning.
+
+The pilot limits are three rounds, seven total turns, twelve minutes per turn, sixty minutes for the room and 65,536 UTF-8 bytes per serialized context object including JSON metadata. Count the optional synthesis against both the turn cap and deadline and use the final round number. The runtime observes the earliest applicable deadline and cancellation token. One host admits at most one running room. Scheduling is serial. Both initial assessments read the same pre-assessment snapshot. Peer-visible messages appear only after both initial assessments close. Each later turn sees only the room's broadcast messages and messages addressed to or from that agent. Operator-only events stay out of model context. A truncated snapshot carries a visible bounded notice. The engine enforces smaller per-room limits and temporal visibility independently of DTO validation.
+
+`TurnRequest` carries the claimed room/turn identities and requested capability subset. The caller supplies the cancellation token separately. `IProviderAdapter` discovers a registration, reports health, and invokes a turn. `ITurnLauncher` independently checks the registration, entitlement, actual process boundary, policy and effective capabilities. The pilot disables external tools, paid fallbacks and repository writes. A provider may suggest a message kind, recipients and reply target through `TurnResult.Reply`. The engine resolves those IDs within the room, assigns the sender and normalizes visibility. Preserve explicit unresolved disagreements in a synthesis even when agents reach no consensus. Session references are opaque, scoped to room, agent and execution profile, and excluded from the public event projection. If measured usage is unavailable, return null. If one count is known, leave the other null. Estimates must remain separately labelled by their consumer.
+
+## Storage and decisions
+
+Room version equals the latest committed per-room event sequence. Creation assigns version 1 and emits `roomCreated`. An atomic batch of N subsequent events advances the version by N, with no partial writes or gaps in the stored stream. A stored message's sequence matches its `messagePosted` event. Event and message instances are immutable. Only the store assigns sequence, timestamps and resulting versions. A store returns the room snapshot at the acknowledged version.
+
+Use a unique idempotency key for each logical create/append/operator command. Match a replay to its original caller, room, operation and payload and return the original acknowledgement before checking the now-stale proposed version. Reusing a key with different input yields Conflict. A new mutation with an old expected version yields StaleVersion. Use an exclusive write transaction for the read/compare/append sequence. Starting a room must also enforce the host-wide running-room limit atomically.
+
+Claim and complete are separate operations with the same composite key (roomId, turnId). Only `ClaimDisposition.Acquired` authorizes dispatch. InProgress, Completed and RecoveredUnknown prevent a second dispatch. Complete commits the outcome, visible message if any, and its terminal audit event together. Identical completion replay has no effect. At startup the exclusive host owner recovers abandoned claims as Unknown and pauses the affected rooms with a reason. Cancellation, limits, permission failures, deadlines and Unknown are explicit outcomes. Recovery never infers provider success or retries an ambiguous invocation.
+
+Use an artifact ID and lowercase SHA-256 of its bytes. Before executing a tool, the broker resolves actor and registration, validates the tool-specific arguments and classification, and checks deadlines, capability and policy. The v1 argument map holds named text values only. The broker computes the SHA-256 using ToolRequest.ComputeDigest() after validating and normalizing arguments. It hashes the compact UTF-8 v1 envelope in constructor member order, sorting argument names by ordinal comparison, including the room, agent, turn, tool, effect and idempotency key. The tool and decision fixtures form a known-answer pair. The approval record binds that digest, policy version, room version, decider and expiry. A replay or changed input cannot reuse an approval to produce a second effect. Keep decisions append-only. `actionDecided` exposes only the safe audit projection. The underlying record remains in the protected store.
+
+## Local HTTP v1
+
+The base path is `/api/v1/collaboration`. Every operation requires the local authenticated operator. C06 checks host/origin, authenticates the operator and requires anti-CSRF evidence for mutations before constructing a `Caller`. No mutation body accepts an actor, permission set, provider launch profile, sequence or timestamp. C11 mounts these endpoints explicitly with loopback defaults. The browser never invokes a provider directly.
+
+| Method and suffix | Request data or query | Success data |
+| --- | --- | --- |
+| GET /agents | afterId?, limit? | Inventory of AgentRegistration |
+| GET /rooms | afterId?, limit? | Inventory of Room |
+| POST /rooms | CreateRoom | Room |
+| GET /rooms/{id} | | Room |
+| GET /rooms/{id}/messages | after?, limit? | Page of Message |
+| GET /rooms/{id}/events | after?, limit? | Page of RoomEvent |
+| POST /rooms/{id}/messages | PostMessage | Updated Room |
+| POST /rooms/{id}/start, /pause, /cancel | RoomCommand | Updated Room |
+
+`POST /rooms` returns 201 for creation. Other successful operations return 200. Polling works without persistent connections. Inventory lists use ascending canonical UUID text with exclusive `afterId`. Use the last returned ID for the next page. The default limit is 50, with a maximum of 100. Sequence-based pages take an exclusive numeric `after` (default zero). Responses contain `items` and `nextCursor`, the last sequence examined, or the supplied cursor if no progress was made. It may advance on an empty page when visibility filters skip rows. Stop before the frame limit; an undelivered visible row stays eligible for the next page. The room header version is a high-water mark for a snapshot and a starting cursor for future updates. Replay history from zero to reconstruct earlier usage, synthesis, or disagreements, resuming by cursor across reconnects. Render all user/provider text as untrusted content.
+
+A targeted message must name participant IDs from this room. An empty recipient list broadcasts. Resolve any reply target and turn reference against the same room and visible history. Room events expose only `roomId, sequence, createdUtc, kind, message, state, turn, reason`. Turn summaries expose safe status, code, measured counts and disagreements. A terminal result's visible answer is in the linked message. Host/operator/provenance checks and durable transition rules belong to the concrete service, including refusal of mutations after termination.
+
+Errors return the same versioned envelope with `ApiError`. Use the mapping in `RoomApi.HttpStatus`, stable enum codes and bounded operator-safe detail. Caller-supplied text, exceptions, private paths and provider diagnostics are unsuitable for detail. A stale version or conflict returns 409. Refetch after a stale update and require a fresh operator decision before submitting a different command.
+
+## Integration checkpoints
+
+C02 implements `IRoomStore`, C03 implements `IRoomService`, C04 implements `IProviderAdapter`, and C05 owns the trusted launch and authorization boundary. C06 and C11 use the routes and public DTOs above. C07 owns tool execution after policy review. Sibling implementations and existing overnight state stay outside the Contracts assembly. Fixture-only consumers may substitute a synthetic provider. Native entitlement verification, Windows identity/process tests, host wiring, storage migrations and live rollout belong to their respective tracks. This v1 proposal comes from the Windows epic and introduces no copied Linux implementation.
