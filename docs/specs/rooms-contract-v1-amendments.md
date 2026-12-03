@@ -1,0 +1,130 @@
+# Spec: Rooms contract v1 amendments
+
+Status: ready for a builder. Owner: Ata. Architect: Claude. Builder: Codex (C01).
+Scope: `src/Poe.Contracts/**`, `tests/Poe.Contracts.Tests/**`, `docs/collaboration/contracts.md`.
+This closes the review of PR #45 at `0d03422`. Where it disagrees with contracts.md or the code, this spec wins.
+
+## 1. Serialisation and sizes
+
+1.1 Set `Wire.Options.Encoder` to `JavaScriptEncoder.UnsafeRelaxedJsonEscaping`. Every byte count and digest in the contract uses these options. contracts.md states that the assembly's output is the canonical form and lists which characters it escapes.
+
+1.2 Add a second known-answer pair for `ToolRequest.ComputeDigest`. Its argument values must contain: `é`, `ا`, `中`, `😀`, `<`, `>`, `&`, `'`, `+`, `"`, `\` and a newline. Keep the existing ASCII pair.
+
+1.3 Text caps, in UTF-8 bytes:
+
+| Field | Cap |
+| --- | --- |
+| `Message.Content`, `MessageWrite.Content`, `PostMessage.Content`, `TurnResult.Answer` | 16,384 |
+| Serialised `ContextSnapshot` | 65,536 (unchanged) |
+
+1.4 `RoomLimits`: `MaxTurns` is 2 to 7. `ContextBytes` is 32,768 to 65,536. Other bounds are unchanged.
+
+1.5 Truncation rule, normative text in contracts.md (the engine enforces it):
+- A snapshot carries whole messages only.
+- The brief is every message with a sequence below the room's first transition to Running. The brief is never dropped.
+- The first start is refused with `TooLarge` when the serialised brief exceeds `ContextBytes` minus 20,480.
+- Over budget, the engine drops the oldest messages that are not part of the brief, sets `Truncated` and supplies the notice.
+
+1.6 A `TurnRequest` with a null `Context`, and any other null where a value is required, fails with `ContractException(InvalidInput)`, never a framework exception.
+
+## 2. State machine
+
+2.1 Add `ErrorCode.InvalidState` and `ErrorCode.HostBusy`. Both map to HTTP 409. Meanings:
+
+| Code | Meaning |
+| --- | --- |
+| `StaleVersion` | `expectedVersion` is not the current room version |
+| `Conflict` | an idempotency key was reused with different input, or a turn was completed twice with different results |
+| `InvalidState` | the action is not allowed in the room's current state |
+| `HostBusy` | another room holds the host slot |
+
+2.2 Operator actions. Anything not listed is `InvalidState`.
+
+| State | start | pause | cancel | post message |
+| --- | --- | --- | --- | --- |
+| Draft | Running | no | Cancelled | yes |
+| Running | no | Paused | Cancelled | yes |
+| WaitingApproval | no | Paused | Cancelled | yes |
+| Paused | Running | no | Cancelled | yes |
+| Completed, Failed, Cancelled | no | no | no | no |
+
+- The first start is refused with `InvalidState` when the room has no message.
+- Start from Paused is allowed whatever the pause reason. It is the operator's acknowledgement. Nothing resumes a room automatically.
+- "Resume" in a client is `start` on a Paused room.
+
+2.3 System transitions:
+- Running to Paused, with the reason in 2.5.
+- Running to Completed, with the reason in 2.5.
+- Any non-terminal state to Failed, reason `internalError`, only for an invariant violation in the service or store. A provider failure pauses the room; it does not fail it.
+- WaitingApproval is reserved. v1 has no route that records an approval decision, so no v1 room reaches it. contracts.md says so.
+
+2.4 Host slot. Running and WaitingApproval hold the slot. Draft and Paused do not. Starting a room while another holds the slot returns `HostBusy`. The store enforces this in the same transaction as the state change.
+
+2.5 `StateChanged.Reason` and `RoomCreated.Reason` use this closed vocabulary. Publish it as constants in the assembly.
+
+| Reason | Resulting state |
+| --- | --- |
+| `created` | Draft |
+| `operatorStart` | Running |
+| `operatorPause` | Paused |
+| `operatorCancel` | Cancelled |
+| `usageLimited`, `authRequired`, `timedOut`, `denied`, `turnFailed`, `policyDenied`, `contextBudget`, `recoveredUnknown` | Paused |
+| `synthesisRecorded`, `turnPlanFinished`, `roomDeadline` | Completed |
+| `internalError` | Failed |
+
+2.6 Turns in flight.
+- Pause and cancel commit the state change at once and signal cancellation to the provider call.
+- `IRoomStore.ClaimAsync` keeps `expectedVersion`. The store refuses a claim with `InvalidState` unless the room is Running.
+- Remove `expectedVersion` from `IRoomStore.CompleteAsync`. The claim is the guard.
+- `CompleteAsync` is accepted in every room state, so a claim never dangles. If the room is not Running when the completion commits, the store discards the message, records the turn as `Cancelled`, keeps any reported usage and returns the room.
+- An identical second completion is a no-op. A different second completion is `Conflict`.
+- Startup recovery settles each abandoned claim as `Unknown`. It pauses the room with `recoveredUnknown` only if the room is Running or WaitingApproval. A terminal room stays terminal.
+
+2.7 Resuming.
+- When a Paused room is started, the engine dispatches the interrupted slot again (same agent, round and purpose) as a new turn with a new `TurnId`. The stopped attempt stays in the history with its status.
+- `MaxTurns` counts slots settled with `Success`. A repeated attempt does not use an extra slot. Each repeat needs an operator start and is bounded by the room deadline.
+
+2.8 Deadlines.
+- `RoomTimeoutSeconds` counts accumulated time in Running, derived from the `StateChanged` timestamps. Paused time does not count.
+- A turn's deadline is the earlier of its own timeout and the remaining room time.
+- When the room time runs out, the in-flight turn is settled `TimedOut` and the room becomes Completed with `roomDeadline`.
+
+## 3. Session references
+
+Remove `TurnResult.SessionRef` and its fixture member. v1 starts a fresh provider process for every turn. Keep `Capability.NativeSessionResume` as a reserved value and say in contracts.md that v1 never grants it. Adding session resume later is a version 2 change.
+
+## 4. Sender identity
+
+4.1 Add `enum SenderKind { Agent, Operator, System }` and a `SenderKind` member on `Message` and `MessageWrite`.
+
+4.2 Rules:
+- Agent: `SenderId` is the `AgentId` of a participant in the room. The service checks membership.
+- Operator: `SenderId` is the authenticated caller's `ActorId`. `PostMessage` is unchanged; the server assigns the kind and the id.
+- System: `SenderId` is the constant `Message.SystemSenderId`, value `7a1e4d2c-0b9f-4c6e-9d3a-5e8f1b2c3d4e`.
+- `MessageKind.System` if and only if `SenderKind.System`. `MessageKind.Synthesis` requires `SenderKind.Agent`.
+
+## 5. Smaller changes
+
+5.1 Add `CreatedUtc` to `Room`, assigned by the store. Inventory paging stays ordered by UUID text; clients sort what they have loaded.
+
+5.2 Replace the sentence saying a room belongs to its operator with: v1 has one operator per host, and every authenticated operator caller may read and act on every room.
+
+5.3 `TokenUsage.InputTokens` is the total input for the turn, including cached input. Adapters normalise provider-specific fields to that meaning. Unknown stays null.
+
+## 6. Tests to add
+
+One named check each, at minimum:
+- Urdu, CJK and `<'+"` content of 16,384 bytes fits a context; 16,385 bytes is `TooLarge` on every capped field.
+- The non-ASCII known-answer digest.
+- `MaxTurns` 1 and `ContextBytes` 32,767 are refused.
+- Null `Context` gives `InvalidInput`.
+- `InvalidState` and `HostBusy` round-trip in `ApiError` and map to 409.
+- Every reason constant is a valid `Check.Code`, and an event round-trips with each.
+- `SenderKind` rules: System kind with an Agent sender, Synthesis with an Operator sender, and a System sender with the wrong id are all refused.
+- A fixture containing `sessionRef` is refused as an unknown member.
+- `Room` without `createdUtc` is refused.
+Update every golden fixture that changes shape. Keep the existing 43 checks or replace them with stricter ones; do not drop coverage.
+
+## 7. Out of scope
+
+Store, engine, adapter, runtime and UI code. Approval routes. Debate and LeadSpecialists modes. Other tracks rebase after this merges.
