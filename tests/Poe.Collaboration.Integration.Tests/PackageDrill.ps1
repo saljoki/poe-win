@@ -65,6 +65,10 @@ try {
     # An ordinary Windows principal must also be refused by the actual packaged C06 routes.
     $password = ConvertTo-SecureString ('aA7!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
     $fixtureUser = New-LocalUser -Name ('rooms' + [guid]::NewGuid().ToString('N').Substring(0, 10)) -Password $password
+    $diagnostic = Join-Path $root 'rooms-probe-status.txt'
+    [IO.File]::WriteAllText($diagnostic, 'pending')
+    & icacls $diagnostic /grant:r ("*{0}:W" -f $fixtureUser.SID.Value)
+    if ($LASTEXITCODE) { throw 'Could not grant fixture status-file write access.' }
     $childScript = {
         $ErrorActionPreference = 'Stop'
         if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $env:POE_FIXTURE_SID) { exit 10 }
@@ -77,7 +81,10 @@ try {
         try { $reachable.Connect('127.0.0.1', [int]$env:POE_FIXTURE_PORT) } finally { $reachable.Dispose() }
         $code = & "$env:SystemRoot\System32\curl.exe" -ks --noproxy '*' --max-time 10 --no-ssl-auto-client-cert -o NUL -w '%{http_code}' $url
         $curlExit = $LASTEXITCODE
-        Write-Host "Anonymous HTTPS result: curl=$curlExit HTTP=$code"
+        [string]$statusText = "$code".Trim()
+        if ($statusText -notmatch '^[0-9]{3}$') { $statusText = 'invalid' }
+        [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, "curl=$curlExit HTTP=$statusText")
+        $code = $statusText
         # Schannel can complete TLS 1.3 before Kestrel rejects the missing certificate.
         # curl then reports an empty reply (52) or a send/receive error with no HTTP response.
         if (($code -eq '000' -and $curlExit -in 35, 52, 55, 56, 98) -or ($curlExit -eq 0 -and $code -in '401','403')) { exit 0 }
@@ -94,6 +101,7 @@ try {
     $start.Environment['SystemRoot'] = $env:SystemRoot
     $start.Environment['WINDIR'] = $env:SystemRoot
     $start.Environment['SystemDrive'] = $env:SystemDrive
+    $start.Environment['POE_FIXTURE_STATUS'] = $diagnostic
     $start.Environment['POE_FIXTURE_PORT'] = [string]$port
     $start.Environment['POE_FIXTURE_ROOT'] = $rooms
     $start.Environment['POE_FIXTURE_SID'] = $fixtureUser.SID.Value
@@ -105,7 +113,10 @@ try {
     $child = [Diagnostics.Process]::Start($start)
     try {
         if (!$child.WaitForExit(30000)) { $child.Kill($true); throw 'Ordinary user probe timed out.' }
-        if ($child.ExitCode) { throw "Ordinary user probe failed ($($child.ExitCode))." }
+        $result = [IO.File]::ReadAllText($diagnostic)
+        if ($result -cnotmatch '^curl=[0-9]{1,3} HTTP=(?:[0-9]{3}|invalid)$') { $result = 'no valid transport status' }
+        Write-Host "Anonymous HTTPS result: $result"
+        if ($child.ExitCode) { throw "Ordinary user probe failed ($($child.ExitCode)): $result" }
     } finally { $child.Dispose() }
     $stillAvailable = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/agents").GetAwaiter().GetResult() | ConvertFrom-Json
     if ($stillAvailable.data.items.Count -ne 2) { throw 'Trusted operator lost access during the ordinary-user probe.' }
