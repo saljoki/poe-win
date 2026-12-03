@@ -28,8 +28,17 @@ jobs:
       - name: Run disposable Windows boundary checks
         if: runner.os == 'Windows'
         run: dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests --no-build -c Release -- --disposable-windows
+  windows-package:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
       - name: Verify the installed single-file payload
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           dotnet publish src/PoeWin -c Release -r win-x64 -o out

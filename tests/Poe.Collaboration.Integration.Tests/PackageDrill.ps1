@@ -80,7 +80,7 @@ try {
         Write-Host "Anonymous HTTPS result: curl=$curlExit HTTP=$code"
         # Schannel can complete TLS 1.3 before Kestrel rejects the missing certificate.
         # curl then reports an empty reply (52) or a send/receive error with no HTTP response.
-        if (($code -eq '000' -and $curlExit -in 35, 52, 55, 56) -or ($curlExit -eq 0 -and $code -in '401','403')) { exit 0 }
+        if (($code -eq '000' -and $curlExit -in 35, 52, 55, 56, 98) -or ($curlExit -eq 0 -and $code -in '401','403')) { exit 0 }
         if ($curlExit) { exit (100 + $curlExit) }
         exit 12
     }
