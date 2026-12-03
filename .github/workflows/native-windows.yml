@@ -1,84 +1,55 @@
-name: Windows native pilot
+name: Ubuntu 24.04 native Rooms fixtures
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
-      drill:
-        description: Offline fixture scope
-        type: choice
-        options: [All, Pilot, Overnight, WhatsApp, Live]
-        default: All
-      runner:
-        description: Disposable Windows test runner
-        type: choice
-        options:
-          - windows-2025
-          - poe-win11-disposable
-        default: windows-2025
+      revision:
+        description: Exact SHA currently on the C10 branch
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
-  portable:
-    runs-on: ubuntu-latest
+  native:
+    if: github.ref == 'refs/heads/checks/poe2-c10-quick'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      EXPECTED: ${{ inputs.revision }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: feature/poe2-c10
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - run: dotnet run --project tests/PoeWin.Tests -c Release
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: node --test tests/whatsapp.test.mjs
-      - shell: pwsh
+      - name: Verify source and prepare offline fixture binaries
         run: |
-          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
-            $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { throw ($errors -join [Environment]::NewLine) }
-          }
-          ./tests/TaskOwnership.ps1
-          ./tests/AcceptancePlan.ps1
-          ./tests/OvernightEnrollment.ps1
-  fixture:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
-    needs: portable
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - name: Verify ledger and state recovery
-        run: dotnet run --project tests/PoeWin.Tests -c Release
-      - name: Publish Windows x64 supervisor
-        run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
-      - name: Publish self-contained Windows x64 fixture stubs
-        run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
-      - name: Run offline Task Scheduler and account drills
-        env:
-          DRILL: ${{ inputs.drill || 'All' }}
-        shell: powershell
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$EXPECTED" ]]
+          dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
+          dotnet --version
+          findmnt -no FSTYPE /sys/fs/cgroup
+          . /etc/os-release
+          echo "$PRETTY_NAME $(uname -r)"
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y bubblewrap apparmor
+          dotnet publish src/Poe.Runtime.Linux -c Release --self-contained -r linux-x64 -p:PublishSingleFile=true -o /tmp/poe-linux-worker
+          dotnet publish tests/Poe.Runtime.Linux.Tests -c Release --self-contained -r linux-x64 -o /tmp/poe-linux-tests
+      - name: Install twice and run the Ubuntu fixtures
         run: |
-          . ./tests/SchedulerEvidence.ps1
-          $since=Get-Date
-          $events=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
-          $wasEnabled=$events.IsEnabled
-          try {
-            if (-not $wasEnabled) { $events.IsEnabled=$true; $events.SaveChanges() }
-            . ./tests/NativeDrillPlan.ps1
-            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
-              Write-Host "Running $($stage.Name)"
-              $arguments=$stage.Arguments
-              try { & (Join-Path ./tests $stage.Script) @arguments }
-              catch { Write-PoeSchedulerEvidence $since; throw }
-            }
-          } finally {
-            try { if (-not $wasEnabled) { $events.IsEnabled=$false; $events.SaveChanges() } }
-            finally { $events.Dispose() }
-          }
+          set -euo pipefail
+          sudo install/linux/install.sh /tmp/poe-linux-worker/Poe.Runtime.Linux
+          sudo install/linux/install.sh /tmp/poe-linux-worker/Poe.Runtime.Linux
+          sudo install -d -m 0700 /var/lib/poe-rooms-linux-drill
+          sudo touch /var/lib/poe-rooms-linux-drill/disposable-only
+          echo "synthetic credential" | sudo tee /var/lib/poe-rooms-linux-drill/credential.canary >/dev/null
+          echo "public fixture" | sudo tee /srv/poe-rooms-linux-public.canary >/dev/null
+          sudo chmod 0600 /var/lib/poe-rooms-linux-drill/credential.canary
+          sudo chmod 0644 /srv/poe-rooms-linux-public.canary
+          /tmp/poe-linux-tests/Poe.Runtime.Linux.Tests
+          if ! sudo /tmp/poe-linux-tests/Poe.Runtime.Linux.Tests --native; then
+            sudo /tmp/poe-linux-tests/Poe.Runtime.Linux.Tests --diagnose-unit || true
+            sudo journalctl --no-pager -u 'poe-rooms-turn-*' -n 40
+            exit 1
+          fi
