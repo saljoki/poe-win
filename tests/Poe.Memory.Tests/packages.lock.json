@@ -47,6 +47,12 @@
           "SQLitePCLRaw.core": "2.1.13"
         }
       },
+      "poe.collaboration.engine": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )"
+        }
+      },
       "poe.contracts": {
         "type": "Project"
       },
@@ -54,6 +60,12 @@
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Poe.Contracts": "[1.0.0, )"
+        }
+      },
+      "poe.providers": {
+        "type": "Project",
+        "dependencies": {
           "Poe.Contracts": "[1.0.0, )"
         }
       }

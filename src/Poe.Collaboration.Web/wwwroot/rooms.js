@@ -90,6 +90,10 @@ function renderRoom(view) {
   view.feedStamp=feedStamp;
   const name = id => room.participants.find(p=>p.agentId===id)?.role ?? 'Unknown participant';
   function sender(message) {
+    if (message.provenance==='engine.quoted-dissent') {
+      if (message.senderKind==='agent') return 'Engine-assembled quotation from '+name(message.senderId);
+      if (message.senderKind==='system') return 'Engine-assembled quotation (participant unrecorded)';
+    }
     if (message.senderKind==='operator') return 'Operator';
     if (message.senderKind==='agent') return name(message.senderId);
     if (message.senderKind==='system' && message.senderId==='7a1e4d2c-0b9f-4c6e-9d3a-5e8f1b2c3d4e') return 'System';

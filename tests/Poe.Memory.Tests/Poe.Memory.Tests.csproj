@@ -9,5 +9,9 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Poe.Memory/Poe.Memory.csproj" />
+    <ProjectReference Include="../../src/Poe.Collaboration.Engine/Poe.Collaboration.Engine.csproj" />
+    <ProjectReference Include="../../src/Poe.Providers/Poe.Providers.csproj" />
+    <Compile Include="../Poe.Collaboration.Engine.Tests/EngineFixture.cs" Link="EngineFixture.cs" />
+    <Compile Include="../Poe.Collaboration.Engine.Tests/MemoryStore.cs" Link="MemoryStore.cs" />
   </ItemGroup>
 </Project>

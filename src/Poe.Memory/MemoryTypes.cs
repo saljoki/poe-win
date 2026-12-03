@@ -26,7 +26,7 @@ public sealed record Candidate(Guid Note,NoteKind Kind,Guid Source,long SourceVe
     }
 }
 public sealed record Snippet(Guid Note,long Version,NoteKind Kind,string Text,Guid Source,Guid SourceRoom,
-    long SourceVersion,Guid SourceAuthor,Guid PromotedBy,ArtifactRef? Artifact,string Trust="untrusted");
+    long SourceVersion,Guid SourceAuthor,Guid PromotedBy,ArtifactRef? Artifact,string Trust="untrusted",string? SourceProvenance=null);
 public sealed record Packet(IReadOnlyList<Snippet> Items,bool Truncated) : IContract
 {
     public void Validate()

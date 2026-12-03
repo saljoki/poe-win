@@ -39,9 +39,9 @@ export function fakeRoomService(origin) {
       policyVersion:'fixture-v1',visibility:'room',allowedProviderIds:agents.map(a=>a.providerId)},messages:[],events:[]};
     rooms.set(id,record);event(record,'roomCreated',{state:'draft',reason:'created'});return record;
   }
-  function message(record,senderId,kind,content,recipientIds=[],replyTo=null) {
+  function message(record,senderId,kind,content,recipientIds=[],replyTo=null,provenance=senderId===operator?'operator':'fixture') {
     const row={messageId:randomUUID(),roomId:record.room.roomId,sequence:record.room.version+1,senderKind:senderId===operator?'operator':senderId===system?'system':'agent',senderId,recipientIds,kind,replyTo,
-      turnId:null,createdUtc:new Date().toISOString(),content,artifacts:[],provenance:senderId===operator?'operator':'fixture',
+      turnId:null,createdUtc:new Date().toISOString(),content,artifacts:[],provenance,
       visibility:recipientIds.length?'recipients':'room'};
     event(record,'messagePosted',{message:row});record.messages.push(row);
   }
@@ -56,6 +56,11 @@ export function fakeRoomService(origin) {
   const done=room('12000000-0000-4000-8000-000000000002','Release checklist','roundtable',people,limits);
   message(done,system,'system','The operator opened a release discussion.');
   done.room.state='running';event(done,'stateChanged',{state:'running',reason:'operatorStart'});
+  // The same words appear in a C03 provider message and in its engine-written Review row.
+  const quote='Unresolved positions from this participant:\nCheck <img src=x onerror=alert(1)> before release.';
+  message(done,ids[0],'review',quote,[],null,'provider');
+  message(done,ids[0],'review',quote,[],null,'engine.quoted-dissent');
+  message(done,system,'system','Earlier quoted positions.',[],null,'engine.quoted-dissent');
   message(done,ids[1],'synthesis','Keep the release checklist short and assign an owner to each check.');
   done.room.state='completed';event(done,'stateChanged',{state:'completed',reason:'synthesisRecorded'});
 

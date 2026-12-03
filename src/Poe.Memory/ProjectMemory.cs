@@ -45,18 +45,24 @@ public sealed class ProjectMemory : IDisposable
                     CREATE TABLE heads(id TEXT PRIMARY KEY, project TEXT NOT NULL, room TEXT NOT NULL, revision INTEGER NOT NULL, fingerprint TEXT NOT NULL);
                     CREATE TABLE notes(entry INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL, project TEXT, version INTEGER, kind INTEGER NOT NULL, body TEXT,
                         source TEXT, origin TEXT, revision INTEGER, clearance INTEGER, audience TEXT, provider TEXT, shared INTEGER,
-                        valid INTEGER, retain INTEGER, artifactId TEXT, artifactHash TEXT, sourceAuthor TEXT, promotedBy TEXT, promotion INTEGER);
+                        valid INTEGER, retain INTEGER, artifactId TEXT, artifactHash TEXT, sourceAuthor TEXT, promotedBy TEXT, promotion INTEGER, sourceProvenance TEXT);
                     CREATE VIRTUAL TABLE words USING fts5(body);
                     CREATE TRIGGER add_words AFTER INSERT ON notes BEGIN INSERT INTO words(rowid,body) VALUES(new.entry,new.body); END;
                     CREATE TRIGGER remove_words AFTER DELETE ON notes BEGIN DELETE FROM words WHERE rowid=old.entry; END;
                     CREATE TRIGGER change_words AFTER UPDATE OF body ON notes BEGIN UPDATE words SET body=new.body WHERE rowid=new.entry; END;
                     CREATE TABLE retired(id TEXT PRIMARY KEY);
                     PRAGMA application_id={ApplicationId};
-                    PRAGMA user_version=1;
+                    PRAGMA user_version=2;
                     """;
                 cmd.ExecuteNonQuery();
             }
-            else if (version!=1 || owner!=ApplicationId) throw new InvalidOperationException("Unsupported project memory schema");
+            else if (version==1 && owner==ApplicationId)
+            {
+                // V1 kept only a sender UUID. The origin of an existing excerpt cannot be inferred.
+                cmd.CommandText="ALTER TABLE notes ADD COLUMN sourceProvenance TEXT; PRAGMA user_version=2;";
+                cmd.ExecuteNonQuery();
+            }
+            else if (version!=2 || owner!=ApplicationId) throw new InvalidOperationException("Unsupported project memory schema");
             tx.Commit();
         }
         catch { db.Dispose(); throw; }
@@ -137,6 +143,16 @@ public sealed class ProjectMemory : IDisposable
         @"\b(?:(?:gh[pousr]_|github_pat_|sk-|xai-)[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35})|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|\b(?:access_token|refresh_token|id_token)[""]?\s*[:=]",
         RegexOptions.CultureInvariant|RegexOptions.IgnoreCase|RegexOptions.NonBacktracking);
 
+    // Keep only host-defined origins. Message content and arbitrary provenance strings are never labels.
+    static string? Origin(Message m) => (m.SenderKind,m.Provenance) switch
+    {
+        (SenderKind.Agent or SenderKind.System,"engine.quoted-dissent") => "engine.quoted-dissent",
+        (SenderKind.Agent,"provider") => "provider",
+        (SenderKind.Operator,"operator") => "operator",
+        (SenderKind.System,"system") => "system",
+        _ => null
+    };
+
     public void Promote(Guid handle,Guid token,Candidate p)
     {
         if (!approvals.TryGetValue(token,out var grant) || grant.Operator!=handle || grant.Digest!=Digest(p) ||
@@ -148,16 +164,16 @@ public sealed class ProjectMemory : IDisposable
         if (audience!=null && m.SenderKind==SenderKind.Agent) audience=audience.Append(m.SenderId);
         using var cmd=Command("""
             INSERT INTO notes(id,project,version,kind,body,source,origin,revision,clearance,audience,provider,shared,
-                valid,retain,artifactId,artifactHash,sourceAuthor,promotedBy,promotion)
+                valid,retain,artifactId,artifactHash,sourceAuthor,promotedBy,promotion,sourceProvenance)
             SELECT $id,$project,1,$kind,$body,$source,$room,$rev,$level,$audience,$provider,$shared,$valid,$retain,$artifact,$hash,
-                $author,$actor,(SELECT coalesce(max(promotion),0)+1 FROM notes)
+                $author,$actor,(SELECT coalesce(max(promotion),0)+1 FROM notes),$provenance
             WHERE NOT EXISTS (SELECT 1 FROM retired WHERE id=$id)
               AND ($expected=0 OR EXISTS (SELECT 1 FROM notes WHERE id=$id AND project=$project AND version=$expected))
             ON CONFLICT(id) DO UPDATE SET version=notes.version+1,kind=excluded.kind,body=excluded.body,
                 source=excluded.source,revision=excluded.revision,clearance=excluded.clearance,audience=excluded.audience,
                 provider=excluded.provider,shared=excluded.shared,valid=excluded.valid,retain=excluded.retain,
                 artifactId=excluded.artifactId,artifactHash=excluded.artifactHash,sourceAuthor=excluded.sourceAuthor,
-                promotedBy=excluded.promotedBy,promotion=excluded.promotion
+                promotedBy=excluded.promotedBy,promotion=excluded.promotion,sourceProvenance=excluded.sourceProvenance
             WHERE notes.version=$expected AND notes.project=excluded.project AND notes.origin=excluded.origin
               AND notes.retain>$today AND notes.clearance<=$operatorClearance
               AND (notes.kind!=$decision OR (excluded.kind=$decision AND notes.sourceAuthor=excluded.sourceAuthor))
@@ -166,7 +182,7 @@ public sealed class ProjectMemory : IDisposable
             ("$audience",audience==null?null:JsonSerializer.Serialize(audience.Distinct())),("$provider",p.Provider.ToString()),
             ("$shared",p.ProjectWide),("$valid",p.ValidUntil.DayNumber),("$retain",p.RetainUntil.DayNumber),
             ("$artifact",p.Artifact?.ArtifactId.ToString()),("$hash",p.Artifact?.Sha256),("$author",m.SenderId.ToString()),
-            ("$actor",actor.Actor.ToString()),("$expected",p.ExpectedVersion),("$today",Today),("$decision",(int)NoteKind.Decision),
+            ("$provenance",Origin(m)),("$actor",actor.Actor.ToString()),("$expected",p.ExpectedVersion),("$today",Today),("$decision",(int)NoteKind.Decision),
             ("$operatorClearance",(int)actor.Clearance));
         if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
         approvals.Remove(token);
@@ -180,7 +196,7 @@ public sealed class ProjectMemory : IDisposable
         var words=Regex.Matches(keywords,@"[\p{L}\p{N}]+").Select(m=>"\""+m.Value+"\"").ToArray();
         if (words.Length is <1 or >12) throw new ArgumentException("Invalid search");
         using var cmd=Command("""
-            SELECT n.id,n.version,n.kind,n.body,n.source,n.origin,n.revision,n.sourceAuthor,n.promotedBy,n.artifactId,n.artifactHash
+            SELECT n.id,n.version,n.kind,n.body,n.source,n.origin,n.revision,n.sourceAuthor,n.promotedBy,n.artifactId,n.artifactHash,n.sourceProvenance
             FROM words JOIN notes n ON n.entry=words.rowid JOIN heads h ON h.id=n.source AND h.revision=n.revision
             WHERE words MATCH $query AND n.project=$project AND n.provider=$provider AND n.clearance<=$level
               AND (n.shared OR n.origin=$room) AND (n.audience IS NULL OR EXISTS (SELECT 1 FROM json_each(n.audience) WHERE value=$agent))
@@ -196,7 +212,8 @@ public sealed class ProjectMemory : IDisposable
             if (items.Count==32) return Encode(true);
             items.Add(new(rows.GetGuid(0),rows.GetInt64(1),(NoteKind)rows.GetInt32(2),rows.GetString(3),rows.GetGuid(4),
                 rows.GetGuid(5),rows.GetInt64(6),rows.GetGuid(7),rows.GetGuid(8),
-                rows.IsDBNull(9)?null:new(rows.GetGuid(9),rows.GetString(10))));
+                rows.IsDBNull(9)?null:new(rows.GetGuid(9),rows.GetString(10)),
+                SourceProvenance:rows.IsDBNull(11)?null:rows.GetString(11)));
             if (Encode(false).Length>budget) { items.RemoveAt(items.Count-1); return Encode(true); }
         }
         return Encode(false);
@@ -211,7 +228,7 @@ public sealed class ProjectMemory : IDisposable
                 WHEN 2 THEN 'decision' WHEN 3 THEN 'artifact' END,'text',body,'source',source,'sourceRoom',origin,
                 'sourceVersion',revision,'provider',provider,'classification',clearance,'audience',json(audience),'projectWide',shared,
                 'validUntilUtcDay',valid,'retainUntilUtcDay',retain,'artifactId',artifactId,'artifactHash',artifactHash,'project',project,
-                'sourceAuthor',sourceAuthor,'promotedBy',promotedBy,
+                'sourceAuthor',sourceAuthor,'sourceProvenance',sourceProvenance,'promotedBy',promotedBy,
                 'stale',valid<=$now OR revision<>(SELECT h.revision FROM heads h WHERE h.id=notes.source))
             FROM notes WHERE project=$p AND retain>$now AND clearance<=$level ORDER BY id
             """,("$p",s.Project.ToString()),("$now",Today),("$level",(int)s.Clearance));
