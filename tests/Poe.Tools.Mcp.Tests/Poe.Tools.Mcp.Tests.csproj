@@ -6,4 +6,5 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+  <ItemGroup><ProjectReference Include="../../src/Poe.Tools.Mcp/Poe.Tools.Mcp.csproj" /></ItemGroup>
 </Project>
