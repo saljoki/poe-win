@@ -48,6 +48,7 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
         {
             var result = await dispatch(request, remaining, linked.Token);
             linked.Token.ThrowIfCancellationRequested();
+            if (clock.GetElapsedTime(started) >= remaining) return Stop(TurnStatus.TimedOut);
             result.Validate();
             return result;
         }

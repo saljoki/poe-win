@@ -4,6 +4,15 @@ using Poe.Runtime.Linux;
 
 internal static class Checks
 {
+    // Advance monotonic time independently of timer delivery, as when its callback is queued.
+    sealed class LateTimerClock : TimeProvider
+    {
+        internal long Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Ticks;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch + TimeSpan.FromTicks(Ticks);
+    }
+
     internal static readonly AgentRegistration Agent = new(Guid.Parse("3732aaad-1bac-414e-8b2c-fc703d271f64"),
         Guid.Parse("2f84b256-7006-4dbe-a312-b76058051f11"), "synthetic-v1", [Capability.StructuredResponse], "fixture.linux", true, Entitlement.Permitted);
     internal static TurnRequest Request(Guid room) => new(room, Guid.NewGuid(), Agent.AgentId, 1, TurnPurpose.InitialAssessment,
@@ -57,6 +66,16 @@ internal static class Checks
             var pending = interrupted.LaunchAsync(Agent, req, caller.Token);
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)); caller.Cancel();
             Check((await pending).Status == TurnStatus.Cancelled, "in-flight cancellation reaches the running dispatch");
+        }
+        foreach (var status in new[] { TurnStatus.Success, TurnStatus.Denied })
+        {
+            var clock = new LateTimerClock();
+            var late = new LinuxTurnLauncher(req.RoomId, Agent, (_, budget, _) => {
+                clock.Ticks += budget.Ticks;
+                return Task.FromResult(new TurnResult(status, status == TurnStatus.Success ? "late fixture" : null, null, null, []));
+            }, clock);
+            var expired = await late.LaunchAsync(Agent, req with { DeadlineUtc = clock.GetUtcNow().AddMinutes(1) }, default);
+            Check(expired.Status == TurnStatus.TimedOut && expired.Answer == null, "drop " + status + " arriving at the deadline before timer delivery");
         }
         var uncertain = new LinuxTurnLauncher(req.RoomId, Agent, (_, _, _) => throw new CleanupUnverifiedException(new IOException()), TimeProvider.System);
         Check((await uncertain.LaunchAsync(Agent, req, default)).Status == TurnStatus.Unknown, "unverified cleanup is an unknown outcome");
