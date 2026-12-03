@@ -5,6 +5,7 @@ using Poe.Contracts;
 using Poe.Memory;
 using static MemoryScenarios.MemoryFixture;
 
+await DissentAttribution.Run(Check);
 using var memory=new MemoryFixture();
 var owner=memory.Register(new("alpha","room-1","owner","",2,true));
 var otherOwner=memory.Register(new("beta","room-2","owner","",2,true));
@@ -253,7 +254,7 @@ try
 {
     foreach (var (name,version,application,hasTable) in new[]{
         ("foreign existing v0",0,0,true),("foreign existing v1",1,0,true),("empty reserved database",0,101,false),
-        ("unsupported C08 version",2,0x504d4531,true)})
+        ("unsupported C08 version",3,0x504d4531,true)})
     {
         var path=Path.Combine(foreignRoot.FullName,name+".db");
         using (var foreign=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=path,Pooling=false}.ToString()))
