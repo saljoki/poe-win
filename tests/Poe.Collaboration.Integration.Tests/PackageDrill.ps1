@@ -69,6 +69,8 @@ try {
     [IO.File]::WriteAllText($diagnostic, 'pending')
     & icacls $diagnostic /grant:r ("*{0}:W" -f $fixtureUser.SID.Value)
     if ($LASTEXITCODE) { throw 'Could not grant fixture status-file write access.' }
+    $publicCert = Join-Path $root 'rooms-public-server.cer'
+    $null = Export-Certificate -Cert $server -FilePath $publicCert
     $childScript = {
         $ErrorActionPreference = 'Stop'
         if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $env:POE_FIXTURE_SID) { exit 10 }
@@ -79,19 +81,42 @@ try {
         $url = 'https://127.0.0.1:' + $env:POE_FIXTURE_PORT + '/api/v1/collaboration/rooms'
         $reachable = [Net.Sockets.TcpClient]::new()
         try { $reachable.Connect('127.0.0.1', [int]$env:POE_FIXTURE_PORT) } finally { $reachable.Dispose() }
-        $code = & "$env:SystemRoot\System32\curl.exe" -ks --noproxy '*' --max-time 10 --no-ssl-auto-client-cert -o NUL -w '%{http_code}' $url
-        $curlExit = $LASTEXITCODE
-        [string]$statusText = "$code".Trim()
-        if ($statusText -notmatch '^[0-9]{3}$') { $statusText = 'invalid' }
-        [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, "curl=$curlExit HTTP=$statusText")
-        $code = $statusText
-        # Schannel can complete TLS 1.3 before Kestrel rejects the missing certificate.
-        # curl then reports an empty reply (52) or a send/receive error with no HTTP response.
-        if (($code -eq '000' -and $curlExit -in 35, 52, 55, 56, 98) -or ($curlExit -eq 0 -and $code -in '401','403')) { exit 0 }
-        if ($curlExit) { exit (100 + $curlExit) }
-        exit 12
+        $trust = [Security.Cryptography.X509Certificates.X509ChainPolicy]::new()
+        $trust.TrustMode = 'CustomRootTrust'
+        $trust.RevocationMode = 'NoCheck'
+        $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($env:POE_FIXTURE_SERVER)
+        $null = $trust.CustomTrustStore.Add($cert)
+        $handler = [Net.Http.SocketsHttpHandler]::new()
+        $handler.UseProxy = $false
+        $handler.AllowAutoRedirect = $false
+        $handler.SslOptions.CertificateChainPolicy = $trust
+        $handler.SslOptions.ClientCertificates = [Security.Cryptography.X509Certificates.X509CertificateCollection]::new()
+        $http = [Net.Http.HttpClient]::new($handler)
+        $http.Timeout = [TimeSpan]::FromSeconds(10)
+        try {
+            $response = $http.GetAsync($url).GetAwaiter().GetResult()
+            $status = [int]$response.StatusCode
+            [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, "HTTP $status")
+            if ($status -in 401,403) { exit 0 }
+            exit 12
+        } catch {
+            $errorObject = $_.Exception
+            while ($errorObject -isnot [Net.Http.HttpRequestException] -and $errorObject.InnerException) {
+                $errorObject = $errorObject.InnerException
+            }
+            if ($errorObject -isnot [Net.Http.HttpRequestException]) { exit 13 }
+            $kind = $errorObject.HttpRequestError.ToString()
+            $cause = $errorObject
+            while ($cause.InnerException) { $cause = $cause.InnerException }
+            $causeCode = if ($cause -is [Net.Sockets.SocketException]) { $cause.SocketErrorCode.ToString() } else { $cause.GetType().Name }
+            [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, "$kind $causeCode")
+            # A completed TCP connection to this live mTLS server may close during TLS or before its first HTTP response.
+            if ($kind -in 'SecureConnectionError','ResponseEnded' -or
+                ($kind -eq 'ConnectionError' -and $causeCode -in 'ConnectionReset','ConnectionAborted')) { exit 0 }
+            exit 14
+        } finally { $http.Dispose(); $cert.Dispose() }
     }
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'))
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     $start.UseShellExecute = $false
     $start.WorkingDirectory = [Environment]::SystemDirectory
     $start.UserName = $fixtureUser.Name
@@ -101,6 +126,8 @@ try {
     $start.Environment['SystemRoot'] = $env:SystemRoot
     $start.Environment['WINDIR'] = $env:SystemRoot
     $start.Environment['SystemDrive'] = $env:SystemDrive
+    $start.Environment['POWERSHELL_TELEMETRY_OPTOUT'] = '1'
+    $start.Environment['POE_FIXTURE_SERVER'] = $publicCert
     $start.Environment['POE_FIXTURE_STATUS'] = $diagnostic
     $start.Environment['POE_FIXTURE_PORT'] = [string]$port
     $start.Environment['POE_FIXTURE_ROOT'] = $rooms
@@ -114,7 +141,7 @@ try {
     try {
         if (!$child.WaitForExit(30000)) { $child.Kill($true); throw 'Ordinary user probe timed out.' }
         $result = [IO.File]::ReadAllText($diagnostic)
-        if ($result -cnotmatch '^curl=[0-9]{1,3} HTTP=(?:[0-9]{3}|invalid)$') { $result = 'no valid transport status' }
+        if ($result -cnotmatch '^(?:HTTP [0-9]{3}|[A-Za-z]{1,40} [A-Za-z]{1,50})$') { $result = 'no valid transport status' }
         Write-Host "Anonymous HTTPS result: $result"
         if ($child.ExitCode) { throw "Ordinary user probe failed ($($child.ExitCode)): $result" }
     } finally { $child.Dispose() }
