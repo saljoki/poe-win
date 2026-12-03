@@ -29,7 +29,7 @@ internal static partial class SeatJob
     static TurnResult Refuse(string code="runtime.attestation_failed")=>WindowsTurnLauncher.Stop(TurnStatus.Denied,code);
     static TurnResult Unknown()=>WindowsTurnLauncher.Stop(TurnStatus.Unknown,"runtime.cleanup_unverified");
     static TurnResult Cancelled()=>WindowsTurnLauncher.Stop(TurnStatus.Cancelled,"runtime.cancelled");
-    static bool BoundaryFailure(Exception e)=>e is Win32Exception or IOException or UnauthorizedAccessException or
+    static bool BoundaryFailure(Exception e)=>e is Win32Exception or IOException or InvalidDataException or UnauthorizedAccessException or
         System.Security.SecurityException or ArgumentException or InvalidOperationException or NotSupportedException;
 
     internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null)
