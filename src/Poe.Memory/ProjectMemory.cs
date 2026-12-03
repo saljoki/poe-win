@@ -134,7 +134,7 @@ public sealed class ProjectMemory : IDisposable
     }
     static string Digest(Candidate p) => Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(p)));
     static bool CredentialLike(string text) => Regex.IsMatch(text,
-        @"(?:gh[pousr]_|github_pat_|sk-|xai-)[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|(?:access_token|refresh_token|id_token)[""]?\s*[:=]",
+        @"\b(?:(?:gh[pousr]_|github_pat_|sk-|xai-)[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35})|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|\b(?:access_token|refresh_token|id_token)[""]?\s*[:=]",
         RegexOptions.CultureInvariant|RegexOptions.IgnoreCase|RegexOptions.NonBacktracking);
 
     public void Promote(Guid handle,Guid token,Candidate p)
