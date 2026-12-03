@@ -118,6 +118,7 @@ try {
             # A completed TCP connection to this live mTLS server may close during TLS or before its first HTTP response.
             if ($kind -in 'SecureConnectionError','ResponseEnded' -or
                 ($kind -eq 'ConnectionError' -and $causeCode -in 'ConnectionReset','ConnectionAborted') -or
+                ($detail -ceq 'Unknown ConnectionAborted 00002745 HttpRequestException/IOException/SocketException') -or
                 ($cause -is [ComponentModel.Win32Exception] -and $native -in '8009030C','8009030E','80090326' -and 'AuthenticationException' -in $types)) { exit 0 }
             exit 14
         } finally { $http.Dispose(); $cert.Dispose() }
