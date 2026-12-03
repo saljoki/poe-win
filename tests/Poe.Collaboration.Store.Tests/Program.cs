@@ -189,6 +189,9 @@ internal static class Program
     static void VerifyDecisionLifecycle(SqliteRoomStore db, string path)
     {
         var room = FreshRunning(db);
+        var previousTurn = Request(room);
+        room = db.ClaimAsync(previousTurn, room.Version, None).Result.Room;
+        room = db.CompleteAsync(room.RoomId, previousTurn.TurnId, Success("first"), Answer(previousTurn,"first"), None).Result;
         var turn = Request(room);
         room = db.ClaimAsync(turn, room.Version, None).Result.Room;
         var actor = new Caller(Author.AgentId);
@@ -197,11 +200,24 @@ internal static class Program
             tool.ComputeDigest(),room.PolicyVersion,room.Version,Operator.ActorId,DateTimeOffset.UtcNow.AddHours(1),state);
         foreach (var state in new[]{ PolicyDecision.Denied, PolicyDecision.Permitted })
         {
+            var directTool = Tool();
+            var direct = Decision(directTool,state);
+            room = db.RecordDecisionAsync(direct,None).Result;
+            var opposite = state == PolicyDecision.Denied ? PolicyDecision.Permitted : PolicyDecision.Denied;
+            Refuses(() => db.RecordDecisionAsync(Decision(directTool,opposite),None), ErrorCode.Conflict,
+                $"an initial {state} decision cannot change to {opposite}");
+            Check(db.FindDecisionAsync(room.RoomId,directTool.IdempotencyKey,None).Result == direct &&
+                db.GetAsync(room.RoomId,None).Result.Version == room.Version, "refusing a changed terminal decision preserves its receipt and version");
+
             var tool=Tool(); var wait=Decision(tool,PolicyDecision.WaitingApproval);
             var waited=room=db.RecordDecisionAsync(wait,None).Result;
             Refuses(()=>db.ClaimApprovedActionAsync(actor,tool,None),ErrorCode.Denied,"pending approval refuses an effect");
             var final=Decision(tool,state);
             Refuses(()=>db.RecordDecisionAsync(final with { RequestSha256=new string('0',64) },None),ErrorCode.Conflict,"resolution cannot transfer to different request bytes");
+            Refuses(() => db.RecordDecisionAsync(final with { TurnId=previousTurn.TurnId },None), ErrorCode.Conflict,
+                "resolution cannot transfer to another recorded turn in the same room");
+            Refuses(() => db.RecordDecisionAsync(final with { DecisionId=wait.DecisionId },None), ErrorCode.Conflict,
+                "resolution cannot reuse the waiting decision ID");
             room=db.RecordDecisionAsync(final,None).Result;
             var reasons=Events(db,room).Items.Where(e=>e.Kind==EventKind.ActionDecided).TakeLast(2).Select(e=>e.Reason);
             Check(reasons.SequenceEqual(new[]{"waitingApproval",state==PolicyDecision.Denied?"denied":"permitted"}),"pending and final decisions publish immutable wire reasons");
