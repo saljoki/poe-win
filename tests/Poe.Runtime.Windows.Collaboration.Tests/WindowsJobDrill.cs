@@ -31,9 +31,11 @@ internal static class WindowsJobDrill
             {
                 string? line=await owner.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(40));
                 var parts=line?.Split(' ')??[];
-                if(parts.Length!=3 || parts[0]!="ready" || !int.TryParse(parts[1],CultureInfo.InvariantCulture,out var first) ||
-                    !int.TryParse(parts[2],CultureInfo.InvariantCulture,out var second) || first==second || first<=0 || second<=0)
+                if(parts.Length!=4 || parts[0]!="ready" || !int.TryParse(parts[1],CultureInfo.InvariantCulture,out var first) ||
+                    !int.TryParse(parts[2],CultureInfo.InvariantCulture,out var second) || first==second || first<=0 || second<=0 ||
+                    !int.TryParse(parts[3],CultureInfo.InvariantCulture,out var observed) || observed is <2 or >4)
                     throw new IOException("Fixed owner could not attest job resources and descendants: "+line);
+                Console.WriteLine($"PASS fixed workload used {observed} of {ProcessCount} job process slots when the child was observed");
                 using var parent=Process.GetProcessById(first);
                 using var child=Process.GetProcessById(second);
                 _=parent.SafeHandle; _=child.SafeHandle; // Pin both kernel objects across shutdown and PID reuse.
@@ -82,7 +84,7 @@ internal static class WindowsJobDrill
                     Check(IsProcessInJob(candidate.SafeHandle,job,out var inside) && inside,"verify nested job member");
                 }
                 catch(ArgumentException) {continue;}
-                Console.WriteLine($"ready {leader} {pid}");Console.Out.Flush();
+                Console.WriteLine($"ready {leader} {pid} {count}");Console.Out.Flush();
                 return Console.ReadLine()=="cancel"?0:2;
             }
             Thread.Sleep(30);

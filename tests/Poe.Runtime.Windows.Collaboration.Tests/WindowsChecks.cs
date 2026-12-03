@@ -95,11 +95,20 @@ internal static class WindowsChecks
                     else ExpectDenied(() => { using var file = File.OpenRead(path); }, "denied read of " + name);
                     ExpectDenied(() => { using var file = File.Open(path,FileMode.Open,FileAccess.Write); }, "denied write of " + name);
                     ExpectDenied(() => File.Delete(path), "denied delete of " + name);
-                    ExpectDenied(() => File.Move(path,Path.Combine(root.FullName,"renamed.fixture")), "denied rename of " + name);
+                    // File.Move probes existence first and reports a hidden file as missing.
+                    // Ask Windows to rename the known canary, then check the actual access decision.
+                    if (MoveFileExW(path,Path.Combine(root.FullName,"renamed.fixture"),0))
+                        throw new InvalidDataException("Unexpected rename of " + name);
+                    int renameError=Marshal.GetLastWin32Error();
+                    Program.Require(renameError==5,"denied rename of " + name + " (Win32 " + renameError + ")");
                 }
             });
         }
     }
+
+    [DllImport("kernel32.dll", ExactSpelling=true, CharSet=CharSet.Unicode, SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool MoveFileExW(string existing,string destination,uint flags);
 
     static void ExpectDenied(Action action, string label)
     {
