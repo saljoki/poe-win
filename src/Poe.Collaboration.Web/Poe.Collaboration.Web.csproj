@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
+    <EmbeddedResource Include="wwwroot/*" LogicalName="Rooms/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>
