@@ -8,7 +8,12 @@ const errors = {
   conflict: 'This request conflicts with an earlier action.', unavailable: 'The room service is unavailable.'
 };
 export class ApiError extends Error {
-  constructor(code) { super(errors[code] || 'The server returned an unexpected response.'); this.code = code; }
+  constructor(code, textEntry = false) {
+    super(code === 'denied' && textEntry
+      ? 'Room policy refused this request. If the text contains a key or token, remove it and try again.'
+      : errors[code] || 'The server returned an unexpected response.');
+    this.code = code;
+  }
 }
 export async function request(path, body, fetcher = fetch) {
   const options = { credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' } };
@@ -22,7 +27,7 @@ export async function request(path, body, fetcher = fetch) {
   let envelope;
   try { envelope = await response.json(); } catch { throw new ApiError('invalidResponse'); }
   if (envelope?.schemaVersion !== 1 || !envelope.data) throw new ApiError('invalidResponse');
-  if (!response.ok) throw new ApiError(envelope.data.code);
+  if (!response.ok) throw new ApiError(envelope.data.code, body !== undefined && (path === '/rooms' || path.endsWith('/messages')));
   return envelope.data;
 }
 export const validId = value => typeof value === 'string' && value!=='00000000-0000-0000-0000-000000000000' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);

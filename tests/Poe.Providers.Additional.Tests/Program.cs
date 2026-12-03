@@ -130,8 +130,9 @@ foreach(string marker in credentials)
     using var canaryHandler=new FakeTransport((_,_)=>Task.FromResult(Response(HttpStatusCode.OK,terminal)));
     Check((await Adapter(canaryHandler).InvokeAsync(sensitive,default)).DiagnosticCode=="turn.sensitive" && canaryHandler.Sends==0,
         marker[..4]+" input marker refused before send");
-    var redacted=await Decode(terminal.Replace("answer",marker));
+    var redacted=await Decode(terminal.Replace("answer",marker).Insert(1,"\"prompt_eval_count\":7,\"eval_count\":0,"));
     Check(redacted.DiagnosticCode=="reply.sensitive" && !Encoding.UTF8.GetString(Wire.Encode(redacted)).Contains(marker),marker[..4]+" output marker withheld");
+    Check(redacted.Usage==new TokenUsage(7,0),marker[..4]+" measured usage retained when output is withheld");
 }
 foreach (var (size,code) in new[]{(LocalProvider.MaxReplyBytes,(string?)null),(LocalProvider.MaxReplyBytes+1,"reply.too-large")})
 {

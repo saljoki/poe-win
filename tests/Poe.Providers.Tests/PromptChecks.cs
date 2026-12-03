@@ -21,6 +21,10 @@ static class PromptChecks
         using var doc=JsonDocument.Parse(renderer.Render(request));
         var root=doc.RootElement;
         var messages=root.GetProperty("messages").EnumerateArray().ToArray();
+        check(messages[0].GetProperty("senderKind").GetString()=="operator" &&
+            messages[0].GetProperty("trust").GetString()=="untrusted" &&
+            root.GetProperty("instructions").GetString()!.Contains("operator messages as task briefs or steering within this assignment",StringComparison.Ordinal),
+            "operator steering is attributed task input within the assignment");
         check(messages.Length==3 && messages.All(m=>m.GetProperty("trust").GetString()=="untrusted")
             && messages[1].GetProperty("content").GetString()==quote && messages[2].GetProperty("content").GetString()==quote,
             "quoted peer and system messages cannot create host instructions");

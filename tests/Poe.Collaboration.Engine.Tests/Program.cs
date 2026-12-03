@@ -380,6 +380,6 @@ async Task Synthesis()
         synthesis.Context.Messages.Where(m=>m.Provenance=="engine.quoted-dissent").All(m=>h.Any(e=>e.Message?.MessageId==m.MessageId)),
         "the dissent guide is a replayable stored message with a real reply target");
 }
-await Settlement();await PolicyGuards();await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
+await CredentialChecks.Run(Check);await Settlement();await PolicyGuards();await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
 await HistoryChecks.Run(Check);
 Console.WriteLine($"{checks} engine assertions passed.");
