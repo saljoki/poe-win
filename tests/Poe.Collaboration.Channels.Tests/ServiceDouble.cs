@@ -10,6 +10,7 @@ internal sealed class ServiceDouble : IRoomService
     internal readonly Dictionary<(Guid,long),Message> History=[];
     internal int Reads,Pages;
     internal Action? AfterPage;
+    internal TaskCompletionSource<Room>? PendingPost;
     internal bool FailGet,Conflict,FailAfterAppend;
     internal ServiceDouble()
     {
@@ -24,6 +25,7 @@ internal sealed class ServiceDouble : IRoomService
     {
         ct.ThrowIfCancellationRequested();input.Validate();
         if(Conflict || input.ExpectedVersion!=Rooms[room].Version)throw new ContractException(ErrorCode.StaleVersion);
+        if(PendingPost is {} pending)return pending.Task;
         Posts.Add((c,room,input));Rooms[room]=Rooms[room] with {Version=Rooms[room].Version+1};
         if(FailAfterAppend)throw new IOException("lost append response");
         return Task.FromResult(Rooms[room]);

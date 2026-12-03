@@ -20,6 +20,7 @@ public sealed class RoomChannel : IDisposable
     readonly Func<Destination,Caller,Message,bool>? approveExport;
     readonly TimeProvider clock;
     readonly SemaphoreSlim gate=new(1);
+    Task? inFlight;
     ReceiptBook? receipts;
     Guid? selected;
     bool disposed;
@@ -51,6 +52,7 @@ public sealed class RoomChannel : IDisposable
         if(disposed){gate.Release();throw new ObjectDisposedException(nameof(RoomChannel));}
         try
         {
+            if(inFlight is {IsCompleted:false})return ChannelResult.Unavailable;
             if(!enabled()){selected=null;return ChannelResult.Denied;}
             Delivery? message;
             try {message=Transport.Parse(destination.Channel,eventBytes);}
@@ -85,7 +87,7 @@ public sealed class RoomChannel : IDisposable
             using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             deadline.CancelAfter(TimeSpan.FromSeconds(5));
             var ct=deadline.Token;
-            var room=await rooms.GetRoomAsync(actor,id,ct).WaitAsync(ct);
+            var room=await Track(rooms.GetRoomAsync(actor,id,ct)).WaitAsync(ct);
             room.Validate();
             if(room.RoomId!=id || room.Classification!=Classification.NonSensitive || !Authorized())return ChannelResult.Denied;
             if(permission==RoomPermission.Select){selected=id;return ChannelResult.Selected;}
@@ -93,7 +95,7 @@ public sealed class RoomChannel : IDisposable
             {
                 var post=new PostMessage(room.Version,new Guid(key.AsSpan(0,16),bigEndian:true),[],MessageKind.Question,null,parts[3]);
                 post.Validate();
-                var updated=await rooms.PostMessageAsync(actor,id,post,ct).WaitAsync(ct);
+                var updated=await Track(rooms.PostMessageAsync(actor,id,post,ct)).WaitAsync(ct);
                 updated.Validate();
                 return updated.RoomId==id ? ChannelResult.Posted : ChannelResult.Unavailable;
             }
@@ -101,7 +103,7 @@ public sealed class RoomChannel : IDisposable
             if(permission==RoomPermission.ShowMessage)
             {
                 long wanted=sequence!.Value;
-                var page=await rooms.MessagesAsync(actor,id,wanted-1,1,ct).WaitAsync(ct);
+                var page=await Track(rooms.MessagesAsync(actor,id,wanted-1,1,ct)).WaitAsync(ct);
                 page.Validate();
                 if(page.Items is not [var item] || item.RoomId!=id || item.Sequence!=wanted || item.Visibility!=Visibility.Room ||
                    item.RecipientIds.Length!=0 || Encoding.UTF8.GetByteCount(item.Content)>MaxTextBytes ||
@@ -110,20 +112,44 @@ public sealed class RoomChannel : IDisposable
             }
             else text=$"Room {id:D}: {room.State} (version {room.Version.ToString(CultureInfo.InvariantCulture)}).";
             if(!Authorized())return ChannelResult.Denied;
-            await send(destination,text,ct).WaitAsync(ct);
+            inFlight=send(destination,text,ct);
+            await inFlight.WaitAsync(ct);
             return ChannelResult.Delivered;
         }
-        catch(OperationCanceledException) when(cancellation.IsCancellationRequested){throw;}
+        catch(OperationCanceledException)
+        {
+            // A receiver may stop waiting while the service or transport still owns the operation.
+            // Keep its account lease, bound outstanding work to one, and observe a later fault.
+            if(inFlight is {} operation)
+                _=operation.ContinueWith(static t=>{_=t.Exception;},CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously|TaskContinuationOptions.OnlyOnFaulted,TaskScheduler.Default);
+            if(cancellation.IsCancellationRequested)throw;
+            return ChannelResult.Unavailable;
+        }
         catch(ContractException e) {return e.Code==ErrorCode.StaleVersion ? ChannelResult.Stale : ChannelResult.Denied;}
         catch(Exception e) when(e is not OutOfMemoryException) {return ChannelResult.Unavailable;}
-        finally{gate.Release();}
+        finally
+        {
+            if(inFlight?.IsCompleted==true)inFlight=null;
+            gate.Release();
+        }
+    }
+
+    Task<T> Track<T>(Task<T> operation)
+    {
+        inFlight=operation;
+        return operation;
     }
 
     // Stop the dedicated worker and drain its last call before disposing.
     public void Dispose()
     {
         if(!gate.Wait(0))throw new InvalidOperationException("Drain the channel worker before disposing it");
-        try {if(!disposed){disposed=true;receipts?.Dispose();}}
+        try
+        {
+            if(inFlight is {IsCompleted:false})throw new InvalidOperationException("Drain the channel worker before disposing it");
+            if(!disposed){disposed=true;receipts?.Dispose();}
+        }
         finally {gate.Release();}
     }
 }

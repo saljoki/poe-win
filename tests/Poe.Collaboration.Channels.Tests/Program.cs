@@ -129,8 +129,26 @@ async Task Run(ChatChannel kind,string dir)
             stop.Cancel();
             try {await pending.WaitAsync(TimeSpan.FromSeconds(2));throw new Exception("channel ignored cancellation");}
             catch(OperationCanceledException){Check(true,lane+": caller detaches from stalled transport");}
-            stalled.SetResult();stalled=null;
+            await Expect(bridge,Frame(Cmd(room1,"reply during cancelled send")),ChannelResult.Unavailable,"cancelled transport retains the single delivery slot");
+            try {bridge.Dispose();throw new Exception("cancelled but outstanding sender released its lease");}
+            catch(InvalidOperationException){Check(true,lane+": cancelled transport retains the account lease");}
+            stalled.SetException(new IOException("late synthetic send failure"));stalled=null;
             await Expect(bridge,pausedSend,ChannelResult.Duplicate,"cancelled delivery stays claimed");
+        }
+        service.PendingPost=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using(var stop=new CancellationTokenSource())
+        {
+            var frame=Frame(Cmd(room1,"reply delayed service"));
+            var waiting=bridge.ReceiveAsync(frame,true,stop.Token);
+            Check(!waiting.IsCompleted,lane+": synthetic canonical post is pending");
+            stop.Cancel();
+            try {await waiting.WaitAsync(TimeSpan.FromSeconds(2));throw new Exception("post ignored cancellation");}
+            catch(OperationCanceledException){Check(true,lane+": caller detaches from stalled canonical service");}
+            await Expect(bridge,Frame(Cmd(room1,"status")),ChannelResult.Unavailable,"cancelled service retains the single delivery slot");
+            try {bridge.Dispose();throw new Exception("cancelled but outstanding post released its lease");}
+            catch(InvalidOperationException){Check(true,lane+": cancelled service retains the account lease");}
+            service.PendingPost.SetResult(service.Rooms[room1]);service.PendingPost=null;
+            await Expect(bridge,frame,ChannelResult.Duplicate,"late post completion preserves its receipt");
         }
         online=false;
         await Expect(bridge,Frame(Cmd(room1,"status")),ChannelResult.Unavailable,"transport outage stays local to delivery");
