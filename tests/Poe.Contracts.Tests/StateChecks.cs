@@ -39,6 +39,13 @@ internal static class StateChecks
             Invalid(()=>(msg with {SenderKind=sender,Kind=kind,SenderId=id}).Validate(),$"message refuses {sender}/{kind}/{id}");
             Invalid(()=>(write with {SenderKind=sender,Kind=kind,SenderId=id}).Validate(),$"write refuses {sender}/{kind}/{id}");
         }
+        foreach (var sender in new[]{ SenderKind.Agent, SenderKind.Operator })
+        {
+            Invalid(()=>(msg with {SenderKind=sender,SenderId=Message.SystemSenderId}).Validate(),
+                $"message refuses the reserved system ID for {sender}");
+            Invalid(()=>(write with {SenderKind=sender,SenderId=Message.SystemSenderId}).Validate(),
+                $"message write refuses the reserved system ID for {sender}");
+        }
         foreach (var (sender,kind,id) in new[]{ (SenderKind.Operator,MessageKind.Review,msg.SenderId),
             (SenderKind.Agent,MessageKind.Synthesis,msg.SenderId), (SenderKind.System,MessageKind.System,Message.SystemSenderId) })
         {
@@ -74,6 +81,22 @@ internal static class StateChecks
         Invalid(()=>(created with {Reason=null}).Validate(),"roomCreated requires a reason");
         Invalid(()=>(created with {Reason="customStatus"}).Validate(),"unrecognized state event reason refused");
         Invalid(()=>new StateWrite(RoomState.Running,RoomReasons.OperatorPause).Validate(),"state write refuses mismatched reason");
+        Invalid(()=>new StateWrite(RoomState.Draft,RoomReasons.Created).Validate(),"state write refuses created even with matching Draft destination");
+
+        var turn=new TurnSummary(room.RoomId,msg.SenderId,1,null,null,null,[]);
+        var posted=new RoomEvent(room.RoomId,msg.Sequence,msg.CreatedUtc,EventKind.MessagePosted,msg,null,null,null);
+        var claimed=posted with {Kind=EventKind.TurnClaimed,Message=null,Turn=turn};
+        var completed=claimed with {Kind=EventKind.TurnCompleted,Turn=turn with {Status=TurnStatus.Success}};
+        foreach (var item in new[]{posted,claimed,completed})
+        {
+            check(Wire.Decode<RoomEvent>(Wire.Encode(item)).Reason==null,$"{item.Kind} accepts a null reason");
+            Invalid(()=>(item with {Reason="valid.code"}).Validate(),$"{item.Kind} refuses a well-formed reason");
+        }
+        var decision=posted with {Kind=EventKind.ActionDecided,Message=null};
+        check(Wire.Decode<RoomEvent>(Wire.Encode(decision)).Reason==null,"ActionDecided accepts a null reason");
+        var coded=decision with {Reason="policy.decision_2026-ok"};
+        check(Wire.Decode<RoomEvent>(Wire.Encode(coded)).Reason==coded.Reason,"ActionDecided accepts a valid non-state code");
+        Invalid(()=>(decision with {Reason="invalid code"}).Validate(),"ActionDecided refuses a malformed reason code");
         foreach (var state in Enum.GetValues<RoomState>())
         {
             var terminal=state is RoomState.Completed or RoomState.Failed or RoomState.Cancelled;

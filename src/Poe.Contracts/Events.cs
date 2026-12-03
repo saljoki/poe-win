@@ -28,7 +28,11 @@ public sealed record RoomEvent(Guid RoomId,long Sequence,DateTimeOffset CreatedU
         {
             Check.Require(RoomReasons.ResultingState(Reason)==State && (Kind==EventKind.RoomCreated)==(Reason==RoomReasons.Created));
         }
-        if (Reason!=null) Check.Code(Reason);
+        else if (Reason!=null)
+        {
+            Check.Require(Kind==EventKind.ActionDecided);
+            Check.Code(Reason);
+        }
         if (Message!=null) { Message.Validate(); Check.Require(Message.RoomId==RoomId && Message.Sequence==Sequence); }
         if (Turn!=null) { Turn.Validate(); Check.Require(Turn.Status.HasValue==(Kind==EventKind.TurnCompleted)); }
     }
@@ -49,7 +53,7 @@ public sealed record MessageWrite(Guid MessageId,SenderKind SenderKind,Guid Send
         Check.Id(MessageId); Check.Id(SenderId);
         Check.Require(Enum.IsDefined(SenderKind) && Enum.IsDefined(Kind) && Enum.IsDefined(Visibility));
         Check.Require((Kind==MessageKind.System)==(SenderKind==SenderKind.System));
-        Check.Require(SenderKind!=SenderKind.System || SenderId==Message.SystemSenderId);
+        Check.Require((SenderKind==SenderKind.System)==(SenderId==Message.SystemSenderId));
         Check.Require(Kind!=MessageKind.Synthesis || SenderKind==SenderKind.Agent);
         Check.Ids(RecipientIds,2); Check.Require((Visibility==Visibility.Recipients)==(RecipientIds.Length>0));
         if (ReplyTo.HasValue) Check.Id(ReplyTo.Value);
