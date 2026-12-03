@@ -1,39 +1,37 @@
 # Windows collaboration boundary drill
 
-The wave-0 drill exercises fixed OS primitives with synthetic files. Its only input is the choice between portable checks and the disposable Windows checks. It has no reference to the existing host, a provider, C01 or a Rooms runtime. Its length-prefixed fixture is a test input for the later launcher integration.
+C05 consumes the frozen Rooms contract v1 at `a38bc70`. The production-facing `WindowsTurnLauncher` provides explicit Denied, TimedOut and Cancelled outcomes and has no provider execution path. `RoomPipeFrame.ReadAsync<T>` checks the four-byte little-endian size against `Wire.MaxFrameBytes` before allocating, reads under cancellation and validates the envelope using `Wire.Decode<T>`. The caller must authenticate the OS peer before invoking the reader. [Rooms contract](contracts.md) · [Threat model](security.md)
 
-## Run the portable corpus
-
-With .NET 10 installed, run from the repository root.
+## Portable checks
 
 ```sh
 dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release
 ```
 
-The corpus accepts one-byte and exactly 64 KiB payloads in short reads. It rejects zero, negative, over-limit and maximum signed length fields before consuming a payload, rejects truncated headers and bodies and stops a cancelled read. The limit here bounds fixture payload bytes. C01 controls the size and representation of the public turn contract. Portable results do not exercise Windows access tokens, named pipes or Job Objects.
+The corpus covers a full 1 MiB frame, tiny fragmented reads, invalid sizes, incomplete headers and bodies, malformed contracts, a full-context TurnRequest larger than 64 KiB, and cancellation of a read already blocked in its header or payload. It uses no accounts, network or vendor client.
 
-## Run the native primitives
+## Native checks
 
-Use an offline disposable x64 Windows workgroup VM with .NET 10 and an elevated account. Take a VM snapshot first. Run the following command in that VM only.
+Use a disposable elevated x64 Windows workgroup VM with .NET 10, Windows PowerShell 5.1 and a pre-test snapshot. Run under an administrator account that can create nonprivileged users and start a process with their credentials. The synthetic HTTP test binds a random IPv4 loopback port only. No vendor connection, production login, service or firewall change is involved.
 
 ```powershell
 dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release -- --disposable-windows
 ```
 
-The drill refuses domain-joined machines and domain controllers. It creates two randomly named local standard accounts with temporary random passwords. Windows logon tokens impersonate them for the fixed file and pipe probes. Their SIDs must differ; neither token may belong to Administrators. A fresh, protected `PoeC05-fixture-<GUID>` directory under Program Files contains five synthetic canaries. The drill creates no service, scheduled task, provider installation, subscription or firewall rule.
+The role check excludes domain-joined machines and domain controllers. It cannot distinguish a real workgroup laptop from a disposable VM. The operator is responsible for selecting and reverting the VM. Accounts are created atomically with random credentials and an expiry one hour in the future. The drill verifies the actual SAM expiry. Expiry bounds future logon, while an already-issued token or already-running process may still exist. Normal cleanup removes the three marker-verified accounts and every fixed canary. If interrupted, revert the snapshot.
 
-Each identity must read its own packet, be denied write access to it, and be denied read and write access to the other room, publisher, control and ledger canaries. A missing file, timeout or generic I/O failure fails the test. The privileged side verifies all contents after the checks. A first-instance local pipe denies the other SID before it can send data and accepts a bounded frame from the authorized SID, confirmed by server-side impersonation. The Network SID is denied in the test DACL. There is no remote-origin or egress test in this drill.
+| Probe | Required observation |
+| --- | --- |
+| Pair and file access | Three distinct ordinary SIDs represent two agents in one room and an agent in another. Each can read its own synthetic packet and login canary. Peer, other-room, publisher, ledger, control and operator-session reads are denied. Opening for write, deleting, renaming, and creating a new file in the control directory are denied. The supervisor checks file contents afterward. |
+| Local HTTP | A bearer/CSRF-authenticated operator passes a fixed loopback endpoint with the expected Host and Origin. A real child launched under a room-agent SID verifies its identity, fails to read the synthetic operator session file, and obtains HTTP 403 without the token. This demonstrates independent application authentication even when loopback connects. The C06 router and an OS-enforced network denial are separate integration gates. |
+| IPC | The wrong SID is denied at pipe open. For the registered client, the server checks the kernel-reported SID after a fixed preamble, then decodes a bounded v1 frame. Leaving the connection open with one byte of the next header stalls the read until its deadline cancels it. The fixture denies the Network SID in the DACL. Authenticating the server to a real provider, an installed one-use turn ticket, and a remote-origin attempt remain integration checks. |
+| Job and descendants | A fixed fixture broker configures and queries kill-on-close, four active processes, 384 MiB per process and 768 MiB per job, with neither breakaway flag. Only an inbox PowerShell parent and its fixed waiting child are requested. The parent is assigned at creation and checked while suspended. Both OS handles must be live before cancellation and signaled afterward. A second run kills only the broker and waits for both descendants. This primitive runs under the fixture broker's identity. |
+| Scratch and egress | The proposed live pilot grants no direct scratch writes. A future writable provider profile needs an enforced per-pair filesystem quota and a tested egress policy. The file drill checks its protected synthetic directory; it does not establish that the whole Windows desktop account lacks other writable paths. An unverified or unsupported control keeps the live launcher disabled. |
 
-Normal return and exceptions clean up the five fixed file names, the directory and the two newly created accounts. Cleanup checks a per-run ownership marker before deleting an account. It never recursively deletes unknown files. If the VM loses power or the fixture is killed before cleanup, revert the disposable VM snapshot. Never reuse it as a deployment machine.
+Record the exact commit, Windows edition/build, runner class and complete PASS/FAIL lines. A Linux cross-build verifies packaging. A native hosted Windows Server 2025 run verifies only the primitives actually executed on that operating system. Windows 11 Pro sign-out and reboot require separate deployment evidence.
 
-Record the commit, Windows edition/build and each PASS or FAIL line. A green primitive drill verifies rights under those OS tokens. It does not verify the identity of a future provider process, isolation of the account's ordinary profile, cross-room session history, child cancellation or sign-out/reboot.
+## Integration ownership
 
-## Handoff after C01
-
-1. Rebase the C05 feature branch onto the reviewed C01 contract and reference only the Contracts project. Reuse the frame and SID corpus against the implementation. C11 owns host entry points, build references and hosted CI wiring.
-2. Add native launcher tests with a fixed offline fake provider. Attest its token and job before resume; prove a refused launch never reaches the fixture's first operation. Exercise missing policy, absent network containment, wrong roles, reparse points, bad tickets, replay, missing credentials and malformed frames. The coordinator must refuse a wrong pipe server as well as a wrong client.
-3. Have the fixed provider start a benign child that starts a grandchild. Pin their OS handles before cancellation, timeout and abrupt broker termination. Require all of them to exit. Show no fallback call and a single durable terminal or Unknown/Paused outcome during recovery.
-4. Exercise a second room and existing Poe roles on the installed boundary. Demonstrate that the real provider process cannot read another room, open protected control files or reach an unapproved network destination. A necessary vendor network exception requires independently reviewed containment and documented entitlement. Keep live use disabled where either is unavailable.
-5. Attach independent security review at the tested revision. Hand the integration run to C11; separately attach an operator-approved Windows 11 sign-out/reboot report. A workflow's hosted Windows Server result belongs in the native fixture row only.
-
-See the [threat model](security.md), [C05 acceptance criteria](https://github.com/Saljoki/poe-win/issues/37), and [contract-freeze gate](https://github.com/Saljoki/poe-win/issues/33).
+- C05 and C11 must attest the suspended real process, registered executable, effective OS identity, non-inherited privileged handles, scope of its own official login profile, private workspace, scratch quota and egress. Repeat the peer, other-room, other-role and loopback refusals with the real process. Test client-side server authentication, ticket replay and interrupted turns. A failed attestation must not reach the provider's first instruction.
+- C06/C11 own Host, Origin, operator authentication, anti-CSRF checks, the actual service endpoint and any amendment to the present no-listener host spec. Keep operator tokens outside every agent profile. C03/C02 own visibility, bounded context and durable recovery through the frozen types.
+- C11 owns optional host wiring and independent native packaging. Obtain a security review independent of the builder before enabling any live execution. The operator must separately confirm current vendor entitlement and approve the exact non-sensitive pilot. [Issue #37](https://github.com/Saljoki/poe-win/issues/37)

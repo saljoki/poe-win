@@ -6,4 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Poe.Runtime.Windows.Collaboration/Poe.Runtime.Windows.Collaboration.csproj" />
+  </ItemGroup>
 </Project>

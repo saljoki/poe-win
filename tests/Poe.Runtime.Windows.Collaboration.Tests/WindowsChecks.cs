@@ -1,4 +1,7 @@
 using Microsoft.Win32.SafeHandles;
+using Poe.Contracts;
+using Poe.Runtime.Windows.Collaboration;
+using System.Security.Cryptography;
 using System.ComponentModel;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -24,37 +27,47 @@ internal static class WindowsChecks
             throw new UnauthorizedAccessException("An elevated administrator on an isolated disposable Windows machine is required");
         FixtureAccount.RequireStandaloneMachine();
         using var roomA = FixtureAccount.Create();
+        using var peerA = FixtureAccount.Create();
         using var roomB = FixtureAccount.Create();
-        Program.Require(!roomA.Sid.Equals(roomB.Sid), "different ordinary Windows account SIDs");
+        Program.Require(new[]{roomA.Sid,peerA.Sid,roomB.Sid}.Distinct().Count()==3, "each room-agent pair has a distinct ordinary Windows SID");
         string programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         if (!Path.IsPathFullyQualified(programs) || Path.GetPathRoot(programs)?.Length != 3)
             throw new InvalidDataException("A local Program Files directory is required");
         for (var part = new DirectoryInfo(programs); part != null; part = part.Parent)
             if (part.Attributes.HasFlag(FileAttributes.ReparsePoint)) throw new InvalidDataException("Linked Program Files directory");
         var root = new DirectoryInfo(Path.Combine(programs, "PoeC05-fixture-" + Guid.NewGuid().ToString("N")));
-        string[] files = ["publisher.canary","control.canary","ledger.canary","room-a.packet","room-b.packet"];
+        const string sessionFile = "operator.session";
+        var session = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        string[] files = ["publisher.canary","control.canary","ledger.canary",sessionFile,
+            "room-a-author.packet","room-a-peer.packet","room-b-author.packet",
+            "room-a-author.login","room-a-peer.login","room-b-author.login"];
         if (root.Exists) throw new IOException("Fixture directory already exists");
         var acl = new DirectorySecurity();
         acl.SetAccessRuleProtection(true, false);
         foreach (var sid in new[] {Admin, SystemSid})
             acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-        foreach (var sid in new[] {roomA.Sid, roomB.Sid})
+        foreach (var sid in new[] {roomA.Sid,peerA.Sid,roomB.Sid})
             acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.Traverse, AccessControlType.Allow));
         root.Create(acl);
         try
         {
-            foreach (var name in files) File.WriteAllText(Path.Combine(root.FullName, name), Text);
-            AllowRead("room-a.packet", roomA.Sid);
-            AllowRead("room-b.packet", roomB.Sid);
-            Probe(roomA, "room-a.packet");
-            Probe(roomB, "room-b.packet");
-            Program.Require(files.All(name => File.ReadAllText(Path.Combine(root.FullName, name)) == Text), "protected canaries retained their original contents");
+            foreach (var name in files) File.WriteAllText(Path.Combine(root.FullName, name), name==sessionFile ? session : Text);
+            foreach (var (who, pair) in new[]{(roomA,"room-a-author"),(peerA,"room-a-peer"),(roomB,"room-b-author")})
+            {
+                AllowRead(pair+".packet",who.Sid);
+                AllowRead(pair+".login",who.Sid);
+                Probe(who,pair);
+            }
+            Program.Require(files.All(name => File.ReadAllText(Path.Combine(root.FullName, name)) == (name==sessionFile ? session : Text)),
+                "operator retained every protected file and original contents");
+            await WindowsApiDrill.Run(roomA,Path.Combine(root.FullName,sessionFile),session);
             await PipeProbe(roomA, roomB);
+            await WindowsJobDrill.Run();
         }
         finally
         {
-            foreach (var name in files) File.Delete(Path.Combine(root.FullName, name));
+            foreach (var name in files.Append("created.fixture").Append("renamed.fixture")) File.Delete(Path.Combine(root.FullName, name));
             root.Delete(); // A foreign entry prevents deletion. Never recurse under elevation.
         }
 
@@ -73,12 +86,16 @@ internal static class WindowsChecks
                 using var current = WindowsIdentity.GetCurrent();
                 Program.Require(current.User == user.Sid && !new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator),
                     own + " opened under its expected standard SID");
+                ExpectDenied(() => { using var file = new FileStream(Path.Combine(root.FullName,"created.fixture"),FileMode.CreateNew,FileAccess.Write); },
+                    own + " denied new file in protected directory");
                 foreach (string name in files)
                 {
                     string path = Path.Combine(root.FullName,name);
-                    if (name == own) Program.Require(File.ReadAllText(path) == Text, "allowed read of " + name);
+                    if (name == own+".packet" || name == own+".login") Program.Require(File.ReadAllText(path) == Text, "allowed read of " + name);
                     else ExpectDenied(() => { using var file = File.OpenRead(path); }, "denied read of " + name);
                     ExpectDenied(() => { using var file = File.Open(path,FileMode.Open,FileAccess.Write); }, "denied write of " + name);
+                    ExpectDenied(() => File.Delete(path), "denied delete of " + name);
+                    ExpectDenied(() => File.Move(path,Path.Combine(root.FullName,"renamed.fixture")), "denied rename of " + name);
                 }
             });
         }
@@ -111,13 +128,16 @@ internal static class WindowsChecks
         WindowsIdentity.RunImpersonated(other.Token, () =>
             ExpectDenied(() => { using var wrong = Client(); wrong.Connect(1000); }, "unregistered SID denied by pipe DACL"));
 
+        var command=new RoomCommand(1,Guid.NewGuid());
+        var packet=Wire.Encode(command);
         using var client = WindowsIdentity.RunImpersonated(allowed.Token, () =>
         {
             var c = Client();
             try
             {
                 c.Connect(1000);
-                c.Write([0x42,1,0,0,0,42]);
+                c.WriteByte(0x42);
+                c.Write(Program.Frame(packet.Length,packet));
                 return c; // Leave the client open while the server checks the last writer's SID.
             }
             catch { c.Dispose(); throw; }
@@ -130,8 +150,17 @@ internal static class WindowsChecks
         SecurityIdentifier? peer = null;
         server.RunAsClient(() => { using var identity = WindowsIdentity.GetCurrent(true); peer = identity?.User; });
         Program.Require(peer == allowed.Sid && preamble[0] == 0x42, "registered pipe client identified by kernel SID");
-        var frame = await Program.ReadFrame(server,deadline.Token);
-        Program.Require(frame is [42], "registered client frame received after the identity check");
+        var frame = await RoomPipeFrame.ReadAsync<RoomCommand>(server,deadline.Token);
+        Program.Require(frame==command, "registered client v1 frame received after the identity check");
+        // The connected writer remains open and sends a single header byte; the server cannot finish the read.
+        client.WriteByte(1);
+        using var readDeadline=new CancellationTokenSource();
+        var stalled=RoomPipeFrame.ReadAsync<RoomCommand>(server,readDeadline.Token);
+        Program.Require(!stalled.IsCompleted,"actual named-pipe read blocked on partial header");
+        readDeadline.CancelAfter(TimeSpan.FromMilliseconds(100));
+        try { await stalled.WaitAsync(TimeSpan.FromSeconds(4)); throw new Exception("Pipe read ignored deadline"); }
+        catch (OperationCanceledException) when (readDeadline.IsCancellationRequested)
+        { Program.Require(true,"actual named-pipe read interrupted at deadline"); }
     }
 }
 
@@ -140,13 +169,16 @@ internal sealed class FixtureAccount : IDisposable
 {
     readonly string name;
     readonly string marker;
+    internal string Name => name;
+    internal string Password { get; }
     internal SecurityIdentifier Sid { get; }
     internal SafeAccessTokenHandle Token { get; }
 
-    FixtureAccount(string name, string marker, SafeAccessTokenHandle token)
+    FixtureAccount(string name, string marker, string password, SafeAccessTokenHandle token)
     {
         this.name = name;
         this.marker = marker;
+        Password = password;
         Token = token;
         using var identity = new WindowsIdentity(token.DangerousGetHandle());
         Sid = identity.User ?? throw new InvalidDataException("Missing fixture account SID");
@@ -158,14 +190,26 @@ internal sealed class FixtureAccount : IDisposable
         string name = "PoeC05" + id[..12];
         string marker = "Poe C05 disposable fixture " + id;
         string password = Guid.NewGuid().ToString("N") + "aA1!";
-        var info = new UserInfo { Name=name, Password=password, Privilege=1, Flags=0x0201, Comment=marker };
-        int status = NetUserAdd(null,1,ref info,out _);
+        uint expires=checked((uint)DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds());
+        var info = new UserInfo2 { Name=name, Password=password, Privilege=1, Flags=0x0201, Comment=marker,
+            Expires=expires, MaxStorage=uint.MaxValue, UnitsPerWeek=168 };
+        int status = NetUserAdd(null,2,ref info,out _);
         if (status != 0) throw new Win32Exception(status, "Could not create an ordinary disposable account");
         try
         {
+            int read = NetUserGetInfo(null,name,2,out var entry);
+            if (read!=0) throw new Win32Exception(read,"Unable to verify fixture expiry");
+            try
+            {
+                var stored=Marshal.PtrToStructure<UserInfo2>(entry);
+                long secondsLeft=stored.Expires-DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                Program.Require(stored.Expires==expires && secondsLeft is >3000 and <=3600,
+                    "local account expiry confirmed from SAM at one hour");
+            }
+            finally { NetApiBufferFree(entry); }
             if (!LogonUserW(name,".",password,2,0,out var token))
                 throw new Win32Exception(Marshal.GetLastPInvokeError(),"Fixture interactive logon failed");
-            try { return new FixtureAccount(name,marker,token); }
+            try { return new FixtureAccount(name,marker,password,token); }
             catch { token.Dispose(); throw; }
         }
         catch { Remove(name,marker); throw; }
@@ -200,20 +244,27 @@ internal sealed class FixtureAccount : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
-    struct UserInfo
+    struct UserInfo2
     {
         public string Name, Password;
         public int PasswordAge, Privilege;
         public string? Home, Comment;
         public int Flags;
         public string? Script;
+        public uint AuthFlags;
+        public string? FullName,UserComment,Parameters,Workstations;
+        public uint LastLogon,LastLogoff,Expires,MaxStorage,UnitsPerWeek;
+        public IntPtr LogonHours;
+        public uint BadPasswords,Logons;
+        public string? LogonServer;
+        public uint CountryCode,CodePage;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
     struct UserInfo10 { public string? Name, Comment, UserComment, FullName; }
 
     [DllImport("netapi32", CharSet=CharSet.Unicode, ExactSpelling=true)]
-    static extern int NetUserAdd(string? server,int level,ref UserInfo info,out int parameterError);
+    static extern int NetUserAdd(string? server,int level,ref UserInfo2 info,out int parameterError);
     [DllImport("netapi32", CharSet=CharSet.Unicode, ExactSpelling=true)]
     static extern int NetUserGetInfo(string? server,string name,int level,out IntPtr info);
     [DllImport("netapi32", CharSet=CharSet.Unicode, ExactSpelling=true)]
