@@ -37,6 +37,30 @@ internal static class Checks
             Agent with { Enabled = false }, Agent with { ProviderId = Guid.NewGuid() }, Agent with { AgentId = Guid.NewGuid() },
             Agent with { Capabilities = [Capability.ReadOnlyTools] }, Agent with { PolicyStatus = Entitlement.Unknown } })
             Check((await launcher.LaunchAsync(bad, req, default)).Status == TurnStatus.Denied, "untrusted registration refused");
+        foreach (var (registration, offered, rule) in new[] {
+            (Agent with { ExecutionProfile = "native.codex" }, Agent with { ExecutionProfile = "native.codex" }, "execution profile must be fixture.linux"),
+            (Agent with { ModelId = "another-model" }, Agent with { ModelId = "another-model" }, "enrolled model must be synthetic-v1"),
+            (Agent with { PolicyStatus = Entitlement.Denied }, Agent, "enrollment entitlement cannot be upgraded by caller"),
+            (Agent with { Capabilities = [Capability.StructuredResponse, Capability.Streaming] },
+             Agent with { Capabilities = [Capability.StructuredResponse, Capability.Streaming] }, "only structured-response capability may be enrolled")
+        })
+        {
+            bool dispatched = false;
+            var bound = new LinuxTurnLauncher(req.RoomId, registration, (_, _, _) => {
+                dispatched = true;
+                return Task.FromResult(new TurnResult(TurnStatus.Success, "fixture", null, null, []));
+            }, TimeProvider.System);
+            Check((await bound.LaunchAsync(offered, req, default)).Status == TurnStatus.Denied && !dispatched, rule);
+        }
+        var malformed = new LinuxTurnLauncher(req.RoomId, Agent,
+            (_, _, _) => Task.FromResult(new TurnResult(TurnStatus.Success, null, null, null, [])), TimeProvider.System);
+        Check((await malformed.LaunchAsync(Agent, req, default)).Status == TurnStatus.Denied,
+            "malformed successful result is refused before release");
+        var argsForTurn = Sandbox.Turn(Guid.NewGuid(), TimeSpan.FromMinutes(1), false).ArgumentList;
+        int uts = argsForTurn.IndexOf("--unshare-uts");
+        Check(uts >= 0 && argsForTurn.Skip(uts + 1).Take(2).SequenceEqual(["--hostname", "poe-room"]),
+            "private UTS namespace has a fixed sandbox hostname");
+
         foreach (var bad in new[] { req with { RoomId = Guid.NewGuid() }, req with { AgentId = Guid.NewGuid() },
             req with { Mode = RoomMode.Debate }, req with { AllowedCapabilities = [Capability.ReadOnlyTools] } })
             Check((await launcher.LaunchAsync(Agent, bad, default)).Status == TurnStatus.Denied, "room/agent/grant mismatch refused");

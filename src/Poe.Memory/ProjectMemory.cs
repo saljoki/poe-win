@@ -146,7 +146,7 @@ public sealed class ProjectMemory : IDisposable
     // Keep only host-defined origins. Message content and arbitrary provenance strings are never labels.
     static string? Origin(Message m) => (m.SenderKind,m.Provenance) switch
     {
-        (SenderKind.Agent or SenderKind.System,"engine.quoted-dissent") => "engine.quoted-dissent",
+        (SenderKind.Agent,"engine.quoted-dissent") => "engine.quoted-dissent",
         (SenderKind.Agent,"provider") => "provider",
         (SenderKind.Operator,"operator") => "operator",
         (SenderKind.System,"system") => "system",

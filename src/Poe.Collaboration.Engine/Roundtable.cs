@@ -42,9 +42,6 @@ internal static class Roundtable
         {
             if (purpose==TurnPurpose.InitialAssessment && item.Sequence>=cutoff) break;
             if (item.Message is not {} m) continue;
-            // Older rooms stored synthesized quotations under the system principal.
-            // Their original participant turns supply attributed quotations when synthesis runs.
-            if (m.SenderKind==SenderKind.System && m.Provenance==RoomService.DissentProvenance) continue;
             bool visible=m.Visibility==Visibility.Room || (m.Visibility==Visibility.Recipients &&
                 (m.RecipientIds.Contains(seat) || (m.SenderKind==SenderKind.Agent && m.SenderId==seat)));
             if (!visible) continue;

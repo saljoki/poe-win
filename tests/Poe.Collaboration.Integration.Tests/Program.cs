@@ -296,7 +296,7 @@ internal static class Integration
         }
 
         var prompt = new RoomPrompt(SecretScan.Matches);
-        var policy = new RoomsPilot.PilotPolicy(actor, prompt);
+        var policy = new RoomsPilot.PilotPolicy(actor);
         var seen = new List<TurnRequest>();
         Guid interrupted;
         using (var db = new SqliteRoomStore(data))

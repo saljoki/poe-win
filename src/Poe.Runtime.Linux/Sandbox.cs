@@ -8,6 +8,7 @@ internal static class Sandbox
 {
     internal const string InstalledWorker = "/usr/lib/poe-rooms-linux/worker";
 
+    internal const string Hostname = "poe-room";
     internal const byte Ready = 1;
     internal static string Cgroup(Guid unit) => "/sys/fs/cgroup/system.slice/poe-rooms-turn-" + unit.ToString("N") + ".service";
 
@@ -66,7 +67,7 @@ internal static class Sandbox
             "--property=RuntimeMaxSec=" + Math.Clamp((int)Math.Ceiling(remaining.TotalSeconds), 1, 720) + "s",
             "--property=AppArmorProfile=poe-rooms-linux-fixture",
             "--", "/usr/bin/bwrap", "--unshare-user", "--unshare-ipc", "--unshare-pid",
-            "--unshare-net", "--unshare-uts", "--unshare-cgroup", "--disable-userns", "--assert-userns-disabled",
+            "--unshare-net", "--unshare-uts", "--hostname", Hostname, "--unshare-cgroup", "--disable-userns", "--assert-userns-disabled",
             "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
             "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "DOTNET_EnableDiagnostics", "0",
             "--setenv", "DOTNET_PROCESSOR_COUNT", "2", "--setenv", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1",

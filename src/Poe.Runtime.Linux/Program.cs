@@ -43,7 +43,7 @@ internal static class Program
     {
         var status = File.ReadAllLines("/proc/self/status");
         var ids = status.Single(l => l.StartsWith("Uid:", StringComparison.Ordinal)).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (ids.Length != 5 || ids.Skip(1).Any(id => !uint.TryParse(id, out uint value) || value == 0) ||
+        if (Environment.MachineName != Sandbox.Hostname || ids.Length != 5 || ids.Skip(1).Any(id => !uint.TryParse(id, out uint value) || value == 0) ||
             !status.Contains("NoNewPrivs:\t1") || !status.Contains("CapEff:\t0000000000000000"))
             throw new UnauthorizedAccessException();
         if (new[] { "/etc", "/var", "/home", "/root", "/run", "/sys", "/mnt" }.Any(Directory.Exists) ||

@@ -426,7 +426,7 @@ internal static class RoomsPilot
             }));
         });
         builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data));
-        builder.Services.AddSingleton<IRoomPolicy>(new PilotPolicy(actor, prompt));
+        builder.Services.AddSingleton<IRoomPolicy>(new PilotPolicy(actor));
         builder.Services.AddSingleton<Func<Caller, bool>>(c => c == actor);
         builder.Services.AddSingleton<Func<string, bool>>(prompt.ContainsCredential);
         builder.Services.AddSingleton(actor);
@@ -443,14 +443,14 @@ internal static class RoomsPilot
         try
         {
             var engine = app.Services.GetRequiredService<RoomService>();
-            app.MapRooms(origin, new PilotIngress(engine, prompt), ctx =>
+            app.MapRooms(origin, engine, ctx =>
                 ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null));
             return app;
         }
         catch { await app.DisposeAsync(); throw; }
     }
 
-    internal sealed class PilotPolicy(Caller actor, RoomPrompt prompt) : IRoomPolicy
+    internal sealed class PilotPolicy(Caller actor) : IRoomPolicy
     {
         public Task<PolicyDecision> AuthorizeTurnAsync(Caller caller, Room room, AgentRegistration agent, TurnRequest request, CancellationToken ct)
         {
@@ -460,7 +460,6 @@ internal static class RoomsPilot
                 Ids.Contains((agent.AgentId, agent.ProviderId)) && room.AllowedProviderIds.Contains(agent.ProviderId) &&
                 agent.ExecutionProfile == "fixture.synthetic" && agent.Enabled && agent.PolicyStatus == Entitlement.Permitted &&
                 request.AllowedCapabilities.All(c => c == Capability.StructuredResponse);
-            if (permitted) _ = prompt.Render(request);
             return Task.FromResult(permitted ? PolicyDecision.Permitted : PolicyDecision.Denied);
         }
         public Task<PolicyDecision> AuthorizeToolAsync(Caller caller, ToolRequest request, CancellationToken ct) =>
@@ -512,24 +511,5 @@ internal static class RoomsPilot
                 after = page.Items[^1].RoomId;
             }
         }
-    }
-
-    // Screen HTTP-originated text before it crosses into durable history, including draft titles and roles.
-    sealed class PilotIngress(IRoomService engine, RoomPrompt prompt) : IRoomService
-    {
-        public Task<Room> CreateRoomAsync(Caller c, CreateRoom input, CancellationToken ct)
-        {
-            if (prompt.ContainsCredential(input.Title) || input.Participants.Any(p => prompt.ContainsCredential(p.Role)))
-                throw new ContractException(ErrorCode.Denied);
-            return engine.CreateRoomAsync(c, input, ct);
-        }
-        public Task<Room> PostMessageAsync(Caller c, Guid id, PostMessage input, CancellationToken ct) =>
-            prompt.ContainsCredential(input.Content) ? throw new ContractException(ErrorCode.Denied) : engine.PostMessageAsync(c, id, input, ct);
-        public Task<Inventory<AgentRegistration>> ListAgentsAsync(Caller c, Guid? after, int limit, CancellationToken ct) => engine.ListAgentsAsync(c, after, limit, ct);
-        public Task<Inventory<Room>> ListRoomsAsync(Caller c, Guid? after, int limit, CancellationToken ct) => engine.ListRoomsAsync(c, after, limit, ct);
-        public Task<Room> GetRoomAsync(Caller c, Guid id, CancellationToken ct) => engine.GetRoomAsync(c, id, ct);
-        public Task<Room> CommandAsync(Caller c, Guid id, RoomAction action, RoomCommand input, CancellationToken ct) => engine.CommandAsync(c, id, action, input, ct);
-        public Task<Page<Message>> MessagesAsync(Caller c, Guid id, long after, int limit, CancellationToken ct) => engine.MessagesAsync(c, id, after, limit, ct);
-        public Task<Page<RoomEvent>> EventsAsync(Caller c, Guid id, long after, int limit, CancellationToken ct) => engine.EventsAsync(c, id, after, limit, ct);
     }
 }
