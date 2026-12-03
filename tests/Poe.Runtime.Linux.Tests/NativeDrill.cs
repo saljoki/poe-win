@@ -8,8 +8,7 @@ using static Checks;
 internal static class NativeDrill
 {
     const string State = "/var/lib/poe-rooms-linux-drill";
-    const string Units = "/sys/fs/cgroup/system.slice";
-    static string Group(Guid nonce) => Path.Combine(Units, "poe-rooms-turn-" + nonce.ToString("N") + ".service");
+    static string Group(Guid nonce) => Sandbox.Cgroup(nonce);
     static string Boot => File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim();
 
     internal static async Task<int> Run(string[] args)
@@ -43,7 +42,22 @@ internal static class NativeDrill
             var turn = request with { DeadlineUtc = DateTimeOffset.UtcNow.AddSeconds(timeout ? 12 : 70) };
             var task = launcher.LaunchAsync(Agent, turn, cancel.Token);
             int[] pids = await WaitForTree(nonce, task);
-            if (!timeout) cancel.Cancel();
+            if (!timeout)
+            {
+                Guid peer = Guid.NewGuid();
+                using var stopPeer = new CancellationTokenSource();
+                var other = LinuxTurnLauncher.RunUnitAsync(Request(Guid.NewGuid()), TimeSpan.FromSeconds(80), stopPeer.Token, peer, hold: true);
+                try
+                {
+                    var peers = await WaitForTree(peer, other);
+                    Check(ChildUid(pids) != ChildUid(peers), "simultaneous rooms have separate host UIDs and exclusive scratch files");
+                    cancel.Cancel(); stopPeer.Cancel();
+                    try { await other; throw new Exception("Peer cancellation ignored"); }
+                    catch (OperationCanceledException) { }
+                    await WaitGone(peer, peers);
+                }
+                finally { stopPeer.Cancel(); cancel.Cancel(); }
+            }
             var result = await task.WaitAsync(TimeSpan.FromSeconds(25));
             Check(result.Status == (timeout ? TurnStatus.TimedOut : TurnStatus.Cancelled), "native " + (timeout ? "deadline" : "cancel") + " produces the required stop");
             await WaitGone(nonce, pids);
@@ -67,12 +81,20 @@ internal static class NativeDrill
                     Check(File.ReadAllText("/proc/" + child + "/status").Split('\n').Any(l => l.StartsWith("Uid:") &&
                         l.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[1] is var uid && int.Parse(uid) is >= 61184 and <= 65519),
                         "descendant observed under a systemd dynamic UID inside the turn cgroup");
+                    Check(Sandbox.LimitsEnforced(Group(nonce)), "actual turn cgroup has finite PID and memory limits and zero swap");
                     return pids;
                 }
             }
             await Task.Delay(50, bound.Token);
         }
         throw new TimeoutException();
+    }
+
+    static string ChildUid(int[] pids)
+    {
+        int child = pids.Single(pid => Command(pid).Contains("--child-fixture", StringComparison.Ordinal));
+        return File.ReadLines("/proc/" + child + "/status").Single(s => s.StartsWith("Uid:", StringComparison.Ordinal))
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[1];
     }
 
     static string Command(int pid)

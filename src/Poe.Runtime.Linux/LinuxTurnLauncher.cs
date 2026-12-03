@@ -4,6 +4,8 @@ using Poe.Contracts;
 namespace Poe.Runtime.Linux;
 
 // A host constructs one binding from its own enrollment after authorization. The request cannot specify a command or profile.
+internal sealed class CleanupUnverifiedException(Exception cause) : IOException("Transient unit cleanup could not be verified", cause);
+
 public sealed class LinuxTurnLauncher : ITurnLauncher
 {
     readonly Guid room;
@@ -50,6 +52,7 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested)
         { return Stop(cancellation.IsCancellationRequested ? TurnStatus.Cancelled : TurnStatus.TimedOut); }
+        catch (CleanupUnverifiedException) { return new(TurnStatus.Unknown, null, null, "runtime.cleanup_unverified", []); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ContractException)
         { return Stop(TurnStatus.Denied); }
     }
@@ -70,6 +73,10 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
         bool finished = false;
         try
         {
+            var ready = new byte[1];
+            await proc.StandardOutput.BaseStream.ReadExactlyAsync(ready, ct);
+            if (ready[0] != Sandbox.Ready || !Sandbox.LimitsEnforced(Sandbox.Cgroup(nonce)))
+                throw new IOException("Kernel resource limits were not verified");
             // While the coordinator owns this pipe the worker can run. Closing it also stops an interrupted fixture.
             await TurnFrame.WriteAsync(proc.StandardInput.BaseStream, request, ct);
             var reply = await TurnFrame.ReadAsync<TurnResult>(proc.StandardOutput.BaseStream, ct);
@@ -82,14 +89,21 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
         }
         finally
         {
-            proc.StandardInput.Close();
+            try { proc.StandardInput.Close(); }
+            catch (IOException) when (!finished) { /* Continue to the unit stop even on a broken pipe. */ }
             if (!finished)
             {
                 // Stop by our own random unit name; no request text or provider value reaches systemctl.
                 // EOF prevents a racing worker from receiving more input; systemd also owns an absolute maximum lifetime.
-                if (!proc.HasExited) proc.Kill();
-                await proc.WaitForExitAsync();
-                await StopUnitAsync(nonce);
+                try
+                {
+                    try { if (!proc.HasExited) proc.Kill(); }
+                    catch (InvalidOperationException) when (proc.HasExited) { }
+                    finally { await StopUnitAsync(nonce); }
+                    await Task.WhenAll(proc.WaitForExitAsync(), drain).WaitAsync(TimeSpan.FromSeconds(3));
+                }
+                catch (Exception error) when (error is IOException or TimeoutException or System.ComponentModel.Win32Exception or InvalidOperationException)
+                { throw new CleanupUnverifiedException(error); }
             }
         }
     }

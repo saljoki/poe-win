@@ -47,6 +47,40 @@ internal static class Checks
             try { _ = await TurnFrame.ReadAsync<TurnRequest>(new MemoryStream(bytes), default); throw new Exception("Truncated frame accepted"); }
             catch (EndOfStreamException) { Check(true, "truncated IPC frame refused"); }
         }
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var interrupted = new LinuxTurnLauncher(req.RoomId, Agent, async (_, _, ct) => {
+            entered.SetResult(); await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("Cancelled dispatch resumed");
+        }, TimeProvider.System);
+        using (var caller = new CancellationTokenSource())
+        {
+            var pending = interrupted.LaunchAsync(Agent, req, caller.Token);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)); caller.Cancel();
+            Check((await pending).Status == TurnStatus.Cancelled, "in-flight cancellation reaches the running dispatch");
+        }
+        var uncertain = new LinuxTurnLauncher(req.RoomId, Agent, (_, _, _) => throw new CleanupUnverifiedException(new IOException()), TimeProvider.System);
+        Check((await uncertain.LaunchAsync(Agent, req, default)).Status == TurnStatus.Unknown, "unverified cleanup is an unknown outcome");
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var values = new Dictionary<string,string> { ["pids.max"]="32", ["memory.max"]="268435456", ["memory.swap.max"]="0" };
+            foreach (var (name, value) in values) File.WriteAllText(Path.Combine(directory.FullName, name), value);
+            Check(Sandbox.LimitsEnforced(directory.FullName), "bounded kernel controls accepted");
+            foreach (var (name, value) in values)
+            {
+                var file = Path.Combine(directory.FullName, name);
+                foreach (var invalid in new[] { "max", "-1", "invalid", (long.Parse(value) + 1).ToString() })
+                {
+                    File.WriteAllText(file, invalid);
+                    Check(!Sandbox.LimitsEnforced(directory.FullName), "unenforced " + name + " refused");
+                }
+                File.Delete(file);
+                try { _ = Sandbox.LimitsEnforced(directory.FullName); throw new Exception("Missing resource file accepted"); }
+                catch (FileNotFoundException) { Check(true, "missing " + name + " refuses"); }
+                File.WriteAllText(file, value);
+            }
+        }
+        finally { directory.Delete(true); }
         if (!Sandbox.Supported())
             Check((await new LinuxTurnLauncher(req.RoomId, Agent).LaunchAsync(Agent, req, default)).Status == TurnStatus.Denied, "unsupported host has no fallback");
         return 0;

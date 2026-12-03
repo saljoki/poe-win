@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace Poe.Runtime.Linux;
@@ -6,6 +7,20 @@ namespace Poe.Runtime.Linux;
 internal static class Sandbox
 {
     internal const string InstalledWorker = "/usr/lib/poe-rooms-linux/worker";
+
+    internal const byte Ready = 1;
+    internal static string Cgroup(Guid unit) => "/sys/fs/cgroup/system.slice/poe-rooms-turn-" + unit.ToString("N") + ".service";
+
+    internal static bool LimitsEnforced(string directory)
+    {
+        bool AtMost(string name, long maximum, long minimum)
+        {
+            var value = File.ReadAllText(Path.Combine(directory, name)).TrimEnd('\n');
+            return long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long limit) &&
+                limit >= minimum && limit <= maximum;
+        }
+        return AtMost("pids.max", 32, 1) && AtMost("memory.max", 256L << 20, 1) && AtMost("memory.swap.max", 0, 0);
+    }
 
     internal static bool Supported() =>
         OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
@@ -38,7 +53,7 @@ internal static class Sandbox
         string tag = nonce.ToString("N");
         var info = StartInfo("/usr/bin/systemd-run");
         void Add(params string[] args) { foreach (string arg in args) info.ArgumentList.Add(arg); }
-        Add("--system", "--no-ask-password", "--quiet", "--pipe", "--wait", "--collect", "--service-type=exec",
+        Add("--system", "--no-ask-password", "--quiet", "--pipe", "--wait", "--collect", "--service-type=exec", "--slice=system.slice",
             "--unit=poe-rooms-turn-" + tag, "--property=User=poert-" + tag[..24],
             "--property=DynamicUser=yes", "--property=UMask=0077",
             "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",

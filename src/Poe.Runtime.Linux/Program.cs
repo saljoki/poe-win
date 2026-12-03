@@ -12,10 +12,14 @@ internal static class Program
         {
             VerifyBoundary();
             if (args[0] == "--child-fixture") { await Task.Delay(Timeout.Infinite); return 1; }
+            using var output = Console.OpenStandardOutput();
+            output.WriteByte(Sandbox.Ready);
+            await output.FlushAsync();
             using var input = Console.OpenStandardInput();
             var request = await TurnFrame.ReadAsync<TurnRequest>(input, default);
             if (args[0] == "--hold-fixture")
             {
+                using var scratch = new FileStream("/tmp/turn.scratch", FileMode.CreateNew, FileAccess.Write, FileShare.None);
                 using var child = Process.Start(new ProcessStartInfo("/worker", "--child-fixture") { UseShellExecute = false })!;
                 // A supervisor crash closes stdin even while the fixture is busy; the unit owns the whole process tree.
                 int trailing = await input.ReadAsync(new byte[1]);
@@ -28,7 +32,7 @@ internal static class Program
                 TurnPurpose.Synthesis => "Synthetic Linux synthesis.",
                 _ => throw new ContractException(ErrorCode.InvalidInput)
             };
-            await TurnFrame.WriteAsync(Console.OpenStandardOutput(), new TurnResult(TurnStatus.Success, answer, null, null, []), default);
+            await TurnFrame.WriteAsync(output, new TurnResult(TurnStatus.Success, answer, null, null, []), default);
             return 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ContractException or InvalidOperationException)
