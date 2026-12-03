@@ -1,7 +1,7 @@
-namespace AdditionalProviderFixtures;
+namespace Poe.Providers.Additional;
 
 // A fake reservation ledger in integer micro-USD. There is deliberately no vendor API client.
-internal sealed class PaidBudget(long cap)
+public sealed class PaidBudget(long cap)
 {
     private sealed record Reservation(string Provider, long Reserved);
     private readonly Dictionary<Guid, Reservation> seen = [];
@@ -26,19 +26,20 @@ internal sealed class PaidBudget(long cap)
         }
     }
 
-    private readonly HashSet<Guid> settled = [];
+    private readonly Dictionary<Guid,long> settled = [];
     public string Settle(Guid turn, long? actual)
     {
         lock (gate)
         {
-            if (!seen.TryGetValue(turn, out var old) || settled.Contains(turn)) return "turn.no-open-reservation";
+            if (!seen.TryGetValue(turn, out var old)) return "turn.no-open-reservation";
+            if (settled.TryGetValue(turn,out long agreed)) return actual==agreed ? "paid.settled" : "turn.settlement-conflict";
             if (actual is null) return "paid.hold-reservation";
             if (actual < 0 || actual > old.Reserved)
             {
                 frozen = true;
                 return "paid.reconcile";
             }
-            settled.Add(turn);
+            settled.Add(turn,actual.Value);
             committed -= old.Reserved - actual.Value;
             return "paid.settled";
         }
