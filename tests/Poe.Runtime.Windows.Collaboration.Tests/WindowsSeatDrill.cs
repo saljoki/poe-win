@@ -162,7 +162,7 @@ internal static class WindowsSeatDrill
         using var host=WindowsIdentity.GetCurrent();acl.SetOwner(host.User!);
         acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid,null),PipeAccessRights.FullControl,AccessControlType.Deny));
         acl.AddAccessRule(new PipeAccessRule(host.User!,PipeAccessRights.FullControl,AccessControlType.Allow));
-        acl.AddAccessRule(new PipeAccessRule(seat,PipeAccessRights.Write|PipeAccessRights.Synchronize,AccessControlType.Allow));
+        acl.AddAccessRule(new PipeAccessRule(seat,PipeAccessRights.Write|PipeAccessRights.ReadAttributes|PipeAccessRights.Synchronize,AccessControlType.Allow));
         return NamedPipeServerStreamAcl.Create(name,PipeDirection.In,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.FirstPipeInstance,0,0,acl);
     }
 
@@ -194,13 +194,14 @@ internal static class WindowsSeatDrill
     {
         if(familyArg is not ("Claude" or "Codex"))return 2;
         var family=Enum.Parse<NativeFamily>(familyArg);
+        NamedPipeClientStream openPipe;
+        try {openPipe=FixtureReport.Connect(metrics);}
+        catch(UnauthorizedAccessException){return 52;}
+        catch(IOException){return 53;}
+        using var pipe=openPipe;
         Enrollment enrollment;
         try {enrollment=JsonSerializer.Deserialize<Enrollment>(File.ReadAllBytes(SeatFile(AppContext.BaseDirectory,family)))!;}
         catch(UnauthorizedAccessException){return 51;}
-        FileStream openPipe;
-        try {openPipe=FixtureReport.Connect(metrics);}
-        catch(Win32Exception e){return e.NativeErrorCode==5?52:53;}
-        using var pipe=openPipe;
         var observation=JsonSerializer.Deserialize<SeatObservation>(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory,family+".observation.json")))!;
         if(observation.ExpectedSid!=enrollment.Seat.AccountSid)throw new InvalidDataException("Mismatched fixture identity");
         using var inheritable=File.OpenHandle(observation.OwnCanary,FileMode.Open,FileAccess.Read,FileShare.Read);
@@ -230,6 +231,11 @@ internal static class WindowsSeatDrill
         string observation=PipeName(),metrics=PipeName();
         var layout=new SeatObservation(account.Sid.Value,peer.Sid,mode=="wrong-sid",own.Canary,peer.Canary,host.Config,host.Database,host.KeyFile,host.Pin,host.Port,observation);
         File.WriteAllText(Path.Combine(Path.GetDirectoryName(broker)!,seat.Family+".observation.json"),JsonSerializer.Serialize(layout));
+        WindowsIdentity.RunImpersonated(account.Token,()=>{
+            using var enrollmentFile=File.OpenRead(SeatFile(Path.GetDirectoryName(broker)!,seat.Family));
+            using var observationFile=File.OpenRead(Path.Combine(Path.GetDirectoryName(broker)!,seat.Family+".observation.json"));
+            Program.Require(enrollmentFile.Length>0 && observationFile.Length>0,$"{seat.Family}/{mode}: seat reads its protected fixture enrollment");
+        });
         await using var report=ReportPipe(observation,account.Sid);
         await using var measure=ReportPipe(metrics,account.Sid);
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(70));
