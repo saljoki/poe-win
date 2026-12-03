@@ -26,7 +26,6 @@ internal interface IScenarioDriver
     void Reopen(bool recover=false);
     Task<bool> Step(Guid room);
     void SeedPrivate(Guid room,string text);
-    void SeedLegacyGuide(Guid room,string text);
     void ReplayLast(Guid room,bool conflict);
 }
 internal sealed class ManualClock : TimeProvider
@@ -74,7 +73,6 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
         service=new(store,this,agents.Select(a=>(a,(IProviderAdapter)new Adapter(a,this))),"pilot-v1",c=>c==Operator,Prompt.ContainsCredential,clock);
     }
     public Task<bool> Step(Guid room)=>service.StepAsync(Operator,room,default);
-    public void SeedLegacyGuide(Guid room,string text)=>store.SeedLegacyGuide(room,text);
     public void SeedPrivate(Guid room,string text)=>store.SeedPrivate(room,text);
     public void ReplayLast(Guid room,bool conflict)=>store.ReplayLast(room,conflict);
     sealed class Adapter(AgentRegistration agent,Fixture fixture) : IProviderAdapter

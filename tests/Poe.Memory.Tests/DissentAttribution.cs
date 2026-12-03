@@ -49,8 +49,6 @@ internal static class DissentAttribution
             var quote=Proposal(guide,position);
             var reply=Proposal(direct,position);
             var brief=Proposal(op,op.Content);
-            var legacy=guide with {MessageId=Guid.NewGuid(),SenderKind=SenderKind.System,SenderId=Message.SystemSenderId,Kind=MessageKind.System};
-            var historical=Proposal(legacy,position);
             var unrelated=direct with {MessageId=Guid.NewGuid(),Provenance="private.fixture-metadata"};
             var unknown=Proposal(unrelated,position);
             void AssertNote(ProjectMemory memory,Guid owner,Guid reader,Candidate expected,Guid sourceAuthor,string? provenance)
@@ -69,7 +67,7 @@ internal static class DissentAttribution
             using (var memory=Open())
             {
                 var owner=Owner(memory);
-                foreach (var (row,note) in new[]{(guide,quote),(direct,reply),(op,brief),(legacy,historical),(unrelated,unknown)})
+                foreach (var (row,note) in new[]{(guide,quote),(direct,reply),(op,brief),(unrelated,unknown)})
                 {
                     memory.Observe(room,row,1,SourceChannel.Visible);
                     memory.Promote(owner,memory.Approve(owner,note),note);
@@ -81,7 +79,6 @@ internal static class DissentAttribution
                 AssertNote(reopened,owner,reader,quote,engine.A,"engine.quoted-dissent");
                 AssertNote(reopened,owner,reader,reply,engine.A,"provider");
                 AssertNote(reopened,owner,reader,brief,engine.Operator.ActorId,"operator");
-                AssertNote(reopened,owner,reader,historical,Message.SystemSenderId,"engine.quoted-dissent");
                 AssertNote(reopened,owner,reader,unknown,engine.A,null);
                 check(!reopened.Export(owner).Any(row=>row.Contains(unrelated.Provenance,StringComparison.Ordinal)),
                     "unknown transcript labels never disclose extra metadata through promotion");

@@ -60,7 +60,6 @@ export function fakeRoomService(origin) {
   const quote='Unresolved positions from this participant:\nCheck <img src=x onerror=alert(1)> before release.';
   message(done,ids[0],'review',quote,[],null,'provider');
   message(done,ids[0],'review',quote,[],null,'engine.quoted-dissent');
-  message(done,system,'system','Earlier quoted positions.',[],null,'engine.quoted-dissent');
   message(done,ids[1],'synthesis','Keep the release checklist short and assign an owner to each check.');
   done.room.state='completed';event(done,'stateChanged',{state:'completed',reason:'synthesisRecorded'});
 

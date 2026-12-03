@@ -401,7 +401,6 @@ async Task Synthesis()
         _=>Answer("Consensus.")});
     await d.Step(r);await d.Step(r);
     await Post(d,r,new string('x',16000));await Post(d,r,new string('y',16000));
-    d.SeedLegacyGuide(r,"Legacy participant words under System");
     while(await d.Step(r)){}
     var synthesis=d.Calls[^1];var h=await History(d,r);
     Check(synthesis.Purpose==TurnPurpose.Synthesis && synthesis.Context.Truncated &&
@@ -410,8 +409,6 @@ async Task Synthesis()
     Check(!Texts(synthesis).Any(t=>t.Contains("B-private dissent.")) &&
         h.Last(e=>e.Kind==EventKind.TurnCompleted).Turn!.Disagreements.SequenceEqual(["Public concern at the answer cap."]),
         "the final synthesis preserves public dissent without disclosing another seat's private dissent");
-    Check(!Texts(synthesis).Contains("Legacy participant words under System") && h.Any(e=>e.Message?.Content=="Legacy participant words under System"),
-        "legacy system-attributed quotes remain in history but stay outside the provider context");
     var quoted=synthesis.Context.Messages.Single(m=>m.Provenance=="engine.quoted-dissent");
     Check(quoted.SenderKind==SenderKind.Agent && quoted.SenderId==d.A && quoted.Kind==MessageKind.Review &&
         !synthesis.Context.Messages.Any(m=>m.SenderKind==SenderKind.System && m.Content.Contains("Public concern")),

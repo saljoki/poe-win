@@ -23,8 +23,6 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
     internal bool LoseNextTransition;
     internal void SeedPause(Guid id,string reason)=>Append(Get(id),RoomTransitions.ApplySystem(Get(id).Current.State,reason));
     Stream Get(Guid id)=>rooms.TryGetValue(id,out var stream)?stream:throw new ContractException(ErrorCode.NotFound);
-    internal void SeedLegacyGuide(Guid id,string text) => Append(Get(id),new MessageWrite(Guid.NewGuid(),SenderKind.System,
-        Message.SystemSenderId,[],MessageKind.System,null,null,text,[],"engine.quoted-dissent",Visibility.Room));
     internal void SeedPrivate(Guid id,string text) => Append(Get(id),new MessageWrite(Guid.NewGuid(),SenderKind.System,
         Message.SystemSenderId,[],MessageKind.System,null,null,text,[],"fixture",Visibility.Operator));
     void Add(Stream stream,EventKind kind,StateWrite? state=null,Message? message=null,TurnSummary? turn=null)

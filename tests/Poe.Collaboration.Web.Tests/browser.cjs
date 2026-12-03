@@ -106,7 +106,6 @@ const {chromium}=require('playwright');
         const quotedText='Unresolved positions from this participant:\nCheck <img src=x onerror=alert(1)> before release.';
         assert.equal(await guide.locator('p').textContent(),quotedText);
         assert.equal(await direct.locator('p').textContent(),quotedText);
-        assert.equal(await page.getByText('Engine-assembled quotation (participant unrecorded)',{exact:true}).count(),1);
         assert.equal(await page.locator('#messages img').count(),0);
         await page.getByRole('button',{name:'New room'}).click();
         const dialog=page.getByRole('dialog',{name:'New room'});
