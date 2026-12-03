@@ -5,7 +5,12 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
+using Microsoft.Data.Sqlite;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Poe.Contracts;
 using Poe.Collaboration.Engine;
 using Poe.Collaboration.Store;
@@ -72,10 +77,11 @@ internal static class Integration
         return await response.Content.ReadAsByteArrayAsync();
     }
 
-    internal static async Task Main()
+    internal static async Task Main(string[] args)
     {
+        if (args.Length != 0 && !args.SequenceEqual(["--offline-scheduler"])) throw new ArgumentException("Unknown integration test option.");
         string data = PrivateDirectory();
-        try { await Run(data); }
+        try { await Run(data,args.Length!=0); }
         finally { Directory.Delete(data, true); }
     }
 
@@ -90,12 +96,145 @@ internal static class Integration
         }
     }
 
-    static async Task Run(string data)
+    sealed class RetryLog : ILoggerProvider, ILogger
     {
+        internal TaskCompletionSource SawBusy { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ILogger CreateLogger(string category) => this;
+        public IDisposable? BeginScope<T>(T state) where T : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<T>(LogLevel level, EventId id, T state, Exception? exception, Func<T, Exception?, string> format)
+        {
+            if (id.Name == "RoomsPumpRetry" && state is IEnumerable<KeyValuePair<string,object?>> fields &&
+                fields.Any(x => x.Key == "Reason" && Equals(x.Value, nameof(ErrorCode.Unavailable)))) SawBusy.TrySetResult();
+        }
+        public void Dispose() { }
+    }
+
+    sealed class ControlledPump(Func<CancellationToken,Task> execute) : BackgroundService
+    {
+        protected override Task ExecuteAsync(CancellationToken stoppingToken) => execute(stoppingToken);
+    }
+
+    static async Task CheckExit(bool fault, bool requested)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pump = new ControlledPump(async ct => {
+            started.SetResult();
+            if (requested) await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            if (fault) throw new InvalidOperationException("fixed fixture");
+        });
+        var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+        builder.Services.AddSingleton<IHostLifetime, ConsoleLifetimeFixture>();
+        builder.Services.AddSingleton<IHostedService>(pump);
+        using var host = builder.Build();
+        var run = RoomsPilot.RunMonitoredAsync(host, pump);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        if (requested) host.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+        var status = await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(status == (requested ? 0 : 1), requested ? "operator shutdown exits successfully" :
+            fault ? "faulted scheduler exits nonzero" : "unexpected successful scheduler completion exits nonzero");
+    }
+
+    sealed class ConsoleLifetimeFixture : IHostLifetime
+    {
+        public Task WaitForStartAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
+    }
+
+    static async Task CheckPilotPolicy(RoomsPilot.PilotPolicy policy, Caller actor, Room room, AgentRegistration agent)
+    {
+        var request = new TurnRequest(room.RoomId, Guid.NewGuid(), agent.AgentId, 1, TurnPurpose.InitialAssessment,
+            RoomMode.Roundtable, "Author", new([], false, null), DateTimeOffset.UtcNow.AddMinutes(1), [Capability.StructuredResponse]);
+        async Task Decision(PolicyDecision expected, string label, Caller? c=null, Room? r=null, AgentRegistration? a=null, TurnRequest? t=null) =>
+            Check(await policy.AuthorizeTurnAsync(c ?? actor, r ?? room, a ?? agent, t ?? request, default) == expected, label);
+        await Decision(PolicyDecision.Permitted, "pilot policy permits the enrolled non-sensitive synthetic turn");
+        await Decision(PolicyDecision.Denied, "pilot policy requires authenticated operator", c:new(Guid.NewGuid()));
+        await Decision(PolicyDecision.Denied, "pilot policy requires its policy version", r:room with {PolicyVersion="unknown"});
+        await Decision(PolicyDecision.Denied, "pilot policy requires Roundtable", r:room with {Mode=RoomMode.Debate});
+        await Decision(PolicyDecision.Denied, "pilot policy refuses private classification", r:room with {Classification=Classification.Private});
+        await Decision(PolicyDecision.Denied, "pilot policy binds room identity", t:request with {RoomId=Guid.NewGuid()});
+        await Decision(PolicyDecision.Denied, "pilot policy binds requesting agent", t:request with {AgentId=Guid.NewGuid()});
+        var unknown = Guid.NewGuid();
+        await Decision(PolicyDecision.Denied, "pilot policy checks enrolled agent and provider pair",
+            a:agent with {AgentId=unknown}, t:request with {AgentId=unknown});
+        await Decision(PolicyDecision.Denied, "pilot policy checks room provider allowlist", r:room with {AllowedProviderIds=[unknown]});
+        await Decision(PolicyDecision.Denied, "pilot policy requires fixture.synthetic profile", a:agent with {ExecutionProfile="another.profile"});
+        await Decision(PolicyDecision.Denied, "pilot policy requires enabled registration", a:agent with {Enabled=false});
+        await Decision(PolicyDecision.Denied, "pilot policy requires permitted entitlement", a:agent with {PolicyStatus=Entitlement.Unknown});
+        await Decision(PolicyDecision.Denied, "pilot policy allows only StructuredResponse", t:request with {AllowedCapabilities=[Capability.StructuredResponse,Capability.ReadOnlyTools]});
+    }
+
+    static async Task CheckStoreRecovery(X509Certificate2 server, X509Certificate2 peer)
+    {
+        string data = PrivateDirectory();
+        try
+        {
+            var options = new RoomsPilot.Options(true, 8741, server.GetCertHashString(HashAlgorithmName.SHA256), peer.GetCertHashString(HashAlgorithmName.SHA256));
+            await using var host = await RoomsPilot.BuildAsync(options, server, data);
+            var services = host.Services;
+            var pump = services.GetRequiredService<RoomsPilot.PilotPump>();
+            var actor = services.GetRequiredService<Caller>();
+            var engine = services.GetRequiredService<RoomService>();
+            var retry = new RetryLog();
+            services.GetRequiredService<ILoggerFactory>().AddProvider(retry);
+            // Start the actual production pump, independently of whether this machine can open a listener.
+            await pump.StartAsync(default);
+            try
+            {
+                using (var locker = new SqliteConnection(new SqliteConnectionStringBuilder {
+                    DataSource=Path.Combine(data, "rooms.sqlite"), Pooling=false, DefaultTimeout=5 }.ToString()))
+                {
+                    locker.Open();
+                    using var hold = locker.CreateCommand();
+                    hold.CommandText = "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;";
+                    hold.ExecuteNonQuery();
+                    // Release only after the real store's timeout has surfaced as Unavailable to the real pump.
+                    var outcome = await Task.WhenAny(pump.ExecuteTask!, retry.SawBusy.Task).WaitAsync(TimeSpan.FromSeconds(30));
+                    Check(outcome == retry.SawBusy.Task, "scheduler reports real SQLite BUSY and schedules a retry");
+                }
+                Check(!pump.ExecuteTask!.IsCompleted, "real SQLite BUSY leaves the scheduler running for retry");
+                var agents = (await engine.ListAgentsAsync(actor, null, 2, default)).Items;
+                var create = new CreateRoom(Guid.NewGuid(), null, "Busy recovery", RoomMode.Roundtable,
+                    [new(agents[0].AgentId,"Author"),new(agents[1].AgentId,"Reviewer")], RoomLimits.Pilot, Classification.NonSensitive);
+                var room = await engine.CreateRoomAsync(actor, create, default);
+                await CheckPilotPolicy((RoomsPilot.PilotPolicy)services.GetRequiredService<IRoomPolicy>(), actor, room, agents[0]);
+                room = await engine.PostMessageAsync(actor,room.RoomId,new(room.Version,Guid.NewGuid(),[],MessageKind.Question,null,"Summarize the fixture."),default);
+                room = await engine.CommandAsync(actor, room.RoomId, RoomAction.Start, new(room.Version, Guid.NewGuid()), default);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                while (room.State == RoomState.Running)
+                {
+                    await Task.Delay(30, timeout.Token);
+                    room = await engine.GetRoomAsync(actor, room.RoomId, timeout.Token);
+                }
+                var events = await engine.EventsAsync(actor, room.RoomId, 0, 100, default);
+                Check(room.State==RoomState.Completed && events.Items.Count(e=>e.Kind==EventKind.TurnClaimed)==7 &&
+                    events.Items.Count(e=>e.Kind==EventKind.TurnCompleted)==7, "after the lock is released the same pump completes a new room exactly once");
+            }
+            finally { await pump.StopAsync(default); }
+        }
+        finally { Directory.Delete(data,true); }
+    }
+
+    static async Task Run(string data,bool offlineOnly)
+    {
+        await CheckExit(false, true);
+        await CheckExit(false, false);
+        await CheckExit(true, false);
+        foreach (var version in new[] { "3.36.99", "not-a-version" })
+        {
+            try { RoomsPilot.CheckSqliteVersion(version); throw new Exception("Unsupported SQLite accepted"); }
+            catch (InvalidDataException ex) { Check(ex.Message.Contains("3.37.0", StringComparison.Ordinal), "unsupported SQLite names minimum version"); }
+        }
+        Check(RoomsPilot.CheckSqliteVersion("3.37.0") == new Version(3,37,0), "minimum STRICT-capable SQLite version accepted");
         Check(await RoomsPilot.ServeAsync(data) == 0 && !Directory.EnumerateFileSystemEntries(data).Any(), "default-off entry creates no Rooms state");
         using var server = Certificate(true);
         using var peer = Certificate(false);
         using var stranger = Certificate(false);
+        var missingPin = stranger.GetCertHashString(HashAlgorithmName.SHA256);
+        try { RoomsPilot.FindServerCertificate(new X509Certificate2Collection(server), missingPin); throw new Exception("Absent certificate accepted"); }
+        catch (InvalidDataException ex) { Check(ex.Message.Contains(missingPin, StringComparison.Ordinal), "absent pinned server certificate identifies the requested SHA-256"); }
+        await CheckStoreRecovery(server,peer);
+        if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();
         int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
@@ -121,6 +260,8 @@ internal static class Integration
         await using (var host = await RoomsPilot.BuildAsync(config, server, data))
         {
             await host.StartAsync();
+            var addresses = host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses;
+            Check(addresses.SequenceEqual([origin.GetLeftPart(UriPartial.Authority)]), "Kestrel binds only the configured IPv4 loopback address");
             foreach (var denied in new X509Certificate2?[] { null, stranger })
             {
                 using var anonymous = Client(origin, server, denied);

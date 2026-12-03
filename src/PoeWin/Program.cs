@@ -11,6 +11,7 @@ using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -296,11 +297,36 @@ internal static class RoomsPilot
         Validate(options);
         using var certificates = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         certificates.Open(OpenFlags.ReadOnly);
-        using var server = certificates.Certificates.Single(c => c.HasPrivateKey &&
-            c.GetCertHashString(HashAlgorithmName.SHA256).Equals(options.ServerCertificate, StringComparison.OrdinalIgnoreCase));
+        using var server = FindServerCertificate(certificates.Certificates, options.ServerCertificate);
         await using var host = await BuildAsync(options, server, Path.Combine(root, "data"));
-        await host.RunAsync();
-        return 0;
+        return await RunMonitoredAsync(host, host.Services.GetRequiredService<PilotPump>());
+    }
+
+    internal static X509Certificate2 FindServerCertificate(X509Certificate2Collection certificates, string pin) =>
+        certificates.FirstOrDefault(c => c.HasPrivateKey &&
+            c.GetCertHashString(HashAlgorithmName.SHA256).Equals(pin, StringComparison.OrdinalIgnoreCase)) ??
+        throw new InvalidDataException($"Rooms server certificate with SHA-256 pin {pin} and a private key was not found in CurrentUser/My.");
+
+    // This owner is the only caller of StopAsync. A pump that completes before we stop it,
+    // including one whose exception triggered StopApplication, is an unsuccessful service run.
+    internal static async Task<int> RunMonitoredAsync(IHost host, BackgroundService pump)
+    {
+        var shutdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping
+            .Register(() => shutdown.TrySetResult());
+        await host.StartAsync();
+        try
+        {
+            var execution = pump.ExecuteTask ?? throw new InvalidOperationException("Rooms scheduler did not start.");
+            await Task.WhenAny(execution, shutdown.Task);
+            if (execution.IsCompleted)
+            {
+                Console.Error.WriteLine("Rooms scheduler ended unexpectedly.");
+                return 1;
+            }
+            return 0;
+        }
+        finally { await host.StopAsync(); }
     }
 
     static int Disabled()
@@ -353,6 +379,13 @@ internal static class RoomsPilot
         return true;
     });
 
+    internal static Version CheckSqliteVersion(string? value)
+    {
+        if (!Version.TryParse(value, out var version) || version < new Version(3, 37, 0))
+            throw new InvalidDataException("Rooms requires SQLite 3.37.0 or later for STRICT tables.");
+        return version;
+    }
+
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data)
     {
         Validate(options);
@@ -366,6 +399,14 @@ internal static class RoomsPilot
         {
             // Use Windows' SQLite only in the Rooms process. No sidecar or native extraction in a restricted worker.
             _ = WindowsSqlite.Value;
+        }
+        // Read the version from the same provider as the store, before schema initialization.
+        using (var probe = new SqliteConnection("Data Source=:memory:;Pooling=False"))
+        {
+            probe.Open();
+            using var command = probe.CreateCommand();
+            command.CommandText = "SELECT sqlite_version()";
+            Console.WriteLine($"Rooms SQLite version {CheckSqliteVersion(command.ExecuteScalar() as string)}");
         }
         var origin = new Uri($"https://127.0.0.1:{options.Port}/");
         var actor = new Caller(new Guid(Convert.FromHexString(options.OperatorCertificate).AsSpan(0, 16)));
@@ -396,7 +437,8 @@ internal static class RoomsPilot
             registrations.Add((await adapter.DiscoverAsync(default), adapter));
         }
         builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
-        builder.Services.AddHostedService<PilotPump>();
+        builder.Services.AddSingleton<PilotPump>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
         var app = builder.Build();
         try
         {
@@ -425,7 +467,7 @@ internal static class RoomsPilot
             Task.FromResult(PolicyDecision.Denied);
     }
 
-    sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor) : BackgroundService
+    internal sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor, ILogger<PilotPump> logger) : BackgroundService
     {
         public override async Task StartAsync(CancellationToken ct)
         {
@@ -434,18 +476,40 @@ internal static class RoomsPilot
         }
         protected override async Task ExecuteAsync(CancellationToken ct)
         {
+            int failures = 0;
             while (!ct.IsCancellationRequested)
             {
-                Guid? after = null;
-                while (true)
+                int delaySeconds = 1;
+                try
                 {
-                    var page = await store.ListAsync(after, RoomApi.MaxPageSize, ct);
-                    foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
-                        while (await engine.StepAsync(actor, room.RoomId, ct)) ct.ThrowIfCancellationRequested();
-                    if (page.Items.Length < RoomApi.MaxPageSize) break;
-                    after = page.Items[^1].RoomId;
+                    await StepRunningRoomsAsync(ct);
+                    failures = 0;
                 }
-                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+                catch (Exception e)
+                {
+                    // Preserve the engine's pending settlement. A retry steps the same coordinator.
+                    // Keep prompts, raw store/provider diagnostics and private paths out of the log.
+                    failures = Math.Min(failures + 1, 5);
+                    delaySeconds = 1 << (failures - 1);
+                    logger.LogWarning(new EventId(5101, "RoomsPumpRetry"),
+                        "Rooms scheduler pass failed ({Reason}). Retrying in {DelaySeconds}s.",
+                        e is ContractException contract ? contract.Code.ToString() : "Unexpected", delaySeconds);
+                }
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
+            }
+        }
+
+        async Task StepRunningRoomsAsync(CancellationToken ct)
+        {
+            Guid? after = null;
+            while (true)
+            {
+                var page = await store.ListAsync(after, RoomApi.MaxPageSize, ct);
+                foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
+                    while (await engine.StepAsync(actor, room.RoomId, ct)) ct.ThrowIfCancellationRequested();
+                if (page.Items.Length < RoomApi.MaxPageSize) return;
+                after = page.Items[^1].RoomId;
             }
         }
     }

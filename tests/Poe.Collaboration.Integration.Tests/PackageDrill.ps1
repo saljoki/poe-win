@@ -38,6 +38,29 @@ try {
     try { $reserve.Start(); $port = $reserve.LocalEndpoint.Port } finally { $reserve.Stop() }
     @{ Enabled=$true; Port=$port; ServerCertificate=$server.GetCertHashString('SHA256'); OperatorCertificate=$client.GetCertHashString('SHA256') } |
         ConvertTo-Json | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $rooms 'pilot.json')
+    $configFile = Join-Path $rooms 'pilot.json'
+    $privateAcl = Get-Acl -LiteralPath $configFile
+    $sharedProbe = $null
+    try {
+        # A valid config shared with standard users must be refused before opening the database or listener.
+        & icacls $configFile /grant '*S-1-5-32-545:R'
+        if ($LASTEXITCODE) { throw 'Could not grant fixture config read access.' }
+        $refusalLog = Join-Path $isolated 'shared-config.stderr'
+        $sharedProbe = Start-Process -FilePath $exe -ArgumentList 'rooms' -WorkingDirectory $isolated -PassThru -RedirectStandardError $refusalLog
+        if (!$sharedProbe.WaitForExit(15000)) { throw 'Packaged Rooms host accepted a shared configuration.' }
+        if ($sharedProbe.ExitCode -ne 1 -or
+            !([IO.File]::ReadAllText($refusalLog).Contains('Rooms configuration requires a private owner and DACL.')) -or
+            (Test-Path -LiteralPath (Join-Path $data 'rooms.sqlite'))) {
+            throw 'Shared config refusal did not stop before database initialization.'
+        }
+        Write-Host 'PASS packaged host refuses readable shared config before opening the database'
+    } finally {
+        if ($sharedProbe) {
+            if (!$sharedProbe.HasExited) { $sharedProbe.Kill($true); $sharedProbe.WaitForExit() }
+            $sharedProbe.Dispose()
+        }
+        Set-Acl -LiteralPath $configFile -AclObject $privateAcl
+    }
     $handler = [Net.Http.SocketsHttpHandler]::new()
     $handler.UseProxy = $false
     $handler.SslOptions.ClientCertificates = [Security.Cryptography.X509Certificates.X509CertificateCollection]::new()
@@ -49,7 +72,8 @@ try {
     $handler.SslOptions.CertificateChainPolicy = $trust
     $http = [Net.Http.HttpClient]::new($handler)
     $http.Timeout = [TimeSpan]::FromSeconds(3)
-    $process = Start-Process -FilePath $exe -ArgumentList 'rooms' -WorkingDirectory $isolated -PassThru
+    $hostLog = Join-Path $isolated 'host.stdout'
+    $process = Start-Process -FilePath $exe -ArgumentList 'rooms' -WorkingDirectory $isolated -PassThru -RedirectStandardOutput $hostLog
     $until = [DateTime]::UtcNow.AddSeconds(45)
     $response = $null
     do {
@@ -155,6 +179,11 @@ try {
     } finally { $child.Dispose() }
     $stillAvailable = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/agents").GetAwaiter().GetResult() | ConvertFrom-Json
     if ($stillAvailable.data.items.Count -ne 2) { throw 'Trusted operator lost access during the ordinary-user probe.' }
+    $process.Kill()
+    $process.WaitForExit()
+    $evidence = @(Get-Content -LiteralPath $hostLog | Where-Object { $_ -cmatch '^Rooms SQLite version [0-9]+(?:\.[0-9]+){2,3}$' })
+    if ($evidence.Count -ne 1) { throw 'Expected one packaged Windows SQLite startup version.' }
+    Write-Host $evidence[0]
     Write-Host 'PASS ordinary Windows account denied configuration, database and actual Rooms API'
     Write-Host 'PASS isolated PoeWin.exe, default-off regression, Windows SQLite and authenticated fixture inventory'
 } finally {

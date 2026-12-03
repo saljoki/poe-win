@@ -4,7 +4,7 @@ The first host uses the frozen v1 contract and Amendment 1. It connects the Room
 
 ## Enable on a disposable machine
 
-1. Publish with `dotnet publish src/PoeWin -c Release -r win-x64 -o out`. Keep the previous versioned package. The existing installer copies only `PoeWin.exe`. The Rooms process uses the SQLite supplied with Windows.
+1. Publish with `dotnet publish src/PoeWin -c Release -r win-x64 -o out`. Keep the previous versioned package. The existing installer copies only `PoeWin.exe`. The Rooms process checks the version of Windows' SQLite at startup. SQLite 3.37.0 or later is required for STRICT tables. The Windows package drill records the actual version.
 2. Under the installed `%ProgramFiles%\PoeWin`, create `rooms` and `rooms\data` on local NTFS. Protect both DACLs against inheritance and limit access to the host account, SYSTEM and Administrators. Give the host account write access to data. Keep the parent and configuration writable only by trusted administrators or the host account. The host checks config and state ownership, permissions and reparse points.
 3. Enroll a server-auth certificate with a 127.0.0.1 IP SAN, valid dates, and a private key accessible in the host account’s CurrentUser Personal store. Configure the browser to trust its issuer. Enroll a separate client-auth certificate in the operator’s browser. Pin each leaf certificate by its full SHA-256 hash.
 4. Write `rooms\pilot.json` using the following case-sensitive shape. Replace the placeholders with the actual 64 hex digits. No configuration file, or `Enabled: false`, disables the pilot. The dashboard and existing scheduled tasks do not start Rooms automatically.
@@ -14,6 +14,12 @@ The first host uses the frozen v1 contract and Amendment 1. It connects the Room
 ```
 
 5. Start the installed `PoeWin.exe rooms` as the configured host account. Open `https://127.0.0.1:8741/collaboration/` on that machine and select the enrolled client certificate. The exact loopback origin, request header and certificate are checked on mutations. Restart recovers an abandoned claim as unknown and paused. Inspect the transcript before restarting a paused room.
+
+## Scheduler operation
+
+While idle, the synthetic pilot examines the paged room inventory once a second. A failed pass leaves the coordinator and its pending settlement available for the next pass. After consecutive failures the retry delay doubles from one second to a maximum of 16 seconds. A successful pass restores the one-second interval. Repeated scheduler warnings warrant checking the private store and other processes holding it. An unexpected scheduler exit stops the host with a nonzero status. An operator-requested shutdown exits successfully. Check startup recovery before resuming an interrupted room.
+
+The full inventory poll suits this small pilot. A larger installation needs a measured active-room query or queue.
 
 ## Rollback
 
