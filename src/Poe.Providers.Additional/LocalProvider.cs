@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Poe.Contracts;
 
 namespace Poe.Providers.Additional;
@@ -20,6 +19,12 @@ public sealed class LocalProvider : IProviderAdapter
     public const string Model="fixture-local:checked";
     public const int MaxReplyBytes=32*1024;
     public const int MaxRetrySeconds=3600;
+    public const int MaxOutputTokens=8192;
+    const int TemplateReserve=128;
+    // C04 guarantees at most 2 KiB of renderer framing above the v1 snapshot.
+    public static int MinimumContextTokens => RoomLimits.Pilot.ContextBytes+2048+TemplateReserve+MaxOutputTokens;
+    readonly Func<TurnRequest,string>? renderPrompt;
+    readonly Func<string,bool>? containsCredential;
     readonly Route route;
     readonly AgentRegistration agent;
     readonly LocalEnrollment enrollment;
@@ -27,12 +32,14 @@ public sealed class LocalProvider : IProviderAdapter
     readonly LocalFixtureTransport transport;
     readonly TimeProvider clock;
     readonly Action<Guid,TimeSpan>? retryHint;
-    static readonly Regex Secret=new(@"(?:xai-[a-zA-Z0-9_-]{20,}|AIza[a-zA-Z0-9_-]{35})",RegexOptions.CultureInvariant|RegexOptions.NonBacktracking);
+
 
     public LocalProvider(Route route,AgentRegistration registration,LocalEnrollment enrollment,Func<Guid,RoomGeneration?> generation,
-        LocalFixtureTransport transport,TimeProvider? clock=null,Action<Guid,TimeSpan>? retryHint=null)
+        LocalFixtureTransport transport,TimeProvider? clock=null,Action<Guid,TimeSpan>? retryHint=null,
+        Func<TurnRequest,string>? renderPrompt=null, Func<string,bool>? containsCredential=null)
     {
         registration.Validate();this.route=route;agent=registration;this.enrollment=enrollment;
+        this.renderPrompt=renderPrompt;this.containsCredential=containsCredential;
         this.generation=generation;this.transport=transport;this.clock=clock??TimeProvider.System;this.retryHint=retryHint;
     }
 
@@ -49,7 +56,8 @@ public sealed class LocalProvider : IProviderAdapter
         if (!enrollment.LicenseApproved || agent.ModelId!=Model || enrollment.InstalledDigest!=enrollment.ApprovedDigest ||
             enrollment.ApprovedDigest is not {Length:64} || !enrollment.ApprovedDigest.All(char.IsAsciiHexDigit))
             return "local.approve-installed-model";
-        return enrollment.ContextTokens is <512 or >131072 ? "local.approve-context-window" : null;
+        if (enrollment.ContextTokens<MinimumContextTokens || enrollment.ContextTokens>131072) return "local.approve-context-window";
+        return renderPrompt==null || containsCredential==null ? "local.configure-prompt-boundary" : null;
     }
 
     public Task<AgentRegistration> DiscoverAsync(CancellationToken cancellation)
@@ -71,17 +79,19 @@ public sealed class LocalProvider : IProviderAdapter
             return Stop(TurnStatus.Denied,"turn.not-exportable");
         var room=generation(turn.RoomId);
         if (room==null || room.RoomId!=turn.RoomId || room.ProviderId!=agent.ProviderId || !room.ExportApproved ||
-            room.OutputTokens is <1 or >8192) return Stop(TurnStatus.Denied,"turn.not-exportable");
+            room.OutputTokens is <1 or >MaxOutputTokens) return Stop(TurnStatus.Denied,"turn.not-exportable");
         var remaining=turn.DeadlineUtc-clock.GetUtcNow();
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled,"turn.cancelled");
         if (remaining<=TimeSpan.Zero) return Stop(TurnStatus.TimedOut,"turn.timed-out");
 
-        string prompt=JsonSerializer.Serialize(new {role=turn.Role,purpose=turn.Purpose.ToString(),truncated=turn.Context.Truncated,
-            notice=turn.Context.TruncationNotice,messages=turn.Context.Messages.Select(m=>new {kind=m.Kind.ToString(),content=m.Content})});
-        if (Secret.IsMatch(prompt)) return Stop(TurnStatus.Denied,"turn.sensitive");
+        string prompt;
+        try { prompt=renderPrompt!(turn); }
+        catch (ContractException error) when (error.Code==ErrorCode.Denied) { return Stop(TurnStatus.Denied,"turn.sensitive"); }
+        catch (ContractException error) when (error.Code==ErrorCode.TooLarge) { return Stop(TurnStatus.Denied,"turn.context-budget"); }
+        if (string.IsNullOrWhiteSpace(prompt) || containsCredential!(prompt)) return Stop(TurnStatus.Denied,"turn.not-exportable");
         // Conservative fixture estimate: one token per serialized prompt byte plus a
         // 128-token allowance for the enrolled template. Reserve generation space too.
-        if ((long)Encoding.UTF8.GetByteCount(prompt)+128+room.OutputTokens>enrollment.ContextTokens)
+        if ((long)Encoding.UTF8.GetByteCount(prompt)+TemplateReserve+room.OutputTokens>enrollment.ContextTokens)
             return Stop(TurnStatus.Denied,"turn.context-budget");
         var maximum=TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds);
         using var deadline=new CancellationTokenSource(remaining<maximum?remaining:maximum,clock);
@@ -90,7 +100,7 @@ public sealed class LocalProvider : IProviderAdapter
         {
             using var client=new HttpClient(transport,disposeHandler:false){Timeout=Timeout.InfiniteTimeSpan};
             using var request=new HttpRequestMessage(HttpMethod.Post,Endpoint){Content=JsonContent.Create(new {
-                model=Model,messages=new[]{new {role="user",content=prompt}},stream=false,
+                model=Model,messages=new[]{new {role="user",content=prompt}},stream=false,truncate=false,shift=false,
                 options=new {num_ctx=enrollment.ContextTokens,num_predict=room.OutputTokens}
             })};
             var send=client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,stop.Token);
@@ -163,7 +173,7 @@ public sealed class LocalProvider : IProviderAdapter
             if (reason!="stop" || output>outputBudget) return Invalid();
             string? answer=message.GetProperty("content").GetString();
             if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer)>8192) return Invalid();
-            if (Secret.IsMatch(answer)) return Stop(TurnStatus.Denied,"reply.sensitive");
+            if (containsCredential!(answer)) return Stop(TurnStatus.Denied,"reply.sensitive");
             var result=new TurnResult(TurnStatus.Success,answer,usage,null,[]);
             result.Validate();return result;
         }
