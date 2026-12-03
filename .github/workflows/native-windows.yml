@@ -1,84 +1,59 @@
 name: Windows native pilot
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
-      drill:
-        description: Offline fixture scope
+      track:
+        description: Rooms fixture
+        required: true
         type: choice
-        options: [All, Pilot, Overnight, WhatsApp, Live]
-        default: All
-      runner:
-        description: Disposable Windows test runner
-        type: choice
-        options:
-          - windows-2025
-          - poe-win11-disposable
-        default: windows-2025
+        options: [c02, c03, c04, c05, c06, c07, c08, c09]
+      revision:
+        description: Full reviewed commit SHA from the selected branch
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
-  portable:
-    runs-on: ubuntu-latest
+  rooms:
+    if: github.ref == 'refs/heads/checks/rooms-review-dec3'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      TRACK: ${{ inputs.track }}
+      REVISION: ${{ inputs.revision }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - run: dotnet run --project tests/PoeWin.Tests -c Release
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: node --test tests/whatsapp.test.mjs
-      - shell: pwsh
+      - name: Select fixed Rooms test project
+        shell: pwsh
         run: |
-          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
-            $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { throw ($errors -join [Environment]::NewLine) }
+          if ($env:REVISION -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid commit' }
+          $projects = @{
+            c02='Poe.Collaboration.Store'; c03='Poe.Collaboration.Engine'
+            c04='Poe.Providers'; c05='Poe.Runtime.Windows.Collaboration'
+            c06='Poe.Collaboration.Web'; c07='Poe.Tools.Mcp'
+            c08='Poe.Memory'; c09='Poe.Providers.Additional'
           }
-          ./tests/TaskOwnership.ps1
-          ./tests/AcceptancePlan.ps1
-          ./tests/OvernightEnrollment.ps1
-  fixture:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
-    needs: portable
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 25
-    steps:
+          if (!$projects.ContainsKey($env:TRACK)) { throw 'Unknown project' }
+          "PROJECT=tests/$($projects[$env:TRACK]).Tests" | Out-File $env:GITHUB_ENV -Append
       - uses: actions/checkout@v4
         with:
+          ref: feature/poe2-${{ inputs.track }}
           persist-credentials: false
+      - name: Confirm reviewed revision and report Windows build
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne $env:REVISION) { throw 'Review head changed' }
+          $os=Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber), $env:REVISION"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: Verify ledger and state recovery
-        run: dotnet run --project tests/PoeWin.Tests -c Release
-      - name: Publish Windows x64 supervisor
-        run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
-      - name: Publish self-contained Windows x64 fixture stubs
-        run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
-      - name: Run offline Task Scheduler and account drills
-        env:
-          DRILL: ${{ inputs.drill || 'All' }}
-        shell: powershell
+      - name: Run Rooms project checks
+        shell: pwsh
         run: |
-          . ./tests/SchedulerEvidence.ps1
-          $since=Get-Date
-          $events=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
-          $wasEnabled=$events.IsEnabled
-          try {
-            if (-not $wasEnabled) { $events.IsEnabled=$true; $events.SaveChanges() }
-            . ./tests/NativeDrillPlan.ps1
-            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
-              Write-Host "Running $($stage.Name)"
-              $arguments=$stage.Arguments
-              try { & (Join-Path ./tests $stage.Script) @arguments }
-              catch { Write-PoeSchedulerEvidence $since; throw }
-            }
-          } finally {
-            try { if (-not $wasEnabled) { $events.IsEnabled=$false; $events.SaveChanges() } }
-            finally { $events.Dispose() }
+          dotnet --version
+          dotnet run --project $env:PROJECT -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:TRACK -eq 'c05') {
+            dotnet run --project $env:PROJECT -c Release --no-build -- --disposable-windows
+            exit $LASTEXITCODE
           }
