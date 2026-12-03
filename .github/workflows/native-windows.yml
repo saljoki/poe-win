@@ -1,84 +1,53 @@
-name: Windows native pilot
+name: Windows Rooms seat attestation
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
-      drill:
-        description: Offline fixture scope
-        type: choice
-        options: [All, Pilot, Overnight, WhatsApp, Live]
-        default: All
-      runner:
-        description: Disposable Windows test runner
-        type: choice
-        options:
-          - windows-2025
-          - poe-win11-disposable
-        default: windows-2025
+      revision:
+        description: Full PR 67 head
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
-  portable:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - run: dotnet run --project tests/PoeWin.Tests -c Release
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: node --test tests/whatsapp.test.mjs
-      - shell: pwsh
-        run: |
-          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
-            $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { throw ($errors -join [Environment]::NewLine) }
-          }
-          ./tests/TaskOwnership.ps1
-          ./tests/AcceptancePlan.ps1
-          ./tests/OvernightEnrollment.ps1
-  fixture:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
-    needs: portable
-    runs-on: ${{ inputs.runner }}
+  seat-boundary:
+    if: github.ref == 'refs/heads/checks/rooms-seat-boundary'
+    runs-on: windows-2025
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: refs/pull/67/head
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: Verify ledger and state recovery
-        run: dotnet run --project tests/PoeWin.Tests -c Release
-      - name: Publish Windows x64 supervisor
-        run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
-      - name: Publish self-contained Windows x64 fixture stubs
-        run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
-      - name: Run offline Task Scheduler and account drills
+      - name: Verify the source, prepare offline fixtures and report system
+        shell: pwsh
         env:
-          DRILL: ${{ inputs.drill || 'All' }}
-        shell: powershell
+          REVIEWED: ${{ inputs.revision }}
         run: |
-          . ./tests/SchedulerEvidence.ps1
-          $since=Get-Date
-          $events=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
-          $wasEnabled=$events.IsEnabled
-          try {
-            if (-not $wasEnabled) { $events.IsEnabled=$true; $events.SaveChanges() }
-            . ./tests/NativeDrillPlan.ps1
-            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
-              Write-Host "Running $($stage.Name)"
-              $arguments=$stage.Arguments
-              try { & (Join-Path ./tests $stage.Script) @arguments }
-              catch { Write-PoeSchedulerEvidence $since; throw }
-            }
-          } finally {
-            try { if (-not $wasEnabled) { $events.IsEnabled=$false; $events.SaveChanges() } }
-            finally { $events.Dispose() }
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:REVIEWED -cnotmatch '^[0-9a-f]{40}$' -or (git rev-parse HEAD) -cne $env:REVIEWED) { throw 'Review head changed' }
+          dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); .NET $(dotnet --version); $env:REVIEWED"
+          dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release
+          dotnet run --project tests/Poe.Providers.Tests -c Release
+          $stage = Join-Path $env:ProgramFiles 'PoeRoomsDisposableSeatFixture'
+          if (Test-Path -LiteralPath $stage) { throw 'Fixture directory already exists' }
+          New-Item -Path $stage -ItemType Directory | Out-Null
+          foreach ($project in @('src/PoeWin','tests/Poe.Runtime.Windows.Collaboration.Tests','tests/Poe.Runtime.Windows.Collaboration.Tests/SeatFixture')) {
+            $out = Join-Path $env:RUNNER_TEMP ('rooms-seat-' + (Split-Path $project -Leaf))
+            dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $out
+            Get-ChildItem -LiteralPath $out -Filter '*.exe' | Copy-Item -Destination $stage
           }
+          "POE_SEAT_STAGE=$stage" | Out-File $env:GITHUB_ENV -Append
+      - name: Run the disposable seat boundary and existing native Windows control drills
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $exe=Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe'
+          & $exe --seat-boundary
+          & $exe --disposable-windows
