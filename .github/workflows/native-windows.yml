@@ -6,7 +6,7 @@ on:
         description: Rooms fixture
         required: true
         type: choice
-        options: [c02, c03, c04, c05, c06, c07, c08, c09, c12, 54-credential-screen, compatibility-57-31]
+        options: [c02, c03, c04, c05, c06, c07, c08, c09, c12, 54-credential-screen, compatibility-57-31, c02-resolution-tests, dissent-attribution]
       revision:
         description: Full reviewed commit SHA from the selected branch
         required: true
@@ -32,6 +32,7 @@ jobs:
             c06='Poe.Collaboration.Web'; c07='Poe.Tools.Mcp'
             c08='Poe.Memory'; c09='Poe.Providers.Additional'; c12='Poe.Collaboration.Channels'
             '54-credential-screen'='Poe.Collaboration.Engine'
+            'c02-resolution-tests'='Poe.Collaboration.Store'; 'dissent-attribution'='Poe.Memory'
           }
           if (!$projects.ContainsKey($env:TRACK)) { throw 'Unknown project' }
           "PROJECT=tests/$($projects[$env:TRACK]).Tests" | Out-File $env:GITHUB_ENV -Append
@@ -48,6 +49,21 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        if: inputs.track == 'dissent-attribution'
+        with:
+          node-version: 22
+      - name: Prepare the browser fixture outside the checkout
+        if: inputs.track == 'dissent-attribution'
+        shell: pwsh
+        run: |
+          $browserTools = Join-Path $env:RUNNER_TEMP 'rooms-browser-tools'
+          npm install --prefix $browserTools --ignore-scripts --no-audit --no-fund --no-package-lock playwright@1.56.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+          if (!(Test-Path -LiteralPath $chrome -PathType Leaf)) { throw 'Hosted Chrome unavailable' }
+          "NODE_PATH=$browserTools/node_modules" | Out-File $env:GITHUB_ENV -Append
+          "CHROMIUM_EXECUTABLE=$chrome" | Out-File $env:GITHUB_ENV -Append
       - name: Run Rooms project checks
         shell: pwsh
         run: |
@@ -62,6 +78,14 @@ jobs:
             dotnet run --project tests/Poe.Providers.Tests -c Release
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             dotnet run --project tests/Poe.Providers.Additional.Tests -c Release
+            exit $LASTEXITCODE
+          }
+          if ($env:TRACK -eq 'dissent-attribution') {
+            dotnet run --project tests/Poe.Collaboration.Web.Tests -c Release
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            node tests/Poe.Collaboration.Web.Tests/browser.cjs
             exit $LASTEXITCODE
           }
   compatibility:
