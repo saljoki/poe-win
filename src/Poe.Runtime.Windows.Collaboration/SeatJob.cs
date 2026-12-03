@@ -37,7 +37,8 @@ internal static partial class SeatJob
         if(cancel.IsCancellationRequested)return Cancelled();
         if(!Environment.Is64BitProcess)return Refuse();
         using var pins=new Pins();
-        string? scratch=null;
+        ScratchLease? lease=null;
+        bool cleanupFailed=false;
         string failure="runtime.attestation_failed";
         TurnResult result;
         try
@@ -61,9 +62,9 @@ internal static partial class SeatJob
             pins.Image(seat.Executable,seat.ExecutableSha256);
             if(seat.Script!=null)pins.Image(seat.Script,seat.ScriptSha256!);
             failure="runtime.attestation_failed";
-            scratch=CreateScratch(local,sid);
-            using var scratchPin=new Pins();
-            scratchPin.DirectoryPath(scratch);
+            lease=ScratchLease.Create(local,sid);
+            using var scratchPin=lease.PinForExecution();
+            string scratch=lease.Path;
             var values=SeatEnvironment.Build(Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,scratch);
             if(values.Any(pair=>pair.Key.Contains('\0') || pair.Value.Contains('\0')))throw new InvalidDataException("Invalid seat environment");
             var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
@@ -74,13 +75,14 @@ internal static partial class SeatJob
         catch(Exception e) when(BoundaryFailure(e)){result=Refuse(failure);}
         finally
         {
-            if(scratch!=null)
+            if(lease!=null)
             {
-                try{RemoveScratch(scratch);scratch=null;}
-                catch(Exception e) when(BoundaryFailure(e)){ /* Cleanup uncertainty takes precedence below. */ }
+                try{lease.Remove();}
+                catch(Exception e) when(BoundaryFailure(e)){cleanupFailed=true;}
+                finally {lease.Dispose();}
             }
         }
-        return scratch==null?result:Unknown();
+        return cleanupFailed?Unknown():result;
     }
 
     static (string? Sid,bool Elevated,bool Admin,bool Unsplit) ObserveIdentity(WindowsIdentity identity)

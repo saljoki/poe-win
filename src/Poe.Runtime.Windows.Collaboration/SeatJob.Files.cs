@@ -9,13 +9,21 @@ namespace Poe.Runtime.Windows.Collaboration;
 internal static partial class SeatJob
 {
     [StructLayout(LayoutKind.Sequential)] struct FileTag { public FileAttributes Attributes; public uint Tag; }
-    [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int Size; public nint Descriptor; public int Inherit; }
+    [StructLayout(LayoutKind.Sequential)] readonly record struct FileId(ulong Volume,ulong Low,ulong High);
+    [StructLayout(LayoutKind.Sequential)] struct UnicodeName { public ushort Length,MaxLength; public nint Buffer; }
+    [StructLayout(LayoutKind.Sequential)] struct ObjectAttributes
+    { public uint Length; public nint Root,Name; public uint Flags; public nint Descriptor,SecurityQos; }
+    [StructLayout(LayoutKind.Sequential)] struct IoStatus { public nint Status; public nuint Information; }
     [DllImport("kernel32",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
     static extern SafeFileHandle CreateFileW(string path,uint access,uint share,nint security,uint disposition,uint flags,nint template);
     [DllImport("kernel32",SetLastError=true)]
     static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,out FileTag info,int length);
-    [DllImport("kernel32",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
-    static extern bool CreateDirectoryW(string path,ref SecurityAttributes security);
+    [DllImport("kernel32",EntryPoint="GetFileInformationByHandleEx",SetLastError=true)]
+    static extern bool QueryId(SafeFileHandle file,int kind,out FileId id,int length);
+    [DllImport("ntdll",ExactSpelling=true)]
+    static extern int NtCreateFile(out SafeFileHandle file,uint access,ref ObjectAttributes attributes,out IoStatus io,
+        nint allocation,uint fileAttributes,uint share,uint disposition,uint options,nint ea,uint eaSize);
+    [DllImport("ntdll",ExactSpelling=true)] static extern uint RtlNtStatusToDosError(int status);
 
     // Pin every checked component. Existing writers/deleters prevent a pin; reparse points are
     // inspected as entries rather than followed. The executable and script stay pinned through exit.
@@ -68,27 +76,72 @@ internal static partial class SeatJob
         }
     }
 
-    static string CreateScratch(string local,SecurityIdentifier sid)
+    // The creation handle identifies the original object even if its former name is reused.
+    // It shares delete so cleanup can acquire DELETE; the separate execution pin prevents
+    // replacement while the path is in the child environment and current-directory arguments.
+    internal sealed class ScratchLease : IDisposable
     {
-        string path=Path.Combine(local,"PoeRoom-"+Guid.NewGuid().ToString("N"));
-        var acl=new DirectorySecurity();
-        acl.SetOwner(sid);acl.SetAccessRuleProtection(true,false);
-        var inherit=InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit;
-        acl.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,inherit,PropagationFlags.None,AccessControlType.Allow));
-        var descriptor=GCHandle.Alloc(acl.GetSecurityDescriptorBinaryForm(),GCHandleType.Pinned);
-        try
+        readonly SafeFileHandle original;
+        internal string Path {get;}
+        ScratchLease(string path,SafeFileHandle original) {Path=path;this.original=original;}
+
+        internal static ScratchLease Create(string local,SecurityIdentifier sid)
         {
-            var security=new SecurityAttributes{Size=Marshal.SizeOf<SecurityAttributes>(),Descriptor=descriptor.AddrOfPinnedObject()};
-            Require(CreateDirectoryW(path,ref security),"create exclusive seat scratch");
-            return path;
+            string path=System.IO.Path.Combine(local,"PoeRoom-"+Guid.NewGuid().ToString("N"));
+            var acl=new DirectorySecurity();
+            acl.SetOwner(sid);acl.SetAccessRuleProtection(true,false);
+            acl.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+            var descriptor=GCHandle.Alloc(acl.GetSecurityDescriptorBinaryForm(),GCHandleType.Pinned);
+            nint buffer=0,name=0;
+            try
+            {
+                // NtCreateFile(FILE_CREATE | FILE_DIRECTORY_FILE) atomically returns a handle
+                // to a *new* directory. CreateDirectoryW followed by open would lose this identity.
+                var ntPath=@"\??\"+path;
+                buffer=Marshal.StringToHGlobalUni(ntPath);
+                var length=checked((ushort)(ntPath.Length*sizeof(char)));
+                var text=new UnicodeName {Length=length,MaxLength=checked((ushort)(length+sizeof(char))),Buffer=buffer};
+                name=Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeName>());
+                Marshal.StructureToPtr(text,name,false);
+                var attributes=new ObjectAttributes {Length=(uint)Marshal.SizeOf<ObjectAttributes>(),Name=name,
+                    Flags=0x40,Descriptor=descriptor.AddrOfPinnedObject()}; // OBJ_CASE_INSENSITIVE
+                int status=NtCreateFile(out var handle,0x100080,ref attributes,out _,0,0,
+                    (uint)(FileShare.ReadWrite|FileShare.Delete),2,0x00200021,0,0);
+                if(status<0){handle.Dispose();throw new Win32Exception((int)RtlNtStatusToDosError(status),"create and pin exclusive scratch");}
+                return new ScratchLease(path,handle);
+            }
+            finally{Marshal.FreeHGlobal(name);Marshal.FreeHGlobal(buffer);descriptor.Free();}
         }
-        finally{descriptor.Free();}
+
+        void CheckOriginal(SafeFileHandle entry)
+        {
+            Require(QueryId(original,18,out var expected,Marshal.SizeOf<FileId>()),"read original scratch identity");
+            Require(QueryId(entry,18,out var found,Marshal.SizeOf<FileId>()),"read current scratch identity");
+            Require(GetFileInformationByHandleEx(entry,9,out var tag,Marshal.SizeOf<FileTag>()),"inspect scratch root");
+            if(expected!=found || (tag.Attributes & (FileAttributes.Directory|FileAttributes.ReparsePoint|FileAttributes.Device))!=FileAttributes.Directory)
+                throw new InvalidDataException("Scratch root identity changed");
+        }
+
+        internal IDisposable PinForExecution()
+        {
+            var handle=CreateFileW(Path,0x80,(uint)FileShare.Read,0,3,0x02200000,0);
+            try
+            {
+                Require(!handle.IsInvalid,"pin scratch for execution");CheckOriginal(handle);
+                return handle;
+            }
+            catch{handle.Dispose();throw;}
+        }
+
+        internal void Remove()=>RemoveScratch(Path,CheckOriginal);
+        public void Dispose()=>original.Dispose();
     }
 
     [DllImport("kernel32",SetLastError=true)]
     static extern bool SetFileInformationByHandle(SafeFileHandle file,int kind,ref uint flags,int length);
 
-    static void RemoveScratch(string path)
+    static void RemoveScratch(string path,Action<SafeFileHandle> checkOriginal)
     {
         // Work as the seat. Hold each directory against replacement, open the reparse entry
         // itself, and unlink by handle. Even a read-only hard link is removed without changing
@@ -99,6 +152,7 @@ internal static partial class SeatJob
             if(depth>64 || ++count>16384)throw new IOException("Scratch exceeds cleanup budget");
             using var handle=CreateFileW(entry,0x10080,(uint)FileShare.Read,0,3,0x02200000,0);
             Require(!handle.IsInvalid,"open cleanup entry");
+            if(depth==0)checkOriginal(handle);
             Require(GetFileInformationByHandleEx(handle,9,out var info,Marshal.SizeOf<FileTag>()),"inspect cleanup entry");
             if((info.Attributes&(FileAttributes.ReparsePoint|FileAttributes.Directory))==FileAttributes.Directory)
                 foreach(var child in Directory.EnumerateFileSystemEntries(entry))RemoveEntry(child,depth+1);
