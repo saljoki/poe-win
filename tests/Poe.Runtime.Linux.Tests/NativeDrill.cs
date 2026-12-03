@@ -104,9 +104,17 @@ internal static class NativeDrill
     }
     static async Task WaitGone(Guid nonce, int[] pids)
     {
-        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var timer = Stopwatch.StartNew();
         while (Directory.Exists(Group(nonce)) || pids.Any(p => Directory.Exists("/proc/" + p)))
-            await Task.Delay(50, bound.Token);
+        {
+            if (timer.Elapsed > TimeSpan.FromSeconds(8))
+            {
+                foreach (int pid in pids.Where(p => Directory.Exists("/proc/" + p)))
+                    Console.Error.WriteLine("Retained test PID: " + File.ReadAllText($"/proc/{pid}/stat"));
+                throw new InvalidOperationException("Observed turn process or cgroup still present: " + nonce.ToString("N"));
+            }
+            await Task.Delay(50);
+        }
         Check(true, "turn cgroup removed and all observed processes gone");
     }
 

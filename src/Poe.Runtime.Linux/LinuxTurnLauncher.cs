@@ -3,9 +3,9 @@ using Poe.Contracts;
 
 namespace Poe.Runtime.Linux;
 
-// A host constructs one binding from its own enrollment after authorization. The request cannot specify a command or profile.
 internal sealed class CleanupUnverifiedException(Exception cause) : IOException("Transient unit cleanup could not be verified", cause);
 
+// A host constructs one binding after authorization. The request cannot specify a command or profile.
 public sealed class LinuxTurnLauncher : ITurnLauncher
 {
     readonly Guid room;
@@ -71,12 +71,16 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
         using var proc = Process.Start(Sandbox.Turn(nonce, remaining, hold)) ?? throw new IOException("Unit launch failed");
         var drain = proc.StandardError.BaseStream.CopyToAsync(Stream.Null);
         bool finished = false;
+        FileStream? kill = null;
         try
         {
             var ready = new byte[1];
             await proc.StandardOutput.BaseStream.ReadExactlyAsync(ready, ct);
             if (ready[0] != Sandbox.Ready || !Sandbox.LimitsEnforced(Sandbox.Cgroup(nonce)))
                 throw new IOException("Kernel resource limits were not verified");
+            // Pin this specific kernel group before handing the worker its first frame.
+            kill = new FileStream(Path.Combine(Sandbox.Cgroup(nonce), "cgroup.kill"), FileMode.Open,
+                FileAccess.Write, FileShare.ReadWrite, bufferSize: 1);
             // While the coordinator owns this pipe the worker can run. Closing it also stops an interrupted fixture.
             await TurnFrame.WriteAsync(proc.StandardInput.BaseStream, request, ct);
             var reply = await TurnFrame.ReadAsync<TurnResult>(proc.StandardOutput.BaseStream, ct);
@@ -89,22 +93,49 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
         }
         finally
         {
-            try { proc.StandardInput.Close(); }
-            catch (IOException) when (!finished) { /* Continue to the unit stop even on a broken pipe. */ }
-            if (!finished)
+            try
             {
-                // Stop by our own random unit name; no request text or provider value reaches systemctl.
-                // EOF prevents a racing worker from receiving more input; systemd also owns an absolute maximum lifetime.
-                try
+                if (!finished && kill != null)
                 {
+                    try { kill.WriteByte((byte)'1'); kill.Flush(); }
+                    catch (IOException) { /* A finished/collected unit may already be gone. Verify below. */ }
+                }
+            }
+            finally
+            {
+                kill?.Dispose();
+                try { proc.StandardInput.Close(); }
+                catch (IOException) when (!finished) { /* Continue to the unit stop on a broken pipe. */ }
+            }
+            try
+            {
+                if (!finished)
+                {
+                    // Before readiness no turn has been released. Close the creator and stop any queued unit.
                     try { if (!proc.HasExited) proc.Kill(); }
                     catch (InvalidOperationException) when (proc.HasExited) { }
                     finally { await StopUnitAsync(nonce); }
                     await Task.WhenAll(proc.WaitForExitAsync(), drain).WaitAsync(TimeSpan.FromSeconds(3));
                 }
-                catch (Exception error) when (error is IOException or TimeoutException or System.ComponentModel.Win32Exception or InvalidOperationException)
-                { throw new CleanupUnverifiedException(error); }
+                await VerifyCollectedAsync(nonce);
             }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or TimeoutException or System.ComponentModel.Win32Exception or InvalidOperationException)
+            { throw new CleanupUnverifiedException(error); }
+        }
+    }
+
+    static async Task VerifyCollectedAsync(Guid nonce)
+    {
+        string group = Sandbox.Cgroup(nonce);
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            // Directory.Exists also returns false on access errors. Require a kernel ENOENT.
+            try { _ = File.GetAttributes(group); }
+            catch (FileNotFoundException) { return; }
+            catch (DirectoryNotFoundException) { return; }
+            if (elapsed.Elapsed > TimeSpan.FromSeconds(5)) throw new IOException("Turn cgroup still exists");
+            await Task.Delay(40);
         }
     }
 

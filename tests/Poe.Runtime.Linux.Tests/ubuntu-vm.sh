@@ -67,6 +67,14 @@ UNIT
         else
             cat /proc/sys/kernel/random/boot_id > "$guest/first-boot"
             if ! "$binary" --native; then
+                # Report residual test units and zombies while the failing boot is still live.
+                for group in /sys/fs/cgroup/system.slice/poe-rooms-turn-*.service; do
+                    if [[ -d $group ]]; then
+                        printf 'Remaining cgroup: %s\n' "$group"
+                        cat "$group/cgroup.events" "$group/cgroup.procs" || true
+                    fi
+                done
+                ps -eo pid,ppid,stat,user:16,unit,comm | awk 'NR == 1 || $3 ~ /^Z/ || /poe-rooms-turn-/'
                 "$binary" --diagnose-unit || true
                 journalctl -b --no-pager -n 80 -u 'poe-rooms-turn-*' || true
                 exit 1
