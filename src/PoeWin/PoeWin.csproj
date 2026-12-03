@@ -14,4 +14,16 @@
     <DebugType>embedded</DebugType>
   </PropertyGroup>
   <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="Poe.Collaboration.Integration.Tests" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Poe.Collaboration.Engine/Poe.Collaboration.Engine.csproj" />
+    <ProjectReference Include="../Poe.Collaboration.Store/Poe.Collaboration.Store.csproj" />
+    <ProjectReference Include="../Poe.Collaboration.Web/Poe.Collaboration.Web.csproj" />
+    <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
+    <PackageReference Include="SQLitePCLRaw.provider.winsqlite3" Version="2.1.11" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
+    <!-- Windows supplies SQLite. The installed supervisor consists of PoeWin.exe alone. -->
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.13" ExcludeAssets="all" />
+  </ItemGroup>
 </Project>

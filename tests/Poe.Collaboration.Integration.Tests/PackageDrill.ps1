@@ -1,0 +1,199 @@
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$Payload)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'This drill requires a disposable GitHub-hosted Windows runner.'
+}
+$root = Join-Path $env:ProgramFiles 'PoeWin'
+if (Test-Path -LiteralPath $root) { throw 'The fixture requires an empty machine.' }
+$isolated = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
+$certs = @()
+$http = $null
+$process = $null
+$createdRoot = $false
+$fixtureUser = $null
+try {
+    $null = New-Item -ItemType Directory -Path $isolated
+    $exe = Join-Path $isolated 'PoeWin.exe'
+    Copy-Item -LiteralPath (Join-Path $Payload 'PoeWin.exe') -Destination $exe
+    $disabled = & $exe rooms
+    if ($LASTEXITCODE -ne 0 -or $disabled -ne 'Rooms pilot disabled.' -or (Test-Path $root)) {
+        throw 'Feature-off package changed state or failed.'
+    }
+    $null = New-Item -ItemType Directory -Path $root
+    $createdRoot = $true
+    $rooms = (New-Item -ItemType Directory -Path (Join-Path $root 'rooms')).FullName
+    $data = (New-Item -ItemType Directory -Path (Join-Path $rooms 'data')).FullName
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($directory in @($rooms, $data)) {
+        & icacls $directory /inheritance:r /grant:r ("*{0}:(OI)(CI)F" -f $sid)
+        if ($LASTEXITCODE -ne 0) { throw 'Fixture ACL creation failed.' }
+    }
+    $server = New-SelfSignedCertificate -Type Custom -Subject 'CN=Poe Rooms test server' -KeyUsage DigitalSignature -TextExtension @('2.5.29.17={text}IPAddress=127.0.0.1','2.5.29.37={text}1.3.6.1.5.5.7.3.1') -CertStoreLocation Cert:\CurrentUser\My
+    $certs += $server
+    $client = New-SelfSignedCertificate -Type Custom -Subject 'CN=Poe offline rooms fixture' -KeyUsage DigitalSignature -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.2' -CertStoreLocation Cert:\CurrentUser\My
+    $certs += $client
+    $reserve = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    try { $reserve.Start(); $port = $reserve.LocalEndpoint.Port } finally { $reserve.Stop() }
+    @{ Enabled=$true; Port=$port; ServerCertificate=$server.GetCertHashString('SHA256'); OperatorCertificate=$client.GetCertHashString('SHA256') } |
+        ConvertTo-Json | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $rooms 'pilot.json')
+    $configFile = Join-Path $rooms 'pilot.json'
+    $privateAcl = Get-Acl -LiteralPath $configFile
+    $sharedProbe = $null
+    try {
+        # A valid config shared with standard users must be refused before opening the database or listener.
+        & icacls $configFile /grant '*S-1-5-32-545:R'
+        if ($LASTEXITCODE) { throw 'Could not grant fixture config read access.' }
+        $refusalLog = Join-Path $isolated 'shared-config.stderr'
+        $sharedProbe = Start-Process -FilePath $exe -ArgumentList 'rooms' -WorkingDirectory $isolated -PassThru -RedirectStandardError $refusalLog
+        if (!$sharedProbe.WaitForExit(15000)) { throw 'Packaged Rooms host accepted a shared configuration.' }
+        if ($sharedProbe.ExitCode -ne 1 -or
+            !([IO.File]::ReadAllText($refusalLog).Contains('Rooms configuration requires a private owner and DACL.')) -or
+            (Test-Path -LiteralPath (Join-Path $data 'rooms.sqlite'))) {
+            throw 'Shared config refusal did not stop before database initialization.'
+        }
+        Write-Host 'PASS packaged host refuses readable shared config before opening the database'
+    } finally {
+        if ($sharedProbe) {
+            if (!$sharedProbe.HasExited) { $sharedProbe.Kill($true); $sharedProbe.WaitForExit() }
+            $sharedProbe.Dispose()
+        }
+        Set-Acl -LiteralPath $configFile -AclObject $privateAcl
+    }
+    $handler = [Net.Http.SocketsHttpHandler]::new()
+    $handler.UseProxy = $false
+    $handler.SslOptions.ClientCertificates = [Security.Cryptography.X509Certificates.X509CertificateCollection]::new()
+    $null = $handler.SslOptions.ClientCertificates.Add($client)
+    $trust = [Security.Cryptography.X509Certificates.X509ChainPolicy]::new()
+    $trust.TrustMode = 'CustomRootTrust'
+    $trust.RevocationMode = 'NoCheck'
+    $null = $trust.CustomTrustStore.Add($server)
+    $handler.SslOptions.CertificateChainPolicy = $trust
+    $http = [Net.Http.HttpClient]::new($handler)
+    $http.Timeout = [TimeSpan]::FromSeconds(3)
+    $hostLog = Join-Path $isolated 'host.stdout'
+    $process = Start-Process -FilePath $exe -ArgumentList 'rooms' -WorkingDirectory $isolated -PassThru -RedirectStandardOutput $hostLog
+    $until = [DateTime]::UtcNow.AddSeconds(45)
+    $response = $null
+    do {
+        if ($process.HasExited) { throw "Packaged host exited with $($process.ExitCode)." }
+        try {
+            # The generated loopback server must pass normal Windows trust and IP name validation.
+            $response = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/agents").GetAwaiter().GetResult() | ConvertFrom-Json
+        } catch { Start-Sleep -Milliseconds 200 }
+    } until ($response -or [DateTime]::UtcNow -ge $until)
+    if (!$response -or $response.data.items.Count -ne 2 -or !(Test-Path -LiteralPath (Join-Path $data 'rooms.sqlite'))) {
+        throw 'The isolated executable did not serve two fixtures from the Rooms store.'
+    }
+    # An ordinary Windows principal must also be refused by the actual packaged C06 routes.
+    $password = ConvertTo-SecureString ('aA7!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+    $fixtureUser = New-LocalUser -Name ('rooms' + [guid]::NewGuid().ToString('N').Substring(0, 10)) -Password $password
+    $diagnostic = Join-Path $root 'rooms-probe-status.txt'
+    [IO.File]::WriteAllText($diagnostic, 'pending')
+    & icacls $diagnostic /grant:r ("*{0}:W" -f $fixtureUser.SID.Value)
+    if ($LASTEXITCODE) { throw 'Could not grant fixture status-file write access.' }
+    $publicCert = Join-Path $root 'rooms-public-server.cer'
+    $null = Export-Certificate -Cert $server -FilePath $publicCert
+    $childScript = {
+        $ErrorActionPreference = 'Stop'
+        if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $env:POE_FIXTURE_SID) { exit 10 }
+        foreach ($name in @('pilot.json', 'data\rooms.sqlite')) {
+            try { [IO.File]::OpenRead([IO.Path]::Combine($env:POE_FIXTURE_ROOT, $name)).Dispose(); exit 11 }
+            catch [UnauthorizedAccessException] { }
+        }
+        $url = 'https://127.0.0.1:' + $env:POE_FIXTURE_PORT + '/api/v1/collaboration/rooms'
+        $reachable = [Net.Sockets.TcpClient]::new()
+        try { $reachable.Connect('127.0.0.1', [int]$env:POE_FIXTURE_PORT) } finally { $reachable.Dispose() }
+        $trust = [Security.Cryptography.X509Certificates.X509ChainPolicy]::new()
+        $trust.TrustMode = 'CustomRootTrust'
+        $trust.RevocationMode = 'NoCheck'
+        $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($env:POE_FIXTURE_SERVER)
+        $null = $trust.CustomTrustStore.Add($cert)
+        $handler = [Net.Http.SocketsHttpHandler]::new()
+        $handler.UseProxy = $false
+        $handler.AllowAutoRedirect = $false
+        # Negotiate client authentication in the TLS 1.2 handshake, before sending HTTP.
+        $handler.SslOptions.EnabledSslProtocols = [Security.Authentication.SslProtocols]::Tls12
+        $handler.SslOptions.CertificateChainPolicy = $trust
+        $handler.SslOptions.ClientCertificates = [Security.Cryptography.X509Certificates.X509CertificateCollection]::new()
+        $http = [Net.Http.HttpClient]::new($handler)
+        $http.Timeout = [TimeSpan]::FromSeconds(10)
+        try {
+            $response = $http.GetAsync($url).GetAwaiter().GetResult()
+            $status = [int]$response.StatusCode
+            [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, "HTTP $status")
+            if ($status -in 401,403) { exit 0 }
+            exit 12
+        } catch {
+            $errorObject = $_.Exception
+            while ($errorObject -isnot [Net.Http.HttpRequestException] -and $errorObject.InnerException) {
+                $errorObject = $errorObject.InnerException
+            }
+            if ($errorObject -isnot [Net.Http.HttpRequestException]) { exit 13 }
+            $kind = $errorObject.HttpRequestError.ToString()
+            $cause = $errorObject
+            $types = @($cause.GetType().Name)
+            while ($cause.InnerException) { $cause = $cause.InnerException; $types += $cause.GetType().Name }
+            $causeCode = if ($cause -is [Net.Sockets.SocketException]) { $cause.SocketErrorCode.ToString() } else { $cause.GetType().Name }
+            $native = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode.ToString('X8') } else { $cause.HResult.ToString('X8') }
+            $detail = "$kind $causeCode $native " + ($types -join '/')
+            [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, $detail)
+            # A completed TCP connection to this live mTLS server may close during TLS or before its first HTTP response.
+            if ($kind -in 'SecureConnectionError','ResponseEnded' -or
+                ($kind -eq 'ConnectionError' -and $causeCode -in 'ConnectionReset','ConnectionAborted') -or
+                ($detail -ceq 'Unknown ConnectionAborted 00002745 HttpRequestException/IOException/SocketException') -or
+                ($cause -is [ComponentModel.Win32Exception] -and $native -in '8009030C','8009030E','80090326' -and 'AuthenticationException' -in $types)) { exit 0 }
+            exit 14
+        } finally { $http.Dispose(); $cert.Dispose() }
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = [Environment]::SystemDirectory
+    $start.LoadUserProfile = $true
+    $start.UserName = $fixtureUser.Name
+    $start.Domain = '.'
+    $start.Password = $password
+    $start.Environment.Clear()
+    $start.Environment['SystemRoot'] = $env:SystemRoot
+    $start.Environment['WINDIR'] = $env:SystemRoot
+    $start.Environment['SystemDrive'] = $env:SystemDrive
+    $start.Environment['POWERSHELL_TELEMETRY_OPTOUT'] = '1'
+    $start.Environment['POE_FIXTURE_SERVER'] = $publicCert
+    $start.Environment['POE_FIXTURE_STATUS'] = $diagnostic
+    $start.Environment['POE_FIXTURE_PORT'] = [string]$port
+    $start.Environment['POE_FIXTURE_ROOT'] = $rooms
+    $start.Environment['POE_FIXTURE_SID'] = $fixtureUser.SID.Value
+    # CreateProcessWithLogonW accepts at most 1,024 command-line characters.
+    # The test account can read this fixed script through Program Files and cannot replace it.
+    $probe = Join-Path $root 'rooms-access-fixture.ps1'
+    Set-Content -LiteralPath $probe -Value $childScript.ToString() -Encoding ascii
+    foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive','-File',$probe)) { $start.ArgumentList.Add($arg) }
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        if (!$child.WaitForExit(30000)) { $child.Kill($true); throw 'Ordinary user probe timed out.' }
+        $result = [IO.File]::ReadAllText($diagnostic)
+        if ($result.Length -gt 320 -or $result -cnotmatch '^[A-Za-z0-9 /.-]+$') { $result = 'no valid transport status' }
+        Write-Host "Anonymous HTTPS result: $result"
+        if ($child.ExitCode) { throw "Ordinary user probe failed ($($child.ExitCode)): $result" }
+    } finally { $child.Dispose() }
+    $stillAvailable = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/agents").GetAwaiter().GetResult() | ConvertFrom-Json
+    if ($stillAvailable.data.items.Count -ne 2) { throw 'Trusted operator lost access during the ordinary-user probe.' }
+    $process.Kill()
+    $process.WaitForExit()
+    $evidence = @(Get-Content -LiteralPath $hostLog | Where-Object { $_ -cmatch '^Rooms SQLite version [0-9]+(?:\.[0-9]+){2,3}$' })
+    if ($evidence.Count -ne 1) { throw 'Expected one packaged Windows SQLite startup version.' }
+    Write-Host $evidence[0]
+    Write-Host 'PASS ordinary Windows account denied configuration, database and actual Rooms API'
+    Write-Host 'PASS isolated PoeWin.exe, default-off regression, Windows SQLite and authenticated fixture inventory'
+} finally {
+    if ($process) {
+        if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+    if ($fixtureUser) { Remove-LocalUser -SID $fixtureUser.SID }
+    if ($http) { $http.Dispose() }
+    foreach ($cert in $certs) { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey -ErrorAction Continue }
+    if ($createdRoot) { Remove-Item -LiteralPath $root -Force -Recurse }
+    if (Test-Path -LiteralPath $isolated) { Remove-Item -LiteralPath $isolated -Force -Recurse }
+}
