@@ -41,6 +41,7 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
             request.AllowedCapabilities.Any(c => !enrolled.Capabilities.Contains(c))) return Stop(TurnStatus.Denied);
         var budget = TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds);
         if (remaining > budget) remaining = budget;
+        var started = clock.GetTimestamp();
         using var deadline = new CancellationTokenSource(remaining, clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
         try
@@ -54,7 +55,11 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
         { return Stop(cancellation.IsCancellationRequested ? TurnStatus.Cancelled : TurnStatus.TimedOut); }
         catch (CleanupUnverifiedException) { return new(TurnStatus.Unknown, null, null, "runtime.cleanup_unverified", []); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ContractException)
-        { return Stop(TurnStatus.Denied); }
+        {
+            if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled);
+            if (deadline.IsCancellationRequested || clock.GetElapsedTime(started) >= remaining) return Stop(TurnStatus.TimedOut);
+            return Stop(TurnStatus.Denied);
+        }
     }
 
     static TurnResult Stop(TurnStatus status) => new(status, null, null, status switch {
@@ -130,7 +135,18 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
         var elapsed = Stopwatch.StartNew();
         while (true)
         {
-            // Directory.Exists also returns false on access errors. Require a kernel ENOENT.
+            // The unit has exited or systemctl stop has acknowledged it. Some systemd/kernel
+            // combinations leave the empty leaf behind after SIGKILL. populated is recursive;
+            // rmdir is non-recursive and the kernel also refuses a live/non-leaf cgroup.
+            try
+            {
+                if (File.ReadAllLines(Path.Combine(group, "cgroup.events")).Contains("populated 0"))
+                    Directory.Delete(group, recursive: false);
+            }
+            catch (FileNotFoundException) when (!Directory.Exists(group)) { return; }
+            catch (DirectoryNotFoundException) { return; }
+            catch (IOException) when (elapsed.Elapsed < TimeSpan.FromSeconds(5)) { }
+            // Check the directory itself; a missing control file alone never proves collection.
             try { _ = File.GetAttributes(group); }
             catch (FileNotFoundException) { return; }
             catch (DirectoryNotFoundException) { return; }
