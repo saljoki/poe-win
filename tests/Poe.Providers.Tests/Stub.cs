@@ -34,8 +34,10 @@ internal static class Stub
             || Directory.EnumerateFileSystemEntries(Environment.CurrentDirectory).Any()) return 2;
         Console.OpenStandardError().WriteByte(0x7e);
         using var input=new StreamReader(Console.OpenStandardInput(),new UTF8Encoding(false,true));
-        var request=Wire.Decode<TurnRequest>(Encoding.UTF8.GetBytes(await input.ReadToEndAsync()));
-        if (request.Context.Messages.Single().Content!=Program.Prompt) return 2;
+        using var prompt=JsonDocument.Parse(await input.ReadToEndAsync());
+        var row=prompt.RootElement.GetProperty("messages")[0];
+        if (row.GetProperty("content").GetString()!=Program.Prompt || row.GetProperty("trust").GetString()!="untrusted"
+            || row.GetProperty("senderKind").GetString()!="operator") return 2;
         if (scenario is "cancel" or "timeout") { await Task.Delay(TimeSpan.FromSeconds(30)); return 3; }
         if (scenario is "auth" or "limit") { Console.WriteLine(JsonSerializer.Serialize(new {type="fixture.error",code=scenario=="auth"?"login_required":"quota_exhausted"})); return 1; }
         Console.Error.WriteLine(Program.Canary);

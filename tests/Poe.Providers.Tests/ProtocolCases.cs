@@ -53,6 +53,9 @@ internal static class ProtocolCases
             check(Read(Build("answer","{\"input_tokens\":0,\"output_tokens\":-1}")).Status==TurnStatus.Failed,family+" rejects negative count");
             check(Read(Build("answer","{\"input_tokens\":9007199254740992}")).Status==TurnStatus.Failed,family+" rejects unsafe integer");
         }
+        var errorOnSuccess=NativeTranscript.Read(NativeFamily.Claude,
+            """{"type":"result","subtype":"success","is_error":true,"result":"withhold"}""",0);
+        check(errorOnSuccess.Status==TurnStatus.Failed && errorOnSuccess.Answer==null,"Claude refuses is_error even on success subtype and zero exit");
         TurnResult Claude(string usage)=>NativeTranscript.Read(NativeFamily.Claude,
             "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"hi\",\"usage\":"+usage+"}",0);
         check(Claude("{\"input_tokens\":4,\"cache_read_input_tokens\":2,\"output_tokens\":1}").Usage==new TokenUsage(null,1),

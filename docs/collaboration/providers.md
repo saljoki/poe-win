@@ -21,7 +21,7 @@ Only the matching `fixture.claude` and `fixture.codex` profiles can reach the na
 
 ### Transport and observable results
 
-The native fixture starts a new copy of its own test executable in an empty working directory and fresh home for every turn. The contract-encoded request travels through stdin. The argument vectors select structured output, ephemeral operation and the documented client-specific tool restrictions. The child independently enumerates its entire environment and checks the expected switches. The harness exercises its own protocol; pinned vendor binaries, machine error codes and effective Windows containment still need separate verification.
+The native fixture starts a new copy of its own test executable in an empty working directory and fresh home for every turn. The launcher validates the contract and sends the C04-rendered prompt over stdin. The argument vectors select structured output, ephemeral operation and the documented client-specific tool restrictions. The child independently enumerates its entire environment and checks the expected switches. The harness exercises its own protocol; pinned vendor binaries, machine error codes and effective Windows containment still need separate verification.
 
 | Observation | Contract result |
 | --- | --- |
@@ -33,6 +33,12 @@ The native fixture starts a new copy of its own test executable in an empty work
 | Deadline or cancellation | Stop and reap the child. Caller cancellation yields `cancelled`; elapsed deadline yields `timedOut`. |
 
 Run `dotnet run --project tests/Poe.Providers.Tests -c Release`. The fixtures require .NET 10 and use no external service, subscription or billable API.
+
+## Shared prompt and disclosure boundary
+
+C04 owns the model-facing text for native CLI and local providers. C11 constructs one `RoomPrompt(PoeWin.SecretScan.Matches)`. Its `Render(TurnRequest)` method validates the frozen v1 request, screens the raw role, truncation notice and message content, then writes a JSON prompt. Assignment fields contain the turn purpose, mode, round and room role. Every visible transcript row carries its sender kind and UUID, message identity, recipients, reply target, kind, quoted content and an explicit untrusted label. The fixed instruction applies that label to System messages too, because they can quote participants. Launcher capabilities and private runtime state stay outside the prompt.
+
+Use `Render` when writing native stdin. Pass the same instance’s `Render` and `ContainsCredential` methods to the C09 local adapter during C11 composition. The shared predicate uses the existing host screen for OpenAI, GitHub, private-key and token fields and also recognizes xAI and Google key shapes. Real outbound adapters must apply the predicate before publishing provider text. Rejected prompts return a typed refusal without quoting the matching data. Rendered text is capped at the maximum v1 snapshot size plus 2,048 framing bytes. [Additional-provider track](https://github.com/saljoki/poe-win/pull/53)
 
 ## Before enabling a live profile
 

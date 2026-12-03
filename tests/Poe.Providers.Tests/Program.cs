@@ -60,6 +60,7 @@ internal static class Program
                 reply.Answer==(purpose switch { TurnPurpose.PeerReply=>"Synthetic peer reply.",TurnPurpose.InitialAssessment=>"Synthetic initial assessment.",_=>"Synthetic synthesis." }),
                 "In-process synthetic "+purpose);
         }
+        PromptChecks.Run(Request(Registration(NativeFamily.Codex)), Check);
         ProtocolCases.Run(Check);
         Console.WriteLine($"{checks} provider checks passed");
         return 0;
@@ -203,7 +204,7 @@ internal static class Program
                 }
                 var captured=NativeTranscript.CaptureAsync(family,process.StandardOutput.BaseStream,
                     process.StandardError.BaseStream,Exit(),stop.Token);
-                await process.StandardInput.WriteAsync(Encoding.UTF8.GetString(Wire.Encode(request)));
+                await process.StandardInput.WriteAsync(new RoomPrompt(text => text.Contains(Canary,StringComparison.Ordinal)).Render(request));
                 process.StandardInput.Close();
                 if (scenario=="cancel") cancelCaller();
                 if (scenario=="timeout") expireDeadline();
