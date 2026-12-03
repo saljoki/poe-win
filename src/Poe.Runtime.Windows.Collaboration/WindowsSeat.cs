@@ -1,0 +1,66 @@
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using Poe.Contracts;
+using Poe.Providers;
+
+namespace Poe.Runtime.Windows.Collaboration;
+
+public sealed record SeatLimits(uint Processes=16, long ProcessBytes=1L<<30, long JobBytes=2L<<30)
+{
+    internal void Validate()
+    {
+        if (Processes is 0 or >32 || ProcessBytes is <=0 or >(2L<<30) || JobBytes < ProcessBytes || JobBytes > (4L<<30))
+            throw new ArgumentOutOfRangeException(nameof(SeatLimits));
+    }
+}
+
+// Supplied by the trusted coordinator, never decoded from a turn request.
+public sealed record WindowsSeat(NativeFamily Family, Guid AgentId, Guid ProviderId, string ModelId,
+    string AccountSid, string Executable, string ExecutableSha256, DateTimeOffset OperatorConsentUtc,
+    SeatLimits Limits, string? Script=null, string? ScriptSha256=null)
+{
+    internal string FamilyName => Family switch {
+        NativeFamily.Claude=>"claude", NativeFamily.Codex=>"codex", _=>throw new ArgumentOutOfRangeException(nameof(Family))
+    };
+    static bool SafeFile(string? path) => path is {Length:>3 and <=260} &&
+        Regex.IsMatch(path,@"\A[A-Za-z]:\\(?:[^\\/:*?""<>|\x00-\x1f]+\\)*[^\\/:*?""<>|\x00-\x1f]+\z",RegexOptions.CultureInvariant) &&
+        path.Split('\\').Skip(1).All(s=>!s.EndsWith('.') && !s.EndsWith(' ') &&
+            !Regex.IsMatch(s,@"\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])(?:\.|\z)",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant));
+    static bool Digest(string? value)=>value is {Length:64} && value.All(char.IsAsciiHexDigit);
+    static bool LocalAccount(string? value)=>value is {Length:>0 and <90} &&
+        Regex.IsMatch(value,@"\AS-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}\z",RegexOptions.CultureInvariant) &&
+        value.Split('-').Skip(4).All(s=>uint.TryParse(s,out _)) && uint.Parse(value.Split('-')[^1])>=1000;
+
+    internal void Validate(DateTimeOffset now,bool fixture=false)
+    {
+        if (!Enum.IsDefined(Family) || AgentId==Guid.Empty || ProviderId==Guid.Empty ||
+            string.IsNullOrWhiteSpace(ModelId) || ModelId.Length>128 || !LocalAccount(AccountSid) ||
+            OperatorConsentUtc==default || OperatorConsentUtc.Offset!=TimeSpan.Zero || OperatorConsentUtc>now ||
+            !SafeFile(Executable) || !Digest(ExecutableSha256) || Limits is null)
+            throw new ArgumentException("Invalid Windows seat enrollment");
+        Limits.Validate();
+        string name=Executable.Split('\\')[^1];
+        if (Script is null && ScriptSha256 is null && name.Equals(fixture ? "Poe.Rooms.SeatFixture.exe" : FamilyName+".exe",StringComparison.OrdinalIgnoreCase)) return;
+        if (!fixture && name.Equals("node.exe",StringComparison.OrdinalIgnoreCase) && SafeFile(Script) && Digest(ScriptSha256) &&
+            Regex.IsMatch(Script!,@"\.(?:js|cjs|mjs)\z",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant)) return;
+        throw new ArgumentException("An enrolled native executable or pinned Node entry point is required");
+    }
+
+    internal bool Admits(AgentRegistration agent, TurnRequest turn, bool fixture) =>
+        agent.Enabled && agent.PolicyStatus==Entitlement.Permitted && agent.AgentId==AgentId && turn.AgentId==AgentId &&
+        agent.ProviderId==ProviderId && agent.ModelId==ModelId && agent.ExecutionProfile==(fixture?"fixture.":"native.")+FamilyName &&
+        turn.Mode==RoomMode.Roundtable && agent.Capabilities.All(c=>c==Capability.StructuredResponse) &&
+        turn.AllowedCapabilities.All(c=>agent.Capabilities.Contains(c));
+
+    internal static bool MatchesDigest(Stream stream,string expected) =>
+        CryptographicOperations.FixedTimeEquals(SHA256.HashData(stream),Convert.FromHexString(expected));
+}
+
+internal static class SeatEnvironment
+{
+    internal static Dictionary<string,string> Build(string windows,string profile,string roaming,string local,string scratch) =>
+        new(StringComparer.OrdinalIgnoreCase) {
+            ["SystemRoot"]=windows,["WINDIR"]=windows,["USERPROFILE"]=profile,["HOME"]=profile,
+            ["APPDATA"]=roaming,["LOCALAPPDATA"]=local,["TEMP"]=scratch,["TMP"]=scratch
+        };
+}

@@ -5,5 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
-  <ItemGroup><ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
+    <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />
+  </ItemGroup>
 </Project>

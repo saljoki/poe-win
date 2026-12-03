@@ -24,7 +24,7 @@ internal static class WindowsJobDrill
         {
             var command=new ProcessStartInfo(Environment.ProcessPath!) {UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true};
             if (Path.GetFileNameWithoutExtension(command.FileName).Equals("dotnet",StringComparison.OrdinalIgnoreCase))
-                command.ArgumentList.Add(typeof(Program).Assembly.Location);
+                command.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory,typeof(Program).Assembly.GetName().Name+".dll"));
             command.ArgumentList.Add("--fixture-job-owner");
             using var owner=Process.Start(command)??throw new IOException("Fixed job owner did not start");
             try

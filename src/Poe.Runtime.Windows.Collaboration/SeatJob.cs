@@ -1,0 +1,199 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+using Poe.Contracts;
+using Poe.Providers;
+
+namespace Poe.Runtime.Windows.Collaboration;
+
+internal sealed record SeatMetrics(uint ProcessCount,long PeakJobBytes);
+
+// This predicate receives values read from the suspended process and its job by Attest.
+// The executable and optional script are separately pinned by open, hash-verified file handles.
+internal sealed record SeatAttestation(string? AccountSid,bool Elevated,bool Administrator,bool UnsplitToken,string ImagePath,
+    bool InJob,uint JobFlags,uint Processes,ulong ProcessBytes,ulong JobBytes)
+{
+    internal bool Allows(WindowsSeat seat)=>AccountSid==seat.AccountSid && !Elevated && !Administrator && UnsplitToken &&
+        string.Equals(ImagePath,seat.Executable,StringComparison.OrdinalIgnoreCase) && InJob && JobFlags==0x2308 &&
+        Processes==seat.Limits.Processes && ProcessBytes==(ulong)seat.Limits.ProcessBytes && JobBytes==(ulong)seat.Limits.JobBytes;
+}
+
+[SupportedOSPlatform("windows")]
+internal static partial class SeatJob
+{
+    static TurnResult Refuse(string code="runtime.attestation_failed")=>WindowsTurnLauncher.Stop(TurnStatus.Denied,code);
+    static TurnResult Unknown()=>WindowsTurnLauncher.Stop(TurnStatus.Unknown,"runtime.cleanup_unverified");
+    static TurnResult Cancelled()=>WindowsTurnLauncher.Stop(TurnStatus.Cancelled,"runtime.cancelled");
+    static bool BoundaryFailure(Exception e)=>e is Win32Exception or IOException or InvalidDataException or UnauthorizedAccessException or
+        System.Security.SecurityException or ArgumentException or InvalidOperationException or NotSupportedException;
+
+    internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null)
+    {
+        if(cancel.IsCancellationRequested)return Cancelled();
+        if(!Environment.Is64BitProcess)return Refuse();
+        using var pins=new Pins();
+        ScratchLease? lease=null;
+        bool cleanupFailed=false;
+        string failure="runtime.attestation_failed";
+        TurnResult result;
+        try
+        {
+            // Only the fixed fixture enrollment can reach this broker. Live clients need independent policy evidence.
+            seat.Validate(DateTimeOffset.UtcNow,fixture:true);
+            using var identity=WindowsIdentity.GetCurrent();
+            var sid=new SecurityIdentifier(seat.AccountSid);
+            var own=ObserveIdentity(identity);
+            if(own.Sid!=sid.Value || own.Elevated || own.Admin || !own.Unsplit)return Refuse();
+            string Folder(Environment.SpecialFolder name)
+            {
+                var value=Environment.GetFolderPath(name);
+                pins.DirectoryPath(value);
+                return value;
+            }
+            var profile=Folder(Environment.SpecialFolder.UserProfile);
+            var local=Folder(Environment.SpecialFolder.LocalApplicationData);
+            var roaming=Folder(Environment.SpecialFolder.ApplicationData);
+            failure="runtime.executable_changed";
+            pins.Image(seat.Executable,seat.ExecutableSha256);
+            if(seat.Script!=null)pins.Image(seat.Script,seat.ScriptSha256!);
+            failure="runtime.attestation_failed";
+            lease=ScratchLease.Create(local,sid);
+            using var scratchPin=lease.PinForExecution();
+            string scratch=lease.Path;
+            var values=SeatEnvironment.Build(Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,scratch);
+            if(values.Any(pair=>pair.Key.Contains('\0') || pair.Value.Contains('\0')))throw new InvalidDataException("Invalid seat environment");
+            var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
+                .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
+            result=await RunInJobAsync(seat,scratch,environment,prompt,cancel,measured);
+        }
+        catch(OperationCanceledException) when(cancel.IsCancellationRequested){result=Cancelled();}
+        catch(Exception e) when(BoundaryFailure(e)){result=Refuse(failure);}
+        finally
+        {
+            if(lease!=null)
+            {
+                try{lease.Remove();}
+                catch(Exception e) when(BoundaryFailure(e)){cleanupFailed=true;}
+                finally {lease.Dispose();}
+            }
+        }
+        return cleanupFailed?Unknown():result;
+    }
+
+    static (string? Sid,bool Elevated,bool Admin,bool Unsplit) ObserveIdentity(WindowsIdentity identity)
+    {
+        var token=identity.AccessToken;
+        Require(GetTokenInformation(token,20,out int elevated,sizeof(int),out var count) && count==sizeof(int),"read seat elevation");
+        Require(GetTokenInformation(token,18,out int type,sizeof(int),out count) && count==sizeof(int),"read seat elevation type");
+        return (identity.User?.Value,elevated!=0,new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator),type==1);
+    }
+
+    static void Attest(SafeProcessHandle process,SafeFileHandle job,WindowsSeat seat)
+    {
+        Require(IsProcessInJob(process,job,out bool inside),"attest create-time job membership");
+        Require(OpenProcessToken(process,0xA,out var token),"open suspended process token");
+        (string? Sid,bool Elevated,bool Admin,bool Unsplit) user;
+        using(token)
+        using(var child=new WindowsIdentity(token.DangerousGetHandle()))user=ObserveIdentity(child);
+        int chars=32768;
+        var actualPath=new StringBuilder(chars);
+        Require(QueryFullProcessImageNameW(process,0,actualPath,ref chars),"read suspended process image");
+        Require(QueryLimits(job,9,out var actual,Marshal.SizeOf<JobLimits>(),0),"read back kernel limits");
+        var evidence=new SeatAttestation(user.Sid,user.Elevated,user.Admin,user.Unsplit,actualPath.ToString(),inside,
+            actual.Basic.Flags,actual.Basic.Active,actual.ProcessMemory,actual.JobMemory);
+        if(!evidence.Allows(seat))throw new UnauthorizedAccessException("Seat attestation refused");
+    }
+
+    static async Task<TurnResult> RunInJobAsync(WindowsSeat seat,string scratch,string environment,string prompt,
+        CancellationToken cancel,Action<SeatMetrics>? measured)
+    {
+        using var job=CreateJobObjectW(0,0);
+        Require(!job.IsInvalid,"create seat job");
+        var limits=new JobLimits {Basic=new BasicLimits {Flags=JobFlags,Active=seat.Limits.Processes},
+            ProcessMemory=(nuint)seat.Limits.ProcessBytes,JobMemory=(nuint)seat.Limits.JobBytes};
+        Require(SetInformationJobObject(job,9,ref limits,Marshal.SizeOf<JobLimits>()),"configure seat job");
+        using var input=new AnonymousPipeServerStream(PipeDirection.Out,HandleInheritability.Inheritable);
+        using var output=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable);
+        using var error=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable);
+        cancel.ThrowIfCancellationRequested();
+        var child=StartSuspended(seat,job,scratch,environment,input,output,error);
+        using var process=child.Process;
+        using var thread=child.Thread;
+        var exit=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? writing=null;
+        Task<TurnResult>? capture=null;
+        TurnResult outcome=Refuse();
+        bool exited=false,clean=false;
+        try
+        {
+            input.DisposeLocalCopyOfClientHandle();output.DisposeLocalCopyOfClientHandle();error.DisposeLocalCopyOfClientHandle();
+            Attest(process,job,seat);
+            cancel.ThrowIfCancellationRequested();
+            Require(ResumeThread(thread)==1,"resume attested seat");
+            // Anonymous pipes are synchronous Windows handles. Use independent threads for both
+            // directions so a child filling stdout before reading stdin cannot block cancellation.
+            capture=Task.Run(()=>NativeTranscript.CaptureAsync(seat.Family,output,error,exit.Task,CancellationToken.None));
+            writing=Task.Run(async ()=>{
+                try {await input.WriteAsync(Encoding.UTF8.GetBytes(prompt));}
+                finally {input.Dispose();}
+            });
+            while(true)
+            {
+                cancel.ThrowIfCancellationRequested();
+                uint state=WaitForSingleObject(process,0);
+                if(state==0)break;
+                Require(state==258,"wait for seat exit");
+                await Task.Delay(30,cancel);
+            }
+            Require(GetExitCodeProcess(process,out uint code),"read seat exit status");
+            exit.TrySetResult(unchecked((int)code));exited=true;
+        }
+        catch(OperationCanceledException) when(cancel.IsCancellationRequested){outcome=Cancelled();}
+        catch(Exception e) when(BoundaryFailure(e)){outcome=Refuse();}
+        finally
+        {
+            // Terminate even on normal leader exit. A descendant can still own a pipe endpoint.
+            clean=await StopTreeAsync(job,measured);
+            exit.TrySetResult(1);
+        }
+        if(capture!=null && writing!=null)
+        {
+            var io=Task.WhenAll(writing,capture);
+            try
+            {
+                await io.WaitAsync(TimeSpan.FromSeconds(3));
+                if(exited)outcome=await capture;
+            }
+            catch(Exception e) when(e is TimeoutException || BoundaryFailure(e))
+            {
+                _=io.ContinueWith(static t=>_ = t.Exception,CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+                if(exited)outcome=WindowsTurnLauncher.Stop(TurnStatus.Failed,"runtime.io_failed");
+            }
+        }
+        return !clean?Unknown():cancel.IsCancellationRequested?Cancelled():outcome;
+    }
+
+    static async Task<bool> StopTreeAsync(SafeFileHandle job,Action<SeatMetrics>? measured)
+    {
+        if(!TerminateJobObject(job,1))return false;
+        var timer=Stopwatch.StartNew();
+        while(timer.Elapsed<TimeSpan.FromSeconds(5))
+        {
+            if(!QueryAccounting(job,1,out var stats,Marshal.SizeOf<Accounting>(),0))return false;
+            if(stats.Active==0)
+            {
+                if(measured!=null && QueryLimits(job,9,out var limits,Marshal.SizeOf<JobLimits>(),0))
+                    measured(new SeatMetrics(stats.Total,checked((long)limits.PeakJob)));
+                return true;
+            }
+            await Task.Delay(25);
+        }
+        return false;
+    }
+}

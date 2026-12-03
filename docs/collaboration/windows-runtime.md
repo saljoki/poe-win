@@ -194,3 +194,23 @@ PASS owner death terminated both pinned process handles
 - C05 and C11 must attest the suspended real process, registered executable, effective OS identity, non-inherited privileged handles, scope of its own official login profile, private workspace, scratch quota and egress. Repeat the peer, other-room, other-role and loopback refusals with the real process. Test client-side server authentication, ticket replay and interrupted turns. A failed attestation must not reach the provider's first instruction.
 - C06/C11 own Host, Origin, operator authentication, anti-CSRF checks, the actual service endpoint and any amendment to the present no-listener host spec. Keep operator tokens outside every agent profile. C03/C02 own visibility, bounded context and durable recovery through the frozen types.
 - C11 owns optional host wiring and independent native packaging. Obtain a security review independent of the builder before enabling any live execution. The operator must separately confirm current vendor entitlement and approve the exact non-sensitive pilot. [Issue #37](https://github.com/Saljoki/poe-win/issues/37)
+
+## Windows seat stand-in
+
+An enrollment binds a family, provider, agent, model, local account SID, consent, binary path and SHA-256. A Node entry point also needs a script path and SHA-256. Shell scripts and command shims are refused. The default limits are 16 processes, 1 GiB per process and 2 GiB for the job. The configurable hard maxima are twice those values.
+
+For the offline drill, the coordinator creates a per-turn local pipe, excludes network logons and grants its own identity and the enrolled seat access. A worker running in the dedicated seat connects to it. The worker checks the pipe owner against the expected host SID. Before sending a bounded contract frame the coordinator verifies the client SID and expected broker image. The broker uses the shared prompt renderer. Its child receives three standard-stream handles and a constructed seat environment. The seat uses its own profile, a fresh private working directory, and the same directory for TEMP and TMP. The request supplies no paths, arguments or environment variables.
+
+The broker hashes the pinned image, creates the process suspended in a non-breakaway kill-on-close job, reads the process identity and job limits from Windows, then resumes it. The result is parsed by the shared bounded transcript reader. Cancellation closes the turn only when the job is empty. Loss of cleanup proof returns `Unknown/runtime.cleanup_unverified`, and the caller discards any answer. Production scheduling and vendor login remain disabled pending the [client policy decision](providers.md#windows-seat-activation-gate) and the host integration.
+
+The runtime preserves an unverified cleanup result when cancellation or a deadline occurs. The current room engine can replace this result at durable settlement. Before connecting seats to rooms, the host integration must demonstrate that the persisted turn still says `Unknown/runtime.cleanup_unverified` for both an interrupted turn and an expired one. Enrollment must also prove that the seat SID belongs to a local ordinary account distinct from the operator, the Rooms host and each overnight role.
+
+The disposable Windows drill requires a standalone Windows Server 2025 x64 runner. Publish the boundary test project, its nested SeatFixture project, and PoeWin as single-file self-contained win-x64 executables. Copy only their executable payloads into the same administrator-owned Program Files directory, and run the following commands elevated on that disposable machine:
+
+```powershell
+.\Poe.Runtime.Windows.Collaboration.Tests.exe --seat-scratch
+.\Poe.Runtime.Windows.Collaboration.Tests.exe --seat-boundary
+.\Poe.Runtime.Windows.Collaboration.Tests.exe --disposable-windows
+```
+
+The first verifies private scratch identity and cleanup, the second exercises both enrolled stand-ins, and the third checks the original Windows controls. Native evidence and exact commands are recorded in the runtime PR. This exercise does not establish vendor entitlement or Windows 11 Pro sign-out/reboot behavior.

@@ -98,10 +98,33 @@ internal static class Program
         }
     }
 
+    sealed class UnverifiedCleanup(Action interrupt) : ITurnLauncher
+    {
+        public Task<TurnResult> LaunchAsync(AgentRegistration registration,TurnRequest request,CancellationToken cancellation)
+        {
+            interrupt();
+            if (!cancellation.IsCancellationRequested) throw new InvalidOperationException("Fixture failed to interrupt dispatch");
+            return Task.FromResult(new TurnResult(TurnStatus.Unknown,null,null,"runtime.cleanup_unverified",[]));
+        }
+    }
+
     static async Task CheckGates(NativeFamily family)
     {
         var r=Registration(family);
         var turn=Request(r);
+        IReadOnlyList<string> expectedArgs=family==NativeFamily.Claude
+            ? ["-p","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true}","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"]
+            : ["exec","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules","--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","-c","web_search=\"disabled\"","-"];
+        Check(NativeInvocation.Arguments(family).SequenceEqual(expectedArgs),family+" complete fixed argument vector including empty arguments");
+        foreach(var timer in new[]{false,true})
+        {
+            using var caller=new CancellationTokenSource();
+            var testClock=new FixtureClock();
+            var adapter=new NativeAdapter(family,r,new UnverifiedCleanup(()=>{if(timer)testClock.Expire!();else caller.Cancel();}),clock:testClock);
+            var uncertain=await adapter.InvokeAsync(turn,caller.Token);
+            Check(uncertain.Status==TurnStatus.Unknown && uncertain.DiagnosticCode=="runtime.cleanup_unverified",
+                family+" unverified job cleanup survives "+(timer?"deadline":"caller cancellation"));
+        }
         foreach (var (name,reg,request,paid,expected,health) in new (string,AgentRegistration,TurnRequest,bool,TurnStatus,ProviderHealth)[]{
             ("permitted fixture",r,turn,false,TurnStatus.Success,ProviderHealth.Ready),
             ("limited launch permissions",r with {Capabilities=[Capability.StructuredResponse,Capability.ReadOnlyTools]},turn,false,TurnStatus.Success,ProviderHealth.Ready),
@@ -109,7 +132,7 @@ internal static class Program
             ("disabled",r with {Enabled=false},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
             ("unverified",r with {PolicyStatus=Entitlement.Unknown},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
             ("denied entitlement",r with {PolicyStatus=Entitlement.Denied},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
-            ("live profile stays off",r with {ExecutionProfile="native."+family},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
+            ("live profile stays off",r with {ExecutionProfile="native."+family.ToString().ToLowerInvariant()},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
             ("other fixture profile",r with {ExecutionProfile=family==NativeFamily.Claude?"fixture.codex":"fixture.claude"},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
             ("paid fallback",r,turn,true,TurnStatus.Denied,ProviderHealth.Denied),
             ("tools even when advertised",r with {Capabilities=[Capability.ReadOnlyTools]},turn with {AllowedCapabilities=[Capability.ReadOnlyTools]},false,TurnStatus.Denied,ProviderHealth.Ready),

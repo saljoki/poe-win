@@ -5,8 +5,8 @@ namespace Poe.Providers;
 
 public enum NativeFamily { Claude, Codex }
 
-// Only a fixture registration can reach the launcher in this release. There is
-// no API-key route and the caller cannot select a command, account or endpoint.
+// The public injectable launcher handles fixture profiles only. Windows enrollment composes
+// its own guarded launcher; neither profile selection nor a request supplies a command.
 public sealed class NativeAdapter : IProviderAdapter
 {
     readonly AgentRegistration registration;
@@ -14,15 +14,17 @@ public sealed class NativeAdapter : IProviderAdapter
     readonly bool paidFallback;
     readonly TimeProvider clock;
     readonly string profile;
+    readonly bool pendingClientPolicy;
 
     public NativeAdapter(NativeFamily family, AgentRegistration registration, ITurnLauncher launcher,
         bool paidFallback = false, TimeProvider? clock = null)
-        : this(family switch {
-            NativeFamily.Claude => "fixture.claude", NativeFamily.Codex => "fixture.codex",
-            _ => throw new ArgumentOutOfRangeException(nameof(family))
-        }, registration,launcher,paidFallback,clock) {}
+        : this("fixture."+FamilyName(family),registration,launcher,paidFallback,clock) {}
 
-    NativeAdapter(string profile,AgentRegistration registration,ITurnLauncher launcher,bool paidFallback,TimeProvider? clock)
+    static string FamilyName(NativeFamily family)=>family switch {
+        NativeFamily.Claude=>"claude",NativeFamily.Codex=>"codex",_=>throw new ArgumentOutOfRangeException(nameof(family))
+    };
+
+    NativeAdapter(string profile,AgentRegistration registration,ITurnLauncher launcher,bool paidFallback,TimeProvider? clock,bool pendingClientPolicy=false)
     {
         if (registration == null) throw new ContractException(ErrorCode.InvalidInput);
         registration.Validate();
@@ -30,8 +32,13 @@ public sealed class NativeAdapter : IProviderAdapter
         this.registration = registration;
         this.launcher = launcher ?? throw new ArgumentNullException(nameof(launcher));
         this.paidFallback = paidFallback;
+        this.pendingClientPolicy = pendingClientPolicy;
         this.clock = clock ?? TimeProvider.System;
     }
+
+    // Restricted to the Windows composition root so public callers cannot inject a launcher for native.*.
+    internal static NativeAdapter ForUnverifiedWindowsSeat(NativeFamily family,AgentRegistration registration,ITurnLauncher launcher,
+        bool paidFallback,TimeProvider? clock) => new("native."+FamilyName(family),registration,launcher,paidFallback,clock,pendingClientPolicy:true);
 
     // Deterministic built-in for an unconnected demo. It has no process or I/O.
     public static IProviderAdapter CreateSynthetic(Guid agentId,Guid providerId) =>
@@ -57,7 +64,7 @@ public sealed class NativeAdapter : IProviderAdapter
         !paidFallback && registration.ExecutionProfile == profile;
 
     AgentRegistration Effective => registration with {
-        Enabled = Eligible,
+        Enabled = Eligible && !pendingClientPolicy,
         Capabilities = registration.Capabilities.Where(c => c == Capability.StructuredResponse).ToImmutableArray()
     };
 
@@ -70,7 +77,7 @@ public sealed class NativeAdapter : IProviderAdapter
     public Task<ProviderHealth> HealthAsync(CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        return Task.FromResult(Eligible ? ProviderHealth.Ready : ProviderHealth.Denied);
+        return Task.FromResult(Eligible && !pendingClientPolicy ? ProviderHealth.Ready : ProviderHealth.Denied);
     }
 
     public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken cancellation)
@@ -80,7 +87,7 @@ public sealed class NativeAdapter : IProviderAdapter
         if (!Eligible || request.Mode != RoomMode.Roundtable || request.AgentId != registration.AgentId ||
             request.AllowedCapabilities.Any(capability => capability != Capability.StructuredResponse ||
                 !registration.Capabilities.Contains(capability)))
-            return Stop(TurnStatus.Denied);
+            return pendingClientPolicy ? new(TurnStatus.Denied,null,null,"runtime.containment_unverified",[]) : Stop(TurnStatus.Denied);
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled);
         TimeSpan remaining = request.DeadlineUtc - clock.GetUtcNow();
         if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut);
@@ -90,9 +97,13 @@ public sealed class NativeAdapter : IProviderAdapter
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation,deadline.Token);
         try
         {
-            var result = await launcher.LaunchAsync(Effective, request, stop.Token);
-            stop.Token.ThrowIfCancellationRequested();
+            // An enrolled Windows launcher needs the original registration to check the supplied
+            // IDs, model and capabilities before returning the version-specific policy refusal.
+            var result = await launcher.LaunchAsync(pendingClientPolicy ? registration : Effective, request, stop.Token);
             result.Validate();
+            // Unverified process-tree cleanup takes precedence even if the deadline or caller fired.
+            if (result.Status==TurnStatus.Unknown && result.DiagnosticCode=="runtime.cleanup_unverified") return result;
+            stop.Token.ThrowIfCancellationRequested();
             return result;
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
