@@ -115,6 +115,7 @@ public sealed partial class RoomService
         if (pendingCompletion is {} pending) await PersistCompletion(pending);
         var room=await store.GetAsync(roomId,ct);
         if (room.State!=RoomState.Running) return null;
+        if (containsCredential==null) throw new ContractException(ErrorCode.Unavailable);
         if (room.Mode!=RoomMode.Roundtable || room.Classification!=Classification.NonSensitive || room.PolicyVersion!=policyVersion)
         { await SystemChange(room,RoomReasons.PolicyDenied,ct); return null; }
         var schedule=new Schedule(room);
@@ -153,6 +154,10 @@ public sealed partial class RoomService
         return active=new(room,request,deadline,slot+1==slots,schedule.BroadcastHistory,new CancellationTokenSource());
     }
 
+    bool SensitiveResult(TurnResult result) =>
+        result.Answer is {} answer && Sensitive(answer) || result.Disagreements.Any(Sensitive) ||
+        result.DiagnosticCode is {} code && Sensitive(code);
+
     async Task<(TurnResult Result,MessageWrite? Message)> Invoke(Caller caller,ActiveTurn turn,
         CancellationToken cancellation,CancellationToken timeout)
     {
@@ -172,12 +177,19 @@ public sealed partial class RoomService
             cancellation.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.Request.DeadlineUtc) return (Stopped(TurnStatus.TimedOut),null);
             var raw=await entry.Adapter.InvokeAsync(turn.Request,cancellation);
-            if (turn.Request.Purpose==TurnPurpose.Synthesis && raw.Status==TurnStatus.Success && !raw.Disagreements.IsDefault)
+            // Bound all free text before invoking the host screen. Routing is validated separately by Project.
+            (raw with {Reply=null}).Validate();
+            if (raw.DiagnosticCode=="reply.sensitive" || SensitiveResult(raw))
+                return (Stopped(TurnStatus.Failed,raw.Usage,"reply.sensitive"),null);
+            if (turn.Request.Purpose==TurnPurpose.Synthesis && raw.Status==TurnStatus.Success)
             {
-                (raw with {Reply=null}).Validate();
                 raw=raw with {Disagreements=SynthesisDisagreements(raw.Disagreements,turn.BroadcastHistory)};
             }
             var (result,message)=Roundtable.Project(turn.Room,turn.Request,raw);
+            // Projection may combine separately clean strings or copy earlier public dissent into a synthesis.
+            if (result.Answer is {} content && raw.Answer!=content && Sensitive(content) ||
+                turn.Request.Purpose==TurnPurpose.Synthesis && result.Disagreements.Any(Sensitive))
+                return (Stopped(TurnStatus.Failed,result.Usage,"reply.sensitive"),null);
             if (result.DiagnosticCode?.StartsWith("engine.",StringComparison.Ordinal)==true)
                 result=result with {DiagnosticCode="provider.diagnostic"};
             return (result,message);

@@ -13,14 +13,16 @@ public sealed partial class RoomService : IRoomService
     readonly Func<Caller,bool> authenticated;
     readonly ImmutableDictionary<Guid,(AgentRegistration Registration,IProviderAdapter Adapter)> agents;
     readonly TimeProvider clock;
+    readonly Func<string,bool>? containsCredential;
     readonly string policyVersion;
     readonly SemaphoreSlim gate=new(1,1);
     ActiveTurn? active;
 
     public RoomService(IRoomStore store,IRoomPolicy policy,IEnumerable<(AgentRegistration Registration,IProviderAdapter Adapter)> registrations,
-        string policyVersion,Func<Caller,bool> authenticated,TimeProvider? clock=null)
+        string policyVersion,Func<Caller,bool> authenticated,TimeProvider? clock=null,Func<string,bool>? containsCredential=null)
     {
         this.store=store; this.policy=policy; this.authenticated=authenticated;
+        this.containsCredential=containsCredential;
         this.policyVersion=policyVersion; this.clock=clock??TimeProvider.System;
         agents=registrations.ToImmutableDictionary(a=>a.Registration.AgentId);
         foreach (var (registration,adapter) in agents.Values)
@@ -32,6 +34,13 @@ public sealed partial class RoomService : IRoomService
         if (caller is null || caller.ActorId==Guid.Empty || !authenticated(caller))
             throw new ContractException(ErrorCode.Unauthorized);
     }
+    bool Sensitive(string value)
+    {
+        if (containsCredential==null) throw new ContractException(ErrorCode.Unavailable);
+        try { return containsCredential(value); }
+        catch (Exception e) when (e is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
+    }
+
     static MutationIdentity Mutation(Caller caller,Guid key,string operation,IContract input) =>
         new(caller.ActorId,key,operation,Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(input))));
 
@@ -58,6 +67,7 @@ public sealed partial class RoomService : IRoomService
         input.Validate();
         if (input.Mode!=RoomMode.Roundtable || input.Classification!=Classification.NonSensitive ||
             input.Participants.Any(p=>!agents.ContainsKey(p.AgentId))) throw new ContractException(ErrorCode.Denied);
+        if (Sensitive(input.Title) || input.Participants.Any(p=>Sensitive(p.Role))) throw new ContractException(ErrorCode.Denied);
         var room=new Room(Guid.NewGuid(),input.ProjectId,input.Title,input.Mode,RoomState.Draft,1,clock.GetUtcNow(),
             input.Participants,input.Limits,input.Classification,policyVersion,Visibility.Room,
             [..input.Participants.Select(p=>agents[p.AgentId].Registration.ProviderId).Distinct()]);
@@ -128,6 +138,7 @@ public sealed partial class RoomService : IRoomService
         Authorize(caller);
         if (input==null) throw new ContractException(ErrorCode.InvalidInput);
         input.Validate();
+        if (Sensitive(input.Content)) throw new ContractException(ErrorCode.Denied);
         var mutation=Mutation(caller,input.IdempotencyKey,"postMessage",input);
         await gate.WaitAsync(cancellation);
         try

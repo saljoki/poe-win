@@ -39,6 +39,11 @@ public sealed partial class RoomService
         }
         if (notes.Count==0) return false;
         if (!mayAppend) throw new ContractException(ErrorCode.Unavailable);
+        if (notes.Any(note=>Sensitive(note.Content)))
+        {
+            await SystemChange(room,RoomReasons.PolicyDenied,ct);
+            return true;
+        }
         var batch=new Inventory<MessageWrite>(notes.ToImmutable());
         var mutation=Mutation(new(Message.SystemSenderId),Guid.NewGuid(),"synthesisGuide",batch);
         await store.AppendAsync(room.RoomId,room.Version,mutation,[..batch.Items],ct);
