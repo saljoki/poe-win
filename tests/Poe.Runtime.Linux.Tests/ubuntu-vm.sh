@@ -46,9 +46,10 @@ if [[ ${1:-} == --guest-setup || ${1:-} == --guest-drill ]]; then
         cat > /etc/systemd/system/poe-c10-drill.service <<UNIT
 [Unit]
 Description=Disposable offline Rooms boundary drill
-After=cloud-final.service
+After=local-fs.target
 [Service]
 Type=oneshot
+RemainAfterExit=yes
 ExecStart=/bin/bash $guest/runner.sh --guest-drill
 TimeoutStartSec=15min
 [Install]
@@ -144,16 +145,22 @@ accel=tcg
 cpu=max
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; cpu=host; fi
 echo "Disposable guest accelerator $accel; no guest network"
-for boot in first second; do
-    timeout --kill-after=10s 18m qemu-system-x86_64 -accel "$accel" -cpu "$cpu" -smp 2 -m 3072 \
-        -smbios type=1,product=PoeC10OfflineDrill -display none -serial stdio -monitor none -nic none -no-reboot \
-        -drive "if=virtio,format=qcow2,file=$work/guest.qcow2" -cdrom "$work/seed.iso" \
-        | tee "$work/$boot-console"
-    if grep -Fq POE_C10_GUEST_FAILURE "$work/$boot-console"; then fail "$boot boot failed"; fi
-    if [[ $boot == first ]]; then
-        grep -Fq POE_C10_INSTALLER_RERUN_PASSED "$work/$boot-console"
-        grep -Fq POE_C10_READY_TO_REBOOT "$work/$boot-console"
-    else
-        grep -Fq POE_C10_SECOND_BOOT_PASSED "$work/$boot-console"
-    fi
-done
+# A guest reboot resets this virtual machine. Its KVM handle and disk stay open until
+# --after-reboot powers it off, so the host need not acquire /dev/kvm a second time.
+timeout --kill-after=10s 30m qemu-system-x86_64 -accel "$accel" -cpu "$cpu" -smp 2 -m 3072 \
+    -smbios type=1,product=PoeC10OfflineDrill -display none -serial stdio -monitor none -nic none \
+    -drive "if=virtio,format=qcow2,file=$work/guest.qcow2" -cdrom "$work/seed.iso" \
+    | tee "$work/console"
+awk '
+    { sub(/\r$/, "") }
+    /POE_C10_GUEST_FAILURE/ { failed=1 }
+    /^POE_C10_INSTALLER_RERUN_PASSED$/ { if (stage != 0) failed=1; stage=1 }
+    /^Ubuntu [^;]+; kernel .*; systemd .*; boot [[:xdigit:]-]+$/ {
+        if (stage == 1) { first=$NF; stage=2 }
+        else if (stage == 3 && $NF != first) stage=4
+        else failed=1
+    }
+    /^POE_C10_READY_TO_REBOOT$/ { if (stage != 2) failed=1; stage=3 }
+    /^POE_C10_SECOND_BOOT_PASSED$/ { if (stage != 4) failed=1; stage=5 }
+    END { if (failed || stage != 5) { print "Missing or out-of-order guest boot evidence" > "/dev/stderr"; exit 1 } }
+' "$work/console"
