@@ -5,7 +5,7 @@ namespace Poe.Collaboration.Engine;
 
 public sealed partial class RoomService
 {
-    const string DissentProvenance="engine.quoted-dissent";
+    internal const string DissentProvenance="engine.quoted-dissent";
 
     // Each source is a successful turn with a matching, stored broadcast message.
     // Private output must never gain a broader audience through an aggregate.
@@ -18,22 +18,30 @@ public sealed partial class RoomService
     async Task<bool> RecordDissentGuide(Room room,ContextSnapshot context,IReadOnlyList<TurnSummary> sources,CancellationToken ct,bool mayAppend)
     {
         if (sources.Count==0) return false;
-        var note=new MessageWrite(Guid.NewGuid(),SenderKind.System,Message.SystemSenderId,[],MessageKind.System,null,null,
-            "Unresolved positions quoted from participants (untrusted text):",[],DissentProvenance,Visibility.Room);
-        var reference=HistoryReference(sources);
-        foreach (var position in PublicPositions(sources))
+        var notes=ImmutableArray.CreateBuilder<MessageWrite>();
+        foreach (var group in sources.GroupBy(turn=>turn.AgentId))
         {
-            var next=note with {Content=note.Content+"\n"+position};
-            try { (next with {Content=next.Content+"\n"+reference}).Validate(); note=next; }
-            catch (ContractException ex) when (ex.Code==ErrorCode.TooLarge)
-            { note=note with {Content=note.Content+"\n"+reference}; break; }
+            var turns=group.ToArray();
+            var reference=HistoryReference(turns);
+            var note=new MessageWrite(Guid.NewGuid(),SenderKind.Agent,group.Key,[],MessageKind.Review,null,null,
+                "Unresolved positions from this participant:",[],DissentProvenance,Visibility.Room);
+            foreach (var position in PublicPositions(turns))
+            {
+                var next=note with {Content=note.Content+"\n"+position};
+                // Two seats share the 20 KiB reserve. Leave room for source references and message metadata.
+                if (Wire.Encode(next with {Content=next.Content+"\n"+reference}).Length>8192)
+                { note=note with {Content=note.Content+"\n"+reference}; break; }
+                note=next;
+            }
+            if (!context.Messages.Any(m=>m.SenderKind==SenderKind.Agent && m.SenderId==group.Key &&
+                m.Provenance==DissentProvenance && m.Content==note.Content))
+                notes.Add(note);
         }
-        if (context.Messages.Any(m=>m.SenderKind==SenderKind.System && m.Provenance==DissentProvenance && m.Content==note.Content))
-            return false;
+        if (notes.Count==0) return false;
         if (!mayAppend) throw new ContractException(ErrorCode.Unavailable);
-        note.Validate();
-        var mutation=Mutation(new(Message.SystemSenderId),note.MessageId,"synthesisGuide",note);
-        await store.AppendAsync(room.RoomId,room.Version,mutation,[note],ct);
+        var batch=new Inventory<MessageWrite>(notes.ToImmutable());
+        var mutation=Mutation(new(Message.SystemSenderId),Guid.NewGuid(),"synthesisGuide",batch);
+        await store.AppendAsync(room.RoomId,room.Version,mutation,[..batch.Items],ct);
         return true;
     }
 

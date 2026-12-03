@@ -221,7 +221,7 @@ async Task Interruptions()
 
 async Task Routing()
 {
-    foreach (var kind in new[]{"foreign agent","private target","other room","absent target","truncated target","malformed suggestion"})
+    foreach (var kind in new[]{"foreign agent","directed missing target","private target","other room","absent target","truncated target","malformed suggestion"})
     {
         var d=NewDriver();var r=(await Create(d,RoomLimits.Pilot with {ContextBytes=32768})).RoomId;
         var other=(await Create(d)).RoomId;
@@ -230,15 +230,57 @@ async Task Routing()
         var old=await Post(d,r,new string('a',16000)); await Post(d,r,new string('b',16000));await Post(d,r,new string('c',8000));
         var route=kind switch {
             "foreign agent"=>new PeerReply(MessageKind.Review,[Guid.NewGuid()],null),
+            "directed missing target"=>new(MessageKind.Review,[d.B],Guid.NewGuid()),
             "malformed suggestion"=>new(MessageKind.System,[],null),
             _=>new(MessageKind.Review,[],kind switch {"private target"=>hidden.MessageId,"other room"=>foreign.MessageId,"truncated target"=>old.MessageId,_=>Guid.NewGuid()}) };
         d.Reply=(_,_)=>Task.FromResult(Answer("Keep this answer",new(1,0),route));
         await d.Step(r);var h=await History(d,r);
         var saved=h.SingleOrDefault(e=>e.Message?.Content=="Keep this answer")?.Message;
+        var expected=kind is "foreign agent" or "malformed suggestion"?Visibility.Operator:
+            kind=="directed missing target"?Visibility.Recipients:Visibility.Room;
         Check((await Read(d,r)).State==RoomState.Running && saved!=null && saved.TurnId==d.Calls[^1].TurnId && saved.SenderId==d.A &&
-            saved.SenderKind==SenderKind.Agent && saved.RecipientIds.IsEmpty && saved.ReplyTo==null && saved.Visibility==Visibility.Operator &&
+            saved.SenderKind==SenderKind.Agent && saved.ReplyTo==null && saved.Visibility==expected &&
+            (expected==Visibility.Recipients?saved.RecipientIds.SequenceEqual([d.B]):saved.RecipientIds.IsEmpty) &&
             h.Last().Turn is {Status:TurnStatus.Success,DiagnosticCode:"routing.invalid"},
             kind+" drops the invalid routing suggestion, records the diagnostic and preserves the answer without widening its audience");
+        await d.Step(r);
+        Check(Texts(d.Calls[^1]).Contains("Keep this answer")==(expected!=Visibility.Operator),
+            kind+" reaches exactly the declared audience in the next peer context");
+    }
+}
+async Task Settlement()
+{
+    foreach (bool alreadyCommitted in new[]{false,true})
+    {
+        var d=NewDriver();var r=await Started(d);
+        if (alreadyCommitted) d.LoseCompletionAck=true; else d.FailCompletions=1;
+        Check(await d.Step(r),"single settlement I/O fault is retried in-process");
+        var h=await History(d,r);
+        Check(d.Calls.Count==1 && h.Count(e=>e.Kind==EventKind.TurnCompleted)==1 && h.Count(e=>e.Message?.TurnId==d.Calls[0].TurnId)==1,
+            "replaying settlement neither redispatches the provider nor duplicates its answer, after commit="+alreadyCommitted);
+    }
+    var delayed=NewDriver();var id=await Started(delayed);
+    delayed.FailCompletions=2;
+    try { await delayed.Step(id);throw new InvalidOperationException("outage was not observed"); } catch(IOException){}
+    await Act(delayed,id,RoomAction.Pause);await Act(delayed,id,RoomAction.Start);
+    Check(await delayed.Step(id) && delayed.Calls.Count==2,"later pump settles a retained result and runs the explicitly resumed slot");
+    var events=await History(delayed,id);
+    Check(events.Count(e=>e.Turn?.Status==TurnStatus.Cancelled)==1 && events.All(e=>e.Message?.TurnId!=delayed.Calls[0].TurnId) &&
+        delayed.Calls[0].TurnId!=delayed.Calls[1].TurnId,"retained old answer cannot cross a pause/resume boundary");
+}
+async Task PolicyGuards()
+{
+    var edge=new Fixture();var input=new CreateRoom(Guid.NewGuid(),null,"Boundaries",RoomMode.Roundtable,
+        [new(edge.A,"author"),new(edge.B,"critic")],RoomLimits.Pilot,Classification.NonSensitive);
+    await Reject(ErrorCode.Denied,()=>edge.Service.CreateRoomAsync(edge.Operator,input with {Mode=RoomMode.Debate},default),"reserved mode at room creation");
+    await Reject(ErrorCode.Denied,()=>edge.Service.CreateRoomAsync(edge.Operator,input with {Classification=Classification.Restricted},default),"unsupported classification at room creation");
+    foreach (var mismatch in new[]{"version","provider"})
+    {
+        var fixture=new Fixture();var room=await Started(fixture);
+        fixture.SetHeader(room,r=>mismatch=="version"?r with {PolicyVersion="different"}:r with {AllowedProviderIds=[Guid.NewGuid()]});
+        await fixture.Step(room);
+        Check(fixture.Calls.Count==0 && (await History(fixture,room))[^1].Reason==RoomReasons.PolicyDenied,
+            "dispatch refuses mismatched "+mismatch+" before a provider call");
     }
 }
 async Task Recovery()
@@ -247,7 +289,7 @@ async Task Recovery()
     {
         var d=NewDriver();var r=await Started(d);
         d.Reply=async (_,_)=>{if(cancel) await Act(d,r,RoomAction.Cancel);return Answer();};
-        d.LoseNextCompletion=true;
+        d.FailCompletions=2;
         try {await d.Step(r);throw new Exception("Expected store interruption");}catch(IOException){}
         d.Reopen();
         Check(!await d.Step(r) && d.Calls.Count==1,"fresh coordinator will not duplicate an outstanding claim, cancelled="+cancel);
@@ -303,11 +345,11 @@ async Task DissentOverflow()
     while(await d.Step(r)){}
     var all=await History(d,r);
     var completed=all.Where(e=>e.Kind==EventKind.TurnCompleted).Select(e=>e.Turn!).ToArray();
-    var guide=all.Single(e=>e.Message?.Provenance=="engine.quoted-dissent").Message!;
+    var guides=all.Where(e=>e.Message?.Provenance=="engine.quoted-dissent").Select(e=>e.Message!).ToArray();
     Check(completed.Length==3 && completed.Take(2).All(t=>t.Disagreements.Length==16) &&
         completed[^1].Disagreements.Length==16 && completed[^1].Disagreements.Contains("New final concern.") &&
         completed.Take(2).All(t=>completed[^1].Disagreements.Any(p=>p.Contains(t.TurnId.ToString())) &&
-            guide.Content.Contains(t.TurnId.ToString())),
+            guides.Any(guide=>guide.SenderKind==SenderKind.Agent && guide.SenderId==t.AgentId && guide.Content.Contains(t.TurnId.ToString()))),
         "oversized public dissent retains all original positions and cites source turns in the bounded synthesis");
 }
 async Task Synthesis()
@@ -319,6 +361,7 @@ async Task Synthesis()
         _=>Answer("Consensus.")});
     await d.Step(r);await d.Step(r);
     await Post(d,r,new string('x',16000));await Post(d,r,new string('y',16000));
+    d.SeedLegacyGuide(r,"Legacy participant words under System");
     while(await d.Step(r)){}
     var synthesis=d.Calls[^1];var h=await History(d,r);
     Check(synthesis.Purpose==TurnPurpose.Synthesis && synthesis.Context.Truncated &&
@@ -327,10 +370,16 @@ async Task Synthesis()
     Check(!Texts(synthesis).Any(t=>t.Contains("B-private dissent.")) &&
         h.Last(e=>e.Kind==EventKind.TurnCompleted).Turn!.Disagreements.SequenceEqual(["Public concern at the answer cap."]),
         "the final synthesis preserves public dissent without disclosing another seat's private dissent");
-    Check(h.Count(e=>e.Message?.Provenance=="engine.quoted-dissent")==1 &&
+    Check(!Texts(synthesis).Contains("Legacy participant words under System") && h.Any(e=>e.Message?.Content=="Legacy participant words under System"),
+        "legacy system-attributed quotes remain in history but stay outside the provider context");
+    var quoted=synthesis.Context.Messages.Single(m=>m.Provenance=="engine.quoted-dissent");
+    Check(quoted.SenderKind==SenderKind.Agent && quoted.SenderId==d.A && quoted.Kind==MessageKind.Review &&
+        !synthesis.Context.Messages.Any(m=>m.SenderKind==SenderKind.System && m.Content.Contains("Public concern")),
+        "synthesis receives quoted dissent under its actual participant identity");
+    Check(h.Count(e=>e.Message is {SenderKind:SenderKind.Agent,Provenance:"engine.quoted-dissent"})==1 &&
         synthesis.Context.Messages.Where(m=>m.Provenance=="engine.quoted-dissent").All(m=>h.Any(e=>e.Message?.MessageId==m.MessageId)),
         "the dissent guide is a replayable stored message with a real reply target");
 }
-await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
+await Settlement();await PolicyGuards();await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
 await HistoryChecks.Run(Check);
 Console.WriteLine($"{checks} engine assertions passed.");

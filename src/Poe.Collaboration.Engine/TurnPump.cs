@@ -16,6 +16,23 @@ public sealed partial class RoomService
         internal void Interrupt() => InterruptCallbacks??=Stop.CancelAsync();
     }
 
+    sealed record Completion(Guid RoomId, Guid TurnId, TurnResult Result, MessageWrite? Message);
+    // At most one dispatch per host. Keep its exact result (including the generated message ID)
+    // until storage acknowledges; an I/O error may arrive on either side of the commit.
+    Completion? pendingCompletion;
+
+    async Task<Room> PersistCompletion(Completion completion)
+    {
+        Task<Room> Write() => store.CompleteAsync(completion.RoomId,completion.TurnId,
+            completion.Result,completion.Message,CancellationToken.None);
+        Room ack;
+        try { ack=await Write(); }
+        catch (Exception error) when (error is IOException or ContractException {Code:ErrorCode.Unavailable})
+        { ack=await Write(); }
+        pendingCompletion=null;
+        return ack;
+    }
+
     static TurnResult Stopped(TurnStatus status,TokenUsage? usage=null,string? code=null) => new(status,null,usage,code,[]);
 
     async Task SystemChange(Room room,string reason,CancellationToken ct)
@@ -95,6 +112,7 @@ public sealed partial class RoomService
     async Task<ActiveTurn?> Prepare(Guid roomId,CancellationToken ct,bool mayAppendGuide=true)
     {
         if (active!=null) return null;
+        if (pendingCompletion is {} pending) await PersistCompletion(pending);
         var room=await store.GetAsync(roomId,ct);
         if (room.State!=RoomState.Running) return null;
         if (room.Mode!=RoomMode.Roundtable || room.Classification!=Classification.NonSensitive || room.PolicyVersion!=policyVersion)
@@ -196,7 +214,8 @@ public sealed partial class RoomService
                 { result=Stopped(TurnStatus.Cancelled,result.Usage); message=null; }
                 else if (finished>=turn.Request.DeadlineUtc || timeout.IsCancellationRequested)
                 { result=Stopped(TurnStatus.TimedOut,result.Usage); message=null; }
-                var room=await store.CompleteAsync(roomId,turn.Request.TurnId,result,message,CancellationToken.None);
+                pendingCompletion=new(roomId,turn.Request.TurnId,result,message);
+                var room=await PersistCompletion(pendingCompletion);
                 if (room.State==RoomState.Running && turn.InterruptCallbacks==null)
                 {
                     string? reason=StopReason(result.Status,result.DiagnosticCode);

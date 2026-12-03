@@ -42,6 +42,9 @@ internal static class Roundtable
         {
             if (purpose==TurnPurpose.InitialAssessment && item.Sequence>=cutoff) break;
             if (item.Message is not {} m) continue;
+            // Older rooms stored synthesized quotations under the system principal.
+            // Their original participant turns supply attributed quotations when synthesis runs.
+            if (m.SenderKind==SenderKind.System && m.Provenance==RoomService.DissentProvenance) continue;
             bool visible=m.Visibility==Visibility.Room || (m.Visibility==Visibility.Recipients &&
                 (m.RecipientIds.Contains(seat) || (m.SenderKind==SenderKind.Agent && m.SenderId==seat)));
             if (!visible) continue;
@@ -70,14 +73,19 @@ internal static class Roundtable
         bool invalid=false;
         if (route!=null)
         {
-            try { route.Validate(); }
+            // Validate the audience independently. An invisible reply target cannot change who may read the answer.
+            try { (route with {ReplyTo=null}).Validate(); }
             catch (ContractException) { invalid=true; }
             invalid|=route.RecipientIds.IsDefault ||
-                route.RecipientIds.Any(id=>!room.Participants.Any(p=>p.AgentId==id)) ||
-                (route.ReplyTo.HasValue && !request.Context.Messages.Any(m=>m.MessageId==route.ReplyTo));
+                route.RecipientIds.Any(id=>!room.Participants.Any(p=>p.AgentId==id));
+            if (invalid) { route=null; answer=answer with {DiagnosticCode="routing.invalid"}; }
+            else if (route.ReplyTo is Guid reply && !request.Context.Messages.Any(m=>m.MessageId==reply))
+            {
+                route=route with {ReplyTo=null};
+                answer=answer with {Reply=route,DiagnosticCode="routing.invalid"};
+            }
+            else answer=result;
         }
-        if (invalid) { route=null; answer=answer with {DiagnosticCode="routing.invalid"}; }
-        else answer=result;
         var to=route?.RecipientIds??[];
         var kind=request.Purpose==TurnPurpose.Synthesis?MessageKind.Synthesis:route?.Kind??MessageKind.Proposal;
         // A rejected private address never becomes a broadcast.

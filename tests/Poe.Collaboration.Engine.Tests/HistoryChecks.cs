@@ -78,9 +78,9 @@ internal static class HistoryChecks
             var rows=page.Items.ToBuilder();
             for (int i=0;i<rows.Count;i++)
             {
-                if (rows[i].Message is not {SenderKind:SenderKind.System,Provenance:"engine.quoted-dissent"} guide) continue;
+                if (rows[i].Message is not {SenderKind:SenderKind.Agent,Provenance:"engine.quoted-dissent"} guide) continue;
                 hidden.Add(guide.MessageId);
-                if (hidden.Count>1) throw new InvalidOperationException("repeated synthesis guide append");
+                if (hidden.Count>2) throw new InvalidOperationException("repeated synthesis guide append");
                 rows[i]=rows[i] with {Kind=EventKind.ActionDecided,Message=null};
             }
             return page with {Items=rows.ToImmutable()};
@@ -93,6 +93,6 @@ internal static class HistoryChecks
         await invisible.Step(r.RoomId); await invisible.Step(r.RoomId);
         bool unavailable=false;
         try { await invisible.Step(r.RoomId); } catch (ContractException e) when (e.Code==ErrorCode.Unavailable) { unavailable=true; }
-        check(unavailable && invisible.Calls.Count==2 && hidden.Count==1,"unprojected synthesis guide refuses after exactly one append");
+        check(unavailable && invisible.Calls.Count==2 && hidden.Count==2,"unprojected synthesis quotes refuse after exactly one batch");
     }
 }

@@ -15,7 +15,8 @@ internal interface IScenarioDriver
     Func<TurnRequest,CancellationToken,Task<TurnResult>> Reply { set; }
     bool Permitted { set; }
     Func<AgentRegistration,AgentRegistration> Discover { set; }
-    bool LoseNextCompletion { set; }
+    int FailCompletions { set; }
+    bool LoseCompletionAck { set; }
     bool LoseNextTransition { set; }
     void SeedPause(Guid room,string reason);
     DateTimeOffset Now { get; }
@@ -23,6 +24,7 @@ internal interface IScenarioDriver
     void Reopen(bool recover=false);
     Task<bool> Step(Guid room);
     void SeedPrivate(Guid room,string text);
+    void SeedLegacyGuide(Guid room,string text);
     void ReplayLast(Guid room,bool conflict);
 }
 internal sealed class ManualClock : TimeProvider
@@ -46,7 +48,9 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
     public DateTimeOffset Now=>clock.GetUtcNow();
     public bool Permitted { get; set; }=true;
     public Func<AgentRegistration,AgentRegistration> Discover { private get; set; }=a=>a;
-    public bool LoseNextCompletion { set=>store.LoseNextCompletion=value; }
+    public int FailCompletions { set=>store.FailCompletions=value; }
+    public bool LoseCompletionAck { set=>store.LoseCompletionAck=value; }
+    internal void SetHeader(Guid room,Func<Room,Room> change)=>store.SetHeader(room,change);
     public bool LoseNextTransition { set=>store.LoseNextTransition=value; }
     public void SeedPause(Guid room,string reason)=>store.SeedPause(room,reason);
     public Func<TurnRequest,CancellationToken,Task<TurnResult>> Reply { private get; set; }=
@@ -65,6 +69,7 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
         service=new(store,this,agents.Select(a=>(a,(IProviderAdapter)new Adapter(a,this))),"pilot-v1",c=>c==Operator,clock);
     }
     public Task<bool> Step(Guid room)=>service.StepAsync(Operator,room,default);
+    public void SeedLegacyGuide(Guid room,string text)=>store.SeedLegacyGuide(room,text);
     public void SeedPrivate(Guid room,string text)=>store.SeedPrivate(room,text);
     public void ReplayLast(Guid room,bool conflict)=>store.ReplayLast(room,conflict);
     sealed class Adapter(AgentRegistration agent,Fixture fixture) : IProviderAdapter

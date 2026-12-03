@@ -12,14 +12,19 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
         internal Room Current=initial;
         internal readonly List<RoomEvent> Events=[];
         internal readonly Dictionary<Guid,TurnRequest> Open=[];
+        internal readonly HashSet<Guid> Interrupted=[];
         internal readonly Dictionary<Guid,(TurnResult Result,MessageWrite? Message,Room Ack)> Closed=[];
     }
     readonly Dictionary<Guid,Stream> rooms=[];
     readonly Dictionary<(Guid Actor,Guid Key,Guid? Room),(string Input,Room Ack)> receipts=[];
-    internal bool LoseNextCompletion;
+    internal int FailCompletions;
+    internal bool LoseCompletionAck;
+    internal void SetHeader(Guid id,Func<Room,Room> change) => Get(id).Current=change(Get(id).Current);
     internal bool LoseNextTransition;
     internal void SeedPause(Guid id,string reason)=>Append(Get(id),RoomTransitions.ApplySystem(Get(id).Current.State,reason));
     Stream Get(Guid id)=>rooms.TryGetValue(id,out var stream)?stream:throw new ContractException(ErrorCode.NotFound);
+    internal void SeedLegacyGuide(Guid id,string text) => Append(Get(id),new MessageWrite(Guid.NewGuid(),SenderKind.System,
+        Message.SystemSenderId,[],MessageKind.System,null,null,text,[],"engine.quoted-dissent",Visibility.Room));
     internal void SeedPrivate(Guid id,string text) => Append(Get(id),new MessageWrite(Guid.NewGuid(),SenderKind.System,
         Message.SystemSenderId,[],MessageKind.System,null,null,text,[],"fixture",Visibility.Operator));
     void Add(Stream stream,EventKind kind,StateWrite? state=null,Message? message=null,TurnSummary? turn=null)
@@ -36,6 +41,7 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
             state.Validate();
             if (state.State==RoomState.Running && rooms.Values.Any(s=>s!=stream && RoomTransitions.HoldsSlot(s.Current.State)))
                 throw new ContractException(ErrorCode.HostBusy);
+            if (!RoomTransitions.HoldsSlot(state.State)) stream.Interrupted.UnionWith(stream.Open.Keys);
             Add(stream,EventKind.StateChanged,state);
         }
         else if (item is MessageWrite m)
@@ -90,12 +96,13 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
     }
     public Task<Room> CompleteAsync(Guid roomId,Guid turnId,TurnResult result,MessageWrite? message,CancellationToken ct)
     {
-        if (LoseNextCompletion) { LoseNextCompletion=false; throw new IOException("simulated owner loss"); }
+        if (FailCompletions>0) { FailCompletions--; throw new IOException("simulated owner loss"); }
         var s=Get(roomId);
         if (s.Closed.TryGetValue(turnId,out var prior))
             return prior.Result==result && prior.Message==message ? Task.FromResult(prior.Ack):throw new ContractException(ErrorCode.Conflict);
         var request=s.Open[turnId]; s.Open.Remove(turnId);
-        var settled=s.Current.State==RoomState.Running ? result:new(TurnStatus.Cancelled,null,result.Usage,null,[]);
+        bool interrupted=s.Interrupted.Remove(turnId);
+        var settled=s.Current.State==RoomState.Running && !interrupted ? result:new(TurnStatus.Cancelled,null,result.Usage,null,[]);
         if (message!=null && settled.Status==TurnStatus.Success)
         {
             if (message.TurnId!=turnId || message.SenderId!=request.AgentId || message.Content!=result.Answer)
@@ -103,7 +110,9 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
             Append(s,message);
         }
         Add(s,EventKind.TurnCompleted,turn:new(turnId,request.AgentId,request.Round,settled.Status,settled.DiagnosticCode,settled.Usage,settled.Disagreements));
-        s.Closed.Add(turnId,(result,message,s.Current)); return Task.FromResult(s.Current);
+        s.Closed.Add(turnId,(result,message,s.Current));
+        if (LoseCompletionAck) { LoseCompletionAck=false; throw new IOException("simulated lost commit response"); }
+        return Task.FromResult(s.Current);
     }
     public Task<ImmutableArray<Guid>> RecoverIncompleteAsync(CancellationToken ct)
     {
