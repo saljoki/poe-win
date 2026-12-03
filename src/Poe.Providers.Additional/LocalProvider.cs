@@ -173,7 +173,7 @@ public sealed class LocalProvider : IProviderAdapter
             if (reason!="stop" || output>outputBudget) return Invalid();
             string? answer=message.GetProperty("content").GetString();
             if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer)>8192) return Invalid();
-            if (containsCredential!(answer)) return Stop(TurnStatus.Denied,"reply.sensitive");
+            if (containsCredential!(answer)) return Stop(TurnStatus.Denied,"reply.sensitive",usage);
             var result=new TurnResult(TurnStatus.Success,answer,usage,null,[]);
             result.Validate();return result;
         }
