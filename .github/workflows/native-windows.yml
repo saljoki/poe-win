@@ -43,11 +43,21 @@ jobs:
             Get-ChildItem -LiteralPath $out -Filter '*.exe' | Copy-Item -Destination $stage
           }
           "POE_SEAT_STAGE=$stage" | Out-File $env:GITHUB_ENV -Append
-      - name: Run the disposable seat boundary and existing native Windows control drills
+      - name: Verify scratch identity and deletion
+        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
         shell: pwsh
         run: |
-          $ErrorActionPreference='Stop'
-          $PSNativeCommandUseErrorActionPreference=$true
-          $exe=Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe'
-          & $exe --seat-boundary
-          & $exe --disposable-windows
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --seat-scratch
+          exit $LASTEXITCODE
+      - name: Verify native seat identities, broker, process tree and Rooms endpoint
+        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
+        shell: pwsh
+        run: |
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --seat-boundary
+          exit $LASTEXITCODE
+      - name: Verify baseline native Windows controls
+        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
+        shell: pwsh
+        run: |
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --disposable-windows
+          exit $LASTEXITCODE
