@@ -1,0 +1,221 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
+using Poe.Contracts;
+using Poe.Providers;
+using Poe.Runtime.Windows.Collaboration;
+
+namespace Poe.Rooms.BoundaryFixture;
+
+[SupportedOSPlatform("windows")]
+internal static class WindowsSeatDrill
+{
+    const string FixtureImage="Poe.Rooms.SeatFixture.exe";
+    const string BrokerImage="Poe.Runtime.Windows.Collaboration.Tests.exe";
+    static string PipeName()=>"Poe.Rooms.Fixture."+Guid.NewGuid().ToString("N");
+    static string SeatFile(string directory,NativeFamily family)=>Path.Combine(directory,family+".seat.json");
+    sealed record Enrollment(string HostSid,WindowsSeat Seat);
+
+    [DllImport("userenv.dll",CharSet=CharSet.Unicode)]
+    static extern int CreateProfile(string userSid,string name,StringBuilder profile,uint size);
+    [DllImport("userenv.dll",ExactSpelling=true,SetLastError=true,CharSet=CharSet.Unicode)]
+    static extern bool DeleteProfileW(string sid,string? path,string? computer);
+
+    sealed class Profile : IDisposable
+    {
+        readonly string sid,root;
+        internal string Canary=>Path.Combine(root,"PoeSeatDrill.canary");
+        internal Profile(FixtureAccount user)
+        {
+            sid=user.Sid.Value;
+            var profile=new StringBuilder(512);
+            Marshal.ThrowExceptionForHR(CreateProfile(sid,user.Name,profile,(uint)profile.Capacity));
+            root=profile.ToString();
+            try {File.WriteAllText(Canary,"fixture");}
+            catch {Dispose();throw;}
+        }
+        public void Dispose()
+        {
+            if(!DeleteProfileW(sid,root,null))throw new Win32Exception(Marshal.GetLastWin32Error(),"Could not retire owned disposable seat profile");
+        }
+    }
+
+    internal static async Task Run()
+    {
+        using var identity=WindowsIdentity.GetCurrent();
+        if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
+            Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
+            !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))throw new InvalidOperationException("Disposable hosted administrator runner required.");
+        FixtureAccount.RequireStandaloneMachine();
+        string input=AppContext.BaseDirectory;
+        foreach(string file in new[]{FixtureImage,BrokerImage,"PoeWin.exe"})
+            if(!File.Exists(Path.Combine(input,file)))throw new FileNotFoundException("Expected adjacent published executable: "+file);
+        using var first=FixtureAccount.Create();using var second=FixtureAccount.Create();
+        using var firstProfile=new Profile(first);using var secondProfile=new Profile(second);
+        using var host=await SeatDrillHost.Start(Path.Combine(input,"PoeWin.exe"));
+        string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeRoomsSeatDrill-"+Guid.NewGuid().ToString("N"));
+        var directory=new DirectoryInfo(path);
+        var admin=new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null);
+        var system=new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null);
+        var acl=new DirectorySecurity();
+        acl.SetAccessRuleProtection(true,false);
+        foreach(var sid in new[]{identity.User!,admin,system,first.Sid,second.Sid}.Distinct())
+            acl.AddAccessRule(new FileSystemAccessRule(sid,sid==first.Sid || sid==second.Sid?FileSystemRights.ReadAndExecute:FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+        directory.Create(acl);
+        try
+        {
+            string broker=Path.Combine(path,BrokerImage), fixture=Path.Combine(path,FixtureImage);
+            File.Copy(Path.Combine(input,BrokerImage),broker);File.Copy(Path.Combine(input,FixtureImage),fixture);
+            using var image=File.OpenRead(fixture);string hash=Convert.ToHexStringLower(SHA256.HashData(image));
+            foreach (var (family,account,own,peer) in new[]{(NativeFamily.Claude,first,firstProfile,secondProfile),(NativeFamily.Codex,second,secondProfile,firstProfile)})
+            {
+                var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
+                File.WriteAllText(SeatFile(path,family),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,seat)));
+                foreach (var mode in new[]{"complete","cancel","deadline"})
+                {
+                    await Turn(seat,account,own,peer,host,broker,mode);
+                    await host.Healthy();
+                }
+            }
+        }
+        finally
+        {
+            foreach(var family in new[]{NativeFamily.Claude,NativeFamily.Codex}) {
+                File.Delete(SeatFile(path,family)); File.Delete(Path.Combine(path,family+".observation.json"));
+            }
+            File.Delete(Path.Combine(path,FixtureImage));File.Delete(Path.Combine(path,BrokerImage));directory.Delete();
+        }
+    }
+
+    static NamedPipeServerStream ReportPipe(string name,SecurityIdentifier seat)
+    {
+        var acl=new PipeSecurity();acl.SetAccessRuleProtection(true,false);
+        using var host=WindowsIdentity.GetCurrent();acl.SetOwner(host.User!);
+        acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid,null),PipeAccessRights.FullControl,AccessControlType.Deny));
+        acl.AddAccessRule(new PipeAccessRule(host.User!,PipeAccessRights.FullControl,AccessControlType.Allow));
+        acl.AddAccessRule(new PipeAccessRule(seat,PipeAccessRights.Write|PipeAccessRights.Synchronize,AccessControlType.Allow));
+        return NamedPipeServerStreamAcl.Create(name,PipeDirection.In,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.FirstPipeInstance,0,0,acl);
+    }
+
+    static Process StartBroker(string image,FixtureAccount account,NativeFamily family,string ticket,string metrics)
+    {
+        var start=new ProcessStartInfo(image){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(image)!,UserName=account.Name,Domain=".",
+            PasswordInClearText=account.Password,LoadUserProfile=true,CreateNoWindow=true};
+        start.Environment.Clear();
+        foreach(var key in new[]{"SystemRoot","WINDIR","SystemDrive","ProgramData","ProgramFiles","ALLUSERSPROFILE"})
+            start.Environment[key]=Environment.GetEnvironmentVariable(key);
+        foreach(string item in new[]{"--fixture-seat-worker",family.ToString(),ticket,metrics})start.ArgumentList.Add(item);
+        return Process.Start(start)??throw new IOException("No fixture seat relay handle");
+    }
+
+    internal static async Task<int> Worker(string familyArg,string ticket,string metrics)
+    {
+        if(familyArg is not ("Claude" or "Codex"))return 2;
+        var family=Enum.Parse<NativeFamily>(familyArg);
+        var enrollment=JsonSerializer.Deserialize<Enrollment>(File.ReadAllBytes(SeatFile(AppContext.BaseDirectory,family)))!;
+        using var pipe=FixtureReport.Connect(metrics);
+        SeatMetrics? sample=null;
+        try
+        {
+            await SeatBroker.ServeFixtureAsync(ticket,enrollment.HostSid,enrollment.Seat,new RoomPrompt(_=>false),
+                (text,ct)=>SeatJob.RunAsync(enrollment.Seat,text,ct,value=>sample=value),CancellationToken.None);
+            return 0;
+        }
+        finally
+        {
+            using var writer=new BinaryWriter(pipe);
+            writer.Write(sample?.ProcessCount??0);writer.Write(sample?.PeakJobBytes??0);writer.Flush();
+        }
+    }
+
+    static async Task Turn(WindowsSeat seat,FixtureAccount account,Profile own,Profile peer,SeatDrillHost host,string broker,string mode)
+    {
+        string observation=PipeName(),metrics=PipeName();
+        var layout=new SeatObservation(account.Sid.Value,own.Canary,peer.Canary,host.Config,host.Database,host.KeyFile,host.Pin,host.Port,observation);
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(broker)!,seat.Family+".observation.json"),JsonSerializer.Serialize(layout));
+        await using var report=ReportPipe(observation,account.Sid);
+        await using var measure=ReportPipe(metrics,account.Sid);
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(70));
+        var ready=report.WaitForConnectionAsync(timeout.Token);
+        var measured=measure.WaitForConnectionAsync(timeout.Token);
+        Process? worker=null;
+        var launcher=WindowsTurnLauncher.ForBoundaryDrill(seat,(turn,ct)=>SeatBroker.RequestAsync(seat,turn,broker,(ticket,_)=>{
+            worker=StartBroker(broker,account,seat.Family,ticket,metrics);return Task.CompletedTask;},ct));
+        var registration=new AgentRegistration(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],
+            "fixture."+seat.Family.ToString().ToLowerInvariant(),true,Entitlement.Permitted);
+        var request=new TurnRequest(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
+            mode=="complete"?"fixture-complete":"fixture-hold",new([],false,null),DateTimeOffset.UtcNow.AddSeconds(mode=="deadline"?20:55),[Capability.StructuredResponse]);
+        using var stop=new CancellationTokenSource();
+        Task<TurnResult> execution=launcher.LaunchAsync(registration,request,stop.Token);
+        try
+        {
+            await Task.WhenAny(ready,execution).WaitAsync(timeout.Token);
+            if(!ready.IsCompletedSuccessfully && execution.IsCompleted)
+            {
+                var missing=await execution;
+                throw new InvalidDataException($"{seat.Family}/{mode}: no attested fixture report ({missing.Status}/{missing.DiagnosticCode}); worker exited={worker?.HasExited}.");
+            }
+            await ready;
+            using var reader=new BinaryReader(report);
+            // Nothing in this fixed stand-in accepts a caller-selected path/command. Read only its bounded observation.
+            byte[] status=new byte[4];await report.ReadExactlyAsync(status,timeout.Token);
+            int stage=BitConverter.ToInt32(status);
+            if(stage!=0)throw new InvalidDataException($"{seat.Family}/{mode}: fixed boundary probe failed at stage {stage}.");
+            int parent=reader.ReadInt32(), child=reader.ReadInt32(); uint flags=reader.ReadUInt32(),processes=reader.ReadUInt32();
+            long processBytes=reader.ReadInt64(),jobBytes=reader.ReadInt64();
+            Program.Require(flags==0x2308 && processes==seat.Limits.Processes && processBytes==seat.Limits.ProcessBytes && jobBytes==seat.Limits.JobBytes,
+                $"{seat.Family}/{mode}: real job flags=0x{flags:X}, process limit={processes}, process bytes={processBytes}, job bytes={jobBytes}");
+            Program.Require(parent>0 && (mode=="complete"?child==0:child>0 && child!=parent),
+                $"{seat.Family}/{mode}: expected seat SID, isolated profile, protected config/database/key and denied unauthenticated Rooms API");
+            using var first=mode=="complete"?null:Pin(parent,seat.Executable);
+            using var descendant=mode=="complete"?null:Pin(child,seat.Executable);
+            if(mode=="cancel")stop.Cancel();
+            var result=await execution.WaitAsync(timeout.Token);
+            var expected=mode switch{"complete"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,_=>TurnStatus.TimedOut};
+            Program.Require(result.Status==expected && (expected!=TurnStatus.Success || result.Answer=="synthetic seat response"),
+                $"{seat.Family}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"})");
+            if(first!=null && descendant!=null)
+                Program.Require(WaitForSingleObject(first,0)==0 && WaitForSingleObject(descendant,0)==0,
+                    $"{seat.Family}/{mode}: confirmed exit of both independently pinned process handles");
+            await measured.WaitAsync(timeout.Token);
+            byte[] sample=new byte[12];await measure.ReadExactlyAsync(sample,timeout.Token);
+            uint count=BitConverter.ToUInt32(sample);long peak=BitConverter.ToInt64(sample,4);
+            Program.Require(count>=(mode=="complete"?1:2) && peak>0,$"{seat.Family}/{mode}: total processes={count}, peak job memory={peak} bytes");
+            if(worker==null)throw new InvalidOperationException("Missing fixture relay");
+            await worker.WaitForExitAsync(timeout.Token);
+            Program.Require(worker.ExitCode==0,$"{seat.Family}/{mode}: authenticated relay finished");
+        }
+        finally
+        {
+            stop.Cancel();
+            if(worker!=null){if(!worker.HasExited){worker.Kill(true);worker.WaitForExit();}worker.Dispose();}
+        }
+    }
+
+    [DllImport("kernel32.dll",SetLastError=true)] static extern SafeProcessHandle OpenProcess(uint access,bool inherit,int id);
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool QueryFullProcessImageNameW(SafeProcessHandle handle,uint flags,StringBuilder path,ref int size);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(SafeProcessHandle handle,uint milliseconds);
+    static SafeProcessHandle Pin(int pid,string image)
+    {
+        var handle=OpenProcess(0x00101000,false,pid);
+        try
+        {
+            if(handle.IsInvalid)throw new Win32Exception(Marshal.GetLastWin32Error(),"Could not pin fixed process");
+            var path=new StringBuilder(512);int size=path.Capacity;
+            if(!QueryFullProcessImageNameW(handle,0,path,ref size) || !path.ToString().Equals(image,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unexpected process image");
+            return handle;
+        }
+        catch {handle.Dispose();throw;}
+    }
+}

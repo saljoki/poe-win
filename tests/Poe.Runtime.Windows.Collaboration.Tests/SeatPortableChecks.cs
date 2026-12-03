@@ -39,6 +39,17 @@ internal static class SeatPortableChecks
         }
         (seat with {Limits=new(32,2L<<30,4L<<30)}).Validate(now);
         check(seat.Limits==new SeatLimits(16,1L<<30,2L<<30),"default kernel bounds and exact allowed maximum");
+        var evidence=new SeatAttestation(sid,false,false,true,seat.Executable,true,0x2308,16,1UL<<30,2UL<<30);
+        check(evidence.Allows(seat),"suspended process reports exact enrolled token, image, job and configured limits");
+        foreach(var (field,mismatch) in new (string,SeatAttestation)[] {
+            ("missing SID",evidence with {AccountSid=null}),("other account",evidence with {AccountSid="S-1-5-18"}),
+            ("elevated token",evidence with {Elevated=true}),("admin principal",evidence with {Administrator=true}),
+            ("split administrator token",evidence with {UnsplitToken=false}),("different image",evidence with {ImagePath=script.Executable}),
+            ("job assignment",evidence with {InJob=false}),("kill on close",evidence with {JobFlags=0x308}),
+            ("breakaway",evidence with {JobFlags=0x2b08}),("silent breakaway",evidence with {JobFlags=0x3308}),
+            ("process slots",evidence with {Processes=17}),("per-process limit",evidence with {ProcessBytes=(1UL<<30)+1}),
+            ("whole-job limit",evidence with {JobBytes=(2UL<<30)+1})
+        }) check(!mismatch.Allows(seat),"refuse before resume on "+field);
         var inputs=new[]{new byte[]{1,2,3},new byte[]{9,2,3}};
         var expected=Convert.ToHexString(SHA256.HashData(inputs[0]));
         check(WindowsSeat.MatchesDigest(new MemoryStream(inputs[0]),expected) &&

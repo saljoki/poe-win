@@ -10,7 +10,10 @@ internal static class Program
     {
         try
         {
-            if (args.Length == 0) { await PortableChecks(); return 0; }
+            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); return 0; }
+            if (args is ["--seat-boundary"] && OperatingSystem.IsWindows()) { await WindowsSeatDrill.Run(); return 0; }
+            if (args is ["--fixture-seat-worker",var family,var ticket,var metrics] && OperatingSystem.IsWindows())
+                return await WindowsSeatDrill.Worker(family,ticket,metrics);
             if (args is ["--fixture-job-owner"] && OperatingSystem.IsWindows()) return WindowsJobDrill.Owner();
             if (args is ["--disposable-windows"] && OperatingSystem.IsWindows())
             {
