@@ -1,0 +1,215 @@
+import { ApiError, Feed, inventory, request, roomPath, validId } from './api.mjs';
+
+const el = id => document.getElementById(id);
+const text = (name, value, css) => {
+  const node = document.createElement(name);
+  node.textContent = value ?? '';
+  if (css) node.className = css;
+  return node;
+};
+const label = value => typeof value === 'string' ? value.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c=>c.toUpperCase()) : 'Unknown';
+const time = value => {
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) ? date.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : 'Unknown time';
+};
+const notice = message => { el('notice').textContent = message; el('notice').hidden = !message; };
+const failure = error => error instanceof ApiError ? error.message : 'Connection interrupted. Reconnecting to the room service.';
+let rooms = [], agents = [], selected = null, pending = false, listStamp = '', busy = false;
+let roomPages=1, agentPages=1;
+const attempts=new Map();
+const closed = state => ['completed','cancelled','failed'].includes(state);
+const agent = id => agents.find(a => a.agentId === id);
+function fresh(id) {
+  return {id, room:null, messageFeed:new Feed(), eventFeed:new Feed(), messages:[], events:[], turns:new Map(), synthesis:null, stamp:'', history:0};
+}
+function select(id) {
+  if (!validId(id) || id === selected?.id) return;
+  selected = fresh(id); el('message').value = ''; el('recipient').value=''; notice('');
+  el('room-content').hidden = true; el('room-title').textContent = 'Loading room…'; el('actions').replaceChildren();
+  el('room-mode').textContent = ''; el('room-state').hidden = true; el('empty').hidden = true;
+  history.replaceState(null,'','#'+id); listStamp = ''; renderList();
+  void refresh();
+}
+function renderList() {
+  const signature = JSON.stringify([selected?.id,rooms]);
+  if (signature === listStamp) return;
+  listStamp = signature;
+  const buttons = rooms.map(room => {
+    const button = text('button',room.title,'room-link'); button.type = 'button';
+    button.setAttribute('aria-current',String(selected?.id===room.roomId)); button.append(text('small',label(room.state)));
+    button.onclick = () => select(room.roomId); return button;
+  });
+  el('room-list').replaceChildren(...buttons);
+}
+function people(room) {
+  const previous = el('recipient').value;
+  el('recipient').replaceChildren(new Option('Everyone',''));
+  el('participants').replaceChildren(...room.participants.map(person => {
+    const registration = agent(person.agentId);
+    const item = text('li',person.role);
+    item.append(text('small',[registration?.modelId ?? 'Unavailable agent',...(registration?.capabilities ?? []).map(label)].join(' · ')));
+    el('recipient').add(new Option(person.role,person.agentId));
+    return item;
+  }));
+  if (room.participants.some(p=>p.agentId===previous)) el('recipient').value = previous;
+}
+function renderRoom(view) {
+  const room = view.room;
+  if (!room || view !== selected) return;
+  el('room-content').hidden = false; el('empty').hidden = true;
+  const stamp = JSON.stringify([room, agents]);
+  if (view.stamp !== stamp) {
+    view.stamp = stamp;
+    el('room-title').textContent = room.title; el('room-mode').textContent = label(room.mode);
+    el('room-state').textContent = label(room.state); el('room-state').hidden = false;
+    people(room);
+    const allowed = {draft:['start','cancel'],running:['pause','cancel'],waitingApproval:['pause','cancel'],paused:['start','cancel']}[room.state] ?? [];
+    el('actions').replaceChildren(...allowed.map(action => {
+      const button = text('button',action==='start' && room.state==='paused' ? 'Resume' : label(action));
+      button.type = 'button'; if (action==='start') button.className='primary';
+      button.onclick = () => { void change(roomPath(room.roomId)+'/'+action,{},room); }; return button;
+    }));
+  }
+  el('compose-state').textContent = closed(room.state) ? 'Conversation closed' : '';
+  toggle();
+  const feedStamp=[view.room.version,view.messageFeed.after,view.eventFeed.after,view.stamp].join('|');
+  if (feedStamp===view.feedStamp) return;
+  view.feedStamp=feedStamp;
+  const name = id => room.participants.find(p=>p.agentId===id)?.role ?? 'Operator';
+  const rows = view.messages.map(m => {
+    const article = document.createElement('article'); article.setAttribute('role','listitem');
+    const byline = text('div','','byline'); byline.append(text('strong',name(m.senderId)));
+    if (m.recipientIds.length) byline.append(text('small','to '+m.recipientIds.map(name).join(', ')));
+    byline.append(text('small',label(m.kind)+' · '+time(m.createdUtc)));
+    article.append(byline,text('p',m.content,'body')); return article;
+  });
+  el('count').textContent = view.history===1 ? '1 message' : view.history+' messages';
+  if (view.history>rows.length) rows.unshift(text('p','Showing the latest '+rows.length+' messages.','placeholder'));
+  el('messages').replaceChildren(...(rows.length ? rows : [text('p','No messages yet.','placeholder')]));
+  const limits = room.limits, turns = [...view.turns.values()];
+  const values = [['Rounds',Math.max(0,...turns.map(t=>t.round))+' / '+limits.maxRounds], ['Turns',turns.length+' / '+limits.maxTurns],
+    ['Per turn',limits.turnTimeoutSeconds+' s'],['Room deadline',limits.roomTimeoutSeconds+' s'],['Context limit',limits.contextBytes+' bytes']];
+  for (const [field,title] of [['inputTokens','Input tokens'],['outputTokens','Output tokens']]) {
+    const measured = turns.map(t=>t.usage?.[field]);
+    const total = measured.reduce((sum,n)=>sum+(Number.isSafeInteger(n)?n:0),0);
+    values.push([title, !measured.some(Number.isSafeInteger) ? 'Unknown' : (measured.every(Number.isSafeInteger) ? String(total) : total+' reported · partial')]);
+  }
+  el('budget').replaceChildren(...values.flatMap(([key,value])=>[text('dt',key),text('dd',value)]));
+  el('events').replaceChildren(...view.events.slice(-8).reverse().map(e=>text('li',[label(e.kind), e.turn && label(e.turn.status),e.turn?.diagnosticCode,e.reason].filter(Boolean).join(' · '))));
+  const disagreements = turns.flatMap(t=>t.disagreements ?? []);
+  el('outcome').hidden = !view.synthesis && !disagreements.length;
+  el('synthesis').textContent = view.synthesis?.content ?? 'No synthesis recorded.';
+  el('disagreements').replaceChildren(...(disagreements.length ? disagreements : ['None recorded.']).map(d=>text('li',d)));
+}
+function toggle() {
+  const disabled = pending || !selected?.room || closed(selected.room.state);
+  el('compose').querySelectorAll('button,textarea,select').forEach(n=>n.disabled=disabled);
+  el('actions').querySelectorAll('button').forEach(n=>n.disabled=pending);
+  el('create').querySelector('button[type=submit]').disabled=pending;
+}
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  const view = selected;
+  try {
+    const [registry,list] = await Promise.all([inventory('/agents','agentId',agentPages),inventory('/rooms','roomId',roomPages)]);
+    agents = registry.items; rooms = list.items; el('more-rooms').hidden=!list.more; el('more-agents').hidden=!registry.more; renderList();
+    if (!view) {
+      const fromUrl = location.hash.slice(1);
+      if (validId(fromUrl) || rooms.length) { select(validId(fromUrl) ? fromUrl : rooms[0].roomId); }
+      else { el('empty').hidden=false; el('room-title').textContent='Your workspace'; }
+    } else {
+      const path = roomPath(view.id);
+      const room = await request(path);
+      if (room.roomId !== view.id) throw new ApiError('invalidResponse');
+      if (!view.room || room.version >= view.room.version) view.room = room;
+      await view.messageFeed.read(path+'/messages',view.id,m=>{
+        view.history++; view.messages.push(m); if (view.messages.length>150) view.messages.shift();
+        if (m.kind==='synthesis') view.synthesis=m;
+      });
+      await view.eventFeed.read(path+'/events',view.id,e=>{
+        view.events.push(e); if (view.events.length>8) view.events.shift();
+        if (e.turn) view.turns.set(e.turn.turnId,e.turn);
+      });
+      renderRoom(view);
+    }
+    if (el('notice').textContent==='Connection interrupted. Reconnecting to the room service.') notice('');
+    el('connection').textContent='Connected'; el('connection').dataset.online='true';
+  } catch (error) {
+    el('connection').textContent='Disconnected'; el('connection').dataset.online='false'; notice(failure(error));
+  } finally {
+    busy=false;
+    if (selected!==view) void refresh();
+  }
+}
+async function change(path, fields, room) {
+  if (pending) return false;
+  const view=selected;
+  const signature=JSON.stringify([path,fields]);
+  let body=attempts.get(signature);
+  if (!body) {
+    body={...fields,idempotencyKey:crypto.randomUUID()};
+    if (room) body.expectedVersion=room.version;
+    attempts.set(signature,body);
+  }
+  pending=true; toggle();
+  try {
+    const updated=await request(path,body);
+    if (!validId(updated.roomId) || (room && room.roomId!==updated.roomId)) throw new ApiError('invalidResponse');
+    attempts.delete(signature);
+    if (view===selected) {
+      notice('');
+      if (room) { if (updated.version>=view.room.version) view.room=updated; renderRoom(view); } else select(updated.roomId);
+    }
+    void refresh(); return true;
+  } catch (error) {
+    if (error instanceof ApiError && !['invalidResponse','unavailable'].includes(error.code)) attempts.delete(signature);
+    notice(failure(error)); el('create-error').textContent=failure(error);
+    if (error.code==='staleVersion') await refresh();
+    return false;
+  } finally { pending=false; toggle(); }
+}
+el('compose').onsubmit=async event=>{
+  event.preventDefault();
+  const view=selected, content=el('message').value, recipient=el('recipient').value;
+  if (!view?.room || !content.trim()) return;
+  const ok=await change(roomPath(view.id)+'/messages',{recipientIds:recipient?[recipient]:[],kind:'question',replyTo:null,content},view.room);
+  if (ok && selected===view && el('message').value===content) el('message').value='';
+};
+el('dismiss').onclick=()=>el('create-dialog').close();
+el('more-rooms').onclick=()=>{roomPages++;void refresh();};
+function showAgents() {
+  const existing=new Set([...el('agent-options').querySelectorAll('input[type=checkbox]')].map(n=>n.value));
+  el('agent-options').append(...agents.filter(a=>a.enabled && a.policyStatus==='permitted' && !existing.has(a.agentId)).map(a=>{
+    const wrap=text('div',''), choice=document.createElement('input'); choice.type='checkbox'; choice.value=a.agentId;
+    const name=text('label',''); name.append(choice,document.createTextNode(a.modelId));
+    const role=document.createElement('input'); role.className='participant-role'; role.type='text'; role.maxLength=128;
+    role.placeholder='Room role'; role.setAttribute('aria-label','Room role for '+a.modelId); role.disabled=true;
+    choice.onchange=()=>{role.disabled=!choice.checked; role.required=choice.checked;};
+    wrap.append(name,role); return wrap;
+  }));
+}
+el('more-agents').onclick=async()=>{
+  agentPages++;const button=el('more-agents');button.disabled=true;
+  try {
+    const registry=await inventory('/agents','agentId',agentPages);agents=registry.items;button.hidden=!registry.more;showAgents();
+  } catch (error) {el('create-error').textContent=failure(error);} finally {button.disabled=false;}
+};
+el('new-room').onclick=()=>{
+  el('create-error').textContent='';el('agent-options').replaceChildren();showAgents();
+  if (el('agent-options').children.length<2) el('create-error').textContent='Two enabled, permitted agents are required.';
+  el('create-dialog').showModal(); el('title').focus();
+};
+el('create').onsubmit=async event=>{
+  event.preventDefault();
+  const participants=[...el('agent-options').querySelectorAll('input:checked')].map(input=>({agentId:input.value,role:input.closest('div').querySelector('.participant-role').value.trim()}));
+  if (participants.length!==2 || participants.some(p=>!p.role)) {el('create-error').textContent='Choose two participants and enter a role for each.';return;}
+  const limits={maxRounds:el('rounds').valueAsNumber,maxTurns:el('turns').valueAsNumber,turnTimeoutSeconds:el('turn-seconds').valueAsNumber,roomTimeoutSeconds:el('room-seconds').valueAsNumber,contextBytes:el('context-bytes').valueAsNumber};
+  if (limits.turnTimeoutSeconds>limits.roomTimeoutSeconds) {el('create-error').textContent='A turn cannot exceed the room deadline.';return;}
+  if (await change('/rooms',{projectId:null,title:el('title').value.trim(),mode:el('mode').value,participants,limits,classification:'nonSensitive'},null)) {
+    el('create-dialog').close(); el('create').reset();
+  }
+};
+window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if (validId(id)) select(id);});
+void refresh();
+setInterval(()=>{if(!document.hidden) void refresh();},3000);
