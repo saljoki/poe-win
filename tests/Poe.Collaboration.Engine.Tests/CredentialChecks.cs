@@ -94,25 +94,44 @@ internal static class CredentialChecks
             check(done.State==RoomState.Completed && test.Calls.Count==8,field+" can resume, render and finish after recovery");
         }
 
-        var combined=new Fixture(hostScreen:text=>text.StartsWith("Unresolved positions from this participant:",StringComparison.Ordinal) &&
-            text.Contains("field-marker",StringComparison.Ordinal));
-        var shared=await Running(combined);
-        combined.Reply=(_,_)=>Task.FromResult(new TurnResult(TurnStatus.Success,"clean",Usage,null,["field-marker"]));
-        while(await combined.Step(shared.RoomId)){}
-        var mixed=await combined.Service.EventsAsync(combined.Operator,shared.RoomId,0,100,default);
-        check(mixed.Items.Last().Reason==RoomReasons.PolicyDenied && mixed.Items.All(e=>e.Message?.Provenance!="engine.quoted-dissent"),
-            "a predicate matching only a derived quotation blocks the entire guide batch");
+        foreach (var blockReference in new[] {false,true})
+        {
+            bool Matches(string text) => text.StartsWith("Unresolved positions from this participant:",StringComparison.Ordinal)
+                && text.Contains("field-marker",StringComparison.Ordinal) || blockReference
+                && text.StartsWith("Additional unresolved positions are recorded on turns ",StringComparison.Ordinal);
+            var combined=new Fixture(hostScreen:Matches);
+            var shared=await Running(combined);
+            combined.Reply=(request,_)=>{
+                combined.Prompt.Render(request);
+                return Task.FromResult(new TurnResult(TurnStatus.Success,"clean",Usage,null,
+                    request.Purpose==TurnPurpose.Synthesis ? [] : ["field-marker"]));
+            };
+            while(await combined.Step(shared.RoomId)){}
+            var mixed=await combined.Service.EventsAsync(combined.Operator,shared.RoomId,0,100,default);
+            var guides=mixed.Items.Select(e=>e.Message).Where(m=>m?.Provenance=="engine.quoted-dissent").Select(m=>m!).ToArray();
+            var synthesisId=combined.Calls.Single(c=>c.Purpose==TurnPurpose.Synthesis).TurnId;
+            var originals=mixed.Items.Where(e=>e.Turn?.TurnId!=synthesisId && e.Turn?.Disagreements.Contains("field-marker")==true)
+                .Select(e=>e.Turn!).ToArray();
+            check(originals.Length>0 && mixed.Items.Last().Reason==RoomReasons.SynthesisRecorded &&
+                mixed.Items.Single(e=>e.Kind==EventKind.TurnCompleted && e.Turn?.TurnId==synthesisId).Turn!.Disagreements.Contains("field-marker"),
+                "an assembled-only match completes synthesis and preserves the original dissent");
+            check(blockReference ? guides.Length==0 : guides.Length==2 && guides.All(m=>!Matches(m.Content)) &&
+                originals.All(t=>guides.Single(m=>m.SenderId==t.AgentId).Content.Contains(t.TurnId.ToString("D"))),
+                blockReference ? "a matching citation is withheld without trapping the room" : "only screened source-turn citations enter the synthesis guide");
+        }
 
         var offline=new Fixture(hostScreen:_=>throw new IOException(HostCanary));
         await Refuses(()=>offline.Service.CreateRoomAsync(offline.Operator,Draft(offline),default),ErrorCode.Unavailable,
             "screen failure gives a safe unavailable error without recording its exception text",check);
 
-        var missing=new Fixture();
-        var header=await Running(missing);
-        missing.ScreenConfigured=false;missing.Reopen();
-        await Refuses(()=>missing.Service.PostMessageAsync(missing.Operator,header.RoomId,new(header.Version,Guid.NewGuid(),[],MessageKind.Question,null,"sample"),default),
-            ErrorCode.Unavailable,"an unconfigured write boundary fails closed",check);
-        await Refuses(()=>missing.Step(header.RoomId),ErrorCode.Unavailable,"an unconfigured pump refuses before dispatch",check);
-        check(missing.Calls.Count==0,"an unconfigured pump issues zero provider calls");
+        var constructor=typeof(Poe.Collaboration.Engine.RoomService).GetConstructors().Single();
+        var screen=constructor.GetParameters().Single(p=>p.Name=="containsCredential");
+        check(!screen.IsOptional,"constructing a room service requires an explicit credential screen");
+        try
+        {
+            _=new Poe.Collaboration.Engine.RoomService(null!,null!,[],"pilot-v1",_=>false,null!);
+            throw new InvalidOperationException("null credential screen accepted");
+        }
+        catch (ArgumentNullException e) { check(e.ParamName=="containsCredential","a null screen refuses at startup"); }
     }
 }

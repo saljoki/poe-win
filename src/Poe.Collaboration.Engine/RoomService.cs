@@ -13,16 +13,16 @@ public sealed partial class RoomService : IRoomService
     readonly Func<Caller,bool> authenticated;
     readonly ImmutableDictionary<Guid,(AgentRegistration Registration,IProviderAdapter Adapter)> agents;
     readonly TimeProvider clock;
-    readonly Func<string,bool>? containsCredential;
+    readonly Func<string,bool> containsCredential;
     readonly string policyVersion;
     readonly SemaphoreSlim gate=new(1,1);
     ActiveTurn? active;
 
     public RoomService(IRoomStore store,IRoomPolicy policy,IEnumerable<(AgentRegistration Registration,IProviderAdapter Adapter)> registrations,
-        string policyVersion,Func<Caller,bool> authenticated,TimeProvider? clock=null,Func<string,bool>? containsCredential=null)
+        string policyVersion,Func<Caller,bool> authenticated,Func<string,bool> containsCredential,TimeProvider? clock=null)
     {
         this.store=store; this.policy=policy; this.authenticated=authenticated;
-        this.containsCredential=containsCredential;
+        this.containsCredential=containsCredential ?? throw new ArgumentNullException(nameof(containsCredential));
         this.policyVersion=policyVersion; this.clock=clock??TimeProvider.System;
         agents=registrations.ToImmutableDictionary(a=>a.Registration.AgentId);
         foreach (var (registration,adapter) in agents.Values)
@@ -36,7 +36,6 @@ public sealed partial class RoomService : IRoomService
     }
     bool Sensitive(string value)
     {
-        if (containsCredential==null) throw new ContractException(ErrorCode.Unavailable);
         try { return containsCredential(value); }
         catch (Exception e) when (e is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
     }

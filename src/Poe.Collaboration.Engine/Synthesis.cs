@@ -33,17 +33,19 @@ public sealed partial class RoomService
                 { note=note with {Content=note.Content+"\n"+reference}; break; }
                 note=next;
             }
+            // The quoted words can be safe separately but sensitive when joined. Keep the
+            // original turns authoritative and screen the citation before sharing it too.
+            if (Sensitive(note.Content))
+            {
+                if (Sensitive(reference)) continue;
+                note=note with {Content=reference};
+            }
             if (!context.Messages.Any(m=>m.SenderKind==SenderKind.Agent && m.SenderId==group.Key &&
                 m.Provenance==DissentProvenance && m.Content==note.Content))
                 notes.Add(note);
         }
         if (notes.Count==0) return false;
         if (!mayAppend) throw new ContractException(ErrorCode.Unavailable);
-        if (notes.Any(note=>Sensitive(note.Content)))
-        {
-            await SystemChange(room,RoomReasons.PolicyDenied,ct);
-            return true;
-        }
         var batch=new Inventory<MessageWrite>(notes.ToImmutable());
         var mutation=Mutation(new(Message.SystemSenderId),Guid.NewGuid(),"synthesisGuide",batch);
         await store.AppendAsync(room.RoomId,room.Version,mutation,[..batch.Items],ct);

@@ -115,7 +115,6 @@ public sealed partial class RoomService
         if (pendingCompletion is {} pending) await PersistCompletion(pending);
         var room=await store.GetAsync(roomId,ct);
         if (room.State!=RoomState.Running) return null;
-        if (containsCredential==null) throw new ContractException(ErrorCode.Unavailable);
         if (room.Mode!=RoomMode.Roundtable || room.Classification!=Classification.NonSensitive || room.PolicyVersion!=policyVersion)
         { await SystemChange(room,RoomReasons.PolicyDenied,ct); return null; }
         var schedule=new Schedule(room);

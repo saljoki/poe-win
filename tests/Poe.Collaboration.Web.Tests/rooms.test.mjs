@@ -12,6 +12,14 @@ function fixture() {
   const read=async(path)=>(await (await call(path)).json()).data;
   return {call,read};
 }
+test('only denied create and post explain how to edit the text without echoing server details',async()=>{
+  const refused=async()=>Response.json({schemaVersion:1,data:{code:'denied',detail:'private fixture text'}},{status:403});
+  for(const [path,body,hint] of [['/rooms',{},true],['/rooms/'+roomId+'/messages',{},true],
+      ['/rooms/'+roomId+'/messages',undefined,false],['/rooms/'+roomId+'/start',{},false],['/rooms',undefined,false]]) {
+    await assert.rejects(request(path,body,refused),error=>
+      error.code==='denied' && error.message.includes('key or token')===hint && !error.message.includes('private fixture text'));
+  }
+});
 test('all reads and writes require the demo operator; mutations also require the exact origin and control header',async()=>{
   const {call}=fixture(), path=roomPath(roomId);
   assert.equal((await call(path,undefined,{auth:false})).status,401);

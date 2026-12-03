@@ -40,7 +40,6 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
     readonly MemoryStore store;
     readonly AgentRegistration[] agents;
     internal RoomPrompt Prompt {get;}
-    internal bool ScreenConfigured {get;set;}=true;
     RoomService service=null!;
     readonly List<TurnRequest> calls=[];
     public IReadOnlyList<TurnRequest> Calls=>calls;
@@ -70,7 +69,7 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
     public void Reopen(bool recover=false)
     {
         if (recover) store.RecoverIncompleteAsync(default).GetAwaiter().GetResult();
-        service=new(store,this,agents.Select(a=>(a,(IProviderAdapter)new Adapter(a,this))),"pilot-v1",c=>c==Operator,clock,containsCredential:ScreenConfigured?Prompt.ContainsCredential:null);
+        service=new(store,this,agents.Select(a=>(a,(IProviderAdapter)new Adapter(a,this))),"pilot-v1",c=>c==Operator,Prompt.ContainsCredential,clock);
     }
     public Task<bool> Step(Guid room)=>service.StepAsync(Operator,room,default);
     public void SeedLegacyGuide(Guid room,string text)=>store.SeedLegacyGuide(room,text);
