@@ -6,7 +6,7 @@ on:
         description: Rooms fixture
         required: true
         type: choice
-        options: [c02, c03, c04, c05, c06, c07, c08, c09, c12, 54-credential-screen]
+        options: [c02, c03, c04, c05, c06, c07, c08, c09, c12, 54-credential-screen, compatibility-57-31]
       revision:
         description: Full reviewed commit SHA from the selected branch
         required: true
@@ -15,7 +15,7 @@ permissions:
   contents: read
 jobs:
   rooms:
-    if: github.ref == 'refs/heads/checks/rooms-review-dec3'
+    if: github.ref == 'refs/heads/checks/rooms-review-dec3' && inputs.track != 'compatibility-57-31'
     runs-on: windows-2025
     timeout-minutes: 20
     env:
@@ -64,3 +64,52 @@ jobs:
             dotnet run --project tests/Poe.Providers.Additional.Tests -c Release
             exit $LASTEXITCODE
           }
+  compatibility:
+    if: github.ref == 'refs/heads/checks/rooms-review-dec3' && inputs.track == 'compatibility-57-31'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      EXPECTED_ROOMS: cc8d2e14ce4a7e1f5f0c04b7f0d9dc83a11dc178
+      EXPECTED_CLI: b1349fff0ca82fd80b570fb692dec8b5895b1fca
+      REQUESTED: ${{ inputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/57/head
+          path: rooms-57
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/31/head
+          path: cli-31
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify the two PR heads and test their temporary combined tree
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $rooms = (Resolve-Path rooms-57).Path
+          $cli = (Resolve-Path cli-31).Path
+          $roomHead = git -C $rooms rev-parse HEAD
+          $cliHead = git -C $cli rev-parse HEAD
+          if ($roomHead -cne $env:EXPECTED_ROOMS -or $roomHead -cne $env:REQUESTED -or $cliHead -cne $env:EXPECTED_CLI) { throw 'Reviewed PR head changed' }
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); Rooms $roomHead; CLI $cliHead"
+          git -C $rooms fetch --no-tags $cli HEAD
+          $tree = git -C $rooms merge-tree --write-tree $roomHead $cliHead
+          if ($tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Expected a clean merge tree' }
+          $archive = Join-Path $env:RUNNER_TEMP 'rooms-compatibility.zip'
+          $scratch = Join-Path $env:RUNNER_TEMP 'rooms-compatibility'
+          git -C $rooms archive --format=zip --output=$archive $tree
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $scratch)
+          Push-Location $scratch
+          try {
+            dotnet --version
+            dotnet run --project tests/PoeWin.Tests -c Release
+            dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release
+          } finally { Pop-Location }
