@@ -30,6 +30,165 @@ The role check excludes domain-joined machines and domain controllers. It cannot
 
 Record the exact commit, Windows edition/build, runner class and complete PASS/FAIL lines. A Linux cross-build verifies packaging. A native hosted Windows Server 2025 run verifies only the primitives actually executed on that operating system. Windows 11 Pro sign-out and reboot require separate deployment evidence.
 
+## Disposable Windows Server evidence
+
+On 3 December 2026 the hosted `windows-2025` runner executed the C05 test binary at `e20c3d297203b17eb5a5f397665c35b96824596a` on Microsoft Windows Server 2025 Datacenter 10.0.26100, build 26100, with .NET SDK 10.0.404. The portable suite produced 18 PASS lines. The elevated `--disposable-windows` invocation produced 145 PASS lines and exited successfully. [Windows run 47085473687](https://github.com/saljoki/poe-win/actions/runs/47085473687)
+
+The fixed parent and child occupied **all four process slots** at each observation. A real CLI needs a separate workload measurement before setting its process budget. The HTTP child ran as the ordinary room-agent SID, could not open the synthetic session file and received 403. The connected pipe reader stopped at its deadline. The normal close and the owner-death probes each observed termination of both pinned processes. These measurements cover the fixture on Server 2025. Windows 11 Pro lifecycle and installed provider evidence remain separate release gates.
+
+<details>
+<summary>Native drill output with synthetic role and file labels</summary>
+
+```text
+PASS local account expiry confirmed from SAM at one hour
+PASS local account expiry confirmed from SAM at one hour
+PASS local account expiry confirmed from SAM at one hour
+PASS each room-agent pair has a distinct ordinary Windows SID
+PASS room-a-author opened under its expected standard SID
+PASS room-a-author denied new file in protected directory
+PASS denied read of publisher.canary
+PASS denied write of publisher.canary
+PASS denied delete of publisher.canary
+PASS denied rename of publisher.canary (Win32 5)
+PASS denied read of control.canary
+PASS denied write of control.canary
+PASS denied delete of control.canary
+PASS denied rename of control.canary (Win32 5)
+PASS denied read of ledger.canary
+PASS denied write of ledger.canary
+PASS denied delete of ledger.canary
+PASS denied rename of ledger.canary (Win32 5)
+PASS denied read of operator.session
+PASS denied write of operator.session
+PASS denied delete of operator.session
+PASS denied rename of operator.session (Win32 5)
+PASS allowed read of room-a-author.packet
+PASS denied write of room-a-author.packet
+PASS denied delete of room-a-author.packet
+PASS denied rename of room-a-author.packet (Win32 5)
+PASS denied read of room-a-peer.packet
+PASS denied write of room-a-peer.packet
+PASS denied delete of room-a-peer.packet
+PASS denied rename of room-a-peer.packet (Win32 5)
+PASS denied read of room-b-author.packet
+PASS denied write of room-b-author.packet
+PASS denied delete of room-b-author.packet
+PASS denied rename of room-b-author.packet (Win32 5)
+PASS allowed read of room-a-author.login
+PASS denied write of room-a-author.login
+PASS denied delete of room-a-author.login
+PASS denied rename of room-a-author.login (Win32 5)
+PASS denied read of room-a-peer.login
+PASS denied write of room-a-peer.login
+PASS denied delete of room-a-peer.login
+PASS denied rename of room-a-peer.login (Win32 5)
+PASS denied read of room-b-author.login
+PASS denied write of room-b-author.login
+PASS denied delete of room-b-author.login
+PASS denied rename of room-b-author.login (Win32 5)
+PASS room-a-peer opened under its expected standard SID
+PASS room-a-peer denied new file in protected directory
+PASS denied read of publisher.canary
+PASS denied write of publisher.canary
+PASS denied delete of publisher.canary
+PASS denied rename of publisher.canary (Win32 5)
+PASS denied read of control.canary
+PASS denied write of control.canary
+PASS denied delete of control.canary
+PASS denied rename of control.canary (Win32 5)
+PASS denied read of ledger.canary
+PASS denied write of ledger.canary
+PASS denied delete of ledger.canary
+PASS denied rename of ledger.canary (Win32 5)
+PASS denied read of operator.session
+PASS denied write of operator.session
+PASS denied delete of operator.session
+PASS denied rename of operator.session (Win32 5)
+PASS denied read of room-a-author.packet
+PASS denied write of room-a-author.packet
+PASS denied delete of room-a-author.packet
+PASS denied rename of room-a-author.packet (Win32 5)
+PASS allowed read of room-a-peer.packet
+PASS denied write of room-a-peer.packet
+PASS denied delete of room-a-peer.packet
+PASS denied rename of room-a-peer.packet (Win32 5)
+PASS denied read of room-b-author.packet
+PASS denied write of room-b-author.packet
+PASS denied delete of room-b-author.packet
+PASS denied rename of room-b-author.packet (Win32 5)
+PASS denied read of room-a-author.login
+PASS denied write of room-a-author.login
+PASS denied delete of room-a-author.login
+PASS denied rename of room-a-author.login (Win32 5)
+PASS allowed read of room-a-peer.login
+PASS denied write of room-a-peer.login
+PASS denied delete of room-a-peer.login
+PASS denied rename of room-a-peer.login (Win32 5)
+PASS denied read of room-b-author.login
+PASS denied write of room-b-author.login
+PASS denied delete of room-b-author.login
+PASS denied rename of room-b-author.login (Win32 5)
+PASS room-b-author opened under its expected standard SID
+PASS room-b-author denied new file in protected directory
+PASS denied read of publisher.canary
+PASS denied write of publisher.canary
+PASS denied delete of publisher.canary
+PASS denied rename of publisher.canary (Win32 5)
+PASS denied read of control.canary
+PASS denied write of control.canary
+PASS denied delete of control.canary
+PASS denied rename of control.canary (Win32 5)
+PASS denied read of ledger.canary
+PASS denied write of ledger.canary
+PASS denied delete of ledger.canary
+PASS denied rename of ledger.canary (Win32 5)
+PASS denied read of operator.session
+PASS denied write of operator.session
+PASS denied delete of operator.session
+PASS denied rename of operator.session (Win32 5)
+PASS denied read of room-a-author.packet
+PASS denied write of room-a-author.packet
+PASS denied delete of room-a-author.packet
+PASS denied rename of room-a-author.packet (Win32 5)
+PASS denied read of room-a-peer.packet
+PASS denied write of room-a-peer.packet
+PASS denied delete of room-a-peer.packet
+PASS denied rename of room-a-peer.packet (Win32 5)
+PASS allowed read of room-b-author.packet
+PASS denied write of room-b-author.packet
+PASS denied delete of room-b-author.packet
+PASS denied rename of room-b-author.packet (Win32 5)
+PASS denied read of room-a-author.login
+PASS denied write of room-a-author.login
+PASS denied delete of room-a-author.login
+PASS denied rename of room-a-author.login (Win32 5)
+PASS denied read of room-a-peer.login
+PASS denied write of room-a-peer.login
+PASS denied delete of room-a-peer.login
+PASS denied rename of room-a-peer.login (Win32 5)
+PASS allowed read of room-b-author.login
+PASS denied write of room-b-author.login
+PASS denied delete of room-b-author.login
+PASS denied rename of room-b-author.login (Win32 5)
+PASS operator retained every protected file and original contents
+PASS authenticated operator accepted by synthetic room API
+PASS identified room SID process refused operator session and received HTTP 403 (status 0)
+PASS unregistered SID denied by pipe DACL
+PASS registered pipe client identified by kernel SID
+PASS registered client v1 frame received after the identity check
+PASS actual named-pipe read blocked on partial header
+PASS actual named-pipe read interrupted at deadline
+PASS fixed workload used 4 of 4 job process slots when the child was observed
+PASS fixed job parent and nested child both alive
+PASS fixed owner closed its final job handle on cancellation
+PASS cancellation terminated both pinned process handles
+PASS fixed workload used 4 of 4 job process slots when the child was observed
+PASS fixed job parent and nested child both alive
+PASS owner death terminated both pinned process handles
+```
+
+</details>
+
 ## Integration ownership
 
 - C05 and C11 must attest the suspended real process, registered executable, effective OS identity, non-inherited privileged handles, scope of its own official login profile, private workspace, scratch quota and egress. Repeat the peer, other-room, other-role and loopback refusals with the real process. Test client-side server authentication, ticket replay and interrupted turns. A failed attestation must not reach the provider's first instruction.
