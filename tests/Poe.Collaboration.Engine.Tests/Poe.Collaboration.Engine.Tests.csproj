@@ -6,4 +6,8 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Poe.Collaboration.Engine/Poe.Collaboration.Engine.csproj" />
+    <ProjectReference Include="../../src/Poe.Contracts/Poe.Contracts.csproj" />
+  </ItemGroup>
 </Project>

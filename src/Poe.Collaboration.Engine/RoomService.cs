@@ -1,0 +1,141 @@
+using System.Collections.Immutable;
+using System.Security.Cryptography;
+using Poe.Contracts;
+
+namespace Poe.Collaboration.Engine;
+
+/// <summary>One serial coordinator per leased host. The host authenticates callers and owns the pump.</summary>
+public sealed partial class RoomService : IRoomService
+{
+    readonly IRoomStore store;
+    readonly IRoomPolicy policy;
+    readonly ITurnLauncher launcher;
+    readonly Func<Caller,bool> authenticated;
+    readonly ImmutableDictionary<Guid,AgentRegistration> agents;
+    readonly TimeProvider clock;
+    readonly string policyVersion;
+    readonly SemaphoreSlim gate=new(1,1);
+    ActiveTurn? active;
+
+    public RoomService(IRoomStore store,IRoomPolicy policy,ITurnLauncher launcher,IEnumerable<AgentRegistration> registrations,
+        string policyVersion,Func<Caller,bool> authenticated,TimeProvider? clock=null)
+    {
+        this.store=store; this.policy=policy; this.launcher=launcher; this.authenticated=authenticated;
+        this.policyVersion=policyVersion; this.clock=clock??TimeProvider.System;
+        agents=registrations.ToImmutableDictionary(a=>a.AgentId);
+        foreach (var agent in agents.Values) agent.Validate();
+    }
+
+    void Authorize(Caller caller)
+    {
+        if (caller is null || caller.ActorId==Guid.Empty || !authenticated(caller))
+            throw new ContractException(ErrorCode.Unauthorized);
+    }
+    static MutationIdentity Mutation(Caller caller,Guid key,string operation,IContract input) =>
+        new(caller.ActorId,key,operation,Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(input))));
+
+    public Task<Inventory<AgentRegistration>> ListAgentsAsync(Caller caller,Guid? afterId,int limit,CancellationToken cancellation)
+    {
+        Authorize(caller); cancellation.ThrowIfCancellationRequested(); RoomApi.ValidatePage(0,limit);
+        if (afterId==Guid.Empty) throw new ContractException(ErrorCode.InvalidInput);
+        return Task.FromResult(new Inventory<AgentRegistration>([..agents.Values
+            .Where(a=>afterId==null || a.AgentId.CompareTo(afterId.Value)>0).OrderBy(a=>a.AgentId).Take(limit)]));
+    }
+    public Task<Inventory<Room>> ListRoomsAsync(Caller caller,Guid? afterId,int limit,CancellationToken cancellation)
+    {
+        Authorize(caller); RoomApi.ValidatePage(0,limit);
+        if (afterId==Guid.Empty) throw new ContractException(ErrorCode.InvalidInput);
+        return store.ListAsync(afterId,limit,cancellation);
+    }
+    public Task<Room> GetRoomAsync(Caller caller,Guid roomId,CancellationToken cancellation)
+    { Authorize(caller); return store.GetAsync(roomId,cancellation); }
+
+    public Task<Room> CreateRoomAsync(Caller caller,CreateRoom input,CancellationToken cancellation)
+    {
+        Authorize(caller);
+        if (input==null) throw new ContractException(ErrorCode.InvalidInput);
+        input.Validate();
+        if (input.Mode!=RoomMode.Roundtable || input.Classification!=Classification.NonSensitive ||
+            input.Participants.Any(p=>!agents.ContainsKey(p.AgentId))) throw new ContractException(ErrorCode.Denied);
+        var room=new Room(Guid.NewGuid(),input.ProjectId,input.Title,input.Mode,RoomState.Draft,1,clock.GetUtcNow(),
+            input.Participants,input.Limits,input.Classification,policyVersion,Visibility.Room,
+            [..input.Participants.Select(p=>agents[p.AgentId].ProviderId).Distinct()]);
+        room.Validate();
+        return store.CreateAsync(caller,input,room,cancellation);
+    }
+
+    public Task<Page<RoomEvent>> EventsAsync(Caller caller,Guid roomId,long after,int limit,CancellationToken cancellation)
+    { Authorize(caller); RoomApi.ValidatePage(after,limit); return store.ReadAsync(roomId,after,limit,cancellation); }
+
+    public async Task<Page<Message>> MessagesAsync(Caller caller,Guid roomId,long after,int limit,CancellationToken cancellation)
+    {
+        var page=await EventsAsync(caller,roomId,after,limit,cancellation);
+        return new([..page.Items.Where(e=>e.Message!=null).Select(e=>e.Message!)],page.NextCursor);
+    }
+
+    async Task<List<RoomEvent>> History(Room room,CancellationToken ct)
+    {
+        long cursor=0;
+        var events=new List<RoomEvent>();
+        while (cursor<room.Version)
+        {
+            var page=await store.ReadAsync(room.RoomId,cursor,RoomApi.MaxPageSize,ct);
+            page.Validate();
+            if (page.NextCursor<=cursor || page.Items.Any(e=>e.RoomId!=room.RoomId || e.Sequence<=cursor))
+                throw new ContractException(ErrorCode.Unavailable);
+            events.AddRange(page.Items.Where(e=>e.Sequence<=room.Version));
+            cursor=page.NextCursor;
+        }
+        return events;
+    }
+    static IEnumerable<Message> Messages(IEnumerable<RoomEvent> events) => events.Where(e=>e.Message!=null).Select(e=>e.Message!);
+
+    public async Task<Room> CommandAsync(Caller caller,Guid roomId,RoomAction action,RoomCommand input,CancellationToken cancellation)
+    {
+        Authorize(caller);
+        if (input==null) throw new ContractException(ErrorCode.InvalidInput);
+        input.Validate();
+        if (!Enum.IsDefined(action)) throw new ContractException(ErrorCode.InvalidInput);
+        var id=Mutation(caller,input.IdempotencyKey,action.ToString().ToLowerInvariant(),input);
+        await gate.WaitAsync(cancellation);
+        try
+        {
+            var room=await store.GetAsync(roomId,cancellation);
+            if (room.Version!=input.ExpectedVersion)
+                return await store.AppendAsync(roomId,input.ExpectedVersion,id,[],cancellation);
+            var opening=room.State==RoomState.Draft && action==RoomAction.Start;
+            var brief=opening?Messages(await History(room,cancellation)).ToArray():[];
+            // The store enforces host occupancy atomically across rooms.
+            var change=RoomTransitions.ApplyOperator(room.State,action,brief.Length>0,false);
+            if (opening) Roundtable.AdmitBrief(brief,room.Limits.ContextBytes);
+            var saved=await store.AppendAsync(roomId,input.ExpectedVersion,id,[change],cancellation);
+            if (action!=RoomAction.Start && active?.Room.RoomId==roomId)
+                active.Interrupt();
+            return saved;
+        }
+        finally { gate.Release(); }
+    }
+    public async Task<Room> PostMessageAsync(Caller caller,Guid roomId,PostMessage input,CancellationToken cancellation)
+    {
+        Authorize(caller);
+        if (input==null) throw new ContractException(ErrorCode.InvalidInput);
+        input.Validate();
+        var mutation=Mutation(caller,input.IdempotencyKey,"postMessage",input);
+        await gate.WaitAsync(cancellation);
+        try
+        {
+            var room=await store.GetAsync(roomId,cancellation);
+            if (room.Version!=input.ExpectedVersion)
+                return await store.AppendAsync(roomId,input.ExpectedVersion,mutation,[],cancellation);
+            RoomTransitions.RequirePost(room.State);
+            if (input.RecipientIds.Any(id=>!room.Participants.Any(p=>p.AgentId==id)) ||
+                (input.ReplyTo.HasValue && !Messages(await History(room,cancellation)).Any(m=>m.MessageId==input.ReplyTo)))
+                throw new ContractException(ErrorCode.InvalidInput);
+            var write=new MessageWrite(Guid.NewGuid(),SenderKind.Operator,caller.ActorId,input.RecipientIds,input.Kind,
+                input.ReplyTo,null,input.Content,[],"operator",input.RecipientIds.IsEmpty?Visibility.Room:Visibility.Recipients);
+            write.Validate();
+            return await store.AppendAsync(roomId,input.ExpectedVersion,mutation,[write],cancellation);
+        }
+        finally { gate.Release(); }
+    }
+}
