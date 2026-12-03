@@ -1,0 +1,40 @@
+# Private Rooms over Telegram and WhatsApp
+
+C12 provides an optional creator-only bridge into `IRoomService` v1. A host that does not construct a bridge has no remote Rooms surface. A constructed bridge defaults to disabled. The current implementation contains no polling, webhook listener, network client, credential loader, model call, shell, or externally reachable endpoint. The existing Telegram notifications and WhatsApp/Claude conversation continue to use their own configuration and state. [Issue #44](https://github.com/saljoki/poe-win/issues/44) · [Frozen contract](contracts.md)
+
+## Operator commands
+
+Use an explicitly enrolled private conversation. Every command names its room, even after selection. Only `/room ` starts a Rooms command. Room UUIDs come from the local dashboard. The channel cannot list rooms or discover their names.
+
+| Command | Result |
+|---|---|
+| `/room <uuid> select` | Selects a permitted NonSensitive room for this transport account. Selection is local to the current worker and expires when it restarts. |
+| `/room <uuid> status` | With separate status-disclosure permission, sends the selected room's UUID, state and current version to the enrolled creator. |
+| `/room <uuid> reply <text>` | Sends an operator question to the selected room's participants through the v1 service. The service supplies the sender from the locally authenticated operator. A stale version needs a fresh operator command. |
+| `/room <uuid> show <sequence>` | Requests one room-wide message from the selected NonSensitive room. The channel requires a routing grant and independent approval of that exact immutable message for this operator and destination. |
+
+The reply body is literal text. Only the selected room can receive it. Starting, resuming, cancelling, publishing, using a tool, reading a room inventory and agent-to-agent private correspondence are outside the channel's interface. A selection or successful post returns a local outcome. It sends no automatic external acknowledgement.
+
+## Routing and disclosure
+
+C11 provides a separate, trusted transport worker for each enrolled account. Provision the account and creator identity independently of the first inbound message. The transport account identifier supplied to the bridge is a stable **nonsecret** routing name. The frozen `Caller` is the locally enrolled operator; a phone number or Telegram ID never becomes a room actor.
+
+Pass only authenticated Telegram Bot API Updates for the enrolled bot. A message must contain ordinary user text from the enrolled creator in a private chat with the same numeric chat ID. Bot senders, groups, indirect/forwarded messages, edited updates, and non-text payloads do not route. For WhatsApp pass a single direct inbound text message from the enrolled account's authenticated API event after the transport independently verifies the creator. The bridge matches the enrolled creator against `from` and consumes the provider message ID and timestamp. Reactions, media, groups and forwarded messages stay outside the bridge. A missing or uncertain transport/creator verification must pass `transportVerified: false`. Never derive that argument from a field or claim in untrusted JSON. C12 parses fixture-compatible message shapes; C11 owns verifying the service, envelope account, authenticity, replay timestamps and private-conversation provenance on the actual transport. Demultiplex prevalidated commands on the trusted receiver or use separate enrolled accounts; do not start a competing poller on an existing chat lane.
+
+The local grant resolver must bind consent to destination, actor, room, operation and, for content, the sequence. Keep that policy outside the chat. For a content export, the second callback `approveExport` additionally inspects the actual message immediately before delivery. It defaults to denial. Require a local operator approval for that exact message ID/content and external destination, apply the host's shared secret and classification policy, and recheck access when sending. Ordinary text may contain credentials even in a NonSensitive room. The returned message must match the requested room and sequence, use room visibility, and have no directed recipients. A missing approval sends nothing. Private and Restricted rooms cannot be remotely selected or exported. Status omits title, participants, content and internal diagnostics.
+
+Telegram and WhatsApp/Meta process the creator's message, account information and timestamps externally before this component receives it. A reply becomes room content available to the room's permitted providers. An approved status or excerpt leaves the host and may be retained, backed up or forwarded by the platform or recipient. Local deletion cannot recall it. Send plain text to the bound destination with rich rendering, link previews, mention expansion and fallback recipients disabled. Keep transport tokens and receipts outside agent accounts and logs.
+
+## Replay and outages
+
+The maximum inbound frame is 32 KiB. A complete command and a disclosed record are each limited to 4,096 UTF-8 bytes; v1 independently validates a posted message's encoded size. Authenticated delivery timestamps may be at most five minutes old and thirty seconds ahead. An accepted event identity binds channel, account, creator and provider message ID. Before selecting, posting or sending, the bridge records its SHA-256 and expiry in the account's local receipt journal. A resent or changed payload with the same unexpired ID cannot select another room or repeat a side effect. The v1 post idempotency key is also derived from that identity. After restart, fresh selection is required and the surviving receipt prevents replay. A full window (1,024 unexpired receipts), unreadable/missing established journal, concurrent worker or clock rollback refuses work.
+
+Provision a local, protected directory writable only by the host's operator/service identity. Restrict access to its parents, backups and file handles. The bridge checks directory links, acquires one exclusive per-account lease, flushes the next snapshot to disk, and atomically replaces the previous one. All-receipt deletion or restoration of an old backup destroys replay evidence. Before manual reset, stop the worker and wait out the entire accepted timestamp window. Never copy a single lease or receipt file between accounts. Windows hardware power-loss and ACL testing of the deployed storage are C05/C11 integration gates.
+
+Delivery is at most one attempt per accepted event. The receipt precedes all effects, so a crash may leave the result unknown. After failure, inspect the local room history and send a fresh command if needed. Status/content send failure does not roll back a room, schedule provider work or pause local service. The remote worker is independent of the scheduler. It rejects a concurrent delivery as busy and applies a five-second deadline. Its actual transport must honor cancellation and use bounded network timeouts. A close or enrollment change requires C11 to stop/drain and dispose the worker. Never give the channel a general room-control, notification-routing or effect-execution interface.
+
+## Checks and integration
+
+Run `dotnet run --project tests/Poe.Collaboration.Channels.Tests -c Release`. The tests exercise both native event shapes through the same public bridge, a temporary receipt journal, a synthetic v1 service and an in-memory sender. They require no accounts, credentials, network, provider or paid service.
+
+C11 owns the host reference, authenticated receiver/sender, isolated worker lifecycle, local consent UI, grant revocation, protected state, and confirmation that the ordinary Claude lane and existing notifications keep their delivery behavior. A real Telegram or WhatsApp delivery requires separate operator consent, reviewed deployment configuration and independent verification. This implementation is new to poe-win and imports no Linux implementation. [Epic #32](https://github.com/saljoki/poe-win/issues/32)
