@@ -356,10 +356,12 @@ internal static class RoomsPilot
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data)
     {
         Validate(options);
-        if (!server.HasPrivateKey || server.NotBefore.ToUniversalTime() > DateTime.UtcNow ||
+        if (!server.HasPrivateKey || !server.MatchesHostname("127.0.0.1", allowWildcards: false, allowCommonName: false) ||
+            !server.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(ext => ext.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.1")) ||
+            server.NotBefore.ToUniversalTime() > DateTime.UtcNow ||
             server.NotAfter.ToUniversalTime() <= DateTime.UtcNow ||
             !server.GetCertHashString(HashAlgorithmName.SHA256).Equals(options.ServerCertificate, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Rooms server certificate is unavailable or expired.");
+            throw new InvalidDataException("Rooms requires a valid pinned server-auth certificate for 127.0.0.1.");
         if (OperatingSystem.IsWindows())
         {
             // Use Windows' SQLite only in the Rooms process. No sidecar or native extraction in a restricted worker.

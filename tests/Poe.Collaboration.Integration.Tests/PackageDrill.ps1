@@ -9,6 +9,7 @@ $root = Join-Path $env:ProgramFiles 'PoeWin'
 if (Test-Path -LiteralPath $root) { throw 'The fixture requires an empty machine.' }
 $isolated = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
 $certs = @()
+$http = $null
 $process = $null
 $createdRoot = $false
 $fixtureUser = $null
@@ -29,7 +30,7 @@ try {
         & icacls $directory /inheritance:r /grant:r ("*{0}:(OI)(CI)F" -f $sid)
         if ($LASTEXITCODE -ne 0) { throw 'Fixture ACL creation failed.' }
     }
-    $server = New-SelfSignedCertificate -DnsName 'localhost' -CertStoreLocation Cert:\CurrentUser\My
+    $server = New-SelfSignedCertificate -Type Custom -Subject 'CN=Poe Rooms test server' -KeyUsage DigitalSignature -TextExtension @('2.5.29.17={text}IPAddress=127.0.0.1','2.5.29.37={text}1.3.6.1.5.5.7.3.1') -CertStoreLocation Cert:\CurrentUser\My
     $certs += $server
     $client = New-SelfSignedCertificate -Type Custom -Subject 'CN=Poe offline rooms fixture' -KeyUsage DigitalSignature -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.2' -CertStoreLocation Cert:\CurrentUser\My
     $certs += $client
@@ -37,14 +38,25 @@ try {
     try { $reserve.Start(); $port = $reserve.LocalEndpoint.Port } finally { $reserve.Stop() }
     @{ Enabled=$true; Port=$port; ServerCertificate=$server.GetCertHashString('SHA256'); OperatorCertificate=$client.GetCertHashString('SHA256') } |
         ConvertTo-Json | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $rooms 'pilot.json')
+    $handler = [Net.Http.SocketsHttpHandler]::new()
+    $handler.UseProxy = $false
+    $handler.SslOptions.ClientCertificates = [Security.Cryptography.X509Certificates.X509CertificateCollection]::new()
+    $null = $handler.SslOptions.ClientCertificates.Add($client)
+    $trust = [Security.Cryptography.X509Certificates.X509ChainPolicy]::new()
+    $trust.TrustMode = 'CustomRootTrust'
+    $trust.RevocationMode = 'NoCheck'
+    $null = $trust.CustomTrustStore.Add($server)
+    $handler.SslOptions.CertificateChainPolicy = $trust
+    $http = [Net.Http.HttpClient]::new($handler)
+    $http.Timeout = [TimeSpan]::FromSeconds(3)
     $process = Start-Process -FilePath $exe -ArgumentList 'rooms' -WorkingDirectory $isolated -PassThru
     $until = [DateTime]::UtcNow.AddSeconds(45)
     $response = $null
     do {
         if ($process.HasExited) { throw "Packaged host exited with $($process.ExitCode)." }
         try {
-            # Only this generated loopback server uses a temporary self-signed certificate.
-            $response = Invoke-RestMethod -Uri "https://127.0.0.1:$port/api/v1/collaboration/agents" -NoProxy -SkipCertificateCheck -Certificate $client -ConnectionTimeoutSeconds 2
+            # The generated loopback server must pass normal Windows trust and IP name validation.
+            $response = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/agents").GetAwaiter().GetResult() | ConvertFrom-Json
         } catch { Start-Sleep -Milliseconds 200 }
     } until ($response -or [DateTime]::UtcNow -ge $until)
     if (!$response -or $response.data.items.Count -ne 2 -or !(Test-Path -LiteralPath (Join-Path $data 'rooms.sqlite'))) {
@@ -93,6 +105,7 @@ try {
         $process.Dispose()
     }
     if ($fixtureUser) { Remove-LocalUser -SID $fixtureUser.SID }
+    if ($http) { $http.Dispose() }
     foreach ($cert in $certs) { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey -ErrorAction Continue }
     if ($createdRoot) { Remove-Item -LiteralPath $root -Force -Recurse }
     if (Test-Path -LiteralPath $isolated) { Remove-Item -LiteralPath $isolated -Force -Recurse }

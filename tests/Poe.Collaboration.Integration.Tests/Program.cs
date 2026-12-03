@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Net.Security;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -35,14 +36,15 @@ internal static class Integration
         return dir.FullName;
     }
 
-    static X509Certificate2 Certificate(bool server)
+    static X509Certificate2 Certificate(bool server, bool dnsOnly = false)
     {
         using var key = RSA.Create(2048);
         var request = new CertificateRequest("CN=Rooms offline fixture", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection {
             new(server ? "1.3.6.1.5.5.7.3.1" : "1.3.6.1.5.5.7.3.2") }, true));
         var san = new SubjectAlternativeNameBuilder();
-        san.AddIpAddress(IPAddress.Loopback);
+        if (dnsOnly) san.AddDnsName("localhost");
+        else san.AddIpAddress(IPAddress.Loopback);
         request.CertificateExtensions.Add(san.Build());
         using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(2));
         return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null,
@@ -52,7 +54,8 @@ internal static class Integration
     static HttpClient Client(Uri origin, X509Certificate2 server, X509Certificate2? peer)
     {
         var handler = new HttpClientHandler { UseProxy = false, ClientCertificateOptions = ClientCertificateOption.Manual,
-            ServerCertificateCustomValidationCallback = (_, cert, _, _) => cert?.GetCertHashString(HashAlgorithmName.SHA256) == server.GetCertHashString(HashAlgorithmName.SHA256) };
+            ServerCertificateCustomValidationCallback = (_, cert, _, errors) =>
+                (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == 0 && cert?.GetCertHashString(HashAlgorithmName.SHA256) == server.GetCertHashString(HashAlgorithmName.SHA256) };
         if (peer != null) handler.ClientCertificates.Add(peer);
         var client = new HttpClient(handler) { BaseAddress = origin, Timeout = TimeSpan.FromSeconds(12) };
         client.DefaultRequestHeaders.Add("Origin", origin.GetLeftPart(UriPartial.Authority));
@@ -100,6 +103,16 @@ internal static class Integration
         var origin = new Uri($"https://127.0.0.1:{port}/");
         var config = new RoomsPilot.Options(true, port, server.GetCertHashString(HashAlgorithmName.SHA256), peer.GetCertHashString(HashAlgorithmName.SHA256));
         var actor = new Caller(new Guid(Convert.FromHexString(config.OperatorCertificate).AsSpan(0, 16)));
+        using var wrongName = Certificate(true, dnsOnly: true);
+        foreach (var bad in new[] { wrongName, stranger })
+        {
+            try
+            {
+                await using var invalid = await RoomsPilot.BuildAsync(config with { ServerCertificate = bad.GetCertHashString(HashAlgorithmName.SHA256) }, bad, data);
+                throw new Exception("Unusable loopback server certificate accepted");
+            }
+            catch (InvalidDataException) { Check(true, "server certificate requires IP SAN and server-auth EKU"); }
+        }
         using var http = Client(origin, server, peer);
         const string rooms = RoomApi.Prefix + "/rooms";
         Room room;
