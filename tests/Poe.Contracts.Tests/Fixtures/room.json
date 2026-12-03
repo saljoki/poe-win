@@ -25,6 +25,7 @@
     "classification": "nonSensitive",
     "state": "running",
     "version": 4,
+    "createdUtc": "2026-01-01T00:00:00Z",
     "policyVersion": "pilot-v1",
     "visibility": "room",
     "allowedProviderIds": [

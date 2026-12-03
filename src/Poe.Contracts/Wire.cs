@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -7,7 +8,7 @@ namespace Poe.Contracts;
 
 public interface IContract { void Validate(); }
 
-public enum ErrorCode { InvalidInput, UnsupportedVersion, TooLarge, Unauthorized, Denied, NotFound, StaleVersion, Conflict, Unavailable }
+public enum ErrorCode { InvalidInput, UnsupportedVersion, TooLarge, Unauthorized, Denied, NotFound, StaleVersion, Conflict, Unavailable, InvalidState, HostBusy }
 public sealed class ContractException(ErrorCode code) : Exception(code.ToString())
 {
     public ErrorCode Code { get; } = code;
@@ -18,11 +19,13 @@ public sealed class ContractException(ErrorCode code) : Exception(code.ToString(
 public static class Wire
 {
     public const int Version = 1;
+    public const int MaxTextBytes = 16_384;
     public const int MaxFrameBytes = 1 << 20;
     public const long MaxExactInteger = 9_007_199_254_740_991L;
     private sealed record Envelope<T>(int SchemaVersion, T Data);
     internal static readonly JsonSerializerOptions Options = new()
     {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         AllowDuplicateProperties = false,
@@ -34,6 +37,7 @@ public static class Wire
 
     public static byte[] Encode<T>(T value) where T : IContract
     {
+        if (value is null) throw new ContractException(ErrorCode.InvalidInput);
         value.Validate();
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new Envelope<object>(Version,value), Options);
         if (bytes.Length > MaxFrameBytes) throw new ContractException(ErrorCode.TooLarge);
@@ -100,6 +104,7 @@ internal sealed class UtcTimestampConverter : JsonConverter<DateTimeOffset>
 internal static class Check
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
+    internal static T Required<T>(T? value) where T : class => value ?? throw new ContractException(ErrorCode.InvalidInput);
     internal static void Require(bool condition)
     {
         if (!condition) throw new ContractException(ErrorCode.InvalidInput);

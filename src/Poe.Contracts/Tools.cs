@@ -12,7 +12,7 @@ public sealed record ToolRequest(string ToolId,Guid RoomId,Guid AgentId,Guid Tur
     public void Validate()
     {
         Check.Code(ToolId); Check.Id(RoomId); Check.Id(AgentId); Check.Id(TurnId); Check.Id(IdempotencyKey);
-        Check.Require(Enum.IsDefined(RequestedEffect) && Arguments.Count<=32);
+        Check.Require(Enum.IsDefined(RequestedEffect) && Check.Required(Arguments).Count<=32);
         foreach (var (key,value) in Arguments) { Check.Code(key); Check.Text(value,2048); }
     }
     // Use the wire member order and a sorted argument map. Hash only trusted,

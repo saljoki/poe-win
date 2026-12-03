@@ -19,6 +19,11 @@ void Reject(Action action,ErrorCode expected,string name)
     try { action(); } catch (ContractException e) when (e.Code==expected) { Console.WriteLine("PASS "+name); return; }
     throw new Exception("Accepted or misclassified "+name);
 }
+void Check(bool passed,string name)
+{
+    if (!passed) throw new Exception("FAIL "+name);
+    Console.WriteLine("PASS "+name);
+}
 void Invalid<T>(T value,string name) where T : IContract => Reject(()=>Wire.Encode(value),ErrorCode.InvalidInput,name);
 void Mutate<T>(string file,string before,string after,ErrorCode code) where T : IContract
 {
@@ -36,6 +41,8 @@ var request=Golden<TurnRequest>("turn-request");
 var result=Golden<TurnResult>("turn-result");
 var tool=Golden<ToolRequest>("tool");
 var decision=Golden<ActionDecision>("decision");
+Golden<ToolRequest>("tool-unicode");
+Golden<ActionDecision>("decision-unicode");
 if (tool.ComputeDigest()!=decision.RequestSha256 || (tool with {AgentId=room.Participants[0].AgentId}).ComputeDigest()==decision.RequestSha256)
     throw new Exception("Decision digest does not bind the canonical tool request");
 Console.WriteLine("PASS golden approval digest binds validated request and identity");
@@ -62,7 +69,9 @@ Invalid(request with { AgentId=Guid.NewGuid() },"other agent's directed message"
 Invalid(request with { RoomId=Guid.NewGuid() },"cross-room context");
 var message=messages.Items[0];
 Invalid(request with { Context=new([message with { RecipientIds=[],Visibility=Visibility.Operator }],false,null) },"operator-only context");
-Reject(()=>Wire.Encode(request with {Context=new([message with {Content=new string('a',65536)}],false,null)}),
+var fullText=new string('a',16384);
+var fullSnapshot=new ContextSnapshot([..Enumerable.Range(1,4).Select(sequence=>message with { Sequence=sequence, Content=fullText })],false,null);
+Reject(()=>Wire.Encode(request with {Context=fullSnapshot}),
     ErrorCode.TooLarge,"context budget includes metadata");
 Reject(()=>Wire.Encode(message with {Content=new string('é',32769)}),ErrorCode.TooLarge,"UTF-8 byte bound");
 Invalid(events with {NextCursor=events.Items[0].Sequence-1},"cursor before delivered row");
@@ -72,6 +81,11 @@ Invalid(lastPossible with {NextCursor=Wire.MaxExactInteger+1},"inexact browser c
 Invalid(messages with {Items=[message,message with {RoomId=Guid.NewGuid(),Sequence=4}]},"mixed-room message page");
 Invalid(messages with {Items=[message,message]},"duplicate sequence");
 Invalid(result with {Usage=new(-1,null)},"negative reported usage");
+var measured=Wire.Decode<TokenUsage>(Wire.Encode(new TokenUsage(151,null)));
+Check(measured.InputTokens==151 && measured.OutputTokens==null,
+    "measured total input survives the wire with unknown output");
+Check(Wire.Decode<TurnResult>(Wire.Encode(result with { Usage=null })).Usage==null,
+    "unknown provider usage survives the wire");
 Invalid(result with {Status=TurnStatus.Unknown},"ambiguous answer");
 var provider=new FixtureProvider(agents.Items[0] with {AgentId=request.AgentId},_=>result);
 if (await provider.InvokeAsync(request,default)!=result || await provider.HealthAsync(default)!=ProviderHealth.Ready)
@@ -80,3 +94,14 @@ var denied=new FixtureProvider(agents.Items[0] with {PolicyStatus=Entitlement.Un
 if ((await denied.InvokeAsync(request,default)).Status!=TurnStatus.Denied) throw new Exception("Unknown entitlement executed");
 try { await provider.InvokeAsync(request,new CancellationToken(true)); throw new Exception("Cancellation ignored"); }
 catch (OperationCanceledException) { Console.WriteLine("PASS fixture invocation, entitlement, health and cancellation"); }
+
+StateChecks.Run(Check,(code,action,name)=>Reject(action,code,name));
+WireAmendmentChecks.Run(Check,(code,action,name)=>Reject(action,code,name));
+
+Type[] Parameters(string method) => typeof(IRoomStore).GetMethods().Single(m=>m.Name==method)
+    .GetParameters().Select(p=>p.ParameterType).ToArray();
+Check(Parameters(nameof(IRoomStore.ClaimAsync)).SequenceEqual([typeof(TurnRequest),typeof(long),typeof(CancellationToken)]),
+    "claim requires the expected room version");
+Check(Parameters(nameof(IRoomStore.CompleteAsync)).SequenceEqual(
+    [typeof(Guid),typeof(Guid),typeof(TurnResult),typeof(MessageWrite),typeof(CancellationToken)]),
+    "completion addresses the claim without an expected room version");

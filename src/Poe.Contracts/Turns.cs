@@ -33,14 +33,17 @@ public sealed record TurnRequest(Guid RoomId,Guid TurnId,Guid AgentId,int Round,
         Check.Id(RoomId); Check.Id(TurnId); Check.Id(AgentId); Check.Require(Round is >=1 and <=3);
         Check.Require(Enum.IsDefined(Purpose) && Enum.IsDefined(Mode)); Check.Text(Role,128);
         Check.Require(Purpose!=TurnPurpose.InitialAssessment || Round==1);
-        Context.Validate(); Check.Utc(DeadlineUtc); Check.List(AllowedCapabilities,4);
-        Check.Require(AllowedCapabilities.All(Enum.IsDefined) && AllowedCapabilities.Distinct().Count()==AllowedCapabilities.Length);
+        Check.Required(Context).Validate(); Check.Utc(DeadlineUtc); Check.List(AllowedCapabilities,4);
+        Check.Require(AllowedCapabilities.All(Enum.IsDefined) && !AllowedCapabilities.Contains(Capability.NativeSessionResume) &&
+            AllowedCapabilities.Distinct().Count()==AllowedCapabilities.Length);
         foreach (var message in Context.Messages)
             Check.Require(message.RoomId==RoomId && message.Visibility!=Visibility.Operator &&
-                (message.Visibility==Visibility.Room || message.SenderId==AgentId || message.RecipientIds.Contains(AgentId)));
+                (message.Visibility==Visibility.Room || (message.SenderKind==SenderKind.Agent && message.SenderId==AgentId) ||
+                 message.RecipientIds.Contains(AgentId)));
     }
 }
 
+// Total measured input includes cached input. Adapters normalize their own counters before reporting it.
 public sealed record TokenUsage(long? InputTokens,long? OutputTokens) : IContract
 {
     public void Validate() => Check.Require((InputTokens!=null || OutputTokens!=null) && InputTokens is not (<0 or >Wire.MaxExactInteger) && OutputTokens is not (<0 or >Wire.MaxExactInteger));
@@ -58,15 +61,14 @@ public sealed record PeerReply(MessageKind Kind,ImmutableArray<Guid> RecipientId
     }
 }
 
-public sealed record TurnResult(TurnStatus Status,string? Answer,string? SessionRef,TokenUsage? Usage,
+public sealed record TurnResult(TurnStatus Status,string? Answer,TokenUsage? Usage,
     string? DiagnosticCode,ImmutableArray<string> Disagreements,PeerReply? Reply=null) : IContract
 {
     public void Validate()
     {
         Check.Require(Enum.IsDefined(Status) && (Status==TurnStatus.Success)==(Answer!=null));
         if (Reply!=null) { Check.Require(Status==TurnStatus.Success); Reply.Validate(); }
-        if (Answer!=null) Check.Text(Answer,65536);
-        if (SessionRef!=null) Check.Text(SessionRef,256);
+        if (Answer!=null) Check.Text(Answer,Wire.MaxTextBytes);
         Usage?.Validate(); if (DiagnosticCode!=null) Check.Code(DiagnosticCode);
         Check.List(Disagreements,16); foreach (var item in Disagreements) Check.Text(item,1024);
     }

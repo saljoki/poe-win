@@ -3,7 +3,6 @@
   "data": {
     "status": "success",
     "answer": "Measure the recovery time.",
-    "sessionRef": null,
     "usage": null,
     "diagnosticCode": null,
     "disagreements": [

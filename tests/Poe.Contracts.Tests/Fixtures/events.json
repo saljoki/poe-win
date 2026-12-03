@@ -4,6 +4,16 @@
     "items": [
       {
         "roomId": "00000000-0000-4000-8000-000000000001",
+        "sequence": 1,
+        "createdUtc": "2026-01-01T00:00:00Z",
+        "kind": "roomCreated",
+        "message": null,
+        "state": "draft",
+        "turn": null,
+        "reason": "created"
+      },
+      {
+        "roomId": "00000000-0000-4000-8000-000000000001",
         "sequence": 4,
         "createdUtc": "2026-01-01T00:01:00Z",
         "kind": "turnCompleted",

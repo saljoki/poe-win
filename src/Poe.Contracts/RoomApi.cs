@@ -11,7 +11,7 @@ public static class RoomApi
     public static int HttpStatus(ErrorCode code) => code switch
     {
         ErrorCode.InvalidInput or ErrorCode.UnsupportedVersion => 400, ErrorCode.Unauthorized => 401, ErrorCode.Denied => 403,
-        ErrorCode.NotFound => 404, ErrorCode.StaleVersion or ErrorCode.Conflict => 409,
+        ErrorCode.NotFound => 404, ErrorCode.StaleVersion or ErrorCode.Conflict or ErrorCode.InvalidState or ErrorCode.HostBusy => 409,
         ErrorCode.TooLarge => 413, ErrorCode.Unavailable => 503, _ => throw new ArgumentOutOfRangeException(nameof(code))
     };
 }
@@ -57,7 +57,7 @@ public sealed record PostMessage(long ExpectedVersion,Guid IdempotencyKey,Immuta
         new RoomCommand(ExpectedVersion,IdempotencyKey).Validate();
         Check.Ids(RecipientIds,2); if (ReplyTo.HasValue) Check.Id(ReplyTo.Value);
         Check.Require(Kind is MessageKind.Proposal or MessageKind.Question or MessageKind.Challenge or MessageKind.Evidence or MessageKind.Review);
-        Check.Text(Content,65536);
+        Check.Text(Content,Wire.MaxTextBytes);
     }
 }
 public enum RoomAction { Start, Pause, Cancel }
