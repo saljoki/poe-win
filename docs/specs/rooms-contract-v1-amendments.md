@@ -128,3 +128,19 @@ Update every golden fixture that changes shape. Keep the existing 43 checks or r
 ## 7. Out of scope
 
 Store, engine, adapter, runtime and UI code. Approval routes. Debate and LeadSpecialists modes. Other tracks rebase after this merges.
+
+## 8. Amendment 1 (re-review of 58f7fa7)
+
+8.1 This replaces the measure in 1.3. The 16,384-byte cap on `Message.Content`, `MessageWrite.Content`, `PostMessage.Content` and `TurnResult.Answer` counts the UTF-8 bytes of the field's canonical JSON string encoding under `Wire.Options`, excluding the surrounding quotes. Raw length has no separate cap. contracts.md states the measure and drops the sentence saying control-heavy text can fit the first limit and exceed the second.
+
+8.2 Tests, one named check each:
+- 16,384 raw bytes of `"`, of emoji and of U+0001 are each `TooLarge` on all four fields.
+- For `"`, emoji and U+0001, content whose encoding is exactly 16,384 bytes is accepted and one more unit is refused.
+- A snapshot holding one message at the encoded maximum serialises to at most 20,480 bytes, for letters, `"`, emoji and U+0001.
+- Keep the Urdu and CJK boundary checks. Adjust the punctuation pattern, since `"` now counts twice.
+
+8.3 `SenderKind.Agent` and `SenderKind.Operator` messages are refused when `SenderId` equals `Message.SystemSenderId`.
+
+8.4 `Reason` is null on `MessagePosted`, `TurnClaimed` and `TurnCompleted` events. `ActionDecided` may carry any valid code.
+
+8.5 Add a check that `StateWrite` refuses the reason `created`.
