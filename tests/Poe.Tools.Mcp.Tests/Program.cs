@@ -59,6 +59,10 @@ Check(invalidKey,"empty operation key rejected by the contract broker");
 Check((await f.Call(request with {RequestedEffect=ToolEffect.Write})).Status==ToolStatus.Denied,"write denied before execution");
 foreach(var r in new[]{request with {AgentId=Guid.NewGuid()},request with {RoomId=Guid.NewGuid()},request with {TurnId=Guid.NewGuid()}})
     Check((await f.Call(r)).Status==ToolStatus.Denied,"reject client-supplied authority mismatch");
+var fresh=new Fixture();
+var otherTurn=fresh.Doc() with {TurnId=Guid.NewGuid()};
+var refused=await fresh.Call(otherTurn);
+Check(refused.DiagnosticCode=="read.denied" && fresh.Calls==0,"mismatched turn is denied before any execution or receipt");
 Check((await f.Gateway.ExecuteAsync(new(Guid.NewGuid()),request,default)).Status==ToolStatus.Denied,"reject different caller");
 var saved=f.Grant;
 foreach(var grant in new[]{saved with {Classification=Classification.Private},saved with {Capabilities=[]},saved with {Tools=[]},
@@ -71,9 +75,13 @@ f.Grant=saved;
 Check((await f.Call(request with {Arguments=request.Arguments.SetItem("path","different")})).DiagnosticCode=="read.conflict","same key with different digest conflicts");
 var pendingRead=new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
 f.Reader=(_,_,_)=>pendingRead.Task;
-var inFlight=Rpc("tools/call",new {name="fixture_read",arguments=new {path="cancelled.txt"}},501);
+var waitingArgs=new {name="fixture_read",arguments=new {path="cancelled.txt"}};
+int priorReads=f.Calls;
+var inFlight=Rpc("tools/call",waitingArgs,501);
+var survivor=Rpc("tools/call",waitingArgs,502);
 Check(await Frame("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":501,"reason":"operator"}}""")==null &&
-    Error(await inFlight.WaitAsync(TimeSpan.FromSeconds(2)))==-32800,"cancel notification silently stops its matching waiter");
+    await inFlight.WaitAsync(TimeSpan.FromSeconds(2))==null,"cancel notification and matching request both stay silent");
 pendingRead.SetResult("finished");
+Check(Text(await survivor)=="finished" && f.Calls==priorReads+1,"cancelling a waiter preserves the independent waiter and shared receipt");
 await BrokerChecks.Run(Check);
 Console.WriteLine($"{checks} MCP assertions passed.");

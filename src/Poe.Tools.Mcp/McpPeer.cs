@@ -95,11 +95,12 @@ public sealed class McpPeer(ReadGateway gateway)
             try
             {
                 var outcome=await gateway.ExecuteAsync(gateway.Binding.Caller,request,stop.Token);
+                if (stop.IsCancellationRequested) return null;
                 if (outcome.DiagnosticCode=="read.invalid") return Error(-32602,"Invalid arguments");
                 bool failed=outcome.Status!=ToolStatus.Success;
                 return Success(new {isError=failed,content=new[]{new {type="text",text=failed?outcome.DiagnosticCode:outcome.UntrustedOutput??""}}});
             }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { return Error(-32800,"Cancelled"); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { return null; }
             finally { lock(gate) pending.Remove(key); }
         }
         catch (JsonException) {return Error(-32700,"Invalid JSON");}

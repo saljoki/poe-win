@@ -36,6 +36,12 @@ internal static class BrokerChecks
         check((await f.Call(f.Doc())).DiagnosticCode=="read.budget" && f.Calls==ReadGateway.MaxCallsPerTurn,"per-turn call and receipt count capped");
         check((await f.Call(f.Gateway.Bind("fixture_search","query","item0"))).Status==ToolStatus.Success && f.Calls==ReadGateway.MaxCallsPerTurn,"budget still permits existing receipts");
 
+        var transient=new Fixture();
+        transient.Reader=(_,_,_)=>Task.FromException<string?>(new IOException("temporary fixture error"));
+        var reading=transient.Doc();
+        check((await transient.Call(reading)).DiagnosticCode=="read.failed","reader exception yields a bounded failure");
+        transient.Reader=(_,_,_)=>Task.FromResult<string?>("restored");
+        check((await transient.Call(reading)).DiagnosticCode=="read.failed" && transient.Calls==1,"same-turn retry retains an earlier reader failure");
         var repeat=new Fixture();
         var repeated=repeat.Doc();
         for(int i=0;i<ReadGateway.MaxDeliveriesPerTurn;i++)
