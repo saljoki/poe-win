@@ -45,6 +45,9 @@ Golden<RoomCommand>("command"); Golden<ApiError>("error");
 Mutate<TurnResult>("turn-result","\"schemaVersion\": 1","\"schemaVersion\": 2",ErrorCode.UnsupportedVersion);
 Mutate<TurnResult>("turn-result","\"success\"","\"newStatus\"",ErrorCode.InvalidInput);
 Mutate<TurnResult>("turn-result","\"success\"","0",ErrorCode.InvalidInput);
+foreach (var alias in new[]{"roundtable, debate"," Roundtable ","Roundtable","1"})
+    Mutate<CreateRoom>("create-room","\"roundtable\"",System.Text.Json.JsonSerializer.Serialize(alias),ErrorCode.InvalidInput);
+Invalid(request with { Purpose=TurnPurpose.InitialAssessment },"late initial assessment");
 Mutate<TurnResult>("turn-result","\"success\"","\"success\", \"status\": \"failed\"",ErrorCode.InvalidInput);
 Mutate<TurnResult>("turn-result","\"answer\":","\"hiddenReasoning\": \"private\", \"answer\":",ErrorCode.InvalidInput);
 Mutate<RoomCommand>("command","\"expectedVersion\":","\"actorId\": \"forged\", \"expectedVersion\":",ErrorCode.InvalidInput);
@@ -63,6 +66,10 @@ Reject(()=>Wire.Encode(request with {Context=new([message with {Content=new stri
     ErrorCode.TooLarge,"context budget includes metadata");
 Reject(()=>Wire.Encode(message with {Content=new string('é',32769)}),ErrorCode.TooLarge,"UTF-8 byte bound");
 Invalid(events with {NextCursor=events.Items[0].Sequence-1},"cursor before delivered row");
+var lastPossible=messages with {Items=[message with {Sequence=Wire.MaxExactInteger}],NextCursor=Wire.MaxExactInteger};
+lastPossible.Validate();
+Invalid(lastPossible with {NextCursor=Wire.MaxExactInteger+1},"inexact browser cursor");
+Invalid(messages with {Items=[message,message with {RoomId=Guid.NewGuid(),Sequence=4}]},"mixed-room message page");
 Invalid(messages with {Items=[message,message]},"duplicate sequence");
 Invalid(result with {Usage=new(-1,null)},"negative reported usage");
 Invalid(result with {Status=TurnStatus.Unknown},"ambiguous answer");

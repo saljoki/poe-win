@@ -4,6 +4,7 @@ using System.Text.Json;
 namespace Poe.Contracts;
 
 public enum TurnStatus { Success, AuthRequired, UsageLimited, TimedOut, Cancelled, Denied, Failed, Unknown }
+public enum TurnPurpose { InitialAssessment, PeerReply, Synthesis }
 public enum ProviderHealth { Ready, AuthRequired, UsageLimited, Denied, Unavailable, Unknown }
 
 public sealed record ContextSnapshot(ImmutableArray<Message> Messages,bool Truncated,string? TruncationNotice) : IContract
@@ -24,12 +25,14 @@ public sealed record ContextSnapshot(ImmutableArray<Message> Messages,bool Trunc
     }
 }
 
-public sealed record TurnRequest(Guid RoomId,Guid TurnId,Guid AgentId,int Round,ContextSnapshot Context,
+public sealed record TurnRequest(Guid RoomId,Guid TurnId,Guid AgentId,int Round,TurnPurpose Purpose,RoomMode Mode,string Role,ContextSnapshot Context,
     DateTimeOffset DeadlineUtc,ImmutableArray<Capability> AllowedCapabilities) : IContract
 {
     public void Validate()
     {
         Check.Id(RoomId); Check.Id(TurnId); Check.Id(AgentId); Check.Require(Round is >=1 and <=3);
+        Check.Require(Enum.IsDefined(Purpose) && Enum.IsDefined(Mode)); Check.Text(Role,128);
+        Check.Require(Purpose!=TurnPurpose.InitialAssessment || Round==1);
         Context.Validate(); Check.Utc(DeadlineUtc); Check.List(AllowedCapabilities,4);
         Check.Require(AllowedCapabilities.All(Enum.IsDefined) && AllowedCapabilities.Distinct().Count()==AllowedCapabilities.Length);
         foreach (var message in Context.Messages)
@@ -40,7 +43,7 @@ public sealed record TurnRequest(Guid RoomId,Guid TurnId,Guid AgentId,int Round,
 
 public sealed record TokenUsage(long? InputTokens,long? OutputTokens) : IContract
 {
-    public void Validate() => Check.Require((InputTokens!=null || OutputTokens!=null) && InputTokens is not <0 && OutputTokens is not <0);
+    public void Validate() => Check.Require((InputTokens!=null || OutputTokens!=null) && InputTokens is not (<0 or >Wire.MaxExactInteger) && OutputTokens is not (<0 or >Wire.MaxExactInteger));
 }
 
 // Untrusted proposed routing. The engine verifies recipients and the referenced

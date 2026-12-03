@@ -19,6 +19,7 @@ public static class Wire
 {
     public const int Version = 1;
     public const int MaxFrameBytes = 1 << 20;
+    public const long MaxExactInteger = 9_007_199_254_740_991L;
     private sealed record Envelope<T>(int SchemaVersion, T Data);
     internal static readonly JsonSerializerOptions Options = new()
     {
@@ -28,7 +29,7 @@ public static class Wire
         RespectNullableAnnotations = true,
         RespectRequiredConstructorParameters = true,
         MaxDepth = 32,
-        Converters = { new UtcTimestampConverter(), new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, allowIntegerValues:false) }
+        Converters = { new UtcTimestampConverter(), new WireEnumConverterFactory() }
     };
 
     public static byte[] Encode<T>(T value) where T : IContract
@@ -53,6 +54,29 @@ public static class Wire
             return value;
         }
         catch (JsonException) { throw new ContractException(ErrorCode.InvalidInput); }
+    }
+}
+
+// The framework string-enum reader also accepts comma-separated names and
+// whitespace. Protocol tokens must identify exactly one declared value.
+internal sealed class WireEnumConverterFactory : JsonConverterFactory
+{
+    public override bool CanConvert(Type type) => type.IsEnum;
+    public override JsonConverter CreateConverter(Type type,JsonSerializerOptions options) =>
+        (JsonConverter)Activator.CreateInstance(typeof(WireEnumConverter<>).MakeGenericType(type))!;
+}
+
+internal sealed class WireEnumConverter<T> : JsonConverter<T> where T : struct,Enum
+{
+    private static readonly Dictionary<string,T> Values = Enum.GetValues<T>().ToDictionary(
+        item=>JsonNamingPolicy.CamelCase.ConvertName(item.ToString()),StringComparer.Ordinal);
+    public override T Read(ref Utf8JsonReader reader,Type type,JsonSerializerOptions options) =>
+        reader.TokenType==JsonTokenType.String && Values.TryGetValue(reader.GetString()!,out var value)
+            ? value : throw new JsonException("Unknown contract enum token");
+    public override void Write(Utf8JsonWriter writer,T value,JsonSerializerOptions options)
+    {
+        if (!Enum.IsDefined(value)) throw new ContractException(ErrorCode.InvalidInput);
+        writer.WriteStringValue(JsonNamingPolicy.CamelCase.ConvertName(value.ToString()));
     }
 }
 

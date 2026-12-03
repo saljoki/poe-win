@@ -7,7 +7,7 @@ public static class RoomApi
     public const string Prefix = "/api/v1/collaboration";
     public const int DefaultPageSize = 50;
     public const int MaxPageSize = 100;
-    public static void ValidatePage(long after,int limit) => Check.Require(after>=0 && limit is >=1 and <=MaxPageSize);
+    public static void ValidatePage(long after,int limit) => Check.Require(after is >=0 and <=Wire.MaxExactInteger && limit is >=1 and <=MaxPageSize);
     public static int HttpStatus(ErrorCode code) => code switch
     {
         ErrorCode.InvalidInput or ErrorCode.UnsupportedVersion => 400, ErrorCode.Unauthorized => 401, ErrorCode.Denied => 403,
@@ -23,16 +23,16 @@ public sealed record Inventory<T>(ImmutableArray<T> Items) : IContract where T :
 {
     public void Validate() { Check.List(Items,RoomApi.MaxPageSize); foreach (var item in Items) item.Validate(); }
 }
-public interface ISequenced : IContract { long Sequence { get; } }
+public interface ISequenced : IContract { Guid RoomId { get; } long Sequence { get; } }
 public sealed record Page<T>(ImmutableArray<T> Items,long NextCursor) : IContract where T : ISequenced
 {
     public void Validate()
     {
-        Check.Require(NextCursor>=0); Check.List(Items,RoomApi.MaxPageSize);
+        Check.Require(NextCursor is >=0 and <=Wire.MaxExactInteger); Check.List(Items,RoomApi.MaxPageSize);
         long prior=0;
         foreach (var item in Items)
         {
-            item.Validate(); Check.Require(item.Sequence>prior && item.Sequence<=NextCursor); prior=item.Sequence;
+            item.Validate(); Check.Require(item.RoomId==Items[0].RoomId && item.Sequence>prior && item.Sequence<=NextCursor); prior=item.Sequence;
         }
     }
 }
@@ -47,7 +47,7 @@ public sealed record CreateRoom(Guid IdempotencyKey,Guid? ProjectId,string Title
 }
 public sealed record RoomCommand(long ExpectedVersion,Guid IdempotencyKey) : IContract
 {
-    public void Validate() { Check.Require(ExpectedVersion>=1); Check.Id(IdempotencyKey); }
+    public void Validate() { Check.Require(ExpectedVersion is >=1 and <=Wire.MaxExactInteger); Check.Id(IdempotencyKey); }
 }
 public sealed record PostMessage(long ExpectedVersion,Guid IdempotencyKey,ImmutableArray<Guid> RecipientIds,
     MessageKind Kind,Guid? ReplyTo,string Content) : IContract

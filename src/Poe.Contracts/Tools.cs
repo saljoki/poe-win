@@ -41,15 +41,17 @@ public sealed record ActionDecision(Guid DecisionId,Guid RoomId,Guid TurnId,Guid
     {
         Check.Id(DecisionId); Check.Id(RoomId); Check.Id(TurnId); Check.Id(IdempotencyKey); Check.Id(DecidedBy);
         new ArtifactRef(DecisionId,RequestSha256).Validate();
-        Check.Code(PolicyVersion); Check.Utc(ExpiresUtc); Check.Require(ExpectedRoomVersion>=1 && Enum.IsDefined(Decision));
+        Check.Code(PolicyVersion); Check.Utc(ExpiresUtc); Check.Require(ExpectedRoomVersion is >=1 and <=Wire.MaxExactInteger && Enum.IsDefined(Decision));
     }
 }
-public sealed record ToolResult(PolicyDecision Decision,string? UntrustedOutput,string DiagnosticCode) : IContract
+public enum ToolStatus { Success, WaitingApproval, Denied, Failed, Unknown }
+public sealed record EffectClaim(ClaimDisposition Disposition, Guid? ClaimToken, ToolResult? PriorResult);
+public sealed record ToolResult(ToolStatus Status,string? UntrustedOutput,string DiagnosticCode) : IContract
 {
     public void Validate()
     {
-        Check.Require(Enum.IsDefined(Decision)); Check.Code(DiagnosticCode);
-        if (UntrustedOutput!=null) { Check.Require(Decision==PolicyDecision.Permitted); Check.Text(UntrustedOutput,65536); }
+        Check.Require(Enum.IsDefined(Status)); Check.Code(DiagnosticCode);
+        if (UntrustedOutput!=null) { Check.Require(Status==ToolStatus.Success); Check.Text(UntrustedOutput,65536); }
     }
 }
 public interface IRoomPolicy

@@ -21,7 +21,7 @@ public sealed record RoomEvent(Guid RoomId,long Sequence,DateTimeOffset CreatedU
 {
     public void Validate()
     {
-        Check.Id(RoomId); Check.Require(Sequence>=1 && Enum.IsDefined(Kind)); Check.Utc(CreatedUtc);
+        Check.Id(RoomId); Check.Require(Sequence is >=1 and <=Wire.MaxExactInteger && Enum.IsDefined(Kind)); Check.Utc(CreatedUtc);
         Check.Require((Message!=null)==(Kind==EventKind.MessagePosted) && State.HasValue==(Kind is EventKind.RoomCreated or EventKind.StateChanged) &&
             (Turn!=null)==(Kind is EventKind.TurnClaimed or EventKind.TurnCompleted));
         if (State.HasValue) Check.Require(Enum.IsDefined(State.Value));
@@ -41,16 +41,22 @@ public sealed record MessageWrite(Guid MessageId,Guid SenderId,ImmutableArray<Gu
 public enum ClaimDisposition { Acquired, InProgress, Completed, RecoveredUnknown }
 public sealed record TurnClaim(ClaimDisposition Disposition,Room Room);
 
+// Trusted service supplies the operation and digest of the original validated
+// command. Derived events may contain new server-assigned IDs on a replay.
+public sealed record MutationIdentity(Guid ActorId,Guid IdempotencyKey,string Operation,string RequestSha256);
+
 public interface IRoomStore
 {
-    Task<Room> CreateAsync(Room room,Guid idempotencyKey,CancellationToken cancellation);
+    Task<Room> CreateAsync(Caller caller,CreateRoom input,Room proposedRoom,CancellationToken cancellation);
     Task<Inventory<Room>> ListAsync(Guid? afterId,int limit,CancellationToken cancellation);
     Task<Room> GetAsync(Guid roomId,CancellationToken cancellation);
-    Task<Room> AppendAsync(Guid roomId,long expectedVersion,Guid idempotencyKey,ImmutableArray<EventWrite> events,CancellationToken cancellation);
+    Task<Room> AppendAsync(Guid roomId,long expectedVersion,MutationIdentity mutation,ImmutableArray<EventWrite> events,CancellationToken cancellation);
     Task<Page<RoomEvent>> ReadAsync(Guid roomId,long after,int limit,CancellationToken cancellation);
     Task<TurnClaim> ClaimAsync(TurnRequest request,long expectedVersion,CancellationToken cancellation);
     Task<Room> CompleteAsync(Guid roomId,Guid turnId,long expectedVersion,TurnResult result,MessageWrite? message,CancellationToken cancellation);
     Task<Room> RecordDecisionAsync(ActionDecision decision,CancellationToken cancellation);
-    Task<ActionDecision?> FindDecisionAsync(Guid roomId,Guid decisionId,CancellationToken cancellation);
+    Task<ActionDecision?> FindDecisionAsync(Guid roomId,Guid requestIdempotencyKey,CancellationToken cancellation);
+    Task<EffectClaim> ClaimApprovedActionAsync(Caller caller,ToolRequest request,CancellationToken cancellation);
+    Task CompleteActionAsync(Guid roomId,Guid requestIdempotencyKey,Guid claimToken,ToolResult result,CancellationToken cancellation);
     Task<ImmutableArray<Guid>> RecoverIncompleteAsync(CancellationToken cancellation);
 }

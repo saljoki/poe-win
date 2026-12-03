@@ -40,7 +40,7 @@ public sealed record Room(Guid RoomId, Guid? ProjectId, string Title, RoomMode M
 {
     public void Validate()
     {
-        Check.Id(RoomId); Check.Require(Version>=1 && Enum.IsDefined(State) && Visibility==Visibility.Room);
+        Check.Id(RoomId); Check.Require(Version is >=1 and <=Wire.MaxExactInteger && Enum.IsDefined(State) && Visibility==Visibility.Room);
         CheckSettings(ProjectId, Title, Mode, Participants, Limits, Classification);
         Check.Code(PolicyVersion); Check.Ids(AllowedProviderIds,2); Check.Require(AllowedProviderIds.Length>0);
     }
@@ -70,7 +70,7 @@ public sealed record Message(Guid MessageId,Guid RoomId,long Sequence,Guid Sende
 {
     public void Validate()
     {
-        Check.Id(MessageId); Check.Id(RoomId); Check.Id(SenderId); Check.Require(Sequence>0 && Enum.IsDefined(Kind) && Enum.IsDefined(Visibility));
+        Check.Id(MessageId); Check.Id(RoomId); Check.Id(SenderId); Check.Require(Sequence is >=1 and <=Wire.MaxExactInteger && Enum.IsDefined(Kind) && Enum.IsDefined(Visibility));
         Check.Ids(RecipientIds,2); Check.Require((Visibility==Visibility.Recipients)==(RecipientIds.Length>0));
         if (ReplyTo.HasValue) Check.Id(ReplyTo.Value);
         if (TurnId.HasValue) Check.Id(TurnId.Value);

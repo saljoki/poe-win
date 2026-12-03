@@ -5,6 +5,9 @@
     "turnId": "00000000-0000-4000-8000-000000000020",
     "agentId": "00000000-0000-4000-8000-00000000000b",
     "round": 2,
+    "purpose": "peerReply",
+    "mode": "roundtable",
+    "role": "critic",
     "context": {
       "messages": [
         {
