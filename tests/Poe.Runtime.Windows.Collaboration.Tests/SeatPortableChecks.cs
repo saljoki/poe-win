@@ -81,6 +81,36 @@ internal static class SeatPortableChecks
             check(screenedResult.Status==TurnStatus.Denied && screenedResult.DiagnosticCode=="runtime.prompt_rejected" && started==0 && screened>0,
                 "screened broker request returns a prelaunch refusal with no process");
             var launcher=WindowsTurnLauncher.ForEnrolledSeat(current);
+            var enrolled=WindowsTurnLauncher.CreateEnrolledAdapter(current,agent);
+            var discovered=await enrolled.DiscoverAsync(default);
+            check(!discovered.Enabled && discovered.AgentId==agent.AgentId && discovered.ProviderId==agent.ProviderId &&
+                discovered.ExecutionProfile==agent.ExecutionProfile && discovered.ModelId==current.ModelId &&
+                discovered.PolicyStatus==Entitlement.Permitted && await enrolled.HealthAsync(default)==ProviderHealth.Denied,
+                family+" enrolled native adapter is visible with its real profile and explicitly unavailable");
+            var gated=await enrolled.InvokeAsync(request,default);
+            check(gated.Status==TurnStatus.Denied && gated.DiagnosticCode=="runtime.client_policy_unverified" && gated.Answer==null,
+                family+" valid enabled and permitted enrollment reaches the real client's policy refusal");
+            var outsideAgent=Guid.NewGuid();
+            foreach(var (name,offered,turn,paidFallback) in new[] {
+                ("disabled registration",agent with {Enabled=false},request,false),
+                ("unknown entitlement",agent with {PolicyStatus=Entitlement.Unknown},request,false),
+                ("denied entitlement",agent with {PolicyStatus=Entitlement.Denied},request,false),
+                ("paid fallback",agent,request,true),
+                ("wrong native family",agent with {ExecutionProfile=family==NativeFamily.Claude?"native.codex":"native.claude"},request,false),
+                ("fixture profile",agent with {ExecutionProfile="fixture."+current.FamilyName},request,false),
+                ("wrong agent in enrollment",agent with {AgentId=outsideAgent},request with {AgentId=outsideAgent},false),
+                ("wrong agent in turn",agent,request with {AgentId=Guid.NewGuid()},false),
+                ("wrong provider",agent with {ProviderId=Guid.NewGuid()},request,false),
+                ("wrong model",agent with {ModelId="different"},request,false),
+                ("unapproved advertised capability",agent with {Capabilities=[Capability.StructuredResponse,Capability.ReadOnlyTools]},request,false)
+            })
+            {
+                var blockedAdapter=WindowsTurnLauncher.CreateEnrolledAdapter(current,offered,paidFallback);
+                var response=await blockedAdapter.InvokeAsync(turn,default);
+                check(!(await blockedAdapter.DiscoverAsync(default)).Enabled && await blockedAdapter.HealthAsync(default)==ProviderHealth.Denied &&
+                    response.Status==TurnStatus.Denied && response.DiagnosticCode=="runtime.containment_unverified",
+                    family+" enrolled adapter refuses "+name+" before client policy");
+            }
             check(current.Admits(agent,request,false) && !current.Admits(agent with {Enabled=false},request,false) &&
                 !current.Admits(agent with {PolicyStatus=Entitlement.Denied},request,false) &&
                 !current.Admits(agent with {ProviderId=Guid.NewGuid()},request,false) && !current.Admits(agent with {ModelId="other"},request,false) &&

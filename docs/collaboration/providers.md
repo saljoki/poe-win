@@ -52,6 +52,8 @@ C11 composes one `RoomPrompt` with the host credential screen and injects its `C
 
 ## Windows seat activation gate
 
+A host can represent `native.claude` and `native.codex` enrollments with `WindowsTurnLauncher.CreateEnrolledAdapter(seat, registration)`. It creates the launcher from the typed seat. Discovery preserves the enrolled IDs, model, entitlement and profile with `Enabled=false`; health reports `Denied`. Direct invocation with a matching enabled, permitted registration returns `runtime.client_policy_unverified`. An identity or family mismatch, an unauthorized capability, missing entitlement or paid fallback is refused before that policy check. The public launcher-injection constructor continues to accept fixture profiles only. No broker or executable is activated by this entry point.
+
 The live pilot specification fixes the argument vector. The following review of its current candidate versions prevents enabling either real-client profile. The synthetic registrations remain available. Enrollment, a matching binary digest and consent do not override this gate.
 
 | Candidate | Verified command behavior | Blocking requirement |

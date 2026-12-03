@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using Poe.Contracts;
+using Poe.Providers;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
@@ -37,6 +38,13 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
     }
 
     public static WindowsTurnLauncher ForEnrolledSeat(WindowsSeat seat,TimeProvider? clock=null) => new(seat,clock,null);
+
+    public static NativeAdapter CreateEnrolledAdapter(WindowsSeat seat,AgentRegistration registration,bool paidFallback=false,TimeProvider? clock=null)
+    {
+        ArgumentNullException.ThrowIfNull(seat);
+        var launcher=ForEnrolledSeat(seat,clock);
+        return NativeAdapter.ForUnverifiedWindowsSeat(seat.Family,registration,launcher,paidFallback,clock);
+    }
 
     internal static WindowsTurnLauncher ForBoundaryDrill(WindowsSeat seat,Func<TurnRequest,CancellationToken,Task<TurnResult>> broker) =>
         new(seat,null,broker??throw new ArgumentNullException(nameof(broker)));
