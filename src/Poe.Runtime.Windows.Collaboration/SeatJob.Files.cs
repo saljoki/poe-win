@@ -8,6 +8,9 @@ namespace Poe.Runtime.Windows.Collaboration;
 
 internal static partial class SeatJob
 {
+    // A metadata-only open does not participate in Windows share checks. FILE_LIST_DIRECTORY
+    // adds data access so an open with FileShare.Read also denies a competing rename/delete.
+    const uint DirectoryRead = 0x80 | 0x01;
     [StructLayout(LayoutKind.Sequential)] struct FileTag { public FileAttributes Attributes; public uint Tag; }
     [StructLayout(LayoutKind.Sequential)] readonly record struct FileId(ulong Volume,ulong Low,ulong High);
     [StructLayout(LayoutKind.Sequential)] struct UnicodeName { public ushort Length,MaxLength; public nint Buffer; }
@@ -32,7 +35,7 @@ internal static partial class SeatJob
         readonly List<SafeFileHandle> handles=[];
         SafeFileHandle Open(string path,bool directory)
         {
-            var handle=CreateFileW(path,directory?0x80u:0x80000000u,(uint)FileShare.Read,0,3,
+            var handle=CreateFileW(path,directory?DirectoryRead:0x80000000u,(uint)FileShare.Read,0,3,
                 0x00200000u|(directory?0x02000000u:0),0);
             if(handle.IsInvalid)
             {
@@ -125,7 +128,7 @@ internal static partial class SeatJob
 
         internal IDisposable PinForExecution()
         {
-            var handle=CreateFileW(Path,0x80,(uint)FileShare.Read,0,3,0x02200000,0);
+            var handle=CreateFileW(Path,DirectoryRead,(uint)FileShare.Read,0,3,0x02200000,0);
             try
             {
                 Require(!handle.IsInvalid,"pin scratch for execution");CheckOriginal(handle);
