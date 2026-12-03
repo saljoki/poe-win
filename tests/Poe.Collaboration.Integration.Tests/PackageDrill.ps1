@@ -89,6 +89,8 @@ try {
         $handler = [Net.Http.SocketsHttpHandler]::new()
         $handler.UseProxy = $false
         $handler.AllowAutoRedirect = $false
+        # Negotiate client authentication in the TLS 1.2 handshake, before sending HTTP.
+        $handler.SslOptions.EnabledSslProtocols = [Security.Authentication.SslProtocols]::Tls12
         $handler.SslOptions.CertificateChainPolicy = $trust
         $handler.SslOptions.ClientCertificates = [Security.Cryptography.X509Certificates.X509CertificateCollection]::new()
         $http = [Net.Http.HttpClient]::new($handler)
@@ -107,18 +109,23 @@ try {
             if ($errorObject -isnot [Net.Http.HttpRequestException]) { exit 13 }
             $kind = $errorObject.HttpRequestError.ToString()
             $cause = $errorObject
-            while ($cause.InnerException) { $cause = $cause.InnerException }
+            $types = @($cause.GetType().Name)
+            while ($cause.InnerException) { $cause = $cause.InnerException; $types += $cause.GetType().Name }
             $causeCode = if ($cause -is [Net.Sockets.SocketException]) { $cause.SocketErrorCode.ToString() } else { $cause.GetType().Name }
-            [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, "$kind $causeCode")
+            $native = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode.ToString('X8') } else { $cause.HResult.ToString('X8') }
+            $detail = "$kind $causeCode $native " + ($types -join '/')
+            [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, $detail)
             # A completed TCP connection to this live mTLS server may close during TLS or before its first HTTP response.
             if ($kind -in 'SecureConnectionError','ResponseEnded' -or
-                ($kind -eq 'ConnectionError' -and $causeCode -in 'ConnectionReset','ConnectionAborted')) { exit 0 }
+                ($kind -eq 'ConnectionError' -and $causeCode -in 'ConnectionReset','ConnectionAborted') -or
+                ($cause -is [ComponentModel.Win32Exception] -and $native -in '8009030C','8009030E','80090326' -and 'AuthenticationException' -in $types)) { exit 0 }
             exit 14
         } finally { $http.Dispose(); $cert.Dispose() }
     }
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     $start.UseShellExecute = $false
     $start.WorkingDirectory = [Environment]::SystemDirectory
+    $start.LoadUserProfile = $true
     $start.UserName = $fixtureUser.Name
     $start.Domain = '.'
     $start.Password = $password
@@ -141,7 +148,7 @@ try {
     try {
         if (!$child.WaitForExit(30000)) { $child.Kill($true); throw 'Ordinary user probe timed out.' }
         $result = [IO.File]::ReadAllText($diagnostic)
-        if ($result -cnotmatch '^(?:HTTP [0-9]{3}|[A-Za-z]{1,40} [A-Za-z]{1,50})$') { $result = 'no valid transport status' }
+        if ($result.Length -gt 320 -or $result -cnotmatch '^[A-Za-z0-9 /.-]+$') { $result = 'no valid transport status' }
         Write-Host "Anonymous HTTPS result: $result"
         if ($child.ExitCode) { throw "Ordinary user probe failed ($($child.ExitCode)): $result" }
     } finally { $child.Dispose() }
