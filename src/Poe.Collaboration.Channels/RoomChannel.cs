@@ -22,6 +22,7 @@ public sealed class RoomChannel : IDisposable
     readonly FrozenDictionary<string,Guid> aliases;
     readonly bool acknowledgeCommands;
     readonly Func<IngressAudit,CancellationToken,Task>? recordIngress;
+    readonly Func<IngressAudit,long,CancellationToken,Task>? confirmIngress;
     readonly TimeProvider clock;
     readonly SemaphoreSlim gate=new(1);
     Task? inFlight;
@@ -36,7 +37,8 @@ public sealed class RoomChannel : IDisposable
         Func<Destination,string,CancellationToken,Task> send,Func<bool>? enabled=null,TimeProvider? clock=null,
         Func<Destination,Caller,Message,bool>? approveExport=null,
         IReadOnlyDictionary<string,Guid>? roomAliases=null,bool acknowledgeCommands=false,
-        Func<IngressAudit,CancellationToken,Task>? recordIngress=null)
+        Func<IngressAudit,CancellationToken,Task>? recordIngress=null,
+        Func<IngressAudit,long,CancellationToken,Task>? confirmIngress=null)
     {
         ArgumentNullException.ThrowIfNull(destination);
         ArgumentNullException.ThrowIfNull(actor);
@@ -50,7 +52,7 @@ public sealed class RoomChannel : IDisposable
         aliases=(roomAliases??new Dictionary<string,Guid>()).ToFrozenDictionary(StringComparer.Ordinal);
         if(aliases.Any(entry=>!ValidAlias(entry.Key) || entry.Value==Guid.Empty))
             throw new ArgumentException("Invalid local room alias",nameof(roomAliases));
-        this.acknowledgeCommands=acknowledgeCommands;this.recordIngress=recordIngress;
+        this.acknowledgeCommands=acknowledgeCommands;this.recordIngress=recordIngress;this.confirmIngress=confirmIngress;
         this.approveExport=approveExport;this.enabled=enabled??(()=>false);this.clock=clock??TimeProvider.System;
     }
 
@@ -177,16 +179,23 @@ public sealed class RoomChannel : IDisposable
         {
             var post=new PostMessage(room.Version,new Guid(key.AsSpan(0,16),bigEndian:true),[],MessageKind.Question,null,argument!);
             post.Validate();
+            var audit=new IngressAudit(destination.Channel,actor.ActorId,id,post.IdempotencyKey);
             if(recordIngress!=null)
             {
-                var audit=new IngressAudit(destination.Channel,actor.ActorId,id,post.IdempotencyKey);
                 inFlight=recordIngress(audit,ct);await inFlight.WaitAsync(ct);
                 ct.ThrowIfCancellationRequested();
                 if(!Authorized())return ChannelResult.Denied;
             }
             var updated=await Track(rooms.PostMessageAsync(actor,id,post,ct)).WaitAsync(ct);
             updated.Validate();
-            return updated.RoomId==id ? ChannelResult.Posted : ChannelResult.Unavailable;
+            if(updated.RoomId!=id)return ChannelResult.Unavailable;
+            if(confirmIngress!=null)
+            {
+                // The canonical post has committed. Keep its outcome and the original operation deadline.
+                try {inFlight=confirmIngress(audit,updated.Version,ct);await inFlight.WaitAsync(ct);}
+                catch(Exception e) when(e is not OutOfMemoryException){ObserveLateFault();}
+            }
+            return ChannelResult.Posted;
         }
         string text;
         if(permission==RoomPermission.ShowMessage)

@@ -237,8 +237,18 @@ async Task Run(ChatChannel kind,string dir)
             if(failAudit)throw new IOException("synthetic audit outage");
             audit.Add(entry);if(revokeOnAudit)replyAllowed=false;return Task.CompletedTask;
         }
+        var confirmed=new List<(IngressAudit Source,long Version)>();
+        bool failConfirm=false;
+        TaskCompletionSource? confirming=null;
+        Task Confirm(IngressAudit entry,long version,CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            confirmed.Add((entry,version));
+            if(failConfirm)throw new IOException("synthetic confirmation outage");
+            return confirming?.Task??Task.CompletedTask;
+        }
         RoomChannel Phone(string path)=>new(dest,actor,phone,path,Allow,Ack,()=>active,clock,
-            (_,_,m)=>m.Content=="approved message",aliases,true,Record);
+            (_,_,m)=>m.Content=="approved message",aliases,true,Record,Confirm);
         long initialSelectionTime=clock.Now;
         byte[] At(string command,long when,int? eventId=null)=>Frame(command,eventId,o=>{
             if(kind==ChatChannel.Telegram)o["message"]!["date"]=when;
@@ -289,8 +299,9 @@ async Task Run(ChatChannel kind,string dir)
             captured=posted.Post.IdempotencyKey;
             Check(posted.Room==room1 && posted.Post.Content=="phone input" && audit.SequenceEqual([new(kind,actor.ActorId,room1,captured)]),
                 lane+": local ingress evidence joins authenticated source, actor and room to canonical post key");
+            Check(confirmed.SequenceEqual([(audit.Single(),5L)]),lane+": commit confirmation carries the durable ingress identity and returned room version");
             await Result(phoneReply,ChannelResult.Duplicate,duplicate,"duplicate reports receipt without a second outcome");
-            Check(phone.Posts.Count==1 && audit.Count==1,lane+": duplicate does not repeat write-ahead audit or mutation");
+            Check(phone.Posts.Count==1 && audit.Count==1 && confirmed.Count==1,lane+": duplicate does not repeat either audit callback or mutation");
             await Result(Frame("/room status"),ChannelResult.Delivered,$"Room {room1:D}: Running (version 5).","selected status sends only disclosed status");
             phone.History[(room1,4)]=phone.Row(room1,4,"approved message");
             await Result(Frame("/room show 4"),ChannelResult.Delivered,"approved message","selected show sends only approved message");
@@ -322,7 +333,41 @@ async Task Run(ChatChannel kind,string dir)
             clock.Now++;phone.FailAfterAppend=true;
             await Expect(routed,Frame("/room reply uncertain"),ChannelResult.Unavailable,"unknown service outcome stays indeterminate");
             Check(audit[^1].PostKey==phone.Posts[^1].Post.IdempotencyKey,lane+": write-ahead source survives lost canonical response");
+            Check(confirmed.All(x=>x.Source.PostKey!=audit[^1].PostKey),lane+": uncertain service result has no commit confirmation");
             phone.FailAfterAppend=false;
+            int postsBefore=phone.Posts.Count;
+            var failedConfirmation=Frame("/room reply confirmation sink failure");
+            failConfirm=true;
+            await Result(failedConfirmation,ChannelResult.Posted,"Reply posted.","confirmation exception preserves committed state");
+            failConfirm=false;
+            await Result(failedConfirmation,ChannelResult.Duplicate,duplicate,"failed confirmation cannot repeat the post");
+            Check(phone.Posts.Count==postsBefore+1 && audit[^1]==confirmed[^1].Source,lane+": failed confirmation leaves durable intent and exactly one canonical post");
+
+            phone.PendingPost=new();phone.PendingPost.SetResult(phone.Rooms[room2] with {Version=87});
+            await Result(Frame("/room reply accepted version"),ChannelResult.Posted,"Reply posted.","service supplies the authoritative receipt version");
+            Check(confirmed[^1]==(audit[^1],87L),lane+": exact returned version is independent of the request version");
+            phone.PendingPost=null;
+
+            var stalledFrame=Frame("/room reply slow confirmation");
+            using var cancel=new CancellationTokenSource();
+            confirming=new(TaskCreationOptions.RunContinuationsAsynchronously);
+            int sentBefore=sent.Count,postsAtStart=phone.Posts.Count;
+            var awaitingReceipt=routed.ReceiveAsync(stalledFrame,true,cancel.Token);
+            Check(!awaitingReceipt.IsCompleted && phone.Posts.Count==postsAtStart+1,lane+": confirmation only starts after service commit");
+            // Exercise both the five-second bridge deadline and an independently cancelled caller.
+            if(kind==ChatChannel.WhatsApp)cancel.Cancel();
+            var settled=await awaitingReceipt.WaitAsync(TimeSpan.FromSeconds(10));
+            Check(settled==ChannelResult.Posted && sent.Count==sentBefore,lane+": expired or cancelled confirmation preserves Posted without another send");
+            await Expect(routed,Frame("/room status"),ChannelResult.Unavailable,"outstanding confirmation retains the worker slot");
+            try{routed.Dispose();throw new Exception("outstanding confirmation released its receipt lease");}
+            catch(InvalidOperationException){Check(true,lane+": outstanding confirmation retains the account lease");}
+            using(var competitor=Phone(spool))
+                await Expect(competitor,Frame("/room select work"),ChannelResult.Unavailable,"second worker cannot acquire the lease during late confirmation");
+            var latest=confirmed[^1];int confirmationCount=confirmed.Count;
+            confirming.SetException(new IOException("late synthetic confirmation failure"));confirming=null;
+            await Result(stalledFrame,ChannelResult.Duplicate,duplicate,"late confirmation failure leaves claimed delivery intact");
+            Check(latest.Source==audit[^1] && phone.Posts.Count==postsAtStart+1 && confirmed.Count==confirmationCount,
+                lane+": late completion never repeats confirmation or post");
         }
         using(var restarted=Phone(spool))
         {
