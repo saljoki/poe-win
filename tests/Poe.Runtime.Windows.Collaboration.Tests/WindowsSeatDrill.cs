@@ -88,7 +88,8 @@ internal static class WindowsSeatDrill
         try
         {
             string broker=Path.Combine(path,BrokerImage), fixture=Path.Combine(path,FixtureImage);
-            File.Copy(Path.Combine(input,BrokerImage),broker);File.Copy(Path.Combine(input,FixtureImage),fixture);
+            StageImage(Path.Combine(input,BrokerImage),broker);
+            StageImage(Path.Combine(input,FixtureImage),fixture);
             using var image=File.OpenRead(fixture);string hash=Convert.ToHexStringLower(SHA256.HashData(image));
             foreach (var (family,account,own,peer) in new[]{(NativeFamily.Claude,first,firstProfile,secondProfile),(NativeFamily.Codex,second,secondProfile,firstProfile)})
             {
@@ -107,7 +108,36 @@ internal static class WindowsSeatDrill
             foreach(var family in new[]{NativeFamily.Claude,NativeFamily.Codex}) {
                 File.Delete(SeatFile(path,family)); File.Delete(Path.Combine(path,family+".observation.json"));
             }
-            File.Delete(Path.Combine(path,FixtureImage));File.Delete(Path.Combine(path,BrokerImage));directory.Delete();
+            await RemoveImage(Path.Combine(path,FixtureImage));
+            await RemoveImage(Path.Combine(path,BrokerImage));
+            directory.Delete();
+            Program.Require(!Directory.Exists(path),"retired both fixed native images and the owned staging directory");
+        }
+    }
+
+    static void StageImage(string source,string destination)
+    {
+        // A fresh file inherits the fixture's private directory DACL, owner and normal attributes.
+        // Copy the payload only. File.Copy can also carry source security or a read-only attribute.
+        using var input=File.OpenRead(source);
+        using var output=new FileStream(destination,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+        input.CopyTo(output);
+    }
+
+    static async Task RemoveImage(string path)
+    {
+        var elapsed=Stopwatch.StartNew();
+        while(true)
+        {
+            try {File.Delete(path);return;}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException && (e.HResult & 0xffff) is 5 or 32 or 33)
+            {
+                // A Windows image mapping may outlive the signalled process. Retry only this
+                // freshly created, coordinator-owned file; preserve every ACL and fail on expiry.
+                if(elapsed.Elapsed>=TimeSpan.FromSeconds(20))
+                    throw new IOException($"Could not retire fixture image {Path.GetFileName(path)} (Win32 {e.HResult & 0xffff}, attributes {File.GetAttributes(path)}).",e);
+                await Task.Delay(150);
+            }
         }
     }
 
