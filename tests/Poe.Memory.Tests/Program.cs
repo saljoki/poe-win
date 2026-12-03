@@ -48,6 +48,13 @@ Check(Search(anotherProject,"index").Items.Count==0,"matching words cannot cross
 Check(Search(anotherRoom,"index").Items.Count==0,"room-only note stays in origin room");
 Check(Search(wrongProvider,"index").Items.Count==0,"provider without approval receives no note");
 Check(Search(publicOnly,"index").Items.Count==0,"result requires sufficient classification clearance");
+var limitedOwner=memory.Register(new("alpha","room-1","limited-owner","",0,true));
+var publicSource=source with {Id="public-source",Text="Public announcement",Classification=0};
+memory.Observe(publicSource);
+var replacement=New("note",publicSource) with {Note=note.Note,ExpectedVersion=1};
+Deny<InvalidOperationException>(()=>Publish(limitedOwner,replacement),"lower-clearance operator cannot replace a restricted note with a public source");
+Check(Search(author,"index").Items.Single()==item && Search(publicOnly,"announcement").Items.Count==0,
+    "refused replacement preserves the original note and search index");
 Check(Search(author,"index OR missing").Items.Count==0,"FTS operators in the query have no control meaning");
 Deny<ArgumentException>(()=>Search(author,"***"),"non-word search refused");
 var direct=source with {Id="source-direct",Text="Schedule private tests.",Recipient="alice"};

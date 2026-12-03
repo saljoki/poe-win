@@ -85,14 +85,13 @@ internal sealed class MemoryFixture : IDisposable
     // and valid only for the unchanged candidate and authenticated operator.
     internal Guid Approve(Guid handle,Candidate proposal)
     {
-        ValidatePromotion(handle,proposal);
+        ValidatePromotion(Resolve(handle),proposal);
         var token=Guid.NewGuid();
         approvals.Add(token,(handle,proposal.Note,Digest(proposal),Today+1));
         return token;
     }
-    Source ValidatePromotion(Guid handle,Candidate p)
+    Source ValidatePromotion(Session actor,Candidate p)
     {
-        var actor=Resolve(handle);
         if (!actor.Operator || !sources.TryGetValue(p.Source,out var source) || source.Project!=actor.Project ||
             source.Room!=actor.Room || source.Channel!=SourceChannel.Visible || source.Version!=p.SourceVersion ||
             source.Classification>actor.Clearance || p.Note==Guid.Empty || p.ExpectedVersion<0 ||
@@ -113,7 +112,8 @@ internal sealed class MemoryFixture : IDisposable
     {
         if (!approvals.TryGetValue(token,out var grant) || grant.Operator!=handle ||
             grant.Digest!=Digest(p) || grant.Expiry<=Today) throw Denied();
-        var s=ValidatePromotion(handle,p);
+        var actor=Resolve(handle);
+        var s=ValidatePromotion(actor,p);
         using var command=Command("""
             INSERT INTO notes(id,project,version,kind,body,source,origin,revision,clearance,recipient,provider,shared,valid,retain,artifact)
             SELECT $id,$project,1,$kind,$body,$source,$room,$rev,$level,$recipient,$provider,$shared,$valid,$retain,$hash
@@ -124,11 +124,11 @@ internal sealed class MemoryFixture : IDisposable
                 recipient=excluded.recipient,provider=excluded.provider,shared=excluded.shared,valid=excluded.valid,
                 retain=excluded.retain,artifact=excluded.artifact
             WHERE notes.version=$expected AND notes.project=excluded.project AND notes.origin=excluded.origin
-              AND notes.retain>$today
+              AND notes.retain>$today AND notes.clearance<=$operatorClearance
             """,("$id",p.Note.ToString()),("$project",s.Project),("$kind",p.Kind),("$body",p.Excerpt),("$source",s.Id),
             ("$room",s.Room),("$rev",s.Version),("$level",s.Classification),("$recipient",s.Recipient),("$provider",p.Provider),
             ("$shared",p.ProjectWide),("$valid",p.ValidUntil),("$retain",p.RetainUntil),("$hash",p.ArtifactHash),
-            ("$expected",p.ExpectedVersion),("$today",Today));
+            ("$expected",p.ExpectedVersion),("$today",Today),("$operatorClearance",actor.Clearance));
         if (command.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
         approvals.Remove(token);
     }
