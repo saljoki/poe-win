@@ -73,8 +73,15 @@ try {
             catch [UnauthorizedAccessException] { }
         }
         $url = 'https://127.0.0.1:' + $env:POE_FIXTURE_PORT + '/api/v1/collaboration/rooms'
+        $reachable = [Net.Sockets.TcpClient]::new()
+        try { $reachable.Connect('127.0.0.1', [int]$env:POE_FIXTURE_PORT) } finally { $reachable.Dispose() }
         $code = & "$env:SystemRoot\System32\curl.exe" -ks --noproxy '*' --max-time 10 --no-ssl-auto-client-cert -o NUL -w '%{http_code}' $url
-        if (($LASTEXITCODE -in 35, 55, 56) -or ($LASTEXITCODE -eq 0 -and $code -in '401','403')) { exit 0 }
+        $curlExit = $LASTEXITCODE
+        Write-Host "Anonymous HTTPS result: curl=$curlExit HTTP=$code"
+        # Schannel can complete TLS 1.3 before Kestrel rejects the missing certificate.
+        # curl then reports an empty reply (52) or a send/receive error with no HTTP response.
+        if (($code -eq '000' -and $curlExit -in 35, 52, 55, 56) -or ($curlExit -eq 0 -and $code -in '401','403')) { exit 0 }
+        if ($curlExit) { exit (100 + $curlExit) }
         exit 12
     }
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'))
@@ -100,6 +107,8 @@ try {
         if (!$child.WaitForExit(30000)) { $child.Kill($true); throw 'Ordinary user probe timed out.' }
         if ($child.ExitCode) { throw "Ordinary user probe failed ($($child.ExitCode))." }
     } finally { $child.Dispose() }
+    $stillAvailable = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/agents").GetAwaiter().GetResult() | ConvertFrom-Json
+    if ($stillAvailable.data.items.Count -ne 2) { throw 'Trusted operator lost access during the ordinary-user probe.' }
     Write-Host 'PASS ordinary Windows account denied configuration, database and actual Rooms API'
     Write-Host 'PASS isolated PoeWin.exe, default-off regression, Windows SQLite and authenticated fixture inventory'
 } finally {
