@@ -86,6 +86,20 @@ try
     Refuses<InvalidOperationException>(()=>db.Complete("B","interrupted","changed"),e=>e.Message=="conflict","changed completion cannot replace original result");
 
     VerifyDecision(db,Check);
+    db.Create("cancelled-case");
+    db.Claim("cancelled-case","pending");
+    db.InTransaction(tx=>{
+        db.Event("cancelled-case",db.Version("cancelled-case",tx),"stateChanged","cancelled",tx);
+        return db.Execute("UPDATE rooms SET state='cancelled' WHERE id='cancelled-case'",tx);
+    });
+    using (var recovery=new DatabaseFixture(directory.FullName))
+    {
+        Check(recovery.Recover()==1 && recovery.Number("SELECT count(*) FROM claims WHERE room='cancelled-case' AND disposition='unknown'")==1 &&
+            recovery.Number("SELECT count(*) FROM rooms WHERE id='cancelled-case' AND state='cancelled'")==1,
+            "a durable cancellation survives recovery of an abandoned turn");
+        Check(!recovery.Claim("cancelled-case","new-turn") && recovery.Version("cancelled-case")==4 && recovery.Recover()==0,
+            "recovery preserves the cancellation event and never dispatches another turn");
+    }
     Refuses<SqliteException>(()=>db.Execute("UPDATE decisions SET digest='replacement'"),e=>e.SqliteErrorCode==19,"recorded approval is immutable");
     VerifyExportSnapshot(db,directory.FullName,Check);
     var cold=FixtureDirectory.Create();

@@ -90,7 +90,7 @@ internal sealed class DatabaseFixture : IDisposable
         return version;
     });
     public bool Claim(string room,string turn) => InTransaction(tx => {
-        if (Execute("INSERT INTO claims VALUES ($r,$t,'acquired',NULL) ON CONFLICT(room,turn) DO NOTHING",tx,("$r",room),("$t",turn))==0) return false;
+        if (Execute("INSERT INTO claims SELECT id,$t,'acquired',NULL FROM rooms WHERE id=$r AND state!='cancelled' ON CONFLICT(room,turn) DO NOTHING",tx,("$r",room),("$t",turn))==0) return false;
         Event(room,Version(room,tx),"turnClaimed",turn,tx); return true;
     });
     public void Complete(string room,string turn,string answer) => InTransaction(tx => {
@@ -123,8 +123,9 @@ internal sealed class DatabaseFixture : IDisposable
                 Execute("UPDATE claims SET disposition='unknown' WHERE room=$r AND turn=$t",tx,("$r",item.Room),("$t",item.Turn));
                 version=Event(item.Room,version,"turnUnknown",item.Turn,tx);
             }
-            Execute("UPDATE rooms SET state='paused' WHERE id=$r",tx,("$r",group.Key));
-            Event(group.Key,version,"stateChanged","paused",tx);
+            // A committed operator cancellation remains terminal across a restart.
+            if (Execute("UPDATE rooms SET state='paused' WHERE id=$r AND state IN ('draft','running')",tx,("$r",group.Key))==1)
+                Event(group.Key,version,"stateChanged","paused",tx);
         }
         return pending.Count;
     });

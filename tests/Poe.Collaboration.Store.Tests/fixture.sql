@@ -3,7 +3,7 @@
 CREATE TABLE rooms (
     id TEXT PRIMARY KEY NOT NULL,
     version INTEGER NOT NULL CHECK(version >= 1),
-    state TEXT NOT NULL CHECK(state IN ('running','paused','draft'))
+    state TEXT NOT NULL CHECK(state IN ('running','paused','draft','cancelled'))
 ) STRICT;
 CREATE UNIQUE INDEX one_running ON rooms(state) WHERE state='running';
 CREATE TABLE events (
