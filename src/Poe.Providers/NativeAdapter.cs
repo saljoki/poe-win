@@ -91,8 +91,10 @@ public sealed class NativeAdapter : IProviderAdapter
         try
         {
             var result = await launcher.LaunchAsync(Effective, request, stop.Token);
-            stop.Token.ThrowIfCancellationRequested();
             result.Validate();
+            // Unverified process-tree cleanup takes precedence even if the deadline or caller fired.
+            if (result.Status==TurnStatus.Unknown && result.DiagnosticCode=="runtime.cleanup_unverified") return result;
+            stop.Token.ThrowIfCancellationRequested();
             return result;
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
