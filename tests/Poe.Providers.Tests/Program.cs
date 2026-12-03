@@ -1,3 +1,5 @@
+using Poe.Contracts;
+using Poe.Providers;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -9,7 +11,7 @@ internal static class Program
     internal const string Prompt = "Room fixture: quote \"two\"\nsecond line 🌙";
     internal const string Answer = "Two independent checks agree.";
     internal const string Canary = "C04-synthetic-secret-not-a-credential";
-    internal const int OutputLimit = 128 * 1024;
+    internal const int OutputLimit = NativeTranscript.MaxOutputBytes;
     static readonly UTF8Encoding Utf8 = new(false, true);
 
     // This executable is the only child these tests can start.
@@ -17,46 +19,153 @@ internal static class Program
     {
         if (args is ["--fixture", "claude" or "codex", var childScenario, .. var flags]) return await Stub.Run(args[1],childScenario,flags);
         if (args.Length != 0) return 2;
-        foreach (string provider in new[]{"claude","codex"})
+        foreach (NativeFamily family in Enum.GetValues<NativeFamily>())
         {
-            foreach (var (scenario, expected) in new (string, string)[]{
-                ("success","success"),("unknown-usage","success"),("partial-usage","success"),("malformed","failed"),
-                ("oversized","failed"),("oversized-stderr","failed"),("invalid-utf8","failed"),("truncated","failed"),("auth","authRequired"),
-                ("limit","usageLimited"),("error-exit","failed"),("nonzero-success","failed"),
-                ("tool","failed"),("cancel","cancelled"),("timeout","timedOut")})
+            await CheckGates(family);
+            bool rejectedUnknown=false;
+            try { await Exercise(family,"leak-probe",Request(Registration(family)),default,()=>{},()=>{}); }
+            catch (EndOfStreamException) { rejectedUnknown=true; }
+            Check(rejectedUnknown,family+" child rejects arbitrary injected environment key");
+            foreach (var (scenario, expected) in new (string, TurnStatus)[]{
+                ("success",TurnStatus.Success),("unknown-usage",TurnStatus.Success),("partial-usage",TurnStatus.Success),
+                ("malformed",TurnStatus.Failed),("oversized",TurnStatus.Failed),("oversized-stderr",TurnStatus.Success),
+                ("invalid-utf8",TurnStatus.Failed),("truncated",TurnStatus.Failed),("auth",TurnStatus.AuthRequired),
+                ("limit",TurnStatus.UsageLimited),("error-exit",TurnStatus.Failed),("nonzero-success",TurnStatus.Failed),
+                ("tool",TurnStatus.Failed),("cancel",TurnStatus.Cancelled),("timeout",TurnStatus.TimedOut)})
             {
-                var result=await Exercise(provider,scenario);
-                Check(result.Started && result.Status==expected && result.Text==(expected=="success" ? Answer : null),
-                    provider+" "+scenario+" => "+expected);
-                if (expected=="success") Check(scenario switch {
-                    "success" => result.InputTokens==4 && result.OutputTokens==3,
-                    "partial-usage" => result.InputTokens==null && result.OutputTokens==3,
-                    _ => result.InputTokens==null && result.OutputTokens==null
-                },provider+" "+scenario+" observed usage");
-                if (JsonSerializer.Serialize(result).Contains(Canary,StringComparison.Ordinal)) throw new Exception("Diagnostic canary escaped");
-            }
-            foreach (var gate in new[]{"disabled","unverified","toolsRequested","sessionResume","paidFallback"})
-            {
-                var refused=await Exercise(provider,"success",gate);
-                Check(!refused.Started && refused.Status=="denied",provider+" refuses "+gate+" before child creation");
+                using var caller=new CancellationTokenSource();
+                var clock=new FixtureClock();
+                var registration=Registration(family);
+                var launcher=new FixtureLauncher(scenario,caller,clock);
+                var adapter=new NativeAdapter(family,registration,launcher,clock:clock);
+                var request=Request(registration) with { DeadlineUtc=clock.GetUtcNow().AddMinutes(1) };
+                var result=await adapter.InvokeAsync(request,caller.Token);
+                Check(launcher.Calls==1 && result.Status==expected && result.Answer==(expected==TurnStatus.Success ? Answer : null),
+                    family+" "+scenario+" => "+expected);
+                if (expected==TurnStatus.Success) Check(scenario switch {
+                    "unknown-usage" => result.Usage is null,
+                    "partial-usage" => result.Usage==new TokenUsage(null,3),
+                    _ => result.Usage==new TokenUsage(family==NativeFamily.Claude ? 11 : 4,3)
+                },family+" "+scenario+" measured usage");
+                Check(!Encoding.UTF8.GetString(Wire.Encode(result)).Contains(Canary,StringComparison.Ordinal),
+                    family+" "+scenario+" redacts native diagnostics");
             }
         }
+        var synthetic=NativeAdapter.CreateSynthetic(Guid.NewGuid(),Guid.NewGuid());
+        var record=await synthetic.DiscoverAsync(default);
+        foreach(var purpose in Enum.GetValues<TurnPurpose>())
+        {
+            var reply=await synthetic.InvokeAsync(Request(record) with {Purpose=purpose},default);
+            Check(record.ExecutionProfile=="fixture.synthetic" && reply.Status==TurnStatus.Success && reply.Usage==null &&
+                reply.Answer==(purpose switch { TurnPurpose.PeerReply=>"Synthetic peer reply.",TurnPurpose.InitialAssessment=>"Synthetic initial assessment.",_=>"Synthetic synthesis." }),
+                "In-process synthetic "+purpose);
+        }
+        ProtocolCases.Run(Check);
+        Console.WriteLine($"{checks} provider checks passed");
         return 0;
     }
 
+    static int checks;
     static void Check(bool passed,string message)
     {
         if (!passed) throw new Exception(message);
+        checks++;
         Console.WriteLine("PASS "+message);
     }
 
-    internal sealed record Observation(string Status,bool Started,string? Text=null,long? InputTokens=null,long? OutputTokens=null);
+    static AgentRegistration Registration(NativeFamily family) => new(Guid.NewGuid(),Guid.NewGuid(),"local-model",
+        [Capability.StructuredResponse],"fixture."+family.ToString().ToLowerInvariant(),true,Entitlement.Permitted);
 
-    // Acceptance harness, independent of the unmerged contracts. There is no
-    // argv slot for an executable, account, endpoint, token or repository path.
-    static async Task<Observation> Exercise(string provider,string scenario,string gate="permittedFixture")
+    static TurnRequest Request(AgentRegistration registration)
     {
-        if (gate!="permittedFixture") return new("denied",false);
+        var room=Guid.NewGuid();
+        var message=new Message(Guid.NewGuid(),room,1,SenderKind.Operator,Guid.NewGuid(),[],MessageKind.Question,
+            null,null,DateTimeOffset.UtcNow,Prompt,[],"operator",Visibility.Room);
+        return new(room,Guid.NewGuid(),registration.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
+            "reviewer",new([message],false,null),DateTimeOffset.UtcNow.AddMinutes(1),[Capability.StructuredResponse]);
+    }
+
+    sealed class RecordingLauncher : ITurnLauncher
+    {
+        public int Calls { get; private set; }
+        public AgentRegistration? Received { get; private set; }
+        public Task<TurnResult> LaunchAsync(AgentRegistration registration,TurnRequest request,CancellationToken cancellation)
+        {
+            Calls++;
+            Received=registration;
+            return Task.FromResult(new TurnResult(TurnStatus.Success,Answer,null,null,[]));
+        }
+    }
+
+    static async Task CheckGates(NativeFamily family)
+    {
+        var r=Registration(family);
+        var turn=Request(r);
+        foreach (var (name,reg,request,paid,expected,health) in new (string,AgentRegistration,TurnRequest,bool,TurnStatus,ProviderHealth)[]{
+            ("permitted fixture",r,turn,false,TurnStatus.Success,ProviderHealth.Ready),
+            ("limited launch permissions",r with {Capabilities=[Capability.StructuredResponse,Capability.ReadOnlyTools]},turn,false,TurnStatus.Success,ProviderHealth.Ready),
+            ("unsupported mode",r,turn with {Mode=RoomMode.Debate},false,TurnStatus.Denied,ProviderHealth.Ready),
+            ("disabled",r with {Enabled=false},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
+            ("unverified",r with {PolicyStatus=Entitlement.Unknown},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
+            ("denied entitlement",r with {PolicyStatus=Entitlement.Denied},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
+            ("live profile stays off",r with {ExecutionProfile="native."+family},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
+            ("other fixture profile",r with {ExecutionProfile=family==NativeFamily.Claude?"fixture.codex":"fixture.claude"},turn,false,TurnStatus.Denied,ProviderHealth.Denied),
+            ("paid fallback",r,turn,true,TurnStatus.Denied,ProviderHealth.Denied),
+            ("tools even when advertised",r with {Capabilities=[Capability.ReadOnlyTools]},turn with {AllowedCapabilities=[Capability.ReadOnlyTools]},false,TurnStatus.Denied,ProviderHealth.Ready),
+            ("unadvertised structured response",r with {Capabilities=[]},turn,false,TurnStatus.Denied,ProviderHealth.Ready),
+            ("unassigned agent",r,turn with {AgentId=Guid.NewGuid()},false,TurnStatus.Denied,ProviderHealth.Ready),
+            ("expired deadline",r,turn with {DeadlineUtc=DateTimeOffset.UnixEpoch},false,TurnStatus.TimedOut,ProviderHealth.Ready)})
+        {
+            var spy=new RecordingLauncher();
+            IProviderAdapter adapter=new NativeAdapter(family,reg,spy,paid);
+            var result=await adapter.InvokeAsync(request,default);
+            Check(result.Status==expected && spy.Calls==(expected==TurnStatus.Success ? 1:0),family+" "+name+" launcher gate");
+            var discovered=await adapter.DiscoverAsync(default);
+            if (expected==TurnStatus.Success) Check(spy.Received!=null &&
+                spy.Received.Capabilities.SequenceEqual(discovered.Capabilities),family+" "+name+" restricts capability grants to launcher");
+            Check(await adapter.HealthAsync(default)==health && discovered.Enabled==(health==ProviderHealth.Ready) &&
+                discovered.AgentId==reg.AgentId && discovered.ProviderId==reg.ProviderId && discovered.ModelId==reg.ModelId &&
+                discovered.ExecutionProfile==reg.ExecutionProfile && discovered.PolicyStatus==reg.PolicyStatus &&
+                discovered.Capabilities.SequenceEqual(reg.Capabilities.Where(c=>c==Capability.StructuredResponse)),family+" "+name+" effective discovery");
+        }
+        var refused=new RecordingLauncher();
+        var resume=new NativeAdapter(family,r with {Capabilities=[Capability.NativeSessionResume]},refused);
+        bool invalid=false;
+        try { await resume.InvokeAsync(turn with {AllowedCapabilities=[Capability.NativeSessionResume]},default); }
+        catch (ContractException e) when (e.Code==ErrorCode.InvalidInput) { invalid=true; }
+        Check(invalid && refused.Calls==0,family+" native resume rejected before launch");
+        var cancelled=await resume.InvokeAsync(turn with {AllowedCapabilities=[]},new CancellationToken(true));
+        Check(cancelled.Status==TurnStatus.Cancelled && refused.Calls==0,family+" pre-cancelled turn");
+    }
+
+    // Real OS process, fixed test image and a deterministic clock for the adapter's deadline.
+    sealed class FixtureClock : TimeProvider
+    {
+        readonly DateTimeOffset now=DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow()=>now;
+        internal Action? Expire;
+        public override ITimer CreateTimer(TimerCallback callback,object? state,TimeSpan dueTime,TimeSpan period)
+        {
+            Expire=()=>callback(state);
+            return TimeProvider.System.CreateTimer(callback,state,dueTime,period);
+        }
+    }
+
+    sealed class FixtureLauncher(string scenario,CancellationTokenSource caller,FixtureClock clock) : ITurnLauncher
+    {
+        public int Calls { get; private set; }
+        public Task<TurnResult> LaunchAsync(AgentRegistration registration,TurnRequest request,CancellationToken cancellation)
+        {
+            Calls++;
+            var family=registration.ExecutionProfile=="fixture.claude" ? NativeFamily.Claude : NativeFamily.Codex;
+            return Exercise(family,scenario,request,cancellation,()=>caller.Cancel(),()=>clock.Expire!());
+        }
+    }
+
+    static async Task<TurnResult> Exercise(NativeFamily family,string scenario,TurnRequest request,CancellationToken cancellation,
+        Action cancelCaller,Action expireDeadline)
+    {
+        string provider=family.ToString().ToLowerInvariant();
         string home=Directory.CreateTempSubdirectory("Poe-room-provider-").FullName;
         try
         {
@@ -68,54 +177,39 @@ internal static class Program
             info.Environment["POE_FIXTURE_SECRET"]=Canary;
             info.Environment["OPENAI_API_KEY"]=Canary;
             info.Environment["ANTHROPIC_API_KEY"]=Canary;
-            foreach (string key in info.Environment.Keys.ToArray())
-                if (!new[]{"SystemRoot","WINDIR","SystemDrive","DOTNET_ROOT"}.Contains(key,StringComparer.OrdinalIgnoreCase)) info.Environment.Remove(key);
-            foreach (var key in new[]{"HOME","USERPROFILE","TMPDIR","TEMP","TMP","DOTNET_CLI_HOME"}) info.Environment[key]=home;
-            // The SDK may be installed in a user-local directory. Pin the child
-            // to the framework already executing this trusted fixture.
+            foreach (var key in new[]{"ANTHROPIC_AUTH_TOKEN","ANTHROPIC_BASE_URL","AWS_SECRET_ACCESS_KEY","POE_UNLISTED_"+Guid.NewGuid().ToString("N")}) info.Environment[key]=Canary;
             var runtime = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
-            info.Environment["DOTNET_ROOT"] = runtime.Parent!.Parent!.Parent!.FullName;
+            NativeInvocation.SetFixtureEnvironment(info.Environment,home,runtime.Parent!.Parent!.Parent!.FullName);
+            if (scenario=="leak-probe") info.Environment["POE_RANDOM_"+Guid.NewGuid().ToString("N")]=Canary;
             if (Path.GetFileNameWithoutExtension(exe).Equals("dotnet",StringComparison.OrdinalIgnoreCase))
                 info.ArgumentList.Add(typeof(Program).Assembly.Location);
             foreach (var arg in new[]{"--fixture",provider,scenario}) info.ArgumentList.Add(arg);
-            string[] nativeArgs=provider=="claude"
-                ? ["-p","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true}","--strict-mcp-config",
-                   "--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"]
-                : ["exec","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules",
-                   "--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","-c","web_search=\"disabled\"","-"];
-            foreach (var arg in nativeArgs) info.ArgumentList.Add(arg);
+            foreach (var arg in NativeInvocation.Arguments(family)) info.ArgumentList.Add(arg);
             using var process=Process.Start(info) ?? throw new Exception("Fixture did not start");
             using var safety=new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            using var caller=new CancellationTokenSource();
-            using var deadline=new CancellationTokenSource();
-            using var stop=CancellationTokenSource.CreateLinkedTokenSource(safety.Token,caller.Token,deadline.Token);
+            using var stop=CancellationTokenSource.CreateLinkedTokenSource(safety.Token,cancellation);
             using var onStop=stop.Token.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch (InvalidOperationException) {} });
             try
             {
                 // Fixture-only readiness byte, outside the simulated vendor protocol.
                 byte[] ready=new byte[1];
-                await process.StandardError.BaseStream.ReadExactlyAsync(ready,safety.Token);
-                if (ready[0] != 0x7e) throw new Exception("Fixture failed to initialize");
-                var stdout=ReadCapped(process.StandardOutput.BaseStream,OutputLimit,stop.Token);
-                var stderr=ReadCapped(process.StandardError.BaseStream,4096,stop.Token);
-                await process.StandardInput.WriteAsync(Prompt);
-                process.StandardInput.Close();
-                if (scenario=="cancel") caller.Cancel();
-                if (scenario=="timeout") deadline.CancelAfter(100);
-                await process.WaitForExitAsync(stop.Token);
-                var streams=await Task.WhenAll(stdout,stderr);
-                stop.Token.ThrowIfCancellationRequested();
-                if (streams[0]==null || streams[1]==null) return new("failed",true);
-                if (process.ExitCode!=0)
+                try { await process.StandardError.BaseStream.ReadExactlyAsync(ready,stop.Token); }
+                catch (EndOfStreamException) when (scenario!="leak-probe") { throw new Exception(provider+" child environment allowlist and launch contract"); }
+                if (ready[0] != 0x7e) throw new Exception(provider+" child allowlist and launch contract");
+                async Task<int> Exit()
                 {
-                    // Fixed fake machine diagnostics. Unknown free text carries no authority.
-                    string code=streams[1]!.Trim();
-                    return new(code switch {"fixture.auth"=>"authRequired","fixture.limit"=>"usageLimited",_=>"failed"},true);
+                    await process.WaitForExitAsync(stop.Token);
+                    return process.ExitCode;
                 }
-                return Transcript.Read(provider,streams[0]!);
+                var captured=NativeTranscript.CaptureAsync(family,process.StandardOutput.BaseStream,
+                    process.StandardError.BaseStream,Exit(),stop.Token);
+                await process.StandardInput.WriteAsync(Encoding.UTF8.GetString(Wire.Encode(request)));
+                process.StandardInput.Close();
+                if (scenario=="cancel") cancelCaller();
+                if (scenario=="timeout") expireDeadline();
+                try { return await captured; }
+                catch (IOException) when (stop.IsCancellationRequested) { throw new OperationCanceledException(stop.Token); }
             }
-            catch (Exception) when (caller.IsCancellationRequested || deadline.IsCancellationRequested)
-            { return new(caller.IsCancellationRequested ? "cancelled" : "timedOut",true); }
             finally
             {
                 if (!process.HasExited) process.Kill(true);
@@ -126,19 +220,4 @@ internal static class Program
         finally { Directory.Delete(home,true); }
     }
 
-    static async Task<string?> ReadCapped(Stream stream,int limit,CancellationToken cancel)
-    {
-        byte[] buffer=new byte[4096];
-        using var kept=new MemoryStream();
-        bool overflow=false;
-        int count;
-        while ((count=await stream.ReadAsync(buffer,cancel))!=0)
-        {
-            if (kept.Length+count>limit) overflow=true;
-            if (!overflow) kept.Write(buffer,0,count);
-        }
-        if (overflow) return null;
-        try { return Utf8.GetString(kept.ToArray()); }
-        catch (DecoderFallbackException) { return null; }
-    }
 }
