@@ -6,7 +6,7 @@ on:
         description: Rooms fixture
         required: true
         type: choice
-        options: [c02, c03, c04, c05, c06, c07, c08, c09]
+        options: [c02, c03, c04, c05, c06, c07, c08, c09, c12, 54-credential-screen]
       revision:
         description: Full reviewed commit SHA from the selected branch
         required: true
@@ -30,7 +30,8 @@ jobs:
             c02='Poe.Collaboration.Store'; c03='Poe.Collaboration.Engine'
             c04='Poe.Providers'; c05='Poe.Runtime.Windows.Collaboration'
             c06='Poe.Collaboration.Web'; c07='Poe.Tools.Mcp'
-            c08='Poe.Memory'; c09='Poe.Providers.Additional'
+            c08='Poe.Memory'; c09='Poe.Providers.Additional'; c12='Poe.Collaboration.Channels'
+            '54-credential-screen'='Poe.Collaboration.Engine'
           }
           if (!$projects.ContainsKey($env:TRACK)) { throw 'Unknown project' }
           "PROJECT=tests/$($projects[$env:TRACK]).Tests" | Out-File $env:GITHUB_ENV -Append
@@ -55,5 +56,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($env:TRACK -eq 'c05') {
             dotnet run --project $env:PROJECT -c Release --no-build -- --disposable-windows
+            exit $LASTEXITCODE
+          }
+          if ($env:TRACK -eq '54-credential-screen') {
+            dotnet run --project tests/Poe.Providers.Tests -c Release
             exit $LASTEXITCODE
           }
