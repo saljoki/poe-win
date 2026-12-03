@@ -14,7 +14,6 @@ namespace Poe.Runtime.Windows.Collaboration;
 
 // The coordinator owns the local server and the seat connects as a client, as in AgentBroker.
 // The fixed seat task is activated out of band; no password crosses this interface.
-[SupportedOSPlatform("windows")]
 internal static class SeatBroker
 {
     static readonly TimeSpan StopVerification=TimeSpan.FromSeconds(10);
@@ -23,6 +22,7 @@ internal static class SeatBroker
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe,out uint pid);
 
+    [SupportedOSPlatform("windows")]
     internal static async Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,
         string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct)
     {
@@ -81,6 +81,7 @@ internal static class SeatBroker
         }
     }
 
+    [SupportedOSPlatform("windows")]
     internal static async Task ServeFixtureAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
         Func<string,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown)
     {
@@ -101,18 +102,11 @@ internal static class SeatBroker
         var request=await RoomPipeFrame.ReadAsync<TurnRequest>(pipe,bound.Token);
         if(request.AgentId!=seat.AgentId || request.Mode!=RoomMode.Roundtable || request.AllowedCapabilities.Any(c=>c!=Capability.StructuredResponse))
             throw new UnauthorizedAccessException("Request outside enrollment");
-        var budget=request.DeadlineUtc-DateTimeOffset.UtcNow;
-        using var deadline=new CancellationTokenSource(budget<=TimeSpan.Zero ? TimeSpan.Zero : TimeSpan.FromSeconds(Math.Min(720,budget.TotalSeconds)));
-        using var turn=CancellationTokenSource.CreateLinkedTokenSource(bound.Token,deadline.Token);
         using var controlRead=CancellationTokenSource.CreateLinkedTokenSource(bound.Token);
         var stop=pipe.ReadAsync(new byte[1],controlRead.Token).AsTask();
-        var execution=run(renderer.Render(request),turn.Token);
         try
         {
-            if(await Task.WhenAny(execution,stop)==stop) await turn.CancelAsync();
-            var result=await execution;
-            if(deadline.IsCancellationRequested && result.Status!=TurnStatus.Unknown)
-                result=WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline");
+            var result=await ExecuteTurnAsync(request,renderer,run,stop,bound.Token);
             await WriteAsync(pipe,result,bound.Token);
         }
         finally
@@ -120,6 +114,30 @@ internal static class SeatBroker
             await controlRead.CancelAsync();
             try { await stop; } catch(OperationCanceledException) when(controlRead.IsCancellationRequested) { }
         }
+    }
+
+    internal static async Task<TurnResult> ExecuteTurnAsync(TurnRequest request,RoomPrompt renderer,
+        Func<string,CancellationToken,Task<TurnResult>> run,Task stop,CancellationToken shutdown)
+    {
+        var budget=request.DeadlineUtc-DateTimeOffset.UtcNow;
+        if(budget<=TimeSpan.Zero) return WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline");
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(720,budget.TotalSeconds)));
+        using var turn=CancellationTokenSource.CreateLinkedTokenSource(shutdown,deadline.Token);
+        string prompt;
+        try { prompt=renderer.Render(request); }
+        catch(ContractException e) when(e.Code is ErrorCode.Denied or ErrorCode.TooLarge)
+        {
+            return WindowsTurnLauncher.Stop(TurnStatus.Denied,e.Code==ErrorCode.Denied?"runtime.prompt_rejected":"runtime.prompt_too_large");
+        }
+        if(deadline.IsCancellationRequested || request.DeadlineUtc<=DateTimeOffset.UtcNow)
+            return WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline");
+        if(stop.IsCompleted || shutdown.IsCancellationRequested)
+            return WindowsTurnLauncher.Stop(TurnStatus.Cancelled,"runtime.cancelled");
+        var execution=run(prompt,turn.Token);
+        if(await Task.WhenAny(execution,stop)==stop) await turn.CancelAsync();
+        var result=await execution;
+        return deadline.IsCancellationRequested && result.Status!=TurnStatus.Unknown
+            ? WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline") : result;
     }
 
     static async Task WriteAsync<T>(Stream pipe,T value,CancellationToken ct) where T:IContract

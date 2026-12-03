@@ -66,6 +66,20 @@ internal static class SeatPortableChecks
                 "native."+current.FamilyName,true,Entitlement.Permitted);
             var request=new TurnRequest(Guid.NewGuid(),Guid.NewGuid(),agent.AgentId,1,TurnPurpose.InitialAssessment,
                 RoomMode.Roundtable,"reviewer",new([],false,null),now.AddMinutes(2),[Capability.StructuredResponse]);
+            var noStop=new TaskCompletionSource();
+            int screened=0,started=0;
+            var renderer=new RoomPrompt(_=>{screened++;return true;});
+            Task<TurnResult> Run(string _,CancellationToken ct)
+            {
+                started++;
+                return Task.FromResult(new TurnResult(TurnStatus.Success,"fixture",null,null,[]));
+            }
+            var expired=await SeatBroker.ExecuteTurnAsync(request with {DeadlineUtc=DateTimeOffset.UnixEpoch},renderer,Run,noStop.Task,default);
+            check(expired.Status==TurnStatus.TimedOut && expired.DiagnosticCode=="runtime.deadline" && started==0 && screened==0,
+                "expired broker request is never rendered or launched");
+            var screenedResult=await SeatBroker.ExecuteTurnAsync(request,renderer,Run,noStop.Task,default);
+            check(screenedResult.Status==TurnStatus.Denied && screenedResult.DiagnosticCode=="runtime.prompt_rejected" && started==0 && screened>0,
+                "screened broker request returns a prelaunch refusal with no process");
             var launcher=WindowsTurnLauncher.ForEnrolledSeat(current);
             check(current.Admits(agent,request,false) && !current.Admits(agent with {Enabled=false},request,false) &&
                 !current.Admits(agent with {PolicyStatus=Entitlement.Denied},request,false) &&
