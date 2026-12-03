@@ -10,7 +10,7 @@ With Node 22 or later, run the following from the repository root.
 node tests/Poe.Collaboration.Web.Tests/demo.mjs
 ```
 
-Open the single-use loopback URL printed by the process. It opens an HttpOnly, SameSite=Strict demo session in that browser. The server listens on a random port on 127.0.0.1. Closing the process discards all rooms. The fixture holds synthetic data in memory and makes zero provider calls.
+Open the single-use loopback URL printed by the process. It opens an HttpOnly, SameSite=Strict demo session in that browser. The server listens on a random port on 127.0.0.1. The demo enforces one running or approval-waiting room at a time. Pause the seeded discussion before starting a newly created room. Closing the process discards all rooms. The fixture holds synthetic data in memory and makes zero provider calls.
 
 ## Browser and HTTP behavior
 

@@ -33,7 +33,7 @@ test('direct messages have server-assigned identity, stale requests refuse and e
   const body={expectedVersion:current.version,idempotencyKey:randomUUID(),recipientIds:[sender],kind:'question',replyTo:null,content:'<img src=x onerror=alert(1)>'};
   assert.equal((await call(path+'/messages',{...body,senderId:sender})).status,400);
   assert.equal((await call(path+'/messages',{...body,kind:'system'})).status,400);
-  assert.equal((await call(path+'/messages',{...body,content:'🗒'.repeat(17000)})).status,400);
+  assert.equal((await call(path+'/messages',{...body,content:'🗒'.repeat(17000)})).status,413);
   const first=await call(path+'/messages',body);
   assert.equal(first.status,200);assert.deepEqual(await first.json(),await (await call(path+'/messages',body)).json());
   const rows=(await read(path+'/messages?after='+current.version)).items;
@@ -64,4 +64,21 @@ test('bounded inventory pages resume by canonical UUID and reject duplicates',as
   const result=await inventory('/rooms','roomId',2,get);
   assert.equal(result.items.length,53);assert.equal(result.more,false);assert.ok(paths[1].endsWith('afterId='+all[49].roomId));
   await assert.rejects(inventory('/rooms','roomId',1,async()=>({items:[all[0],all[0]]})));
+});
+
+test('creation returns 201, unsupported wire version is typed, and a second active room is refused',async()=>{
+  const service=fakeRoomService(origin);
+  const send=(path,data,schemaVersion=1)=>service(new Request(origin+prefix+path,{method:'POST',headers:{
+    Origin:origin,'X-Poe-Operator':'1','Content-Type':'application/json'},body:JSON.stringify({schemaVersion,data})}),true);
+  const {read}=fixture(), current=await read(roomPath(roomId));
+  const create={idempotencyKey:randomUUID(),projectId:null,title:'Second discussion',mode:'debate',classification:'nonSensitive',participants:current.participants,limits:current.limits};
+  const wrong=await send('/rooms',create,2);
+  assert.equal(wrong.status,400);assert.equal((await wrong.json()).data.code,'unsupportedVersion');
+  const response=await send('/rooms',create);
+  assert.equal(response.status,201);const created=(await response.json()).data;
+  assert.equal((await (await send('/rooms',create)).json()).data.roomId,created.roomId);
+  const command=()=>({idempotencyKey:randomUUID(),expectedVersion:created.version});
+  assert.equal((await send(roomPath(created.roomId)+'/start',command())).status,409);
+  assert.equal((await send(roomPath(roomId)+'/pause',{idempotencyKey:randomUUID(),expectedVersion:current.version})).status,200);
+  assert.equal((await send(roomPath(created.roomId)+'/start',command())).status,200);
 });

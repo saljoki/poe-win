@@ -25,7 +25,7 @@ export async function demo() {
         res.writeHead(200,{...headers,'Content-Type':asset[1]+'; charset=utf-8'}).end(bytes);return;
       }
       const chunks=[];let n=0;
-      for await (const part of req) {n+=part.length;if (n>131072) {res.writeHead(413,headers).end();return;} chunks.push(part);}
+      for await (const part of req) {n+=part.length;if (n>1048576) {res.writeHead(413,headers).end();return;} chunks.push(part);}
       const request=new Request(url,{method:req.method,headers:req.headers,body:n?Buffer.concat(chunks):undefined});
       const response=await handle(request,auth);
       res.writeHead(response.status,{...headers,'Content-Type':'application/json'}).end(await response.text());

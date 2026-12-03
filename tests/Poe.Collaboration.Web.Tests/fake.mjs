@@ -70,11 +70,13 @@ export function fakeRoomService(origin) {
     if (req.method!=='POST') return fail(404,'notFound');
     if (req.headers.get('Origin')!==origin || req.headers.get('X-Poe-Operator')!=='1') return fail(403,'denied');
     if ((req.headers.get('Content-Type')??'').split(';')[0]!=='application/json') return fail(400,'invalidInput');
-    const bytes=await req.arrayBuffer();if(bytes.byteLength>131072) return fail(413,'tooLarge');
+    const bytes=await req.arrayBuffer();if(bytes.byteLength>1048576) return fail(413,'tooLarge');
     let body;try {body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));} catch {return fail(400,'invalidInput');}
-    if (!exact(body,['schemaVersion','data']) || body.schemaVersion!==1 || !validId(body.data?.idempotencyKey)) return fail(400,'invalidInput');
+    if (!exact(body,['schemaVersion','data']) || !Number.isSafeInteger(body.schemaVersion)) return fail(400,'invalidInput');
+    if (body.schemaVersion!==1) return fail(400,'unsupportedVersion');
+    if (!validId(body.data?.idempotencyKey)) return fail(400,'invalidInput');
     const data=body.data, fingerprint=JSON.stringify([path,data]), receipt=receipts.get(data.idempotencyKey);
-    if (receipt) return receipt.fingerprint===fingerprint?envelope(200,receipt.room):fail(409,'conflict');
+    if (receipt) return receipt.fingerprint===fingerprint?envelope(receipt.status,receipt.room):fail(409,'conflict');
     let updated;
     if (path==='/rooms') {
       if (!exact(data,['idempotencyKey','projectId','title','mode','participants','limits','classification']) || data.projectId!==null ||
@@ -89,6 +91,7 @@ export function fakeRoomService(origin) {
       if (data.expectedVersion!==record.room.version) return fail(409,'staleVersion');
       const action=parts[2], state=record.room.state;
       if (action==='messages') {
+        if (typeof data.content==='string' && Buffer.byteLength(data.content)>65536) return fail(413,'tooLarge');
         if (!exact(data,['idempotencyKey','expectedVersion','recipientIds','kind','replyTo','content']) || !bounded(data.content,65536) ||
           !Array.isArray(data.recipientIds) || data.recipientIds.length>2 || new Set(data.recipientIds).size!==data.recipientIds.length ||
           !data.recipientIds.every(id=>ids.includes(id)) || !['proposal','question','challenge','evidence','review'].includes(data.kind) ||
@@ -99,12 +102,13 @@ export function fakeRoomService(origin) {
         if (!exact(data,['idempotencyKey','expectedVersion'])) return fail(400,'invalidInput');
         const next={start:['draft','paused'].includes(state)?'running':null,pause:['running','waitingApproval'].includes(state)?'paused':null,
           cancel:['draft','running','waitingApproval','paused'].includes(state)?'cancelled':null}[action];
-        if (!next) return fail(409,'conflict');
+        if (!next || (next==='running' && [...rooms.values()].some(r=>r!==record && ['running','waitingApproval'].includes(r.room.state)))) return fail(409,'conflict');
         record.room.state=next;event(record,'stateChanged',{state:next});
       }
       updated=record.room;
     }
-    receipts.set(data.idempotencyKey,{fingerprint,room:structuredClone(updated)});
-    return envelope(200,updated);
+    const status=path==='/rooms'?201:200;
+    receipts.set(data.idempotencyKey,{fingerprint,room:structuredClone(updated),status});
+    return envelope(status,updated);
   };
 }

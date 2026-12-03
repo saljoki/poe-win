@@ -35,6 +35,8 @@ const {chromium}=require('playwright');
         await page.getByRole('button',{name:'Resume',exact:true}).waitFor();
         await page.getByRole('button',{name:'Resume',exact:true}).click();
         await page.getByRole('button',{name:'Pause',exact:true}).waitFor();
+        await page.getByRole('button',{name:'Pause',exact:true}).click();
+        await page.getByRole('button',{name:'Resume',exact:true}).waitFor();
         await page.getByRole('button',{name:/Release checklist/}).click();
         await page.getByText('Keep the release checklist short and assign an owner to each check.',{exact:true}).last().waitFor();
         assert.equal(await page.getByRole('button',{name:'Send message'}).isDisabled(),true);
