@@ -52,9 +52,9 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
     public Func<TurnRequest,CancellationToken,Task<TurnResult>> Reply { private get; set; }=
         (_,_)=>Task.FromResult(new TurnResult(TurnStatus.Success,"answer",null,null,[]));
 
-    public Fixture()
+    public Fixture(int pageSize=RoomApi.MaxPageSize,Func<long,Page<RoomEvent>,Page<RoomEvent>>? readPage=null)
     {
-        store=new(clock);
+        store=new(clock,pageSize,readPage);
         agents=[..new[]{A,B}.Select(id=>new AgentRegistration(id,Guid.NewGuid(),"fixture",[],"offline",true,Entitlement.Permitted))];
         Reopen();
     }

@@ -4,7 +4,8 @@ using Poe.Contracts;
 namespace EngineScenarios;
 
 // Single-process, deterministic store for driving the real scheduler.
-internal sealed class MemoryStore(TimeProvider clock) : IRoomStore
+internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPageSize,
+    Func<long,Page<RoomEvent>,Page<RoomEvent>>? readPage=null) : IRoomStore
 {
     sealed class Stream(Room initial)
     {
@@ -60,8 +61,9 @@ internal sealed class MemoryStore(TimeProvider clock) : IRoomStore
             .OrderBy(r=>r.RoomId).Take(limit)]));
     public Task<Page<RoomEvent>> ReadAsync(Guid roomId,long after,int limit,CancellationToken ct)
     {
-        var events=Get(roomId).Events.Where(e=>e.Sequence>after).Take(limit).ToImmutableArray();
-        return Task.FromResult(new Page<RoomEvent>(events,events.LastOrDefault()?.Sequence??after));
+        var events=Get(roomId).Events.Where(e=>e.Sequence>after).Take(Math.Min(limit,pageSize)).ToImmutableArray();
+        var page=new Page<RoomEvent>(events,events.LastOrDefault()?.Sequence??after);
+        return Task.FromResult(readPage?.Invoke(after,page)??page);
     }
     public Task<Room> AppendAsync(Guid roomId,long expectedVersion,MutationIdentity id,ImmutableArray<EventWrite> events,CancellationToken ct)
     {

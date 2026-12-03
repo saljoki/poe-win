@@ -82,8 +82,11 @@ async Task Conversation()
     Check(Texts(d.Calls[3]).Contains("B question") && !Texts(d.Calls[3]).Contains("A only") &&
         d.Calls.All(c=>!Texts(c).Contains("foreign") && !Texts(c).Contains("operator audit")),"room, directed and operator visibility");
     Check(settled[0].Usage==null && settled[1].Usage==new TokenUsage(0,null),"unknown, zero and partial measured totals");
-    Check(settled.SelectMany(t=>t.Disagreements).SequenceEqual(["Sources differ.","Threshold unresolved."]) &&
-        Texts(d.Calls[^1]).Any(t=>t.Contains("Threshold unresolved.")) && history.Any(e=>e.Message is {Kind:MessageKind.Synthesis,Content:"Everyone agrees."}),
+    Check(settled.Take(6).SelectMany(t=>t.Disagreements).SequenceEqual(["Sources differ.","Threshold unresolved."]) &&
+        settled[^1].Disagreements.SequenceEqual(["Sources differ.","Threshold unresolved."]) &&
+        Texts(d.Calls[^1]).Any(t=>t.Contains("Threshold unresolved.")) &&
+        history.Any(e=>e.Message?.Kind==MessageKind.Synthesis && e.Message.Content.StartsWith("Everyone agrees.") &&
+            e.Message.Content.Contains("Threshold unresolved.")),
         "visible disagreements reach synthesis and remain recorded despite a claim of consensus");
     Check(d.Calls.All(c=>history.Single(e=>e.Kind==EventKind.TurnClaimed && e.Turn!.TurnId==c.TurnId).Sequence<
         history.Single(e=>e.Kind==EventKind.TurnCompleted && e.Turn!.TurnId==c.TurnId).Sequence),"one ordered claim and completion per attempt");
@@ -231,8 +234,8 @@ async Task Routing()
             _=>new(MessageKind.Review,[],kind switch {"private target"=>hidden.MessageId,"other room"=>foreign.MessageId,"truncated target"=>old.MessageId,_=>Guid.NewGuid()}) };
         d.Reply=(_,_)=>Task.FromResult(Answer("Keep this answer",new(1,0),route));
         await d.Step(r);var h=await History(d,r);
-        var saved=h.Single(e=>e.Message?.Content=="Keep this answer").Message!;
-        Check((await Read(d,r)).State==RoomState.Running && saved.TurnId==d.Calls[^1].TurnId && saved.SenderId==d.A &&
+        var saved=h.SingleOrDefault(e=>e.Message?.Content=="Keep this answer")?.Message;
+        Check((await Read(d,r)).State==RoomState.Running && saved!=null && saved.TurnId==d.Calls[^1].TurnId && saved.SenderId==d.A &&
             saved.SenderKind==SenderKind.Agent && saved.RecipientIds.IsEmpty && saved.ReplyTo==null && saved.Visibility==Visibility.Operator &&
             h.Last().Turn is {Status:TurnStatus.Success,DiagnosticCode:"routing.invalid"},
             kind+" drops the invalid routing suggestion, records the diagnostic and preserves the answer without widening its audience");
@@ -289,5 +292,45 @@ async Task Replay()
         (await History(crash,interrupted))[^1].Reason==RoomReasons.AuthRequired,
         "restart after completion but before pause reconstructs the stop without redispatch");
 }
-await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
+async Task DissentOverflow()
+{
+    var d=NewDriver();var r=await Started(d,RoomLimits.Pilot with {MaxRounds=1});
+    d.Reply=(t,_)=>{
+        var positions=t.Purpose==TurnPurpose.Synthesis?new[]{"New final concern."}:Enumerable.Range(1,16)
+            .Select(i=>t.AgentId.ToString("N")+" "+i+new string('"',850)).ToArray();
+        return Task.FromResult(Answer("observations",null,null,positions));
+    };
+    while(await d.Step(r)){}
+    var all=await History(d,r);
+    var completed=all.Where(e=>e.Kind==EventKind.TurnCompleted).Select(e=>e.Turn!).ToArray();
+    var guide=all.Single(e=>e.Message?.Provenance=="engine.quoted-dissent").Message!;
+    Check(completed.Length==3 && completed.Take(2).All(t=>t.Disagreements.Length==16) &&
+        completed[^1].Disagreements.Length==16 && completed[^1].Disagreements.Contains("New final concern.") &&
+        completed.Take(2).All(t=>completed[^1].Disagreements.Any(p=>p.Contains(t.TurnId.ToString())) &&
+            guide.Content.Contains(t.TurnId.ToString())),
+        "oversized public dissent retains all original positions and cites source turns in the bounded synthesis");
+}
+async Task Synthesis()
+{
+    var d=NewDriver();var r=await Started(d,RoomLimits.Pilot with {ContextBytes=32768});
+    d.Reply=(t,_)=>Task.FromResult(d.Calls.Count switch {
+        1=>Answer(new string('a',16384),null,null,"Public concern at the answer cap."),
+        2=>Answer("Private response",null,new(MessageKind.Question,[d.B],null),"B-private dissent."),
+        _=>Answer("Consensus.")});
+    await d.Step(r);await d.Step(r);
+    await Post(d,r,new string('x',16000));await Post(d,r,new string('y',16000));
+    while(await d.Step(r)){}
+    var synthesis=d.Calls[^1];var h=await History(d,r);
+    Check(synthesis.Purpose==TurnPurpose.Synthesis && synthesis.Context.Truncated &&
+        !Texts(synthesis).Contains(new string('a',16384)) && Texts(synthesis).Any(t=>t.Contains("Public concern at the answer cap.")),
+        "synthesis sees public dissent even when its full-size source answer is truncated out of context");
+    Check(!Texts(synthesis).Any(t=>t.Contains("B-private dissent.")) &&
+        h.Last(e=>e.Kind==EventKind.TurnCompleted).Turn!.Disagreements.SequenceEqual(["Public concern at the answer cap."]),
+        "the final synthesis preserves public dissent without disclosing another seat's private dissent");
+    Check(h.Count(e=>e.Message?.Provenance=="engine.quoted-dissent")==1 &&
+        synthesis.Context.Messages.Where(m=>m.Provenance=="engine.quoted-dissent").All(m=>h.Any(e=>e.Message?.MessageId==m.MessageId)),
+        "the dissent guide is a replayable stored message with a real reply target");
+}
+await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
+await HistoryChecks.Run(Check);
 Console.WriteLine($"{checks} engine assertions passed.");

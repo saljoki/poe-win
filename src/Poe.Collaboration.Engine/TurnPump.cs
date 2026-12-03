@@ -4,12 +4,13 @@ namespace Poe.Collaboration.Engine;
 
 public sealed partial class RoomService
 {
-    sealed class ActiveTurn(Room room,TurnRequest request,DateTimeOffset roomDeadline,bool finalSlot,CancellationTokenSource stop)
+    sealed class ActiveTurn(Room room,TurnRequest request,DateTimeOffset roomDeadline,bool finalSlot,IReadOnlyList<TurnSummary> broadcastHistory,CancellationTokenSource stop)
     {
         internal Room Room { get; }=room;
         internal TurnRequest Request { get; }=request;
         internal DateTimeOffset RoomDeadline { get; }=roomDeadline;
         internal bool FinalSlot { get; }=finalSlot;
+        internal IReadOnlyList<TurnSummary> BroadcastHistory { get; }=broadcastHistory;
         internal CancellationTokenSource Stop { get; }=stop;
         internal Task? InterruptCallbacks { get; private set; }
         internal void Interrupt() => InterruptCallbacks??=Stop.CancelAsync();
@@ -30,28 +31,86 @@ public sealed partial class RoomService
         return diagnostic=="engine.policyDenied" ? RoomReasons.PolicyDenied : Roundtable.PauseReason(status);
     }
 
-    async Task<ActiveTurn?> Prepare(Guid roomId,CancellationToken ct)
+    // At most one claim is outstanding. Fold retries and pauses into fixed-size
+    // scheduling state; earlier replies are read separately for the selected seat.
+    sealed class Schedule(Room room)
+    {
+        internal long FirstStart,LatestStart;
+        internal DateTimeOffset? RunningSince;
+        internal TimeSpan Remaining=TimeSpan.FromSeconds(room.Limits.RoomTimeoutSeconds);
+        internal Guid? OpenTurn;
+        Guid openAgent;
+        long claimSequence;
+        bool broadcast;
+        internal int Successes;
+        internal string? PendingStop;
+        internal readonly List<TurnSummary> BroadcastHistory=[];
+
+        internal void Observe(RoomEvent item)
+        {
+            switch (item.Kind)
+            {
+                case EventKind.StateChanged:
+                    if (RunningSince.HasValue) Remaining-=item.CreatedUtc-RunningSince.Value;
+                    RunningSince=item.State==RoomState.Running?item.CreatedUtc:null;
+                    if (RunningSince.HasValue)
+                    {
+                        if (FirstStart==0) FirstStart=item.Sequence;
+                        LatestStart=item.Sequence;
+                        PendingStop=null;
+                    }
+                    break;
+                case EventKind.TurnClaimed:
+                    if (OpenTurn.HasValue) throw new ContractException(ErrorCode.Unavailable);
+                    OpenTurn=item.Turn!.TurnId;
+                    openAgent=item.Turn.AgentId;
+                    claimSequence=item.Sequence;
+                    broadcast=false;
+                    break;
+                case EventKind.MessagePosted:
+                    var message=item.Message!;
+                    if (OpenTurn.HasValue && message.TurnId==OpenTurn && message.SenderKind==SenderKind.Agent &&
+                        message.SenderId==openAgent && message.Visibility==Visibility.Room)
+                        broadcast=true;
+                    break;
+                case EventKind.TurnCompleted:
+                    var outcome=item.Turn!;
+                    if (outcome.TurnId!=OpenTurn || outcome.AgentId!=openAgent)
+                        throw new ContractException(ErrorCode.Unavailable);
+                    OpenTurn=null;
+                    if (outcome.Status==TurnStatus.Success)
+                    {
+                        if (++Successes>room.Limits.MaxTurns) throw new ContractException(ErrorCode.Unavailable);
+                        if (Successes<=2*room.Limits.MaxRounds && broadcast && !outcome.Disagreements.IsEmpty)
+                            BroadcastHistory.Add(outcome);
+                    }
+                    // A stopped old claim may settle after a pause/start. Its stop
+                    // was acknowledged already and must not pause the room again.
+                    PendingStop=claimSequence>LatestStart?StopReason(outcome.Status!.Value,outcome.DiagnosticCode):null;
+                    break;
+            }
+        }
+    }
+
+    async Task<ActiveTurn?> Prepare(Guid roomId,CancellationToken ct,bool mayAppendGuide=true)
     {
         if (active!=null) return null;
         var room=await store.GetAsync(roomId,ct);
         if (room.State!=RoomState.Running) return null;
         if (room.Mode!=RoomMode.Roundtable || room.Classification!=Classification.NonSensitive || room.PolicyVersion!=policyVersion)
         { await SystemChange(room,RoomReasons.PolicyDenied,ct); return null; }
-        var history=await History(room,ct);
-        var starts=history.Where(e=>e.Kind==EventKind.StateChanged && e.State==RoomState.Running).ToArray();
-        if (starts.Length==0) { await SystemChange(room,RoomReasons.InternalError,ct); return null; }
-        var claims=history.Where(e=>e.Kind==EventKind.TurnClaimed).ToDictionary(e=>e.Turn!.TurnId);
-        var settled=history.Where(e=>e.Kind==EventKind.TurnCompleted).ToArray();
-        if (claims.Count!=settled.Length) return null; // Startup recovery owns abandoned dispatches.
-        var deadline=Roundtable.RunningDeadline(room,history);
+        var schedule=new Schedule(room);
+        await foreach (var item in History(room,ct)) schedule.Observe(item);
+        if (!schedule.RunningSince.HasValue) { await SystemChange(room,RoomReasons.InternalError,ct); return null; }
+        if (schedule.OpenTurn.HasValue) return null; // Startup recovery owns abandoned dispatches.
+        var deadline=schedule.RunningSince.Value+schedule.Remaining;
         var now=clock.GetUtcNow();
         if (now>=deadline) { await SystemChange(room,RoomReasons.RoomDeadline,ct); return null; }
         // A crash can fall between settling the turn and recording its pause. Never
         // redispatch that failed slot until a later explicit operator start exists.
-        if (settled.LastOrDefault() is {} last && claims[last.Turn!.TurnId].Sequence>starts[^1].Sequence &&
-            StopReason(last.Turn.Status!.Value,last.Turn.DiagnosticCode) is {} reason)
+        if (schedule.PendingStop is {} reason)
         { await SystemChange(room,reason,ct); return null; }
-        int slot=settled.Count(e=>e.Turn!.Status==TurnStatus.Success);
+        int slot=schedule.Successes;
         int regular=2*room.Limits.MaxRounds;
         int slots=Math.Min(regular+1,room.Limits.MaxTurns);
         if (slot>=slots)
@@ -62,16 +121,18 @@ public sealed partial class RoomService
         var seat=room.Participants[slot%2];
         var purpose=slot==regular?TurnPurpose.Synthesis:slot<2?TurnPurpose.InitialAssessment:TurnPurpose.PeerReply;
         ContextSnapshot context;
-        try { context=Roundtable.Context(Messages(history),roomId,seat.AgentId,starts[0].Sequence,purpose,room.Limits.ContextBytes); }
+        try { context=await Roundtable.Context(History(room,ct),seat.AgentId,schedule.FirstStart,purpose,room.Limits.ContextBytes); }
         catch (ContractException e) when (e.Code==ErrorCode.TooLarge)
         { await SystemChange(room,RoomReasons.ContextBudget,ct); return null; }
+        if (purpose==TurnPurpose.Synthesis && await RecordDissentGuide(room,context,schedule.BroadcastHistory,ct,mayAppendGuide))
+            return await Prepare(roomId,ct,false);
         var turnEnd=now.AddSeconds(room.Limits.TurnTimeoutSeconds);
         var request=new TurnRequest(roomId,Guid.NewGuid(),seat.AgentId,Math.Min(slot/2+1,room.Limits.MaxRounds),
             purpose,room.Mode,seat.Role,context,turnEnd<deadline?turnEnd:deadline,[]);
         request.Validate();
         var claim=await store.ClaimAsync(request,room.Version,ct);
         if (claim.Disposition!=ClaimDisposition.Acquired) return null;
-        return active=new(room,request,deadline,slot+1==slots,new CancellationTokenSource());
+        return active=new(room,request,deadline,slot+1==slots,schedule.BroadcastHistory,new CancellationTokenSource());
     }
 
     async Task<(TurnResult Result,MessageWrite? Message)> Invoke(Caller caller,ActiveTurn turn,
@@ -93,6 +154,11 @@ public sealed partial class RoomService
             cancellation.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.Request.DeadlineUtc) return (Stopped(TurnStatus.TimedOut),null);
             var raw=await entry.Adapter.InvokeAsync(turn.Request,cancellation);
+            if (turn.Request.Purpose==TurnPurpose.Synthesis && raw.Status==TurnStatus.Success && !raw.Disagreements.IsDefault)
+            {
+                (raw with {Reply=null}).Validate();
+                raw=raw with {Disagreements=SynthesisDisagreements(raw.Disagreements,turn.BroadcastHistory)};
+            }
             var (result,message)=Roundtable.Project(turn.Room,turn.Request,raw);
             if (result.DiagnosticCode?.StartsWith("engine.",StringComparison.Ordinal)==true)
                 result=result with {DiagnosticCode="provider.diagnostic"};

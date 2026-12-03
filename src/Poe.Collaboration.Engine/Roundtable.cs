@@ -7,68 +7,56 @@ namespace Poe.Collaboration.Engine;
 internal static class Roundtable
 {
     const string Notice = "Earlier discussion messages were omitted for the context budget.";
-    internal static bool Fits(ContextSnapshot context,int budget)
+    static int CanonicalBytes<T>(T value) where T:IContract
     {
-        try
+        using var document=JsonDocument.Parse(Wire.Encode(value));
+        return Encoding.UTF8.GetByteCount(document.RootElement.GetProperty("data").GetRawText());
+    }
+
+    // An array adds exactly one comma between adjacent canonical message objects.
+    static readonly int EmptyBytes=CanonicalBytes(new ContextSnapshot([],false,null));
+    static readonly int TruncatedBytes=CanonicalBytes(new ContextSnapshot([],true,Notice));
+    static bool Fits(int count,int messageBytes,bool truncated,int budget) =>
+        count<=256 && (truncated?TruncatedBytes:EmptyBytes)+messageBytes+Math.Max(0,count-1)<=budget;
+
+    internal static async Task<bool> AdmitBrief(IAsyncEnumerable<RoomEvent> events,int budget)
+    {
+        int count=0,bytes=0;
+        await foreach (var item in events)
         {
-            using var json=JsonDocument.Parse(Wire.Encode(context));
-            return Encoding.UTF8.GetByteCount(json.RootElement.GetProperty("data").GetRawText())<=budget;
+            if (item.Message is not {} m) continue;
+            bytes+=CanonicalBytes(m);
+            if (!Fits(++count,bytes,false,budget-20_480)) throw new ContractException(ErrorCode.TooLarge);
         }
-        catch (ContractException ex) when (ex.Code==ErrorCode.TooLarge) { return false; }
+        return count!=0;
     }
 
-    internal static void AdmitBrief(IEnumerable<Message> messages,int budget)
-    {
-        // Include headers and all pre-start messages, even when one seat cannot see them.
-        var brief=new ContextSnapshot([..messages.Take(257)],false,null);
-        if (!Fits(brief,budget-20_480)) throw new ContractException(ErrorCode.TooLarge);
-    }
-
-    internal static ContextSnapshot Context(IEnumerable<Message> messages,Guid room,Guid seat,long cutoff,
+    internal static async Task<ContextSnapshot> Context(IAsyncEnumerable<RoomEvent> events,Guid seat,long cutoff,
         TurnPurpose purpose,int budget)
     {
         var brief=new List<Message>();
-        var tail=new Queue<Message>();
-        bool omitted=false;
-        foreach (var m in messages)
+        var tail=new Queue<(Message Message,int Bytes)>();
+        bool truncated=false;
+        int bytes=0;
+        await foreach (var item in events)
         {
-            if (m.RoomId!=room) throw new ContractException(ErrorCode.InvalidInput);
+            if (purpose==TurnPurpose.InitialAssessment && item.Sequence>=cutoff) break;
+            if (item.Message is not {} m) continue;
             bool visible=m.Visibility==Visibility.Room || (m.Visibility==Visibility.Recipients &&
                 (m.RecipientIds.Contains(seat) || (m.SenderKind==SenderKind.Agent && m.SenderId==seat)));
             if (!visible) continue;
+            int size=CanonicalBytes(m);
+            bytes+=size;
             if (m.Sequence<cutoff) brief.Add(m);
-            else if (purpose!=TurnPurpose.InitialAssessment)
+            else tail.Enqueue((m,size));
+            while (!Fits(brief.Count+tail.Count,bytes,truncated,budget))
             {
-                tail.Enqueue(m);
-                if (tail.Count>256) { tail.Dequeue(); omitted=true; }
+                if (!tail.TryDequeue(out var removed)) throw new ContractException(ErrorCode.TooLarge);
+                truncated=true;
+                bytes-=removed.Bytes;
             }
         }
-        ContextSnapshot Pack(int skip,bool truncated) =>
-            new([..brief,..tail.Skip(skip)],truncated,truncated?Notice:null);
-        var candidate=Pack(0,omitted);
-        if (Fits(candidate,budget)) return candidate;
-        // The metadata is constant once truncated. Find the longest eligible suffix.
-        int lo=0,hi=tail.Count;
-        while (lo<hi)
-        {
-            int mid=lo+(hi-lo)/2;
-            if (Fits(Pack(mid,true),budget)) hi=mid; else lo=mid+1;
-        }
-        candidate=Pack(lo,true);
-        if (!Fits(candidate,budget)) throw new ContractException(ErrorCode.TooLarge);
-        return candidate;
-    }
-
-    internal static DateTimeOffset RunningDeadline(Room room,IReadOnlyList<RoomEvent> history)
-    {
-        TimeSpan remaining=TimeSpan.FromSeconds(room.Limits.RoomTimeoutSeconds);
-        DateTimeOffset? running=null;
-        foreach (var e in history.Where(e=>e.Kind==EventKind.StateChanged))
-        {
-            if (running.HasValue) remaining-=e.CreatedUtc-running.Value;
-            running=e.State==RoomState.Running ? e.CreatedUtc : null;
-        }
-        return (running??throw new ContractException(ErrorCode.InvalidState))+remaining;
+        return new([..brief,..tail.Select(item=>item.Message)],truncated,truncated?Notice:null);
     }
 
     internal static (TurnResult Result,MessageWrite? Message) Project(Room room,TurnRequest request,TurnResult result)

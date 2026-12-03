@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Security.Cryptography;
+using System.Runtime.CompilerServices;
 using Poe.Contracts;
 
 namespace Poe.Collaboration.Engine;
@@ -73,22 +74,30 @@ public sealed partial class RoomService : IRoomService
         return new([..page.Items.Where(e=>e.Message!=null).Select(e=>e.Message!)],page.NextCursor);
     }
 
-    async Task<List<RoomEvent>> History(Room room,CancellationToken ct)
+    async IAsyncEnumerable<RoomEvent> History(Room room,[EnumeratorCancellation] CancellationToken ct)
     {
         long cursor=0;
-        var events=new List<RoomEvent>();
         while (cursor<room.Version)
         {
             var page=await store.ReadAsync(room.RoomId,cursor,RoomApi.MaxPageSize,ct);
             page.Validate();
             if (page.NextCursor<=cursor || page.Items.Any(e=>e.RoomId!=room.RoomId || e.Sequence<=cursor))
                 throw new ContractException(ErrorCode.Unavailable);
-            events.AddRange(page.Items.Where(e=>e.Sequence<=room.Version));
+            foreach (var item in page.Items)
+            {
+                if (item.Sequence>room.Version) yield break;
+                yield return item;
+            }
             cursor=page.NextCursor;
         }
-        return events;
     }
-    static IEnumerable<Message> Messages(IEnumerable<RoomEvent> events) => events.Where(e=>e.Message!=null).Select(e=>e.Message!);
+
+    async Task<bool> HasMessage(Room room,Guid id,CancellationToken ct)
+    {
+        await foreach (var item in History(room,ct))
+            if (item.Message?.MessageId==id) return true;
+        return false;
+    }
 
     public async Task<Room> CommandAsync(Caller caller,Guid roomId,RoomAction action,RoomCommand input,CancellationToken cancellation)
     {
@@ -104,10 +113,9 @@ public sealed partial class RoomService : IRoomService
             if (room.Version!=input.ExpectedVersion)
                 return await store.AppendAsync(roomId,input.ExpectedVersion,id,[],cancellation);
             var opening=room.State==RoomState.Draft && action==RoomAction.Start;
-            var brief=opening?Messages(await History(room,cancellation)).ToArray():[];
+            bool hasBrief=opening && await Roundtable.AdmitBrief(History(room,cancellation),room.Limits.ContextBytes);
             // The store enforces host occupancy atomically across rooms.
-            var change=RoomTransitions.ApplyOperator(room.State,action,brief.Length>0,false);
-            if (opening) Roundtable.AdmitBrief(brief,room.Limits.ContextBytes);
+            var change=RoomTransitions.ApplyOperator(room.State,action,hasBrief,false);
             var saved=await store.AppendAsync(roomId,input.ExpectedVersion,id,[change],cancellation);
             if (action!=RoomAction.Start && active?.Room.RoomId==roomId)
                 active.Interrupt();
@@ -129,7 +137,7 @@ public sealed partial class RoomService : IRoomService
                 return await store.AppendAsync(roomId,input.ExpectedVersion,mutation,[],cancellation);
             RoomTransitions.RequirePost(room.State);
             if (input.RecipientIds.Any(id=>!room.Participants.Any(p=>p.AgentId==id)) ||
-                (input.ReplyTo.HasValue && !Messages(await History(room,cancellation)).Any(m=>m.MessageId==input.ReplyTo)))
+                (input.ReplyTo.HasValue && !await HasMessage(room,input.ReplyTo.Value,cancellation)))
                 throw new ContractException(ErrorCode.InvalidInput);
             var write=new MessageWrite(Guid.NewGuid(),SenderKind.Operator,caller.ActorId,input.RecipientIds,input.Kind,
                 input.ReplyTo,null,input.Content,[],"operator",input.RecipientIds.IsEmpty?Visibility.Room:Visibility.Recipients);
