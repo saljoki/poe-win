@@ -39,8 +39,9 @@ jobs:
       - name: Install twice and run the Ubuntu fixtures
         run: |
           set -euo pipefail
-          sudo install/linux/install.sh /tmp/poe-linux-worker/Poe.Runtime.Linux
-          sudo install/linux/install.sh /tmp/poe-linux-worker/Poe.Runtime.Linux
+          sum=$(sha256sum /tmp/poe-linux-worker/Poe.Runtime.Linux)
+          sudo install/linux/install.sh /tmp/poe-linux-worker/Poe.Runtime.Linux "${sum%% *}"
+          sudo install/linux/install.sh /tmp/poe-linux-worker/Poe.Runtime.Linux "${sum%% *}"
           sudo install -d -m 0700 /var/lib/poe-rooms-linux-drill
           sudo touch /var/lib/poe-rooms-linux-drill/disposable-only
           echo "synthetic credential" | sudo tee /var/lib/poe-rooms-linux-drill/credential.canary >/dev/null
