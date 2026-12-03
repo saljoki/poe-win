@@ -57,7 +57,7 @@ public sealed record PostMessage(long ExpectedVersion,Guid IdempotencyKey,Immuta
         new RoomCommand(ExpectedVersion,IdempotencyKey).Validate();
         Check.Ids(RecipientIds,2); if (ReplyTo.HasValue) Check.Id(ReplyTo.Value);
         Check.Require(Kind is MessageKind.Proposal or MessageKind.Question or MessageKind.Challenge or MessageKind.Evidence or MessageKind.Review);
-        Check.Text(Content,Wire.MaxTextBytes);
+        Check.MessageText(Content);
     }
 }
 public enum RoomAction { Start, Pause, Cancel }

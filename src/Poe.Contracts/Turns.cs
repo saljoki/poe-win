@@ -68,7 +68,7 @@ public sealed record TurnResult(TurnStatus Status,string? Answer,TokenUsage? Usa
     {
         Check.Require(Enum.IsDefined(Status) && (Status==TurnStatus.Success)==(Answer!=null));
         if (Reply!=null) { Check.Require(Status==TurnStatus.Success); Reply.Validate(); }
-        if (Answer!=null) Check.Text(Answer,Wire.MaxTextBytes);
+        if (Answer!=null) Check.MessageText(Answer);
         Usage?.Validate(); if (DiagnosticCode!=null) Check.Code(DiagnosticCode);
         Check.List(Disagreements,16); foreach (var item in Disagreements) Check.Text(item,1024);
     }

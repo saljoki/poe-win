@@ -54,7 +54,7 @@ public sealed record MessageWrite(Guid MessageId,SenderKind SenderKind,Guid Send
         Check.Ids(RecipientIds,2); Check.Require((Visibility==Visibility.Recipients)==(RecipientIds.Length>0));
         if (ReplyTo.HasValue) Check.Id(ReplyTo.Value);
         if (TurnId.HasValue) Check.Id(TurnId.Value);
-        Check.Text(Content,Wire.MaxTextBytes); Check.Code(Provenance);
+        Check.MessageText(Content); Check.Code(Provenance);
         Check.List(Artifacts,16); foreach (var artifact in Artifacts) artifact.Validate();
     }
 }

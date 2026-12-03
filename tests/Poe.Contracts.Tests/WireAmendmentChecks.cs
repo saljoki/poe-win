@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Poe.Contracts;
@@ -26,25 +27,41 @@ internal static class WireAmendmentChecks
         var write=new MessageWrite(MessageId:message.MessageId,SenderId:message.SenderId,SenderKind:message.SenderKind,
             RecipientIds:message.RecipientIds,Kind:message.Kind,ReplyTo:message.ReplyTo,TurnId:message.TurnId,
             Content:message.Content,Artifacts:message.Artifacts,Provenance:message.Provenance,Visibility:message.Visibility);
-        check(Wire.MaxTextBytes==16_384,"visible text cap is exactly 16,384 UTF-8 bytes");
-        foreach (var (name,pattern) in new[]{("Urdu","اردو"),("CJK","中文"),("punctuation","<'+\"")})
+        const int cap=16_384;
+        check(Wire.MaxTextBytes==cap,"visible text cap is exactly 16,384 canonical JSON string bytes excluding quotes");
+        (string Field,Func<string,IContract> Make)[] fields=[
+            ("Message.Content",s=>message with {Content=s}),
+            ("MessageWrite.Content",s=>write with {Content=s}),
+            ("PostMessage.Content",s=>post with {Content=s}),
+            ("TurnResult.Answer",s=>result with {Answer=s})
+        ];
+        foreach (var (field,make) in fields)
+            refuses(ErrorCode.InvalidInput,()=>make("a\ud800b").Validate(),field+" rejects malformed UTF-16 before canonical encoding");
+        // Known wire widths are independent of the contract validator. Padding supplies the
+        // final four bytes for repeated emoji (12) and U+0001 (6), which do not divide the cap.
+        foreach (var (name,unit,width) in new[]{
+            ("letters","a",1), ("Urdu","اردو",8), ("CJK","中文",6), ("punctuation","<'+\"",5),
+            ("quote","\"",2), ("emoji","😀",12), ("U+0001","\u0001",6)})
         {
-            int bytes=Encoding.UTF8.GetByteCount(pattern);
-            string content=string.Concat(Enumerable.Repeat(pattern,16_384/bytes))+new string('x',16_384%bytes);
-            check(Encoding.UTF8.GetByteCount(content)==16_384 &&
-                SnapshotSize(request.Context with {Messages=[message with {Content=content}]})<=65_536,
-                name+" content of 16,384 UTF-8 bytes fits a whole message in context");
-            (string Field,Func<string,IContract> Make)[] fields=[
-                ("Message.Content",s=>message with {Content=s}),
-                ("MessageWrite.Content",s=>write with {Content=s}),
-                ("PostMessage.Content",s=>post with {Content=s}),
-                ("TurnResult.Answer",s=>result with {Answer=s})
-            ];
+            string atLimit=string.Concat(Enumerable.Repeat(unit,cap/width))+new string('x',cap%width);
+            int encodedLength=JsonEncodedText.Encode(atLimit,JavaScriptEncoder.UnsafeRelaxedJsonEscaping).EncodedUtf8Bytes.Length;
+            check(encodedLength==cap,name+" boundary fixture has exactly 16,384 encoded bytes excluding JSON quotes");
+            var single=request.Context with {Messages=[message with {Content=atLimit}]};
+            check(SnapshotSize(single)<=20_480,"one full "+name+" message and its snapshot metadata fit in 20,480 bytes");
             foreach (var (field,make) in fields)
             {
-                make(content).Validate();
-                check(true,field+" accepts 16,384 UTF-8 bytes of "+name);
-                refuses(ErrorCode.TooLarge,()=>make(content+"x").Validate(),field+" rejects 16,385 UTF-8 bytes of "+name);
+                make(atLimit).Validate();
+                check(true,field+" accepts exactly 16,384 canonical bytes of "+name);
+                refuses(ErrorCode.TooLarge,()=>make(atLimit+"x").Validate(),field+" rejects exactly 16,385 canonical bytes of "+name);
+                if (name is "quote" or "emoji" or "U+0001")
+                    refuses(ErrorCode.TooLarge,()=>make(atLimit+unit).Validate(),field+" rejects one extra "+name+" unit after 16,384 encoded bytes");
+            }
+            if (name is "quote" or "emoji" or "U+0001")
+            {
+                string raw=string.Concat(Enumerable.Repeat(unit,cap/Encoding.UTF8.GetByteCount(unit)));
+                check(Encoding.UTF8.GetByteCount(raw)==cap,name+" raw-size fixture contains exactly 16,384 UTF-8 bytes");
+                foreach (var (field,make) in fields)
+                    refuses(ErrorCode.TooLarge,()=>make(raw).Validate(),field+" rejects 16,384 raw UTF-8 bytes of "+name);
             }
         }
         // Measure only the serialized context object. Each individual message stays well below its own cap.

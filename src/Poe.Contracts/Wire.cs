@@ -115,6 +115,13 @@ internal static class Check
         try { if (Utf8.GetByteCount(value)>max) throw new ContractException(ErrorCode.TooLarge); }
         catch (EncoderFallbackException) { throw new ContractException(ErrorCode.InvalidInput); }
     }
+    internal static void MessageText(string value)
+    {
+        // Validate UTF-16 and use raw UTF-8 as a lower bound before allocating the escaped bytes.
+        Text(value,Wire.MaxTextBytes);
+        var encoded=JsonEncodedText.Encode(value,Wire.Options.Encoder);
+        if (encoded.EncodedUtf8Bytes.Length>Wire.MaxTextBytes) throw new ContractException(ErrorCode.TooLarge);
+    }
     internal static void Code(string value)
     {
         Text(value,128);
