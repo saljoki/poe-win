@@ -79,14 +79,20 @@ public sealed partial class RoomService
     {
         try
         {
-            if (!agents.TryGetValue(turn.Request.AgentId,out var agent) || !agent.Enabled ||
-                agent.PolicyStatus!=Entitlement.Permitted || !turn.Room.AllowedProviderIds.Contains(agent.ProviderId) ||
+            if (!agents.TryGetValue(turn.Request.AgentId,out var entry) || !entry.Registration.Enabled ||
+                entry.Registration.PolicyStatus!=Entitlement.Permitted)
+                return (Stopped(TurnStatus.Denied,code:"engine.policyDenied"),null);
+            var agent=await entry.Adapter.DiscoverAsync(cancellation);
+            agent.Validate();
+            if (!agent.Enabled || agent.PolicyStatus!=Entitlement.Permitted || agent.AgentId!=entry.Registration.AgentId ||
+                agent.ProviderId!=entry.Registration.ProviderId || agent.ModelId!=entry.Registration.ModelId ||
+                agent.ExecutionProfile!=entry.Registration.ExecutionProfile || !turn.Room.AllowedProviderIds.Contains(agent.ProviderId) ||
                 await policy.AuthorizeTurnAsync(caller,turn.Room,agent,turn.Request,cancellation)!=PolicyDecision.Permitted)
                 return (Stopped(TurnStatus.Denied,code:"engine.policyDenied"),null);
 
             cancellation.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.Request.DeadlineUtc) return (Stopped(TurnStatus.TimedOut),null);
-            var raw=await launcher.LaunchAsync(agent,turn.Request,cancellation);
+            var raw=await entry.Adapter.InvokeAsync(turn.Request,cancellation);
             var (result,message)=Roundtable.Project(turn.Room,turn.Request,raw);
             if (result.DiagnosticCode?.StartsWith("engine.",StringComparison.Ordinal)==true)
                 result=result with {DiagnosticCode="provider.diagnostic"};

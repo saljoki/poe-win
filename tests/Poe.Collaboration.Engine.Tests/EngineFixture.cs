@@ -14,6 +14,7 @@ internal interface IScenarioDriver
     IReadOnlyList<TurnRequest> Calls { get; }
     Func<TurnRequest,CancellationToken,Task<TurnResult>> Reply { set; }
     bool Permitted { set; }
+    Func<AgentRegistration,AgentRegistration> Discover { set; }
     bool LoseNextCompletion { set; }
     bool LoseNextTransition { set; }
     void SeedPause(Guid room,string reason);
@@ -30,7 +31,7 @@ internal sealed class ManualClock : TimeProvider
     public override DateTimeOffset GetUtcNow()=>utc;
     internal void Advance(TimeSpan time) => utc+=time;
 }
-internal sealed class Fixture : IScenarioDriver,ITurnLauncher,IRoomPolicy
+internal sealed class Fixture : IScenarioDriver,IRoomPolicy
 {
     readonly ManualClock clock=new();
     readonly MemoryStore store;
@@ -44,6 +45,7 @@ internal sealed class Fixture : IScenarioDriver,ITurnLauncher,IRoomPolicy
     public Caller Operator { get; }=new(Guid.NewGuid());
     public DateTimeOffset Now=>clock.GetUtcNow();
     public bool Permitted { get; set; }=true;
+    public Func<AgentRegistration,AgentRegistration> Discover { private get; set; }=a=>a;
     public bool LoseNextCompletion { set=>store.LoseNextCompletion=value; }
     public bool LoseNextTransition { set=>store.LoseNextTransition=value; }
     public void SeedPause(Guid room,string reason)=>store.SeedPause(room,reason);
@@ -60,16 +62,21 @@ internal sealed class Fixture : IScenarioDriver,ITurnLauncher,IRoomPolicy
     public void Reopen(bool recover=false)
     {
         if (recover) store.RecoverIncompleteAsync(default).GetAwaiter().GetResult();
-        service=new(store,this,this,agents,"pilot-v1",c=>c==Operator,clock);
+        service=new(store,this,agents.Select(a=>(a,(IProviderAdapter)new Adapter(a,this))),"pilot-v1",c=>c==Operator,clock);
     }
     public Task<bool> Step(Guid room)=>service.StepAsync(Operator,room,default);
     public void SeedPrivate(Guid room,string text)=>store.SeedPrivate(room,text);
     public void ReplayLast(Guid room,bool conflict)=>store.ReplayLast(room,conflict);
-    public Task<TurnResult> LaunchAsync(AgentRegistration registration,TurnRequest request,CancellationToken ct)
+    sealed class Adapter(AgentRegistration agent,Fixture fixture) : IProviderAdapter
     {
-        request.Validate();
-        calls.Add(request);
-        return Reply(request,ct);
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken ct)=>Task.FromResult(fixture.Discover(agent));
+        public Task<ProviderHealth> HealthAsync(CancellationToken ct)=>Task.FromResult(ProviderHealth.Ready);
+        public Task<TurnResult> InvokeAsync(TurnRequest request,CancellationToken ct)
+        {
+            request.Validate();
+            fixture.calls.Add(request);
+            return fixture.Reply(request,ct);
+        }
     }
     public Task<PolicyDecision> AuthorizeTurnAsync(Caller c,Room r,AgentRegistration a,TurnRequest t,CancellationToken ct) =>
         Task.FromResult(Permitted?PolicyDecision.Permitted:PolicyDecision.Denied);

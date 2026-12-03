@@ -153,6 +153,16 @@ async Task Stops()
         Check(d.Calls.Count==8 && (await History(d,r)).Count(e=>e.Turn?.Status==TurnStatus.Success)==7,
             $"{status} retry consumes no extra success slot");
     }
+    foreach (var (name,change) in new (string,Func<AgentRegistration,AgentRegistration>)[]{
+        ("agent identity",a=>a with {AgentId=Guid.NewGuid()}),("provider identity",a=>a with {ProviderId=Guid.NewGuid()}),
+        ("execution profile",a=>a with {ExecutionProfile="changed"}),("model",a=>a with {ModelId="changed"}),
+        ("disabled registration",a=>a with {Enabled=false}),("unknown entitlement",a=>a with {PolicyStatus=Entitlement.Unknown})})
+    {
+        var drift=NewDriver();var target=await Started(drift);drift.Discover=change;
+        await drift.Step(target);
+        Check(drift.Calls.Count==0 && (await History(drift,target))[^1].Reason==RoomReasons.PolicyDenied,
+            "provider discovery rechecks "+name+" before invocation");
+    }
     var gate=NewDriver();var gated=await Started(gate);gate.Permitted=false;await gate.Step(gated);
     Check(gate.Calls.Count==0 && (await History(gate,gated))[^1].Reason==RoomReasons.PolicyDenied,"policy denies before launching a provider");
     gate.Permitted=true;await Act(gate,gated,RoomAction.Start);await gate.Step(gated);
@@ -194,7 +204,7 @@ async Task Interruptions()
     t.Reply=(_,_)=>{t.Advance(TimeSpan.FromMinutes(5));return Task.FromResult(Answer("late",new(0,6)));};
     await t.Step(timed);
     var hist=await History(t,timed);
-    Check(t.Calls.Single().DeadlineUtc==now.AddMinutes(8) && hist.Last().Reason==RoomReasons.RoomDeadline && hist.Last().State==RoomState.Completed &&
+    Check(t.Calls.Count==1 && t.Calls[0].DeadlineUtc==now.AddMinutes(8) && hist.Last().Reason==RoomReasons.RoomDeadline && hist.Last().State==RoomState.Completed &&
         hist.Any(e=>e.Turn is {Status:TurnStatus.TimedOut,Usage.OutputTokens:6}) && !hist.Any(e=>e.Message?.Content=="late"),
         "only Running intervals consume room time and exact room deadline settles TimedOut then Completed");
     var turn=NewDriver();var tr=await Started(turn);var due=turn.Now.AddMinutes(12);

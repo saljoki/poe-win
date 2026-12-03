@@ -9,21 +9,21 @@ public sealed partial class RoomService : IRoomService
 {
     readonly IRoomStore store;
     readonly IRoomPolicy policy;
-    readonly ITurnLauncher launcher;
     readonly Func<Caller,bool> authenticated;
-    readonly ImmutableDictionary<Guid,AgentRegistration> agents;
+    readonly ImmutableDictionary<Guid,(AgentRegistration Registration,IProviderAdapter Adapter)> agents;
     readonly TimeProvider clock;
     readonly string policyVersion;
     readonly SemaphoreSlim gate=new(1,1);
     ActiveTurn? active;
 
-    public RoomService(IRoomStore store,IRoomPolicy policy,ITurnLauncher launcher,IEnumerable<AgentRegistration> registrations,
+    public RoomService(IRoomStore store,IRoomPolicy policy,IEnumerable<(AgentRegistration Registration,IProviderAdapter Adapter)> registrations,
         string policyVersion,Func<Caller,bool> authenticated,TimeProvider? clock=null)
     {
-        this.store=store; this.policy=policy; this.launcher=launcher; this.authenticated=authenticated;
+        this.store=store; this.policy=policy; this.authenticated=authenticated;
         this.policyVersion=policyVersion; this.clock=clock??TimeProvider.System;
-        agents=registrations.ToImmutableDictionary(a=>a.AgentId);
-        foreach (var agent in agents.Values) agent.Validate();
+        agents=registrations.ToImmutableDictionary(a=>a.Registration.AgentId);
+        foreach (var (registration,adapter) in agents.Values)
+        { registration.Validate(); ArgumentNullException.ThrowIfNull(adapter); }
     }
 
     void Authorize(Caller caller)
@@ -38,7 +38,7 @@ public sealed partial class RoomService : IRoomService
     {
         Authorize(caller); cancellation.ThrowIfCancellationRequested(); RoomApi.ValidatePage(0,limit);
         if (afterId==Guid.Empty) throw new ContractException(ErrorCode.InvalidInput);
-        return Task.FromResult(new Inventory<AgentRegistration>([..agents.Values
+        return Task.FromResult(new Inventory<AgentRegistration>([..agents.Values.Select(entry=>entry.Registration)
             .Where(a=>afterId==null || a.AgentId.CompareTo(afterId.Value)>0).OrderBy(a=>a.AgentId).Take(limit)]));
     }
     public Task<Inventory<Room>> ListRoomsAsync(Caller caller,Guid? afterId,int limit,CancellationToken cancellation)
@@ -59,7 +59,7 @@ public sealed partial class RoomService : IRoomService
             input.Participants.Any(p=>!agents.ContainsKey(p.AgentId))) throw new ContractException(ErrorCode.Denied);
         var room=new Room(Guid.NewGuid(),input.ProjectId,input.Title,input.Mode,RoomState.Draft,1,clock.GetUtcNow(),
             input.Participants,input.Limits,input.Classification,policyVersion,Visibility.Room,
-            [..input.Participants.Select(p=>agents[p.AgentId].ProviderId).Distinct()]);
+            [..input.Participants.Select(p=>agents[p.AgentId].Registration.ProviderId).Distinct()]);
         room.Validate();
         return store.CreateAsync(caller,input,room,cancellation);
     }
