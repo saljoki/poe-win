@@ -8,7 +8,6 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
-    <EmbeddedResource Include="fixture.sql" />
+    <ProjectReference Include="../../src/Poe.Collaboration.Store/Poe.Collaboration.Store.csproj" />
   </ItemGroup>
 </Project>

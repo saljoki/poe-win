@@ -1,35 +1,41 @@
-# Rooms storage transaction design
+# Rooms SQLite storage
 
-C02 will provide the local SQLite implementation of the versioned Rooms store once C01 lands. The existing overnight queue and ledger keep their present format and ownership. The executable in `tests/Poe.Collaboration.Store.Tests` is a pre-freeze transaction experiment. It opens only temporary fixture databases. Its miniature schema and short synthetic IDs are private to the experiment. [C02 work item](https://github.com/saljoki/poe-win/issues/34) · [Proposed v1 contract](https://github.com/saljoki/poe-win/pull/45)
+`Poe.Collaboration.Store.SqliteRoomStore` implements the frozen v1 `IRoomStore` from main at `a38bc70`. It opens a dedicated local database and keeps a lifetime-exclusive handle to `rooms.lock`. Create one store per host, perform recovery before accepting work, and share that instance with the trusted room service and broker. Each operation opens a separate SQLite connection. This lets callers race through the same store while a second host is refused. The overnight queue, ledger and credentials use their existing paths. [C02 issue](https://github.com/saljoki/poe-win/issues/34) · [Contract v1](contracts.md)
 
-## Run the fixture
+## Transactions and receipts
 
-With the .NET 10 SDK, restore the pinned packages once. A populated package cache or local NuGet mirror supports offline restore. The test execution needs no network.
+| Operation | Durable behavior |
+| --- | --- |
+| Create | The authenticated actor and input idempotency key identify the receipt. It stores the original command digest and acknowledged room. Replaying it with a different proposed room ID returns the original room at version 1. Changing the command conflicts. The store assigns the UTC creation time. |
+| Append | Under an immediate transaction, resolve a receipt by room, actor, key, operation and original command digest **before** checking the expected version or derived events. Allocate one sequence per event and update the room snapshot, receipt and event batch in the same commit. An operator message uses the actor from the trusted mutation. |
+| Start and interrupt | Check state, brief and exclusive host slot in the write transaction. A partial unique index also protects the single slot held by Running or WaitingApproval. Pause and cancel mark any live turn as interrupted. A rapid resume cannot publish that attempt's late answer. |
+| Claim and complete | A fresh claim requires Running and the current version. One outstanding attempt per room is permitted. Only Acquired authorizes dispatch. Completion uses its claim, accepts later room versions and discards late messages from interrupted or non-Running rooms. The terminal event retains measured usage. Replaying identical completion input returns the original acknowledgement. |
+| Decide and consume | Persist the entire immutable `ActionDecision` in a private table and publish only its decision code. The tool broker supplies the authenticated requesting agent as `Caller`. A new effect claim checks the room, agent, live turn, digest, decision, policy, expiry and post-decision version. A matching completed effect returns its original result. Only a new claim receives a token that can settle the effect. |
+| Recover | The exclusive host calls `RecoverIncompleteAsync` at startup. It records each abandoned turn or effect as Unknown and pauses only rooms that still hold a slot. An already-cancelled room stays cancelled. Subsequent recovery produces no duplicate events. The C11 host owns startup sequencing and killing any predecessor's children. |
+
+SQLite uses WAL, synchronous FULL, foreign keys, bounded busy waits and no connection pooling. A timed-out SQLite lock returns `Unavailable`. Events and decisions have explicit insert-collision, update and delete triggers, including for clients using conflict replacement with SQLite's default trigger settings.
+
+## Queries, export and retention
+
+Room inventory uses an exclusive canonical UUID cursor. The trusted operator event stream uses an exclusive sequence, a maximum of 100 rows and the contract's 1 MiB response limit. An event omitted for space is eligible on the next page. The service and engine own participant visibility and authorization before returning a room or constructing a provider context.
+
+`ExportAsync(roomId, destination, cancellation)` streams a consistent read snapshot. The first JSON line is the canonical v1 room envelope with its high-water version. Each subsequent line is a room event envelope in sequence through that version. Message records include their artifact IDs, hashes and provenance. Protected approval records, claim tokens and tool receipts stay inside SQLite. The operator-authorized host must supply a private destination, discard partial output on cancellation or I/O failure, and publish the finished export atomically. Release a slow destination promptly so its WAL reader can close.
+
+Live retention is append-only. Keep room events, decisions and deduplication receipts together for the life of this schema. C11 owns any future operator-approved expiry period and archival procedure. Purging an individual receipt would permit an old action to execute again.
+
+## Installation, format and upgrades
+
+C11 must provision the absolute Rooms directory below a trusted service-controlled parent on local NTFS. The store rejects reparse-point path components, a shared directory, and linked database, lock or sidecar entries. On Windows it checks the protected directory DACL, owner and allowed principals, and checks each existing managed file's owner and access rules. Only the service identity, Administrators and SYSTEM may have allow entries. The service must inherit access to create files. In the portable fixture the leaf directory must be private to its Unix owner. C11 and C05 must verify the installed path cannot be replaced by an agent and the production worker cannot traverse or open it. The fixture's Windows-only ACL code and cross-build need native execution under the actual identities.
+
+A fresh store creates format 1 in a transaction with its `application_id` (`0x504F4552`) and `user_version`. Opening an existing database requires both values to match. A foreign database, a newer version, and an unmarked file left by an interrupted first creation require operator investigation. Preserve such a file and its sidecars before choosing a fresh private directory. No old operational or pre-freeze fixture database is imported.
+
+For future formats, take a verified SQLite-consistent backup in protected storage before migration. Apply schema changes and the version increment together, roll back on failure, and test restores before release. Copying an open WAL database file alone can omit acknowledged writes. Downgrade requires restoring the verified compatible backup.
+
+## Verification and integration
 
 ```sh
 dotnet restore tests/Poe.Collaboration.Store.Tests --locked-mode
 dotnet run --project tests/Poe.Collaboration.Store.Tests -c Release --no-restore
 ```
 
-The fixture uses Microsoft.Data.Sqlite and the bundled SQLite native library. It enables foreign keys, WAL and synchronous FULL. Pooling is off so closing a connection really closes the handle. Two independent connections race with the same expected version. A separate child process sends a readiness line at a specified transaction boundary and the parent forcibly terminates it. One case leaves an uncommitted update, and another leaves a committed claim with no surviving writer. A fresh connection must recover the second case exactly once. All process launches use the fixture executable and fixed arguments.
-
-## Transaction boundaries for C02
-
-| Operation | Required atomic behavior |
-| --- | --- |
-| Create or mutate | Derive the replay identity from trusted caller, route, room and canonical original input. Check an existing receipt before checking the current version. Return its original acknowledgement on an identical replay. Reject a changed operation or digest. A create receipt must survive replacement of a server-proposed room ID during replay. |
-| Append and page | Acquire the write transaction, compare the expected room version, allocate one sequence per event, append, advance the snapshot and save the receipt together. Index by room and sequence. Reads take an exclusive cursor with a bounded page size and byte budget. Only a separately authorized export may read administrative records. |
-| Claim and complete a turn | The composite room/turn key has one acquired caller. Save message, terminal event, outcome and receipt in the same completion transaction. Recovery under the exclusive host lease marks abandoned claims Unknown and pauses each affected active room. A previously committed operator cancellation remains terminal. Identical completion is a no-op. A late completion after Unknown conflicts. |
-| Approve and execute an action | Record decisions immutably. Bind the request key and digest to the room, caller, turn, policy and expiry. Claim the authorized effect durably before dispatch. A claim token settles one outcome. Recovery after an ambiguous external effect records Unknown and requires operator attention. The synthetic test consumes a receipt without executing any tool. |
-| Export | Take one WAL read snapshot, record its room version, iterate ordered bounded pages through that version, and include provenance, artifact hashes and schema version. Stream to an operator-owned temporary file, verify the manifest and publish by atomic replacement. Avoid holding a reader open indefinitely and blocking WAL checkpointing. |
-| Retain or delete | Keep the append-only live audit and all outstanding receipts until an operator-approved retention policy exists. Whole-room archival must stop new work first, write and verify an authorized export, and preserve enough tombstone and receipt state to refuse stale replays. Retention does not run in the fixture. |
-
-## Migration and recovery
-
-Use one SQLite transaction for schema changes and the schema-version update. Reject newer or incompatible formats before opening the database for ordinary operations. Roll back on any migration failure. For production upgrades, take a SQLite-consistent backup in protected storage and verify it before migration. Copying a live database without its WAL can omit committed changes. A downgrade requires an explicit restore of the verified compatible backup. Production migration and backup tooling belongs to the post-freeze implementation.
-
-## Security and integration gates
-
-C11 supplies a dedicated protected state path. Only the trusted Rooms service and its administrators should access the directory, database, WAL, SHM, backups and exports. Agents have no filesystem route to them. Production enrollment must verify directory ownership and ACL inheritance, reject unexpected links/reparse points in the path and SQLite files, and guard against replacement by an untrusted writer. The test checks a private fixture directory and demonstrates refusal of a shared directory before database creation. It cannot certify a Windows service identity or a production installer.
-
-After the C01 merge, rebase and implement `IRoomStore` using the actual public types. Add contract-level tests for canonical create replays, visibility and byte-limited reads, effect claim/settlement with expiry and recovery, validated artifacts, export and retention. C11 must verify the native provider is present in the real published Windows payload and execute the fixture under the intended Windows identities. The current suite verifies SQLite behavior independently of production host wiring.
+The only external dependency is Microsoft.Data.Sqlite 10.0.15 and its locked SQLitePCLRaw native bundle. Restore from a populated cache or approved package mirror before an offline run. C11 owns locked restore in CI, reviewing dependency updates and advisories, and publishing and exercising the real self-contained Windows payload. The suite uses private temporary files and synthetic Rooms data. It launches its own test executable to verify host exclusion and crash recovery. C11 also owns feature-gated host wiring, administrator authentication, Windows filesystem and installer acceptance, and signed-out/reboot drills where applicable.

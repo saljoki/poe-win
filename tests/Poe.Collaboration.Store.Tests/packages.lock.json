@@ -3,8 +3,7 @@
   "dependencies": {
     "net10.0": {
       "Microsoft.Data.Sqlite": {
-        "type": "Direct",
-        "requested": "[10.0.15, )",
+        "type": "Transitive",
         "resolved": "10.0.15",
         "contentHash": "PtnNCUloQOLAXhB09id+0CL2c9yd+9/wi0QHCHPa+zrTKEJTdu07jlUgblFjorYhKnwcHN1VS0z75jN8vFruuQ==",
         "dependencies": {
@@ -47,6 +46,16 @@
         "dependencies": {
           "SQLitePCLRaw.core": "2.1.13"
         }
+      },
+      "poe.collaboration.store": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Poe.Contracts": "[1.0.0, )"
+        }
+      },
+      "poe.contracts": {
+        "type": "Project"
       }
     }
   }
