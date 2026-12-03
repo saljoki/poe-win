@@ -1,84 +1,72 @@
-name: Windows native pilot
+name: Ubuntu Rooms runtime drills
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
-      drill:
-        description: Offline fixture scope
-        type: choice
-        options: [All, Pilot, Overnight, WhatsApp, Live]
-        default: All
-      runner:
-        description: Disposable Windows test runner
-        type: choice
-        options:
-          - windows-2025
-          - poe-win11-disposable
-        default: windows-2025
+      revision:
+        description: Optional full commit SHA to check (defaults to the selected ref)
+        required: false
+        type: string
 permissions:
   contents: read
 jobs:
-  portable:
-    runs-on: ubuntu-latest
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        drill: [native, two-boot]
+    env:
+      REVISION: ${{ inputs.revision || github.sha }}
     steps:
+      - name: Require an exact revision
+        shell: bash
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.REVISION }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - run: dotnet run --project tests/PoeWin.Tests -c Release
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: node --test tests/whatsapp.test.mjs
-      - shell: pwsh
+      - name: Select the SDK and report the host
         run: |
-          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
-            $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { throw ($errors -join [Environment]::NewLine) }
-          }
-          ./tests/TaskOwnership.ps1
-          ./tests/AcceptancePlan.ps1
-          ./tests/OvernightEnrollment.ps1
-  fixture:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
-    needs: portable
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - name: Verify ledger and state recovery
-        run: dotnet run --project tests/PoeWin.Tests -c Release
-      - name: Publish Windows x64 supervisor
-        run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
-      - name: Publish self-contained Windows x64 fixture stubs
-        run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
-      - name: Run offline Task Scheduler and account drills
-        env:
-          DRILL: ${{ inputs.drill || 'All' }}
-        shell: powershell
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$REVISION" ]]
+          dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
+          . /etc/os-release
+          echo "$PRETTY_NAME $(uname -r), revision $REVISION"
+          dotnet --version
+      - name: Prepare native fixture
+        if: matrix.drill == 'native'
         run: |
-          . ./tests/SchedulerEvidence.ps1
-          $since=Get-Date
-          $events=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
-          $wasEnabled=$events.IsEnabled
-          try {
-            if (-not $wasEnabled) { $events.IsEnabled=$true; $events.SaveChanges() }
-            . ./tests/NativeDrillPlan.ps1
-            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
-              Write-Host "Running $($stage.Name)"
-              $arguments=$stage.Arguments
-              try { & (Join-Path ./tests $stage.Script) @arguments }
-              catch { Write-PoeSchedulerEvidence $since; throw }
-            }
-          } finally {
-            try { if (-not $wasEnabled) { $events.IsEnabled=$false; $events.SaveChanges() } }
-            finally { $events.Dispose() }
-          }
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y bubblewrap apparmor
+          dotnet publish src/Poe.Runtime.Linux -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -o "$RUNNER_TEMP/worker"
+          dotnet publish tests/Poe.Runtime.Linux.Tests -c Release -r linux-x64 --self-contained true -o "$RUNNER_TEMP/drill"
+          worker="$RUNNER_TEMP/worker/Poe.Runtime.Linux"
+          sum=$(sha256sum "$worker")
+          sudo bash install/linux/install.sh "$worker" "${sum%% *}"
+          sudo install -d -m 0700 /var/lib/poe-rooms-linux-drill
+          sudo install -m 0600 /dev/null /var/lib/poe-rooms-linux-drill/disposable-only
+          echo 'synthetic credential fixture' | sudo tee /var/lib/poe-rooms-linux-drill/credential.canary >/dev/null
+          sudo chmod 0600 /var/lib/poe-rooms-linux-drill/credential.canary
+          echo 'synthetic public fixture' | sudo tee /srv/poe-rooms-linux-public.canary >/dev/null
+          sudo chmod 0644 /srv/poe-rooms-linux-public.canary
+      - name: Run portable and native drills
+        if: matrix.drill == 'native'
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/drill/Poe.Runtime.Linux.Tests"
+          sudo "$RUNNER_TEMP/drill/Poe.Runtime.Linux.Tests" --native
+      - name: Prepare disposable VM tooling
+        if: matrix.drill == 'two-boot'
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage ubuntu-cloudimage-keyring acl
+          if [[ -c /dev/kvm && ! -w /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+      - name: Run both offline guest boots
+        if: matrix.drill == 'two-boot'
+        run: bash tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh
