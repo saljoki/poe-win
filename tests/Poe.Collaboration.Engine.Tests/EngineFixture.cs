@@ -20,6 +20,7 @@ internal interface IScenarioDriver
     bool LoseCompletionAck { set; }
     bool LoseNextTransition { set; }
     void SeedPause(Guid room,string reason);
+    Task<bool> Step(Guid room,CancellationToken hostShutdown);
     DateTimeOffset Now { get; }
     void Advance(TimeSpan time);
     void Reopen(bool recover=false);
@@ -65,6 +66,7 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
         agents=[..new[]{A,B}.Select(id=>new AgentRegistration(id,Guid.NewGuid(),"fixture",[],"offline",true,Entitlement.Permitted))];
         Reopen();
     }
+    public Task<bool> Step(Guid room,CancellationToken hostShutdown)=>service.StepAsync(Operator,room,hostShutdown);
     public void Advance(TimeSpan time)=>clock.Advance(time);
     public void Reopen(bool recover=false)
     {

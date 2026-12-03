@@ -49,7 +49,7 @@ Running and WaitingApproval hold the single host slot. Draft, Paused and termina
 | `operatorStart` | Running |
 | `operatorPause` | Paused |
 | `operatorCancel` | Cancelled |
-| `usageLimited`, `authRequired`, `timedOut`, `denied`, `turnFailed`, `policyDenied`, `contextBudget`, `recoveredUnknown` | Paused |
+| `usageLimited`, `authRequired`, `timedOut`, `denied`, `turnFailed`, `hostStopped`, `turnUnknown`, `policyDenied`, `contextBudget`, `recoveredUnknown` | Paused |
 | `synthesisRecorded`, `turnPlanFinished`, `roomDeadline` | Completed |
 | `internalError` | Failed |
 

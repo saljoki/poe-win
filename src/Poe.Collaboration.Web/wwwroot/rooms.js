@@ -1,4 +1,4 @@
-import { ApiError, Feed, inventory, request, roomPath, validId } from './api.mjs';
+import { ApiError, Feed, inventory, request, reasonLabel, roomPath, validId } from './api.mjs';
 
 const el = id => document.getElementById(id);
 const text = (name, value, css) => {
@@ -119,7 +119,7 @@ function renderRoom(view) {
     values.push([title, !measured.some(Number.isSafeInteger) ? 'Unknown' : (measured.every(Number.isSafeInteger) ? String(total) : total+' reported · partial')]);
   }
   el('budget').replaceChildren(...values.flatMap(([key,value])=>[text('dt',key),text('dd',value)]));
-  el('events').replaceChildren(...view.events.slice(-8).reverse().map(e=>text('li',[label(e.kind), e.turn && label(e.turn.status),e.turn?.diagnosticCode,e.reason].filter(Boolean).join(' · '))));
+  el('events').replaceChildren(...view.events.slice(-8).reverse().map(e=>text('li',[label(e.kind), e.turn && label(e.turn.status),e.turn?.diagnosticCode,reasonLabel(e.reason)].filter(Boolean).join(' · '))));
   const disagreements = turns.flatMap(t=>t.disagreements ?? []);
   el('outcome').hidden = !view.synthesis && !disagreements.length;
   el('synthesis').textContent = view.synthesis?.content ?? 'No synthesis recorded.';

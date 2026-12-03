@@ -10,6 +10,8 @@ public static class RoomReasons
     public const string AuthRequired = "authRequired";
     public const string TimedOut = "timedOut";
     public const string Denied = "denied";
+    public const string HostStopped = "hostStopped";
+    public const string TurnUnknown = "turnUnknown";
     public const string TurnFailed = "turnFailed";
     public const string PolicyDenied = "policyDenied";
     public const string ContextBudget = "contextBudget";
@@ -24,7 +26,7 @@ public static class RoomReasons
         Created => RoomState.Draft,
         OperatorStart => RoomState.Running,
         OperatorPause or UsageLimited or AuthRequired or TimedOut or Denied or TurnFailed or PolicyDenied
-            or ContextBudget or RecoveredUnknown => RoomState.Paused,
+            or HostStopped or TurnUnknown or ContextBudget or RecoveredUnknown => RoomState.Paused,
         OperatorCancel => RoomState.Cancelled,
         SynthesisRecorded or TurnPlanFinished or RoomDeadline => RoomState.Completed,
         InternalError => RoomState.Failed,

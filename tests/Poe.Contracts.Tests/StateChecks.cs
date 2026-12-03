@@ -61,13 +61,13 @@ internal static class StateChecks
             (RoomReasons.OperatorPause,RoomState.Paused),(RoomReasons.OperatorCancel,RoomState.Cancelled),
             (RoomReasons.UsageLimited,RoomState.Paused),(RoomReasons.AuthRequired,RoomState.Paused),
             (RoomReasons.TimedOut,RoomState.Paused),(RoomReasons.Denied,RoomState.Paused),
-            (RoomReasons.TurnFailed,RoomState.Paused),(RoomReasons.PolicyDenied,RoomState.Paused),
+            (RoomReasons.HostStopped,RoomState.Paused),(RoomReasons.TurnUnknown,RoomState.Paused),(RoomReasons.TurnFailed,RoomState.Paused),(RoomReasons.PolicyDenied,RoomState.Paused),
             (RoomReasons.ContextBudget,RoomState.Paused),(RoomReasons.RecoveredUnknown,RoomState.Paused),
             (RoomReasons.SynthesisRecorded,RoomState.Completed),(RoomReasons.TurnPlanFinished,RoomState.Completed),
             (RoomReasons.RoomDeadline,RoomState.Completed),(RoomReasons.InternalError,RoomState.Failed)
         };
         string[] wireReasons=["created","operatorStart","operatorPause","operatorCancel","usageLimited","authRequired","timedOut",
-            "denied","turnFailed","policyDenied","contextBudget","recoveredUnknown","synthesisRecorded","turnPlanFinished","roomDeadline","internalError"];
+            "denied","hostStopped","turnUnknown","turnFailed","policyDenied","contextBudget","recoveredUnknown","synthesisRecorded","turnPlanFinished","roomDeadline","internalError"];
         check(definitions.Select(x=>x.Reason).SequenceEqual(wireReasons),"reason constants exactly match the v1 wire vocabulary");
         foreach (var (reason,state) in definitions)
         {
@@ -75,6 +75,15 @@ internal static class StateChecks
             var item=new RoomEvent(room.RoomId,room.Version,room.CreatedUtc,kind,null,state,null,reason);
             check(Wire.Decode<RoomEvent>(Wire.Encode(item))==item,$"published reason {reason} round-trips for {state}");
             Invalid(()=>(item with {State=RoomState.WaitingApproval}).Validate(),reason+" refuses the wrong resulting state");
+        }
+        foreach (var pauseReason in new[]{RoomReasons.HostStopped,RoomReasons.TurnUnknown})
+        {
+            foreach (var candidate in Enum.GetValues<RoomState>())
+            {
+                var stateWrite=new StateWrite(candidate,pauseReason);
+                if (candidate==RoomState.Paused) { stateWrite.Validate(); check(true,pauseReason+" accepts Paused"); }
+                else Invalid(stateWrite.Validate,pauseReason+" refuses "+candidate);
+            }
         }
         var created=new RoomEvent(room.RoomId,1,room.CreatedUtc,EventKind.RoomCreated,null,RoomState.Draft,null,RoomReasons.Created);
         Invalid(()=>(created with {Kind=EventKind.StateChanged}).Validate(),"created only belongs to roomCreated");
@@ -119,7 +128,7 @@ internal static class StateChecks
                 {
                     var transition=RoomTransitions.ApplyOperator(state,act,true,false);
                     transition.Validate();
-                    check(transition.State==next,$"{state} {act} reaches {next}");
+                    check(transition.State==next && transition.Reason==(act switch {RoomAction.Start=>"operatorStart",RoomAction.Pause=>"operatorPause",_=>"operatorCancel"}),$"{state} {act} reaches {next}");
                 }
                 else InvalidState(()=>RoomTransitions.ApplyOperator(state,act,true,false),$"{state} refuses {act}");
             }
