@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "data": {
+    "expectedVersion": 4,
+    "idempotencyKey": "00000000-0000-4000-8000-000000000067",
+    "recipientIds": [
+      "00000000-0000-4000-8000-00000000000b"
+    ],
+    "kind": "question",
+    "replyTo": "00000000-0000-4000-8000-000000000015",
+    "content": "Can we measure the difference?"
+  }
+}

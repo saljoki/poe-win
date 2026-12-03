@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "data": {
+    "decisionId": "00000000-0000-4000-8000-000000000029",
+    "roomId": "00000000-0000-4000-8000-000000000001",
+    "turnId": "00000000-0000-4000-8000-000000000020",
+    "idempotencyKey": "00000000-0000-4000-8000-000000000066",
+    "requestSha256": "587a95ba085718a46f27ac013b8bff68c02119bd4f0afc3b023a827a5cf4c2d1",
+    "policyVersion": "pilot-v1",
+    "expectedRoomVersion": 4,
+    "decidedBy": "00000000-0000-4000-8000-000000000063",
+    "expiresUtc": "2026-01-01T00:12:00Z",
+    "decision": "denied"
+  }
+}

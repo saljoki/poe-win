@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "data": {
+    "status": "success",
+    "answer": "Measure the recovery time.",
+    "usage": null,
+    "diagnosticCode": null,
+    "disagreements": [
+      "The designs use different recovery assumptions."
+    ],
+    "reply": {
+      "kind": "review",
+      "recipientIds": [
+        "00000000-0000-4000-8000-00000000000a"
+      ],
+      "replyTo": "00000000-0000-4000-8000-000000000015"
+    }
+  }
+}

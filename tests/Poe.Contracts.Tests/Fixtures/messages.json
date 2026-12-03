@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "data": {
+    "items": [
+      {
+        "messageId": "00000000-0000-4000-8000-000000000015",
+        "roomId": "00000000-0000-4000-8000-000000000001",
+        "sequence": 3,
+        "senderKind": "agent",
+        "senderId": "00000000-0000-4000-8000-00000000000a",
+        "recipientIds": [
+          "00000000-0000-4000-8000-00000000000b"
+        ],
+        "kind": "question",
+        "replyTo": null,
+        "turnId": "00000000-0000-4000-8000-00000000001f",
+        "createdUtc": "2026-01-01T00:00:00Z",
+        "content": "Which test distinguishes the two designs?",
+        "artifacts": [],
+        "provenance": "fixture",
+        "visibility": "recipients"
+      }
+    ],
+    "nextCursor": 4
+  }
+}
