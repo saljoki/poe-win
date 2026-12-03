@@ -97,6 +97,10 @@ internal static class NativeDrill
         var room = new Room(Guid.NewGuid(), null, input.Title, input.Mode, RoomState.Draft, 1, DateTimeOffset.UtcNow,
             input.Participants, input.Limits, input.Classification, "fixture.v1", Visibility.Room, [Agent.ProviderId]);
         room = await db.CreateAsync(caller, input, room, default);
+        var brief = new PostMessage(room.Version, Guid.NewGuid(), [], MessageKind.Question, null, "Synthetic reboot brief");
+        room = await db.AppendAsync(room.RoomId, room.Version, new(caller.ActorId, brief.IdempotencyKey, "post",
+            Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(brief)))), [new MessageWrite(Guid.NewGuid(), SenderKind.Operator,
+            caller.ActorId, [], brief.Kind, null, null, brief.Content, [], "fixture", Visibility.Room)], default);
         var start = new RoomCommand(room.Version, Guid.NewGuid());
         room = await db.AppendAsync(room.RoomId, room.Version, new(caller.ActorId, start.IdempotencyKey, "start",
             Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(start)))), [new StateWrite(RoomState.Running, RoomReasons.OperatorStart)], default);

@@ -38,7 +38,7 @@ internal static class Sandbox
         string tag = nonce.ToString("N");
         var info = StartInfo("/usr/bin/systemd-run");
         void Add(params string[] args) { foreach (string arg in args) info.ArgumentList.Add(arg); }
-        Add("--system", "--quiet", "--pipe", "--wait", "--collect", "--service-type=exec",
+        Add("--system", "--no-ask-password", "--quiet", "--pipe", "--wait", "--collect", "--service-type=exec",
             "--unit=poe-rooms-turn-" + tag, "--property=User=poert-" + tag[..24],
             "--property=DynamicUser=yes", "--property=UMask=0077",
             "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
@@ -51,7 +51,8 @@ internal static class Sandbox
             "--property=MemorySwapMax=0", "--property=LimitCORE=0",
             "--property=RuntimeMaxSec=" + Math.Clamp((int)Math.Ceiling(remaining.TotalSeconds), 1, 720) + "s",
             "--property=AppArmorProfile=poe-rooms-linux-fixture",
-            "--", "/usr/bin/bwrap", "--unshare-all", "--disable-userns", "--assert-userns-disabled",
+            "--", "/usr/bin/bwrap", "--unshare-user", "--unshare-ipc", "--unshare-pid",
+            "--unshare-net", "--unshare-uts", "--unshare-cgroup", "--disable-userns", "--assert-userns-disabled",
             "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
             "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "DOTNET_EnableDiagnostics", "0",
             "--setenv", "DOTNET_PROCESSOR_COUNT", "2", "--setenv", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1",

@@ -97,7 +97,7 @@ public sealed class LinuxTurnLauncher : ITurnLauncher
     static async Task StopUnitAsync(Guid nonce)
     {
         var info = Sandbox.StartInfo("/usr/bin/systemctl");
-        foreach (var arg in new[] { "--system", "stop", "poe-rooms-turn-" + nonce.ToString("N") + ".service" }) info.ArgumentList.Add(arg);
+        foreach (var arg in new[] { "--system", "--no-ask-password", "stop", "poe-rooms-turn-" + nonce.ToString("N") + ".service" }) info.ArgumentList.Add(arg);
         using var ctl = Process.Start(info) ?? throw new IOException("Cannot stop fixture unit");
         ctl.StandardInput.Close();
         using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10));
