@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />
+    <InternalsVisibleTo Include="Poe.Providers.Tests" />
   </ItemGroup>
 </Project>

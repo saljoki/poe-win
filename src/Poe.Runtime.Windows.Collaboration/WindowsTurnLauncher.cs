@@ -63,12 +63,19 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
             return Stop(TurnStatus.Denied,"runtime.containment_unverified");
         if (fixtureBroker is null) return Stop(TurnStatus.Denied,"runtime.client_policy_unverified");
         if (!OperatingSystem.IsWindows()) return Stop(TurnStatus.Denied,"runtime.containment_unverified");
+        return await DispatchAsync(clock,request,remaining,fixtureBroker,cancellation);
+    }
 
+    // Maps a broker outcome against caller cancellation and the turn deadline. It is reached only
+    // after every LaunchAsync guard has passed; tests call it directly with a stand-in broker.
+    internal static async Task<TurnResult> DispatchAsync(TimeProvider clock,TurnRequest request,TimeSpan remaining,
+        Func<TurnRequest,CancellationToken,Task<TurnResult>> broker,CancellationToken cancellation)
+    {
         var bound=TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds);
         using var deadline=new CancellationTokenSource(remaining<bound?remaining:bound,clock);
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(cancellation,deadline.Token);
         TurnResult result;
-        try { result=await fixtureBroker(request,linked.Token); }
+        try { result=await broker(request,linked.Token); }
         catch(OperationCanceledException) when(linked.IsCancellationRequested)
         {
             // The broker handles ambiguous writes by returning Unknown; a thrown cancellation

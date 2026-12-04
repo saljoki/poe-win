@@ -113,8 +113,10 @@ internal static class Program
         var r=Registration(family);
         var turn=Request(r);
         IReadOnlyList<string> expectedArgs=family==NativeFamily.Claude
-            ? ["-p","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true}","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"]
-            : ["exec","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules","--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","-c","web_search=\"disabled\"","-"];
+            ? ["-p","--restricted","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"]
+            : ["exec","--strict-config","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules","--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","--disable","view_image",
+                "--disable","goals","--disable","image_generation","--disable","hooks","--disable","sleep_tool","--disable","plugins","--disable","code_mode_host",
+                "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","cloud.skills.enabled=false","-c","agents.enabled=false","-"];
         Check(NativeInvocation.Arguments(family).SequenceEqual(expectedArgs),family+" complete fixed argument vector including empty arguments");
         foreach(var timer in new[]{false,true})
         {
@@ -152,6 +154,20 @@ internal static class Program
                 discovered.ExecutionProfile==reg.ExecutionProfile && discovered.PolicyStatus==reg.PolicyStatus &&
                 discovered.Capabilities.SequenceEqual(reg.Capabilities.Where(c=>c==Capability.StructuredResponse)),family+" "+name+" effective discovery");
         }
+        // The Windows composition root marks an enrolled native seat as pending client policy.
+        // An eligible registration must still be reported disabled and unavailable.
+        var native=r with {ExecutionProfile="native."+family.ToString().ToLowerInvariant()};
+        var pending=new RecordingLauncher();
+        var seat=NativeAdapter.ForUnverifiedWindowsSeat(family,native,pending,false,null);
+        var listed=await seat.DiscoverAsync(default);
+        Check(!listed.Enabled && await seat.HealthAsync(default)==ProviderHealth.Denied && listed.ExecutionProfile==native.ExecutionProfile,
+            family+" pending client policy keeps an eligible native seat disabled in discovery and health");
+        await seat.InvokeAsync(Request(native),default);
+        Check(pending.Calls==1 && pending.Received==native,
+            family+" pending client policy hands the original registration to the enrolled launcher");
+        var ineligible=await NativeAdapter.ForUnverifiedWindowsSeat(family,native with {Enabled=false},pending,false,null).InvokeAsync(Request(native),default);
+        Check(pending.Calls==1 && ineligible.Status==TurnStatus.Denied && ineligible.DiagnosticCode=="runtime.containment_unverified",
+            family+" pending client policy reports an ineligible native seat as unverified containment");
         var refused=new RecordingLauncher();
         var resume=new NativeAdapter(family,r with {Capabilities=[Capability.NativeSessionResume]},refused);
         bool invalid=false;

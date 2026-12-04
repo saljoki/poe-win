@@ -1,0 +1,192 @@
+using System.Text;
+using Poe.Contracts;
+using Poe.Providers;
+using Poe.Runtime.Windows.Collaboration;
+
+namespace Poe.Rooms.BoundaryFixture;
+
+// Revision 1 of the live pilot: decision 6a and the three gaps from the review of #67.
+internal static class RevisionChecks
+{
+    internal static async Task Run(Action<bool,string> check)
+    {
+        await ManagedPolicyChecks(check);
+        await LauncherMappingChecks(check);
+        await BrokerChecks(check);
+    }
+
+    sealed class Probe(Func<ManagedPolicySource,ManagedSourceState> answer) : IManagedPolicyProbe
+    {
+        internal List<ManagedPolicySource> Seen {get;}=[];
+        public ManagedSourceState Observe(ManagedPolicySource source){Seen.Add(source);return answer(source);}
+    }
+
+    static async Task ManagedPolicyChecks(Action<bool,string> check)
+    {
+        var sources=ManagedPolicy.Sources;
+        (string,NativeFamily,ManagedSourceRoot,string)[] expected=[
+            ("claude.managed_settings_file",NativeFamily.Claude,ManagedSourceRoot.ProgramFiles,@"ClaudeCode\managed-settings.json"),
+            ("claude.managed_settings_directory",NativeFamily.Claude,ManagedSourceRoot.ProgramFiles,@"ClaudeCode\managed-settings.d"),
+            ("claude.managed_mcp_file",NativeFamily.Claude,ManagedSourceRoot.ProgramFiles,@"ClaudeCode\managed-mcp.json"),
+            ("claude.machine_policy_key_64",NativeFamily.Claude,ManagedSourceRoot.MachineRegistry64,@"SOFTWARE\Policies\ClaudeCode"),
+            ("claude.machine_policy_key_32",NativeFamily.Claude,ManagedSourceRoot.MachineRegistry32,@"SOFTWARE\Policies\ClaudeCode"),
+            ("claude.user_policy_key",NativeFamily.Claude,ManagedSourceRoot.UserRegistry,@"SOFTWARE\Policies\ClaudeCode"),
+            ("codex.system_config_directory",NativeFamily.Codex,ManagedSourceRoot.ProgramData,@"OpenAI\Codex"),
+            ("codex.machine_policy_key_64",NativeFamily.Codex,ManagedSourceRoot.MachineRegistry64,@"SOFTWARE\Policies\OpenAI\Codex"),
+            ("codex.machine_policy_key_32",NativeFamily.Codex,ManagedSourceRoot.MachineRegistry32,@"SOFTWARE\Policies\OpenAI\Codex")];
+        check(sources.Select(s=>(s.Reason,s.Family,s.Root,s.Path)).SequenceEqual(expected) &&
+            sources.Select(s=>s.Reason).Distinct(StringComparer.Ordinal).Count()==sources.Length,
+            "managed policy sources match the revision 1 list, each with a distinct internal reason");
+
+        foreach(var source in sources)
+        {
+            foreach(var state in new[]{ManagedSourceState.Present,ManagedSourceState.Unreadable})
+            {
+                var probe=new Probe(s=>s==source?state:ManagedSourceState.Absent);
+                ManagedPolicyFinding? seen=null;
+                int started=0;
+                var result=await ManagedPolicy.GuardAsync(source.Family,probe,f=>seen=f,()=>{started++;return Task.FromResult(Success());});
+                string wire=Encoding.UTF8.GetString(Wire.Encode(result));
+                check(result.Status==TurnStatus.Denied && result.DiagnosticCode=="runtime.client_policy_unverified" && result.Answer==null &&
+                    started==0 && seen==new ManagedPolicyFinding(source,state) && !wire.Contains(source.Reason,StringComparison.Ordinal),
+                    $"{source.Reason} {state.ToString().ToLowerInvariant()} alone refuses before any process with the public diagnostic only");
+            }
+        }
+
+        foreach(var family in Enum.GetValues<NativeFamily>())
+        {
+            var probe=new Probe(_=>ManagedSourceState.Absent);
+            int started=0;
+            var result=await ManagedPolicy.GuardAsync(family,probe,_=>throw new InvalidOperationException("refused"),
+                ()=>{started++;return Task.FromResult(Success());});
+            check(result.Status==TurnStatus.Success && started==1 &&
+                probe.Seen.SequenceEqual(sources.Where(s=>s.Family==family)),
+                family+" with every managed source absent consults each of its sources once and starts the client");
+
+            var other=family==NativeFamily.Claude?NativeFamily.Codex:NativeFamily.Claude;
+            var foreign=new Probe(s=>s.Family==other?ManagedSourceState.Present:ManagedSourceState.Absent);
+            started=0;
+            result=await ManagedPolicy.GuardAsync(family,foreign,null,()=>{started++;return Task.FromResult(Success());});
+            check(result.Status==TurnStatus.Success && started==1 && foreign.Seen.All(s=>s.Family==family),
+                family+" family skips the other family's managed sources");
+        }
+
+        foreach(var family in Enum.GetValues<NativeFamily>())
+        {
+            foreach(var (name,probe) in new (string,IManagedPolicyProbe)[]{
+                ("probe failure",new Probe(_=>throw new IOException("synthetic probe failure"))),
+                ("undefined probe state",new Probe(_=>(ManagedSourceState)42))})
+            {
+                ManagedPolicyFinding? seen=null;
+                int started=0;
+                var result=await ManagedPolicy.GuardAsync(family,probe,f=>seen=f,()=>{started++;return Task.FromResult(Success());});
+                check(result.Status==TurnStatus.Denied && result.DiagnosticCode=="runtime.client_policy_unverified" && started==0 &&
+                    seen!=null && seen.State!=ManagedSourceState.Absent,
+                    $"{family} {name} is an unreadable source and refuses before any process");
+            }
+        }
+
+        // A seat SID that is not a local account SID is an Unreadable user source, not a constructor
+        // failure. Only the user-registry branch is exercised here: for such a SID it returns before any
+        // Windows call, so it runs on every OS. The machine sources are probed by the Windows drill.
+        var userSource=sources.Single(s=>s.Root==ManagedSourceRoot.UserRegistry);
+        foreach(var sid in new string?[]{"S-1-5-18","S-1-5-21-1-2-3","not a sid","",null})
+        {
+            bool unreadable;
+            try
+            {
+#pragma warning disable CA1416 // user-registry branch for an unsupported SID makes no platform call
+                var windows=new WindowsManagedPolicyProbe(sid);
+                unreadable=windows.Observe(userSource)==ManagedSourceState.Unreadable;
+                var probe=new Probe(s=>s==userSource?windows.Observe(s):ManagedSourceState.Absent);
+#pragma warning restore CA1416
+                ManagedPolicyFinding? seen=null;
+                int started=0;
+                var result=await ManagedPolicy.GuardAsync(NativeFamily.Claude,probe,f=>seen=f,()=>{started++;return Task.FromResult(Success());});
+                unreadable&=result.Status==TurnStatus.Denied && result.DiagnosticCode=="runtime.client_policy_unverified" && started==0 &&
+                    seen==new ManagedPolicyFinding(userSource,ManagedSourceState.Unreadable) &&
+                    probe.Seen.SequenceEqual(sources.Where(s=>s.Family==NativeFamily.Claude));
+            }
+            catch(ArgumentException){unreadable=false;}
+            check(unreadable,$"unsupported seat SID {(sid==null?"null":"\""+sid+"\"")} is an unreadable user policy source and refuses as policy-unverified");
+        }
+    }
+
+    static TurnResult Success()=>new(TurnStatus.Success,"fixture",null,null,[]);
+    static TurnResult Cleanup()=>new(TurnStatus.Unknown,null,null,"runtime.cleanup_unverified",[]);
+
+    // Fixed time and a deadline timer that fires only when the test asks.
+    sealed class ManualClock : TimeProvider
+    {
+        readonly DateTimeOffset now=DateTimeOffset.UtcNow;
+        internal Action? Expire;
+        public override DateTimeOffset GetUtcNow()=>now;
+        public override ITimer CreateTimer(TimerCallback callback,object? state,TimeSpan dueTime,TimeSpan period)
+        {
+            Expire=()=>callback(state);
+            return TimeProvider.System.CreateTimer(_=>{},null,Timeout.InfiniteTimeSpan,Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    static TurnRequest Turn(DateTimeOffset deadline)=>new(Guid.NewGuid(),Guid.NewGuid(),Guid.NewGuid(),1,TurnPurpose.InitialAssessment,
+        RoomMode.Roundtable,"reviewer",new([],false,null),deadline,[Capability.StructuredResponse]);
+
+    static async Task LauncherMappingChecks(Action<bool,string> check)
+    {
+        foreach(var (name,stop,reply,throws,status,code) in new (string,string,TurnResult?,bool,TurnStatus,string?)[]{
+            ("unverified cleanup survives caller cancellation","caller",Cleanup(),false,TurnStatus.Unknown,"runtime.cleanup_unverified"),
+            ("unverified cleanup survives the deadline","deadline",Cleanup(),false,TurnStatus.Unknown,"runtime.cleanup_unverified"),
+            ("late success after caller cancellation becomes cancelled","caller",Success(),false,TurnStatus.Cancelled,"runtime.cancelled"),
+            ("late success after the deadline becomes timed out","deadline",Success(),false,TurnStatus.TimedOut,"runtime.deadline"),
+            ("thrown cancellation after caller cancellation is cancelled","caller",null,true,TurnStatus.Cancelled,"runtime.cancelled"),
+            ("thrown cancellation after the deadline is timed out","deadline",null,true,TurnStatus.TimedOut,"runtime.deadline"),
+            ("undisturbed success passes through","none",Success(),false,TurnStatus.Success,null)})
+        {
+            var clock=new ManualClock();
+            using var caller=new CancellationTokenSource();
+            var request=Turn(clock.GetUtcNow().AddMinutes(1));
+            int calls=0;
+            Task<TurnResult> Broker(TurnRequest turn,CancellationToken ct)
+            {
+                calls++;
+                if(stop=="caller")caller.Cancel();
+                if(stop=="deadline")clock.Expire!();
+                if(stop!="none" && !ct.IsCancellationRequested)throw new InvalidOperationException("Broker token was not linked");
+                if(throws)ct.ThrowIfCancellationRequested();
+                return Task.FromResult(reply!);
+            }
+            var result=await WindowsTurnLauncher.DispatchAsync(clock,request,TimeSpan.FromMinutes(1),Broker,caller.Token);
+            check(calls==1 && result.Status==status && result.DiagnosticCode==code,"launcher mapping: "+name);
+        }
+    }
+
+    static async Task BrokerChecks(Action<bool,string> check)
+    {
+        var renderer=new RoomPrompt(_=>false);
+        int started=0;
+        Task<TurnResult> Never(string _,CancellationToken ct){started++;return Task.FromResult(Success());}
+        var stopped=await SeatBroker.ExecuteTurnAsync(Turn(DateTimeOffset.UtcNow.AddMinutes(2)),renderer,Never,Task.CompletedTask,default);
+        check(stopped.Status==TurnStatus.Cancelled && stopped.DiagnosticCode=="runtime.cancelled" && started==0,
+            "broker stop received before launch returns cancelled without starting the client");
+        var pending=new TaskCompletionSource();
+        var shutdown=await SeatBroker.ExecuteTurnAsync(Turn(DateTimeOffset.UtcNow.AddMinutes(2)),renderer,Never,pending.Task,new CancellationToken(true));
+        check(shutdown.Status==TurnStatus.Cancelled && shutdown.DiagnosticCode=="runtime.cancelled" && started==0,
+            "worker shutdown before launch returns cancelled without starting the client");
+
+        foreach(var (name,reply,status,code) in new (string,TurnResult,TurnStatus,string?)[]{
+            ("unverified cleanup survives the broker deadline",Cleanup(),TurnStatus.Unknown,"runtime.cleanup_unverified"),
+            ("late success after the broker deadline becomes timed out",Success(),TurnStatus.TimedOut,"runtime.deadline")})
+        {
+            bool deadlineSeen=false;
+            async Task<TurnResult> Hold(string _,CancellationToken ct)
+            {
+                try{await Task.Delay(TimeSpan.FromSeconds(30),ct);}
+                catch(OperationCanceledException) when(ct.IsCancellationRequested){deadlineSeen=true;}
+                return reply;
+            }
+            var result=await SeatBroker.ExecuteTurnAsync(Turn(DateTimeOffset.UtcNow.AddSeconds(2)),renderer,Hold,pending.Task,default)
+                .WaitAsync(TimeSpan.FromSeconds(20));
+            check(deadlineSeen && result.Status==status && result.DiagnosticCode==code,name);
+        }
+    }
+}
