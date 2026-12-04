@@ -640,6 +640,13 @@ function Save-DrillCaptures($Seat,$Before) {
     }
 }
 
+# A cleanup stage that failed: recorded for the summary with where it failed, and the next stage still runs.
+function Add-DrillCleanupProblem([string]$What,$ErrorRecord) {
+    $text = ConvertTo-DrillPrintable "$What`: $($ErrorRecord.Exception.GetBaseException().Message) (line $($ErrorRecord.InvocationInfo.ScriptLineNumber))"
+    $run.Cleanup.Add($text)
+    Write-Host "Cleanup problem: $text"
+}
+
 function Wait-DrillSeatsIdle([int]$Seconds) {
     $until = [DateTime]::UtcNow.AddSeconds($Seconds)
     while ($true) {
@@ -648,6 +655,50 @@ function Wait-DrillSeatsIdle([int]$Seconds) {
         if ([DateTime]::UtcNow -ge $until) { return $false }
         Start-Sleep -Seconds 1
     }
+}
+
+# Cleanup on every path (step 5 and 6): rooms, windows, captures, profile listing. It runs in functions
+# called from the finally block, each stage guarded, so a failure in one never skips the next.
+function Invoke-DrillCleanup {
+    $agentFamilies = @{}
+    foreach ($seat in $order) { $agentFamilies[$seat.AgentId.ToLowerInvariant()] = $seat.Family }
+    foreach ($room in @($run.Rooms)) {
+        try {
+            if ($room.FinalState -cin @('running','waitingApproval','draft')) { Stop-DrillRoom $room }
+        } catch { Add-DrillCleanupProblem "room $($room.Number) ($($room.RoomId)) may still be running" $_ }
+        try { Read-DrillRoomOutcome $room $agentFamilies } catch { Add-DrillCleanupProblem "the turns of room $($room.Number) could not be read" $_ }
+    }
+    try {
+        $number = 0
+        foreach ($room in @($run.Rooms)) { foreach ($turn in @($room.Turns)) { $number++; $turn.Number = $number } }
+    } catch { Add-DrillCleanupProblem 'numbering the turns' $_ }
+    foreach ($family in $openedWindows) {
+        try { Close-PoeDrillWindow $root $family }
+        catch { $run.WindowsLeftOpen.Add((Get-PoeRoomDrillFile $root $family)); Write-Host "THE DRILL WINDOW $(Get-PoeRoomDrillFile $root $family) COULD NOT BE CLOSED. Delete it now." }
+    }
+    try { if (-not (Wait-DrillSeatsIdle $timing.IdleSeconds)) { $run.Cleanup.Add("a seat still had processes after $($timing.IdleSeconds) seconds") } }
+    catch { Add-DrillCleanupProblem 'waiting for the seats to be idle' $_ }
+    # A capture can be written just after the result reached the host; give it a moment before listing.
+    Start-Sleep -Seconds 5
+    foreach ($seat in $order) {
+        try { Save-DrillCaptures $seat $capturesBefore[$seat.Family] } catch { Add-DrillCleanupProblem "$($seat.Family) captures" $_ }
+        try { $run.ProfilesAfter[$seat.Family] = Get-DrillProfileSnapshot $seat.Profile } catch { Add-DrillCleanupProblem "$($seat.Family) profile listing" $_ }
+    }
+}
+
+function Write-DrillEvidence {
+    $run.EndedUtc = Format-DrillUtc ([DateTime]::UtcNow)
+    $script:exitCode = 2
+    try {
+        $summary = New-DrillSummary $run $script:PoePinnedBuilds
+        $text = @(Format-DrillSummaryText $summary)
+        $utf8 = New-Object Text.UTF8Encoding $false
+        [IO.File]::WriteAllText((Join-Path $evidence 'summary.json'),(ConvertTo-Json -InputObject $summary -Depth 10),$utf8)
+        [IO.File]::WriteAllText((Join-Path $evidence 'summary.txt'),(($text -join "`r`n") + "`r`n"),$utf8)
+        Write-Host ''
+        foreach ($line in $text) { Write-Host $line }
+        $script:exitCode = $summary.ExitCode
+    } catch { Write-Host "The summary could not be written: $(ConvertTo-DrillPrintable $_.Exception.GetBaseException().Message) (line $($_.InvocationInfo.ScriptLineNumber)). The raw captures are in $evidence." }
 }
 
 Write-Host "Evidence folder: $evidence"
@@ -681,43 +732,13 @@ try {
     }
     $finished = $true
 } catch {
-    $run.Error = ConvertTo-DrillPrintable $_.Exception.GetBaseException().Message
+    $run.Error = ConvertTo-DrillPrintable ($_.Exception.GetBaseException().Message + " (line $($_.InvocationInfo.ScriptLineNumber))")
     $run.ErrorStep = $step
+    Write-Host "The drill stopped during '$step': $($run.Error)"
 } finally {
     if (-not $finished -and -not $run.Error) { $run.Error = 'The drill was interrupted (Ctrl+C or a stop request).'; $run.ErrorStep = $step }
     Write-Host 'Cleaning up: rooms, drill windows, captures.'
-    $agentFamilies = @{}
-    foreach ($seat in $order) { $agentFamilies[$seat.AgentId.ToLowerInvariant()] = $seat.Family }
-    foreach ($room in @($run.Rooms)) {
-        try {
-            if ($room.FinalState -cin @('running','waitingApproval','draft')) { Stop-DrillRoom $room }
-        } catch { $run.Cleanup.Add("room $($room.Number) ($($room.RoomId)) may still be running: $($_.Exception.GetBaseException().Message)") }
-        try { Read-DrillRoomOutcome $room $agentFamilies } catch { $run.Cleanup.Add("the turns of room $($room.Number) could not be read: $($_.Exception.GetBaseException().Message)") }
-    }
-    $number = 0
-    foreach ($room in @($run.Rooms)) { foreach ($turn in @($room.Turns)) { $number++; $turn.Number = $number } }
-    foreach ($family in $openedWindows) {
-        try { Close-PoeDrillWindow $root $family }
-        catch { $run.WindowsLeftOpen.Add((Get-PoeRoomDrillFile $root $family)); Write-Host "THE DRILL WINDOW $(Get-PoeRoomDrillFile $root $family) COULD NOT BE CLOSED. Delete it now." }
-    }
-    if (-not (Wait-DrillSeatsIdle $timing.IdleSeconds)) { $run.Cleanup.Add("a seat still had processes after $($timing.IdleSeconds) seconds") }
-    # A capture can be written just after the result reached the host; give it a moment before listing.
-    Start-Sleep -Seconds 5
-    foreach ($seat in $order) {
-        try { Save-DrillCaptures $seat $capturesBefore[$seat.Family] } catch { $run.Cleanup.Add("$($seat.Family) captures: $($_.Exception.GetBaseException().Message)") }
-        try { $run.ProfilesAfter[$seat.Family] = Get-DrillProfileSnapshot $seat.Profile } catch { $run.Cleanup.Add("$($seat.Family) profile listing: $($_.Exception.GetBaseException().Message)") }
-    }
-    $run.EndedUtc = Format-DrillUtc ([DateTime]::UtcNow)
-    $script:exitCode = 2
-    try {
-        $summary = New-DrillSummary $run $script:PoePinnedBuilds
-        $text = @(Format-DrillSummaryText $summary)
-        $utf8 = New-Object Text.UTF8Encoding $false
-        [IO.File]::WriteAllText((Join-Path $evidence 'summary.json'),(ConvertTo-Json -InputObject $summary -Depth 10),$utf8)
-        [IO.File]::WriteAllText((Join-Path $evidence 'summary.txt'),(($text -join "`r`n") + "`r`n"),$utf8)
-        Write-Host ''
-        foreach ($line in $text) { Write-Host $line }
-        $script:exitCode = $summary.ExitCode
-    } catch { Write-Host "The summary could not be written: $($_.Exception.GetBaseException().Message). The raw captures are in $evidence." }
+    try { Invoke-DrillCleanup } catch { Add-DrillCleanupProblem 'cleanup' $_ }
+    Write-DrillEvidence
 }
 exit $script:exitCode
