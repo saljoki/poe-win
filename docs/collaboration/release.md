@@ -21,7 +21,7 @@ While idle, the synthetic pilot examines the paged room inventory once a second.
 
 The full inventory poll suits this small pilot. A larger installation needs a measured active-room query or queue.
 
-A host stopping with a turn in flight records the turn as Cancelled and pauses the room with `hostStopped`. A provider returning Unknown pauses it with `turnUnknown`. Resume explicitly to attempt the same slot with a fresh turn ID. An abandoned claim discovered at startup still uses `recoveredUnknown`.
+A host stopping with a turn in flight records the turn as Cancelled and pauses the room with `hostStopped`. A provider returning Unknown pauses it with `turnUnknown`, also when the host is stopping or a deadline has passed. That turn is recorded as Unknown with the provider's diagnostic, such as `runtime.cleanup_unverified`. Resume explicitly to attempt the same slot with a fresh turn ID. An abandoned claim discovered at startup still uses `recoveredUnknown`.
 
 ## Rollback
 
