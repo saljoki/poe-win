@@ -231,9 +231,9 @@ async Task Interruptions()
         try { await crash.Step(interrupted,signal.Token); throw new Exception("Expected transition write failure"); } catch(IOException) {}
         crash.Advance(TimeSpan.FromHours(2));
         crash.Reopen(recover:true); await crash.Step(interrupted);
-        string expected=hostStops ? RoomReasons.HostStopped : RoomReasons.TurnUnknown;
-        Check((await History(crash,interrupted))[^1] is {State:RoomState.Paused} paused && paused.Reason==expected && crash.Calls.Count==1,
-            "restart after lost pause write preserves "+expected+" beyond the deadline without redispatch");
+        // Amendment 3: an adapter's Unknown pauses with turnUnknown even while the host is stopping.
+        Check((await History(crash,interrupted))[^1] is {State:RoomState.Paused} paused && paused.Reason==RoomReasons.TurnUnknown && crash.Calls.Count==1,
+            "restart after lost pause write preserves turnUnknown beyond the deadline without redispatch, host stopping="+hostStops);
     }
 
     var spoof=NewDriver();var spoofRoom=await Started(spoof);
@@ -420,4 +420,5 @@ async Task Synthesis()
 await CredentialChecks.Run(Check);await Settlement();await PolicyGuards();await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
 await HistoryChecks.Run(Check);
 await LateSettlementChecks.RunPinned(Check);
+await LateSettlementChecks.RunUnknown(Check);
 Console.WriteLine($"{checks} engine assertions passed.");

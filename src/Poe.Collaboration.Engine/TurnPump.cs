@@ -106,7 +106,10 @@ public sealed partial class RoomService
                     }
                     // A stopped old claim may settle after a pause/start. Its stop
                     // was acknowledged already and must not pause the room again.
-                    PendingStop=claimSequence>LatestStart?StopReason(outcome.Status!.Value,outcome.DiagnosticCode):null;
+                    // An Unknown still pauses: this event follows the latest start,
+                    // because a later start clears PendingStop.
+                    PendingStop=outcome.Status==TurnStatus.Unknown || claimSequence>LatestStart
+                        ? StopReason(outcome.Status!.Value,outcome.DiagnosticCode):null;
                     break;
             }
         }
@@ -234,18 +237,24 @@ public sealed partial class RoomService
             try
             {
                 var finished=clock.GetUtcNow();
-                if (turn.InterruptCallbacks!=null)
-                { result=Stopped(TurnStatus.Cancelled,result.Usage); message=null; }
-                else if (cancellation.IsCancellationRequested)
-                { result=Stopped(TurnStatus.Cancelled,result.Usage,HostStoppedDiagnostic); message=null; }
-                else if (finished>=turn.Request.DeadlineUtc || timeout.IsCancellationRequested)
-                { result=Stopped(TurnStatus.TimedOut,result.Usage); message=null; }
+                // The adapter cannot tell whether its client is still running. Never rewrite that.
+                bool unknown=result.Status==TurnStatus.Unknown;
+                if (!unknown)
+                {
+                    if (turn.InterruptCallbacks!=null)
+                    { result=Stopped(TurnStatus.Cancelled,result.Usage); message=null; }
+                    else if (cancellation.IsCancellationRequested)
+                    { result=Stopped(TurnStatus.Cancelled,result.Usage,HostStoppedDiagnostic); message=null; }
+                    else if (finished>=turn.Request.DeadlineUtc || timeout.IsCancellationRequested)
+                    { result=Stopped(TurnStatus.TimedOut,result.Usage); message=null; }
+                }
                 pendingCompletion=new(roomId,turn.Request.TurnId,result,message);
                 var room=await PersistCompletion(pendingCompletion);
-                if (room.State==RoomState.Running && turn.InterruptCallbacks==null)
+                // An Unknown pauses a Running room even after the operator paused and started again.
+                if (room.State==RoomState.Running && (turn.InterruptCallbacks==null || unknown))
                 {
                     string? reason=StopReason(result.Status,result.DiagnosticCode);
-                    if (finished>=turn.RoomDeadline && reason!=RoomReasons.HostStopped) reason=RoomReasons.RoomDeadline;
+                    if (finished>=turn.RoomDeadline && reason is not (RoomReasons.HostStopped or RoomReasons.TurnUnknown)) reason=RoomReasons.RoomDeadline;
                     else if (reason==null && turn.FinalSlot)
                         reason=turn.Request.Purpose==TurnPurpose.Synthesis?RoomReasons.SynthesisRecorded:RoomReasons.TurnPlanFinished;
                     if (reason!=null) await SystemChange(room,reason,CancellationToken.None);
