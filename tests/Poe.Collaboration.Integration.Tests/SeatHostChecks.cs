@@ -40,10 +40,12 @@ internal static class SeatHostChecks
     static RoomsPilot.Options Config(params RoomsPilot.SeatOptions[] seats) =>
         new(true, 8741, new string('1', 64), new string('2', 64), seats);
 
+    static readonly string[] Ordinary = ["S-1-5-21-1111-2222-3333-513", "S-1-1-0", "S-1-5-32-545", "S-1-5-4", "S-1-5-11"];
+
     static IReadOnlyList<SeatActivation> Plan(RoomsPilot.Options options, Func<RoomsPilot.SeatOptions, SeatEnrollment>? record = null,
-        string? image = null, string host = HostSid) =>
+        string? image = null, string host = HostSid, Func<IEnumerable<string>>? groups = null) =>
         RoomsPilot.PlanSeats(options, host, image ?? Image, Install,
-            directory => (record ?? Record)(options.Seats!.Single(s => directory == Install + @"\rooms-seat-" + s.Family)), TimeProvider.System);
+            directory => (record ?? Record)(options.Seats!.Single(s => directory == Install + @"\rooms-seat-" + s.Family)), TimeProvider.System, groups ?? (() => Ordinary));
 
     internal static async Task Run(X509Certificate2 server, X509Certificate2 peer)
     {
@@ -98,8 +100,9 @@ internal static class SeatHostChecks
             {
                 File.WriteAllText(path, text);
                 var options = RoomsPilot.ReadOptions(new FileInfo(path));
-                Check(RoomsPilot.PlanSeats(options, HostSid, null, Install, _ => throw new InvalidOperationException("record read"), TimeProvider.System).Count == 0,
-                    "Seats " + name + " plans no seat and reads no enrolment record");
+                Check(RoomsPilot.PlanSeats(options, HostSid, null, Install, _ => throw new InvalidOperationException("record read"), TimeProvider.System,
+                    () => throw new InvalidOperationException("token read")).Count == 0,
+                    "Seats " + name + " plans no seat and reads no enrolment record or token");
             }
         }
         finally { Directory.Delete(dir, true); }
@@ -109,6 +112,15 @@ internal static class SeatHostChecks
     {
         var claude = Entry("claude");
         var codex = Entry("codex");
+        // Revision 3, decision 26: the host's own token, enabled or deny-only, through an injected probe.
+        Check(Plan(Config(claude), groups: () => Ordinary).Count == 1, "decision 26: a host token of ordinary groups plans the seat");
+        Refuses(() => Plan(Config(claude), groups: () => [.. Ordinary, "S-1-5-32-544"]), "decision 26: a host token that carries Administrators is refused",
+            "carries the Administrators group");
+        Refuses(() => Plan(Config(codex), groups: () => ["s-1-5-32-544"]), "decision 26: Administrators is recognised in any case", "carries the Administrators group");
+        Refuses(() => Plan(Config(claude), groups: () => throw new UnauthorizedAccessException("denied")), "decision 26: a token that cannot be read is refused",
+            "could not read the groups of its own token");
+        Refuses(() => Plan(Config(claude), record: _ => throw new InvalidOperationException("record read"), groups: () => ["S-1-5-32-544"]),
+            "decision 26: the token is checked before any enrolment record is read", "carries the Administrators group");
         Check(Plan(Config(claude)).Single().Seat.Family == NativeFamily.Claude, "one Claude seat is planned");
         Check(Plan(Config(codex)).Single().AcceptedRisks.SequenceEqual([SeatRisks.CodexApplyPatchReads]), "one Codex seat with its accepted risk is planned");
         var both = Plan(Config(claude, codex));
