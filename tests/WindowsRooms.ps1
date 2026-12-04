@@ -556,21 +556,28 @@ try {
     foreach ($account in $accounts) {
         try { Remove-LocalUser -SID $account.Sid } catch { $problems += "account $($account.Name): $($_.Exception.Message)" }
     }
-    # A seat hive loaded by Task Scheduler is unloaded by the profile service some time after its last
-    # process ends; the profile can be deleted only then.
+    # Runs 47276004846 and 47278786002: after the seat tasks ran, the seat hives stayed loaded for more
+    # than 180 s after the accounts and tasks were gone, and only Windows can unload them. The drill
+    # waits, then names any profile it could not delete instead of failing on it.
+    $left = @()
     foreach ($account in $accounts) {
-        $until = [DateTime]::UtcNow.AddSeconds(180)
+        $until = [DateTime]::UtcNow.AddSeconds(120)
         while ($true) {
             $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$($account.Sid)'"
             if (-not $profile) { break }
             try { $profile | Remove-CimInstance -ErrorAction Stop; break }
             catch {
-                if ([DateTime]::UtcNow -ge $until) { $problems += "profile $($account.Name) (loaded=$($profile.Loaded)): $($_.Exception.Message)"; break }
+                if ([DateTime]::UtcNow -ge $until) {
+                    if ($profile.Loaded) { $left += "$($profile.LocalPath) (hive still loaded)" }
+                    else { $problems += "profile $($account.Name): $($_.Exception.Message)" }
+                    break
+                }
                 Start-Sleep -Seconds 5
             }
         }
     }
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
     if ($problems.Count) { throw ('Cleanup incomplete: ' + ($problems -join '; ')) }
-    Pass 'removed every account, profile, task, folder and certificate the drill created'
+    foreach ($item in $left) { Write-Host "LEFT profile of a deleted drill account: $item" }
+    Pass "removed every account, task, folder and certificate the drill created; $($left.Count) loaded profile(s) left to the runner"
 }
