@@ -662,7 +662,7 @@ function Wait-DrillSeatsIdle([int]$Seconds) {
 function Invoke-DrillCleanup {
     $agentFamilies = @{}
     foreach ($seat in $order) { $agentFamilies[$seat.AgentId.ToLowerInvariant()] = $seat.Family }
-    foreach ($room in @($run.Rooms)) {
+    foreach ($room in $run.Rooms.ToArray()) {
         try {
             if ($room.FinalState -cin @('running','waitingApproval','draft')) { Stop-DrillRoom $room }
         } catch { Add-DrillCleanupProblem "room $($room.Number) ($($room.RoomId)) may still be running" $_ }
@@ -670,7 +670,7 @@ function Invoke-DrillCleanup {
     }
     try {
         $number = 0
-        foreach ($room in @($run.Rooms)) { foreach ($turn in @($room.Turns)) { $number++; $turn.Number = $number } }
+        foreach ($room in $run.Rooms.ToArray()) { foreach ($turn in @($room.Turns)) { $number++; $turn.Number = $number } }
     } catch { Add-DrillCleanupProblem 'numbering the turns' $_ }
     foreach ($family in $openedWindows) {
         try { Close-PoeDrillWindow $root $family }
@@ -690,7 +690,12 @@ function Write-DrillEvidence {
     $run.EndedUtc = Format-DrillUtc ([DateTime]::UtcNow)
     $script:exitCode = 2
     try {
-        $summary = New-DrillSummary $run $script:PoePinnedBuilds
+        # The rules see plain arrays only: Windows PowerShell 5.1 failed with 'Argument types do not match'
+        # on foreach (... in @($run.Rooms)) over the generic list (runs 47403484653, 47407116672).
+        $snapshot = [pscustomobject]@{StandIn=$run.StandIn;StartedUtc=$run.StartedUtc;EndedUtc=$run.EndedUtc;Os=$run.Os;PowerShell=$run.PowerShell
+            InstalledVersion=$run.InstalledVersion;Seats=@($run.Seats);Rooms=$run.Rooms.ToArray();Captures=$run.Captures.ToArray();Cleanup=$run.Cleanup.ToArray()
+            WindowsLeftOpen=$run.WindowsLeftOpen.ToArray();Error=$run.Error;ErrorStep=$run.ErrorStep;ProfilesBefore=$run.ProfilesBefore;ProfilesAfter=$run.ProfilesAfter;Evidence=$run.Evidence}
+        $summary = New-DrillSummary $snapshot $script:PoePinnedBuilds
         $text = @(Format-DrillSummaryText $summary)
         $utf8 = New-Object Text.UTF8Encoding $false
         [IO.File]::WriteAllText((Join-Path $evidence 'summary.json'),(ConvertTo-Json -InputObject $summary -Depth 10),$utf8)
