@@ -38,6 +38,20 @@ internal static class TranscriptChecks
                 "decision 23: unknown top-level type " + name + " is skipped");
         check(Claude(Lines(ClaudeInit, """{"type":"system","subtype":"api_retry","attempt":1}""", Text, Result)).Status == TurnStatus.Success,
             "decision 23: a documented api_retry event after init is skipped");
+        const string Thinking = """{"type":"system","subtype":"thinking_tokens","estimated_tokens":12,"estimated_tokens_delta":12,"uuid":"u","session_id":"s"}""";
+        check(Claude(Lines(Thinking, ClaudeInit, Thinking, Text, Thinking, Thinking, Text, Thinking, Result)) is { Status: TurnStatus.Success, Answer: "answer" },
+            "decision 23: thinking_tokens events before init, before and between assistant events with a thinking block are skipped");
+        foreach (var notice in new[] { """{"type":"system","subtype":"api_retry","attempt":1}""", Thinking, """{"type":"system","subtype":"status","status":"compacting"}""",
+            """{"type":"system","subtype":"informational","content":"note","level":"info"}""" })
+        {
+            check(Claude(Lines(notice, ClaudeInit, Text, Result)).Status == TurnStatus.Success, "decision 23: " + notice[..notice.IndexOf(',', 25)] + " before init is skipped");
+            check(Claude(Lines(ClaudeInit, Text, notice, Text, Result)).Status == TurnStatus.Success, "decision 23: " + notice[..notice.IndexOf(',', 25)] + " between assistant events is skipped");
+        }
+        check(NativeTranscript.ClaudeSkippedSystem.SequenceEqual(["api_retry", "thinking_tokens", "status", "informational"]),
+            "decision 23: exactly api_retry, thinking_tokens, status and informational are the skipped system subtypes");
+        var thinkingCensus = NativeCensus.Of(NativeFamily.Claude, Lines(Thinking, ClaudeInit, Thinking, Text, Result));
+        check(thinkingCensus.Events.GetValueOrDefault("system/thinking_tokens") == 2 && thinkingCensus.ToolCalls == 0,
+            "census: skipped system subtypes are counted under system/<subtype>");
 
         // Decision 22: a tool call refuses the turn, wherever it is and whatever else the transcript holds.
         foreach (var block in new[] { "tool_use", "server_tool_use", "mcp_tool_use", "web_search_tool_result", "tool_result" })
@@ -59,9 +73,13 @@ internal static class TranscriptChecks
             foreach (var type in NativeCensus.CodexToolItems)
                 check(Is(Codex(head + "{\"type\":\"item." + phase + "\",\"item\":{\"id\":\"i\",\"type\":\"" + type + "\"}}\n" + message + end), NativeTranscript.ToolCall),
                     $"decision 22: Codex item.{phase} {type} => provider.tool_call");
-            foreach (var type in new[] { "error", "unknown_item" })
-                check(Is(Codex(head + "{\"type\":\"item." + phase + "\",\"item\":{\"id\":\"i\",\"type\":\"" + type + "\"}}\n" + message + end), NativeTranscript.Failure),
-                    $"decision 22: Codex item.{phase} {type} keeps provider.failure");
+            check(Is(Codex(head + "{\"type\":\"item." + phase + "\",\"item\":{\"id\":\"i\",\"type\":\"unknown_item\"}}\n" + message + end), NativeTranscript.Failure),
+                $"decision 22: Codex item.{phase} unknown_item keeps provider.failure");
+            string warning = "{\"type\":\"item." + phase + "\",\"item\":{\"id\":\"w\",\"type\":\"error\",\"message\":\"config warning\"}}\n";
+            check(Codex(head + warning + message + end) is { Status: TurnStatus.Success, Answer: "final" },
+                $"decision 22: a Codex item.{phase} of type error (a client warning) between turn.started and the answer is skipped");
+            check(Codex(head.Replace("{\"type\":\"turn.started\"}\n", warning + "{\"type\":\"turn.started\"}\n") + message + end) is { Status: TurnStatus.Success, Answer: "final" },
+                $"decision 22: a Codex item.{phase} of type error before turn.started is skipped");
         }
         check(NativeCensus.CodexToolItems.SequenceEqual(["command_execution", "file_change", "mcp_tool_call", "collab_tool_call", "web_search", "todo_list"]),
             "decision 22: the Codex tool item types are those of exec_events.rs at rust-v0.173.0");
@@ -91,7 +109,15 @@ internal static class TranscriptChecks
             ("an assistant event without a message", Lines(ClaudeInit, """{"type":"assistant","parent_tool_use_id":null}""", Result)),
             ("an assistant event after the result", Lines(ClaudeInit, Result, Text)),
             ("a system event of another subtype", Lines(ClaudeInit, """{"type":"system","subtype":"hook_started"}""", Text, Result)),
-            ("an api_retry event before init", Lines("""{"type":"system","subtype":"api_retry"}""", ClaudeInit, Text, Result)),
+            ("an api_retry event after the result", Lines(ClaudeInit, Text, Result, """{"type":"system","subtype":"api_retry","attempt":1}""")),
+            ("a thinking_tokens event after the result", Lines(ClaudeInit, Text, Result, """{"type":"system","subtype":"thinking_tokens","estimated_tokens":1,"estimated_tokens_delta":1}""")),
+            ("a status event after the result", Lines(ClaudeInit, Text, Result, """{"type":"system","subtype":"status","status":null}""")),
+            ("an informational event after the result", Lines(ClaudeInit, Text, Result, """{"type":"system","subtype":"informational","content":"x","level":"info"}""")),
+            ("a system event without a subtype", Lines(ClaudeInit, """{"type":"system"}""", Text, Result)),
+            ("a result without is_error", Lines(ClaudeInit, Text, Result.Replace("\"is_error\":false,", ""))),
+            ("a result whose is_error is not a boolean", Lines(ClaudeInit, Text, Result.Replace("\"is_error\":false", "\"is_error\":\"false\""))),
+            ("a successful result without result", Lines(ClaudeInit, Text, Result.Replace("\"result\":\"answer\",", ""))),
+            ("a successful result whose result is not a string", Lines(ClaudeInit, Text, Result.Replace("\"result\":\"answer\"", "\"result\":1"))),
             ("a user event", Lines(ClaudeInit, """{"type":"user","message":{"content":[{"type":"text","text":"x"}]}}""", Text, Result)),
             ("an event without a type", Lines(ClaudeInit, """{"kind":"x"}""", Text, Result)),
             ("a result before init", Lines(Result, ClaudeInit)),
@@ -105,6 +131,91 @@ internal static class TranscriptChecks
             ("a malformed line", Lines(ClaudeInit, "{", Result)) })
             check(Is(Claude(text, name.StartsWith("a failing", StringComparison.Ordinal) ? 1 : 0), NativeTranscript.Failure),
                 "decision 27: " + name + " stays Failed / provider.failure");
+
+        foreach (var family in Enum.GetValues<NativeFamily>())
+            check(Is(NativeTranscript.Read(family, "{\"type\":\"fixture.error\",\"code\":\"other\"}", 2), NativeTranscript.Failure),
+                $"decision 27: {family} non-zero exit with a fixture.error of unknown code => Failed / provider.failure");
+        check(Is(Codex(head + "{\"type\":\"error\",\"message\":\"stream error\"}\n" + message + end), NativeTranscript.Failure),
+            "decision 22: a top-level Codex error event still fails the turn");
+        check(Is(Codex(head + message + "{\"type\":\"turn.failed\",\"error\":{\"message\":\"x\"}}"), NativeTranscript.Failure),
+            "decision 22: a Codex turn.failed still fails the turn");
+        check(Is(Codex(head + "{\"type\":\"item.completed\",\"item\":{\"id\":\"w\",\"type\":\"error\",\"message\":\"only a warning\"}}\n" + end), NativeTranscript.Failure),
+            "decision 22: a Codex error item is never the answer: a turn with only a warning has none");
+        check(Codex(head + message + "{\"type\":\"item.completed\",\"item\":{\"id\":\"w\",\"type\":\"error\",\"message\":\"late\"}}\n" + end) is { Answer: "final" },
+            "decision 22: a Codex error item after the answer does not replace it");
+        check(Is(Codex("{\"type\":\"item.completed\",\"item\":{\"id\":\"w\",\"type\":\"error\",\"message\":\"x\"}}\n" + head + message + end), NativeTranscript.Failure),
+            "decision 22: a Codex error item before thread.started still fails the turn");
+        check(Is(Codex(head.Replace("{\"type\":\"turn.started\"}\n", "{\"type\":\"item.completed\",\"item\":{\"id\":\"r\",\"type\":\"reasoning\"}}\n{\"type\":\"turn.started\"}\n") + message + end), NativeTranscript.Failure),
+            "decision 22: a Codex item other than a warning before turn.started fails the turn");
+        var codexWarnings = NativeCensus.Of(NativeFamily.Codex, head + "{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"message\":\"x\"}}\n" + message + end);
+        check(codexWarnings.Items.GetValueOrDefault("error") == 1 && codexWarnings.ToolCalls == 0, "census: Codex error items are counted and are not tool calls");
+
+        // Decision 22: the census finds a tool call where the reader cannot parse the line, and it decides.
+        foreach (var type in NativeCensus.ClaudeToolEvents)
+        {
+            string row = "{\"type\":\"" + type + "\",\"tool_use_id\":\"t\",\"tool_name\":\"Bash\",\"parent_tool_use_id\":null}";
+            check(Is(Claude(Lines(ClaudeInit, row, Text, Result)), NativeTranscript.ToolCall) && NativeCensus.Of(NativeFamily.Claude, row).ToolCalls == 1,
+                $"decision 22: a Claude top-level {type} event is a tool call");
+        }
+        check(NativeCensus.ClaudeToolEvents.SequenceEqual(["tool_progress", "tool_use_summary"]), "decision 22: tool_progress and tool_use_summary are the Claude tool events");
+        string Nest(string inner, int depth) => string.Concat(Enumerable.Repeat("{\"a\":", depth)) + inner + new string('}', depth);
+        string deepTool = "{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"input\":" + Nest("1", 20) + "}]}}";
+        string deepText = deepTool.Replace("\"tool_use\"", "\"text\"");
+        check(Is(Claude(Lines(ClaudeInit, deepText, Result)), NativeTranscript.Failure),
+            "decision 22: control: a text block nested past the reader's depth is a reader failure");
+        check(Is(Claude(Lines(ClaudeInit, deepTool, Result)), NativeTranscript.ToolCall) && NativeCensus.Of(NativeFamily.Claude, deepTool).ToolCalls == 1,
+            "decision 22: a Claude tool call in a line nested past the reader's depth is provider.tool_call");
+        string deepCodex = "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"x\":" + Nest("1", 20) + "}}\n";
+        check(Is(Codex(head + deepCodex + message + end), NativeTranscript.ToolCall), "decision 22: a Codex tool item nested past the reader's depth is provider.tool_call");
+        foreach (var (name, row) in new[] {
+            ("a repeated message member", "{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\"}]},\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}"),
+            ("a repeated content member", "{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\"}],\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}"),
+            ("a repeated block type", "{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_use\",\"type\":\"text\",\"text\":\"x\"}]}}"),
+            ("a repeated parent_tool_use_id", "{\"type\":\"assistant\",\"parent_tool_use_id\":\"toolu_1\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}"),
+            ("a repeated event type", "{\"type\":\"tool_progress\",\"type\":\"rate_limit_event\"}") })
+            check(Is(Claude(Lines(ClaudeInit, row, Text, Result)), NativeTranscript.ToolCall) && NativeCensus.Of(NativeFamily.Claude, row).ToolCalls > 0,
+                "decision 22: a Claude tool call hidden behind " + name + " is provider.tool_call");
+        check(Is(Codex(head + "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"},\"item\":{\"type\":\"reasoning\"}}\n" + message + end), NativeTranscript.ToolCall) &&
+            Is(Codex(head + "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"type\":\"reasoning\"}}\n" + message + end), NativeTranscript.ToolCall),
+            "decision 22: a Codex tool item hidden behind a repeated item or item type is provider.tool_call");
+        string overTool = Lines(ClaudeInit, claudeTool, Text, Result) + "\n" + new string(' ', NativeTranscript.MaxOutputBytes);
+        check(Is(Claude(overTool), NativeTranscript.ToolCall), "decision 22: a Claude tool call in output over the limit is provider.tool_call (Read)");
+        var overKept = new NativeOutput();
+        var overResult = await NativeTranscript.CaptureAsync(NativeFamily.Claude, new MemoryStream(Encoding.UTF8.GetBytes(overTool)), new MemoryStream([]), Task.FromResult(0), default, overKept);
+        check(Is(overResult, NativeTranscript.ToolCall) && overKept.StdoutOverLimit && overKept.Census!.ToolCalls == 1 && overKept.Result == overResult,
+            "decision 22: a tool call in output over the limit is provider.tool_call and the kept census counts it (CaptureAsync)");
+        string codexOver = head + "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}\n" + message + end + "\n" + new string(' ', NativeTranscript.MaxOutputBytes);
+        check(Is(Codex(codexOver), NativeTranscript.ToolCall), "decision 22: a Codex tool item in output over the limit is provider.tool_call");
+        check(Is(Claude(Lines(ClaudeInit, Text, Result) + "\n" + new string(' ', NativeTranscript.MaxOutputBytes)), NativeTranscript.Failure),
+            "decision 22: control: output over the limit without a tool call stays provider.failure");
+        var badKept = new NativeOutput();
+        byte[] badBytes = [.. Encoding.UTF8.GetBytes(Lines(ClaudeInit, claudeTool) + "\n"), 0xff, 0xfe, (byte)'\n', .. Encoding.UTF8.GetBytes(Result)];
+        var bad = await NativeTranscript.CaptureAsync(NativeFamily.Claude, new MemoryStream(badBytes), new MemoryStream([]), Task.FromResult(0), default, badKept);
+        check(Is(bad, NativeTranscript.ToolCall) && badKept.Census!.ToolCalls == 1, "decision 22: a tool call in output that is not valid UTF-8 is provider.tool_call");
+        var straddle = new NativeOutput();
+        byte[] longer = new byte[NativeTranscript.MaxOutputBytes + 10];
+        Random.Shared.NextBytes(longer);
+        await NativeTranscript.CaptureAsync(NativeFamily.Codex, new OddReads(longer, 1000), new MemoryStream([]), Task.FromResult(0), default, straddle);
+        check(straddle.Stdout.SequenceEqual(longer[..NativeTranscript.MaxOutputBytes]) && straddle.StdoutLength == longer.Length,
+            "decision 22: over the limit exactly the first 128 KiB are kept for the census, also from reads that do not align");
+        // No transcript in which the census finds a tool call returns Success.
+        foreach (var text in new[] { Lines(ClaudeInit, claudeTool, Text, Result), Lines(ClaudeInit, Text, Result, claudeTool), Lines(claudeTool, ClaudeInit, Text, Result) })
+            check(NativeCensus.Of(NativeFamily.Claude, text).ToolCalls > 0 && Claude(text).Status != TurnStatus.Success, "decision 22: a transcript whose census finds a tool call never succeeds");
+
+        // The initial event: arrays of at most 256 entries, and the census takes the first init.
+        string Tools(int n) => "[" + string.Join(",", Enumerable.Repeat("\"EndConversation\"", n)) + "]";
+        check(Claude(Lines(Init("tools", Tools(256)), Text, Result)).Status == TurnStatus.Success &&
+            NativeCensus.Of(NativeFamily.Claude, Init("tools", Tools(256))).Init!.Tools!.Value.Length == 256,
+            "decision 23: an init with 256 tools is read");
+        check(Is(Claude(Lines(Init("tools", Tools(257)), Text, Result)), NativeTranscript.ClientUnverified) &&
+            NativeCensus.Of(NativeFamily.Claude, Init("tools", Tools(257))).Init!.Tools == null,
+            "decision 23: an init with 257 tools is not read (the 256-entry cap)");
+        string Servers(int n) => "[" + string.Join(",", Enumerable.Repeat("{\"name\":\"s\",\"status\":\"failed\"}", n)) + "]";
+        check(NativeCensus.Of(NativeFamily.Claude, Init("mcp_servers", Servers(256))).Init!.McpServers!.Value.Length == 256 &&
+            NativeCensus.Of(NativeFamily.Claude, Init("mcp_servers", Servers(257))).Init!.McpServers == null,
+            "census: the MCP server list of the initial event is read up to 256 entries");
+        check(NativeCensus.Of(NativeFamily.Claude, Lines(Init("claude_code_version", "\"2.1.999\""), ClaudeInit, Text, Result)).Init!.Version == "2.1.999",
+            "census: the first init event is the one recorded");
 
         // The census: a pure function the reader and the drill capture both use.
         var census = NativeCensus.Of(NativeFamily.Claude, Lines(ClaudeInit.Replace("\"tools\":[]", "\"tools\":[\"EndConversation\"]").Replace("\"mcp_servers\":[]",
@@ -162,10 +273,17 @@ internal static class TranscriptChecks
         var over = await NativeTranscript.CaptureAsync(NativeFamily.Codex, new MemoryStream(new byte[NativeTranscript.MaxOutputBytes + 10]), new MemoryStream([]),
             Task.FromResult(0), default, big);
         check(over.Status == TurnStatus.Failed && big.StdoutOverLimit && big.StdoutLength == NativeTranscript.MaxOutputBytes + 10 &&
-            big.Stdout.Length <= NativeTranscript.MaxOutputBytes && big.StderrLength == 0,
+            big.Stdout.Length == NativeTranscript.MaxOutputBytes && big.StderrLength == 0,
             "decision 25: stdout over the bound is kept only up to the bound and marked");
         var invalid = new NativeOutput();
         await NativeTranscript.CaptureAsync(NativeFamily.Codex, new MemoryStream([0xff, 0xfe, 0x00]), new MemoryStream([]), Task.FromResult(0), default, invalid);
         check(invalid.Stdout.SequenceEqual(new byte[] { 0xff, 0xfe, 0x00 }), "decision 25: stdout that is not UTF-8 is kept as its bytes");
     }
+}
+
+// A stream that returns reads of an odd size, so a bound falls inside a read.
+internal sealed class OddReads(byte[] bytes, int size) : MemoryStream(bytes)
+{
+    public override ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken cancel = default) =>
+        base.ReadAsync(destination[..Math.Min(size, destination.Length)], cancel);
 }

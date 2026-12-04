@@ -42,13 +42,17 @@ public static class NativeTranscript
         var diagnostics=kept==null ? stderr.CopyToAsync(Stream.Null,4096,cancellation) : ReadHeadAsync(stderr,kept,cancellation);
         await Task.WhenAll(output,diagnostics,exit);
         cancellation.ThrowIfCancellationRequested();
-        string text=await output ?? "";
-        var result=Read(family,text,await exit);
-        if (kept!=null) { kept.Result=result; kept.Census=NativeCensus.Of(family,text); }
+        var (bytes,text)=await output;
+        // Decision 22: the census reads the kept bytes, the first 128 KiB when the output ran over the
+        // limit or was not valid UTF-8, so a tool call it can find decides the result.
+        var census=NativeCensus.Of(family,bytes);
+        var result=Decide(family,census,text,await exit);
+        if (kept!=null) { kept.Result=result; kept.Census=census; }
         return result;
     }
 
-    static async Task<string?> ReadBoundedAsync(Stream stream,CancellationToken cancellation,NativeOutput? kept)
+    // The first MaxOutputBytes bytes, and the text when the whole output fits and is valid UTF-8.
+    static async Task<(byte[] Kept,string? Text)> ReadBoundedAsync(Stream stream,CancellationToken cancellation,NativeOutput? kept)
     {
         byte[] buffer=new byte[4096];
         using var bytes=new MemoryStream();
@@ -58,13 +62,15 @@ public static class NativeTranscript
         while ((count=await stream.ReadAsync(buffer,cancellation))!=0)
         {
             total+=count;
-            if (bytes.Length+count>MaxOutputBytes) overflow=true;
-            if (!overflow) bytes.Write(buffer,0,count);
+            int room=MaxOutputBytes-(int)bytes.Length;
+            if (count>room) overflow=true;
+            if (room>0) bytes.Write(buffer,0,Math.Min(room,count));
         }
-        if (kept!=null) { kept.Stdout=bytes.ToArray(); kept.StdoutLength=total; kept.StdoutOverLimit=overflow; }
-        if (overflow) return null;
-        try { return new UTF8Encoding(false,true).GetString(bytes.GetBuffer(),0,(int)bytes.Length); }
-        catch (DecoderFallbackException) { return null; }
+        byte[] keptBytes=bytes.ToArray();
+        if (kept!=null) { kept.Stdout=keptBytes; kept.StdoutLength=total; kept.StdoutOverLimit=overflow; }
+        if (overflow) return (keptBytes,null);
+        try { return (keptBytes,new UTF8Encoding(false,true).GetString(keptBytes)); }
+        catch (DecoderFallbackException) { return (keptBytes,null); }
     }
 
     static async Task ReadHeadAsync(Stream stream,NativeOutput kept,CancellationToken cancellation)
@@ -85,12 +91,21 @@ public static class NativeTranscript
 
     public static TurnResult Read(NativeFamily family, string stdout, int exitCode)
     {
+        bool within = Encoding.UTF8.GetByteCount(stdout) <= MaxOutputBytes;
+        var census = within ? NativeCensus.Of(family, stdout) : NativeCensus.Of(family, Encoding.UTF8.GetBytes(stdout)[..MaxOutputBytes]);
+        return Decide(family, census, within ? stdout : null, exitCode);
+    }
+
+    // Decision 22: a tool call the census can find refuses the turn before every other outcome, whatever
+    // else the transcript holds, whatever the exit code, and whether or not the reader can parse it.
+    // text is null when the output ran over the limit or was not valid UTF-8.
+    internal static TurnResult Decide(NativeFamily family, NativeCensus census, string? text, int exitCode)
+    {
+        if (census.ToolCalls > 0) return Failed(ToolCall);
+        if (text == null) return Failed();
         try
         {
-            if (Encoding.UTF8.GetByteCount(stdout) > MaxOutputBytes) return Failed();
-            // Decision 22: a tool call anywhere in the client's transcript refuses the turn, whatever else it holds.
-            if (NativeCensus.Of(family,stdout).ToolCalls>0) return Failed(ToolCall);
-            using var lines = new StringReader(stdout);
+            using var lines = new StringReader(text);
             string? first = lines.ReadLine();
             if (first == null) return Failed();
             // Only synthetic, structured diagnostic codes are recognized for now.
@@ -100,8 +115,8 @@ public static class NativeTranscript
                 using var error = JsonDocument.Parse(first, Options);
                 var row = error.RootElement;
                 if (lines.ReadLine() != null || row.GetProperty("type").GetString() != "fixture.error") return Failed();
-                return NativeAdapter.Stop(row.GetProperty("code").GetString() switch {
-                    "login_required" => TurnStatus.AuthRequired, "quota_exhausted" => TurnStatus.UsageLimited, _ => TurnStatus.Failed });
+                return row.GetProperty("code").GetString() switch {
+                    "login_required" => NativeAdapter.Stop(TurnStatus.AuthRequired), "quota_exhausted" => NativeAdapter.Stop(TurnStatus.UsageLimited), _ => Failed() };
             }
             string? answer = null;
             TokenUsage? usage = null;
@@ -114,9 +129,8 @@ public static class NativeTranscript
             else if (family == NativeFamily.Codex)
             {
                 using var start = JsonDocument.Parse(first, Options);
-                using var turn = JsonDocument.Parse(lines.ReadLine() ?? "", Options);
-                if (Type(start.RootElement) != "thread.started" || Type(turn.RootElement) != "turn.started") return Failed();
-                bool complete = false;
+                if (Type(start.RootElement) != "thread.started") return Failed();
+                bool started = false, complete = false;
                 while (lines.ReadLine() is string line)
                 {
                     using var doc = JsonDocument.Parse(line, Options);
@@ -126,12 +140,21 @@ public static class NativeTranscript
                     {
                         case "item.started": case "item.updated": case "item.completed":
                             var item = row.GetProperty("item");
+                            // The client's warnings (config, deprecation, reroute, lag), which the pinned source can
+                            // emit before turn.started: skipped, counted by the census, never the answer.
+                            if (Type(item) == "error") break;
+                            if (!started) return Failed();
                             if (Type(item) == "reasoning") break;
                             // The tool item types are refused above with provider.tool_call.
                             if (Type(item) != "agent_message") return Failed();
                             if (Type(row) == "item.completed") answer = item.GetProperty("text").GetString();
                             break;
+                        case "turn.started":
+                            if (started) return Failed();
+                            started = true;
+                            break;
                         case "turn.completed":
+                            if (!started) return Failed();
                             usage = Usage(row, family);
                             complete = true;
                             break;
@@ -151,7 +174,8 @@ public static class NativeTranscript
 
     // Decision 23: the streamed JSON output of print mode. In order: one system/init event that is checked,
     // assistant events with text or thinking only, then exactly one successful result. Unknown top-level
-    // types are skipped (the census counts them); a known type in an unexpected place or shape refuses.
+    // types, and system events of the four subtypes in ClaudeSkippedSystem before the result, are skipped
+    // (the census counts them); a known type in an unexpected place or shape refuses.
     static (TurnResult? Failure, string? Answer, TokenUsage? Usage) ReadClaude(string first, StringReader lines)
     {
         bool init = false, done = false;
@@ -170,8 +194,9 @@ public static class NativeTranscript
                     if (init || done || !Verified(ClaudeInit.From(row))) return (Failed(ClientUnverified), null, null);
                     init = true;
                     break;
-                // Documented retry notice of print mode; it carries no content.
-                case "system" when subtype == "api_retry" && init && !done:
+                // Notices the pinned client emits in an ordinary turn, wherever they come before the result,
+                // init included: they carry no action. The census counts them.
+                case "system" when subtype is { } notice && ClaudeSkippedSystem.Contains(notice) && !done:
                     break;
                 case "assistant":
                     if (!init || done || !row.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object ||
@@ -183,9 +208,13 @@ public static class NativeTranscript
                 case "result":
                     if (!init || done) return (Failed(ClientUnverified), null, null);
                     done = true;
-                    // Decision 27: a result the client marks as an error stays Failed.
-                    if (subtype != "success" || row.GetProperty("is_error").GetBoolean()) return (Failed(), null, null);
-                    answer = row.GetProperty("result").GetString();
+                    // A documented field that is missing is decision 23's refusal; a result the client marks as
+                    // an error stays Failed (decision 27).
+                    if (!row.TryGetProperty("is_error", out var isError) || isError.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        return (Failed(ClientUnverified), null, null);
+                    if (subtype != "success" || isError.GetBoolean()) return (Failed(), null, null);
+                    if (!row.TryGetProperty("result", out var text) || text.ValueKind != JsonValueKind.String) return (Failed(ClientUnverified), null, null);
+                    answer = text.GetString();
                     usage = Usage(row, NativeFamily.Claude);
                     break;
                 case "system": case "user":
@@ -197,6 +226,9 @@ public static class NativeTranscript
         if (!init) return (Failed(ClientUnverified), null, null);
         return done ? (null, answer, usage) : (Failed(), null, null);
     }
+
+    // Decision 23 as amended: system subtypes skipped and counted wherever they come before the result.
+    internal static readonly System.Collections.Immutable.ImmutableArray<string> ClaudeSkippedSystem = ["api_retry", "thinking_tokens", "status", "informational"];
 
     // The pinned version, no MCP server, the key source of a subscription login with no API key, and
     // no registered tool but those providers.md accepts under decision 6.
