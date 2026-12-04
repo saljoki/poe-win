@@ -81,7 +81,8 @@ namespace PoeLiveDrill
             };
             request.Headers["Origin"] = origin;
             request.Headers["X-Poe-Operator"] = "1";
-            if (body != null)
+            // PowerShell passes $null to a string parameter as "", so an empty body means none.
+            if (!string.IsNullOrEmpty(body))
             {
                 byte[] bytes = new UTF8Encoding(false).GetBytes(body);
                 request.ContentType = "application/json";
