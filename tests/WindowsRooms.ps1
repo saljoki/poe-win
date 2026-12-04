@@ -1,6 +1,8 @@
 #Requires -RunAsAdministrator
 # Revision 2, PR 3b-1: a Rooms host running as an ordinary account with two enrolled stand-in seats,
 # through the installed payload and the HTTPS API. Disposable GitHub-hosted windows-2025 runner only.
+# Revision 3, PR 3b-2 Part A adds tool-call turns, drill windows and captures, and the installer against
+# entries the host account planted in a seat folder.
 # It creates its own accounts, certificates and folders and removes them on every path it controls.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Payload,[Parameter(Mandatory)][string]$StandIn)
@@ -229,6 +231,60 @@ function Assert-CodexRefused([string]$RoomId,[string]$Code,[string]$Label) {
     Pass "$Label refuses the Codex turn with $Code while the Claude seat completes"
 }
 
+function Assert-ToolCall([string]$RoomId,[string]$Family) {
+    $room = Wait-Room $RoomId
+    $turns = @(Get-Turns $RoomId)
+    $text = Show-Turns $RoomId
+    $agent = if ($Family -eq 'claude') { $script:claudeAgent } else { $script:codexAgent }
+    $last = if ($turns.Count) { $turns[-1] } else { $null }
+    $before = @($turns | Select-Object -SkipLast 1)
+    if ($room.state -ne 'paused' -or -not $last -or $last.agentId -ne $agent -or $last.status -ne 'failed' -or $last.diagnosticCode -cne 'provider.tool_call' -or
+        @($before | Where-Object status -ne 'success').Count -or @($turns | Where-Object agentId -eq $agent).Count -ne 1) {
+        Fail "$Family tool call expected failed/provider.tool_call and a paused room, room $($room.state): $text"
+    }
+    Pass "a tool call in the $Family stand-in's own transcript settles failed/provider.tool_call and the room pauses"
+}
+
+# Revision 3, decision 25: drill windows and the captures they produce.
+function Get-DrillFolder($Account) { Join-Path (Get-ProfilePath $Account.Sid) 'AppData\Local\PoeRooms\drill' }
+function Get-Captures($Account) {
+    $folder = Get-DrillFolder $Account
+    if (-not (Test-Path -LiteralPath $folder)) { return @() }
+    return @(Get-ChildItem -LiteralPath $folder -Force | Sort-Object Name)
+}
+function Clear-Captures($Account) { foreach ($item in @(Get-Captures $Account)) { Remove-Item -LiteralPath $item.FullName -Force } }
+function Open-DrillWindow([string]$Family,$Account,[DateTime]$Expiry) {
+    $path = "$root\rooms-seat-$Family\drill.json"
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    [IO.File]::WriteAllText($path,('{"ExpiresUtc":"' + (Get-PoeUtcStamp $Expiry) + '"}'))
+    $rules = New-Object Security.AccessControl.FileSecurity
+    $rules.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $rules.SetAccessRuleProtection($true,$false)
+    foreach ($entry in @(@('S-1-5-18','FullControl'),@('S-1-5-32-544','FullControl'),@($Account.Sid,'Read'))) {
+        $rules.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$entry[0],$entry[1],'Allow'))
+    }
+    Set-Acl -LiteralPath $path -AclObject $rules
+}
+function Close-DrillWindow([string]$Family) {
+    $path = "$root\rooms-seat-$Family\drill.json"
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+}
+function Read-Capture([string]$Path) { [IO.File]::ReadAllText($Path) | ConvertFrom-Json }
+function Show-Capture($Capture) {
+    Write-Host ("  capture {0}: stopped={1} reason={2} client={3} exit={4} status={5}/{6} reader={7}/{8} events={9} tools={10} processes={11} peak={12}" -f
+        $Capture.Family,$Capture.StoppedAt,$Capture.StopReason,$Capture.ClientCreated,$Capture.ExitCode,$Capture.Status,$Capture.Diagnostic,
+        $Capture.ReaderStatus,$Capture.ReaderDiagnostic,($Capture.CensusEvents | ConvertTo-Json -Compress),$Capture.CensusToolCalls,$Capture.ProcessesStarted,$Capture.PeakJobBytes)
+}
+# A room in which both stand-ins complete, then the number of captures each seat wrote.
+function Measure-CaptureRoom([string]$Title) {
+    $roomId = Start-Room $Title 'fixture-complete' 'fixture-complete'
+    $room = Wait-Room $roomId
+    $text = Show-Turns $roomId
+    if ($room.state -ne 'completed') { Fail "$Title ended $($room.state): $text" }
+    return [pscustomobject]@{Room=$roomId;Claude=@(Get-Captures $claudeAccount).Count;Codex=@(Get-Captures $codexAccount).Count;
+        ClaudeTurns=@(Get-Turns $roomId | Where-Object agentId -eq $script:claudeAgent).Count}
+}
+
 $enrolScript = @'
 $ErrorActionPreference = 'Stop'
 function Credential([string]$Name,[string]$Plain) { New-Object PSCredential ("$env:COMPUTERNAME\$Name",(ConvertTo-SecureString $Plain -AsPlainText -Force)) }
@@ -421,6 +477,72 @@ try {
     if ($room.state -ne 'completed' -or -not $turns.Count -or @($turns | Where-Object status -ne 'success').Count -or
         -not @($turns | Where-Object agentId -eq $claudeAgent).Count -or -not @($turns | Where-Object agentId -eq $codexAgent).Count) { Fail "room ended $($room.state): $text" }
     Pass "a room with the two stand-in seats reaches Completed ($($turns.Count) turns)"
+    if (@(Get-Captures $claudeAccount).Count -or @(Get-Captures $codexAccount).Count) { Fail 'a capture was written without a drill window' }
+    Pass 'without a drill window no seat writes a capture'
+
+    Step 'tool calls'
+    Assert-ToolCall (Start-Room 'Claude tool call' 'fixture-tool' 'fixture-complete') 'claude'
+    Assert-ToolCall (Start-Room 'Codex tool call' 'fixture-complete' 'fixture-tool') 'codex'
+
+    Step 'drill window'
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
+    try { $inside = Measure-CaptureRoom 'Inside a Claude drill window' } finally { Close-DrillWindow 'claude' }
+    $captures = @(Get-Captures $claudeAccount)
+    if ($inside.Claude -ne $inside.ClaudeTurns -or $inside.Codex -ne 0 -or @($captures | Where-Object { $_.Name -notmatch '\Acapture-[0-9]{8}T[0-9]{9}Z-[0-9a-f]{32}\.json\z' }).Count) {
+        Fail "inside the window: $($inside.Claude) Claude captures for $($inside.ClaudeTurns) turns, $($inside.Codex) Codex captures: $(($captures | ForEach-Object Name) -join ', ')"
+    }
+    $folderRules = (Get-Acl -LiteralPath (Get-DrillFolder $claudeAccount)).Owner
+    foreach ($item in $captures) {
+        $capture = Read-Capture $item.FullName
+        Show-Capture $capture
+        $stderr = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($capture.StderrHeadBase64))
+        $stdout = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($capture.StdoutBase64))
+        if ($capture.SchemaVersion -ne 1 -or $capture.Family -cne 'claude' -or -not $capture.ClientCreated -or $null -ne $capture.StoppedAt -or $capture.ExitCode -ne 0 -or
+            $capture.Status -cne 'success' -or $capture.ReaderStatus -cne 'success' -or $capture.Executable -ine (Join-Path $standInDir 'claude.exe') -or
+            $capture.ExecutableSha256 -cne $claudeSeat.ExecutableSha256 -or $null -ne $capture.RecognisedBuild -or ($capture.Arguments -join ' ') -notlike '*--output-format stream-json --verbose' -or
+            'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' -cnotin @($capture.EnvironmentNames) -or 'TEMP' -cnotin @($capture.EnvironmentNames) -or
+            $capture.CensusEvents.'system/init' -ne 1 -or $capture.CensusToolCalls -ne 0 -or $capture.ClaudeVersion -cne '2.1.335' -or $capture.ClaudeKeySource -cne 'none' -or
+            @($capture.ClaudeMcpServers).Count -ne 0 -or $stderr -notlike '*poe stand-in diagnostic: Claude*' -or $capture.StderrLength -lt 20 -or $stdout -notlike '*"subtype":"init"*' -or
+            $capture.InputTokens -ne 3 -or $capture.OutputTokens -ne 2 -or $capture.ProcessesStarted -lt 1 -or $capture.PeakJobBytes -le 0 -or
+            $capture.LimitProcesses -ne 16 -or $capture.LimitJobBytes -ne 2147483648) { Fail "unexpected capture $($item.Name): $([IO.File]::ReadAllText($item.FullName))" }
+    }
+    Write-Host "Capture folder owner: $folderRules"
+    Pass "inside a window the administrator opened, each successful Claude turn left one capture with the expected fields ($($captures.Count) captures)"
+    Clear-Captures $claudeAccount
+    # A link where the capture folder would be, pointing to a folder the seat can write: the turn is
+    # unchanged and nothing is written through the link.
+    $claudeLocal = Join-Path (Get-ProfilePath $claudeAccount.Sid) 'AppData\Local'
+    $poeRooms = Join-Path $claudeLocal 'PoeRooms'
+    $aside = 'PoeRooms-aside-' + $id
+    $elsewhere = Join-Path $claudeLocal ('poe-link-target-' + $id)
+    Rename-Item -LiteralPath $poeRooms -NewName $aside
+    [void](New-Item -ItemType Directory -Path $elsewhere)
+    [void](New-Item -ItemType Junction -Path $poeRooms -Target $elsewhere)
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
+    try { $linked = Measure-CaptureRoom 'Capture folder behind a link' }
+    finally {
+        Close-DrillWindow 'claude'
+        [IO.Directory]::Delete($poeRooms,$false)
+        Rename-Item -LiteralPath (Join-Path $claudeLocal $aside) -NewName 'PoeRooms'
+    }
+    $through = @(Get-ChildItem -LiteralPath $elsewhere -Recurse -Force)
+    Remove-Item -LiteralPath $elsewhere -Recurse -Force
+    if ($through.Count -or @(Get-Captures $claudeAccount).Count) { Fail "a capture was written through a link: $(($through | ForEach-Object FullName) -join ', ')" }
+    Pass 'with a link at PoeRooms in the seat profile the room completes and nothing is written through the link'
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(-1))
+    try { $expired = Measure-CaptureRoom 'Expired Claude drill window' } finally { Close-DrillWindow 'claude' }
+    if ($expired.Claude -or $expired.Codex) { Fail "an expired window wrote $($expired.Claude) Claude and $($expired.Codex) Codex captures" }
+    Pass 'with an expired window no capture is written'
+    $hostWindow = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','[IO.File]::WriteAllText($env:POE_DRILL_PATH,$env:POE_DRILL_TEXT)') `
+        @{POE_DRILL_PATH="$root\rooms-seat-claude\drill.json";POE_DRILL_TEXT=('{"ExpiresUtc":"' + (Get-PoeUtcStamp ([DateTime]::UtcNow.AddMinutes(45))) + '"}')}
+    $hostOwner = (Get-Acl -LiteralPath "$root\rooms-seat-claude\drill.json").GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($hostWindow.Code -or $hostOwner -cne $hostAccount.Sid) { Fail "the host account could not plant drill.json: $($hostWindow.Code) $hostOwner $($hostWindow.Err)" }
+    try { $planted = Measure-CaptureRoom 'Host-written drill window' } finally { Close-DrillWindow 'claude' }
+    if ($planted.Claude -or $planted.Codex) { Fail "a drill.json written by the host account opened a window ($($planted.Claude) captures)" }
+    Pass 'a drill.json created by the host account opens no window and no capture is written'
+    $after = Measure-CaptureRoom 'After the drill window is removed'
+    if ($after.Claude -or $after.Codex) { Fail "a capture was written after the window was removed" }
+    Pass 'after the window is removed no capture is written'
 
     Step 'host stopped mid-turn'
     $hold = Start-Room 'Host stops mid-turn' 'fixture-hold' 'fixture-complete'
@@ -476,12 +598,26 @@ try {
     Pass 'a seat worker killed mid-turn with the host alive settles the turn unknown/runtime.cleanup_unverified, pauses the room, claims no further turn and leaves the seat idle'
 
     Step 'seat busy'
+    Clear-Captures $codexAccount
+    Open-DrillWindow 'codex' $codexAccount ([DateTime]::UtcNow.AddMinutes(45))
     $busy = Start-AsUser $codexAccount (Join-Path ([Environment]::SystemDirectory) 'PING.EXE') @('-n','600','127.0.0.1')
     Start-Sleep -Seconds 2
     [void](Show-AccountProcesses $codexAccount 'the Codex seat with a left-over process')
-    Assert-CodexRefused (Start-Room 'Busy Codex seat' 'fixture-complete' 'fixture-complete') 'runtime.seat_busy' 'a second process left running in the Codex seat'
+    try { Assert-CodexRefused (Start-Room 'Busy Codex seat' 'fixture-complete' 'fixture-complete') 'runtime.seat_busy' 'a second process left running in the Codex seat' }
+    finally { Close-DrillWindow 'codex' }
     $busy.Kill($true); $busy.WaitForExit()
     if (-not (Wait-AccountIdle $codexAccount 30)) { Fail 'the Codex seat did not become idle' }
+    $captures = @(Get-Captures $codexAccount)
+    if ($captures.Count -ne 1) { Fail "expected one Codex capture for the refused turn, found $($captures.Count)" }
+    $capture = Read-Capture $captures[0].FullName
+    Show-Capture $capture
+    if ($capture.Family -cne 'codex' -or $capture.ClientCreated -or $capture.StoppedAt -cne 'seat_busy' -or 'PING.EXE' -notin @($capture.BusyImages) -or
+        $capture.Status -cne 'denied' -or $capture.Diagnostic -cne 'runtime.seat_busy' -or $null -ne $capture.StdoutBase64 -or $null -ne $capture.ExitCode -or
+        $capture.Executable -ine (Join-Path $standInDir 'codex.exe') -or ($capture.Arguments -join ' ') -notlike 'exec --strict-config*' -or $capture.LimitProcesses -ne 16) {
+        Fail "unexpected capture of the refused turn: $([IO.File]::ReadAllText($captures[0].FullName))"
+    }
+    Pass 'inside a window the refused (seat busy) Codex turn left one capture naming where it stopped and the other process'
+    Clear-Captures $codexAccount
 
     Step 'planted .env'
     $codexProfile = Get-ProfilePath $codexAccount.Sid
@@ -601,6 +737,54 @@ try {
         Fail "room with one seat ended $($room.state): $text"
     }
     Pass "a room with the Claude seat and the synthetic participant reaches Completed ($($turns.Count) turns)"
+
+    Step 'remove with a drill window open'
+    Stop-Host
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
+    $removed = Invoke-Enrolment 'remove' (Join-Path $work 'removed-early.txt')
+    if ($removed.Code -or (Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or
+        (Get-ScheduledTask -TaskPath '\' -TaskName 'PoeRooms-Seat-Claude' -ErrorAction SilentlyContinue)) { Fail "Enable-RoomSeats -Remove with a drill window: $($removed.Output)" }
+    Pass 'Enable-RoomSeats -Remove deletes the seat tasks, tickets, drill window and records'
+    $again = Invoke-Enrolment 'enrol' (Join-Path $work 'after-remove.json')
+    if ($again.Code) { Fail "re-enrolment after -Remove failed: $($again.Output)" }
+    Pass 're-enrolment after -Remove succeeds'
+
+    Step 'installer against entries planted by the host'
+    Open-DrillWindow 'codex' $codexAccount ([DateTime]::UtcNow.AddMinutes(45))
+    $staleTicket = '{"Pipe":"PoeRooms.' + ('0' * 32) + '","ExpiresUtc":"2026-01-01T00:00:00Z"}'
+    $plant = @'
+$ErrorActionPreference = 'Stop'
+$folder = $env:POE_SEAT_FOLDER
+[IO.File]::WriteAllText((Join-Path $folder 'planted.txt'),'host')
+[IO.File]::WriteAllText((Join-Path $folder 'ticket.json'),$env:POE_STALE_TICKET)
+$target = Join-Path $env:LOCALAPPDATA 'poe-link-target.txt'
+[IO.File]::WriteAllText($target,'host target')
+New-Item -ItemType HardLink -Path (Join-Path $folder 'linked.txt') -Value $target | Out-Null
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($plant))
+    $planted = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) @{POE_SEAT_FOLDER="$root\rooms-seat-claude";POE_STALE_TICKET=$staleTicket}
+    if ($planted.Code) { Fail "the host account could not plant entries: $($planted.Out) $($planted.Err)" }
+    $plantedNames = @(Get-PoeSeatEntryNames "$root\rooms-seat-claude")
+    $linkTarget = Join-Path (Get-ProfilePath $hostAccount.Sid) 'AppData\Local\poe-link-target.txt'
+    Write-Host "Planted by the host: $($plantedNames -join ', ')"
+    if (($plantedNames -join ',') -cne 'linked.txt,planted.txt,seat.json,ticket.json') { Fail "unexpected seat folder content: $($plantedNames -join ', ')" }
+    $refused = Invoke-Enrolment 'enrol' (Join-Path $work 'planted.json')
+    $message = $refused.Output
+    $left = @(Get-PoeSeatEntryNames "$root\rooms-seat-claude")
+    $closed = Get-Acl -LiteralPath "$root\rooms-seat-claude"
+    $grantees = @($closed.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+    Write-Host "Enrolment refusal: $(($message.Trim() -split "`n" | Select-Object -Last 3) -join ' ')"
+    Write-Host "Seat folder after the refusal: $($left -join ', '); access $($closed.Sddl)"
+    if (-not $refused.Code -or -not $message.Contains('linked.txt') -or -not $message.Contains('planted.txt') -or 'ticket.json' -cin $left -or
+        ($grantees -join ',') -cne 'S-1-5-18,S-1-5-32-544' -or -not $closed.AreAccessRulesProtected -or
+        $closed.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-32-544') { Fail 'enrolment did not stop naming the planted entries with the folder closed' }
+    Pass 'enrolment deletes the stale ticket the host planted, stops naming the planted file and link, and leaves the folder closed to Administrators and SYSTEM'
+    & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repo 'install\Uninstall.ps1')
+    if ($LASTEXITCODE) { Fail "Uninstall.ps1 exited $LASTEXITCODE with planted entries in a seat folder" }
+    $installed = $false
+    if ((Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or
+        [IO.File]::ReadAllText($linkTarget) -cne 'host target') { Fail 'uninstall left a seat folder or changed the link target' }
+    Pass 'uninstall completes with the planted file, link and drill window in the seat folders, and leaves the link target alone'
 } catch {
     Write-Host "WindowsRooms failed at step '$script:step': $($_.Exception.Message)"
     throw
