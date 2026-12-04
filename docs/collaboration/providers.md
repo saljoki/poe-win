@@ -25,7 +25,7 @@ The native fixture starts a new copy of its own test executable in an empty work
 
 | Observation | Contract result |
 | --- | --- |
-| Claude result JSON, or ordered Codex JSON Lines | Read the final visible answer. Codex discards reasoning, accepts intermediate agent messages and publishes the last completed agent message. Any command, tool, file change, unknown item or output after completion rejects the turn. |
+| Claude streamed JSON, or ordered Codex JSON Lines | Read the final visible answer. Claude: one checked `system/init` event, assistant events with text or thinking only, then one successful result whose `result` is the answer. Codex discards reasoning, accepts intermediate agent messages and publishes the last completed agent message. A tool call anywhere in either transcript is `failed / provider.tool_call` (Revision 3, decision 22). An unverified Claude session is `failed / provider.client_unverified`; any other reader failure is `failed / provider.failure`. |
 | stdout larger than 128 KiB, malformed UTF-8/JSON, missing terminal output or oversized answer | Drain through process exit, return `failed`, publish no partial text. The visible answer must fit the contract's 16 KiB canonical JSON-string budget. |
 | Progress or arbitrary bytes on stderr | Drain in bounded buffers and discard, including on success. No diagnostic bytes, reasoning or native session IDs enter a `TurnResult`. |
 | Auth or quota stop | Only an exact structured fixture error on stdout accompanying a failing exit yields `authRequired` or `usageLimited`. Other nonzero exits yield `failed`. A model answer or stderr line can contain those same words without changing classification. The overnight free-text `ProviderStop.Classify` is unsuitable here. |
@@ -77,7 +77,7 @@ Revision 1 of the [live pilot specification](../specs/rooms-live-pilot.md) repla
 | Claude | `--strict-mcp-config`, `--mcp-config {"mcpServers":{}}` | Loads only the passed, empty server map | same page |
 | Claude | `--disable-slash-commands` | Disables all skills and commands | same page |
 | Claude | `--no-session-persistence` | Does not save the session | same page |
-| Claude | `--output-format json` | One JSON result | same page |
+| Claude | `--output-format stream-json`, `--verbose` | Newline-delimited JSON events, the first of which is the `system/init` event that lists the registered tools (Revision 3, decision 23). `--verbose` accompanies `stream-json` in every documented print-mode example; see [Claude transcript under decision 23](#claude-transcript-decision-23) | [CLI reference](https://code.claude.com/docs/en/cli-reference); [headless: stream responses](https://code.claude.com/docs/en/headless#stream-responses) |
 | Codex | `exec`, `--json`, `-` | Non-interactive run, JSON Lines, prompt from stdin | [exec/src/cli.rs L88, L104-L107](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/cli.rs#L84-L107) |
 | Codex | `--strict-config` | An unknown key in a `-c` override, including an unknown `features.<key>`, or an unrecognised field in a loaded `config.toml`, is an error and the client stops instead of ignoring it. `exec` declares it as a global flag of its own parser, so it follows `exec` | Flag: [exec/src/cli.rs L38-L40](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/cli.rs#L38-L40); passed to the config builder: [exec/src/lib.rs L298](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L298), [L451](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L451); check: [config/src/loader/mod.rs L274-L276](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/config/src/loader/mod.rs#L274-L276), [L704-L723](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/config/src/loader/mod.rs#L704-L723); tests: [core/src/config/config_loader_tests.rs L691-L760](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/config/config_loader_tests.rs#L691-L760) |
 | Codex | `--ephemeral`, `--skip-git-repo-check`, `--ignore-user-config`, `--ignore-rules` | No session files; no Git check; skip `$CODEX_HOME/config.toml`; skip user and project `.rules` | [exec/src/cli.rs L54-L74](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/cli.rs#L54-L74) |
@@ -182,3 +182,80 @@ The seat worker checks these with the 6a sources, in the same rule and with the 
 | --- | --- | --- |
 | `codex.system_config_parent` | `%ProgramData%\OpenAI`, from the known folder and `C:\ProgramData` | Refused unless it is a plain folder owned by Administrators, SYSTEM or TrustedInstaller and no allow entry for another SID, inherit-only entries included, grants create file or folder, write data, attributes or extended attributes, delete, delete child, change permissions, take ownership, generic write, generic all or maximum allowed. Enrolment creates it that way and stops, changing nothing, if it exists otherwise. |
 | `codex.home_env_file` | `%USERPROFILE%\.codex\.env` of the seat | Refused if present, or if `.codex` is a link or a file. Codex reads this file at start-up, before it parses arguments. |
+
+## Revision 3 (PR 3b-2, Part A)
+
+Recorded by the Part A build on 4 December 2026. No client was installed, signed in or run. The documentation pages named below were read that day; the code.claude.com pages are not versioned, so where a page states a minimum version that is at or below 2.1.335 this is noted, and otherwise the page is assumed to describe 2.1.335.
+
+### Tool calls in the client's transcript (decision 22)
+
+The reader takes a census of the bounded standard output first ([NativeCensus.cs](../../src/Poe.Providers/NativeCensus.cs)). It reads every line on its own, so a malformed line cannot hide a later one. If the census counts any tool call the turn is `Failed / provider.tool_call`, before any other check and whatever the exit code; no answer is published. No tool call is accepted, not even `update_plan` or `apply_patch`. The refusal is after the fact: it cannot undo a call.
+
+| Family | Counted as a tool call | Source |
+| --- | --- | --- |
+| Codex | An `item.started`, `item.updated` or `item.completed` whose item type is `command_execution`, `file_change` (`apply_patch`), `mcp_tool_call`, `collab_tool_call`, `web_search` or `todo_list` (`update_plan`). Any other item type that is not `reasoning` or `agent_message` (for example `error`) stays `provider.failure` | Item types: [exec/src/exec_events.rs L104-L133](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/exec_events.rs#L104-L133). Mapping of the app server's items: [event_processor_with_jsonl_output.rs L145-L326](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L145-L326) (file changes at L184, collab calls at L238, web search at L305), plan updates as `todo_list` at [L572-L592](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L572-L592) |
+| Claude | In an `assistant` or `user` event, a content block whose type ends in `tool_use` or `tool_result` (`tool_use`, `server_tool_use`, `mcp_tool_use`, `tool_result`, `web_search_tool_result` and the like), or a non-null `parent_tool_use_id` (a subagent's message) | [SDKAssistantMessage](https://code.claude.com/docs/en/agent-sdk/typescript#sdkassistantmessage): `message` is an Anthropic API `BetaMessage` with `content`, and `parent_tool_use_id`; [headless: follow subagent messages](https://code.claude.com/docs/en/headless#follow-subagent-messages): main-conversation messages carry `null` there |
+
+**Limit.** Codex maps every other kind of tool item to nothing (`_ => None`, [L325](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L325)), so a call to a tool outside that list, such as `view_image` or a dynamic tool, leaves no trace in the stream the reader sees. The fixed arguments switch those tools off; the reader cannot confirm it. The block-name rule for Claude is the reader's own: any block that is not `text`, `thinking` or `redacted_thinking` refuses the turn anyway (decision 23), so a tool block named otherwise still fails, with `provider.client_unverified`.
+
+### Claude transcript (decision 23)
+
+The vector now ends `--output-format stream-json --verbose`. The whole vector is:
+
+```text
+-p --restricted --tools "" --setting-sources "" --settings {"disableAllHooks":true,"disableClaudeAiConnectors":true,"syncClaudeAiPlugins":false,"syncClaudeAiSkills":false} --strict-mcp-config --mcp-config {"mcpServers":{}} --disable-slash-commands --no-session-persistence --output-format stream-json --verbose
+```
+
+The reader requires, in order: one `system/init` event; `assistant` events whose content blocks are `text`, `thinking` or `redacted_thinking` only; and exactly one `result` event. Between `system/init` and the result it also accepts `system/api_retry`. Any top-level type it does not know is skipped and counted in the census. A known type out of place or of an unexpected shape, a `system` event of any other subtype, a `user` event, a second init or a second result, or an init that fails a check gives `Failed / provider.client_unverified`. A result that is not `success`, or has `is_error: true`, a missing result, a failing exit or a malformed line stay `Failed / provider.failure` (decision 27). Code: [NativeTranscript.cs](../../src/Poe.Providers/NativeTranscript.cs).
+
+| Field relied on | What the reader requires | Documentation |
+| --- | --- | --- |
+| `--output-format stream-json` | Newline-delimited JSON events in print mode | [CLI reference, `--output-format`](https://code.claude.com/docs/en/cli-reference) ("options: `text`, `json`, `stream-json`"); [headless: get structured output](https://code.claude.com/docs/en/headless#get-structured-output) ("`stream-json`: newline-delimited JSON for real-time streaming") |
+| `system/init` first | The first event the reader knows is `system/init` | [Headless: read session metadata](https://code.claude.com/docs/en/headless#read-session-metadata): it "is the first event in the stream unless startup events precede it": `plugin_install` events when `CLAUDE_CODE_SYNC_PLUGIN_INSTALL` is set (the seat environment does not set it) and hook events while a `SessionStart` or `Setup` hook runs (hooks are disabled) |
+| `type`, `subtype` | `"system"`, `"init"` | [SDKSystemMessage](https://code.claude.com/docs/en/agent-sdk/typescript#sdksystemmessage) |
+| `claude_code_version` | Equals `2.1.335`, the pinned version | same type; the SDK reference describes it as "the Claude Code version of the process that runs the session's turns" |
+| `mcp_servers` | An empty array | same type (`{ name, status, source? }[]`); [headless: fail CI when a plugin or MCP server doesn't load](https://code.claude.com/docs/en/headless#fail-ci-when-a-plugin-or-mcp-server-doesnt-load) |
+| `apiKeySource` | `"none"` | [ApiKeySource](https://code.claude.com/docs/en/agent-sdk/typescript#apikeysource): `none` means "No API key. The session authenticates another way, such as a claude.ai login"; the other reported values are `ANTHROPIC_API_KEY`, `apiKeyHelper` and `/login managed key` |
+| `tools` | An array of strings, empty or holding only `EndConversation` | [SDKSystemMessage](https://code.claude.com/docs/en/agent-sdk/typescript#sdksystemmessage) (`tools: string[]`); `EndConversation` is accepted under decision 6 in the [Claude tool table](#tools-under-the-fixed-arguments) |
+| `assistant` → `message.content[].type`, `parent_tool_use_id` | Text or thinking blocks; `null` parent | [SDKAssistantMessage](https://code.claude.com/docs/en/agent-sdk/typescript#sdkassistantmessage) and the [Messages API](https://platform.claude.com/docs/en/api/messages/create) it names for `BetaMessage` |
+| `system/api_retry` | Skipped after init | [Headless: handle API retries](https://code.claude.com/docs/en/headless#handle-api-retries) |
+| `result` → `subtype`, `is_error`, `result`, `usage` | `success`, `false`, the answer, the usage counters as before | [SDKResultMessage](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage); the headless page links each `result` message to it ([stream responses](https://code.claude.com/docs/en/headless#stream-responses)) |
+
+**Assumptions** (not established by the documentation for 2.1.335):
+
+- **`--verbose` is what print mode needs for `stream-json`.** The pages never say so in words. Every print-mode example of `stream-json` on the CLI reference and the headless page passes `--verbose`, and the CLI reference row for `--prompt-suggestions` says it "Requires `--print`, `--output-format stream-json`, and `--verbose`". `--verbose` is documented as "Enable verbose logging, shows full turn-by-turn output". If the client rejects the pair or prints anything but JSON lines on standard output, the turn fails and the drill shows it.
+- **The CLI writes the SDK message types as they are typed.** The headless page links the `system/init` event and the `result` message to the TypeScript types `SDKSystemMessage` and `SDKResultMessage`; the wire format of the CLI's stream is not specified separately. The reader relies on the field names of those types.
+- **The pages describe 2.1.335.** They are not versioned. Minimum versions they state for the fields used (`capabilities` from v2.1.205, the `plugin_errors` path from v2.1.283) are below 2.1.335; nothing states a minimum for `claude_code_version`, `tools`, `mcp_servers` or `apiKeySource`.
+- **Under the fixed arguments `tools` is empty or holds `EndConversation` only.** The [CLI reference](https://code.claude.com/docs/en/cli-reference) says `--tools ""` disables all built-in tools and that a list that omits `EndConversation` removes it only when no MCP tool remains; the init event's actual list has not been observed.
+- **The empty `--setting-sources` value** remains the assumption recorded above.
+
+The census of a Claude transcript ([NativeCensus.cs](../../src/Poe.Providers/NativeCensus.cs)) records the event types (`system` and `result` with their subtype) and content block types with counts, the tool calls, malformed lines, and from the first init event the version, tools, MCP server names and key source. The same function serves the reader and the drill capture.
+
+### Pinned builds (decision 24)
+
+`NativeInvocation.Pinned(family)` holds these values and `install/RoomSeats.ps1` repeats them; `tests/RoomSeatsEnrollment.ps1` checks that the two agree. Each package was downloaded from the npm registry as a tarball; its `sha512` was computed and matched the registry's integrity value; the executable was extracted and hashed. Nothing in either package was run. The main packages name these as platform packages: `@anthropic-ai/claude-code@2.1.335` lists `@anthropic-ai/claude-code-win32-x64` 2.1.335 in `optionalDependencies`, and `@openai/codex@0.173.0` lists `@openai/codex-win32-x64` as the alias `npm:@openai/codex@0.173.0-win32-x64`.
+
+| Family | Package | Version | File in the package | Registry integrity | SHA-256 of the file |
+| --- | --- | --- | --- | --- | --- |
+| Claude | `@anthropic-ai/claude-code-win32-x64` | `2.1.335` | `package/claude.exe` (422,021,280 bytes) | `sha512-nQ5A0XxYUw3CT4PevwWa1nr4fM43vs18kmfmLXEWJ4GANF5+U0g5+sSw2+a6hqGQb1/CFacukHVuuWEmdwjFKw==` | `4aae08c238a535bc3671ef0d0745a18dafe5f237c008b33bbb48b7b27bfecd49` |
+| Codex | `@openai/codex` | `0.173.0-win32-x64` | `package/vendor/x86_64-pc-windows-msvc/bin/codex.exe` (395,463,472 bytes) | `sha512-17keDGye1/cshxAZrRfFaiJObm6WaEjzXw91Knp/l4G2RMQIsFSch35sG2Sz5YXFAkiFDV37KNrsU5rqkQ/w7g==` | `ca2ad541683b3743e62bc3fb8b4d226bb4b88b555314e902a9851b45dd5fcaf7` |
+
+Enrolment prints, for each seat, whether its executable is the recognised pinned build and continues either way; stand-ins are enrolled the same way. The drill (Part B) refuses an unrecognised build. A capture records the recognised build as `RecognisedBuild`.
+
+The Codex package carries more than `codex.exe`: `bin/codex-code-mode-host.exe`, `codex-resources/codex-command-runner.exe`, `codex-resources/codex-windows-sandbox-setup.exe`, `codex-resources/voice/...`, `codex-path/rg.exe` and `codex-package.json`. Only `codex.exe` is pinned and started. See decision 28 for what is known about the others.
+
+### Seat environment (decision 28)
+
+| Family | Variable | Value | Why | Documentation |
+| --- | --- | --- | --- | --- |
+| Claude | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | `1` | Switches off auto-updates, telemetry, error reporting, the `/feedback` command, release notes, status-badge and availability checks, and feature-flag fetching. The page notes that any non-empty value, `0` included, disables this traffic | [Environment variables](https://code.claude.com/docs/en/env-vars) (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` row; "Features that need feature-flag fetching") |
+| Codex | none | | No environment variable is documented for 0.173.0 that the client needs to start with these arguments, or that switches off traffic other than to the provider | below |
+
+The value is fixed in `SeatEnvironment.Fixed` and checked by the frozen environment check in `SeatPortableChecks.cs`; the stand-in refuses a turn whose environment lacks it for Claude or has it for Codex.
+
+Findings that changed nothing:
+
+- **Claude on Windows needs no second program.** Git for Windows is optional; without it Claude Code uses PowerShell for its shell tool ([setup: install on native Windows](https://code.claude.com/docs/en/setup#install-on-native-windows)). The seat disables every built-in tool.
+- **Codex update checks, analytics, feedback and OpenTelemetry** are configuration keys (`check_for_update_on_startup`, `analytics`, `feedback`, `otel`: [config_toml.rs L551-L574](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/config/src/config_toml.rs#L551-L574)), not environment variables, so decision 28 does not cover them. Adding them would change the argument vector, which decision 5 governs; they were not added.
+- **Codex start-up.** It reads `PATH` as optional, prepends its package's `codex-path` folder when present, and writes helper aliases under its home's `tmp\arg0` folder; if it cannot create them it warns and continues ([arg0/src/lib.rs L132-L166](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/arg0/src/lib.rs#L132-L166)). The package's resource and path folders are optional: "when present" ([install-context/src/lib.rs L29-L39](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/install-context/src/lib.rs#L29-L39)). The seat environment sets no `PATH`.
+- **Codex on Windows with `--sandbox read-only`.** OpenAI's Windows sandbox page (`developers.openai.com/codex/windows`, which redirects to `learn.chatgpt.com/docs/windows/windows-sandbox`) could not be read during this build, so whether the pinned client runs `codex-windows-sandbox-setup.exe` or needs `codex-command-runner.exe` at start-up in read-only mode, with shell tools disabled, is **not established**. If it does, that is a second program the client needs; it is not worked around here. The drill's first Codex capture will show it.

@@ -232,7 +232,7 @@ A turn runs like this:
 
 Decision 18 adds `codex.system_config_parent` (`%ProgramData%\OpenAI` must be a plain folder owned by Administrators, SYSTEM or TrustedInstaller that grants nobody else a create, write, delete or permission right, inherit-only entries included) and `codex.home_env_file` (`%USERPROFILE%\.codex\.env` must not exist). Both give `runtime.client_policy_unverified`. Decision 19 lists every process with its owner (Terminal Services list, then the process token where the list has no owner) and refuses with `runtime.seat_busy` if anything runs as the seat other than the worker and a `conhost.exe` whose parent is the worker. A process that is still there after 3 seconds, or a list that cannot be read, refuses. A process whose owner the worker cannot establish is not counted as the seat's, so this catches left-over processes, not a hostile one. `%ProgramData%\OpenAI` stays, read-only for ordinary users, after `-Remove` and uninstall.
 
-`install\Enable-RoomSeats.ps1` takes the seat credentials and the host account name. Before any change it checks: that neither seat task belongs to another installation or is running; the installed version and its `PoeWin.exe`; that the host and each seat are enabled local accounts of this machine and not direct members of Administrators; each executable and entry point (a plain local file: `<family>.exe`, or `node.exe` with a `.js`, `.cjs` or `.mjs` entry point); that host, seats, operator and every other role are distinct accounts; that no other PoeWin task runs as a seat account; and, when Codex is enrolled, the `%ProgramData%\OpenAI` folder. It does not check the seat passwords there. Its first change is batch logon for every seat, which is where Windows first tests each password, so a wrong password stops enrolment before any folder, record or task is touched, and a right granted earlier in the same run is released. It then creates `%ProgramData%\OpenAI` locked down if absent. For each seat it closes the seat folder to Administrators and SYSTEM, deletes a stale ticket and stops on any other content but `seat.json`, reads an earlier `seat.json` for its identifiers only if Administrators or SYSTEM own it and nobody else may write it, replaces it with a new file (Administrators-owned, read-only for host and seat), opens the folder to the host for its ticket (the host owns the tickets it creates), and registers the task in the system directory with the descriptor `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;<host SID>)` and no entry for the seat. It prints the `Seats` fragment without consent or accepted risks; consent is written as `"OperatorConsentUtc": "2026-12-04T10:00:00Z"`, and the host refuses a time without the trailing `Z`. Enrolment checks direct membership of Administrators only, and nothing checks that the host account is not an administrator. Consent and accepted risks are enforced inside the host process, so once enrolment has run any process running as the host account can drive a seat turn.
+`install\Enable-RoomSeats.ps1` takes the seat credentials and the host account name. Before any change it checks: that neither seat task belongs to another installation or is running; the installed version and its `PoeWin.exe`; that the host and each seat are enabled local accounts of this machine and not direct members of Administrators; each executable and entry point (a plain local file: `<family>.exe`, or `node.exe` with a `.js`, `.cjs` or `.mjs` entry point); that host, seats, operator and every other role are distinct accounts; that no other PoeWin task runs as a seat account; and, when Codex is enrolled, the `%ProgramData%\OpenAI` folder. It does not check the seat passwords there. Its first change is batch logon for every seat, which is where Windows first tests each password, so a wrong password stops enrolment before any folder, record or task is touched, and a right granted earlier in the same run is released. It then creates `%ProgramData%\OpenAI` locked down if absent. For each seat it closes the seat folder to Administrators and SYSTEM, deletes a stale ticket and stops on any other content but `seat.json`, reads an earlier `seat.json` for its identifiers only if Administrators or SYSTEM own it and nobody else may write it, replaces it with a new file (Administrators-owned, read-only for host and seat), opens the folder to the host for its ticket (the host owns the tickets it creates), and registers the task in the system directory with the descriptor `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;<host SID>)` and no entry for the seat. It prints the `Seats` fragment without consent or accepted risks; consent is written as `"OperatorConsentUtc": "2026-12-04T10:00:00Z"`, and the host refuses a time without the trailing `Z`. Enrolment checks direct membership of Administrators only. Since Revision 3 (decision 26) the host itself refuses to start with `Seats` configured if its own token carries the Administrators group in any form; see below. Consent and accepted risks are enforced inside the host process, so once enrolment has run any process running as the host account can drive a seat turn.
 
 `-Remove` closes each seat folder, deletes the seat tasks, tickets and records, and releases the batch logon right it granted. Anything else in a seat folder stays in the closed folder and stops removal, which names it. `Uninstall.ps1` refuses, before it changes anything, a seat folder that is a link or holds a subfolder; at removal it closes each folder, deletes every file in it (links removed, never followed) and deletes the folder.
 
@@ -258,3 +258,77 @@ After cleanup Windows kept the two seat profiles loaded for more than 180 second
 Runs: [47276004846](https://github.com/saljoki/poe-win/actions/runs/47276004846) (every scenario passed, profile cleanup failed), [47278786002](https://github.com/saljoki/poe-win/actions/runs/47278786002) (a deliberate mutation that accepted any image: the impostor with the query right received the turn frame and the step failed, as intended), [47280702835](https://github.com/saljoki/poe-win/actions/runs/47280702835) at `3de370a` (every job green: 2, 88 and 145 PASS for the three seat drills and 22 for `WindowsRooms.ps1`; two loaded seat profiles left), [47292261389](https://github.com/saljoki/poe-win/actions/runs/47292261389) at `1b42f45` after the review fixes (every job green: 2, 88 and 145 PASS for the three seat drills and 27 for `WindowsRooms.ps1`; two loaded seat profiles left).
 
 Not run: a real Claude or Codex client, Windows 11 Pro, sign-out, reboot, and a seat with a Node entry point. The installer's handling of a host-planted file, link or read-only file in a seat folder, a stale ticket from another host and an untrusted earlier `seat.json` is checked on Linux only; on the runner only clean seat folders were enrolled, removed and uninstalled. The host's own refusal of an unprotected record at startup has no Windows test.
+
+## Drill windows, tool calls and the host's token (Revision 3, PR 3b-2 Part A)
+
+### Tool calls (decisions 22 and 23)
+
+The reader refuses a turn whose own transcript shows a tool call with `Failed / provider.tool_call`, and a Claude session it cannot verify from the `system/init` event with `Failed / provider.client_unverified`. The rules and their evidence are in [providers.md](providers.md#revision-3-pr-3b-2-part-a). The seat stand-in has a third role, `fixture-tool`, in which it reports a tool call in its own transcript: a `tool_use` block for Claude, a `command_execution` item for Codex. It runs nothing.
+
+### Drill window (decision 25)
+
+An administrator opens a drill window on a seat by writing `drill.json` into the seat's folder, `%ProgramFiles%\PoeWin\rooms-seat-<family>`:
+
+```json
+{"ExpiresUtc":"2026-12-04T10:45:00Z"}
+```
+
+| Rule | Detail |
+| --- | --- |
+| Member | Exactly one, `ExpiresUtc`, a UTC instant ending in `Z` (fractional seconds allowed). Any other member, a duplicate, another form or more than 256 bytes is no window |
+| Expiry | After the moment the worker reads it and no more than two hours after it |
+| Protection | The rule of the enrolment record: a plain file (not a link), owned by Administrators, SYSTEM or TrustedInstaller, with no allow entry that gives anyone else a create, write, delete or permission right. A file the host account creates in the folder is owned by the host and is no window |
+| Reading | Once per turn, by the seat worker, as the seat, first of all its checks and before the seat-busy check, with the same check and bounded reader as `seat.json`. Anything else, an unreadable file included, means no window, silently, and the turn runs as it would without one |
+| Removal | `Enable-RoomSeats.ps1` (enrolment and `-Remove`) and `Uninstall.ps1` delete `drill.json` as they delete a ticket |
+
+Outside a window nothing changes: the worker creates no record, the reader discards standard error as before, and nothing is written. Inside a window the worker writes one capture per turn into `%LOCALAPPDATA%\PoeRooms\drill` in the seat's own profile. It creates `PoeRooms` and `drill` if absent and pins every folder from the drive root down, so no component can be a link or be replaced while it writes; it refuses a `%LOCALAPPDATA%` outside the seat profile. Each capture is a new file named `capture-<yyyyMMdd>T<HHmmssfff>Z-<32 hex>.json`, created with create-new and never overwritten; none is written once the folder holds 64 entries. A capture is written after the job ends and before the result goes to the host, or, for a worker that refuses before it connects (an unprotected record, a wrong image, an expired ticket), when it refuses. Failing to write a capture never changes the turn's result. Code: [DrillCapture.cs](../../src/Poe.Runtime.Windows.Collaboration/DrillCapture.cs), `SeatWorker.ServeAsync` and `SeatJob.WriteCapture`.
+
+Standard output and the standard error head pass the host's credential screen (`RoomPrompt.ContainsCredential`, the predicate given to `rooms-seat`) before anything is kept: a match replaces those bytes with the marker text `[withheld by Poe: matched the host credential screen]` and sets the matching `...Screened` member. Strings the census took from the client (type names, tool and server names, version, key source) pass the screen one by one and are replaced by the same marker on a match. The screen runs on a lossy UTF-8 reading of the bytes.
+
+### Capture file, schema version 1
+
+One JSON object, UTF-8, no nesting except the two count maps and the string arrays. Times are UTC, `yyyy-MM-ddTHH:mm:ss.fffZ`. A member that does not apply is `null` (or `0`, `false`, `[]` or `{}` where its type says so).
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `SchemaVersion` | number | `1` |
+| `Family` | string | `claude` or `codex` |
+| `StartUtc`, `EndUtc` | string | When the worker started and when it wrote the capture |
+| `Executable`, `ExecutableSha256` | string or null | The enrolled executable and its pinned hash; null if the worker refused before it read a protected record |
+| `Script`, `ScriptSha256` | string or null | The enrolled Node entry point, if any |
+| `RecognisedBuild` | string or null | `<package>@<version>` of the pinned build whose hash matches (decision 24), or null |
+| `Arguments` | string array | The fixed argument vector, `NativeInvocation.Arguments(family)`; empty if the seat was never read |
+| `EnvironmentNames` | string array | Names, not values, of the environment variables given to the client; empty if no environment was built |
+| `ClientCreated` | boolean | Whether the client process was created (suspended) |
+| `StoppedAt` | string or null | Where the turn stopped before the client ran: `worker.record`, `worker.image`, `worker.settings`, `worker.ticket`, `worker.broker` (the worker, before or around the connection), `identity`, `pin`, `seat_busy`, `managed_policy`, `preflight`, `scratch`, `job`, `attestation`, `cancelled`. Null when the client ran |
+| `StopReason` | string or null | The internal reason, at most 512 characters: the managed-policy source and state, the other processes' image names, or the exception type and message |
+| `PolicySource`, `PolicyState` | string or null | The managed-policy source that refused the turn (its internal reason in providers.md) and `Present` or `Unreadable` |
+| `BusyImages` | string array | Image names of the other processes that made the seat busy; empty if the process list could not be read |
+| `ExitCode` | number or null | The client's exit code |
+| `StdoutBase64` | string or null | Standard output as the reader saw it, base64, at most 128 KiB, or the marker after the screen |
+| `StdoutLength` | number | Total bytes the client wrote to standard output |
+| `StdoutOverLimit` | boolean | Standard output exceeded 128 KiB; only the first 128 KiB are kept and the reader saw none |
+| `StdoutScreened` | boolean | Standard output matched the credential screen and was replaced |
+| `StderrHeadBase64` | string or null | The first 16 KiB of standard error, base64, or the marker after the screen |
+| `StderrLength` | number | Total bytes the client wrote to standard error |
+| `StderrScreened` | boolean | The standard error head matched the credential screen and was replaced |
+| `Status`, `Diagnostic` | string or null | The seat job's result: status in camel case (`success`, `failed`, `denied`, `cancelled`, `timedOut`, `unknown`, ...) and diagnostic code |
+| `ReaderStatus`, `ReaderDiagnostic` | string or null | What the transcript reader returned, before cleanup or cancellation could replace it |
+| `InputTokens`, `OutputTokens` | number or null | Usage the reader read |
+| `CensusEvents` | object | Event type (`system/init`, `result/success`, `item.completed`, ...) to count |
+| `CensusItems` | object | Claude content block type, or Codex item type, to count |
+| `CensusToolCalls` | number | Tool calls the census counted (decision 22) |
+| `CensusLines`, `CensusMalformedLines` | number | Lines read, and lines that were not a JSON object with a string `type` |
+| `ClaudeVersion`, `ClaudeTools`, `ClaudeMcpServers`, `ClaudeKeySource` | string, string array or null | From the first `system/init` event: `claude_code_version`, `tools`, the names in `mcp_servers`, `apiKeySource` |
+| `ProcessesStarted`, `PeakJobBytes` | number or null | Processes the job ever held and its peak committed memory, read when the job was empty |
+| `LimitProcesses`, `LimitProcessBytes`, `LimitJobBytes` | number or null | The configured job limits |
+
+Captures stay in the seat profile until someone deletes them: `-Remove` and uninstall delete `drill.json` but not captures.
+
+### The host's own token (decision 26)
+
+With `Seats` configured, the host reads every group in its own token with `GetTokenInformation(TokenGroups)`, deny-only groups included (`WindowsIdentity.Groups` leaves those out), and refuses to start if `S-1-5-32-544` is among them, or if it cannot read them. The rule is a pure function behind an injectable probe (`HostAdministrators.Carries`, `HostToken.GroupSids`, `RoomsPilot.PlanSeats`). With no `Seats` the token is not read.
+
+### Windows checks added by Part A
+
+`tests/WindowsRooms.ps1` also checks, on the runner: a first room without a window leaves no capture; a `fixture-tool` turn from each stand-in settles `failed / provider.tool_call` and pauses the room; inside a Claude window every Claude turn of a completed room leaves one capture with the expected members, and with the window expired, with a `drill.json` written by the host account, and after the window is removed, no capture is written; inside a Codex window the seat-busy turn leaves one capture with `StoppedAt` `seat_busy` and `PING.EXE` in `BusyImages`; `-Remove` with a window open deletes it with the rest; and, with a file, a hard link (to a file in the host's profile) and a stale ticket planted in a seat folder by the host account, enrolment deletes the ticket, stops naming the file and the link, and leaves the folder closed to Administrators and SYSTEM, after which uninstall completes and the link's target is unchanged.
