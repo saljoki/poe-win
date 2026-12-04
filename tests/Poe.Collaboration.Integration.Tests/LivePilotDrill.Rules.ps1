@@ -683,10 +683,27 @@ function Get-DrillClaudeUnknownEvents($Events) {
     return $unknown
 }
 
+# Claude system notices the reader skips and counts wherever they come before the result (decision 23 as
+# amended after the review of 3b-2): api_retry, thinking_tokens, status and informational.
+function Get-DrillClaudeSkippedSystem($Events) {
+    $skipped = @()
+    foreach ($key in @($Events.Keys)) {
+        if ([string]$key -cin @('system/api_retry','system/thinking_tokens','system/status','system/informational')) { $skipped += "$(([string]$key).Substring(7)) $($Events[$key])" }
+    }
+    return $skipped
+}
+
+# Codex items of type error are the client's warnings; the reader skips and counts them (decision 22).
+function Get-DrillCodexWarningLine($Items) {
+    $count = 0
+    foreach ($key in @($Items.Keys)) { if ([string]$key -ceq 'error') { $count = [int]$Items[$key] } }
+    return '    error items (client warnings) skipped: ' + $(if ($count) { "$count" } else { 'none' })
+}
+
 # The pinned Codex emits no item for a refused apply_patch call, current_time or send_message_to_user_async
 # (confirmed from the source at the tag by the audit of Part A), so its census cannot show none was tried.
 function Get-DrillCodexNote { '  Codex: refused apply_patch, current_time, send_message_to_user_async emit no item; 0 is not none.' }
-function Get-DrillCodexSentence { 'A refused apply_patch call, current_time and send_message_to_user_async emit no item, so a Codex census with no tool call does not show that none was attempted.' }
+function Get-DrillCodexSentence { 'A refused apply_patch call, current_time, send_message_to_user_async and some collaboration calls emit no item, so a Codex census with no tool call does not show that none was attempted.' }
 
 function Get-DrillExitCode([string]$Result) { switch ($Result) { 'PASS' { return 0 } 'FAIL' { return 1 } default { return 2 } } }
 
@@ -837,8 +854,10 @@ function Format-DrillSummaryText($Summary) {
                         $body.Add("    init: version $($turn.Census.ClaudeVersion), key source $($turn.Census.ClaudeKeySource), MCP $servers, tools $tools")
                         $unknown = @(Get-DrillClaudeUnknownEvents $turn.Census.Events)
                         $body.Add('    event types skipped as unknown: ' + $(if ($unknown.Count) { $unknown -join ', ' } else { 'none' }))
+                        $notices = @(Get-DrillClaudeSkippedSystem $turn.Census.Events)
+                        $body.Add('    system notices skipped: ' + $(if ($notices.Count) { $notices -join ', ' } else { 'none' }))
                     }
-                    if ($turn.Family -ceq 'codex') { $body.Add((Get-DrillCodexNote)) }
+                    if ($turn.Family -ceq 'codex') { $body.Add((Get-DrillCodexNote)); $body.Add((Get-DrillCodexWarningLine $turn.Census.Items)) }
                 }
             }
         }

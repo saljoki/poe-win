@@ -91,6 +91,9 @@ $codexLine = @($result.Text | Where-Object { $_ -clike ' T2 codex*' })
 $index = [array]::IndexOf($result.Text,$codexLine[0])
 Check ($result.Text[$index + 2] -ceq (Get-DrillCodexNote) -and $result.Text[$index + 1].Contains('tool calls 0') -and $result.Summary.Rooms[0].Turns[1].CodexNote.Contains('does not show that none was attempted')) 'beside every Codex result the summary says a census without tool calls does not show none was attempted'
 Check (@($result.Text | Where-Object { $_ -ceq '    event types skipped as unknown: none' }).Count -eq 1) 'for Claude the summary lists event types skipped as unknown'
+Check (@($result.Text | Where-Object { $_ -ceq '    system notices skipped: none' }).Count -eq 1 -and $result.Text[$index + 3] -ceq '    error items (client warnings) skipped: none') 'the summary lists the Claude system notices and the Codex error items the readers skipped'
+Check ((@(Get-DrillClaudeSkippedSystem ([ordered]@{'system/init'=1;'system/thinking_tokens'=7;'assistant'=1;'system/api_retry'=2;'system/hook_started'=1})) -join ', ') -ceq 'thinking_tokens 7, api_retry 2') 'Claude system subtypes the reader skipped are listed with their counts, and no others'
+Check ((Get-DrillCodexWarningLine ([ordered]@{'agent_message'=1;'error'=3})) -ceq '    error items (client warnings) skipped: 3') 'Codex error items are counted in the summary'
 Check ((@(Get-DrillClaudeUnknownEvents ([ordered]@{'system/init'=1;'stream_event'=4;'assistant'=1;'rate_limit_event'=1})) -join ', ') -ceq 'stream_event 4, rate_limit_event 1') 'event types the Claude reader does not know are listed with their counts'
 Write-Output '  sample summary.txt (clean success):'; Show $result.Text
 
