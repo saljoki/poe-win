@@ -1,7 +1,8 @@
 #Requires -RunAsAdministrator
 # Enrols the Rooms seats (Revision 2, decisions 15, 18 and 20). The operator creates the seat accounts
 # and signs in to each client inside its seat account. Nothing secret is written: Task Scheduler keeps
-# each seat's credential. Safe to re-run. -Remove deletes the seat tasks, tickets and enrolment records.
+# each seat's credential. Safe to re-run. -Remove deletes the seat tasks, tickets, drill windows and
+# enrolment records.
 [CmdletBinding(DefaultParameterSetName='Enrol')]
 param(
     [Parameter(Mandatory,ParameterSetName='Enrol')][string]$RoomsHost,
@@ -35,7 +36,7 @@ try {
             if (Get-PoeOwnedTask $name $tag) { Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false }
             Remove-PoeRoomSeatDirectory (Join-Path $root "rooms-seat-$family")
         }
-        Write-Output "Rooms seat tasks, tickets and enrolment records removed. The 'Log on as a batch job' right this installer granted to a seat account is released. Seat accounts and their profiles were not otherwise changed."
+        Write-Output "Rooms seat tasks, tickets, drill windows and enrolment records removed. Drill captures in the seat profiles stay. The 'Log on as a batch job' right this installer granted to a seat account is released. Seat accounts and their profiles were not otherwise changed."
         return
     }
     if (-not $Claude -and -not $Codex) { throw 'Enrol at least one seat: -Claude with -ClaudeExe, or -Codex with -CodexExe.' }
@@ -105,6 +106,8 @@ try {
     foreach ($plan in $plans) {
         $plan | Add-Member -NotePropertyName ExecutableSha256 -NotePropertyValue (Get-FileHash -Algorithm SHA256 -LiteralPath $plan.Executable).Hash.ToLowerInvariant()
         $plan | Add-Member -NotePropertyName ScriptSha256 -NotePropertyValue $(if ($plan.Script) { (Get-FileHash -Algorithm SHA256 -LiteralPath $plan.Script).Hash.ToLowerInvariant() } else { $null })
+        # Decision 24: reported, not enforced.
+        Write-Host (Get-PoeSeatBuildMessage $plan.Family $plan.ExecutableSha256)
     }
 
     # Changes start here. Batch logon first, for every seat: it is where Windows first tests each seat's

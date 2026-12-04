@@ -81,6 +81,13 @@ try {
     Remove-PoeRoomSeatDirectory $seat
     Check (-not [IO.Directory]::Exists($seat) -and $script:closedAt.Count -eq 1 -and ($script:closedAt[0][1] -join ',') -ceq ((@('seat.json','ticket.json',$tmpTicket) | Sort-Object) -join ',')) 'A1: removal closes the folder while it still holds its record and tickets, then removes them and the folder'
     Check ([IO.File]::ReadAllText($outside) -ceq 'keep') 'A1: removal deletes a linked ticket, not its target'
+    # Revision 3, decision 25: a drill window goes wherever a ticket goes.
+    [IO.Directory]::CreateDirectory($seat)|Out-Null
+    foreach ($name in @('seat.json','drill.json')) { [IO.File]::WriteAllText((Join-Path $seat $name),'x') }
+    $script:closedAt=@()
+    Remove-PoeRoomSeatDirectory $seat
+    Check (-not [IO.Directory]::Exists($seat) -and $script:closedAt.Count -eq 1 -and ($script:closedAt[0][1] -join ',') -ceq 'drill.json,seat.json') 'decision 25: -Remove closes the folder, then deletes drill.json with the record'
+    Check ((Test-PoeSeatTicketName 'drill.json') -and -not (Test-PoeSeatTicketName 'Drill.json') -and -not (Test-PoeSeatTicketName 'drill.json.tmp')) 'decision 25: only the exact name drill.json is treated as a drill window'
     $script:closedAt=@()
     [IO.Directory]::CreateDirectory($seat)|Out-Null
     [IO.File]::WriteAllText((Join-Path $seat 'seat.json'),'x'); [IO.File]::WriteAllText((Join-Path $seat 'operator-notes.txt'),'keep')
@@ -119,6 +126,9 @@ try {
     foreach ($name in @('seat.json','ticket.json',$tmpTicket)) { [IO.File]::WriteAllText((Join-Path $seat $name),'x') }
     Clear-PoeRoomSeatTickets $seat
     Check ((Get-PoeSeatEntryNames $seat) -join ',' -ceq 'seat.json') 'A3: enrolment deletes a stale ticket and its temporary files and keeps the record'
+    [IO.File]::WriteAllText((Join-Path $seat 'drill.json'),'{"ExpiresUtc":"2026-12-04T11:00:00Z"}')
+    Clear-PoeRoomSeatTickets $seat
+    Check ((Get-PoeSeatEntryNames $seat) -join ',' -ceq 'seat.json') 'decision 25: enrolment deletes a drill window and keeps the record'
     [IO.File]::WriteAllText((Join-Path $seat 'ticket.json'),'x'); [IO.File]::WriteAllText((Join-Path $seat 'planted.txt'),'x')
     Expect-Refusal { Clear-PoeRoomSeatTickets $seat } 'planted.txt' 'A3: enrolment refuses content other than seat.json, naming it'
     Check (-not [IO.File]::Exists((Join-Path $seat 'ticket.json'))) 'A3: the stale ticket is gone even when enrolment refuses'
@@ -151,6 +161,20 @@ foreach ($case in @(@('claude','C:\Tools\claude.cmd',$null),@('claude','C:\Tools
     Expect-Refusal { Assert-PoeSeatExecutableName $case[0] $case[1] $case[2] } 'seat' "enrolment refuses $($case[1]) for $($case[0])"
 }
 
+# Revision 3, decision 24: the installer's pinned builds are the ones in the code, and enrolment reports
+# whether an executable is one of them without refusing.
+$source=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../src/Poe.Providers/NativeInvocation.cs'))
+foreach ($family in @('claude','codex')) {
+    $build=$script:PoePinnedBuilds[$family]
+    $pattern='NativeFamily\.' + $(if ($family -eq 'claude') { 'Claude' } else { 'Codex' }) + ' => new\(NativeFamily\.[A-Za-z]+, "([^"]+)", "([^"]+)", "([^"]+)",\s*"[^"]+",\s*"[^"]+",\s*"([0-9a-f]{64})"\)'
+    $found=[regex]::Match($source,$pattern)
+    Check ($found.Success -and $found.Groups[1].Value -ceq $build.Version -and $found.Groups[2].Value -ceq $build.Package -and
+        $found.Groups[3].Value -ceq $build.PackageVersion -and $found.Groups[4].Value -ceq $build.Sha256) "decision 24: the installer's $family pinned build matches NativeInvocation.Pinned"
+    Check ((Get-PoeSeatBuildMessage $family $build.Sha256.ToUpperInvariant()) -clike "*is the recognised pinned build: $($build.Package)@$($build.PackageVersion)*") "decision 24: enrolment reports the $family pinned build as recognised"
+    Check ((Get-PoeSeatBuildMessage $family ('0'*64)) -clike '*NOT a recognised pinned build*continues*') "decision 24: enrolment reports another $family executable as unrecognised and continues"
+}
+Check ((Get-PoeSeatBuildMessage 'codex' $script:PoePinnedBuilds.claude.Sha256) -clike '*NOT a recognised*') 'decision 24: the Claude build is not recognised as the Codex build'
+
 # The printed fragment holds no consent and no accepted risk.
 $records=@([pscustomobject]@{Family='claude';AgentId='a';ProviderId='b';ModelId='m';AccountSid='s';Executable='C:\x\claude.exe';ExecutableSha256='h';ScriptSha256=$null},
     [pscustomobject]@{Family='codex';AgentId='c';ProviderId='d';ModelId='n';AccountSid='t';Executable='C:\x\node.exe';ExecutableSha256='i';ScriptSha256='j'})
@@ -180,6 +204,8 @@ foreach ($guard in @('Test-PoeProgramDataGuard','Assert-PoeRoomSeatIdentities','
     $at=@(Get-At @(Get-Calls $ast $guard))
     Check ($at.Count -ge 1 -and @($at | Where-Object { $_ -gt $firstChange }).Count -eq 0) "Enable-RoomSeats checks $guard before its first change"
 }
+$buildAt=@(Get-At @(Get-Calls $ast 'Get-PoeSeatBuildMessage'))
+Check ($buildAt.Count -eq 1 -and $buildAt[0] -lt $firstChange -and $buildAt[0] -gt (@(Get-At @(Get-Calls $ast 'Get-FileHash')) | Measure-Object -Minimum).Minimum) 'decision 24: Enable-RoomSeats reports each recognised build after hashing and before its first change'
 # A5: batch logon (where Windows first tests each password) for every seat, before any folder, record or task.
 $firstOther=(@(Get-At $changes) | Measure-Object -Minimum).Minimum
 Check ($batchCalls.Count -eq 1 -and @(Get-At $batchCalls | Where-Object { $_ -gt $firstOther }).Count -eq 0) 'A5: Enable-RoomSeats grants batch logon before it creates %ProgramData%\OpenAI or touches a seat folder, record or task'

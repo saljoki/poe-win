@@ -123,8 +123,24 @@ function Test-PoeRoomSeatTaskSddl([string]$Sddl,[string]$HostSid) {
 }
 
 # The host may create files in its seat folder, so anything there but an Administrators-owned
-# seat.json is untrusted input to the scripts that run as administrator.
-function Test-PoeSeatTicketName([string]$Name) { $Name -ceq 'ticket.json' -or $Name -cmatch '\Aticket-[0-9a-f]{32}\.tmp\z' }
+# seat.json is untrusted input to the scripts that run as administrator. A drill window (drill.json,
+# Revision 3, decision 25) is deleted wherever a ticket is: by enrolment, by -Remove and by uninstall.
+function Test-PoeSeatTicketName([string]$Name) { $Name -ceq 'ticket.json' -or $Name -ceq 'drill.json' -or $Name -cmatch '\Aticket-[0-9a-f]{32}\.tmp\z' }
+
+# Revision 3, decision 24: the pinned builds, by the SHA-256 of the official Windows x64 executable in the
+# vendor's npm package. The same values as NativeInvocation.Pinned; tests/RoomSeatsEnrollment.ps1 compares them.
+$script:PoePinnedBuilds = @{
+    claude = [pscustomobject]@{Version='2.1.335';Package='@anthropic-ai/claude-code-win32-x64';PackageVersion='2.1.335';Sha256='4aae08c238a535bc3671ef0d0745a18dafe5f237c008b33bbb48b7b27bfecd49'}
+    codex = [pscustomobject]@{Version='0.173.0';Package='@openai/codex';PackageVersion='0.173.0-win32-x64';Sha256='ca2ad541683b3743e62bc3fb8b4d226bb4b88b555314e902a9851b45dd5fcaf7'}
+}
+
+# Enrolment reports whether an executable is a recognised pinned build. It does not refuse: stand-ins are
+# enrolled the same way. The operator drill refuses an unrecognised build.
+function Get-PoeSeatBuildMessage([string]$Family,[string]$Sha256) {
+    $build = $script:PoePinnedBuilds[$Family]
+    if ($build -and $Sha256 -ieq $build.Sha256) { return "The $Family executable is the recognised pinned build: $($build.Package)@$($build.PackageVersion) (client $($build.Version))." }
+    return "The $Family executable is NOT a recognised pinned build (SHA-256 $Sha256). Enrolment continues; the operator drill refuses an unrecognised build. The pinned build is $($build.Package)@$($build.PackageVersion)."
+}
 
 # Leaves Administrators and SYSTEM as the only accounts with access, owner Administrators, protected.
 # Explicit entries on a file the host created stay, but deleting it needs only the folder's rights.
