@@ -125,3 +125,47 @@ internal sealed class LoadedSeatHive : IDisposable
             throw new Win32Exception(Marshal.GetLastPInvokeError(),"Could not unload the disposable seat hive");
     }
 }
+
+// Decision 18: a Codex seat needs %ProgramData%\OpenAI owned by Administrators with no create or write
+// right for anyone else. The drill creates it that way when it is absent and removes only what it created.
+[SupportedOSPlatform("windows")]
+internal sealed class ProgramDataGuardFixture : IDisposable
+{
+    readonly string? created;
+    ProgramDataGuardFixture(string? created)=>this.created=created;
+    internal static string Path=>System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"OpenAI");
+
+    internal static ProgramDataGuardFixture Ensure()
+    {
+        var evidence=WindowsManagedPolicyProbe.ReadFolder(Path);
+        if(evidence.Exists)
+        {
+            if(!ProgramDataAccess.Safe(evidence))
+                throw new InvalidOperationException(Path+" exists and lets another account write to it; the drill refuses to run on this machine.");
+            Program.Require(true,"existing "+Path+" grants no write right outside Administrators, SYSTEM and TrustedInstaller");
+            return new(null);
+        }
+        var acl=new System.Security.AccessControl.DirectorySecurity();
+        acl.SetOwner(new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid,null));
+        acl.SetAccessRuleProtection(true,false);
+        foreach(var (type,rights) in new[]{(System.Security.Principal.WellKnownSidType.LocalSystemSid,System.Security.AccessControl.FileSystemRights.FullControl),
+            (System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid,System.Security.AccessControl.FileSystemRights.FullControl),
+            (System.Security.Principal.WellKnownSidType.BuiltinUsersSid,System.Security.AccessControl.FileSystemRights.ReadAndExecute)})
+            acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(new System.Security.Principal.SecurityIdentifier(type,null),rights,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit|System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None,System.Security.AccessControl.AccessControlType.Allow));
+        new DirectoryInfo(Path).Create(acl);
+        var fixture=new ProgramDataGuardFixture(Path);
+        try
+        {
+            Program.Require(ProgramDataAccess.Safe(WindowsManagedPolicyProbe.ReadFolder(Path)),"created "+Path+" with no write right outside Administrators and SYSTEM");
+            return fixture;
+        }
+        catch{fixture.Dispose();throw;}
+    }
+
+    public void Dispose()
+    {
+        if(created!=null)Directory.Delete(created,recursive:false);
+    }
+}

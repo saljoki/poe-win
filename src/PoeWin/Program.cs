@@ -20,6 +20,7 @@ using Poe.Collaboration.Engine;
 using Poe.Collaboration.Store;
 using Poe.Collaboration.Web;
 using Poe.Providers;
+using Poe.Runtime.Windows.Collaboration;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
@@ -81,6 +82,9 @@ static class Program
                 return WhatsApp.Lease(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PoeWinWhatsApp"));
             if (args is ["rooms"])
                 return RoomsPilot.ServeAsync(Path.Combine(Home, "rooms")).GetAwaiter().GetResult();
+            // Started by the seat's on-demand task as the seat account. It never opens supervisor state.
+            if (args is ["rooms-seat", var seatFamily] && seatFamily is "claude" or "codex")
+                return SeatWorker.ServeAsync(WorkerHome(), seatFamily, new RoomPrompt(SecretScan.Matches)).GetAwaiter().GetResult();
             var store = new RunStore(State);
             switch (args)
             {
@@ -278,12 +282,19 @@ static class Program
 // Rooms is a separate opt-in process. The existing scheduled jobs never open its configuration or state.
 internal static class RoomsPilot
 {
-    internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate);
+    // A Rooms seat as the operator adds it to pilot.json (decisions 17 and 21). Script paths come
+    // from the enrolment record; the configuration pins their hash.
+    internal sealed record SeatOptions(string Family, Guid AgentId, Guid ProviderId, string ModelId, string AccountSid,
+        string Executable, string ExecutableSha256, string? ScriptSha256 = null, DateTimeOffset? OperatorConsentUtc = null,
+        string[]? AcceptedRisks = null);
+    internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate, SeatOptions[]? Seats = null);
     internal const string PolicyVersion = "pilot.readonly.v1";
+    internal const int MaxConfigurationBytes = 8192;
     private static readonly (Guid Agent, Guid Provider)[] Ids = [
         (new("6df29415-ff36-40ee-8897-e3e732a704d8"), new("452aaa0d-0c76-4d7f-9e87-c23c00471731")),
         (new("910029a6-8b56-4935-b9ed-6320945fdba3"), new("62aa0723-f3bc-49d7-b41b-eb45b5d66179"))
     ];
+    internal static IReadOnlyList<(Guid Agent, Guid Provider)> SyntheticIds => Ids;
 
     internal static async Task<int> ServeAsync(string root)
     {
@@ -292,21 +303,125 @@ internal static class RoomsPilot
         CheckPrivate(new DirectoryInfo(root));
         var file = new FileInfo(config);
         CheckPrivate(file);
-        Options? options;
-        using (var input = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            if (input.Length > 4096) throw new InvalidDataException("Rooms configuration exceeds 4096 bytes.");
-            options = JsonSerializer.Deserialize<Options>(input, new JsonSerializerOptions {
-                UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false });
-        }
-        if (options is null) throw new InvalidDataException("Invalid Rooms configuration.");
+        var options = ReadOptions(file);
         if (!options.Enabled) return Disabled();
         Validate(options);
+        IReadOnlyList<SeatActivation> seats = [];
+        if (options.Seats is { Length: > 0 })
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Rooms seats require Windows.");
+            using var self = WindowsIdentity.GetCurrent();
+            string install = Path.GetDirectoryName(Path.GetFullPath(root)) ?? throw new InvalidDataException("Missing Rooms installation.");
+            seats = PlanSeats(options, self.User?.Value ?? throw new UnauthorizedAccessException("Missing Rooms account SID."),
+                Environment.ProcessPath, install, ReadEnrollment, TimeProvider.System);
+        }
         using var certificates = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         certificates.Open(OpenFlags.ReadOnly);
         using var server = FindServerCertificate(certificates.Certificates, options.ServerCertificate);
-        await using var host = await BuildAsync(options, server, Path.Combine(root, "data"));
+        await using var host = await BuildAsync(options, server, Path.Combine(root, "data"), seats);
         return await RunMonitoredAsync(host, host.Services.GetRequiredService<PilotPump>());
+    }
+
+    internal static Options ReadOptions(FileInfo file)
+    {
+        byte[] bytes;
+        using (var input = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (input.Length > MaxConfigurationBytes) throw new InvalidDataException($"Rooms configuration exceeds {MaxConfigurationBytes} bytes.");
+            bytes = new byte[input.Length];
+            input.ReadExactly(bytes);
+        }
+        CheckConsentForm(bytes);
+        var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions {
+            UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false });
+        return options ?? throw new InvalidDataException("Invalid Rooms configuration.");
+    }
+
+    // A consent time without Z would be read with this machine's offset, so the same file would be
+    // accepted on one machine and refused on another. Only a UTC instant ending in Z is accepted.
+    static readonly Regex UtcInstant = new(@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?Z\z", RegexOptions.CultureInvariant);
+
+    static void CheckConsentForm(byte[] bytes)
+    {
+        using var document = JsonDocument.Parse(bytes);
+        if (!document.RootElement.TryGetProperty("Seats", out var seats) || seats.ValueKind != JsonValueKind.Array) return;
+        foreach (var seat in seats.EnumerateArray())
+        {
+            if (seat.ValueKind != JsonValueKind.Object) continue;
+            string family = seat.TryGetProperty("Family", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "with no family";
+            foreach (var member in seat.EnumerateObject())
+                if (member.NameEquals("OperatorConsentUtc") && member.Value.ValueKind != JsonValueKind.Null &&
+                    (member.Value.ValueKind != JsonValueKind.String || !UtcInstant.IsMatch(member.Value.GetString()!)))
+                    throw new InvalidDataException($"Rooms seat {family} has an OperatorConsentUtc that is not a UTC time. " +
+                        "Write it as \"OperatorConsentUtc\": \"2026-12-04T10:00:00Z\"; the trailing Z is required.");
+        }
+    }
+
+    static SeatEnrollment ReadEnrollment(string directory)
+    {
+        var path = Path.Combine(directory, SeatEnrollment.FileName);
+        if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+            throw new UnauthorizedAccessException("Linked seat enrolment record.");
+        if (OperatingSystem.IsWindows()) SeatWorker.RequireProtectedRecord(path);
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (input.Length > SeatEnrollment.MaxBytes) throw new InvalidDataException("Seat enrolment record exceeds 4096 bytes.");
+        var bytes = new byte[input.Length];
+        input.ReadExactly(bytes);
+        return SeatEnrollment.Parse(bytes);
+    }
+
+    // Startup refusals for Seats (decisions 14, 17, 20 and 21). Every refusal stops the host before it
+    // opens its store or listener. enrolment reads the record that Enable-RoomSeats.ps1 wrote.
+    internal static IReadOnlyList<SeatActivation> PlanSeats(Options options, string hostSid, string? image, string install,
+        Func<string, SeatEnrollment> enrolment, TimeProvider clock)
+    {
+        var entries = options.Seats ?? [];
+        if (entries.Length == 0) return [];
+        if (entries.Length > 2) throw new InvalidDataException("Rooms allows at most two seats.");
+        var now = clock.GetUtcNow();
+        var families = new List<NativeFamily>();
+        var ids = new HashSet<Guid>(Ids.SelectMany(pair => new[] { pair.Agent, pair.Provider }));
+        foreach (var entry in entries)
+        {
+            if (entry is null) throw new InvalidDataException("Invalid Rooms seat record.");
+            var family = entry.Family switch {
+                "claude" => NativeFamily.Claude, "codex" => NativeFamily.Codex,
+                _ => throw new InvalidDataException("Rooms seat family must be claude or codex.")
+            };
+            if (families.Contains(family)) throw new InvalidDataException($"Rooms allows one seat per family; {entry.Family} appears twice.");
+            families.Add(family);
+            if (entry.OperatorConsentUtc is not { } consent || consent == default)
+                throw new InvalidDataException($"Rooms seat {entry.Family} has no OperatorConsentUtc.");
+            if (consent > now) throw new InvalidDataException($"Rooms seat {entry.Family} has an OperatorConsentUtc in the future.");
+            if (string.Equals(entry.AccountSid, hostSid, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Rooms seat {entry.Family} uses the Rooms host's own account.");
+            if (!ids.Add(entry.AgentId) || !ids.Add(entry.ProviderId))
+                throw new InvalidDataException($"Rooms seat {entry.Family} identifiers must differ from each other, from the other seat and from the synthetic participants.");
+            SeatRisks.Check(family, entry.AcceptedRisks);
+        }
+        var activations = new List<SeatActivation>();
+        foreach (var entry in entries)
+        {
+            string directory = install.TrimEnd('\\') + @"\rooms-seat-" + entry.Family;
+            var record = enrolment(directory);
+            if (record.Family != entry.Family || record.AgentId != entry.AgentId || record.ProviderId != entry.ProviderId ||
+                record.ModelId != entry.ModelId || !string.Equals(record.AccountSid, entry.AccountSid, StringComparison.OrdinalIgnoreCase) ||
+                record.Executable != entry.Executable ||
+                !string.Equals(record.ExecutableSha256, entry.ExecutableSha256, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(record.ScriptSha256, entry.ScriptSha256, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(record.HostSid, hostSid, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(record.Image, image, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Rooms seat {entry.Family} does not match its enrolment record or this host. Re-run Enable-RoomSeats.ps1.");
+            var seat = new WindowsSeat(record.NativeFamily, entry.AgentId, entry.ProviderId, entry.ModelId, entry.AccountSid, entry.Executable,
+                entry.ExecutableSha256, entry.OperatorConsentUtc!.Value, new SeatLimits(), record.Script, entry.ScriptSha256);
+            try
+            {
+                activations.Add(SeatActivation.Create(seat, entry.AcceptedRisks, new SeatActivationSettings(
+                    "PoeRooms-Seat-" + (seat.Family == NativeFamily.Claude ? "Claude" : "Codex"), directory, image!, hostSid), clock));
+            }
+            catch (ArgumentException e) { throw new InvalidDataException($"Invalid Rooms seat record for {entry.Family}: {e.Message}"); }
+        }
+        return activations;
     }
 
     internal static X509Certificate2 FindServerCertificate(X509Certificate2Collection certificates, string pin) =>
@@ -393,9 +508,12 @@ internal static class RoomsPilot
         return version;
     }
 
-    internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data)
+    internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
+        IReadOnlyList<SeatActivation>? seats = null)
     {
         Validate(options);
+        seats ??= [];
+        if ((options.Seats?.Length ?? 0) != seats.Count) throw new InvalidDataException("Rooms seats were configured but not activated.");
         if (!server.HasPrivateKey || !server.MatchesHostname("127.0.0.1", allowWildcards: false, allowCommonName: false) ||
             !server.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(ext => ext.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.1")) ||
             server.NotBefore.ToUniversalTime() > DateTime.UtcNow ||
@@ -433,12 +551,22 @@ internal static class RoomsPilot
             }));
         });
         builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data));
-        builder.Services.AddSingleton<IRoomPolicy>(new PilotPolicy(actor));
+        // With one seat the second participant is the first synthetic one (decision 21).
+        var synthetic = Ids.Take(2 - seats.Count).ToArray();
+        builder.Services.AddSingleton<IRoomPolicy>(new PilotPolicy(actor,
+            seats.Select(a => (a.Seat.AgentId, a.Seat.ProviderId, "native." + SeatRisks.Name(a.Seat.Family))), synthetic));
         builder.Services.AddSingleton<Func<Caller, bool>>(c => c == actor);
         builder.Services.AddSingleton<Func<string, bool>>(prompt.ContainsCredential);
         builder.Services.AddSingleton(actor);
         var registrations = new List<(AgentRegistration, IProviderAdapter)>();
-        foreach (var (agent, provider) in Ids)
+        foreach (var activation in seats)
+        {
+            var seat = activation.Seat;
+            var adapter = WindowsTurnLauncher.CreateActivatedAdapter(activation, new AgentRegistration(seat.AgentId, seat.ProviderId, seat.ModelId,
+                [Capability.StructuredResponse], "native." + SeatRisks.Name(seat.Family), true, Entitlement.Permitted));
+            registrations.Add((await adapter.DiscoverAsync(default), adapter));
+        }
+        foreach (var (agent, provider) in synthetic)
         {
             var adapter = NativeAdapter.CreateSynthetic(agent, provider);
             registrations.Add((await adapter.DiscoverAsync(default), adapter));
@@ -457,15 +585,23 @@ internal static class RoomsPilot
         catch { await app.DisposeAsync(); throw; }
     }
 
-    internal sealed class PilotPolicy(Caller actor) : IRoomPolicy
+    // A seat's own agent and provider may use only native.<family>; the synthetic identifiers in
+    // use may use only fixture.synthetic. Both need a non-sensitive Roundtable and StructuredResponse only.
+    internal sealed class PilotPolicy(Caller actor, IEnumerable<(Guid Agent, Guid Provider, string Profile)> seats,
+        IEnumerable<(Guid Agent, Guid Provider)> synthetic) : IRoomPolicy
     {
+        public PilotPolicy(Caller actor) : this(actor, [], Ids) { }
+        readonly (Guid Agent, Guid Provider, string Profile)[] permitted =
+            [.. seats, .. synthetic.Select(pair => (pair.Agent, pair.Provider, "fixture.synthetic"))];
+
         public Task<PolicyDecision> AuthorizeTurnAsync(Caller caller, Room room, AgentRegistration agent, TurnRequest request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             bool permitted = caller == actor && room.PolicyVersion == PolicyVersion && room.Mode == RoomMode.Roundtable &&
                 room.Classification == Classification.NonSensitive && room.RoomId == request.RoomId && agent.AgentId == request.AgentId &&
-                Ids.Contains((agent.AgentId, agent.ProviderId)) && room.AllowedProviderIds.Contains(agent.ProviderId) &&
-                agent.ExecutionProfile == "fixture.synthetic" && agent.Enabled && agent.PolicyStatus == Entitlement.Permitted &&
+                this.permitted.Contains((agent.AgentId, agent.ProviderId, agent.ExecutionProfile)) && room.AllowedProviderIds.Contains(agent.ProviderId) &&
+                (agent.ExecutionProfile == "fixture.synthetic" || agent.Capabilities.All(c => c == Capability.StructuredResponse)) &&
+                agent.Enabled && agent.PolicyStatus == Entitlement.Permitted &&
                 request.AllowedCapabilities.All(c => c == Capability.StructuredResponse);
             return Task.FromResult(permitted ? PolicyDecision.Permitted : PolicyDecision.Denied);
         }

@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Text.RegularExpressions;
 
 namespace Poe.Runtime.Windows.Collaboration;
@@ -38,6 +39,8 @@ internal sealed class WindowsManagedPolicyProbe : IManagedPolicyProbe
         ManagedSourceRoot.UserRegistry => UserKey(source.Path),
         ManagedSourceRoot.ProgramFiles => Entry(Roots(Environment.SpecialFolder.ProgramFiles,@"C:\Program Files"),source.Path),
         ManagedSourceRoot.ProgramData => Entry(Roots(Environment.SpecialFolder.CommonApplicationData,@"C:\ProgramData"),source.Path),
+        ManagedSourceRoot.UserProfile => Entry([Profile()],source.Path),
+        ManagedSourceRoot.ProgramDataGuard => Guard(Roots(Environment.SpecialFolder.CommonApplicationData,@"C:\ProgramData"),source.Path),
         _ => ManagedSourceState.Unreadable
     };
 
@@ -47,6 +50,49 @@ internal sealed class WindowsManagedPolicyProbe : IManagedPolicyProbe
         string known=Environment.GetFolderPath(folder,Environment.SpecialFolderOption.DoNotVerify);
         if(string.IsNullOrEmpty(known))throw new InvalidOperationException("Known folder unavailable");
         return new[]{known,documented}.Distinct(StringComparer.OrdinalIgnoreCase);
+    }
+
+    // The profile of the account this worker runs as, which the seat environment also names.
+    static string Profile()
+    {
+        string profile=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile,Environment.SpecialFolderOption.DoNotVerify);
+        if(string.IsNullOrEmpty(profile) || !Path.IsPathFullyQualified(profile))throw new InvalidOperationException("Seat profile unavailable");
+        return profile;
+    }
+
+    // Decision 18: every root's folder must satisfy ProgramDataAccess.Safe.
+    static ManagedSourceState Guard(IEnumerable<string> roots,string name)
+    {
+        foreach(var root in roots)
+            if(!ProgramDataAccess.Safe(ReadFolder(Path.Combine(root,name))))return ManagedSourceState.Present;
+        return ManagedSourceState.Absent;
+    }
+
+    internal static FolderEvidence ReadFolder(string path)=>ReadEntry(path,directory:true);
+
+    // The same evidence for a file: PlainDirectory then means a plain file that is not a link.
+    internal static FolderEvidence ReadEntry(string path,bool directory)
+    {
+        uint attributes=GetFileAttributesW(path);
+        if(attributes==InvalidAttributes)
+        {
+            int error=Marshal.GetLastPInvokeError();
+            if(error is FileNotFound or PathNotFound)return new(false,false,null,false,[]);
+            throw new System.ComponentModel.Win32Exception(error,"inspect "+path);
+        }
+        if(((attributes&DirectoryAttribute)!=0)!=directory || (attributes&ReparseAttribute)!=0)return new(true,false,null,false,[]);
+        FileSystemSecurity security=directory
+            ? new DirectoryInfo(path).GetAccessControl(AccessControlSections.Owner|AccessControlSections.Access)
+            : new FileInfo(path).GetAccessControl(AccessControlSections.Owner|AccessControlSections.Access);
+        var raw=new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(),0);
+        var aces=new List<FolderAce>();
+        if(raw.DiscretionaryAcl!=null)
+            foreach(GenericAce entry in raw.DiscretionaryAcl)
+                aces.Add(entry is CommonAce common && common.AceQualifier is AceQualifier.AccessAllowed or AceQualifier.AccessDenied
+                    ? new(common.AceQualifier==AceQualifier.AccessAllowed,common.SecurityIdentifier.Value,common.AccessMask,
+                        (common.AceFlags&AceFlags.InheritOnly)!=0)
+                    : new(true,"",-1,false));
+        return new(true,true,raw.Owner?.Value,raw.DiscretionaryAcl!=null,aces);
     }
 
     static ManagedSourceState Entry(IEnumerable<string> roots,string relative)

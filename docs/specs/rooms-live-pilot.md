@@ -117,3 +117,60 @@ From the independent security audit of the build. None of these is reachable whi
 4. **Claude's empty `--setting-sources` value is undocumented.** The vector now also passes the documented `--restricted`. Neither has been run against a real client.
 5. **Rows still unverified in `providers.md`:** Codex skill tools reached other than through cloud skills, and the Guardian reviewer tools.
 
+#### Revision 2: PR 3b as it will be built (4 December 2026)
+
+PR 3b above stands. This section adds what the reviews of #67 and #71 and the security audit of #71 handed to it, and settles the points it left open. It is built in two changes. **3b-1** is everything needed for a room with two stand-in seats to run through the production path on a disposable Windows runner. **3b-2** is the operator drill and the operator documents. This section specifies 3b-1.
+
+##### Decisions
+
+14. **A seat is launchable only through the host's activation.** Nothing reachable from a public API starts a client unless it holds a validated `WindowsSeat` with `OperatorConsentUtc`, the accepted-risk set in decision 17, and the host's activation settings (decision 15). `WindowsTurnLauncher.ForEnrolledSeat(seat)` on its own keeps returning `Denied / runtime.client_policy_unverified`. With no `Seats` in `pilot.json` the host behaves exactly as it does on main.
+15. **The Rooms host stays an ordinary account.** It is the dedicated, non-administrator account that already runs `PoeWin.exe rooms`. It holds no seat credential. For each seat, enrolment registers an on-demand scheduled task, `PoeRooms-Seat-Claude` or `PoeRooms-Seat-Codex`, that runs the installed `PoeWin.exe rooms-seat <family>` as the seat account with the credential kept by Task Scheduler, as `Enable-Overnight.ps1` does for the overnight roles. The task's security descriptor lets the host account start it and nobody else except Administrators and SYSTEM. The host writes a ticket naming its pipe into the seat's directory and starts the task. If Task Scheduler cannot give an ordinary account the right to start one task, stop and report it. Do not move the host to SYSTEM or to an administrator to make it work.
+16. **The host checks the worker's image without administrator rights.** Today `SeatBroker` reads `Process.MainModule` of the pipe client, which an ordinary account cannot do across accounts. The worker grants the host account `PROCESS_QUERY_LIMITED_INFORMATION` on its own process before it connects, and the host reads the image path with `QueryFullProcessImageNameW` through a handle opened with only that right. The path must equal the installed, versioned `PoeWin.exe`. A worker that did not grant the right is refused with `runtime.attestation_failed`.
+17. **Open risks are accepted per seat, in writing, in the configuration.** A seat entry gains an optional `AcceptedRisks` array of codes. Each family has a fixed list of codes that must be present before the host will start with that seat, and a code that is not on the family's list is refused. The lists are:
+    - Claude: none.
+    - Codex: `codex.apply_patch_reads` (the tool reads its targets before the read-only sandbox refuses the write).
+
+    A missing or unknown code stops the host at startup with a message that names the code. `security.md` describes each code in one sentence. This is how the owner's decision is recorded. The builder does not add a code to any shipped file or default.
+18. **Two more sources are attested before a Codex client is created,** in the same rule and with the same public diagnostic as decision 6a:
+    - `codex.home_env_file`: `.env` in the seat's Codex home (`%USERPROFILE%\.codex` unless the pinned version resolves it differently) must not exist.
+    - `codex.system_config_parent`: `%ProgramData%\OpenAI` must exist, must be a plain directory, must be owned by Administrators, SYSTEM or TrustedInstaller, and must grant no right to create, write, delete or change permissions to anyone else. Only then does the absence of `OpenAI\Codex` mean anything. Enrolment creates that folder with those rules. If the folder already exists with other rules, enrolment stops and tells the operator, and changes nothing.
+19. **A seat with anything else running in it is refused.** Before the worker creates the job, it lists the processes running under its own account. Anything other than itself and its own console host returns `Denied / runtime.seat_busy`. This is what refuses a launch into a seat whose last process tree was never confirmed gone (Amendment 3, point 6), and it means the operator must be signed out of the seat accounts while a room runs. Record in the PR which processes a seat task really has on the runner.
+20. **Enrolment does not create accounts.** `Enable-RoomSeats.ps1` takes the credentials of accounts the operator created, as `Enable-Overnight.ps1` does. It verifies that each is an enabled local account in this machine's own account database, not an administrator, and different from the Rooms host, the operator, the worker, the overnight author and reviewer, the chat and live accounts and the other seat. This replaces "creates the seat accounts" in PR 3b.
+21. **One seat per family, and one seat is enough.** `Seats` holds at most one Claude and one Codex entry. With one entry, the second participant is the first synthetic participant, so a single real seat can be piloted. Agent and provider identifiers must differ from each other and from the synthetic ones.
+
+##### 3b-1: what to build
+
+Paths: `src/PoeWin/Program.cs` (the Rooms part and the new `rooms-seat` entry), `src/Poe.Providers`, `src/Poe.Runtime.Windows.Collaboration`, `install/`, the test projects for those, `tests/Poe.Collaboration.Integration.Tests`, a new `tests/WindowsRooms.ps1`, `.github/workflows/rooms-integration.yml`, `docs/collaboration/windows-runtime.md`, `providers.md`, `security.md`. Not `release.md` or `README.md`: those belong to 3b-2.
+
+- **Configuration.** `pilot.json` accepts `Seats` as in PR 3b plus `AcceptedRisks`. The size limit rises to 8192 bytes. Startup refuses: more than one seat per family, a missing or future `OperatorConsentUtc`, an invalid seat record, a seat account equal to the host's own, duplicate or synthetic identifiers, and the accepted-risk cases in decision 17. Each refusal has a direct test.
+- **Policy.** `PilotPolicy` permits `native.<family>` only for an enrolled seat's own agent and provider, in a non-sensitive Roundtable room, with the structured-response capability only, and keeps permitting the synthetic profile only for the synthetic identifiers. One direct test per condition.
+- **Host side of a turn.** The activation in decision 15: ticket, task start, pipe, the image check in decision 16, then the existing request and stop protocol. The ticket directory is writable by the host and readable by the seat. The seat's enrolment record in that directory is written by enrolment, readable by host and seat, and writable by neither.
+- **Worker side.** `PoeWin.exe rooms-seat <family>` reads the enrolment record and the ticket, checks its own identity as `ServeFixtureAsync` does, grants the query right in decision 16, and runs the turn through `SeatJob` with the production validation (`fixture:false`). The checks in decisions 18 and 19 run where decision 6a runs. The fixture path used by the boundary drill keeps working unchanged.
+- **Enrolment.** `install/Enable-RoomSeats.ps1` as in PR 3b and decisions 15, 18 and 20. It is safe to re-run, refuses to touch any overnight, chat or live account or task, tags its tasks like the other installers, and has a `-Remove` switch that deletes the seat tasks, tickets and enrolment records and nothing else. It prints the `Seats` fragment for `pilot.json` without `OperatorConsentUtc` and without any accepted risk, and the sign-in steps. `Uninstall.ps1` removes the seat tasks and directories.
+- **Windows integration check,** `tests/WindowsRooms.ps1`, run in CI on a disposable `windows-2025` runner against the published payload. It creates disposable local accounts for the host and two seats, installs, enrols two stand-in seats (the seat fixture executable copied as `claude.exe` and `codex.exe` and pinned by hash) with `Enable-RoomSeats.ps1`, starts the host **as the ordinary host account**, and through the HTTPS API with the operator certificate:
+  - a room with the two stand-in seats reaches `Completed`;
+  - stopping the host mid-turn leaves the room paused, and a restart recovers it without replaying the turn;
+  - a Codex seat without `codex.apply_patch_reads` stops the host at startup;
+  - a planted `.env` in the Codex seat's home, and a `%ProgramData%\OpenAI` that another account may write to, each refuse the Codex turn while the Claude seat still completes;
+  - a second process left running in a seat refuses that seat's turn with `runtime.seat_busy`;
+  - an account other than the host cannot start a seat task, and a process in the seat account that is not the installed `PoeWin.exe` cannot pass the image check;
+  - it removes every account, task, folder and certificate it created, on every path it controls, and refuses to run on a machine that already has a `PoeWin` installation or a managed source.
+- **CI.** `rooms-integration.yml` gains a Windows job that runs the three existing seat drills (`--seat-scratch`, `--seat-boundary`, `--disposable-windows`) from the published executables, as the temporary `checks/` branches did, and `tests/WindowsRooms.ps1`.
+- **Portable tests** for everything that can run on Linux: configuration refusals, the policy conditions, the accepted-risk rule, the two new attestation sources through the injectable probe, the seat-busy rule through an injectable process list, the access-rule decision for `%ProgramData%\OpenAI` as a pure function over owner and rules, and that no public API reaches the launch path without the three things in decision 14.
+- For each guard, record the single-line change that was tried and the check that failed, as in Revision 1.
+
+##### Build notes (3b-1)
+
+Recorded after review of #73. Decisions 14 to 21 are unchanged.
+
+- The worker validates its seat with the enrolment time in place of `OperatorConsentUtc`, because only the host reads `pilot.json`. The host refuses a consent time that is not a UTC instant ending in `Z`.
+- Worker and host both refuse an enrolment record that anyone other than Administrators, SYSTEM or TrustedInstaller may write.
+- The seat-busy check (decision 19) runs before the managed-policy checks (decisions 6a and 18), and nothing waits between those and the client's creation.
+- The worker's ready byte is read inside the 60-second connect bound, so a silent worker is `Denied / runtime.attestation_failed` before anything is sent.
+- The seat task's working directory is the Windows system directory, not the host-writable ticket folder.
+- The limits that remain (what the image check and the seat-busy rule do not cover, consent enforced in the host process, `%ProgramData%\OpenAI` left in place, one diagnostic for every early worker refusal, direct Administrators membership only) are recorded in `security.md`.
+
+##### Still closed after 3b-1
+
+The owner's gates above. No real client is installed, signed in or run by this change. `LivePilotDrill.ps1`, decision 6b's transcript check, the operator's steps in `release.md` and `README.md`, and the question of what else a real client needs in its environment all belong to 3b-2.
+

@@ -40,6 +40,11 @@ public sealed class NativeAdapter : IProviderAdapter
     internal static NativeAdapter ForUnverifiedWindowsSeat(NativeFamily family,AgentRegistration registration,ITurnLauncher launcher,
         bool paidFallback,TimeProvider? clock) => new("native."+FamilyName(family),registration,launcher,paidFallback,clock,pendingClientPolicy:true);
 
+    // Restricted to the Windows composition root. Its launcher is built from a SeatActivation, which
+    // carries the seat's consent, its accepted risks and the host's activation settings.
+    internal static NativeAdapter ForActivatedWindowsSeat(NativeFamily family,AgentRegistration registration,ITurnLauncher launcher,
+        bool paidFallback,TimeProvider? clock) => new("native."+FamilyName(family),registration,launcher,paidFallback,clock);
+
     // Deterministic built-in for an unconnected demo. It has no process or I/O.
     public static IProviderAdapter CreateSynthetic(Guid agentId,Guid providerId) =>
         new NativeAdapter("fixture.synthetic",new(agentId,providerId,"synthetic-v1",[Capability.StructuredResponse],

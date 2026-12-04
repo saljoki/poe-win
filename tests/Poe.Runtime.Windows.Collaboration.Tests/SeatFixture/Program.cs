@@ -34,6 +34,7 @@ internal static class FixedSeatProbe
     static async Task<int> Run(NativeFamily family)
     {
         string plan=Path.Combine(AppContext.BaseDirectory,family+".observation.json");
+        if (!File.Exists(plan)) return await RoomsStandIn(family);
         var observation=JsonSerializer.Deserialize<SeatObservation>(File.ReadAllBytes(plan))!;
         using var report=FixtureReport.Connect(observation.ReportPipe);
         using var writer=new BinaryWriter(report);
@@ -111,6 +112,36 @@ internal static class FixedSeatProbe
             return 0;
         }
         catch {writer.Write(stage);writer.Flush();return 20+stage;}
+    }
+
+    // tests/WindowsRooms.ps1 installs this stand-in as claude.exe and codex.exe with no observation
+    // plan. It checks what it can see for itself, then answers like the client or, for a participant
+    // whose role is fixture-hold, waits until its job is terminated.
+    [SupportedOSPlatform("windows")]
+    static async Task<int> RoomsStandIn(NativeFamily family)
+    {
+        using (var current=WindowsIdentity.GetCurrent())
+            if (new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator)) return 31;
+        string cwd=Path.TrimEndingDirectorySeparator(Environment.CurrentDirectory);
+        if (!Path.GetFileName(cwd).StartsWith("PoeRoom-",StringComparison.Ordinal) ||
+            !string.Equals(cwd,Path.TrimEndingDirectorySeparator(Path.GetTempPath()),StringComparison.OrdinalIgnoreCase) ||
+            Directory.EnumerateFileSystemEntries(cwd).Any()) return 32;
+        foreach(var key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CODEX_HOME"})
+            if (Environment.GetEnvironmentVariable(key)!=null) return 33;
+        using var prompt=JsonDocument.Parse(await Console.In.ReadToEndAsync());
+        var role=prompt.RootElement.GetProperty("role").GetString();
+        if (role=="fixture-hold") { await Task.Delay(TimeSpan.FromMinutes(10)); return 34; }
+        if (role!="fixture-complete") return 35;
+        if (family==NativeFamily.Claude)
+            Console.WriteLine("""{"type":"result","subtype":"success","is_error":false,"result":"synthetic seat response"}""");
+        else
+        {
+            Console.WriteLine("""{"type":"thread.started"}""");
+            Console.WriteLine("""{"type":"turn.started"}""");
+            Console.WriteLine("""{"type":"item.completed","item":{"type":"agent_message","text":"synthetic seat response"}}""");
+            Console.WriteLine("""{"type":"turn.completed"}""");
+        }
+        return 0;
     }
 
     [StructLayout(LayoutKind.Sequential)]

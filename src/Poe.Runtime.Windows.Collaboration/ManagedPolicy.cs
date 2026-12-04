@@ -5,7 +5,10 @@ using Poe.Providers;
 namespace Poe.Runtime.Windows.Collaboration;
 
 internal enum ManagedSourceState { Absent, Present, Unreadable }
-internal enum ManagedSourceRoot { ProgramFiles, ProgramData, MachineRegistry64, MachineRegistry32, UserRegistry }
+internal enum ManagedSourceRoot { ProgramFiles, ProgramData, MachineRegistry64, MachineRegistry32, UserRegistry,
+    // Decision 18. UserProfile is the seat's own profile. ProgramDataGuard is a folder whose access
+    // rules are checked: Absent means the rule in ProgramDataAccess.Safe holds, Present that it does not.
+    UserProfile, ProgramDataGuard }
 
 // One administrator-managed configuration source that the pinned client reads and that the
 // fixed command line cannot switch off. Reason is internal: it never reaches a TurnResult.
@@ -42,11 +45,21 @@ internal static class ManagedPolicy
         new("codex.machine_policy_key_32",NativeFamily.Codex,ManagedSourceRoot.MachineRegistry32,@"SOFTWARE\Policies\OpenAI\Codex"),
     ];
 
+    // Decision 18 adds two Codex conditions to the same rule and diagnostic. The parent guard comes
+    // first: the absence of OpenAI\Codex means something only while nobody else can create it.
+    internal static readonly ImmutableArray<ManagedPolicySource> SeatSources = [
+        new("codex.system_config_parent",NativeFamily.Codex,ManagedSourceRoot.ProgramDataGuard,"OpenAI"),
+        ..Sources,
+        new("codex.home_env_file",NativeFamily.Codex,ManagedSourceRoot.UserProfile,@".codex\.env"),
+    ];
+
     // Returns the first source that is not proven absent, or null when every source of the family is absent.
-    internal static ManagedPolicyFinding? Inspect(NativeFamily family,IManagedPolicyProbe probe)
+    internal static ManagedPolicyFinding? Inspect(NativeFamily family,IManagedPolicyProbe probe) => Inspect(family,probe,Sources);
+
+    internal static ManagedPolicyFinding? Inspect(NativeFamily family,IManagedPolicyProbe probe,ImmutableArray<ManagedPolicySource> sources)
     {
         ArgumentNullException.ThrowIfNull(probe);
-        foreach(var source in Sources)
+        foreach(var source in sources)
         {
             if(source.Family!=family)continue;
             ManagedSourceState state;
@@ -59,10 +72,13 @@ internal static class ManagedPolicy
 
     // Runs after the executable pin check. start creates the scratch and the client process;
     // it is called only when no managed source exists.
+    internal static Task<TurnResult> GuardAsync(NativeFamily family,IManagedPolicyProbe probe,
+        Action<ManagedPolicyFinding>? refused,Func<Task<TurnResult>> start) => GuardAsync(family,probe,refused,start,Sources);
+
     internal static async Task<TurnResult> GuardAsync(NativeFamily family,IManagedPolicyProbe probe,
-        Action<ManagedPolicyFinding>? refused,Func<Task<TurnResult>> start)
+        Action<ManagedPolicyFinding>? refused,Func<Task<TurnResult>> start,ImmutableArray<ManagedPolicySource> sources)
     {
-        var finding=Inspect(family,probe);
+        var finding=Inspect(family,probe,sources);
         if(finding!=null)
         {
             refused?.Invoke(finding);
