@@ -19,6 +19,8 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
     readonly Dictionary<(Guid Actor,Guid Key,Guid? Room),(string Input,Room Ack)> receipts=[];
     internal int FailCompletions;
     internal bool LoseCompletionAck;
+    // The last result the engine asked the store to settle, before the store applies its own rules.
+    internal TurnResult? LastSubmitted;
     internal void SetHeader(Guid id,Func<Room,Room> change) => Get(id).Current=change(Get(id).Current);
     internal bool LoseNextTransition;
     internal void SeedPause(Guid id,string reason)=>Append(Get(id),RoomTransitions.ApplySystem(Get(id).Current.State,reason));
@@ -94,6 +96,7 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
     }
     public Task<Room> CompleteAsync(Guid roomId,Guid turnId,TurnResult result,MessageWrite? message,CancellationToken ct)
     {
+        LastSubmitted=result;
         if (FailCompletions>0) { FailCompletions--; throw new IOException("simulated owner loss"); }
         var s=Get(roomId);
         if (s.Closed.TryGetValue(turnId,out var prior))

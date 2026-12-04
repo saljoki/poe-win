@@ -1,0 +1,173 @@
+using System.Collections.Immutable;
+using Poe.Contracts;
+
+namespace EngineScenarios;
+
+// Amendment 3: a turn settles after the host stop, an operator pause or cancel, or a deadline.
+// Only an adapter's Unknown survives that; every other late result keeps the earlier rewriting.
+internal static class LateSettlementChecks
+{
+    const string Cleanup = "runtime.cleanup_unverified";
+    static readonly TokenUsage Usage=new(7,3);
+
+    internal enum Situation { HostStop, OperatorPause, OperatorCancel, TurnDeadline, RoomDeadline }
+
+    static async Task<Guid> Started(Fixture d)
+    {
+        var room=await d.Service.CreateRoomAsync(d.Operator,new(Guid.NewGuid(),null,"Late settlement",RoomMode.Roundtable,
+            [new(d.A,"author"),new(d.B,"critic")],RoomLimits.Pilot,Classification.NonSensitive),default);
+        room=await d.Service.PostMessageAsync(d.Operator,room.RoomId,new(room.Version,Guid.NewGuid(),[],MessageKind.Question,null,"Brief"),default);
+        room=await d.Service.CommandAsync(d.Operator,room.RoomId,RoomAction.Start,new(room.Version,Guid.NewGuid()),default);
+        return room.RoomId;
+    }
+    static async Task<Room> Act(Fixture d,Guid r,RoomAction action)
+    {
+        var room=await d.Service.GetRoomAsync(d.Operator,r,default);
+        return await d.Service.CommandAsync(d.Operator,r,action,new(room.Version,Guid.NewGuid()),default);
+    }
+    static async Task<ImmutableArray<RoomEvent>> History(Fixture d,Guid r)
+    {
+        var all=ImmutableArray.CreateBuilder<RoomEvent>(); long cursor=0;
+        while (true)
+        {
+            var page=await d.Service.EventsAsync(d.Operator,r,cursor,50,default);
+            if (page.NextCursor==cursor) return all.ToImmutable();
+            all.AddRange(page.Items); cursor=page.NextCursor;
+        }
+    }
+    static bool SameSlot(TurnRequest a,TurnRequest b)=>a.AgentId==b.AgentId && a.Purpose==b.Purpose && a.Round==b.Round && a.TurnId!=b.TurnId;
+
+    // One dispatch whose adapter reply arrives after the situation has taken effect.
+    static async Task<(Fixture Driver,Guid Room)> Late(Situation? situation,Func<CancellationToken,TurnResult> reply)
+    {
+        var d=new Fixture(); var r=await Started(d);
+        using var host=new CancellationTokenSource();
+        // Room time is one hour and turn time twelve minutes: leave ten minutes of room time.
+        if (situation==Situation.RoomDeadline) d.Advance(TimeSpan.FromMinutes(50));
+        d.Reply=async (_,ct)=>
+        {
+            switch (situation)
+            {
+                case Situation.HostStop: host.Cancel(); break;
+                case Situation.OperatorPause: await Act(d,r,RoomAction.Pause); break;
+                case Situation.OperatorCancel: await Act(d,r,RoomAction.Cancel); break;
+                case Situation.TurnDeadline: d.Advance(TimeSpan.FromMinutes(12)); break;
+                case Situation.RoomDeadline: d.Advance(TimeSpan.FromMinutes(10)); break;
+            }
+            return reply(ct);
+        };
+        await d.Step(r,host.Token);
+        return (d,r);
+    }
+
+    sealed record Expect(TurnStatus Stored,string? StoredCode,TurnStatus Sent,string? SentCode,RoomState State,string Reason);
+
+    static async Task Verify(Action<bool,string> check,Situation situation,Func<CancellationToken,TurnResult> reply,
+        TokenUsage? usage,Expect expect,string name)
+    {
+        var (d,r)=await Late(situation,reply);
+        var h=await History(d,r);
+        var turn=h.Single(e=>e.Kind==EventKind.TurnCompleted).Turn!;
+        var lastState=h.Last(e=>e.Kind==EventKind.StateChanged);
+        var room=await d.Service.GetRoomAsync(d.Operator,r,default);
+        check(d.Calls.Count==1 && turn.TurnId==d.Calls[0].TurnId &&
+            turn.Status==expect.Stored && turn.DiagnosticCode==expect.StoredCode && turn.Usage==usage &&
+            d.Submitted is {} sent && sent.Status==expect.Sent && sent.DiagnosticCode==expect.SentCode && sent.Usage==usage &&
+            sent.Answer==null && !h.Any(e=>e.Message?.TurnId==d.Calls[0].TurnId) &&
+            room.State==expect.State && lastState.State==expect.State && lastState.Reason==expect.Reason &&
+            !await d.Step(r) && d.Calls.Count==1,name);
+    }
+
+    // Behaviour on main before Amendment 3. These must keep passing unchanged.
+    static Expect Rewritten(Situation situation) => situation switch {
+        Situation.HostStop=>new(TurnStatus.Cancelled,"engine.hostStopped",TurnStatus.Cancelled,"engine.hostStopped",RoomState.Paused,RoomReasons.HostStopped),
+        Situation.OperatorPause=>new(TurnStatus.Cancelled,null,TurnStatus.Cancelled,null,RoomState.Paused,RoomReasons.OperatorPause),
+        Situation.OperatorCancel=>new(TurnStatus.Cancelled,null,TurnStatus.Cancelled,null,RoomState.Cancelled,RoomReasons.OperatorCancel),
+        Situation.TurnDeadline=>new(TurnStatus.TimedOut,null,TurnStatus.TimedOut,null,RoomState.Paused,RoomReasons.TimedOut),
+        _=>new(TurnStatus.TimedOut,null,TurnStatus.TimedOut,null,RoomState.Completed,RoomReasons.RoomDeadline) };
+
+    internal static async Task RunPinned(Action<bool,string> check)
+    {
+        foreach (var situation in Enum.GetValues<Situation>())
+        {
+            await Verify(check,situation,_=>new TurnResult(TurnStatus.Success,"late answer",Usage,null,[]),Usage,Rewritten(situation),
+                $"late Success after {situation} is recorded exactly as before Amendment 3");
+            foreach (var status in new[]{TurnStatus.Failed,TurnStatus.Denied,TurnStatus.AuthRequired,TurnStatus.UsageLimited})
+                await Verify(check,situation,_=>new TurnResult(status,null,Usage,"provider.stop",[]),Usage,Rewritten(situation),
+                    $"late {status} after {situation} is recorded exactly as before Amendment 3");
+            await Verify(check,situation,ct=>throw new OperationCanceledException(ct),null,Rewritten(situation),
+                $"thrown cancellation after {situation} is recorded exactly as before Amendment 3");
+        }
+    }
+
+    internal static async Task RunUnknown(Action<bool,string> check)
+    {
+        var unknown=new TurnResult(TurnStatus.Unknown,null,Usage,Cleanup,[]);
+        foreach (var situation in Enum.GetValues<Situation>())
+        {
+            // Rule 2.6 of the store: a completion that commits while the room is not Running is stored as Cancelled.
+            bool operatorStop=situation is Situation.OperatorPause or Situation.OperatorCancel;
+            var expect=operatorStop
+                ? Rewritten(situation) with {Sent=TurnStatus.Unknown,SentCode=Cleanup}
+                : new Expect(TurnStatus.Unknown,Cleanup,TurnStatus.Unknown,Cleanup,RoomState.Paused,RoomReasons.TurnUnknown);
+            await Verify(check,situation,_=>unknown,Usage,expect,operatorStop
+                ? $"late Unknown after {situation} is settled as Unknown by the engine and keeps the operator's state and reason"
+                : $"late Unknown after {situation} is stored as Unknown with its diagnostic and usage and pauses with turnUnknown");
+        }
+
+        // Point 3: pause, then Start before the old turn settles, then the old turn settles Unknown.
+        {
+            var d=new Fixture(); var r=await Started(d);
+            var entered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release=new TaskCompletionSource<TurnResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            d.Reply=(_,_)=>{ entered.SetResult(); return release.Task; };
+            var inFlight=d.Step(r);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Act(d,r,RoomAction.Pause); await Act(d,r,RoomAction.Start);
+            bool waited=!await d.Step(r);
+            release.SetResult(unknown); await inFlight;
+            var h=await History(d,r);
+            check(waited && h[^1] is {Kind:EventKind.StateChanged,State:RoomState.Paused,Reason:RoomReasons.TurnUnknown} &&
+                h[^2].Kind==EventKind.TurnCompleted && d.Submitted?.Status==TurnStatus.Unknown &&
+                !await d.Step(r) && d.Calls.Count==1,
+                "an Unknown that settles after pause and Start pauses the restarted room with turnUnknown and dispatches nothing");
+            await Act(d,r,RoomAction.Start); d.Reply=(_,_)=>Task.FromResult(new TurnResult(TurnStatus.Success,"answer",null,null,[]));
+            await d.Step(r);
+            check(d.Calls.Count==2 && SameSlot(d.Calls[0],d.Calls[1]),"Start after that turnUnknown dispatches the slot again with a new turn id");
+        }
+
+        // Point 4: a crash between the Unknown settlement and its pause write.
+        foreach (bool hostStops in new[]{false,true})
+        {
+            var d=new Fixture(); var r=await Started(d);
+            using var host=new CancellationTokenSource();
+            d.LoseNextTransition=true;
+            d.Reply=(_,_)=>{ if (hostStops) host.Cancel(); return Task.FromResult(unknown); };
+            bool lost=false;
+            try { await d.Step(r,host.Token); } catch (IOException) { lost=true; }
+            var settled=await History(d,r);
+            d.Reopen();
+            bool idle=!await d.Step(r);
+            var h=await History(d,r);
+            check(lost && settled[^1].Turn is {Status:TurnStatus.Unknown,DiagnosticCode:Cleanup} t && t.Usage==Usage &&
+                idle && h.Length==settled.Length+1 && h[^1] is {State:RoomState.Paused,Reason:RoomReasons.TurnUnknown} &&
+                d.Calls.Count==1,
+                "after a crash before the pause write the next step writes turnUnknown and dispatches nothing, host stopping="+hostStops);
+            await Act(d,r,RoomAction.Start); d.Reply=(_,_)=>Task.FromResult(new TurnResult(TurnStatus.Success,"answer",null,null,[]));
+            await d.Step(r);
+            check(d.Calls.Count==2 && SameSlot(d.Calls[0],d.Calls[1]),
+                "Start after the re-derived turnUnknown dispatches the slot again with a new turn id, host stopping="+hostStops);
+        }
+
+        // Point 1: the engine. prefix scrub still applies first.
+        foreach (bool hostStops in new[]{false,true})
+        {
+            var (d,r)=await Late(hostStops?Situation.HostStop:null,
+                _=>new TurnResult(TurnStatus.Unknown,null,Usage,"engine.hostStopped",[]));
+            var h=await History(d,r);
+            check(h.Single(e=>e.Kind==EventKind.TurnCompleted).Turn is {Status:TurnStatus.Unknown,DiagnosticCode:"provider.diagnostic"} &&
+                h[^1] is {State:RoomState.Paused,Reason:RoomReasons.TurnUnknown} && h.All(e=>e.Reason!=RoomReasons.HostStopped),
+                "an Unknown with an engine. diagnostic is stored as provider.diagnostic and pauses with turnUnknown, host stopping="+hostStops);
+        }
+    }
+}

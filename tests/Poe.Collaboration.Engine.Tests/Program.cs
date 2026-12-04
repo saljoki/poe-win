@@ -419,4 +419,5 @@ async Task Synthesis()
 }
 await CredentialChecks.Run(Check);await Settlement();await PolicyGuards();await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
 await HistoryChecks.Run(Check);
+await LateSettlementChecks.RunPinned(Check);
 Console.WriteLine($"{checks} engine assertions passed.");
