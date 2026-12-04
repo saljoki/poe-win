@@ -101,7 +101,7 @@ internal static class SeatBroker
                 return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
             // Same-account processes may open their ticket. Require the expected trusted broker image,
             // read without administrator rights (decision 16).
-            if(ClientImage(pid)==null)
+            if(!string.Equals(ClientImage(pid),brokerImage,StringComparison.OrdinalIgnoreCase))
                 return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
             sent=true;
             await WriteAsync(pipe,request,ct);
