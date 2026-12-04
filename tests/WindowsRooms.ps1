@@ -130,7 +130,7 @@ function Invoke-Enrolment([string]$Mode,[string]$Fragment) {
 }
 
 function Write-Pilot([object[]]$Seats,[bool]$CodexRisk=$true) {
-    $consent = [DateTime]::UtcNow.AddMinutes(-1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $consent = Get-PoeUtcStamp ([DateTime]::UtcNow.AddMinutes(-1))
     $entries = foreach ($seat in $Seats) {
         $entry = [ordered]@{}
         foreach ($property in $seat.PSObject.Properties) { $entry[$property.Name] = $property.Value }
@@ -183,8 +183,8 @@ function Send-Api([string]$Path,$Body,[int]$Expected=200) {
     return ($text | ConvertFrom-Json).data
 }
 
-function Start-Room([string]$Title,[string]$ClaudeRole,[string]$CodexRole) {
-    $participants = @([ordered]@{agentId=$script:claudeAgent;role=$ClaudeRole},[ordered]@{agentId=$script:codexAgent;role=$CodexRole})
+function Start-Room([string]$Title,[string]$ClaudeRole,[string]$CodexRole,[string]$SecondAgent=$script:codexAgent) {
+    $participants = @([ordered]@{agentId=$script:claudeAgent;role=$ClaudeRole},[ordered]@{agentId=$SecondAgent;role=$CodexRole})
     $room = Send-Api '/rooms' ([ordered]@{idempotencyKey=[guid]::NewGuid().ToString();projectId=$null;title=$Title;mode='roundtable';
         participants=$participants;limits=[ordered]@{maxRounds=3;maxTurns=7;turnTimeoutSeconds=720;roomTimeoutSeconds=3600;contextBytes=65536};
         classification='nonSensitive'}) 201
@@ -446,11 +446,34 @@ try {
     [void](Show-Turns $hold)
     if ($room.state -ne 'paused' -or $again.state -ne 'paused' -or $again.version -ne $room.version -or
         @($events | Where-Object kind -eq 'turnClaimed').Count -ne $claimed -or
-        @($settled | Where-Object { $_.agentId -eq $claudeAgent -and $_.status -in @('unknown','cancelled') }).Count -ne 1) {
+        @($settled | Where-Object { $_.agentId -eq $claudeAgent -and $_.status -eq 'unknown' }).Count -ne 1) {
         Fail "after restart: $($room.state)/$($again.state), claims $claimed -> $(@($events | Where-Object kind -eq 'turnClaimed').Count)"
     }
     if (@(Get-AccountProcesses $claudeAccount | Where-Object { $_.Name -ieq 'claude' }).Count) { Fail 'the turn was replayed after restart' }
     Pass "the room stays paused after a restart and the turn is not replayed (reason $($events[-1].reason))"
+
+    Step 'worker killed mid-turn'
+    $killed = Start-Room 'Worker killed mid-turn' 'fixture-hold' 'fixture-complete'
+    $until = [DateTime]::UtcNow.AddSeconds(90)
+    do {
+        Start-Sleep -Milliseconds 500
+        $client = @(Get-AccountProcesses $claudeAccount | Where-Object { $_.Name -ieq 'claude' })
+    } until ($client.Count -or [DateTime]::UtcNow -ge $until)
+    if (-not $client.Count) { Fail 'the held Claude stand-in never started' }
+    $workers = @(Show-AccountProcesses $claudeAccount 'the Claude seat before its worker is killed' | Where-Object { $_.Name -ieq 'PoeWin' })
+    if ($workers.Count -ne 1) { Fail "expected one seat worker, found $($workers.Count)" }
+    Stop-Process -Id $workers[0].Id -Force
+    $room = Wait-Room $killed 60
+    $claims = @((Get-Api "/rooms/$killed/events?after=0&limit=100").items | Where-Object kind -eq 'turnClaimed').Count
+    $turns = @(Get-Turns $killed)
+    $text = Show-Turns $killed
+    if ($room.state -ne 'paused' -or $turns.Count -ne 1 -or $turns[0].agentId -ne $claudeAgent -or $turns[0].status -ne 'unknown' -or
+        $turns[0].diagnosticCode -cne 'runtime.cleanup_unverified') { Fail "worker killed: room $($room.state): $text" }
+    if (-not (Wait-AccountIdle $claudeAccount 30)) { [void](Show-AccountProcesses $claudeAccount 'the Claude seat after its worker was killed'); Fail 'seat processes survived the worker' }
+    Start-Sleep -Seconds 5
+    $again = Get-Api "/rooms/$killed"
+    if ($again.state -ne 'paused' -or @((Get-Api "/rooms/$killed/events?after=0&limit=100").items | Where-Object kind -eq 'turnClaimed').Count -ne $claims) { Fail 'a turn was claimed after the worker was killed' }
+    Pass 'a seat worker killed mid-turn with the host alive settles the turn unknown/runtime.cleanup_unverified, pauses the room, claims no further turn and leaves the seat idle'
 
     Step 'seat busy'
     $busy = Start-AsUser $codexAccount (Join-Path ([Environment]::SystemDirectory) 'PING.EXE') @('-n','600','127.0.0.1')
@@ -480,6 +503,42 @@ try {
         Set-Acl -LiteralPath $openAi -AclObject $restore
     }
     if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $openAi))) { Fail 'the folder rules were not restored' }
+
+    Step 'unprotected enrolment record'
+    $recordPath = "$root\rooms-seat-claude\seat.json"
+    $recordRules = (Get-Acl -LiteralPath $recordPath).GetSecurityDescriptorSddlForm('Owner,Access')
+    & icacls $recordPath /grant "*$($hostAccount.Sid):(W)" | Out-Null
+    if ($LASTEXITCODE) { Fail 'could not open the record for the drill' }
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $unprotected = Start-Room 'Unprotected record' 'fixture-complete' 'fixture-complete'
+        $clientSeen = $false
+        $until = [DateTime]::UtcNow.AddSeconds(240)
+        do {
+            if (@(Get-AccountProcesses $claudeAccount | Where-Object { $_.Name -ieq 'claude' }).Count) { $clientSeen = $true }
+            $room = Get-Api "/rooms/$unprotected"
+            if ($room.state -eq 'running') { Start-Sleep -Milliseconds 500 }
+        } while ($room.state -eq 'running' -and [DateTime]::UtcNow -lt $until)
+        $elapsed = $clock.Elapsed.TotalSeconds
+        $turns = @(Get-Turns $unprotected)
+        $text = Show-Turns $unprotected
+        if ($room.state -ne 'paused' -or $turns.Count -ne 1 -or $turns[0].agentId -ne $claudeAgent -or $turns[0].status -ne 'denied' -or
+            $turns[0].diagnosticCode -cne 'runtime.attestation_failed' -or $clientSeen -or $elapsed -lt 55) {
+            Fail "unprotected record: room $($room.state) after $([int]$elapsed) s, client seen $clientSeen`: $text"
+        }
+        Pass "the seat worker refuses an enrolment record the host may write: the Claude turn is denied/runtime.attestation_failed after $([int]$elapsed) s and no client starts"
+    } finally {
+        $restore = Get-Acl -LiteralPath $recordPath
+        $restore.SetSecurityDescriptorSddlForm($recordRules,'Owner,Access')
+        Set-Acl -LiteralPath $recordPath -AclObject $restore
+    }
+    if ((Get-Acl -LiteralPath $recordPath).GetSecurityDescriptorSddlForm('Owner,Access') -cne $recordRules) { Fail 'the record rules were not restored exactly' }
+    if (-not (Wait-AccountIdle $claudeAccount 30)) { Fail 'the Claude seat did not become idle' }
+    $recovered = Start-Room 'After the record is protected again' 'fixture-complete' 'fixture-complete'
+    $room = Wait-Room $recovered
+    $text = Show-Turns $recovered
+    if ($room.state -ne 'completed') { Fail "room after restoring the record ended $($room.state): $text" }
+    Pass 'with the record rules restored exactly, a room completes again'
 
     Step 'only the host may start a seat task'
     foreach ($family in @('claude','codex')) {
@@ -524,6 +583,24 @@ try {
     $text = Show-Turns $final
     if ($room.state -ne 'completed') { Fail "room after re-enrolment ended $($room.state): $text" }
     Pass 're-running Enable-RoomSeats restores the seat task and a room completes again'
+
+    Step 'one seat and a synthetic participant'
+    Stop-Host
+    Write-Pilot @($claudeSeat)
+    $agents = @(Start-Host)
+    $native = @($agents | Where-Object { $_.executionProfile -ceq 'native.claude' -and $_.agentId -eq $claudeAgent -and $_.enabled })
+    $synthetic = @($agents | Where-Object { $_.executionProfile -ceq 'fixture.synthetic' -and $_.enabled })
+    if ($agents.Count -ne 2 -or $native.Count -ne 1 -or $synthetic.Count -ne 1) { Fail "agents with one seat: $($agents | ConvertTo-Json -Compress)" }
+    Pass 'with only the Claude seat in pilot.json the host offers native.claude and one synthetic participant'
+    $mixed = Start-Room 'One seat and a synthetic participant' 'fixture-complete' 'Reviewer' $synthetic[0].agentId
+    $room = Wait-Room $mixed
+    $text = Show-Turns $mixed
+    $turns = @(Get-Turns $mixed)
+    if ($room.state -ne 'completed' -or @($turns | Where-Object status -ne 'success').Count -or
+        -not @($turns | Where-Object agentId -eq $claudeAgent).Count -or -not @($turns | Where-Object agentId -eq $synthetic[0].agentId).Count) {
+        Fail "room with one seat ended $($room.state): $text"
+    }
+    Pass "a room with the Claude seat and the synthetic participant reaches Completed ($($turns.Count) turns)"
 } catch {
     Write-Host "WindowsRooms failed at step '$script:step': $($_.Exception.Message)"
     throw
