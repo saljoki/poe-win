@@ -343,13 +343,14 @@ internal static class Program
                 };
                 bool success = status == TurnStatus.Success, unknown = status == TurnStatus.Unknown;
                 var message = success ? Answer(req, "late " + stop) : null;
-                var result = new TurnResult(status, message?.Content, usage, unknown ? "runtime.cleanup_unverified" : status == TurnStatus.Failed ? "provider.stop" : null, []);
+                var result = new TurnResult(status, message?.Content, usage, unknown ? "runtime.cleanup_unverified" : status == TurnStatus.Failed ? "provider.stop" : null,
+                    unknown ? ["late position"] : []);
                 room = db.CompleteAsync(room.RoomId, req.TurnId, result, message, None).Result;
                 var events = Events(db, room).Items;
                 Check(events.Last().Turn is { } t && t.TurnId == req.TurnId && t.Usage == usage && t.Disagreements.IsEmpty &&
                     t.Status == (unknown ? TurnStatus.Unknown : TurnStatus.Cancelled) &&
                     t.DiagnosticCode == (unknown ? "runtime.cleanup_unverified" : null) && events.All(e => e.Message?.TurnId != req.TurnId),
-                    unknown ? $"{stop} completion submitted as Unknown is stored as Unknown with its diagnostic and usage and no message"
+                    unknown ? $"{stop} completion submitted as Unknown with disagreements is stored as Unknown with its diagnostic and usage, no disagreements and no message"
                         : $"{stop} completion submitted as {status} is stored as Cancelled with its usage exactly as before");
                 if (unknown)
                 {

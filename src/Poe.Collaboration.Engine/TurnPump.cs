@@ -169,17 +169,19 @@ public sealed partial class RoomService
         catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
     }
 
-    // An adapter's Unknown stays Unknown (Amendment 3). If validation or the reply screen
-    // refuses any of it, keep only usage that validates and record provider.diagnostic.
+    // An adapter's Unknown stays Unknown (Amendment 3) with only its diagnostic and usage. If
+    // validation or the reply screen refuses any of it, keep only usage that validates and
+    // record provider.diagnostic. A host-reserved code is never taken from an adapter.
     TurnResult Unverified(TurnResult raw)
     {
         bool screened=false;
         bool accepted=Valid(raw.Validate) &&
             Valid(()=>screened=raw.DiagnosticCode=="reply.sensitive" || SensitiveResult(raw)) && !screened;
         var usage=raw.Usage is {} reported && Valid(reported.Validate)?reported:null;
-        var code=!accepted || raw.DiagnosticCode?.StartsWith("engine.",StringComparison.Ordinal)==true
+        var code=!accepted || raw.DiagnosticCode==RoomReasons.RecoveredUnknown ||
+            raw.DiagnosticCode?.StartsWith("engine.",StringComparison.Ordinal)==true
             ? "provider.diagnostic" : raw.DiagnosticCode;
-        return new(TurnStatus.Unknown,null,usage,code,accepted?raw.Disagreements:[]);
+        return new(TurnStatus.Unknown,null,usage,code,[]);
     }
 
     async Task<(TurnResult Result,MessageWrite? Message)> Invoke(Caller caller,ActiveTurn turn,

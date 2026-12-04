@@ -201,6 +201,49 @@ internal static class LateSettlementChecks
                 "a refused Unknown "+name+" is stored as Unknown / provider.diagnostic and pauses with turnUnknown");
         }
 
+        // Point 1: an accepted Unknown keeps only its diagnostic and usage, and never a host-reserved code.
+        foreach (bool hostStops in new[]{false,true})
+            foreach (var (name,reply,code) in new (string,TurnResult,string)[]{
+                ("carrying disagreements",new(TurnStatus.Unknown,null,Usage,Cleanup,["A position from an unverified seat."]),Cleanup),
+                ("carrying the recoveredUnknown code",new(TurnStatus.Unknown,null,Usage,RoomReasons.RecoveredUnknown,[]),"provider.diagnostic")})
+            {
+                var (d,r)=await Late(hostStops?Situation.HostStop:null,_=>reply);
+                var h=await History(d,r);
+                check(h.Single(e=>e.Kind==EventKind.TurnCompleted).Turn is {Status:TurnStatus.Unknown} t && t.DiagnosticCode==code &&
+                    t.Usage==Usage && t.Disagreements.IsEmpty && h[^1] is {State:RoomState.Paused,Reason:RoomReasons.TurnUnknown},
+                    $"an accepted Unknown {name} is stored with diagnostic {code}, its usage and no disagreements, host stopping={hostStops}");
+            }
+
+        // Point 1 with points 3 and 5: a refused Unknown under an operator stop or after the turn deadline.
+        foreach (var situation in new[]{Situation.OperatorPause,Situation.OperatorCancel,Situation.TurnDeadline})
+        {
+            var expect=situation==Situation.TurnDeadline
+                ? new Expect(TurnStatus.Unknown,"provider.diagnostic",RoomState.Paused,RoomReasons.TurnUnknown)
+                : Rewritten(situation) with {Stored=TurnStatus.Unknown,StoredCode="provider.diagnostic"};
+            await Verify(check,situation,_=>new TurnResult(TurnStatus.Unknown,"leaked answer",Usage,Cleanup,[]),Usage,expect,
+                $"a refused Unknown after {situation} is stored as Unknown / provider.diagnostic with the room state and reason of points 3 and 5");
+        }
+
+        // Point 6: the old turn settles Unknown while the room is still Paused; Start then dispatches again.
+        {
+            var d=new Fixture(); var r=await Started(d);
+            var entered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release=new TaskCompletionSource<TurnResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            d.Reply=(_,_)=>{ entered.SetResult(); return release.Task; };
+            var inFlight=d.Step(r);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Act(d,r,RoomAction.Pause);
+            release.SetResult(unknown); await inFlight;
+            bool idle=!await d.Step(r);
+            await Act(d,r,RoomAction.Start); d.Reply=(_,_)=>Task.FromResult(new TurnResult(TurnStatus.Success,"answer",null,null,[]));
+            await d.Step(r);
+            var h=await History(d,r);
+            check(idle && h.Count(e=>e.Turn is {Status:TurnStatus.Unknown,DiagnosticCode:Cleanup})==1 &&
+                d.Calls.Count==2 && SameSlot(d.Calls[0],d.Calls[1]) &&
+                h.Count(e=>e.Kind==EventKind.StateChanged && e.State==RoomState.Paused)==1 && h.All(e=>e.Reason!=RoomReasons.TurnUnknown),
+                "an Unknown settled while Paused, then Start, dispatches the slot again with a new turn id and no second pause");
+        }
+
         // Point 1: the engine. prefix scrub still applies first.
         foreach (bool hostStops in new[]{false,true})
         {
