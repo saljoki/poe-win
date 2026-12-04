@@ -154,7 +154,7 @@ public sealed class RunStore(string state)
         {
             run = RunDiagnostics.Append(run, status switch {
                 "ok" => RunPhase.Completed, "deferred" or "skipped" => RunPhase.Deferred, "paused" => RunPhase.Paused,
-                "auth" => RunPhase.Auth, "limit" => RunPhase.Limit, _ => RunPhase.Failed
+                "auth" => RunPhase.Auth, "limit" => RunPhase.Limit, "setup" => RunPhase.Setup, _ => RunPhase.Failed
             });
             run = run with { Ended = DateTimeOffset.UtcNow, Status = status, Summary = summary };
             Atomic(Journal, JsonSerializer.Serialize(run, Json));

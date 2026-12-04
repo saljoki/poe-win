@@ -9,14 +9,31 @@ internal static class AntigravityCli
     const int MaxEvent = 16 * 1024 * 1024;
     internal const string Model = "gemini-4-neon-high";
     static readonly string Settings = JsonSerializer.Serialize(new {
-        toolPermission = "strict", allowNonWorkspaceAccess = false, useG1Credits = false, historySize = 0,
+        // An unset mode runs as "auto" in headless use. The empty value is the documented default mode,
+        // in which nothing proceeds without an approval that a headless run cannot give.
+        agentMode = "", toolPermission = "strict", allowNonWorkspaceAccess = false, useG1Credits = false, historySize = 0,
         permissions = new { deny = new[] { "command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)",
             "read_url(*)", "execute_url(*)", "mcp(*)" } }
     });
 
+    // The CLI, its profile or its protocol did not match what this adapter requires. Nothing was
+    // authored or reviewed, so the provider is deferred and the spec keeps its attempts.
+    static ProviderStop Setup(string code, string? entry = null) =>
+        new("antigravity", "setup", entry == null ? code : code + ":" + entry);
+
+    static bool Refusal(Exception e) =>
+        e is IOException or InvalidDataException or JsonException or UnauthorizedAccessException;
+
+    internal static void CheckProfile(string home)
+    {
+        try { AntigravityProfile.Check(home); }
+        catch (Exception e) when (Refusal(e)) { throw Setup("profile", AntigravityProfile.RefusedEntry(e)); }
+    }
+
     internal static async Task<string> Run(ProcessStartInfo start, string prompt, CancellationToken cancel)
     {
-        AntigravityProfile.CheckWorkspace(start.WorkingDirectory);
+        try { AntigravityProfile.CheckWorkspace(start.WorkingDirectory); }
+        catch (Exception e) when (Refusal(e)) { throw Setup("workspace"); }
         // Keep the native login profile, OS paths and locale. In particular, never inherit
         // cloud API credentials, model endpoints, plugin paths or CLI configuration overrides.
         string[] keep = ["APPDATA","LOCALAPPDATA","USERPROFILE","HOME","USERNAME","USERDOMAIN","HOMEDRIVE",
@@ -35,8 +52,17 @@ internal static class AntigravityCli
             "--disable-slash-commands","--model",Model,"--settings",Settings})
             start.ArgumentList.Add(arg);
         start.StandardOutputEncoding = new UTF8Encoding(false, true);
-        using var process = Process.Start(start) ?? throw new IOException("Antigravity did not start");
-        void Stop() { try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } }
+        Process? started;
+        try { started = Process.Start(start); }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException) { throw Setup("start"); }
+        using var process = started ?? throw Setup("start");
+        // Kill reports a process that is already gone, or one it cannot end, in several ways.
+        // None of them may replace the turn's own outcome.
+        void Stop()
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or AggregateException) { }
+        }
         using var registration = cancel.Register(Stop);
         try
         {
@@ -55,6 +81,8 @@ internal static class AntigravityCli
             {
                 string status = ClassifyFailure(result.Error + "\n" + diagnostics);
                 if (status is "auth" or "limit") throw new ProviderStop("antigravity", status);
+                // No terminal record at all: refused flags or model, or a changed protocol.
+                if (!result.Finished) throw Setup("no-result");
                 throw new InvalidDataException("Antigravity did not complete the requested turn");
             }
             return result.Text;
@@ -67,8 +95,9 @@ internal static class AntigravityCli
             var exit = process.WaitForExitAsync(CancellationToken.None);
             if (!exit.IsCompleted && await Task.WhenAny(exit, Task.Delay(200)) != exit) Stop();
             // Windows holds the current directory until termination completes.
-            // Reap the process before the caller removes the per-turn directory.
-            await exit;
+            // Reap the process before the caller removes the per-turn directory,
+            // without waiting forever on a process that could not be ended.
+            await Task.WhenAny(exit, Task.Delay(TimeSpan.FromSeconds(10)));
         }
 
         async Task SendPrompt()
@@ -89,7 +118,7 @@ internal static class AntigravityCli
         return ProviderStop.Classify(diagnostics);
     }
 
-    static async Task<(string? Text, string? Error)> ReadResponse(StreamReader stream, string cwd, CancellationToken cancel)
+    static async Task<(string? Text, string? Error, bool Finished)> ReadResponse(StreamReader stream, string cwd, CancellationToken cancel)
     {
         var line = new StringBuilder();
         char[] buffer = new char[8192];
@@ -113,7 +142,7 @@ internal static class AntigravityCli
             }
         }
         if (line.Length > 0) ParseEvent();
-        return (answer, error);
+        return (answer, error, finished);
 
         void ParseEvent()
         {
@@ -121,17 +150,24 @@ internal static class AntigravityCli
             using var record = JsonDocument.Parse(line.ToString(), new JsonDocumentOptions { AllowDuplicateProperties=false });
             line.Clear();
             var root = record.RootElement;
+            // A record without the documented members is a protocol mismatch, as is an unknown event.
+            try { Dispatch(root); }
+            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException) { throw Setup("protocol"); }
+        }
+
+        void Dispatch(JsonElement root)
+        {
             switch (root.GetProperty("event").GetString())
             {
                 case "init" when !initialized:
                     var init = root.GetProperty("init");
                     if (!init.TryGetProperty("model", out var model) || model.GetString() is not (Model or "Gemini 4 Neon (High)"))
-                        throw new InvalidDataException("Antigravity did not select the pinned model");
+                        throw Setup("init-model");
                     var actual = init.GetProperty("cwd").GetString();
                     if (!string.Equals(actual, cwd, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                        throw new InvalidDataException("Antigravity did not use the isolated working directory");
+                        throw Setup("init-cwd");
                     if (init.GetProperty("permission_mode").GetString() != "strict")
-                        throw new InvalidDataException("Antigravity did not apply strict permissions");
+                        throw Setup("init-permissions");
                     initialized = true;
                     break;
                 case "step_update" when initialized:
@@ -145,14 +181,14 @@ internal static class AntigravityCli
                     finished = true;
                     if (result.GetProperty("status").GetString() == "SUCCESS")
                     {
-                        if (!initialized) throw new InvalidDataException("Missing Antigravity session initialization");
+                        if (!initialized) throw Setup("protocol");
                         answer = result.GetProperty("response").GetString();
                         if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 8*1024*1024)
                             throw new InvalidDataException("Invalid Antigravity response size");
                     }
                     else if (result.TryGetProperty("error", out var reason)) error = reason.GetString();
                     break;
-                default: throw new InvalidDataException("Unexpected Antigravity stream event");
+                default: throw Setup("protocol");
             }
         }
     }

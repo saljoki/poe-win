@@ -301,12 +301,14 @@ public sealed class GitHubRepository : IRepository
         return feedback.Length<=16384 ? feedback : feedback[^16384..];
     }
 
-    public void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite,string provider = "claude")
+    public void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite,string provider = "claude",bool independent = true)
     {
         long self=Get("user").GetProperty("id").GetInt64();
         string marker=$"<!-- poe-win-review {entry.SpecSha} {entry.PublishedHead} -->";
         string reviewer=AgentRole.ProviderFor("Reviewer",provider)=="antigravity" ? "Antigravity" : "Claude";
-        string body=$"{marker}\nIndependent {reviewer} review of `{entry.PublishedHead}` **{assessment.Verdict}**\n\n<pre>{WebUtility.HtmlEncode(assessment.Reason)}</pre>";
+        string title=independent ? $"Independent {reviewer} review of `{entry.PublishedHead}` **{assessment.Verdict}**"
+            : $"{reviewer} review of `{entry.PublishedHead}` **{assessment.Verdict}**. The author used the same provider, so this is not an independent review.";
+        string body=$"{marker}\n{title}\n\n<pre>{WebUtility.HtmlEncode(assessment.Reason)}</pre>";
         string route="pulls/"+entry.Pr!.Number+"/reviews";
         for (int page=1;page<=10;page++)
         {

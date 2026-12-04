@@ -4,7 +4,7 @@ namespace PoeWin;
 
 // Persisted integer codes. Add new codes at the end so older ledger rows keep their meaning.
 internal enum RunPhase { Started, Planning, Authoring, CheckingEdits, Testing, Staging, Publishing, Reviewing,
-    RecordingReview, Completed, Failed, Interrupted, Deferred, Paused, Auth, Limit, Fixture }
+    RecordingReview, Completed, Failed, Interrupted, Deferred, Paused, Auth, Limit, Fixture, Setup }
 
 public sealed record RunEvent(DateTimeOffset At, int Code);
 
@@ -29,6 +29,7 @@ internal static class RunDiagnostics
         RunPhase.Auth => "Provider sign-in required",
         RunPhase.Limit => "Provider usage limit reached",
         RunPhase.Fixture => "Starting the restricted fixture",
+        RunPhase.Setup => "Provider setup check failed",
         _ => null
     };
 

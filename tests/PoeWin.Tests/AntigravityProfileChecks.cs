@@ -47,8 +47,46 @@ internal static class AntigravityProfileChecks
         File.WriteAllText(Path.Combine(cache, "last_conversations.json"), "{}");
         File.WriteAllText(Path.Combine(cli, "cli.log"), "fixture");
         File.WriteAllText(Path.Combine(shared, "config.json"), """{"enableAdc":false}""");
+        File.WriteAllText(Path.Combine(cli, "keybindings.json"), "{}");
         AntigravityProfile.Check(home);
-        check(true, "Antigravity permits normal CLI logs, conversation data, local trust and display settings");
+        check(true, "Antigravity permits normal CLI logs, conversation data, key bindings, local trust and display settings");
+        File.WriteAllText(prefs, JsonSerializer.Serialize(new { agentMode="", toolPermission="strict", altScreenMode="never", editorMode="vim",
+            editor="vim", vimInsertFirst=true, runningLightSpeed="off", pickerGrouping="grouped", queuedMessages="queue",
+            artifactReviewPolicy="asks-for-review", hideActiveItems=false, clearScrollbackOnResize=true, useTerminalCursor=false,
+            enableTerminalSandbox=true, disableSlashCommands=true, verbosity="low" }));
+        AntigravityProfile.Check(home);
+        check(true, "Antigravity permits the documented display and input settings and the default agent mode");
+        File.WriteAllText(prefs, JsonSerializer.Serialize(new { trustedWorkspaces=new[]{home}, colorScheme="terminal", toolPermission="strict" }));
+
+        // Settings and MCP servers may also live under .antigravity, in the home directory or above the turn directory.
+        string legacy = Directory.CreateDirectory(Path.Combine(home, ".antigravity")).FullName;
+        Directory.CreateDirectory(Path.Combine(legacy, "skills"));
+        File.WriteAllText(Path.Combine(legacy, "argv.json"), "{}");
+        AntigravityProfile.Check(home);
+        check(true, "Antigravity permits a .antigravity directory without settings or customizations");
+        foreach (string name in new[]{"settings.json","mcp_config.json","mcp.json","hooks.json","plugins.json"})
+        {
+            File.WriteAllText(Path.Combine(legacy, name), "{}");
+            bool named = false;
+            try { AntigravityProfile.Check(home); }
+            catch (InvalidDataException e) { named = AntigravityProfile.RefusedEntry(e) == ".antigravity/" + name; }
+            check(named, "Antigravity refuses and names home .antigravity/" + name);
+            File.Delete(Path.Combine(legacy, name));
+        }
+        File.WriteAllText(Path.Combine(legacy, "skills", "fixture.md"), "fixture");
+        check(Refuses(() => AntigravityProfile.Check(home)), "Antigravity refuses nonempty home .antigravity/skills");
+        Directory.Delete(legacy, true);
+        File.Delete(Path.Combine(cwd, "old-content"));
+        string above = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(cwd)!, ".antigravity")).FullName;
+        AntigravityProfile.CheckWorkspace(cwd);
+        foreach (string name in new[]{"settings.json","mcp_config.json"})
+        {
+            File.WriteAllText(Path.Combine(above, name), "{}");
+            check(Refuses(() => AntigravityProfile.CheckWorkspace(cwd)), "Antigravity refuses a turn directory below .antigravity/" + name);
+            File.Delete(Path.Combine(above, name));
+        }
+        Directory.Delete(above, true);
+        File.WriteAllText(Path.Combine(cwd, "old-content"), "prior turn");
 
         foreach (var (scope, name) in new[]{(shared,"hooks.json"),(shared,"mcp_config.json"),(shared,"plugins.json"),
             (shared,"sidecars.json"),(gemini,"GEMINI.md"),(gemini,"AGENTS.md"),(cli,"unknown.json"),(cli,"mcp_config.json")})
@@ -70,7 +108,9 @@ internal static class AntigravityProfileChecks
         File.Delete(Path.Combine(shared,"config.json"));
         foreach (string value in new[]{"""{"modelProvider":"gemini"}""", """{"customModelsConfig":{}}""", """{"gcp":{}}""",
             """{"title":{"command":"fixture"}}""", """{"statusLine":{"command":"fixture"}}""", """{"permissions":{"allow":["command(*)"]}}""",
-            """{"toolPermission":"always-proceed"}""", """{"agentMode":"auto"}""", """{"allowNonWorkspaceAccess":true}""",
+            """{"toolPermission":"always-proceed"}""", """{"agentMode":"auto"}""", """{"agentMode":"accept-edits"}""",
+            """{"editor":"notepad.exe C:\\Temp\\x"}""", """{"artifactReviewPolicy":"always-proceed"}""",
+            """{"altScreenMode":true}""", """{"sandboxProxy":{}}""", """{"allowNonWorkspaceAccess":true}""",
             """{"useG1Credits":true}""", """{"trustedWorkspaces":["*"]}""", """{"trustedWorkspaces":["relative"]}""",
             """{"verbosity":"low","verbosity":"low"}""", "{", new string(' ',65537)})
         {

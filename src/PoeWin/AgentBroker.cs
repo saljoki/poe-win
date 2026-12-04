@@ -29,7 +29,7 @@ public sealed record AgentRole(string Sid, string Executable, string? Provider =
     }
 }
 public sealed record AgentTicket(string Pipe, DateTimeOffset Expires);
-public sealed record AgentAnswer(bool Ok,string Text);
+public sealed record AgentAnswer(bool Ok,string Text,string? Reason=null);
 
 [SupportedOSPlatform("windows")]
 public static class AgentBroker
@@ -79,7 +79,8 @@ public static class AgentBroker
             await server.WaitForConnectionAsync(cancel);
             await Send(server,prompt,cancel);
             var result=await Receive<AgentAnswer>(server,cancel);
-            if (!result.Ok && result.Text is "auth" or "limit") throw new ProviderStop(settings.Provider!,result.Text);
+            // The agent account supplies the reason. ProviderStop keeps only a known code and a plain entry name.
+            if (!result.Ok && result.Text is "auth" or "limit" or "setup") throw new ProviderStop(settings.Provider!,result.Text,result.Reason);
             if (!result.Ok) throw new InvalidOperationException(role+" CLI did not complete; check that account's login");
             return result.Text;
         }
@@ -105,7 +106,7 @@ public static class AgentBroker
         string prompt=await Receive<string>(client,limit.Token);
         try
         {
-            if (settings.Provider=="antigravity") AntigravityProfile.Check(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            if (settings.Provider=="antigravity") AntigravityCli.CheckProfile(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
             var disconnected=client.ReadAsync(new byte[1],limit.Token).AsTask();
             var response=SubscriptionCli.Invoke(role,settings.Executable,prompt,limit.Token,settings.Provider);
             if (await Task.WhenAny(response,disconnected)==disconnected)
@@ -116,7 +117,7 @@ public static class AgentBroker
             }
             await Send(client,new AgentAnswer(true,await response),limit.Token);
         }
-        catch (ProviderStop stop) { await Send(client,new AgentAnswer(false,stop.Status),limit.Token); }
+        catch (ProviderStop stop) { await Send(client,new AgentAnswer(false,stop.Status,stop.Reason),limit.Token); }
         catch (OperationCanceledException) { throw; }
         catch { await Send(client,new AgentAnswer(false,"CLI failed"),limit.Token); throw; }
     }

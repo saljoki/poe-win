@@ -13,7 +13,7 @@ public sealed record Source(string Mode, byte[] Bytes);
 public sealed record Snapshot(string Head, string Tree, Dictionary<string,Source> Files);
 public sealed record Edit(string Path, string? Content);
 public sealed record Assessment(string Verdict, string Reason);
-public sealed record ReviewIntent(string Head,Assessment Assessment,string? Provider = null);
+public sealed record ReviewIntent(string Head,Assessment Assessment,string? Provider = null,bool? Independent = null);
 public sealed record RemotePull(int Number, string Head, string State, bool Merged, bool Held = false, bool RevisionRequested = false);
 public interface IRepository
 {
@@ -25,7 +25,7 @@ public interface IRepository
     bool SpecCurrent(QueueEntry entry);
     RemotePull Inspect(QueueEntry entry);
     Snapshot ReviewBase(QueueEntry entry);
-    void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite,string provider = "claude");
+    void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite,string provider = "claude",bool independent = true);
     string Feedback(QueueEntry entry);
     void ConsumeRevisionRequest(QueueEntry entry);
     void AddLabel(QueueEntry entry, string label);
@@ -148,9 +148,11 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
 {
     readonly Notifier notify = notifier ?? new Notifier(state);
     string Name(QueueEntry e) => target.Repository + " " + e.Spec;
-    void Alert(ProviderStop stop) => notify.Send(stop.Status == "auth"
-        ? $"{stop.Provider} sign-in needed. Sign in as that account, then run PoeWin.exe login-restored {stop.Provider}."
-        : $"{stop.Provider} usage limit reached; its work is deferred for an hour.");
+    // A setup alert carries the fixed description only. The refused profile entry stays in the local ledger.
+    void Alert(ProviderStop stop) => notify.Send(stop.Status switch {
+        "auth" => $"{stop.Provider} sign-in needed. Sign in as that account, then run PoeWin.exe login-restored {stop.Provider}.",
+        "setup" => $"{stop.Provider} setup check failed: {ProviderStop.Describe(stop.Reason?.Split(':')[0])}. Its work is deferred for {ProviderStop.SetupDeferral.TotalHours:0} hours and no attempt was used. Fix the role account, then run PoeWin.exe provider-check Author or Reviewer.",
+        _ => $"{stop.Provider} usage limit reached; its work is deferred for an hour." });
     readonly QueueStore queue = new(state);
     readonly RunStore runs = new(state);
     readonly OperatorReports reports = new(state);
@@ -480,8 +482,11 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                     throw new StaleReview("Review became stale");
             }
             Verify();
-            RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment,run.Agent)));
-            remote.SubmitReview(e,assessment,Verify,run.Agent);
+            // A reviewer on the author's provider is not an independent check, and the published review says so.
+            // The answer is stored with the verdict, so a replay after re-enrollment publishes the same text.
+            bool independent=replay ? intent!.Independent ?? true : jobs.AuthorProvider!=run.Agent;
+            RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment,run.Agent,independent)));
+            remote.SubmitReview(e,assessment,Verify,run.Agent,independent);
             Verify();
             RunStore.Atomic(FeedbackPath(e),assessment.Reason);
             run = runs.Checkpoint(run, RunPhase.RecordingReview);

@@ -34,12 +34,45 @@ static class AntigravityChecks
             try { Invoke(prompt); throw new Exception("Provider stop was lost"); }
             catch (ProviderStop stop) { check(stop.Provider=="antigravity" && stop.Status==expected,"Antigravity "+expected+" attributed to selected CLI"); }
         }
-        foreach (string prompt in new[]{"tool","wrong-policy","wrong-model","wrong-dir","tool-field","duplicate-key","empty-stream","terminal-only","duplicate","unfinished","error","malformed","bad-exit","oversized"})
+        // A CLI, profile or protocol that does not match the adapter defers the provider. It is not a failed turn.
+        foreach (var (prompt, reason) in new[]{("wrong-policy","init-permissions"),("wrong-model","init-model"),("wrong-dir","init-cwd"),
+            ("empty-stream","no-result"),("unfinished","no-result"),("terminal-only","protocol"),("unknown-event","protocol"),
+            ("missing-member","protocol"),("second-init","protocol")})
+        {
+            try { Invoke(prompt); throw new Exception("Accepted mismatched CLI: "+prompt); }
+            catch (ProviderStop stop)
+            { check(stop.Provider=="antigravity" && stop.Status=="setup" && stop.Reason==reason,"Antigravity "+prompt+" is a setup stop ("+reason+")"); }
+        }
+        // What the model did in a turn stays a turn failure.
+        foreach (string prompt in new[]{"tool","tool-field","duplicate-key","duplicate","error","malformed","bad-exit","oversized"})
         {
             try { Invoke(prompt); throw new Exception("Accepted invalid turn: "+prompt); }
             catch (Exception e) when (e is InvalidDataException or JsonException)
             { check(true,"Rejected Antigravity "+prompt); }
         }
+        try
+        {
+            SubscriptionCli.Invoke("Reviewer",Path.Combine(directory,"no-such-agy"),Multiline,timeout.Token,"antigravity").GetAwaiter().GetResult();
+            throw new Exception("Started a missing CLI");
+        }
+        catch (ProviderStop stop) { check(stop.Status=="setup" && stop.Reason=="start","a missing Antigravity executable is a setup stop"); }
+        string used=Directory.CreateDirectory(Path.Combine(directory,"agy-used-turn")).FullName;
+        File.WriteAllText(Path.Combine(used,"left-over"),"prior turn");
+        try
+        {
+            AntigravityCli.Run(new System.Diagnostics.ProcessStartInfo(executable) { WorkingDirectory=used },Multiline,timeout.Token).GetAwaiter().GetResult();
+            throw new Exception("Ran in a used directory");
+        }
+        catch (ProviderStop stop) { check(stop.Status=="setup" && stop.Reason=="workspace","an unsafe turn directory is a setup stop"); }
+        string home=Directory.CreateDirectory(Path.Combine(directory,"agy-refused-home")).FullName;
+        string refused=Path.Combine(Directory.CreateDirectory(Path.Combine(home,".gemini","config")).FullName,"hooks.json");
+        File.WriteAllText(refused,"{}");
+        try { AntigravityCli.CheckProfile(home); throw new Exception("Accepted a profile with hooks"); }
+        catch (ProviderStop stop)
+        { check(stop.Status=="setup" && stop.Reason=="profile:.gemini/config/hooks.json","a refused profile is a setup stop that names the entry"); }
+        File.Delete(refused);
+        AntigravityCli.CheckProfile(home);
+        check(true,"the profile check passes once the entry is removed");
     }
 
     public static bool Stub(string[] args)
@@ -49,7 +82,8 @@ static class AntigravityChecks
             "--model","gemini-4-neon-high","--settings",var settings]) throw new Exception("Wrong Antigravity flags");
         var config=JsonSerializer.Deserialize<JsonElement>(settings);
         var deny=config.GetProperty("permissions").GetProperty("deny").EnumerateArray().Select(s=>s.GetString()).ToHashSet();
-        if (config.GetProperty("toolPermission").GetString()!="strict" || config.GetProperty("useG1Credits").GetBoolean() ||
+        if (config.GetProperty("agentMode").GetString()!="" ||
+            config.GetProperty("toolPermission").GetString()!="strict" || config.GetProperty("useG1Credits").GetBoolean() ||
             !deny.SetEquals(["command(*)","unsandboxed(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]))
             throw new Exception("Missing native subscription restrictions");
         if (Directory.EnumerateFileSystemEntries(Environment.CurrentDirectory).Any()) throw new Exception("CLI working directory not empty");
@@ -66,8 +100,15 @@ static class AntigravityChecks
             Console.Out.Flush();
             Thread.Sleep(Timeout.Infinite);
         }
+        if (prompt=="missing-member") { Console.WriteLine("{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-neon-high\"}}"); return true; }
         if (prompt!="terminal-only")
             Emit(new { @event="init", init=new { permission_mode=prompt=="wrong-policy"?"auto":"strict", model=prompt=="wrong-model"?"wrong":"gemini-4-neon-high", cwd=prompt=="wrong-dir"?".":Environment.CurrentDirectory } });
+        if (prompt=="second-init")
+        {
+            Emit(new { @event="init", init=new { permission_mode="always-proceed", model="gemini-4-neon-high", cwd=Environment.CurrentDirectory } });
+            return true;
+        }
+        if (prompt=="unknown-event") { Emit(new { @event="control_request", control_request=new { tool="run_command" } }); return true; }
         if (prompt=="tool-field") { Emit(new { @event="step_update", step_update=new {step_type="agent_response",tool_name="run_command"} }); return true; }
         if (prompt=="duplicate-key") { Console.WriteLine("{\"event\":\"step_update\",\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"wrong\"}}"); return true; }
         if (prompt=="malformed") { Console.WriteLine("{"); return true; }

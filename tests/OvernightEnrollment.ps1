@@ -10,7 +10,17 @@ foreach ($expected in @(@('Author','CodexExe','codex'),@('Reviewer','ClaudeExe',
         $allowed.Count -ne 2 -or $allowed -cnotcontains $default -or $allowed -cnotcontains 'antigravity' -or
         $declaration.DefaultValue.Value -cne $default) { throw "Incompatible enrollment options for $role" }
 }
+$same=$command.Parameters['AllowSameProvider']
+$guard=$command.ScriptBlock.Ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and
+    $node.GetCommandName() -ceq 'Assert-PoeRoleProviders'},$true)
+$firstWrite=$command.ScriptBlock.Ast.Extent.Text.IndexOf('overnight-roles-pending',[StringComparison]::Ordinal)
+if ($null -eq $same -or -not $same.SwitchParameter -or @($guard).Count -ne 1 -or $firstWrite -lt 0 -or
+    $guard[0].Extent.StartOffset -gt $firstWrite -or
+    $guard[0].Extent.Text -cne 'Assert-PoeRoleProviders $AuthorProvider $ReviewerProvider $AllowSameProvider.IsPresent') {
+    throw 'Enrollment does not check the two providers before it changes role state'
+}
 Write-Output 'PASS existing author/reviewer executable names and provider defaults remain valid'
+Write-Output 'PASS enrollment checks the two role providers before it changes role state'
 
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../install/OvernightTargets.ps1')

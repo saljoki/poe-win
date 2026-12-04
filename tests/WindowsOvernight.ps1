@@ -140,7 +140,7 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
     if (-not [IO.File]::Exists("$state\target-access.json")) { throw 'Overnight did not record target diagnostics.' }
     Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories, draft and review replay, and independent verdicts'
 
-    & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json","$state\drill-second.json" -Author $credentials[0] -Reviewer $credentials[1] -AuthorExe $exe -ReviewerExe $exe -AuthorProvider antigravity -ReviewerProvider antigravity -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
+    & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json","$state\drill-second.json" -Author $credentials[0] -Reviewer $credentials[1] -AuthorExe $exe -ReviewerExe $exe -AuthorProvider antigravity -ReviewerProvider antigravity -AllowSameProvider -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
     foreach ($role in @('Author','Reviewer')) {
         $settings=Get-Content -Raw -LiteralPath "$root\agent-$role\role.json" | ConvertFrom-Json
         if ($settings.Provider -cne 'antigravity' -or $settings.Executable -cne $exe) { throw "Incorrect $role provider enrollment" }

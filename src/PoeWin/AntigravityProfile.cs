@@ -11,6 +11,12 @@ internal static class AntigravityProfile
     static readonly string[] DiscoveryNames =
         [".git", ".hg", ".svn", ".jj", ".antigravitycli", ".agents", ".agent", "_agents", "_agent", "AGENTS.md", "GEMINI.md"];
 
+    // Google documents settings under .gemini/antigravity-cli. Other guides place settings and MCP
+    // servers under .antigravity, in the home directory or a workspace. Until a real install settles
+    // which one the CLI reads, refuse the entries there that would change execution.
+    static readonly string[] LegacyFiles = ["settings.json", "mcp_config.json", "mcp.json", "hooks.json", "plugins.json", "sidecars.json"];
+    static readonly string[] LegacyDirectories = ["skills", "agents", "plugins", "rules", "hooks", "workflows", "sidecars"];
+
     internal static void CheckWorkspace(string cwd)
     {
         CheckAncestors(cwd, workspace:true);
@@ -21,9 +27,25 @@ internal static class AntigravityProfile
     internal static void Check(string home)
     {
         CheckAncestors(home, workspace:false);
+        CheckLegacy(home, home);
         string gemini = Path.Combine(home, ".gemini");
         if (Attributes(gemini) == null) return; // The native keyring can exist without file-based preferences.
-        CheckDirectory(gemini, "home");
+        CheckDirectory(home, gemini, "home");
+    }
+
+    static void CheckLegacy(string home, string parent)
+    {
+        string legacy = Path.Combine(parent, ".antigravity");
+        if (Attributes(legacy) is not { } attributes) return;
+        if (!PlainDirectory(attributes)) throw Unsafe(home, legacy);
+        foreach (string name in LegacyFiles)
+            if (Attributes(Path.Combine(legacy, name)) != null) throw Unsafe(home, Path.Combine(legacy, name));
+        foreach (string name in LegacyDirectories)
+        {
+            string entry = Path.Combine(legacy, name);
+            if (Attributes(entry) is { } found && (!PlainDirectory(found) || Directory.EnumerateFileSystemEntries(entry).Any()))
+                throw Unsafe(home, entry);
+        }
     }
 
     static void CheckAncestors(string path, bool workspace)
@@ -34,8 +56,9 @@ internal static class AntigravityProfile
             throw new InvalidDataException("Antigravity requires an absolute local profile and working directory.");
         for (var dir = new DirectoryInfo(path); dir != null; dir = dir.Parent)
         {
-            if (!PlainDirectory(File.GetAttributes(dir.FullName))) throw Unsafe();
+            if (!PlainDirectory(File.GetAttributes(dir.FullName))) throw Unsafe(path, dir.FullName);
             if (!workspace) continue;
+            CheckLegacy(path, dir.FullName);
             foreach (string name in DiscoveryNames)
                 if (Attributes(Path.Combine(dir.FullName, name)) != null)
                     throw new InvalidDataException("Antigravity requires a temporary directory outside repository and workspace customizations.");
@@ -58,42 +81,54 @@ internal static class AntigravityProfile
     static bool PlainDirectory(FileAttributes attributes) =>
         (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) == FileAttributes.Directory;
 
-    static InvalidDataException Unsafe() => new("Antigravity requires a dedicated subscription profile without startup customizations, provider overrides or linked configuration.");
+    // The refused item relative to the role account's home, for the operator's diagnosis.
+    internal static string? RefusedEntry(Exception e) => e.Data["entry"] as string;
 
-    static void CheckDirectory(string path, string scope)
+    static InvalidDataException Unsafe(string home, string entry)
     {
-        if (!PlainDirectory(File.GetAttributes(path))) throw Unsafe();
+        var refusal = new InvalidDataException("Antigravity requires a dedicated subscription profile without startup customizations, provider overrides or linked configuration.");
+        // Name only an entry inside the checked tree. Anything else stays unnamed.
+        string relative = Path.GetRelativePath(home, entry).Replace('\\', '/');
+        if (relative != "." && !relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative))
+            refusal.Data["entry"] = relative;
+        return refusal;
+    }
+
+    static void CheckDirectory(string home, string path, string scope)
+    {
+        if (!PlainDirectory(File.GetAttributes(path))) throw Unsafe(home, path);
         int count = 0;
         foreach (string entry in Directory.EnumerateFileSystemEntries(path))
         {
-            if (++count > 128) throw Unsafe();
+            if (++count > 128) throw Unsafe(home, path);
             string name = Path.GetFileName(entry);
             var attributes = File.GetAttributes(entry);
             switch (scope, name)
             {
-                case ("home", "config"): CheckDirectory(entry, "shared"); break;
-                case ("home", "antigravity-cli"): CheckDirectory(entry, "cli"); break;
-                case ("shared", "config.json"): CheckSettings(entry, shared:true); break;
-                case ("cli", "settings.json"): CheckSettings(entry, shared:false); break;
+                case ("home", "config"): CheckDirectory(home, entry, "shared"); break;
+                case ("home", "antigravity-cli"): CheckDirectory(home, entry, "cli"); break;
+                case ("shared", "config.json"): CheckSettings(home, entry, shared:true); break;
+                case ("cli", "settings.json"): CheckSettings(home, entry, shared:false); break;
 
                 // Discovery includes both shared configuration and CLI-specific skills.
                 case ("home" or "shared" or "cli", "skills"):
                 case ("shared", "agents" or "plugins" or "rules" or "sidecars"):
-                    if (!PlainDirectory(attributes) || Directory.EnumerateFileSystemEntries(entry).Any()) throw Unsafe();
+                    if (!PlainDirectory(attributes) || Directory.EnumerateFileSystemEntries(entry).Any()) throw Unsafe(home, entry);
                     break;
 
                 // These are data stores in the native CLI. The adapter never
                 // resumes a prior conversation or launches a project from cache.
                 case ("cli", "cache" or "log" or "crashes" or "conversations" or "brain"):
-                    if (!PlainDirectory(attributes)) throw Unsafe();
+                    if (!PlainDirectory(attributes)) throw Unsafe(home, entry);
                     break;
-                case ("cli", "installation_id" or "history.json" or "conversation_summaries.db" or
+                // Key bindings apply to interactive input only. The adapter never opens a terminal session.
+                case ("cli", "installation_id" or "history.json" or "keybindings.json" or "conversation_summaries.db" or
                     "conversation_summaries.db-wal" or "conversation_summaries.db-shm"):
                     if ((attributes & (FileAttributes.Directory | FileAttributes.Device | FileAttributes.ReparsePoint)) != 0)
-                        throw Unsafe();
+                        throw Unsafe(home, entry);
                     break;
                 case ("cli", "cli.log"):
-                    if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0) throw Unsafe();
+                    if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0) throw Unsafe(home, entry);
                     if ((attributes & FileAttributes.ReparsePoint) != 0)
                     {
                         // Official 1.5.21 uses this relative pointer to the current timestamped log.
@@ -101,23 +136,35 @@ internal static class AntigravityProfile
                         if (target == null || !Regex.IsMatch(target, @"\Alog[/\\]cli-[0-9]{8}_[0-9]{6}\.log\z") ||
                             !PlainDirectory(File.GetAttributes(Path.Combine(path, "log"))) ||
                             (File.GetAttributes(Path.Combine(path, target)) &
-                             (FileAttributes.Directory | FileAttributes.Device | FileAttributes.ReparsePoint)) != 0) throw Unsafe();
+                             (FileAttributes.Directory | FileAttributes.Device | FileAttributes.ReparsePoint)) != 0) throw Unsafe(home, entry);
                     }
                     break;
-                default: throw Unsafe();
+                // Deny by default. The refusal names the entry, so a harmless file a CLI update
+                // starts writing can be added here deliberately.
+                default: throw Unsafe(home, entry);
             }
         }
     }
 
-    static void CheckSettings(string path, bool shared)
+    static void CheckSettings(string home, string path, bool shared)
+    {
+        try { CheckSettingsFile(home, path, shared); }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        { throw Unsafe(home, path); }
+    }
+
+    static bool OneOf(JsonElement value, params string[] allowed) =>
+        value.ValueKind == JsonValueKind.String && allowed.Contains(value.GetString(), StringComparer.Ordinal);
+
+    static void CheckSettingsFile(string home, string path, bool shared)
     {
         using var file = OperatorFile.OpenRead(path);
-        if (file.Length is 0 or > 65536) throw Unsafe();
+        if (file.Length is 0 or > 65536) throw Unsafe(home, path);
         byte[] bytes = new byte[(int)file.Length];
         file.ReadExactly(bytes);
-        if (file.ReadByte() != -1) throw Unsafe();
+        if (file.ReadByte() != -1) throw Unsafe(home, path);
         using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties=false, MaxDepth=8 });
-        if (doc.RootElement.ValueKind != JsonValueKind.Object) throw Unsafe();
+        if (doc.RootElement.ValueKind != JsonValueKind.Object) throw Unsafe(home, path);
         foreach (var item in doc.RootElement.EnumerateObject())
         {
             var value = item.Value;
@@ -128,8 +175,20 @@ internal static class AntigravityProfile
                     "$schema" => value.ValueKind == JsonValueKind.String && value.GetString() == "https://antigravity.google/schemas/v1/settings.json",
                     "colorScheme" or "verbosity" or "model" => value.ValueKind == JsonValueKind.String &&
                         Regex.IsMatch(value.GetString()!, @"\A[a-zA-Z0-9 _().-]{0,80}\z"),
-                    "notifications" or "showTips" or "showFeedbackSurvey" or "copyOnSelect" =>
-                        value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+                    "notifications" or "showTips" or "showFeedbackSurvey" or "copyOnSelect" or "vimInsertFirst" or
+                        "hideActiveItems" or "clearScrollbackOnResize" or "useTerminalCursor" or "enableTerminalSandbox" or
+                        "disableSlashCommands" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+                    // Display and input preferences from Google's settings reference, by their documented values.
+                    // "editor" also accepts an arbitrary command, so only its named values pass.
+                    "altScreenMode" => OneOf(value, "default", "always", "never"),
+                    "editorMode" => OneOf(value, "default", "vim"),
+                    "editor" => OneOf(value, "auto", "vim", "emacs"),
+                    "runningLightSpeed" => OneOf(value, "fast", "medium", "slow", "off"),
+                    "pickerGrouping" => OneOf(value, "none", "grouped"),
+                    "queuedMessages" => OneOf(value, "queue", "send-immediately"),
+                    "artifactReviewPolicy" => OneOf(value, "asks-for-review"),
+                    // Only the default mode. "auto" and "accept-edits" let actions proceed without approval.
+                    "agentMode" => OneOf(value, ""),
                     "toolPermission" => value.ValueKind == JsonValueKind.String && value.GetString() == "strict",
                     "allowNonWorkspaceAccess" or "useG1Credits" => value.ValueKind == JsonValueKind.False,
                     "historySize" => value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int size) && size >= 0,
@@ -139,7 +198,7 @@ internal static class AntigravityProfile
                         value.EnumerateArray().All(LocalTrustPath),
                     _ => false
                 };
-            if (!valid) throw Unsafe();
+            if (!valid) throw Unsafe(home, path);
         }
     }
 

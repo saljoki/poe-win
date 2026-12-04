@@ -252,7 +252,9 @@ public sealed class OperatorReports(string state)
         var text = new List<string> { $"Poe triage {now:u}", Paused ? "Jobs paused" : "Jobs enabled",
             DailyTriage.Health(Previous(),File.Exists(Path.Combine(state,"health.json"))),DailyTriage.RecentRuns(new RunStore(state),now) };
         foreach (string provider in new[]{"codex","claude","antigravity"})
-            if (ProviderStop.Blocked(state,provider) is string why) text.Add(provider+" subscription: "+why);
+            if (ProviderStop.Blocked(state,provider) is string why)
+                text.Add(why=="setup" ? provider+" setup check failed; its work is deferred. Run PoeWin.exe provider-check Author or Reviewer."
+                    : provider+" subscription: "+why);
         var groups=entries.Values.Where(e=>e.PublishIntent!=null || e.State is "failed" or "awaiting_human" or "held" or "awaiting_plan")
             .GroupBy(e=>e.Owner+"/"+e.Repo).OrderBy(g=>g.Key,StringComparer.Ordinal).ToArray();
         var withdrawn=entries.Values.Where(e=>e.State=="withdrawn").OrderBy(e=>e.Owner+"/"+e.Repo+"/"+e.Spec,StringComparer.Ordinal).ToArray();

@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory)][SecureString]$GitHubToken,
     [switch]$OnDemand,
     [ValidateSet('codex','antigravity')][string]$AuthorProvider='codex',
-    [ValidateSet('claude','antigravity')][string]$ReviewerProvider='claude'
+    [ValidateSet('claude','antigravity')][string]$ReviewerProvider='claude',
+    [switch]$AllowSameProvider
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -62,6 +63,7 @@ if ($TargetFile.Count -lt 1 -or $TargetFile.Count -gt 8) { throw 'Supply one to 
 $guard = [IO.File]::Open("$state\supervisor.lock",'OpenOrCreate','ReadWrite','None')
 try {
     . (Join-Path $PSScriptRoot RoleIdentity.ps1)
+    Assert-PoeRoleProviders $AuthorProvider $ReviewerProvider $AllowSameProvider.IsPresent
     Assert-PoeRoles -Root $root -AuthorId $authorSid.Value -ReviewerId $reviewerSid.Value
     foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')) { Assert-PoeTask $name $tag }
     . (Join-Path $PSScriptRoot OvernightTargets.ps1)

@@ -96,6 +96,13 @@ static class Program
                 case ["login-restored", var provider] when provider is "codex" or "claude" or "antigravity":
                     File.Delete(Path.Combine(State,"auth-"+provider));
                     return 0;
+                case ["provider-check", var checkedRole] when checkedRole is "Author" or "Reviewer":
+                    // Under the supervisor lock: an overnight activation uses the same role task and ticket.
+                    FileStream busy;
+                    try { busy=store.Lock(); }
+                    catch (IOException) { Console.Error.WriteLine("Poe is running a job. Try again when it has finished."); return 1; }
+                    using (busy)
+                        return ProviderCheck.Run(Home,State,checkedRole,AgentBroker.Request,Console.Out).GetAwaiter().GetResult();
                 case ["agent", var role]:
                     AgentBroker.Serve(role).GetAwaiter().GetResult();
                     return 0;
