@@ -324,14 +324,37 @@ internal static class RoomsPilot
 
     internal static Options ReadOptions(FileInfo file)
     {
-        Options? options;
+        byte[] bytes;
         using (var input = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             if (input.Length > MaxConfigurationBytes) throw new InvalidDataException($"Rooms configuration exceeds {MaxConfigurationBytes} bytes.");
-            options = JsonSerializer.Deserialize<Options>(input, new JsonSerializerOptions {
-                UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false });
+            bytes = new byte[input.Length];
+            input.ReadExactly(bytes);
         }
+        CheckConsentForm(bytes);
+        var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions {
+            UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false });
         return options ?? throw new InvalidDataException("Invalid Rooms configuration.");
+    }
+
+    // A consent time without Z would be read with this machine's offset, so the same file would be
+    // accepted on one machine and refused on another. Only a UTC instant ending in Z is accepted.
+    static readonly Regex UtcInstant = new(@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?Z\z", RegexOptions.CultureInvariant);
+
+    static void CheckConsentForm(byte[] bytes)
+    {
+        using var document = JsonDocument.Parse(bytes);
+        if (!document.RootElement.TryGetProperty("Seats", out var seats) || seats.ValueKind != JsonValueKind.Array) return;
+        foreach (var seat in seats.EnumerateArray())
+        {
+            if (seat.ValueKind != JsonValueKind.Object) continue;
+            string family = seat.TryGetProperty("Family", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "with no family";
+            foreach (var member in seat.EnumerateObject())
+                if (member.NameEquals("OperatorConsentUtc") && member.Value.ValueKind != JsonValueKind.Null &&
+                    (member.Value.ValueKind != JsonValueKind.String || !UtcInstant.IsMatch(member.Value.GetString()!)))
+                    throw new InvalidDataException($"Rooms seat {family} has an OperatorConsentUtc that is not a UTC time. " +
+                        "Write it as \"OperatorConsentUtc\": \"2026-12-04T10:00:00Z\"; the trailing Z is required.");
+        }
     }
 
     static SeatEnrollment ReadEnrollment(string directory)

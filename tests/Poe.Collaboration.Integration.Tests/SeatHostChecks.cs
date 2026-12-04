@@ -50,7 +50,7 @@ internal static class SeatHostChecks
         Configuration();
         Refusals();
         await Composition(server, peer);
-        await Policy();
+        await Policy(server, peer);
     }
 
     static void Configuration()
@@ -61,7 +61,8 @@ internal static class SeatHostChecks
         {
             string path = Path.Combine(dir, "pilot.json");
             var claude = Entry("claude");
-            string json = JsonSerializer.Serialize(Config(claude));
+            // System.Text.Json writes +00:00; pilot.json takes a consent time only in the Z form.
+            string json = JsonSerializer.Serialize(Config(claude)).Replace("+00:00\"", "Z\"", StringComparison.Ordinal);
             File.WriteAllText(path, json + new string(' ', RoomsPilot.MaxConfigurationBytes - Encoding.UTF8.GetByteCount(json)));
             var read = RoomsPilot.ReadOptions(new FileInfo(path));
             Check(new FileInfo(path).Length == 8192 && read.Seats is [{ } seat] && seat.AgentId == claude.AgentId &&
@@ -76,6 +77,21 @@ internal static class SeatHostChecks
                 File.WriteAllText(path, text);
                 try { RoomsPilot.ReadOptions(new FileInfo(path)); throw new InvalidOperationException("FAIL accepted " + name); }
                 catch (JsonException) { Check(true, "pilot.json refuses " + name); }
+            }
+            string consent = claude.OperatorConsentUtc!.Value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+            string Consent(string form) => JsonSerializer.Serialize(Config(claude)).Replace(
+                JsonSerializer.Serialize(claude.OperatorConsentUtc), "\"" + form + "\"", StringComparison.Ordinal);
+            File.WriteAllText(path, Consent(consent + "Z"));
+            Check(RoomsPilot.ReadOptions(new FileInfo(path)).Seats![0].OperatorConsentUtc == new DateTimeOffset(DateTime.SpecifyKind(DateTime.Parse(consent, System.Globalization.CultureInfo.InvariantCulture), DateTimeKind.Utc)),
+                "B1: OperatorConsentUtc ending in Z is accepted as that UTC instant");
+            File.WriteAllText(path, Consent(consent + ".5Z"));
+            Check(RoomsPilot.ReadOptions(new FileInfo(path)).Seats![0].OperatorConsentUtc is { Offset.Ticks: 0 }, "B1: OperatorConsentUtc with fractional seconds and Z is accepted");
+            foreach (var (name, form) in new[] { ("without Z or an offset", consent), ("with a lower-case z", consent + "z"),
+                ("with a +05:00 offset", consent + "+05:00"), ("with a +00:00 offset", consent + "+00:00"), ("as a date only", consent[..10] + "Z") })
+            {
+                File.WriteAllText(path, Consent(form));
+                Refuses(() => RoomsPilot.ReadOptions(new FileInfo(path)), "B1: OperatorConsentUtc " + name + " is refused naming the family, the field and the form",
+                    "Rooms seat claude has an OperatorConsentUtc that is not a UTC time. Write it as \"OperatorConsentUtc\": \"2026-12-04T10:00:00Z\"; the trailing Z is required.");
             }
             foreach (var (name, text) in new[] { ("absent", "{\"Enabled\":true,\"Port\":8741,\"ServerCertificate\":\"" + new string('1', 64) +
                 "\",\"OperatorCertificate\":\"" + new string('2', 64) + "\"}"), ("empty", JsonSerializer.Serialize(Config())) })
@@ -176,12 +192,23 @@ internal static class SeatHostChecks
         }
     }
 
-    static async Task Policy()
+    // The policy under test is the one BuildAsync registers for a host with one Claude seat (decision 21).
+    static async Task Policy(X509Certificate2 server, X509Certificate2 peer)
     {
-        var actor = new Caller(Guid.NewGuid());
-        var claude = Plan(Config(Entry("claude"))).Single().Seat;
+        var options = new RoomsPilot.Options(true, 8741, server.GetCertHashString(HashAlgorithmName.SHA256), peer.GetCertHashString(HashAlgorithmName.SHA256), [Entry("claude")]);
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            await using var host = await RoomsPilot.BuildAsync(options, server, data, Plan(options));
+            await Policy(host.Services.GetRequiredService<IRoomPolicy>(), host.Services.GetRequiredService<Caller>(),
+                Plan(options).Single().Seat);
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    static async Task Policy(IRoomPolicy policy, Caller actor, WindowsSeat claude)
+    {
         var synthetic = RoomsPilot.SyntheticIds;
-        var policy = new RoomsPilot.PilotPolicy(actor, [(claude.AgentId, claude.ProviderId, "native.claude")], synthetic.Take(1));
         var room = new Room(Guid.NewGuid(), null, "Policy", RoomMode.Roundtable, RoomState.Running, 1, DateTimeOffset.UtcNow,
             [new(claude.AgentId, "Author"), new(synthetic[0].Agent, "Reviewer")], RoomLimits.Pilot, Classification.NonSensitive,
             RoomsPilot.PolicyVersion, Visibility.Room, [claude.ProviderId, synthetic[0].Provider, synthetic[1].Provider]);
