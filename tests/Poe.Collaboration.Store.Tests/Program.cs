@@ -146,6 +146,7 @@ internal static class Program
                 VerifyEffects(db, dir.FullName, later, instant);
                 VerifyDecisionLifecycle(db, dir.FullName, instant);
                 VerifyLate(db, dir.FullName);
+                VerifyLateUnknown(db);
                 VerifyBytesAndExport(db);
                 Refuses(() => db.CreateAsync(Operator, null!, Proposal(), None), ErrorCode.InvalidInput, "null create input refused with contract error");
                 VerifyBrief(db);
@@ -325,6 +326,40 @@ internal static class Program
         Immutable(path, "UPDATE decisions SET data=x'00'", "decision update refused");
         Immutable(path, "DELETE FROM decisions", "decision delete refused");
         Immutable(path, "INSERT OR REPLACE INTO decisions SELECT * FROM decisions LIMIT 1", "decision replacement refused");
+    }
+    // Rule 2.6 as amended by Amendment 3: an interrupted or late Unknown stays Unknown; everything else is Cancelled.
+    static void VerifyLateUnknown(SqliteRoomStore db)
+    {
+        var usage = new TokenUsage(9, 4);
+        foreach (var stop in new[] { "interrupted", "Paused", "Cancelled" })
+            foreach (var status in new[] { TurnStatus.Unknown, TurnStatus.Success, TurnStatus.Failed, TurnStatus.TimedOut })
+            {
+                var room = FreshRunning(db); var req = Request(room); room = db.ClaimAsync(req, room.Version, None).Result.Room;
+                room = stop switch
+                {
+                    "interrupted" => Start(db, Append(db, room, "pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause))),
+                    "Paused" => Append(db, room, "pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause)),
+                    _ => Append(db, room, "cancel", new StateWrite(RoomState.Cancelled, RoomReasons.OperatorCancel))
+                };
+                bool success = status == TurnStatus.Success, unknown = status == TurnStatus.Unknown;
+                var message = success ? Answer(req, "late " + stop) : null;
+                var result = new TurnResult(status, message?.Content, usage, unknown ? "runtime.cleanup_unverified" : status == TurnStatus.Failed ? "provider.stop" : null, []);
+                room = db.CompleteAsync(room.RoomId, req.TurnId, result, message, None).Result;
+                var events = Events(db, room).Items;
+                Check(events.Last().Turn is { } t && t.TurnId == req.TurnId && t.Usage == usage && t.Disagreements.IsEmpty &&
+                    t.Status == (unknown ? TurnStatus.Unknown : TurnStatus.Cancelled) &&
+                    t.DiagnosticCode == (unknown ? "runtime.cleanup_unverified" : null) && events.All(e => e.Message?.TurnId != req.TurnId),
+                    unknown ? $"{stop} completion submitted as Unknown is stored as Unknown with its diagnostic and usage and no message"
+                        : $"{stop} completion submitted as {status} is stored as Cancelled with its usage exactly as before");
+                if (unknown)
+                {
+                    Check(db.CompleteAsync(room.RoomId, req.TurnId, result, message, None).Result.Version == room.Version &&
+                        Events(db, room).Items.Length == events.Length, $"identical {stop} Unknown completion replays its receipt without an event");
+                    Refuses(() => db.CompleteAsync(room.RoomId, req.TurnId, result with { DiagnosticCode = "runtime.other" }, null, None),
+                        ErrorCode.Conflict, $"different second completion of a {stop} Unknown conflicts");
+                }
+                if (room.State == RoomState.Running) Append(db, room, "cancel", new StateWrite(RoomState.Cancelled, RoomReasons.OperatorCancel));
+            }
     }
     static void VerifyLate(SqliteRoomStore db, string path)
     {

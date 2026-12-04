@@ -57,8 +57,11 @@ public sealed partial class SqliteRoomStore
             Require((result.Status == TurnStatus.Success) == (message != null));
             var agent = Guid.Parse((string)row[1]);
             var round = checked((int)(long)row[2]);
+            // Rule 2.6 as amended by Amendment 3: an interrupted or late Unknown stays Unknown.
             if (room.State != RoomState.Running || (long)row[5] != 0)
-                result = new(TurnStatus.Cancelled, null, result.Usage, null, []);
+                result = result.Status == TurnStatus.Unknown
+                    ? new(TurnStatus.Unknown, null, result.Usage, result.DiagnosticCode, [])
+                    : new(TurnStatus.Cancelled, null, result.Usage, null, []);
             else if (message != null)
             {
                 Require(message.SenderKind == SenderKind.Agent && message.SenderId == agent &&
