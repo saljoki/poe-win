@@ -8,42 +8,53 @@ using Poe.Providers;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
-// Revision 3, decision 25: an administrator opens a drill window on a seat by writing drill.json into
-// the seat's folder. The worker honours it only if the file passes the enrolment record's rule (owned by
-// Administrators, SYSTEM or TrustedInstaller and writable by nobody else), parses strictly and expires
-// within two hours. Anything else means no window, silently.
+// Revision 3, decision 25 as amended after the audit of Part A: an administrator opens a drill window on
+// a seat by writing <family>.json into rooms-drill under the installation folder, a folder the host
+// account cannot create anything in. The worker honours it only if the folder and the file each pass the
+// enrolment record's rule (plain, owned by Administrators, SYSTEM or TrustedInstaller, writable by nobody
+// else), the file parses strictly, OpenedUtc <= now < ExpiresUtc and the span is at most two hours.
+// Anything else means no window, silently.
 internal static class DrillWindow
 {
-    internal const string FileName = "drill.json";
+    internal const string FolderName = "rooms-drill";
     internal const int MaxBytes = 256;
     internal static readonly TimeSpan Longest = TimeSpan.FromHours(2);
     static readonly Regex UtcInstant = new(@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?Z\z", RegexOptions.CultureInvariant);
     static readonly JsonSerializerOptions Strict = new() {
-        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectNullableAnnotations = true
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectNullableAnnotations = true,
+        RespectRequiredConstructorParameters = true
     };
-    sealed record Document(string ExpiresUtc);
+    sealed record Document(string OpenedUtc, string ExpiresUtc);
 
-    // evidence describes the file at the seat folder's drill.json; read is called only when the file
-    // exists and passes the rule. Returns the expiry of an open window, or null.
-    internal static DateTimeOffset? Open(Func<FolderEvidence> evidence, Func<byte[]> read, DateTimeOffset now)
+    internal static string FileName(string family) => family is "claude" or "codex" ? family + ".json" : throw new ArgumentException("Unknown seat family");
+
+    static DateTimeOffset Instant(string value) =>
+        UtcInstant.IsMatch(value) ? DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal)
+            : throw new FormatException("Not a UTC instant ending in Z.");
+
+    // folder describes rooms-drill and evidence the window file in it; read is called only when both pass
+    // the rule. Returns the expiry of an open window, or null.
+    internal static DateTimeOffset? Open(Func<FolderEvidence> folder, Func<FolderEvidence> evidence, Func<byte[]> read, DateTimeOffset now)
     {
         try
         {
-            // Safe also requires that the file exists.
+            // Safe also requires that the entry exists and is plain.
+            if (!ProgramDataAccess.Safe(folder())) return null;
             if (!ProgramDataAccess.Safe(evidence())) return null;
             byte[] bytes = read();
             if (bytes.Length > MaxBytes) return null;
             var document = JsonSerializer.Deserialize<Document>(bytes, Strict);
-            if (document is null || !UtcInstant.IsMatch(document.ExpiresUtc)) return null;
-            var expiry = DateTimeOffset.Parse(document.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
-            return expiry > now && expiry <= now + Longest ? expiry : null;
+            if (document is null) return null;
+            var opened = Instant(document.OpenedUtc);
+            var expiry = Instant(document.ExpiresUtc);
+            return opened <= now && now < expiry && expiry - opened <= Longest ? expiry : null;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
 
     // The worker's decision: a record exists only inside an open window. Outside one, nothing observes the turn.
-    internal static SeatTurnRecord? Begin(string family, Func<FolderEvidence> evidence, Func<byte[]> read, DateTimeOffset now) =>
-        Open(evidence, read, now) is null ? null : new SeatTurnRecord(family, now);
+    internal static SeatTurnRecord? Begin(string family, Func<FolderEvidence> folder, Func<FolderEvidence> evidence, Func<byte[]> read, DateTimeOffset now) =>
+        Open(folder, evidence, read, now) is null ? null : new SeatTurnRecord(family, now);
 }
 
 // What the worker saw of one turn, inside a drill window only. Outside a window the worker has none and

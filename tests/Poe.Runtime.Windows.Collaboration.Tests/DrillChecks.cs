@@ -29,18 +29,25 @@ internal static class DrillChecks
     internal static void Run(Action<bool, string> check)
     {
         var now = new DateTimeOffset(2026, 12, 4, 10, 0, 0, TimeSpan.Zero);
-        byte[] Window(string expiry) => Encoding.UTF8.GetBytes("{\"ExpiresUtc\":\"" + expiry + "\"}");
+        byte[] Window(string expiry, string opened = "2026-12-04T09:55:00Z") =>
+            Encoding.UTF8.GetBytes("{\"OpenedUtc\":\"" + opened + "\",\"ExpiresUtc\":\"" + expiry + "\"}");
         int reads = 0;
-        DateTimeOffset? Open(FolderEvidence evidence, byte[] bytes) { return DrillWindow.Open(() => evidence, () => { reads++; return bytes; }, now); }
+        DateTimeOffset? OpenIn(FolderEvidence folder, FolderEvidence evidence, byte[] bytes) =>
+            DrillWindow.Open(() => folder, () => evidence, () => { reads++; return bytes; }, now);
+        DateTimeOffset? Open(FolderEvidence evidence, byte[] bytes) => OpenIn(Protected(), evidence, bytes);
 
-        check(Open(Protected(), Window("2026-12-04T11:00:00Z")) == now.AddHours(1), "decision 25: a protected drill.json with a UTC expiry one hour ahead opens a window");
-        check(Open(Protected("S-1-5-18"), Window("2026-12-04T12:00:00Z")) == now.AddHours(2), "decision 25: a window of exactly two hours, owned by SYSTEM, is open");
+        check(Open(Protected(), Window("2026-12-04T11:00:00Z")) == now.AddHours(1), "decision 25: a protected window file in a protected rooms-drill, opened before now and expiring within two hours of opening, opens a window");
+        check(Open(Protected("S-1-5-18"), Window("2026-12-04T12:00:00Z", "2026-12-04T10:00:00Z")) == now.AddHours(2), "decision 25: a window of exactly two hours from now, owned by SYSTEM, is open");
         check(Open(Protected(), Window("2026-12-04T10:30:00.5Z")) == now.AddMinutes(30).AddMilliseconds(500), "decision 25: fractional seconds are accepted");
+        check(Open(Protected(), Window("2026-12-04T10:00:01Z", "2026-12-04T10:00:00Z")) == now.AddSeconds(1), "decision 25: a window opened exactly now is open");
         reads = 0;
         foreach (var (name, evidence, bytes) in new (string, FolderEvidence, byte[])[] {
             ("expired", Protected(), Window("2026-12-04T09:59:59Z")),
             ("expiring now", Protected(), Window("2026-12-04T10:00:00Z")),
-            ("too far ahead", Protected(), Window("2026-12-04T12:00:01Z")),
+            ("too far ahead", Protected(), Window("2026-12-04T12:00:01Z", "2026-12-04T10:00:00Z")),
+            ("opened in the future", Protected(), Window("2026-12-04T11:00:00Z", "2026-12-04T10:00:01Z")),
+            ("spanning more than two hours with now inside its last two hours", Protected(), Window("2026-12-04T11:00:00Z", "2026-12-04T08:59:59Z")),
+            ("expiring before it opens", Protected(), Window("2026-12-04T09:00:00Z", "2026-12-04T09:30:00Z")),
             ("owned by the host", Protected(Host), Window("2026-12-04T11:00:00Z")),
             ("owned by nobody", Protected(null!), Window("2026-12-04T11:00:00Z")),
             ("writable by the host", Protected(extra: new FolderAce(true, Host, 0x2, false)), Window("2026-12-04T11:00:00Z")),
@@ -49,23 +56,38 @@ internal static class DrillChecks
             ("without a DACL", new FolderEvidence(true, true, "S-1-5-32-544", false, []), Window("2026-12-04T11:00:00Z")),
             ("a link or folder", new FolderEvidence(true, false, null, false, []), Window("2026-12-04T11:00:00Z")),
             ("malformed", Protected(), Encoding.UTF8.GetBytes("{\"ExpiresUtc\":")),
-            ("with another member", Protected(), Encoding.UTF8.GetBytes("{\"ExpiresUtc\":\"2026-12-04T11:00:00Z\",\"Seat\":\"claude\"}")),
-            ("with a duplicate member", Protected(), Encoding.UTF8.GetBytes("{\"ExpiresUtc\":\"2026-12-04T11:00:00Z\",\"ExpiresUtc\":\"2026-12-04T11:00:00Z\"}")),
+            ("with another member", Protected(), Encoding.UTF8.GetBytes("{\"OpenedUtc\":\"2026-12-04T09:55:00Z\",\"ExpiresUtc\":\"2026-12-04T11:00:00Z\",\"Seat\":\"claude\"}")),
+            ("with a duplicate member", Protected(), Encoding.UTF8.GetBytes("{\"OpenedUtc\":\"2026-12-04T09:55:00Z\",\"ExpiresUtc\":\"2026-12-04T11:00:00Z\",\"ExpiresUtc\":\"2026-12-04T11:00:00Z\"}")),
+            ("without OpenedUtc", Protected(), Encoding.UTF8.GetBytes("{\"ExpiresUtc\":\"2026-12-04T11:00:00Z\"}")),
+            ("without ExpiresUtc", Protected(), Encoding.UTF8.GetBytes("{\"OpenedUtc\":\"2026-12-04T09:55:00Z\"}")),
+            ("with a null OpenedUtc", Protected(), Encoding.UTF8.GetBytes("{\"OpenedUtc\":null,\"ExpiresUtc\":\"2026-12-04T11:00:00Z\"}")),
             ("empty", Protected(), Encoding.UTF8.GetBytes("{}")),
             ("null", Protected(), Encoding.UTF8.GetBytes("null")),
             ("with an offset", Protected(), Window("2026-12-04T11:00:00+00:00")),
+            ("with an opening time with an offset", Protected(), Window("2026-12-04T11:00:00Z", "2026-12-04T09:55:00+00:00")),
             ("without Z", Protected(), Window("2026-12-04T11:00:00")),
             ("with a lower-case z", Protected(), Window("2026-12-04T11:00:00z")),
-            ("as a number", Protected(), Encoding.UTF8.GetBytes("{\"ExpiresUtc\":1}")),
-            ("over 256 bytes", Protected(), Encoding.UTF8.GetBytes("{\"ExpiresUtc\":\"2026-12-04T11:00:00Z\"" + new string(' ', 240) + "}")) })
-            check(Open(evidence, bytes) == null, "decision 25: drill.json " + name + " means no window");
-        check(DrillWindow.Open(() => new FolderEvidence(false, false, null, false, []), () => throw new InvalidOperationException("read"), now) == null,
-            "decision 25: an absent drill.json means no window and is not read");
+            ("as a number", Protected(), Encoding.UTF8.GetBytes("{\"OpenedUtc\":\"2026-12-04T09:55:00Z\",\"ExpiresUtc\":1}")),
+            ("over 256 bytes", Protected(), Encoding.UTF8.GetBytes("{\"OpenedUtc\":\"2026-12-04T09:55:00Z\",\"ExpiresUtc\":\"2026-12-04T11:00:00Z\"" + new string(' ', 200) + "}")) })
+            check(Open(evidence, bytes) == null, "decision 25: a window file " + name + " means no window");
+        foreach (var (name, drillFolder) in new (string, FolderEvidence)[] {
+            ("owned by the host", Protected(Host)),
+            ("writable by another account", Protected(extra: new FolderAce(true, Host, 0x2, false))),
+            ("with an inheritable create right for another account", Protected(extra: new FolderAce(true, Host, 0x2, true))),
+            ("a link or a file", new FolderEvidence(true, false, null, false, [])),
+            ("absent", new FolderEvidence(false, false, null, false, [])) })
+            check(OpenIn(drillFolder, Protected(), Window("2026-12-04T11:00:00Z")) == null, "decision 25: rooms-drill " + name + " means no window");
+        check(DrillWindow.Open(() => Protected(), () => new FolderEvidence(false, false, null, false, []), () => throw new InvalidOperationException("read"), now) == null,
+            "decision 25: an absent window file means no window and is not read");
         int before = reads;
-        check(Open(Protected(Host), Window("2026-12-04T11:00:00Z")) == null && reads == before, "decision 25: an unprotected drill.json is not read");
-        check(DrillWindow.Open(() => throw new UnauthorizedAccessException("rules"), () => Window("2026-12-04T11:00:00Z"), now) == null &&
-            DrillWindow.Open(() => Protected(), () => throw new IOException("read"), now) == null,
-            "decision 25: a drill.json whose rules or contents cannot be read means no window, silently");
+        check(Open(Protected(Host), Window("2026-12-04T11:00:00Z")) == null && OpenIn(Protected(Host), Protected(), Window("2026-12-04T11:00:00Z")) == null && reads == before,
+            "decision 25: an unprotected window file, or one in an unprotected folder, is not read");
+        check(DrillWindow.Open(() => throw new UnauthorizedAccessException("rules"), () => Protected(), () => Window("2026-12-04T11:00:00Z"), now) == null &&
+            DrillWindow.Open(() => Protected(), () => throw new UnauthorizedAccessException("rules"), () => Window("2026-12-04T11:00:00Z"), now) == null &&
+            DrillWindow.Open(() => Protected(), () => Protected(), () => throw new IOException("read"), now) == null,
+            "decision 25: a window whose folder rules, file rules or contents cannot be read means no window, silently");
+        check(DrillWindow.FileName("claude") == "claude.json" && DrillWindow.FileName("codex") == "codex.json" && DrillWindow.FolderName == "rooms-drill",
+            "decision 25: the window is rooms-drill\\<family>.json");
 
         // The capture: flat, versioned, every documented member, bytes kept as base64.
         var seat = new WindowsSeat(NativeFamily.Claude, Guid.NewGuid(), Guid.NewGuid(), "m", Seat, @"C:\Tools\claude.exe",
@@ -135,9 +157,10 @@ internal static class DrillChecks
             check(json.RootElement.GetProperty("StoppedAt").GetString() == "worker.record" && json.RootElement.GetProperty("Executable").ValueKind == JsonValueKind.Null &&
                 json.RootElement.GetProperty("Arguments").GetArrayLength() == 0, "decision 25: a worker refusal before it connects records its reason and nothing from the unread record");
 
-        check(DrillWindow.Begin("claude", () => Protected(), () => Window("2026-12-04T11:00:00Z"), now) is { Family: "claude" } begun && begun.Start == now &&
-            DrillWindow.Begin("claude", () => Protected(Host), () => Window("2026-12-04T11:00:00Z"), now) is null &&
-            DrillWindow.Begin("codex", () => new FolderEvidence(false, false, null, false, []), () => Window("2026-12-04T11:00:00Z"), now) is null,
+        check(DrillWindow.Begin("claude", () => Protected(), () => Protected(), () => Window("2026-12-04T11:00:00Z"), now) is { Family: "claude" } begun && begun.Start == now &&
+            DrillWindow.Begin("claude", () => Protected(), () => Protected(Host), () => Window("2026-12-04T11:00:00Z"), now) is null &&
+            DrillWindow.Begin("claude", () => Protected(Host), () => Protected(), () => Window("2026-12-04T11:00:00Z"), now) is null &&
+            DrillWindow.Begin("codex", () => Protected(), () => new FolderEvidence(false, false, null, false, []), () => Window("2026-12-04T11:00:00Z"), now) is null,
             "decision 25: the worker has a turn record inside an open window and none outside one");
         // Written inside a window only; never more than 64 files; a failed write changes nothing.
         int writes = 0;

@@ -74,12 +74,15 @@ internal static class SeatWorker
             throw new UnauthorizedAccessException("The seat enrolment record is not protected. Re-run Enable-RoomSeats.ps1.");
     }
 
-    // Decision 25: drill.json in the seat folder, read once, before every other check of the worker, with
-    // the enrolment record's rule and the same bounded reader. Anything but an open window is null.
-    internal static SeatTurnRecord? BeginDrill(string directory,string family,DateTimeOffset now)
+    // Decision 25 (amended): rooms-drill\<family>.json under the installation folder, read once, before
+    // every other check of the worker. The folder and the file each pass the enrolment record's rule; the
+    // same bounded reader. The seat folder is not consulted. Anything but an open window is null.
+    internal static SeatTurnRecord? BeginDrill(string home,string family,DateTimeOffset now)
     {
-        string path=Path.Combine(directory,DrillWindow.FileName);
-        return DrillWindow.Begin(family,()=>WindowsManagedPolicyProbe.ReadEntry(path,directory:false),()=>ReadBounded(path,DrillWindow.MaxBytes),now);
+        string folder=Path.Combine(home,DrillWindow.FolderName);
+        string path=Path.Combine(folder,DrillWindow.FileName(family));
+        return DrillWindow.Begin(family,()=>WindowsManagedPolicyProbe.ReadEntry(folder,directory:true),
+            ()=>WindowsManagedPolicyProbe.ReadEntry(path,directory:false),()=>ReadBounded(path,DrillWindow.MaxBytes),now);
     }
 
     internal static async Task<int> ServeAsync(string home,string family,RoomPrompt renderer)
@@ -87,7 +90,7 @@ internal static class SeatWorker
         if(family is not ("claude" or "codex"))throw new ArgumentException("Unknown seat family");
         string directory=Path.Combine(home,"rooms-seat-"+family);
         // Outside a window there is no record: nothing below observes or keeps anything.
-        var drill=BeginDrill(directory,family,DateTimeOffset.UtcNow);
+        var drill=BeginDrill(home,family,DateTimeOffset.UtcNow);
         bool saved=false;
         void Save()
         {
