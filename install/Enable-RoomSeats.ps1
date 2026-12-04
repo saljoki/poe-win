@@ -1,8 +1,8 @@
 #Requires -RunAsAdministrator
 # Enrols the Rooms seats (Revision 2, decisions 15, 18 and 20). The operator creates the seat accounts
 # and signs in to each client inside its seat account. Nothing secret is written: Task Scheduler keeps
-# each seat's credential. Safe to re-run. -Remove deletes the seat tasks, tickets, drill windows and
-# enrolment records.
+# each seat's credential. Safe to re-run. -Remove deletes the seat tasks, tickets and enrolment records
+# and the drill window folder, rooms-drill.
 [CmdletBinding(DefaultParameterSetName='Enrol')]
 param(
     [Parameter(Mandatory,ParameterSetName='Enrol')][string]$RoomsHost,
@@ -36,6 +36,8 @@ try {
             if (Get-PoeOwnedTask $name $tag) { Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false }
             Remove-PoeRoomSeatDirectory (Join-Path $root "rooms-seat-$family")
         }
+        # Decision 25: the window folder goes with every window in it; links removed, never followed.
+        Remove-PoeRoomSeatDirectory (Get-PoeRoomDrillFolder $root) -Everything
         Write-Output "Rooms seat tasks, tickets, drill windows and enrolment records removed. Drill captures in the seat profiles stay. The 'Log on as a batch job' right this installer granted to a seat account is released. Seat accounts and their profiles were not otherwise changed."
         return
     }
@@ -102,6 +104,9 @@ try {
         }
         $createOpenAi = -not $evidence.Exists
     }
+    # Decision 25: an existing rooms-drill must be a plain folder.
+    $drillFolder = Get-PoeRoomDrillFolder $root
+    Assert-PoeRoomDrillFolder $drillFolder
     # Hashes are taken last before the changes so the record pins what is on disk now.
     foreach ($plan in $plans) {
         $plan | Add-Member -NotePropertyName ExecutableSha256 -NotePropertyValue (Get-FileHash -Algorithm SHA256 -LiteralPath $plan.Executable).Hash.ToLowerInvariant()
@@ -163,6 +168,15 @@ try {
         Write-Host "$(Get-PoeRoomSeatTaskName $family) access: $sddl"
         $records += [pscustomobject]$record
     }
+    # Decision 25: rooms-drill names the seats enrolled now (this run's, and another family's earlier
+    # protected record), and re-enrolling deletes every window in it.
+    $drillSids = @($plans | ForEach-Object { $_.Sid.Value })
+    foreach ($family in $families) {
+        if (@($plans | Where-Object Family -eq $family).Count) { continue }
+        $earlier = Join-Path (Join-Path $root "rooms-seat-$family") 'seat.json'
+        if (Test-PoeSeatRecordTrusted (Get-PoeEntryEvidence $earlier $false)) { $drillSids += [string]([IO.File]::ReadAllText($earlier) | ConvertFrom-Json).AccountSid }
+    }
+    Set-PoeRoomDrillFolder $drillFolder $drillSids
     Get-PoeRoomSeatFragment $records
     Write-Host @"
 

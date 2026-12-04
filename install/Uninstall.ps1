@@ -15,7 +15,8 @@ try {
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag -AllowRunningLive:($name -ceq 'PoeWin-Live') }
     # Rooms seat folders: refused before anything changes if one is a link or holds a subfolder.
     . (Join-Path $PSScriptRoot RoomSeats.ps1)
-    $seatFolders = @('claude','codex') | ForEach-Object { Join-Path (Split-Path $state) "rooms-seat-$_" }
+    # The seat folders and the drill window folder (decision 25): every entry goes, links never followed.
+    $seatFolders = @(@('claude','codex') | ForEach-Object { Join-Path (Split-Path $state) "rooms-seat-$_" }) + @(Get-PoeRoomDrillFolder (Split-Path $state))
     foreach ($folder in $seatFolders) { Assert-PoeRoomSeatDirectoryRemovable $folder }
     Stop-PoeOwnedLive $taskTag
     foreach ($name in $tasks) {

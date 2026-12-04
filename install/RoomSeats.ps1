@@ -123,9 +123,9 @@ function Test-PoeRoomSeatTaskSddl([string]$Sddl,[string]$HostSid) {
 }
 
 # The host may create files in its seat folder, so anything there but an Administrators-owned
-# seat.json is untrusted input to the scripts that run as administrator. A drill window (drill.json,
-# Revision 3, decision 25) is deleted wherever a ticket is: by enrolment, by -Remove and by uninstall.
-function Test-PoeSeatTicketName([string]$Name) { $Name -ceq 'ticket.json' -or $Name -ceq 'drill.json' -or $Name -cmatch '\Aticket-[0-9a-f]{32}\.tmp\z' }
+# seat.json and the host's own tickets is untrusted input to the scripts that run as administrator.
+# drill.json is not special here: drill windows live in rooms-drill (decision 25 as amended).
+function Test-PoeSeatTicketName([string]$Name) { $Name -ceq 'ticket.json' -or $Name -cmatch '\Aticket-[0-9a-f]{32}\.tmp\z' }
 
 # Revision 3, decision 24: the pinned builds, by the SHA-256 of the official Windows x64 executable in the
 # vendor's npm package. The same values as NativeInvocation.Pinned; tests/RoomSeatsEnrollment.ps1 compares them.
@@ -241,8 +241,9 @@ function Get-PoeEntryEvidence([string]$Path,[bool]$Directory) {
     if ($raw.DiscretionaryAcl) {
         foreach ($ace in $raw.DiscretionaryAcl) {
             if ($ace -is [Security.AccessControl.CommonAce] -and $ace.AceQualifier -in @('AccessAllowed','AccessDenied')) {
-                $aces+=[pscustomobject]@{Allow=($ace.AceQualifier -eq 'AccessAllowed');Sid=$ace.SecurityIdentifier.Value;Mask=$ace.AccessMask}
-            } else { $aces+=[pscustomobject]@{Allow=$true;Sid='';Mask=-1} }
+                $aces+=[pscustomobject]@{Allow=($ace.AceQualifier -eq 'AccessAllowed');Sid=$ace.SecurityIdentifier.Value;Mask=$ace.AccessMask
+                    InheritOnly=[bool]($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly)}
+            } else { $aces+=[pscustomobject]@{Allow=$true;Sid='';Mask=-1;InheritOnly=$false} }
         }
     }
     $owner=if ($raw.Owner) { $raw.Owner.Value } else { $null }
@@ -276,4 +277,149 @@ function Register-PoeRoomSeatTask([string]$Name,$Action,[PSCredential]$Credentia
     $applied=$service.GetFolder('\').GetTask($Name).GetSecurityDescriptor(4)
     if (-not (Test-PoeRoomSeatTaskSddl $applied $HostSid)) { throw "Task $Name has unexpected access rules: $applied" }
     return $applied
+}
+
+
+# --- Drill windows (Revision 3, decision 25 as amended after the audit of Part A) --------------------
+# A window is rooms-drill\<family>.json under the installation folder. rooms-drill is owned by
+# Administrators with inheritance off: SYSTEM and Administrators have full control, each enrolled seat may
+# read, and nobody else, the host account included, has any access. The worker honours a window only if
+# the folder and the file each pass Test-PoeProgramDataGuard (the rule of ProgramDataAccess.Safe).
+function Get-PoeRoomDrillFolder([string]$Root) { Join-Path $Root 'rooms-drill' }
+function Get-PoeRoomDrillFile([string]$Root,[ValidateSet('claude','codex')][string]$Family) { Join-Path (Get-PoeRoomDrillFolder $Root) "$Family.json" }
+# Whether anything (file, folder or link) is at Path, without following it.
+function Test-PoeEntryPresent([string]$Path) {
+    try { [void][IO.File]::GetAttributes($Path); return $true } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] { return $false }
+}
+
+# The folder's rules, naming the seats enrolled now.
+function New-PoeRoomDrillSecurity([string[]]$SeatSids) {
+    $acl=New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    foreach ($sid in @($SeatSids | Where-Object { $_ } | Sort-Object -Unique)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$sid,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    return $acl
+}
+
+# Before enrolment changes anything: an existing rooms-drill must be a plain folder, not a link or a file.
+function Assert-PoeRoomDrillFolder([string]$Path) {
+    $evidence=Get-PoeEntryEvidence $Path $true
+    if ($evidence.Exists -and -not $evidence.Plain) { throw "Refused $Path`: it is a link or a file. Remove it, then run this script again." }
+}
+
+# Enrolment: creates rooms-drill with its final rules in one call, or re-applies them so they name the
+# seats enrolled now; then deletes every window file (re-enrolling ends a window) and stops on anything else.
+function Set-PoeRoomDrillFolder([string]$Path,[string[]]$SeatSids) {
+    Assert-PoeRoomDrillFolder $Path
+    $acl=New-PoeRoomDrillSecurity $SeatSids
+    if (-not [IO.Directory]::Exists($Path)) {
+        if ([IO.Directory].GetMethod('CreateDirectory',[type[]]@([string],[Security.AccessControl.DirectorySecurity]))) {
+            [void][IO.Directory]::CreateDirectory($Path,$acl)
+        } else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl) }
+    } else { Set-Acl -LiteralPath $Path -AclObject $acl }
+    if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $Path))) { throw "$Path does not have the expected access rules." }
+    Clear-PoeRoomDrillFolder $Path
+}
+
+# Deletes every *.json entry (links removed, never followed) and stops, naming it, on anything else.
+function Clear-PoeRoomDrillFolder([string]$Path) {
+    foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
+        if ([IO.Path]::GetFileName($entry) -like '*.json') { Remove-PoeSeatEntry $entry }
+    }
+    $left=@(Get-PoeSeatEntryNames $Path)
+    if ($left.Count) { throw "Unexpected content in $Path ($($left -join ', ')). Inspect and remove it, then run this script again." }
+}
+
+# The window file's bytes: UTF-8 through an encoding object that writes no byte-order mark (the worker does
+# not strip one; Set-Content -Encoding UTF8 and Out-File in Windows PowerShell 5.1 would write one).
+function Get-PoeDrillWindowBytes([DateTime]$OpenedUtc,[DateTime]$ExpiresUtc) {
+    (New-Object Text.UTF8Encoding $false).GetBytes('{"OpenedUtc":"' + (Get-PoeUtcStamp $OpenedUtc) + '","ExpiresUtc":"' + (Get-PoeUtcStamp $ExpiresUtc) + '"}')
+}
+
+# Opens a window on one seat: deletes any existing file (stopping if that fails), creates the file with
+# create-new and its final security in the same call, never writes into an existing entry and never sets
+# rules afterwards, then requires the worker's rule for the folder and the file.
+function Open-PoeDrillWindow([string]$Root,[ValidateSet('claude','codex')][string]$Family,[string]$SeatSid,[DateTime]$OpenedUtc,[DateTime]$ExpiresUtc) {
+    $folder=Get-PoeRoomDrillFolder $Root
+    $path=Get-PoeRoomDrillFile $Root $Family
+    if ($SeatSid -notmatch '\AS-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}\z') { throw 'A drill window names a local seat account.' }
+    $opened=$OpenedUtc.ToUniversalTime(); $expires=$ExpiresUtc.ToUniversalTime()
+    if ($expires -le $opened -or ($expires - $opened).TotalHours -gt 2) { throw 'A drill window lasts more than nothing and at most two hours.' }
+    if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $folder))) { throw "$folder is missing or not protected. Run install\Enable-RoomSeats.ps1 again." }
+    if (Test-PoeEntryPresent $path) {
+        Remove-PoeSeatEntry $path
+        if (Test-PoeEntryPresent $path) { throw "The old window $path could not be deleted." }
+    }
+    $rules=New-Object Security.AccessControl.FileSecurity
+    $rules.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $rules.SetAccessRuleProtection($true,$false)
+    foreach ($entry in @(@('S-1-5-18','FullControl'),@('S-1-5-32-544','FullControl'),@($SeatSid,'Read'))) {
+        $rules.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$entry[0],[Security.AccessControl.FileSystemRights]$entry[1],'Allow'))
+    }
+    $bytes=Get-PoeDrillWindowBytes $opened $expires
+    $rights=[Security.AccessControl.FileSystemRights]::Write
+    if ('System.IO.FileSystemAclExtensions' -as [type]) {
+        $stream=[IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($path),[IO.FileMode]::CreateNew,$rights,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$rules)
+    } else {
+        $stream=New-Object IO.FileStream $path,([IO.FileMode]::CreateNew),$rights,([IO.FileShare]::None),4096,([IO.FileOptions]::None),$rules
+    }
+    try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
+    if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $folder)) -or -not (Test-PoeProgramDataGuard (Get-PoeEntryEvidence $path $false))) {
+        throw "The drill window $path or its folder does not pass the worker's rule."
+    }
+    return $path
+}
+
+# Closes a window: deletes the file (a link is removed, never followed) and confirms it is gone.
+function Close-PoeDrillWindow([string]$Root,[ValidateSet('claude','codex')][string]$Family) {
+    $path=Get-PoeRoomDrillFile $Root $Family
+    if (Test-PoeEntryPresent $path) { Remove-PoeSeatEntry $path }
+    if (Test-PoeEntryPresent $path) { throw "The drill window $path is still there." }
+}
+
+
+# --- Where a client executable may live (from the audit of Part A) ------------------------------------
+# Pure rules over the evidence Get-PoeEntryEvidence reads; the operator drill uses them and enrolment
+# will. The executable's own folder: nobody but Administrators, SYSTEM or TrustedInstaller may create,
+# write, delete or change permissions in it, inherit-only entries included (Test-PoeProgramDataGuard).
+function Test-PoeExecutableFolderEvidence($Evidence) { if ($null -eq $Evidence) { return $false }; Test-PoeProgramDataGuard $Evidence }
+
+# Each ancestor up to the drive root: a plain folder with a trusted owner in which nobody else holds
+# delete, delete-child, change-permissions, take-ownership, generic-all or maximum-allowed, so the folder
+# below cannot be renamed, deleted or replaced. Inherit-only entries grant nothing on the folder itself and
+# create rights are allowed: the default rules of C:\ and C:\Program Files pass.
+function Test-PoeAncestorFolderEvidence($Evidence) {
+    if ($null -eq $Evidence) { return $false }
+    if (-not $Evidence.Exists -or -not $Evidence.Plain -or $Evidence.Owner -notin $script:PoeSeatTrusted -or -not $Evidence.DaclPresent) { return $false }
+    $dangerous = 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x02000000 -bor 0x10000000
+    foreach ($ace in @($Evidence.Aces)) {
+        if (-not $ace.Allow -or $ace.Sid -in $script:PoeSeatTrusted) { continue }
+        if ($ace.PSObject.Properties['InheritOnly'] -and $ace.InheritOnly) { continue }
+        if ([long]$ace.Mask -band $dangerous) { return $false }
+    }
+    return $true
+}
+
+# The folders above an executable's folder, nearest first, ending at the drive root (C:\).
+function Get-PoeAncestorPaths([string]$Folder) {
+    if ($Folder -notmatch '\A[A-Za-z]:\\') { throw "Use an absolute local path: $Folder" }
+    $parts = $Folder.TrimEnd('\').Split('\')
+    for ($i = $parts.Count - 1; $i -ge 1; $i--) {
+        if ($i -eq 1) { $parts[0] + '\' } else { ($parts[0..($i - 1)] -join '\') }
+    }
+}
+
+# The executable's folder and every ancestor: $null when all pass, else the first path that fails.
+# Evidence maps each path to what Get-PoeEntryEvidence read for it.
+function Get-PoeExecutableLocationFault([string]$Folder,$Evidence) {
+    if (-not (Test-PoeExecutableFolderEvidence $Evidence[$Folder])) { return $Folder }
+    foreach ($path in @(Get-PoeAncestorPaths $Folder)) {
+        if (-not (Test-PoeAncestorFolderEvidence $Evidence[$path])) { return $path }
+    }
+    return $null
 }
