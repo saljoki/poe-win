@@ -267,19 +267,21 @@ The reader refuses a turn whose own transcript shows a tool call with `Failed / 
 
 ### Drill window (decision 25)
 
-An administrator opens a drill window on a seat by writing `drill.json` into the seat's folder, `%ProgramFiles%\PoeWin\rooms-seat-<family>`:
+Amended after the audit of Part A: the window no longer lives in the seat's folder, where the host account can create files. An administrator opens a drill window on a seat by writing `<family>.json` into `%ProgramFiles%\PoeWin\rooms-drill`, through `Open-PoeDrillWindow` in `install/RoomSeats.ps1`:
 
 ```json
-{"ExpiresUtc":"2026-12-04T10:45:00Z"}
+{"OpenedUtc":"2026-12-04T10:00:00Z","ExpiresUtc":"2026-12-04T10:45:00Z"}
 ```
+
+Enrolment creates `rooms-drill` with its final rules in one call, owned by Administrators with inheritance off: SYSTEM and Administrators full control, each enrolled seat read, nobody else any access. A re-run applies the rules again so they name the seats enrolled then, and deletes every `*.json` in it. The file is UTF-8 without a byte-order mark; the helper writes its bytes through .NET with an encoding that emits none.
 
 | Rule | Detail |
 | --- | --- |
-| Member | Exactly one, `ExpiresUtc`, a UTC instant ending in `Z` (fractional seconds allowed). Any other member, a duplicate, another form or more than 256 bytes is no window |
-| Expiry | After the moment the worker reads it and no more than two hours after it |
-| Protection | The rule of the enrolment record: a plain file (not a link), owned by Administrators, SYSTEM or TrustedInstaller, with no allow entry that gives anyone else a create, write, delete or permission right. A file the host account creates in the folder is owned by the host and is no window |
-| Reading | Once per turn, by the seat worker, as the seat, first of all its checks and before the seat-busy check, with the same check and bounded reader as `seat.json`. Anything else, an unreadable file included, means no window, silently, and the turn runs as it would without one |
-| Removal | `Enable-RoomSeats.ps1` (enrolment and `-Remove`) and `Uninstall.ps1` delete `drill.json` as they delete a ticket |
+| Members | Exactly two, `OpenedUtc` and `ExpiresUtc`, each a UTC instant ending in `Z` (fractional seconds allowed). A missing, null, extra or duplicate member, another form or more than 256 bytes is no window |
+| Time | `OpenedUtc` at or before the moment the worker reads it, `ExpiresUtc` after it, and `ExpiresUtc - OpenedUtc` at most two hours. A file with a later opening time, a longer span (even with the present inside its last two hours) or a passed expiry opens nothing, at any time |
+| Protection | The folder and the file each pass the rule of the enrolment record: plain (not a link), owned by Administrators, SYSTEM or TrustedInstaller, with no allow entry, inherit-only included, that gives anyone else a create, write, delete or permission right |
+| Reading | Once per turn, by the seat worker, as the seat, first of all its checks and before the seat-busy check, with `ReadEntry` for the folder and the file and the bounded reader of `seat.json`. Anything else, an unreadable folder or file included, means no window, silently, and the turn runs as it would without one. The seat folder is not consulted |
+| Removal | Enrolment deletes every window, so re-enrolling ends one; `Enable-RoomSeats.ps1 -Remove` and `Uninstall.ps1` delete `rooms-drill` (links removed, never followed; a subfolder refuses). `drill.json` in a seat folder is ordinary unexpected content: enrolment and `-Remove` stop on it, naming it |
 
 Outside a window nothing changes: the worker creates no record, the reader discards standard error as before, and nothing is written. Inside a window the worker writes one capture per turn into `%LOCALAPPDATA%\PoeRooms\drill` in the seat's own profile. It creates `PoeRooms` and `drill` if absent and pins every folder from the drive root down, so no component can be a link or be replaced while it writes; it refuses a `%LOCALAPPDATA%` outside the seat profile. Each capture is a new file named `capture-<yyyyMMdd>T<HHmmssfff>Z-<32 hex>.json`, created with create-new and never overwritten; none is written once the folder holds 64 entries. A capture is written after the job ends and before the result goes to the host, or, for a worker that refuses before it connects (an unprotected record, a wrong image, an expired ticket), when it refuses. Failing to write a capture never changes the turn's result. Code: [DrillCapture.cs](../../src/Poe.Runtime.Windows.Collaboration/DrillCapture.cs), `SeatWorker.ServeAsync` and `SeatJob.WriteCapture`.
 
@@ -323,7 +325,9 @@ One JSON object, UTF-8, no nesting except the two count maps and the string arra
 | `ProcessesStarted`, `PeakJobBytes` | number or null | Processes the job ever held and its peak committed memory, read when the job was empty |
 | `LimitProcesses`, `LimitProcessBytes`, `LimitJobBytes` | number or null | The configured job limits |
 
-Captures stay in the seat profile until someone deletes them: `-Remove` and uninstall delete `drill.json` but not captures.
+Captures stay in the seat profile until someone deletes them: `-Remove` and uninstall delete `rooms-drill` but not captures. The operator drill moves the captures it caused into its evidence folder ([security.md](security.md#proposed-windows-subscription-seats)).
+
+What the operator drill tolerates in a capture, from the code review of Part A (the table above will be corrected by a later pass): `Executable` and the three members beside it are also null for a `worker.image` refusal; `ExitCode` is a signed 32-bit number, negative for a crash, and null when the turn was cancelled or timed out; `StdoutBase64` and `StderrHeadBase64` can be the empty string when the client was created but its output was never collected; `Status` is the seat job's own result, so on a turn deadline the capture says `cancelled / runtime.cancelled` while the room records `timedOut / runtime.deadline`; a capture can be written just after the result reaches the host, and a worker killed mid-turn writes none.
 
 ### The host's own token (decision 26)
 
