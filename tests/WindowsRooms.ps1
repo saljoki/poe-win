@@ -417,8 +417,10 @@ try {
         $refused = Invoke-Enrolment $mode (Join-Path $work "$mode.json")
         if (-not $refused.Code) { Fail "enrolment accepted $mode" }
         Write-Host ($refused.Output.Trim() -split "`n" | Select-Object -Last 3)
-        if ($mode -ceq 'writable-folder' -and (-not $refused.Output.Contains("is in $writable,") -or -not $refused.Output.Contains('Enrolment changed nothing') -or
-            -not $refused.Output.Contains('icacls'))) { Fail "enrolment did not name the writable folder: $($refused.Output)" }
+        # The console wraps an error record's message; spaces and line breaks are folded before matching.
+        $flat = $refused.Output -replace '\s+',' '
+        if ($mode -ceq 'writable-folder' -and (-not $flat.Contains("is in $writable,") -or -not $flat.Contains('Enrolment changed nothing') -or
+            -not $flat.Contains('icacls'))) { Fail "enrolment did not name the writable folder: $($refused.Output)" }
     }
     $after = (Get-FileHash "$root\rooms-seat-claude\seat.json").Hash + (Get-FileHash "$root\rooms-seat-codex\seat.json").Hash
     $tasksAfter = @(@('claude','codex') | ForEach-Object { (Get-ScheduledTask -TaskPath '\' -TaskName (Get-PoeRoomSeatTaskName $_)).Actions[0].Execute })
