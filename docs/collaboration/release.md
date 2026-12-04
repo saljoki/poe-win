@@ -70,7 +70,7 @@ Nothing here runs an installer script. You download the two Windows x64 packages
 | Claude | `@anthropic-ai/claude-code-win32-x64` 2.1.335 | `https://registry.npmjs.org/@anthropic-ai/claude-code-win32-x64/-/claude-code-win32-x64-2.1.335.tgz` | `sha512-nQ5A0XxYUw3CT4PevwWa1nr4fM43vs18kmfmLXEWJ4GANF5+U0g5+sSw2+a6hqGQb1/CFacukHVuuWEmdwjFKw==` |
 | Codex | `@openai/codex` 0.173.0-win32-x64 | `https://registry.npmjs.org/@openai/codex/-/codex-0.173.0-win32-x64.tgz` | `sha512-17keDGye1/cshxAZrRfFaiJObm6WaEjzXw91Knp/l4G2RMQIsFSch35sG2Sz5YXFAkiFDV37KNrsU5rqkQ/w7g==` |
 
-1. Create the client folder with its own rules: SYSTEM and Administrators full control, Users read and run, nothing inherited. The drill refuses a client folder that anyone else can change, or one under a folder an ordinary account could rename or replace.
+1. Create the client folder with its own rules: SYSTEM and Administrators full control, Users read and run, nothing inherited. Enrolment and the drill refuse a client folder that anyone else can change, or one under a folder an ordinary account could rename or replace.
 
    ```powershell
    $clients = 'C:\Program Files\PoeClients'
@@ -205,16 +205,16 @@ If it stops here, look at this:
 | `stopped at identity` or `pin` | The worker did not run as the enrolled seat, or the executable no longer has the enrolled hash. |
 | `stopped at seat_busy` | Something else ran as the seat; the summary names the processes. Sign the seat out fully. |
 | `stopped at managed_policy` | A managed policy source exists; the summary names it and whether it was present or unreadable. |
-| `stopped at preflight`, `scratch`, `job` or `attestation` | The worker could not prepare the turn's private folder, Job Object or process checks; the stop reason holds the exception. |
+| `stopped at preflight`, `scratch`, `job` or `attestation` | The worker could not prepare the turn's private folder, Job Object or process checks, or, for `job`, the job failed after the client was created; the stop reason holds the exception. |
 | `stopped at cancelled` | The turn was stopped before the client ran. |
 | The client ran, with a non-zero exit code | The exit code is shown signed and in hexadecimal (a crash is negative, such as `-1073741819 (0xC0000005)`). Read the standard error block. |
-| `provider.tool_call` | The client's own transcript shows a tool call. The turn is refused after the fact; the census shows which item or block. |
-| `provider.client_unverified` | Claude's start-up event, or an event of a known type, did not match what the reader expects; the summary shows the version, key source, MCP servers and tools the client reported. |
-| `provider.failure` | Any other reader failure: a missing or failed result, a malformed line, or output over 128 KiB. The census and standard error show which. |
+| `provider.tool_call` | The client's own transcript shows a tool call, wherever the census found it: also in output over 128 KiB or in a line the reader could not parse. The turn is refused after the fact; the census shows which item or block. |
+| `provider.client_unverified` | Claude's start-up event, an event of a known type, or a field the documentation promises did not match what the reader expects; the summary shows the version, key source, MCP servers and tools the client reported. |
+| `provider.failure` | Any other reader failure: a failed result, a malformed line, an unknown stop code, or output over 128 KiB without a tool call. The census and standard error show which. |
 | `NO CAPTURE` | The worker wrote no capture for that turn: the window was not honoured, or the worker was killed. |
 | A peak above 90% of a limit | The job's process count or memory came close to its limit; the summary shows both figures. |
 
-The reader's rules are still being adjusted to what real clients print (some status events and warnings are expected to be skipped and counted rather than refused). Read the census in the summary for what the client actually sent; do not read a code in this table as the final word on a cause.
+The reader skips and counts what the pinned clients print in an ordinary turn and that carries no action. For Claude: event types it does not know, and `system` events of the subtypes `api_retry`, `thinking_tokens`, `status` and `informational` anywhere before the result; any other `system` subtype, a `user` event, or anything after the result refuses the turn. For Codex: items of type `error`, which are the client's warnings, also before `turn.started`; they are never the answer, and a top-level `error` event or `turn.failed` still fails the turn. The summary lists the skipped Claude subtypes and the number of Codex warnings for each turn. Read the census for what the client actually sent.
 
 ### 12. Repeat after sign-out and after a reboot
 

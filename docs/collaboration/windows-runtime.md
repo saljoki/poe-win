@@ -273,19 +273,25 @@ Amended after the audit of Part A: the window no longer lives in the seat's fold
 {"OpenedUtc":"2026-12-04T10:00:00Z","ExpiresUtc":"2026-12-04T10:45:00Z"}
 ```
 
-Enrolment creates `rooms-drill` with its final rules in one call, owned by Administrators with inheritance off: SYSTEM and Administrators full control, each enrolled seat read, nobody else any access. A re-run applies the rules again so they name the seats enrolled then, and deletes every `*.json` in it. The file is UTF-8 without a byte-order mark; the helper writes its bytes through .NET with an encoding that emits none.
+Enrolment creates `rooms-drill` with its final rules in one call, owned by Administrators with inheritance off: SYSTEM and Administrators full control, each enrolled seat read, nobody else any access. A re-run applies the rules again so they name the seats enrolled then, and deletes every `*.json` in it. The helper writes UTF-8 without a byte-order mark. The worker also accepts a file that begins with a UTF-8 byte-order mark, as Windows PowerShell 5.1 writes, and strips it before parsing; a UTF-16 file, or one with two marks, opens nothing.
 
 | Rule | Detail |
 | --- | --- |
-| Members | Exactly two, `OpenedUtc` and `ExpiresUtc`, each a UTC instant ending in `Z` (fractional seconds allowed). A missing, null, extra or duplicate member, another form or more than 256 bytes is no window |
+| Members | Exactly two, `OpenedUtc` and `ExpiresUtc`, each a UTC instant ending in `Z` (fractional seconds allowed), after an optional UTF-8 byte-order mark. A missing, null, extra or duplicate member, another form, another encoding or more than 256 bytes is no window |
 | Time | `OpenedUtc` at or before the moment the worker reads it, `ExpiresUtc` after it, and `ExpiresUtc - OpenedUtc` at most two hours. A file with a later opening time, a longer span (even with the present inside its last two hours) or a passed expiry opens nothing, at any time |
 | Protection | The folder and the file each pass the rule of the enrolment record: plain (not a link), owned by Administrators, SYSTEM or TrustedInstaller, with no allow entry, inherit-only included, that gives anyone else a create, write, delete or permission right |
 | Reading | Once per turn, by the seat worker, as the seat, first of all its checks and before the seat-busy check, with `ReadEntry` for the folder and the file and the bounded reader of `seat.json`. Anything else, an unreadable folder or file included, means no window, silently, and the turn runs as it would without one. The seat folder is not consulted |
 | Removal | Enrolment deletes every window, so re-enrolling ends one; `Enable-RoomSeats.ps1 -Remove` and `Uninstall.ps1` delete `rooms-drill` (links removed, never followed; a subfolder refuses). `drill.json` in a seat folder is ordinary unexpected content: enrolment and `-Remove` stop on it, naming it |
 
-Outside a window nothing changes: the worker creates no record, the reader discards standard error as before, and nothing is written. Inside a window the worker writes one capture per turn into `%LOCALAPPDATA%\PoeRooms\drill` in the seat's own profile. It creates `PoeRooms` and `drill` if absent and pins every folder from the drive root down, so no component can be a link or be replaced while it writes; it refuses a `%LOCALAPPDATA%` outside the seat profile. Each capture is a new file named `capture-<yyyyMMdd>T<HHmmssfff>Z-<32 hex>.json`, created with create-new and never overwritten; none is written once the folder holds 64 entries. A capture is written after the job ends and before the result goes to the host, or, for a worker that refuses before it connects (an unprotected record, a wrong image, an expired ticket), when it refuses. Failing to write a capture never changes the turn's result. Code: [DrillCapture.cs](../../src/Poe.Runtime.Windows.Collaboration/DrillCapture.cs), `SeatWorker.ServeAsync` and `SeatJob.WriteCapture`.
+Outside a window nothing changes: the worker creates no record, the reader discards standard error as before, and nothing is written. Inside a window the worker writes one capture per turn into `%LOCALAPPDATA%\PoeRooms\drill` in the seat's own profile. It creates `PoeRooms` and `drill` if absent and pins every folder from the drive root down, so no component can be a link or be replaced while it writes; it refuses a `%LOCALAPPDATA%` outside the seat profile. Each capture is a new file named `capture-<yyyyMMdd>T<HHmmssfff>Z-<32 hex>.json`, created with create-new and never overwritten; none is written once the folder holds 64 entries. A capture is written after the job ends and before the result goes to the host. For a turn the broker ends without running the job (the host stopped it before the launch, for example), it is written just after. A worker that refuses before it connects (an unprotected record, a wrong image, an expired ticket) writes one when it refuses. A worker killed mid-turn leaves no capture. Failing to write a capture never changes the turn's result. Code: [DrillCapture.cs](../../src/Poe.Runtime.Windows.Collaboration/DrillCapture.cs), `SeatWorker.ServeAsync` and `SeatJob.WriteCapture`.
 
-Standard output and the standard error head pass the host's credential screen (`RoomPrompt.ContainsCredential`, the predicate given to `rooms-seat`) before anything is kept: a match replaces those bytes with the marker text `[withheld by Poe: matched the host credential screen]` and sets the matching `...Screened` member. Strings the census took from the client (type names, tool and server names, version, key source) pass the screen one by one and are replaced by the same marker on a match. The screen runs on a lossy UTF-8 reading of the bytes.
+Captures pass a screen stricter than the host's (`CaptureScreen.Withholds`, used only here). It withholds text that the host's credential screen matches (`RoomPrompt.ContainsCredential`, the predicate given to `rooms-seat`), and also text holding:
+
+- a JSON Web Token: `eyJ` followed by two more dot-separated base64url parts;
+- `Bearer` followed by a token of 20 or more characters;
+- one of the names `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `secret`, `password`, `authorization`, `cookie` or `set-cookie`, in any case, with or without quotes, followed by `:` or `=` and a value of 8 or more characters.
+
+Prose that names a password without giving one passes. A pattern that takes longer than two seconds to decide withholds. Standard output and the standard error head pass the screen before anything is kept: a match replaces those bytes with the marker text `[withheld by Poe: matched the capture credential screen]` and sets the matching `...Screened` member. Each string the census took from the client (event and item type names, version, tool and server names, key source), `StopReason`, `PolicySource`, `PolicyState` and each name in `BusyImages` pass it one by one and are replaced by the same marker on a match. The screen runs on a lossy UTF-8 reading of the bytes. What it still does not remove is in [security.md](security.md).
 
 ### Capture file, schema version 1
 
@@ -296,42 +302,42 @@ One JSON object, UTF-8, no nesting except the two count maps and the string arra
 | `SchemaVersion` | number | `1` |
 | `Family` | string | `claude` or `codex` |
 | `StartUtc`, `EndUtc` | string | When the worker started and when it wrote the capture |
-| `Executable`, `ExecutableSha256` | string or null | The enrolled executable and its pinned hash; null if the worker refused before it read a protected record |
-| `Script`, `ScriptSha256` | string or null | The enrolled Node entry point, if any |
+| `Executable`, `ExecutableSha256` | string or null | The enrolled executable and its pinned hash; null if the worker refused before it read a protected record, and for a `worker.image` refusal |
+| `Script`, `ScriptSha256` | string or null | The enrolled Node entry point, if any; null in the same cases |
 | `RecognisedBuild` | string or null | `<package>@<version>` of the pinned build whose hash matches (decision 24), or null |
 | `Arguments` | string array | The fixed argument vector, `NativeInvocation.Arguments(family)`; empty if the seat was never read |
 | `EnvironmentNames` | string array | Names, not values, of the environment variables given to the client; empty if no environment was built |
 | `ClientCreated` | boolean | Whether the client process was created (suspended) |
 | `StoppedAt` | string or null | Where the turn stopped before the client ran: `worker.record`, `worker.image`, `worker.settings`, `worker.ticket`, `worker.broker` (the worker, before or around the connection), `identity`, `pin`, `seat_busy`, `managed_policy`, `preflight`, `scratch`, `job`, `attestation`, `cancelled`. Null when the client ran |
-| `StopReason` | string or null | The internal reason, at most 512 characters: the managed-policy source and state, the other processes' image names, or the exception type and message |
+| `StopReason` | string or null | The internal reason, at most 512 characters, after the screen: the managed-policy source and state, the other processes' image names, or the exception type and message. `job` is also recorded, with the reason, for a failure inside the job after the client was created other than attestation, and when standard input or output did not finish after the exit |
 | `PolicySource`, `PolicyState` | string or null | The managed-policy source that refused the turn (its internal reason in providers.md) and `Present` or `Unreadable` |
 | `BusyImages` | string array | Image names of the other processes that made the seat busy; empty if the process list could not be read |
-| `ExitCode` | number or null | The client's exit code |
-| `StdoutBase64` | string or null | Standard output as the reader saw it, base64, at most 128 KiB, or the marker after the screen |
+| `ExitCode` | number or null | The client's exit code, a signed 32-bit number, negative for a crash (for example `-1073741819` for an access violation); null when the turn was cancelled or timed out, or the client was never created |
+| `StdoutBase64` | string or null | Standard output as the reader saw it, base64, at most 128 KiB, or the marker after the screen; the empty string when the client was created but its output was never collected; null when no client was created |
 | `StdoutLength` | number | Total bytes the client wrote to standard output |
-| `StdoutOverLimit` | boolean | Standard output exceeded 128 KiB; only the first 128 KiB are kept and the reader saw none |
+| `StdoutOverLimit` | boolean | Standard output exceeded 128 KiB; exactly the first 128 KiB are kept, the census read them and the reader saw none |
 | `StdoutScreened` | boolean | Standard output matched the credential screen and was replaced |
-| `StderrHeadBase64` | string or null | The first 16 KiB of standard error, base64, or the marker after the screen |
+| `StderrHeadBase64` | string or null | The first 16 KiB of standard error, base64, or the marker after the screen; the empty string when the client was created but its output was never collected |
 | `StderrLength` | number | Total bytes the client wrote to standard error |
 | `StderrScreened` | boolean | The standard error head matched the credential screen and was replaced |
-| `Status`, `Diagnostic` | string or null | The seat job's result: status in camel case (`success`, `failed`, `denied`, `cancelled`, `timedOut`, `unknown`, ...) and diagnostic code |
-| `ReaderStatus`, `ReaderDiagnostic` | string or null | What the transcript reader returned, before cleanup or cancellation could replace it |
-| `InputTokens`, `OutputTokens` | number or null | Usage the reader read |
-| `CensusEvents` | object | Event type (`system/init`, `result/success`, `item.completed`, ...) to count |
-| `CensusItems` | object | Claude content block type, or Codex item type, to count |
+| `Status`, `Diagnostic` | string or null | The seat job's own result: status in camel case (`success`, `failed`, `denied`, `cancelled`, `timedOut`, `unknown`, ...) and diagnostic code. On a turn deadline it reads `cancelled / runtime.cancelled`, while the room records `timedOut / runtime.deadline` |
+| `ReaderStatus`, `ReaderDiagnostic` | string or null | What the transcript reader returned, before cleanup or cancellation could replace it; taken from the reader, not from the seat job's result |
+| `InputTokens`, `OutputTokens` | number or null | Usage the reader read, from the reader's result |
+| `CensusEvents` | object | Event type (`system/init`, `system/thinking_tokens`, `result/success`, `item.completed`, ...) to count. The Claude `system` subtypes the reader skips (`api_retry`, `thinking_tokens`, `status`, `informational`) appear here |
+| `CensusItems` | object | Claude content block type, or Codex item type, to count. Codex `error` items, the client's warnings that the reader skips, appear here |
 | `CensusToolCalls` | number | Tool calls the census counted (decision 22) |
-| `CensusLines`, `CensusMalformedLines` | number | Lines read, and lines that were not a JSON object with a string `type` |
+| `CensusLines`, `CensusMalformedLines` | number | Lines read, and lines that were not a JSON object with a string `type` (the census accepts nesting to depth 64 and repeated members) |
 | `ClaudeVersion`, `ClaudeTools`, `ClaudeMcpServers`, `ClaudeKeySource` | string, string array or null | From the first `system/init` event: `claude_code_version`, `tools`, the names in `mcp_servers`, `apiKeySource` |
 | `ProcessesStarted`, `PeakJobBytes` | number or null | Processes the job ever held and its peak committed memory, read when the job was empty |
-| `LimitProcesses`, `LimitProcessBytes`, `LimitJobBytes` | number or null | The configured job limits |
+| `LimitProcesses`, `LimitProcessBytes`, `LimitJobBytes` | number or null | The configured job limits: active processes, bytes per process, bytes for the whole job |
 
 Captures stay in the seat profile until someone deletes them: `-Remove` and uninstall delete `rooms-drill` but not captures. The operator drill moves the captures it caused into its evidence folder ([security.md](security.md#proposed-windows-subscription-seats)).
 
-What the operator drill tolerates in a capture, from the code review of Part A (the table above will be corrected by a later pass): `Executable` and the three members beside it are also null for a `worker.image` refusal; `ExitCode` is a signed 32-bit number, negative for a crash, and null when the turn was cancelled or timed out; `StdoutBase64` and `StderrHeadBase64` can be the empty string when the client was created but its output was never collected; `Status` is the seat job's own result, so on a turn deadline the capture says `cancelled / runtime.cancelled` while the room records `timedOut / runtime.deadline`; a capture can be written just after the result reaches the host, and a worker killed mid-turn writes none.
+The table above includes what the code review of Part A found missing from it; the operator drill reads captures by these rules.
 
 ### The host's own token (decision 26)
 
-With `Seats` configured, the host reads every group in its own token with `GetTokenInformation(TokenGroups)`, deny-only groups included (`WindowsIdentity.Groups` leaves those out), and refuses to start if `S-1-5-32-544` is among them, or if it cannot read them. The rule is a pure function behind an injectable probe (`HostAdministrators.Carries`, `HostToken.GroupSids`, `RoomsPilot.PlanSeats`). With no `Seats` the token is not read.
+With `Seats` configured, the host reads every group in its own token with `GetTokenInformation(TokenGroups)`, deny-only groups included (`WindowsIdentity.Groups` leaves those out), and every privilege with `GetTokenInformation(TokenPrivileges)`, enabled or not. `TOKEN_PRIVILEGES` is a `DWORD` count followed by `LUID_AND_ATTRIBUTES` entries. Each entry is 12 bytes: a `LUID` of a `DWORD` low part and a `LONG` high part, then a `DWORD` of attributes, all 4-byte fields, so the array starts at offset 4 and the entries are 4-byte aligned (winnt.h also wraps the structure in `pshpack4.h`; Microsoft's pages give the fields, not the packing). The code checks `Marshal.SizeOf` is 12 before it reads. Each LUID is named with `LookupPrivilegeNameW` on the local system. [TOKEN_PRIVILEGES](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_privileges), [LUID_AND_ATTRIBUTES](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-luid_and_attributes), [LookupPrivilegeNameW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-lookupprivilegenamew). The host refuses to start if the token carries Administrators (`S-1-5-32-544`) or Backup Operators (`S-1-5-32-551`) in any form, or holds any of `SeTcbPrivilege`, `SeCreateTokenPrivilege`, `SeAssignPrimaryTokenPrivilege`, `SeLoadDriverPrivilege`, `SeDebugPrivilege`, `SeBackupPrivilege`, `SeRestorePrivilege`, `SeTakeOwnershipPrivilege` or `SeImpersonatePrivilege`, or if it cannot read the token. An ordinary account's token holds `SeChangeNotifyPrivilege`, `SeShutdownPrivilege`, `SeUndockPrivilege`, `SeIncreaseWorkingSetPrivilege` and `SeTimeZonePrivilege` and passes; `tests/WindowsRooms.ps1` starts the host as an ordinary account by two kinds of logon. The rule is a pure function behind an injectable probe (`HostTokenRule.Refusal`, `HostToken.Read`, `RoomsPilot.PlanSeats`). With no `Seats` the token is not read.
 
 ### Windows checks added by Part A
 
