@@ -432,8 +432,10 @@ try {
     $pfx = Join-Path $hostProfile "AppData\Local\Temp\rooms-$id.pfx"
     $pfxPassword = [guid]::NewGuid().ToString('N')
     [void](Export-PfxCertificate -Cert $serverCert -FilePath $pfx -Password (ConvertTo-SecureString $pfxPassword -AsPlainText -Force))
+    # The host account's first Windows PowerShell start loads its profile and modules: 44 s in run 47380541147,
+    # over 60 s in run 47383415171.
     $import = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command',
-        'Import-PfxCertificate -FilePath $env:POE_PFX -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString $env:POE_PFX_PASSWORD -AsPlainText -Force) | Out-Null') @{POE_PFX=$pfx;POE_PFX_PASSWORD=$pfxPassword}
+        'Import-PfxCertificate -FilePath $env:POE_PFX -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString $env:POE_PFX_PASSWORD -AsPlainText -Force) | Out-Null') @{POE_PFX=$pfx;POE_PFX_PASSWORD=$pfxPassword} -Seconds 180
     Remove-Item -LiteralPath $pfx -Force
     if ($import.Code) { Fail "server certificate import as host failed: $($import.Out) $($import.Err)" }
     $serverPublic = [Security.Cryptography.X509Certificates.X509Certificate2]::new($serverCert.RawData)
