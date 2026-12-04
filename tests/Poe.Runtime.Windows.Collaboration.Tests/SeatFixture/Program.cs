@@ -121,7 +121,8 @@ internal static class FixedSeatProbe
         foreach(var key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CODEX_HOME"})
             if (Environment.GetEnvironmentVariable(key)!=null) return 33;
         // Revision 3, decision 28: the documented fixed values reach the client, and only for Claude.
-        if (Environment.GetEnvironmentVariable("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")!=(family==NativeFamily.Claude?"1":null)) return 36;
+        foreach(var key in new[]{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC","CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL"})
+            if (Environment.GetEnvironmentVariable(key)!=(family==NativeFamily.Claude?"1":null)) return 36;
         using var prompt=JsonDocument.Parse(await Console.In.ReadToEndAsync());
         var role=prompt.RootElement.GetProperty("role").GetString();
         if (role=="fixture-hold") { await Task.Delay(TimeSpan.FromMinutes(10)); return 34; }

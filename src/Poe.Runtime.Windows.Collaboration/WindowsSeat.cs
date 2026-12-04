@@ -61,8 +61,11 @@ internal static class SeatEnvironment
     // Revision 3, decision 28: a variable is added only with the pinned version's documentation, as a
     // fixed value. providers.md cites each one.
     internal static IReadOnlyDictionary<string,string> Fixed(NativeFamily family) => family switch {
-        // Documented to switch off auto-updates, telemetry, error reporting and other nonessential traffic.
-        NativeFamily.Claude => new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase) { ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]="1" },
+        // Documented to switch off auto-updates, telemetry, error reporting and other nonessential traffic,
+        // and, separately, the automatic registration of the official plugin marketplace, which the first
+        // variable does not cover.
+        NativeFamily.Claude => new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase) {
+            ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]="1",["CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL"]="1" },
         NativeFamily.Codex => new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase),
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };

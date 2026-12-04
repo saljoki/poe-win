@@ -60,7 +60,7 @@ internal static class SeatPortableChecks
             var env=SeatEnvironment.Build(family,"win","account","roaming","local","turnScratch");
             var frozen=new Dictionary<string,string>{["SystemRoot"]="win",["WINDIR"]="win",["USERPROFILE"]="account",["HOME"]="account",
                 ["APPDATA"]="roaming",["LOCALAPPDATA"]="local",["TEMP"]="turnScratch",["TMP"]="turnScratch"};
-            if(family==NativeFamily.Claude)frozen["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]="1";
+            if(family==NativeFamily.Claude){frozen["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]="1";frozen["CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL"]="1";}
             check(env.Count==frozen.Count && frozen.All(pair=>env.TryGetValue(pair.Key,out var value) && value==pair.Value) &&
                 new[]{"ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","OPENAI_API_KEY","GITHUB_TOKEN","GH_TOKEN","NODE_OPTIONS","CODEX_HOME","PATH"}.All(k=>!env.ContainsKey(k)),
                 family+" constructed environment is exactly the seat profile, scratch and the documented fixed values; tokens and inherited overrides are absent");
