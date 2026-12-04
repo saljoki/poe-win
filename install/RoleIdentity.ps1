@@ -13,3 +13,10 @@ function Assert-PoeRoles([string]$Root,[string]$AuthorId,[string]$ReviewerId,[st
     $ids=@($AuthorId,$ReviewerId,$OperatorId,$ChatId,$LiveId,[IO.File]::ReadAllText("$Root/state/worker.sid")) | Where-Object { $_ }
     if (@($ids | Select-Object -Unique).Count -ne @($ids).Count) { throw 'Worker, author, reviewer, operator, chat and live require distinct accounts.' }
 }
+
+# A reviewer on the author's provider is not an independent check. Enroll one only on request.
+function Assert-PoeRoleProviders([string]$AuthorProvider,[string]$ReviewerProvider,[bool]$AllowSame) {
+    if ($AuthorProvider -ieq $ReviewerProvider -and -not $AllowSame) {
+        throw 'The author and reviewer use the same provider. Choose a different provider for one role, or pass -AllowSameProvider to accept reviews that are not independent.'
+    }
+}

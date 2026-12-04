@@ -13,6 +13,8 @@ public sealed record TestBundle(Dictionary<string,Source> Files,string Executabl
 [SupportedOSPlatform("windows")]
 public sealed class NativeJobs(string home,string password,Target target) : IOvernightJobs
 {
+    public string AuthorProvider => AgentRole.Read(home,"Author").Provider!;
+    public string ReviewerProvider => AgentRole.Read(home,"Reviewer").Provider!;
     static readonly JsonSerializerOptions Response = new() { PropertyNameCaseInsensitive=true,
         UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
         RespectNullableAnnotations=true, RespectRequiredConstructorParameters=true, AllowDuplicateProperties=false };

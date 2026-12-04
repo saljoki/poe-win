@@ -51,6 +51,8 @@ static class OvernightChecks
         jobs.BadVerdict=false;
         try { Tick(); throw new Exception("Expected review response loss"); } catch (HttpRequestException) { }
         Check(handler.ReviewPosts==1 && queue.Read().Single().Value.State=="review","interrupted review submission keeps durable intent");
+        Check(handler.ReviewBody?.Contains("\nIndependent Claude review of ")==true && !handler.ReviewBody.Contains("same provider"),
+            "a Claude verdict on Codex work is published as an independent review");
         Check(Tick() && handler.ReviewPosts==1 && jobs.Reviews==3 && queue.Read().Single().Value.State=="awaiting_human","independent reviewer receives tested source and spec");
         handler.Merged=true;
         Check(!Tick() && queue.Read().Single().Value.State=="done","operator merge closes full build/review cycle");
@@ -97,6 +99,7 @@ static class OvernightChecks
         FailedTargetIsolation(state,Check);
         RateLimitedAttempts(state,Check);
         PlanApproval(state,Check);
+        ProviderEnrollment(state,Check);
         Lifecycle(Check);
         var leakState=Directory.CreateDirectory(Path.Combine(state,"credential-case")).FullName;
         string token="gh"+"p_"+new string('A',36);
@@ -339,6 +342,139 @@ static class OvernightChecks
         }
     }
 
+    static void ProviderEnrollment(string root,Action<bool,string> check)
+    {
+        var home=Directory.CreateDirectory(Path.Combine(root,"provider-enrollment")).FullName;
+        string state=Directory.CreateDirectory(Path.Combine(home,"state")).FullName;
+        string Role(string role) => Path.Combine(Directory.CreateDirectory(Path.Combine(home,"agent-"+role)).FullName,"role.json");
+        File.WriteAllText(Role("Author"),"""{ "Sid":"user-a", "Executable":"missing.exe" }""");
+        File.WriteAllText(Role("Reviewer"),"""{ "Sid":"user-b", "Executable":"missing.exe" }""");
+        check(AgentRole.Read(home,"Author").Provider=="codex" && AgentRole.Read(home,"Reviewer").Provider=="claude",
+            "legacy role enrollment selects Codex and Claude");
+        foreach (var (role,provider) in new[]{("Author","claude"),("Reviewer","codex"),("Author","typo"),("../Author","antigravity")})
+        {
+            try { AgentRole.ProviderFor(role,provider); throw new Exception("Accepted invalid role/provider"); }
+            catch (InvalidDataException) { }
+        }
+        foreach (string role in new[]{"Author","Reviewer"})
+            File.WriteAllText(Role(role),JsonSerializer.Serialize(new AgentRole(role,"missing.exe","antigravity")));
+        var jobs=new Jobs { AuthorProvider=AgentRole.Read(home,"Author").Provider!, ReviewerProvider=AgentRole.Read(home,"Reviewer").Provider! };
+        using var handler=new RepoService();
+        using var http=new HttpClient(handler);
+        var pipe=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs);
+        new ProviderStop("codex","auth").Record(state);
+        new ProviderStop("claude","auth").Record(state);
+        jobs.AuthorStop=new ProviderStop("antigravity","auth");
+        try { pipe.Tick(); throw new Exception("Author login stop was lost"); } catch (ProviderStop stop) when (stop.Provider=="antigravity") { }
+        check(jobs.Authors==1 && !pipe.Tick() && File.Exists(Path.Combine(state,"auth-antigravity")),
+            "Antigravity signs in under its own hold and other subscriptions do not block it");
+        var reports=new OperatorReports(state);
+        new ProviderStop("antigravity","limit").Record(state);
+        reports.Health(new FakeNet(),power:(true,100));
+        using(var report=JsonDocument.Parse(File.ReadAllText(Path.Combine(state,"health.json"))))
+        {
+            var health=report.RootElement;
+            check(health.GetProperty("role_providers").GetProperty("author").GetString()=="antigravity" &&
+                health.GetProperty("role_providers").GetProperty("reviewer").GetString()=="antigravity" &&
+                health.GetProperty("auth").GetProperty("antigravity").GetString()=="auth" &&
+                health.GetProperty("limits").GetProperty("antigravity_until").GetString()!=null &&
+                health.GetProperty("versions").GetProperty("antigravity").GetString()=="missing" &&
+                health.GetProperty("versions").GetProperty("claude").GetString()=="not configured" &&
+                reports.Triage().Contains("antigravity limited until") && reports.Triage().Contains("antigravity subscription: auth"),
+                "health and triage attribute the agent versions, limit and authentication to Antigravity");
+        }
+        File.Delete(Path.Combine(state,"auth-antigravity")); File.Delete(Path.Combine(state,"limit-antigravity"));
+
+        // A CLI, profile or protocol mismatch defers the provider. The spec keeps its attempts.
+        var sink=new TelegramSink();
+        var alerted=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs,new Notifier(state,sink,new("123456:"+new string('T',35),"-1001")));
+        jobs.AuthorStop=new ProviderStop("antigravity","setup","profile:.gemini/config/hooks.json");
+        int authored=jobs.Authors;
+        try { alerted.Tick(); throw new Exception("Setup stop was lost"); } catch (ProviderStop stop) when (stop.Status=="setup") { }
+        check(jobs.Authors==authored+1 && new QueueStore(state).Read().Single().Value.Attempts==0 && !alerted.Tick() && jobs.Authors==authored+1 &&
+            ProviderStop.Blocked(state,"antigravity")=="setup","an Antigravity setup stop defers the provider without using a build attempt");
+        check(sink.Texts.Count==1 && sink.Texts[0].Contains("antigravity setup check failed") && sink.Texts[0].Contains("provider-check") &&
+            !sink.Texts[0].Contains("hooks"),"the setup alert carries fixed text and never the profile entry");
+        string setupFile=Path.Combine(state,"setup-antigravity");
+        check(File.ReadAllText(setupFile).Split('\n') is [_,"profile:.gemini/config/hooks.json"] &&
+            new RunStore(state).Rows().Any(row=>row.GetProperty("status").GetString()=="setup" &&
+                row.GetProperty("summary").GetString()!.Contains(".gemini/config/hooks.json")),
+            "the local ledger and deferral record name the refused profile entry");
+        reports.Health(new FakeNet(),power:(true,100));
+        using(var report=JsonDocument.Parse(File.ReadAllText(Path.Combine(state,"health.json"))))
+            check(report.RootElement.GetProperty("auth").GetProperty("antigravity").GetString()=="setup" &&
+                reports.Triage().Contains("antigravity setup check failed"),"health and triage report the setup deferral");
+        File.WriteAllText(setupFile,DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O")+"\nprofile");
+        bool expired=ProviderStop.Blocked(state,"antigravity")==null;
+        File.WriteAllText(setupFile,"not a time");
+        check(expired && ProviderStop.Blocked(state,"antigravity")=="setup","a setup deferral expires on its own and an unreadable one still defers");
+        check(ProviderStop.SafeReason("profile:../../secret")=="profile" && ProviderStop.SafeReason("profile:a b")=="profile" &&
+            ProviderStop.SafeReason("profile:"+new string('a',121))=="profile" && ProviderStop.SafeReason("profile:.gemini//x")=="profile" &&
+            ProviderStop.SafeReason("init-model:extra")=="init-model" && ProviderStop.SafeReason("<b>urgent</b>")=="unknown" &&
+            ProviderStop.SafeReason(null)=="unknown" && new ProviderStop("antigravity","setup","made up").Reason=="unknown" &&
+            new ProviderStop("codex","auth","profile:x").Reason==null && new ProviderStop("codex","auth").Message=="codex subscription auth",
+            "a setup reason from the agent account is reduced to a known code and a plain entry name");
+
+        // The operator's check sends one turn through the role, records a stop and clears the deferral on success.
+        var said=new StringWriter();
+        int Probe(Func<string,string,CancellationToken,Task<string>> request) => ProviderCheck.Run(home,state,"Reviewer",request,said).GetAwaiter().GetResult();
+        File.Delete(setupFile);
+        bool refusedCheck=Probe((_,_,_)=>throw new ProviderStop("antigravity","setup","init-permissions"))==1 &&
+            ProviderStop.Blocked(state,"antigravity")=="setup" && said.ToString().Contains("strict permissions");
+        bool brokenCheck=Probe((_,_,_)=>throw new InvalidOperationException("Reviewer CLI did not complete"))==1 &&
+            Probe((_,_,_)=>Task.FromResult(" "))==1 && ProviderStop.Blocked(state,"antigravity")=="setup";
+        // Both roles use Antigravity here, so both must complete a turn before the deferral clears.
+        var asked=new List<string>();
+        bool oneRole=Probe((role,_,_)=>{ asked.Add(role); return Task.FromResult(role=="Reviewer" ? "READY" : ""); })==1 &&
+            asked is ["Reviewer","Author"] && ProviderStop.Blocked(state,"antigravity")=="setup";
+        asked.Clear();
+        bool passedCheck=oneRole && Probe((role,prompt,_)=>{ asked.Add(role); return Task.FromResult(prompt==ProviderCheck.Prompt ? "READY" : ""); })==0 &&
+            asked is ["Reviewer","Author"] && ProviderStop.Blocked(state,"antigravity")==null;
+        bool signIn=Probe((_,_,_)=>throw new ProviderStop("antigravity","auth"))==1 && ProviderStop.Blocked(state,"antigravity")=="auth" &&
+            said.ToString().Contains("login-restored antigravity");
+        File.Delete(Path.Combine(state,"auth-antigravity"));
+        check(refusedCheck && brokenCheck && passedCheck && signIn,
+            "provider-check records a stop, leaves a deferral in place on failure and clears it once every role on the provider completes a turn");
+
+        jobs.AuthorStop=null;
+        try { pipe.Tick(); throw new Exception("Expected lost draft response"); } catch (HttpRequestException) { }
+        check(pipe.Tick(),"Antigravity draft recovers while Codex and Claude are held");
+        new ProviderStop("antigravity","limit").Record(state);
+        check(!pipe.Tick() && jobs.Reviews==0,"Antigravity review respects its own subscription limit");
+        File.Delete(Path.Combine(state,"limit-antigravity"));
+        // A setup stop in review defers the reviewer's provider and uses no review attempt.
+        jobs.ReviewAction=()=>throw new ProviderStop("antigravity","setup","init-permissions");
+        try { pipe.Tick(); throw new Exception("Review setup stop was lost"); } catch (ProviderStop stop) when (stop.Status=="setup") { }
+        var waiting=new QueueStore(state).Read().Single().Value;
+        check(waiting.State=="review" && waiting.ReviewFailures==0 && handler.ReviewPosts==0 && !pipe.Tick() &&
+            ProviderStop.Blocked(state,"antigravity")=="setup","an Antigravity setup stop in review uses no review attempt and publishes nothing");
+        File.Delete(Path.Combine(state,"setup-antigravity")); jobs.ReviewAction=null; jobs.Reviews=0;
+        File.WriteAllText(Path.Combine(state,"limit-antigravity"),DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O")+"\nextra");
+        check(ProviderStop.Blocked(state,"antigravity")=="limit","a limit file with unexpected content still defers the provider");
+        File.Delete(Path.Combine(state,"limit-antigravity"));
+        // The author is re-enrolled before the review. The ledger still says Antigravity built this branch.
+        jobs.AuthorProvider="codex";
+        try { pipe.Tick(); throw new Exception("Expected lost review response"); } catch (HttpRequestException) { }
+        check(jobs.Reviews==1 && handler.ReviewBody?.Contains("\nAntigravity review of ")==true &&
+            handler.ReviewBody.Contains("not an independent review") && !handler.ReviewBody.Contains("Independent"),
+            "a verdict from the provider that built the branch names the reviewer and is not published as independent");
+        File.Delete(Path.Combine(state,"auth-claude")); jobs.ReviewerProvider="claude";
+        check(pipe.Tick() && handler.ReviewPosts==1 && jobs.Reviews==1,"re-enrollment preserves the original reviewer and wording for durable verdict replay");
+        jobs.AuthorProvider="antigravity";
+        bool Attributed(string job) => new RunStore(state).Rows().Any(row=>row.GetProperty("job").GetString()==job &&
+            row.GetProperty("agent").GetString()=="antigravity");
+        check(Attributed("build") && Attributed("review"),"build and review ledger retain the actual provider after recovery");
+
+        handler.SpecBody="""
+            ---
+            poe: ready
+            poe-plan: required
+            ---
+            Replace old with new.
+            """;
+        check(pipe.Tick() && Attributed("plan"),"planning uses the configured author provider");
+    }
+
     static void PlanApproval(string home,Action<bool,string> Check)
     {
         string state=Directory.CreateDirectory(Path.Combine(home,"plan-case")).FullName;
@@ -435,6 +571,18 @@ static class OvernightChecks
             first.PrCreated!=1 || second.PrCreated!=1 || first.ReviewPosts!=1 || second.ReviewPosts!=1)
             throw new Exception("Two-target overnight replay drill failed");
     }
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static async Task NativeAntigravityRoles()
+    {
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        string author=await AgentBroker.Request("Author","Implement the ready spec (offline provider enrollment fixture).",timeout.Token);
+        string reviewer=await AgentBroker.Request("Reviewer","Independently review the edit (offline provider enrollment fixture).",timeout.Token);
+        var edits=JsonSerializer.Deserialize<Edit[]>(author,new JsonSerializerOptions {PropertyNameCaseInsensitive=true});
+        var assessment=JsonSerializer.Deserialize<Assessment>(reviewer,new JsonSerializerOptions {PropertyNameCaseInsensitive=true});
+        if (edits is not [{Path:"src/result.txt",Content:"new"}] || assessment is not {Verdict:"approve",Reason:"fixture review"})
+            throw new InvalidDataException("Unexpected provider fixture response");
+    }
+
     public static void DeniedCredential()
     {
         string state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin","state");
@@ -467,6 +615,8 @@ static class OvernightChecks
 
     sealed class Jobs : IOvernightJobs
     {
+        public string AuthorProvider {get;set;}="codex";
+        public string ReviewerProvider {get;set;}="claude";
         public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits; public bool BadVerdict;
         public string Plan(QueueEntry e,Snapshot s,string rejectedPlan,string? operatorNote)
         {
@@ -550,7 +700,7 @@ static class OvernightChecks
 
     sealed class RepoService(string repository="sample/demo",bool loseReplies=true) : HttpMessageHandler
     {
-        public bool Inaccessible,ContentsDenied,ExtraSpec,UnsupportedEntry,ForeignRef; public int Calls,PrCreated,ReviewPosts; string? reviewBody; public bool Drift,Merged,Held; string? branch;
+        public bool Inaccessible,ContentsDenied,ExtraSpec,UnsupportedEntry,ForeignRef; public int Calls,PrCreated,ReviewPosts; public string? ReviewBody; public bool Drift,Merged,Held; string? branch;
         public string SpecBody=SpecText;
         public string? RateLimitedPath;
         protected override HttpResponseMessage Send(HttpRequestMessage req,CancellationToken cancel)
@@ -609,12 +759,12 @@ static class OvernightChecks
             { PrCreated++; if (loseReplies) throw new HttpRequestException("Simulated response loss after creation"); output=Pr(); }
             else if (path=="pulls/7/reviews" && method=="POST" && body.GetProperty("commit_id").GetString()==Built)
             {
-                ReviewPosts++; reviewBody=body.GetProperty("body").GetString();
+                ReviewPosts++; ReviewBody=body.GetProperty("body").GetString();
                 if (loseReplies) throw new HttpRequestException("Simulated loss after review submission");
                 output=new {id=42};
             }
             else if (path=="pulls/7/reviews") output=ReviewPosts==0 ? Array.Empty<object>() :
-                new[]{new {user=new {id=42},commit_id=Built,body=reviewBody}};
+                new[]{new {user=new {id=42},commit_id=Built,body=ReviewBody}};
             else if (path=="pulls/7") output=Pr();
             else if (path=="compare/main..."+Built) output=new {merge_base_commit=new {sha=Base}};
             else throw new Exception("Unexpected fixture request "+method+" "+path);

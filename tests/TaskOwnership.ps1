@@ -64,6 +64,15 @@ try {
         try { Assert-PoeRoles -Root $tmp @override; throw "Accepted live $role" } catch { if ($_.Exception.Message -notlike '*distinct accounts*') { throw } }
     }
     Write-Output 'PASS role separation in either setup order, including the live SID'
+    Assert-PoeRoleProviders 'codex' 'claude' $false
+    Assert-PoeRoleProviders 'codex' 'antigravity' $false
+    Assert-PoeRoleProviders 'antigravity' 'claude' $false
+    Assert-PoeRoleProviders 'antigravity' 'antigravity' $true
+    foreach ($author in @('antigravity','Antigravity')) {
+        try { Assert-PoeRoleProviders $author 'antigravity' $false; throw 'Accepted one provider for both roles' }
+        catch { if ($_.Exception.Message -notlike '*-AllowSameProvider*') { throw } }
+    }
+    Write-Output 'PASS one provider for both roles is refused unless the operator allows it'
 } finally { [IO.Directory]::Delete($tmp,$true) }
 $rootFixture=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 try {

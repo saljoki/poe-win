@@ -1,0 +1,163 @@
+using System.Text.Json;
+using PoeWin;
+
+static class AntigravityChecks
+{
+    const string Multiline = "/review \"a file\"\nsecond line 🌙";
+    public static void Run(string directory, Action<bool,string> check)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        string executable = Environment.ProcessPath!;
+        if (!OperatingSystem.IsWindows())
+        {
+            // The production child receives no runtime overrides. Use the same filter even on a
+            // portable test host whose .NET installation lives outside the system search path.
+            var framework = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
+            string dotnet = Path.Combine(framework.Parent!.Parent!.Parent!.FullName,"dotnet");
+            executable = Path.Combine(directory,"agy-stub");
+            static string Quote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
+            File.WriteAllText(executable,"#!/bin/sh\nexec "+Quote(dotnet)+" "+Quote(Path.Combine(AppContext.BaseDirectory,"PoeWin.Tests.dll"))+" \"$@\"\n");
+            File.SetUnixFileMode(executable,UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        string Invoke(string prompt,string role="Reviewer") =>
+            SubscriptionCli.Invoke(role, executable, prompt, timeout.Token, "antigravity").GetAwaiter().GetResult();
+        string? previous = Environment.GetEnvironmentVariable("GEMINI_API_KEY");
+        Environment.SetEnvironmentVariable("GEMINI_API_KEY","offline-test-canary");
+        try
+        {
+            foreach (var role in new[]{"Author","Reviewer"})
+                check(Invoke(Multiline,role) == "final result 🌙", role + " Antigravity receives one literal Unicode prompt on stdin");
+        }
+        finally { Environment.SetEnvironmentVariable("GEMINI_API_KEY", previous); }
+        // A signed-out CLI that fails before the session starts is a sign-in stop, and a structured error still names a quota stop.
+        foreach (var (prompt, expected) in new[]{("login","auth"),("login-required","auth"),("quota","limit"),("early-signin","auth"),("quota-object","limit")})
+        {
+            try { Invoke(prompt); throw new Exception("Provider stop was lost"); }
+            catch (ProviderStop stop) { check(stop.Provider=="antigravity" && stop.Status==expected,"Antigravity "+expected+" attributed to selected CLI"); }
+        }
+        // A CLI, profile or protocol that does not match the adapter before the session starts defers the provider.
+        // It is not a failed turn.
+        foreach (var (prompt, reason) in new[]{("wrong-policy","init-permissions"),("wrong-model","init-model"),("wrong-dir","init-cwd"),
+            ("empty-stream","no-result"),("terminal-only","protocol"),("early-event","protocol"),("missing-member","protocol")})
+        {
+            try { Invoke(prompt); throw new Exception("Accepted mismatched CLI: "+prompt); }
+            catch (ProviderStop stop)
+            { check(stop.Provider=="antigravity" && stop.Status=="setup" && stop.Reason==reason,"Antigravity "+prompt+" is a setup stop ("+reason+")"); }
+        }
+        // Once the session has started, the prompt is in play. Every failure counts against the spec,
+        // so project text cannot hold the provider back without using attempts.
+        foreach (string prompt in new[]{"tool","tool-field","duplicate-key","duplicate","error","malformed","bad-exit","oversized",
+            "unfinished","unknown-event","second-init"})
+        {
+            try { Invoke(prompt); throw new Exception("Accepted invalid turn: "+prompt); }
+            catch (Exception e) when (e is InvalidDataException or JsonException)
+            { check(true,"Rejected Antigravity "+prompt); }
+        }
+        try
+        {
+            SubscriptionCli.Invoke("Reviewer",Path.Combine(directory,"no-such-agy"),Multiline,timeout.Token,"antigravity").GetAwaiter().GetResult();
+            throw new Exception("Started a missing CLI");
+        }
+        catch (ProviderStop stop) { check(stop.Status=="setup" && stop.Reason=="start","a missing Antigravity executable is a setup stop"); }
+        string used=Directory.CreateDirectory(Path.Combine(directory,"agy-used-turn")).FullName;
+        File.WriteAllText(Path.Combine(used,"left-over"),"prior turn");
+        try
+        {
+            AntigravityCli.Run(new System.Diagnostics.ProcessStartInfo(executable) { WorkingDirectory=used },Multiline,timeout.Token).GetAwaiter().GetResult();
+            throw new Exception("Ran in a used directory");
+        }
+        catch (ProviderStop stop) { check(stop.Status=="setup" && stop.Reason=="workspace","an unsafe turn directory is a setup stop"); }
+        string planted=Directory.CreateDirectory(Path.Combine(directory,"agy-planted")).FullName;
+        string below=Directory.CreateDirectory(Path.Combine(planted,"turn")).FullName;
+        Directory.CreateDirectory(Path.Combine(planted,".antigravity"));
+        try
+        {
+            AntigravityCli.Run(new System.Diagnostics.ProcessStartInfo(executable) { WorkingDirectory=below },Multiline,timeout.Token).GetAwaiter().GetResult();
+            throw new Exception("Ran below a planted customization directory");
+        }
+        catch (ProviderStop stop)
+        { check(stop.Status=="setup" && stop.Reason=="workspace:.antigravity","a customization directory above the turn directory is a named setup stop"); }
+        string home=Directory.CreateDirectory(Path.Combine(directory,"agy-refused-home")).FullName;
+        string refused=Path.Combine(Directory.CreateDirectory(Path.Combine(home,".gemini","config")).FullName,"hooks.json");
+        File.WriteAllText(refused,"{}");
+        try { AntigravityCli.CheckProfile(home); throw new Exception("Accepted a profile with hooks"); }
+        catch (ProviderStop stop)
+        { check(stop.Status=="setup" && stop.Reason=="profile:.gemini/config/hooks.json","a refused profile is a setup stop that names the entry"); }
+        File.Delete(refused);
+        AntigravityCli.CheckProfile(home);
+        check(true,"the profile check passes once the entry is removed");
+    }
+
+    public static bool Stub(string[] args)
+    {
+        if (args.FirstOrDefault()!="--input-format") return false;
+        if (args is not ["--input-format","stream-json","--output-format","stream-json","--disable-slash-commands",
+            "--model","gemini-4-neon-high","--settings",var settings]) throw new Exception("Wrong Antigravity flags");
+        var config=JsonSerializer.Deserialize<JsonElement>(settings);
+        var deny=config.GetProperty("permissions").GetProperty("deny").EnumerateArray().Select(s=>s.GetString()).ToHashSet();
+        if (config.GetProperty("agentMode").GetString()!="" ||
+            config.GetProperty("toolPermission").GetString()!="strict" || config.GetProperty("useG1Credits").GetBoolean() ||
+            !deny.SetEquals(["command(*)","unsandboxed(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]))
+            throw new Exception("Missing native subscription restrictions");
+        if (Directory.EnumerateFileSystemEntries(Environment.CurrentDirectory).Any()) throw new Exception("CLI working directory not empty");
+        foreach (var key in new[]{"GITHUB_TOKEN","GEMINI_API_KEY","GOOGLE_APPLICATION_CREDENTIALS","ANTIGRAVITY_API_KEY"})
+            if (Environment.GetEnvironmentVariable(key)!=null) throw new Exception("Inherited a credential override");
+        using var frame=JsonDocument.Parse(Console.ReadLine() ?? throw new Exception("Missing user frame"));
+        if (Console.ReadLine()!=null || frame.RootElement.GetProperty("event").GetString()!="user") throw new Exception("Expected one prompt and EOF");
+        var prompt=frame.RootElement.GetProperty("message").GetProperty("content").GetString();
+        if (prompt=="empty-stream") return true;
+        if (prompt=="oversized")
+        {
+            string block = new string('x',64*1024);
+            for (int i=0;i<=256;i++) Console.Write(block);
+            Console.Out.Flush();
+            Thread.Sleep(Timeout.Infinite);
+        }
+        if (prompt=="early-signin")
+        {
+            Console.Error.WriteLine("Error: authentication required. Please sign in.");
+            Emit(new { @event="error", error=new { message="unavailable" } });
+            Environment.ExitCode=1;
+            return true;
+        }
+        if (prompt=="early-event") { Emit(new { @event="control_request", control_request=new { tool="run_command" } }); return true; }
+        if (prompt=="missing-member") { Console.WriteLine("{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-neon-high\"}}"); return true; }
+        if (prompt!="terminal-only")
+            Emit(new { @event="init", init=new { permission_mode=prompt=="wrong-policy"?"auto":"strict", model=prompt=="wrong-model"?"wrong":"gemini-4-neon-high", cwd=prompt=="wrong-dir"?".":Environment.CurrentDirectory } });
+        if (prompt=="second-init")
+        {
+            Emit(new { @event="init", init=new { permission_mode="always-proceed", model="gemini-4-neon-high", cwd=Environment.CurrentDirectory } });
+            return true;
+        }
+        if (prompt=="unknown-event") { Emit(new { @event="control_request", control_request=new { tool="run_command" } }); return true; }
+        if (prompt=="tool-field") { Emit(new { @event="step_update", step_update=new {step_type="agent_response",tool_name="run_command"} }); return true; }
+        if (prompt=="duplicate-key") { Console.WriteLine("{\"event\":\"step_update\",\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"wrong\"}}"); return true; }
+        if (prompt=="malformed") { Console.WriteLine("{"); return true; }
+        Emit(new { @event="step_update", step_update=new { step_type=prompt=="tool"?"tool":"agent_response",text_delta="intermediate" } });
+        if (prompt=="unfinished") return true;
+        if (prompt=="quota-object")
+        {
+            Emit(new { @event="result",result=new { status="ERROR",error=new { code=429,status="RESOURCE_EXHAUSTED" } } });
+            return true;
+        }
+        if (prompt is "error" or "quota" or "login" or "login-required")
+        {
+            Emit(new { @event="result",result=new { status="ERROR",error=prompt switch { "quota"=>"RESOURCE_EXHAUSTED","login"=>"UNAUTHENTICATED","login-required"=>"authentication required",_=>"failed" } } });
+            return true;
+        }
+        string response="final result 🌙";
+        if (prompt!=null && (prompt.StartsWith("Independently review",StringComparison.Ordinal) || prompt.StartsWith("Implement the ready spec",StringComparison.Ordinal)))
+        {
+            OvernightChecks.DeniedCredential();
+            response=prompt.StartsWith("Implement",StringComparison.Ordinal) ? "[{\"path\":\"src/result.txt\",\"content\":\"new\"}]" : "{\"verdict\":\"approve\",\"reason\":\"fixture review\"}";
+        }
+        else if (prompt is not (Multiline or "wrong-policy" or "wrong-model" or "wrong-dir" or "terminal-only" or "duplicate" or "tool" or "bad-exit"))
+            throw new Exception("Unexpected prompt");
+        var result=new { @event="result",result=new { status="SUCCESS",response } };
+        Emit(result);
+        if (prompt=="duplicate") Emit(result);
+        if (prompt=="bad-exit") Environment.ExitCode=1;
+        return true;
+    }
+    static void Emit<T>(T value) => Console.WriteLine(JsonSerializer.Serialize(value));
+}

@@ -114,12 +114,10 @@ internal sealed class Coordinator(string state, IReadOnlyList<Pipeline> targets,
             catch (RepositoryUnavailable) { Skip(pipeline); }
         }
         current = null;
-        var next=ProviderStop.Blocked(state,"claude")==null
-            ? all.Where(w=>w.Entry.State=="review").OrderBy(w=>w.Entry.Updated).ThenBy(w=>w.Entry.Repo,StringComparer.Ordinal)
-                .ThenBy(w=>w.Entry.Spec,StringComparer.Ordinal).FirstOrDefault()
-            : null;
-        if (next==null && ProviderStop.Blocked(state,"codex")==null)
-            next=all.Where(w=>w.Entry.State is "revise" or "ready").OrderBy(w=>w.Entry.State=="revise"?0:1)
+        var next=all.Where(w=>w.Entry.State=="review" && w.Pipeline.ReviewerAvailable).OrderBy(w=>w.Entry.Updated).ThenBy(w=>w.Entry.Repo,StringComparer.Ordinal)
+                .ThenBy(w=>w.Entry.Spec,StringComparer.Ordinal).FirstOrDefault();
+        if (next==null)
+            next=all.Where(w=>w.Entry.State is ("revise" or "ready") && w.Pipeline.AuthorAvailable).OrderBy(w=>w.Entry.State=="revise"?0:1)
                 .ThenBy(w=>w.Priority).ThenBy(w=>w.Entry.Created).ThenBy(w=>w.Entry.Repo,StringComparer.Ordinal)
                 .ThenBy(w=>w.Entry.Spec,StringComparer.Ordinal).FirstOrDefault();
         if (next==null) return false;

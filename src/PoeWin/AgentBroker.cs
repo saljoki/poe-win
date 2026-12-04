@@ -10,9 +10,26 @@ using System.Runtime.Versioning;
 
 namespace PoeWin;
 
-public sealed record AgentRole(string Sid, string Executable);
+public sealed record AgentRole(string Sid, string Executable, string? Provider = null)
+{
+    internal static string ProviderFor(string role, string? provider) => (role, provider) switch
+    {
+        ("Author", null or "codex") => "codex",
+        ("Reviewer", null or "claude") => "claude",
+        ("Author" or "Reviewer", "antigravity") => "antigravity",
+        _ => throw new InvalidDataException("Unknown subscription provider for the agent role")
+    };
+
+    internal static AgentRole Read(string home,string role)
+    {
+        _ = ProviderFor(role,null);
+        var settings=JsonSerializer.Deserialize<AgentRole>(File.ReadAllText(Path.Combine(home,"agent-"+role,"role.json"))) ??
+            throw new InvalidDataException("Missing agent profile");
+        return settings with { Provider=ProviderFor(role,settings.Provider) };
+    }
+}
 public sealed record AgentTicket(string Pipe, DateTimeOffset Expires);
-public sealed record AgentAnswer(bool Ok,string Text);
+public sealed record AgentAnswer(bool Ok,string Text,string? Reason=null);
 
 [SupportedOSPlatform("windows")]
 public static class AgentBroker
@@ -20,8 +37,7 @@ public static class AgentBroker
     const int Limit=8*1024*1024;
     static string DirectoryFor(string role) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
         "PoeWin",role is "Author" or "Reviewer" ? "agent-"+role : throw new ArgumentException("Unknown agent role"));
-    static AgentRole Role(string role) => JsonSerializer.Deserialize<AgentRole>(File.ReadAllText(Path.Combine(DirectoryFor(role),"role.json"))) ??
-        throw new InvalidDataException("Missing agent profile");
+    static AgentRole Role(string role) => AgentRole.Read(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin"),role);
 
     static async Task Send<T>(Stream stream,T message,CancellationToken cancel)
     {
@@ -41,7 +57,8 @@ public static class AgentBroker
 
     public static async Task<string> Request(string role,string prompt,CancellationToken cancel)
     {
-        var sid=new SecurityIdentifier(Role(role).Sid);
+        var settings=Role(role);
+        var sid=new SecurityIdentifier(settings.Sid);
         var acl=new PipeSecurity(); acl.SetAccessRuleProtection(true,false);
         acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid,null),PipeAccessRights.FullControl,AccessControlType.Deny));
         foreach (var type in new[]{WellKnownSidType.LocalSystemSid,WellKnownSidType.BuiltinAdministratorsSid})
@@ -62,7 +79,10 @@ public static class AgentBroker
             await server.WaitForConnectionAsync(cancel);
             await Send(server,prompt,cancel);
             var result=await Receive<AgentAnswer>(server,cancel);
-            if (!result.Ok && result.Text is "auth" or "limit") throw new ProviderStop(role=="Author"?"codex":"claude",result.Text);
+            // The agent account supplies the reason. ProviderStop keeps only a known code and a plain entry name.
+            // Only the Antigravity adapter reports a setup stop.
+            if (!result.Ok && (result.Text is "auth" or "limit" || result.Text=="setup" && settings.Provider=="antigravity"))
+                throw new ProviderStop(settings.Provider!,result.Text,result.Reason);
             if (!result.Ok) throw new InvalidOperationException(role+" CLI did not complete; check that account's login");
             return result.Text;
         }
@@ -88,8 +108,9 @@ public static class AgentBroker
         string prompt=await Receive<string>(client,limit.Token);
         try
         {
+            if (settings.Provider=="antigravity") AntigravityCli.CheckProfile(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
             var disconnected=client.ReadAsync(new byte[1],limit.Token).AsTask();
-            var response=SubscriptionCli.Invoke(role,settings.Executable,prompt,limit.Token);
+            var response=SubscriptionCli.Invoke(role,settings.Executable,prompt,limit.Token,settings.Provider);
             if (await Task.WhenAny(response,disconnected)==disconnected)
             {
                 await limit.CancelAsync();
@@ -98,7 +119,7 @@ public static class AgentBroker
             }
             await Send(client,new AgentAnswer(true,await response),limit.Token);
         }
-        catch (ProviderStop stop) { await Send(client,new AgentAnswer(false,stop.Status),limit.Token); }
+        catch (ProviderStop stop) { await Send(client,new AgentAnswer(false,stop.Status,stop.Reason),limit.Token); }
         catch (OperationCanceledException) { throw; }
         catch { await Send(client,new AgentAnswer(false,"CLI failed"),limit.Token); throw; }
     }

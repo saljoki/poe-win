@@ -13,7 +13,7 @@ public sealed record Source(string Mode, byte[] Bytes);
 public sealed record Snapshot(string Head, string Tree, Dictionary<string,Source> Files);
 public sealed record Edit(string Path, string? Content);
 public sealed record Assessment(string Verdict, string Reason);
-public sealed record ReviewIntent(string Head,Assessment Assessment);
+public sealed record ReviewIntent(string Head,Assessment Assessment,string? Provider = null,bool? Independent = null);
 public sealed record RemotePull(int Number, string Head, string State, bool Merged, bool Held = false, bool RevisionRequested = false);
 public interface IRepository
 {
@@ -25,7 +25,7 @@ public interface IRepository
     bool SpecCurrent(QueueEntry entry);
     RemotePull Inspect(QueueEntry entry);
     Snapshot ReviewBase(QueueEntry entry);
-    void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite);
+    void SubmitReview(QueueEntry entry,Assessment assessment,Action beforeWrite,string provider = "claude",bool independent = true);
     string Feedback(QueueEntry entry);
     void ConsumeRevisionRequest(QueueEntry entry);
     void AddLabel(QueueEntry entry, string label);
@@ -66,6 +66,8 @@ public sealed record DiffStat(int Files, int Insertions, int Deletions)
 }
 public interface IOvernightJobs
 {
+    string AuthorProvider => "codex";
+    string ReviewerProvider => "claude";
     Edit[] Author(QueueEntry entry, Snapshot parent, string feedback);
     string Plan(QueueEntry entry, Snapshot parent, string rejectedPlan, string? operatorNote);
     void Test(Run run, Dictionary<string,Source> files);
@@ -146,9 +148,11 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
 {
     readonly Notifier notify = notifier ?? new Notifier(state);
     string Name(QueueEntry e) => target.Repository + " " + e.Spec;
-    void Alert(ProviderStop stop) => notify.Send(stop.Status == "auth"
-        ? $"{stop.Provider} sign-in needed. Sign in as that account, then run PoeWin.exe login-restored {stop.Provider}."
-        : $"{stop.Provider} usage limit reached; its work is deferred for an hour.");
+    // A setup alert carries the fixed description only. The refused profile entry stays in the local ledger.
+    void Alert(ProviderStop stop) => notify.Send(stop.Status switch {
+        "auth" => $"{stop.Provider} sign-in needed. Sign in as that account, then run PoeWin.exe login-restored {stop.Provider}.",
+        "setup" => $"{stop.Provider} setup check failed: {ProviderStop.Describe(stop.Reason?.Split(':')[0])}. Its work is deferred for {ProviderStop.SetupDeferral.TotalHours:0} hours and no attempt was used. Fix the role account, then run PoeWin.exe provider-check Author or Reviewer.",
+        _ => $"{stop.Provider} usage limit reached; its work is deferred for an hour." });
     readonly QueueStore queue = new(state);
     readonly RunStore runs = new(state);
     readonly OperatorReports reports = new(state);
@@ -185,7 +189,26 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         if (reports.Paused || runs.Cancelled(run.Id)) throw new OperationCanceledException("Operator stopped run");
     }
 
+    // The provider that built the branch under review, from the ledger. The author may have been
+    // re-enrolled since. Without a ledger row, the current enrollment is the best answer.
+    string BuiltBy(QueueEntry e)
+    {
+        string? agent=null;
+        static string? Text(JsonElement row,string name) =>
+            row.TryGetProperty(name,out var value) && value.ValueKind==JsonValueKind.String ? value.GetString() : null;
+        // An entry reaches review only after its latest authored build produced the published head. That run
+        // is recorded as failed when publication was interrupted, and the publisher's recovery run authored
+        // nothing. A provider stop built nothing either.
+        foreach (var row in runs.Rows())
+            if (Text(row,"job")=="build" && Text(row,"repo")==e.Repo && Text(row,"spec")==e.Spec &&
+                Text(row,"status") is "ok" or "deferred" or "fail" && Text(row,"agent") is "codex" or "antigravity")
+                agent=Text(row,"agent");
+        return agent ?? jobs.AuthorProvider;
+    }
+
     internal string Repository => target.Repository;
+    internal bool AuthorAvailable => ProviderStop.Blocked(state,jobs.AuthorProvider)==null;
+    internal bool ReviewerAvailable => ProviderStop.Blocked(state,jobs.ReviewerProvider)==null;
     internal void CheckQueueOwner() => queue.CheckRepositoryOwner(target.Repository);
     internal void VerifyAccess() => remote.VerifyAccess();
 
@@ -314,7 +337,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
     }
     void Plan(QueueEntry e, Snapshot tip)
     {
-        var run = runs.Begin("plan",e.Repo,e.Spec,"codex","plan");
+        var run = runs.Begin("plan",e.Repo,e.Spec,jobs.AuthorProvider,"plan");
         try
         {
             string rejectedPlan = File.Exists(PlanFeedbackPath(e)) ? File.ReadAllText(PlanFeedbackPath(e)) : "";
@@ -376,7 +399,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
 
     void Build(QueueEntry e, Snapshot tip)
     {
-        var run = runs.Begin("build",e.Repo,e.Spec,"codex",e.State == "revise" ? "revise" : e.Attempts > 0 ? "fix" : "new");
+        var run = runs.Begin("build",e.Repo,e.Spec,jobs.AuthorProvider,e.State == "revise" ? "revise" : e.Attempts > 0 ? "fix" : "new");
         try
         {
             Act(e,"claim",run.Id);
@@ -453,15 +476,17 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
 
     void Review(QueueEntry e)
     {
-        var run = runs.Begin("review",e.Repo,e.Spec,"claude",null) with { Pr=e.Pr, Branch=e.Branch };
+        var run = runs.Begin("review",e.Repo,e.Spec,jobs.ReviewerProvider,null) with { Pr=e.Pr, Branch=e.Branch };
         try
         {
-            run = runs.Checkpoint(run, RunPhase.Reviewing);
             var pr = remote.Inspect(e);
             if (pr.Head != e.PublishedHead || pr.State != "open" || pr.Held) throw new StaleReview("Review head changed");
             string draft=FeedbackPath(e)+".review.json";
             var intent=File.Exists(draft)?JsonSerializer.Deserialize<ReviewIntent>(File.ReadAllText(draft)):null;
-            Assessment assessment=intent?.Head==pr.Head ? intent.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
+            bool replay=intent?.Head==pr.Head;
+            if (replay) run=run with { Agent=AgentRole.ProviderFor("Reviewer",intent!.Provider) };
+            run = runs.Checkpoint(run, RunPhase.Reviewing);
+            Assessment assessment=replay ? intent!.Assessment : jobs.Review(e,remote.ReviewBase(e),remote.Snapshot(pr.Head));
             // The verdict text is published; credential-like text never leaves the box.
             assessment=assessment with { Reason=SecretScan.Withhold(assessment.Reason,assessment.Verdict) };
             if (assessment.Verdict is not ("approve" or "changes" or "block") || assessment.Reason.Length is 0 or > 4096)
@@ -474,8 +499,11 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
                     throw new StaleReview("Review became stale");
             }
             Verify();
-            RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment)));
-            remote.SubmitReview(e,assessment,Verify);
+            // A reviewer on the author's provider is not an independent check, and the published review says so.
+            // The answer is stored with the verdict, so a replay after re-enrollment publishes the same text.
+            bool independent=replay ? intent!.Independent ?? true : BuiltBy(e)!=run.Agent;
+            RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment,run.Agent,independent)));
+            remote.SubmitReview(e,assessment,Verify,run.Agent,independent);
             Verify();
             RunStore.Atomic(FeedbackPath(e),assessment.Reason);
             run = runs.Checkpoint(run, RunPhase.RecordingReview);
