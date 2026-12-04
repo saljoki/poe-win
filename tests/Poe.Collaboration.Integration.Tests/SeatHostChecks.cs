@@ -26,6 +26,7 @@ internal static class SeatHostChecks
     {
         try { action(); }
         catch (InvalidDataException e) when (message is null || e.Message.Contains(message, StringComparison.Ordinal)) { Check(true, name); return; }
+        catch (Exception e) { throw new InvalidOperationException($"FAIL {name}: refused for another reason ({e.GetType().Name}: {e.Message})"); }
         throw new InvalidOperationException("FAIL accepted: " + name);
     }
 
@@ -122,6 +123,13 @@ internal static class SeatHostChecks
             ("an invalid seat record", Config(claude with { Executable = @"C:\tools\claude.cmd" }), "Invalid Rooms seat record"),
             ("an invalid seat SID", Config(claude with { AccountSid = "S-1-5-18" }), "Invalid Rooms seat record") })
             Refuses(() => Plan(options), "startup refuses " + name, message);
+        foreach (var (name, options, message) in new (string, RoomsPilot.Options, string)[] {
+            ("a missing accepted risk", Config(codex with { AcceptedRisks = null }), SeatRisks.CodexApplyPatchReads),
+            ("an unknown accepted risk", Config(codex with { AcceptedRisks = ["codex.unknown"] }), "codex.unknown"),
+            ("a future consent", Config(claude with { OperatorConsentUtc = DateTimeOffset.UtcNow.AddMinutes(5) }), "future"),
+            ("a seat on the host's own account", Config(claude with { AccountSid = HostSid }), "host's own account") })
+            Refuses(() => Plan(options, _ => throw new InvalidOperationException("enrolment record read")),
+                "startup refuses " + name + " before it reads any enrolment record", message);
         foreach (var (name, change) in new (string, Func<SeatEnrollment, SeatEnrollment>)[] {
             ("agent", r => r with { AgentId = Guid.NewGuid() }), ("provider", r => r with { ProviderId = Guid.NewGuid() }),
             ("model", r => r with { ModelId = "other" }), ("account", r => r with { AccountSid = CodexSid }),
@@ -158,8 +166,10 @@ internal static class SeatHostChecks
                     "host with " + label + " registers " + string.Join(" and ", expected));
                 if (seats.Length > 0)
                 {
+                    string refusal = "host with " + label + " refuses to compose without activations";
                     try { await using var _ = await RoomsPilot.BuildAsync(options, server, data); throw new InvalidOperationException("FAIL composed unactivated seats"); }
-                    catch (InvalidDataException) { Check(true, "host with " + label + " refuses to compose without activations"); }
+                    catch (InvalidDataException) { Check(true, refusal); }
+                    catch (Exception e) when (e.Message != "FAIL composed unactivated seats") { throw new InvalidOperationException($"FAIL {refusal}: {e.GetType().Name}"); }
                 }
             }
             finally { Directory.Delete(data, true); }

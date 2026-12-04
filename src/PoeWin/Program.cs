@@ -372,7 +372,7 @@ internal static class RoomsPilot
             if (consent > now) throw new InvalidDataException($"Rooms seat {entry.Family} has an OperatorConsentUtc in the future.");
             if (string.Equals(entry.AccountSid, hostSid, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Rooms seat {entry.Family} uses the Rooms host's own account.");
-            if (entry.AgentId == entry.ProviderId || !ids.Add(entry.AgentId) || !ids.Add(entry.ProviderId))
+            if (!ids.Add(entry.AgentId) || !ids.Add(entry.ProviderId))
                 throw new InvalidDataException($"Rooms seat {entry.Family} identifiers must differ from each other, from the other seat and from the synthetic participants.");
             SeatRisks.Check(family, entry.AcceptedRisks);
         }
