@@ -167,3 +167,42 @@ Tests to add:
 - Engine: host token cancelled mid-turn gives `Paused/hostStopped` with the turn recorded `Cancelled`; adapter `Unknown` gives `Paused/turnUnknown`; restart recovery still gives `recoveredUnknown`; Start after each new reason re-dispatches with a new turn id.
 - Store: both reasons are accepted and replay correctly after reopen.
 - Host integration: stopping the host during a turn leaves the room `Paused/hostStopped`.
+
+## 10. Amendment 3
+
+The engine overwrites an adapter's answer in three places. When the host is stopping, when the operator pauses or cancels during a turn, and when the turn or room deadline has passed, the settled turn is rewritten as `Cancelled` or `TimedOut` whatever the adapter returned. The store does the same under rule 2.6: a completion that commits while the room is not Running, or for a claim that a pause or cancel interrupted, is recorded as `Cancelled`. That is right for a late `Success`. It is wrong for `Unknown`.
+
+`Unknown` is the adapter saying it cannot tell whether the client is still running. The Windows seat launcher returns `Unknown / runtime.cleanup_unverified` when it cannot confirm that a process tree is gone (live pilot decision 11). Recording that turn as `Cancelled` tells the operator the seat is clean when nobody knows that.
+
+| Situation while the adapter returns `Unknown` | Turn recorded today | Turn recorded after this amendment |
+| --- | --- | --- |
+| Host cancellation token signalled | `Cancelled / engine.hostStopped` | `Unknown`, adapter's diagnostic |
+| Operator pause or cancel during the turn | `Cancelled` | `Unknown`, adapter's diagnostic |
+| Turn deadline or room deadline passed | `TimedOut` | `Unknown`, adapter's diagnostic |
+
+1. An adapter's `Unknown` is never rewritten. The turn is settled as `Unknown` with the adapter's diagnostic code and its reported usage, and with no message. The existing rule that an adapter cannot use the `engine.` diagnostic prefix still applies first.
+   - An adapter's `Unknown` never carries disagreements, and never the diagnostic `recoveredUnknown`, which is stored as `provider.diagnostic`. Startup recovery alone writes that code on a turn. (Added after the security audit of this change.)
+   - A result whose status is `Unknown` stays `Unknown` even when the rest of it is refused. If it fails validation, or the reply screen refuses any of its text, the turn is settled `Unknown / provider.diagnostic`. Reported usage is kept only if it validates. Nothing else from the result is stored.
+   - Rule 2.6 is amended to match. When the room is not Running as the completion commits, or the claim was interrupted, the store still discards the message and keeps the usage. It records the turn as `Cancelled` unless the submitted status is `Unknown`, which it records as `Unknown` with the submitted diagnostic code.
+2. Every other status keeps today's behaviour in all three situations. A late `Success`, `Failed`, `Denied`, `AuthRequired` or `UsageLimited` is still recorded as `Cancelled` or `TimedOut` exactly as now, and a thrown cancellation is still `Cancelled` or `TimedOut`.
+3. If the room is `Running` when an `Unknown` turn is settled, the engine records `Paused / turnUnknown` before it dispatches anything else. This replaces `hostStopped` when the host is stopping, and it is not replaced by `roomDeadline` when the room deadline has passed, as `Prepare` already refuses to do for a pending `turnUnknown`. It also covers the case where the operator paused during the turn and started the room again before the old turn settled: the room is `Running` at settlement, so it pauses with `turnUnknown`.
+4. The pause in point 3 survives a crash between the settlement and the pause write. On the next step, a turn that settled `Unknown` after the room's latest Start pauses the room before any dispatch. Use the order of the stored events, not the order of the claims, to decide "after".
+5. If the room is not `Running` at settlement because the operator's pause or cancel took effect, its state and reason stay as the operator set them (`operatorPause`, `operatorCancel`). Only the turn record carries `Unknown`, which the amended rule 2.6 now stores. No transition rule changes.
+6. Start after `turnUnknown` is unchanged from Amendment 2: the operator decides, and the interrupted slot is dispatched again under a new turn id. The engine never blocks a Start because of an earlier `Unknown`. Refusing to launch into a seat whose last process tree is unverified is the launcher's job and belongs to the host work in PR 3b.
+7. No reason is added and no wire shape or table changes. `schemaVersion` stays 1 and existing stored events are not rewritten. Startup recovery already stores `Unknown` turns, so a database written after this amendment holds nothing an older binary cannot read, and rollback needs no note.
+8. The first draft of this amendment said the store needed no change. That was wrong: without the change to rule 2.6 the store hides the `Unknown` in exactly the pause and cancel cases, and point 4 cannot be derived from stored events.
+
+Tests to add:
+
+- Engine, for an adapter that returns `Unknown / runtime.cleanup_unverified` with usage: host token signalled mid-turn; operator pause mid-turn; operator cancel mid-turn; turn deadline passed; room deadline passed. Each asserts the stored turn status, diagnostic, usage and absent message, and the room's state and reason from points 3 and 5.
+- Engine, the same five situations for an adapter that returns `Success` late: the stored turn and the room reason are exactly what they are on main.
+- Engine: operator pause mid-turn, then Start before the old turn settles, then the old turn settles `Unknown`. The room pauses with `turnUnknown` and no second turn is dispatched.
+- Engine: a crash between an `Unknown` settlement and its pause write. The next step writes `turnUnknown` and dispatches nothing. After Start the slot is dispatched again with a new turn id.
+- Engine: an adapter returning `Unknown` with an `engine.` diagnostic is stored as `provider.diagnostic` and still pauses with `turnUnknown`.
+- Engine: an `Unknown` result that fails validation (for example one carrying an answer), and one whose diagnostic the reply screen refuses, are each settled `Unknown / provider.diagnostic` and pause with `turnUnknown`. Neither becomes `Failed`.
+- Store: a completion submitted as `Unknown` with a diagnostic and usage, for an interrupted claim and for a room that is Paused and one that is Cancelled, is stored as `Unknown` with that diagnostic and usage and no message. The same three cases submitted as `Success`, `Failed` and `TimedOut` are stored as `Cancelled` exactly as before. The identical-replay and different-second-completion rules still hold for an `Unknown`.
+- The engine tests' in-memory store follows the amended rule, and the pause and cancel cases above assert the stored turn, not only what the engine submitted.
+- Host integration: a stand-in adapter that returns `Unknown` when the host stops leaves the room `Paused / turnUnknown` with the turn `Unknown`, and a restart does not redispatch it.
+
+Also in this change, because it sits in the Rooms test suite and has no other home: fix issue #68. `tests/Poe.Collaboration.Store.Tests/Program.cs` must take the store's fixed instant and every expiry it compares against it from one value. No product code changes for that.
+
