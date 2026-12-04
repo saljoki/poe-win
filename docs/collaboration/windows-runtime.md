@@ -250,6 +250,6 @@ A seat task had these processes during a turn: the worker `PoeWin.exe` (parent: 
 
 After cleanup Windows kept the two seat profiles loaded for more than 180 seconds, so the drill could not delete those profile folders. It deletes the accounts and reports the folders it left.
 
-Runs: [47276004846](https://github.com/saljoki/poe-win/actions/runs/47276004846) (every scenario passed, profile cleanup failed), [47278786002](https://github.com/saljoki/poe-win/actions/runs/47278786002) (a deliberate mutation that accepted any image: the impostor with the query right received the turn frame and the step failed, as intended), RUN3_LINE.
+Runs: [47276004846](https://github.com/saljoki/poe-win/actions/runs/47276004846) (every scenario passed, profile cleanup failed), [47278786002](https://github.com/saljoki/poe-win/actions/runs/47278786002) (a deliberate mutation that accepted any image: the impostor with the query right received the turn frame and the step failed, as intended), [47280702835](https://github.com/saljoki/poe-win/actions/runs/47280702835) at `3de370a` (every job green: 2, 88 and 145 PASS for the three seat drills and 22 for `WindowsRooms.ps1`; two loaded seat profiles left).
 
 Not run: a real Claude or Codex client, Windows 11 Pro, sign-out, reboot, and a seat with a Node entry point. `SeatWorker.RequireProtectedRecord` refusing a record has no Windows test; only the accepted record ran.
