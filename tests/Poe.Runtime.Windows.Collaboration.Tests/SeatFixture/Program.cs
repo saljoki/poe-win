@@ -23,9 +23,10 @@ internal static class FixedSeatProbe
         var pairs=args.Zip(args.Skip(1)).ToArray();
         if (family==NativeFamily.Codex && (!new[]{"apps","multi_agent","unified_exec","shell_tool","view_image","goals","image_generation",
                 "hooks","sleep_tool","plugins","code_mode_host"}.All(key=>pairs.Contains(("--disable",key))) ||
-            !new[]{"web_search=\"disabled\"","tools.experimental_request_user_input.enabled=false","cloud.skills.enabled=false"}
-                .All(value=>pairs.Contains(("-c",value))))) return 3;
-        if (family==NativeFamily.Claude && !pairs.Contains(("--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}"))) return 3;
+            !new[]{"web_search=\"disabled\"","tools.experimental_request_user_input.enabled=false","cloud.skills.enabled=false","agents.enabled=false"}
+                .All(value=>pairs.Contains(("-c",value))) || !args.Contains("--strict-config"))) return 3;
+        if (family==NativeFamily.Claude && (!pairs.Contains(("--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}")) || !args.Contains("--restricted") ||
+            !pairs.Contains(("--setting-sources","")))) return 3;
         return await Run(family);
     }
 

@@ -20,15 +20,16 @@ internal sealed class WindowsManagedPolicyProbe : IManagedPolicyProbe
     static extern int RegOpenKeyExW(nint root,string subKey,uint options,int access,out nint key);
     [DllImport("advapi32")] static extern int RegCloseKey(nint key);
 
-    readonly string userSid;
+    readonly string? userSid;
 
     // The seat's own hive is read through HKEY_USERS by SID. HKEY_CURRENT_USER silently maps to
     // the default hive when the profile is not loaded, which would read as a false absence.
-    internal WindowsManagedPolicyProbe(string userSid)
+    // A SID that is not a local account SID leaves the user source Unreadable, so the turn is
+    // refused as policy-unverified; the machine sources are still probed as usual.
+    internal WindowsManagedPolicyProbe(string? userSid)
     {
-        if(!Regex.IsMatch(userSid??"",@"\AS-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}\z",RegexOptions.CultureInvariant))
-            throw new ArgumentException("Expected a local account SID",nameof(userSid));
-        this.userSid=userSid!;
+        this.userSid=userSid!=null && Regex.IsMatch(userSid,@"\AS-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}\z",RegexOptions.CultureInvariant)
+            ? userSid : null;
     }
 
     public ManagedSourceState Observe(ManagedPolicySource source) => source.Root switch {
@@ -84,6 +85,7 @@ internal sealed class WindowsManagedPolicyProbe : IManagedPolicyProbe
 
     ManagedSourceState UserKey(string path)
     {
+        if(userSid==null)return ManagedSourceState.Unreadable;
         // The seat's hive must be loaded and readable before its absence means anything.
         int status=RegOpenKeyExW(Users,userSid,0,KeyRead,out var hive);
         if(status!=0)return ManagedSourceState.Unreadable;

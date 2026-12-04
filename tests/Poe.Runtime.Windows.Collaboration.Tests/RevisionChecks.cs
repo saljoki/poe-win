@@ -85,6 +85,31 @@ internal static class RevisionChecks
                     $"{family} {name} is an unreadable source and refuses before any process");
             }
         }
+
+        // A seat SID that is not a local account SID is an Unreadable user source, not a constructor
+        // failure. Only the user-registry branch is exercised here: for such a SID it returns before any
+        // Windows call, so it runs on every OS. The machine sources are probed by the Windows drill.
+        var userSource=sources.Single(s=>s.Root==ManagedSourceRoot.UserRegistry);
+        foreach(var sid in new string?[]{"S-1-5-18","S-1-5-21-1-2-3","not a sid","",null})
+        {
+            bool unreadable;
+            try
+            {
+#pragma warning disable CA1416 // user-registry branch for an unsupported SID makes no platform call
+                var windows=new WindowsManagedPolicyProbe(sid);
+                unreadable=windows.Observe(userSource)==ManagedSourceState.Unreadable;
+                var probe=new Probe(s=>s==userSource?windows.Observe(s):ManagedSourceState.Absent);
+#pragma warning restore CA1416
+                ManagedPolicyFinding? seen=null;
+                int started=0;
+                var result=await ManagedPolicy.GuardAsync(NativeFamily.Claude,probe,f=>seen=f,()=>{started++;return Task.FromResult(Success());});
+                unreadable&=result.Status==TurnStatus.Denied && result.DiagnosticCode=="runtime.client_policy_unverified" && started==0 &&
+                    seen==new ManagedPolicyFinding(userSource,ManagedSourceState.Unreadable) &&
+                    probe.Seen.SequenceEqual(sources.Where(s=>s.Family==NativeFamily.Claude));
+            }
+            catch(ArgumentException){unreadable=false;}
+            check(unreadable,$"unsupported seat SID {(sid==null?"null":"\""+sid+"\"")} is an unreadable user policy source and refuses as policy-unverified");
+        }
     }
 
     static TurnResult Success()=>new(TurnStatus.Success,"fixture",null,null,[]);

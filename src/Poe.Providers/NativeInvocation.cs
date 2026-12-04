@@ -8,14 +8,15 @@ public static class NativeInvocation
     public static IReadOnlyList<string> Arguments(NativeFamily family) => family switch
     {
         NativeFamily.Claude =>
-            ["-p","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}","--strict-mcp-config",
+            ["-p","--restricted","--tools","","--setting-sources","",
+                   "--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}","--strict-mcp-config",
                    "--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"],
         NativeFamily.Codex =>
-            ["exec","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules",
+            ["exec","--strict-config","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules",
                    "--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","--disable","view_image",
                    "--disable","goals","--disable","image_generation","--disable","hooks","--disable","sleep_tool","--disable","plugins",
                    "--disable","code_mode_host","-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false",
-                   "-c","cloud.skills.enabled=false","-"],
+                   "-c","cloud.skills.enabled=false","-c","agents.enabled=false","-"],
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };
 
