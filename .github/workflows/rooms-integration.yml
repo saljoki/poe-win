@@ -28,6 +28,16 @@ jobs:
       - name: Run disposable Windows boundary checks
         if: runner.os == 'Windows'
         run: dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests --no-build -c Release -- --disposable-windows
+      - name: Check the Rooms seat enrolment rules
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
+            $errors = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            if ($errors) { throw ($errors -join [Environment]::NewLine) }
+          }
+          ./tests/RoomSeatsEnrollment.ps1
   windows-package:
     runs-on: windows-2025
     timeout-minutes: 10
@@ -44,3 +54,52 @@ jobs:
           dotnet publish src/PoeWin -c Release -r win-x64 -o out
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload ./out
+  windows-seats:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish the payload, the seat drill and the stand-in
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); .NET $(dotnet --version); $(git rev-parse HEAD)"
+          $stage = Join-Path $env:ProgramFiles 'PoeRoomsDisposableSeatFixture'
+          if (Test-Path -LiteralPath $stage) { throw 'Fixture directory already exists' }
+          New-Item -Path $stage -ItemType Directory | Out-Null
+          foreach ($project in @('src/PoeWin','tests/Poe.Runtime.Windows.Collaboration.Tests','tests/Poe.Runtime.Windows.Collaboration.Tests/SeatFixture')) {
+            $out = Join-Path $env:RUNNER_TEMP ('rooms-seat-' + (Split-Path $project -Leaf))
+            dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $out
+            Get-ChildItem -LiteralPath $out -Filter '*.exe' | Copy-Item -Destination $stage
+          }
+          "POE_SEAT_STAGE=$stage" | Out-File $env:GITHUB_ENV -Append
+          "POE_PAYLOAD=$(Join-Path $env:RUNNER_TEMP 'rooms-seat-PoeWin')" | Out-File $env:GITHUB_ENV -Append
+      - name: Verify scratch identity and deletion
+        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
+        shell: pwsh
+        run: |
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --seat-scratch
+          exit $LASTEXITCODE
+      - name: Verify native seat identities, broker, process tree and Rooms endpoint
+        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
+        shell: pwsh
+        run: |
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --seat-boundary
+          exit $LASTEXITCODE
+      - name: Verify baseline native Windows controls
+        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
+        shell: pwsh
+        run: |
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --disposable-windows
+          exit $LASTEXITCODE
+      - name: Run a room with two stand-in seats under an ordinary host account
+        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
+        shell: pwsh
+        run: ./tests/WindowsRooms.ps1 -Payload $env:POE_PAYLOAD -StandIn (Join-Path $env:POE_SEAT_STAGE 'Poe.Rooms.SeatFixture.exe')
