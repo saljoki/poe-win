@@ -555,7 +555,20 @@ try {
     if ($http) { $http.Dispose() }
     foreach ($account in $accounts) {
         try { Remove-LocalUser -SID $account.Sid } catch { $problems += "account $($account.Name): $($_.Exception.Message)" }
-        try { Get-CimInstance Win32_UserProfile -Filter "SID='$($account.Sid)'" | Remove-CimInstance } catch { $problems += "profile $($account.Name): $($_.Exception.Message)" }
+    }
+    # A seat hive loaded by Task Scheduler is unloaded by the profile service some time after its last
+    # process ends; the profile can be deleted only then.
+    foreach ($account in $accounts) {
+        $until = [DateTime]::UtcNow.AddSeconds(180)
+        while ($true) {
+            $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$($account.Sid)'"
+            if (-not $profile) { break }
+            try { $profile | Remove-CimInstance -ErrorAction Stop; break }
+            catch {
+                if ([DateTime]::UtcNow -ge $until) { $problems += "profile $($account.Name) (loaded=$($profile.Loaded)): $($_.Exception.Message)"; break }
+                Start-Sleep -Seconds 5
+            }
+        }
     }
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
     if ($problems.Count) { throw ('Cleanup incomplete: ' + ($problems -join '; ')) }
