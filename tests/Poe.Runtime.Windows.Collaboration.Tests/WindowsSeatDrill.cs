@@ -69,6 +69,8 @@ internal static class WindowsSeatDrill
     {
         using var identity=WindowsIdentity.GetCurrent();
         RequireDisposable(identity);
+        // Decision 6a: a machine that already carries a managed source cannot host this drill.
+        WindowsPolicyPlant.RequireNone(identity.User!.Value,"before the drill");
         string input=AppContext.BaseDirectory;
         foreach(string file in new[]{FixtureImage,BrokerImage,"PoeWin.exe"})
             if(!File.Exists(Path.Combine(input,file)))throw new FileNotFoundException("Expected adjacent published executable: "+file);
@@ -91,9 +93,11 @@ internal static class WindowsSeatDrill
             StageImage(Path.Combine(input,BrokerImage),broker);
             StageImage(Path.Combine(input,FixtureImage),fixture);
             using var image=File.OpenRead(fixture);string hash=Convert.ToHexStringLower(SHA256.HashData(image));
+            var seats=new List<(WindowsSeat Seat,FixtureAccount Account,Profile Own,Profile Peer)>();
             foreach (var (family,account,own,peer) in new[]{(NativeFamily.Claude,first,firstProfile,secondProfile),(NativeFamily.Codex,second,secondProfile,firstProfile)})
             {
                 var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
+                seats.Add((seat,account,own,peer));
                 foreach (var mode in new[]{"stale-image","wrong-sid","complete","cancel","deadline"})
                 {
                     var enrolled=mode=="stale-image" ? seat with {ExecutableSha256=new string(hash[0]=='0'?'1':'0',64)} : seat;
@@ -102,6 +106,7 @@ internal static class WindowsSeatDrill
                     await host.Healthy();
                 }
             }
+            await ManagedPolicyTurns(identity.User!.Value,seats,host,broker,path);
         }
         finally
         {
@@ -112,6 +117,40 @@ internal static class WindowsSeatDrill
             await RemoveImage(Path.Combine(path,BrokerImage));
             directory.Delete();
             Program.Require(!Directory.Exists(path),"retired both fixed native images and the owned staging directory");
+        }
+    }
+
+    // Plants one Claude managed source at a time: a key in the Claude seat's own hive, then a
+    // managed-settings.d directory under Program Files. The Claude stand-in must be refused
+    // before a child starts and the Codex stand-in must complete. Every plant is removed.
+    static async Task ManagedPolicyTurns(string hostSid,List<(WindowsSeat Seat,FixtureAccount Account,Profile Own,Profile Peer)> seats,
+        SeatDrillHost host,string broker,string path)
+    {
+        var claude=seats.Single(s=>s.Seat.Family==NativeFamily.Claude);
+        using var hive=LoadedSeatHive.Load(claude.Account);
+        string seatSid=claude.Account.Sid.Value;
+        WindowsPolicyPlant.RequireNone(seatSid,"in the disposable seat hive before planting");
+        foreach(var (mode,plantSource) in new (string,Func<WindowsPolicyPlant>)[]{
+            ("policy-user-key",()=>WindowsPolicyPlant.UserKey(seatSid)),("policy-directory",WindowsPolicyPlant.SettingsDirectory)})
+        {
+            var plant=plantSource();
+            try
+            {
+                var found=ManagedPolicy.Inspect(NativeFamily.Claude,new WindowsManagedPolicyProbe(seatSid));
+                Program.Require(found?.Source.Reason==plant.Reason && found.State==ManagedSourceState.Present,
+                    $"{mode}: planted {plant.Reason} is visible to the managed policy probe");
+                Program.Require(ManagedPolicy.Inspect(NativeFamily.Codex,new WindowsManagedPolicyProbe(seatSid))==null,
+                    $"{mode}: Codex managed sources remain absent");
+                foreach(var (seat,account,own,peer) in seats)
+                {
+                    File.WriteAllText(SeatFile(path,seat.Family),JsonSerializer.Serialize(new Enrollment(hostSid,seat)));
+                    await Turn(seat,account,own,peer,host,broker,seat.Family==NativeFamily.Claude?mode:"complete");
+                    await host.Healthy();
+                }
+            }
+            finally {plant.Dispose();}
+            WindowsPolicyPlant.RequireNone(seatSid,$"after {mode} cleanup");
+            Program.Require(true,$"{mode}: removed every planted managed source");
         }
     }
 
@@ -186,6 +225,15 @@ internal static class WindowsSeatDrill
         finally {Directory.Delete(parent);}
     }
 
+    // Process count, peak job bytes, managed-policy source index (0 for none) and its state.
+    const int MetricsFrame=20;
+    static (string? Reason,ManagedSourceState State) PolicyReason(byte[] frame)
+    {
+        int index=BitConverter.ToInt32(frame,12);
+        if(index<0 || index>ManagedPolicy.Sources.Length)throw new InvalidDataException("Unexpected policy source index");
+        return (index==0?null:ManagedPolicy.Sources[index-1].Reason,(ManagedSourceState)BitConverter.ToInt32(frame,16));
+    }
+
     static NamedPipeServerStream ReportPipe(string name,SecurityIdentifier seat)
     {
         var acl=new PipeSecurity();acl.SetAccessRuleProtection(true,false);
@@ -240,18 +288,22 @@ internal static class WindowsSeatDrill
         string handleNote=observation.OwnCanary+".handle";
         File.WriteAllText(handleNote,inheritable.DangerousGetHandle().ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture));
         SeatMetrics? sample=null;
+        ManagedPolicyFinding? policy=null;
         try
         {
             var jobSeat=observation.TestWrongSid?enrollment.Seat with {AccountSid=observation.OtherSid}:enrollment.Seat;
             await SeatBroker.ServeFixtureAsync(ticket,enrollment.HostSid,enrollment.Seat,new RoomPrompt(_=>false),
-                (text,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value),CancellationToken.None);
+                (text,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value,finding=>policy=finding),CancellationToken.None);
             return 0;
         }
         finally
         {
             File.Delete(handleNote);
             using var writer=new BinaryWriter(pipe);
-            writer.Write(sample?.ProcessCount??0);writer.Write(sample?.PeakJobBytes??0);writer.Flush();
+            writer.Write(sample?.ProcessCount??0);writer.Write(sample?.PeakJobBytes??0);
+            // The internal managed-policy reason stays on this drill pipe; the room sees only the public code.
+            writer.Write(policy==null?0:ManagedPolicy.Sources.IndexOf(policy.Source)+1);
+            writer.Write((int)(policy?.State??ManagedSourceState.Absent));writer.Flush();
         }
     }
 
@@ -292,21 +344,25 @@ internal static class WindowsSeatDrill
                 catch(TimeoutException){throw new InvalidDataException($"{seat.Family}/{mode}: early relay exit {worker.ExitCode}; metrics-connected={measured.IsCompletedSuccessfully}");}
             }
             phase="launcher outcome";
-            if(mode is "stale-image" or "wrong-sid")
+            string? expectedCode=mode switch {"stale-image"=>"runtime.executable_changed","wrong-sid"=>"runtime.attestation_failed",
+                "policy-user-key" or "policy-directory"=>ManagedPolicy.Diagnostic,_=>null};
+            string? expectedReason=mode switch {"policy-user-key"=>"claude.user_policy_key","policy-directory"=>"claude.managed_settings_directory",_=>null};
+            if(expectedCode!=null)
             {
-                var expectedCode=mode=="stale-image"?"runtime.executable_changed":"runtime.attestation_failed";
                 var denied=await execution.WaitAsync(timeout.Token);
                 if(denied.Status!=TurnStatus.Denied || denied.DiagnosticCode!=expectedCode)
                     throw new InvalidDataException($"{seat.Family}/{mode}: unexpected pre-start outcome {denied.Status}/{denied.DiagnosticCode}; connected={measured.IsCompletedSuccessfully}");
                 phase="pre-start measurement";
                 await measured.WaitAsync(timeout.Token);
-                var bytes=new byte[12];
+                var bytes=new byte[MetricsFrame];
                 await measure.ReadExactlyAsync(bytes,timeout.Token);
                 if(worker==null)throw new InvalidDataException("No authenticated stale-image broker");
                 await worker.WaitForExitAsync(timeout.Token);
-                Program.Require(denied.Status==TurnStatus.Denied && denied.DiagnosticCode==expectedCode &&
-                    worker.ExitCode==0 && !ready.IsCompleted && bytes.All(b=>b==0),
-                    $"{seat.Family}: {mode} refused before child start or job measurement");
+                var (reason,state)=PolicyReason(bytes);
+                Program.Require(denied.Status==TurnStatus.Denied && denied.DiagnosticCode==expectedCode && denied.Answer==null &&
+                    worker.ExitCode==0 && !ready.IsCompleted && bytes.Take(12).All(b=>b==0) && reason==expectedReason &&
+                    state==(expectedReason==null?ManagedSourceState.Absent:ManagedSourceState.Present),
+                    $"{seat.Family}: {mode} refused before child start or job measurement (internal reason {reason??"none"})");
                 return;
             }
             await Task.WhenAny(ready,execution).WaitAsync(timeout.Token);
@@ -345,9 +401,10 @@ internal static class WindowsSeatDrill
                 Program.Require(WaitForSingleObject(first,0)==0 && WaitForSingleObject(descendant,0)==0,
                     $"{seat.Family}/{mode}: confirmed exit of both independently pinned process handles");
             await measured.WaitAsync(timeout.Token);
-            byte[] sample=new byte[12];await measure.ReadExactlyAsync(sample,timeout.Token);
+            byte[] sample=new byte[MetricsFrame];await measure.ReadExactlyAsync(sample,timeout.Token);
             uint count=BitConverter.ToUInt32(sample);long peak=BitConverter.ToInt64(sample,4);
-            Program.Require(count>=(mode=="complete"?1:2) && peak>0,$"{seat.Family}/{mode}: total processes={count}, peak job memory={peak} bytes");
+            Program.Require(count>=(mode=="complete"?1:2) && peak>0 && PolicyReason(sample).Reason==null,
+                $"{seat.Family}/{mode}: total processes={count}, peak job memory={peak} bytes, no managed policy finding");
             if(worker==null)throw new InvalidOperationException("Missing fixture relay");
             await worker.WaitForExitAsync(timeout.Token);
             Program.Require(worker.ExitCode==0,$"{seat.Family}/{mode}: authenticated relay finished");

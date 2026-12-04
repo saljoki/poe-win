@@ -32,7 +32,8 @@ internal static partial class SeatJob
     static bool BoundaryFailure(Exception e)=>e is Win32Exception or IOException or InvalidDataException or UnauthorizedAccessException or
         System.Security.SecurityException or ArgumentException or InvalidOperationException or NotSupportedException;
 
-    internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null)
+    internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null,
+        Action<ManagedPolicyFinding>? policyRefused=null)
     {
         if(cancel.IsCancellationRequested)return Cancelled();
         if(!Environment.Is64BitProcess)return Refuse();
@@ -62,14 +63,19 @@ internal static partial class SeatJob
             pins.Image(seat.Executable,seat.ExecutableSha256);
             if(seat.Script!=null)pins.Image(seat.Script,seat.ScriptSha256!);
             failure="runtime.attestation_failed";
-            lease=ScratchLease.Create(local,sid);
-            using var scratchPin=lease.PinForExecution();
-            string scratch=lease.Path;
-            var values=SeatEnvironment.Build(Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,scratch);
-            if(values.Any(pair=>pair.Key.Contains('\0') || pair.Value.Contains('\0')))throw new InvalidDataException("Invalid seat environment");
-            var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
-                .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
-            result=await RunInJobAsync(seat,scratch,environment,prompt,cancel,measured);
+            // Decision 6a: under the seat's own account, after the pin check and before the
+            // scratch or the process exists, on every turn and whatever the executable is.
+            result=await ManagedPolicy.GuardAsync(seat.Family,new WindowsManagedPolicyProbe(seat.AccountSid),policyRefused,async ()=>
+            {
+                lease=ScratchLease.Create(local,sid);
+                using var scratchPin=lease.PinForExecution();
+                string scratch=lease.Path;
+                var values=SeatEnvironment.Build(Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,scratch);
+                if(values.Any(pair=>pair.Key.Contains('\0') || pair.Value.Contains('\0')))throw new InvalidDataException("Invalid seat environment");
+                var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
+                    .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
+                return await RunInJobAsync(seat,scratch,environment,prompt,cancel,measured);
+            });
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){result=Cancelled();}
         catch(Exception e) when(BoundaryFailure(e)){result=Refuse(failure);}
