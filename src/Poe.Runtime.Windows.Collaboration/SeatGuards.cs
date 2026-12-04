@@ -1,4 +1,5 @@
 using Poe.Contracts;
+using Poe.Providers;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
@@ -35,7 +36,9 @@ internal interface ISeatProcessProbe
 }
 
 // Decision 19: before the job exists, nothing may run under the seat account except this worker
-// and its own console host. A process that cannot be listed, or a list that cannot be read, refuses.
+// and its own console host. A list that cannot be read refuses. A process whose owner cannot be
+// established (the worker is not an administrator and may not open every token) is treated as not
+// the seat's: this check catches left-over processes, not a hostile one.
 internal static class SeatOccupancy
 {
     internal const string Diagnostic = "runtime.seat_busy";
@@ -67,5 +70,19 @@ internal static class SeatOccupancy
             }
             await Task.Delay(TimeSpan.FromMilliseconds(200), cancel);
         }
+    }
+}
+
+// The seat worker's checks before the client exists, in this order: decision 19 first, because it
+// may wait for a settling process; then decisions 6a and 18, so a process that exits during that wait
+// cannot have changed a source after it was checked; then start, with nothing that waits in between.
+internal static class SeatPreflight
+{
+    internal static async Task<TurnResult> RunAsync(Func<Task<TurnResult?>> occupancy, NativeFamily family, IManagedPolicyProbe probe,
+        Action<ManagedPolicyFinding>? refused, Func<Task<TurnResult>> start)
+    {
+        var busy = await occupancy();
+        if (busy != null) return busy;
+        return await ManagedPolicy.GuardAsync(family, probe, refused, start, ManagedPolicy.SeatSources);
     }
 }

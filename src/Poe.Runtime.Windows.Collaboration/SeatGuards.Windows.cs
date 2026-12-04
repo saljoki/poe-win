@@ -8,8 +8,10 @@ namespace Poe.Runtime.Windows.Collaboration;
 
 // Decision 19. The Terminal Services list gives each process's owner from the service side, so a
 // seat process that removed its own access rules is still attributed to the seat. A process that
-// the list leaves without an owner is attributed by opening its token when the worker may do so.
-// Parent IDs come from a ToolHelp snapshot.
+// the list leaves without an owner is attributed by opening its token when the worker may do so;
+// otherwise its owner is null and SeatOccupancy does not count it as the seat's. A non-administrator
+// cannot do better, so this finds left-over processes, not hostile ones. Parent IDs come from a
+// ToolHelp snapshot.
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsSeatProcessProbe : ISeatProcessProbe
 {

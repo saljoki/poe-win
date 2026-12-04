@@ -86,7 +86,7 @@ internal static class SeatWorker
             throw new UnauthorizedAccessException("This PoeWin.exe is not the enrolled seat broker.");
         var seat=record.Seat();
         SeatActivation.CheckSettings(seat,new("PoeRooms-Seat-"+(seat.Family==NativeFamily.Claude?"Claude":"Codex"),directory,record.Image,record.HostSid));
-        var ticket=SeatTicket.Parse(ReadBounded(Path.Combine(directory,SeatEnrollment.TicketName),512),DateTimeOffset.UtcNow);
+        var ticket=SeatTicket.Parse(ReadBounded(Path.Combine(directory,SeatEnrollment.TicketName),SeatTicket.MaxBytes),DateTimeOffset.UtcNow);
         await SeatBroker.ServeAsync(ticket.Pipe,record.HostSid,seat,renderer,
             (prompt,ct)=>SeatJob.RunAsync(seat,prompt,ct,fixture:false),CancellationToken.None,fixture:false);
         return 0;

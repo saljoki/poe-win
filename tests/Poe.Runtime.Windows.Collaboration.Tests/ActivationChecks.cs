@@ -23,6 +23,8 @@ internal static class ActivationChecks
         await SeatSourceChecks(check);
         FolderRuleChecks(check);
         await OccupancyChecks(check);
+        await PreflightChecks(check);
+        await ConnectBoundChecks(check);
         RecordChecks(check);
     }
 
@@ -267,6 +269,62 @@ internal static class ActivationChecks
             "decision 19: an idle seat passes");
     }
 
+    // B3: the seat-busy check runs first, the policy checks next, and the client is created right after them.
+    static async Task PreflightChecks(Action<bool,string> check)
+    {
+        var order=new List<string>();
+        var probe=new Probe(s=>{order.Add("policy");return ManagedSourceState.Absent;});
+        Task<TurnResult?> Idle(){order.Add("busy");return Task.FromResult<TurnResult?>(null);}
+        Task<TurnResult> Start(){order.Add("start");return Task.FromResult(new TurnResult(TurnStatus.Success,"x",null,null,[]));}
+        var result=await SeatPreflight.RunAsync(Idle,NativeFamily.Codex,probe,null,Start);
+        int policies=ManagedPolicy.SeatSources.Count(s=>s.Family==NativeFamily.Codex);
+        check(result.Status==TurnStatus.Success && order.SequenceEqual(["busy",..Enumerable.Repeat("policy",policies),"start"]),
+            "B3: the seat-busy check runs before the policy checks, and the client starts right after them");
+        order.Clear();
+        var busy=await SeatPreflight.RunAsync(()=>{order.Add("busy");return Task.FromResult<TurnResult?>(WindowsTurnLauncher.Stop(TurnStatus.Denied,SeatOccupancy.Diagnostic));},
+            NativeFamily.Codex,probe,null,Start);
+        check(busy is {Status:TurnStatus.Denied,DiagnosticCode:"runtime.seat_busy"} && order.SequenceEqual(["busy"]),
+            "B3: a busy seat refuses with runtime.seat_busy before any policy source is read");
+        order.Clear();
+        var env=ManagedPolicy.SeatSources.Single(s=>s.Reason=="codex.home_env_file");
+        var refused=await SeatPreflight.RunAsync(Idle,NativeFamily.Codex,new Probe(s=>{order.Add("policy");return s==env?ManagedSourceState.Present:ManagedSourceState.Absent;}),null,Start);
+        check(refused is {Status:TurnStatus.Denied,DiagnosticCode:"runtime.client_policy_unverified"} && order.First()=="busy" && !order.Contains("start"),
+            "B3: an idle seat with a .env in the Codex home still refuses with runtime.client_policy_unverified");
+    }
+
+    // A stream whose reads wait until they are cancelled, like a worker that connected and stays silent.
+    sealed class Silent : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> bytes,CancellationToken cancel=default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan,cancel);
+            return 0;
+        }
+    }
+
+    // B2: activation, connection and the ready byte share the connect bound.
+    static async Task ConnectBoundChecks(Action<bool,string> check)
+    {
+        static Task Done(CancellationToken _)=>Task.CompletedTask;
+        bool bounded=false;
+        try{await SeatBroker.ConnectAsync(Done,Done,new Silent(),TimeSpan.FromMilliseconds(300),default).WaitAsync(TimeSpan.FromSeconds(10));}
+        catch(OperationCanceledException){bounded=true;}
+        catch(TimeoutException){}
+        check(bounded,"B2: a worker that connects and never sends its ready byte is cut off by the connect bound, not the turn's deadline");
+        using var caller=new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        bool own=false;
+        try{await SeatBroker.ConnectAsync(Done,Done,new Silent(),TimeSpan.FromSeconds(60),caller.Token).WaitAsync(TimeSpan.FromSeconds(10));}
+        catch(OperationCanceledException) when(caller.IsCancellationRequested){own=true;}
+        check(own,"B2: the caller's own cancellation while waiting for the ready byte stays the caller's");
+        check(await SeatBroker.ConnectAsync(Done,Done,new MemoryStream([1]),TimeSpan.FromSeconds(5),default) &&
+            !await SeatBroker.ConnectAsync(Done,Done,new MemoryStream([2]),TimeSpan.FromSeconds(5),default),
+            "B2: only the ready byte 1 is accepted");
+        bool closed=false;
+        try{await SeatBroker.ConnectAsync(Done,Done,new MemoryStream(),TimeSpan.FromSeconds(5),default);}
+        catch(EndOfStreamException){closed=true;}
+        check(closed,"B2: a worker that closes before its ready byte is refused");
+    }
+
     static void RecordChecks(Action<bool,string> check)
     {
         string Record(string extra="")=>$$"""{"Family":"codex","AgentId":"{{Guid.NewGuid()}}","ProviderId":"{{Guid.NewGuid()}}","ModelId":"m","AccountSid":"{{SeatSid}}","HostSid":"{{HostSid}}","Executable":"C:\\Seat\\codex.exe","ExecutableSha256":"{{new string('b',64)}}","Script":null,"ScriptSha256":null,"Image":"{{Image.Replace(@"\",@"\\")}}","EnrolledUtc":"2026-12-01T00:00:00Z"{{extra}}}""";
@@ -275,10 +333,17 @@ internal static class ActivationChecks
             "enrolment record parses and gives the worker its seat");
         Refuses<InvalidDataException>(()=>SeatEnrollment.Parse(Encoding.UTF8.GetBytes(Record(",\"Extra\":1"))),"enrolment record refuses an unknown member");
         Refuses<InvalidDataException>(()=>SeatEnrollment.Parse(Encoding.UTF8.GetBytes(Record().Replace("\"codex\"","\"gemini\""))),"enrolment record refuses an unknown family");
-        Refuses<InvalidDataException>(()=>SeatEnrollment.Parse(new byte[SeatEnrollment.MaxBytes+1]),"enrolment record refuses more than 4096 bytes");
+        byte[] Padded(string json,int length)=>Encoding.UTF8.GetBytes(json+new string(' ',length-Encoding.UTF8.GetByteCount(json)));
+        check(SeatEnrollment.Parse(Padded(Record(),SeatEnrollment.MaxBytes)).Family=="codex","enrolment record of exactly 4096 bytes parses");
+        Refuses<InvalidDataException>(()=>SeatEnrollment.Parse(Padded(Record(),SeatEnrollment.MaxBytes+1)),"enrolment record refuses a valid record padded past 4096 bytes",
+            e=>e.Message.Contains("4096",StringComparison.Ordinal));
         var now=DateTimeOffset.UtcNow;
         string pipe="PoeRooms."+Guid.NewGuid().ToString("N");
         check(SeatTicket.Parse(new SeatTicket(pipe,now.AddMinutes(12)).Encode(),now).Pipe==pipe,"ticket round-trips its pipe name");
+        string ticketJson=Encoding.UTF8.GetString(new SeatTicket(pipe,now.AddMinutes(12)).Encode());
+        check(SeatTicket.Parse(Padded(ticketJson,SeatTicket.MaxBytes),now).Pipe==pipe,"ticket of exactly 512 bytes parses");
+        Refuses<InvalidDataException>(()=>SeatTicket.Parse(Padded(ticketJson,SeatTicket.MaxBytes+1),now),"worker refuses a valid ticket padded past 512 bytes",
+            e=>e.Message.Contains("too large",StringComparison.Ordinal));
         foreach(var (name,ticket) in new[]{("expired ticket",new SeatTicket(pipe,now.AddSeconds(-1))),("far-future ticket",new SeatTicket(pipe,now.AddHours(1))),
             ("overnight pipe name",new SeatTicket("PoeWin."+Guid.NewGuid().ToString("N"),now.AddMinutes(5))),("pipe path",new SeatTicket(@"..\PoeRooms.x",now.AddMinutes(5)))})
             Refuses<InvalidDataException>(()=>SeatTicket.Parse(ticket.Encode(),now),"worker refuses "+name);

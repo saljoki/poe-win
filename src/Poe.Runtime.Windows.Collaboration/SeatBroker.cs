@@ -66,6 +66,21 @@ internal static class SeatBroker
         if(!SetKernelObjectSecurity(self,Dacl,updated))throw new Win32Exception(Marshal.GetLastPInvokeError(),"grant host image query");
     }
 
+    // Activation, connection and the worker's ready byte share one bound. When the bound expires the
+    // OperationCanceledException leaves with the caller's token not cancelled, which RequestAsync
+    // reports as Denied / runtime.attestation_failed; the caller's own cancellation stays its own.
+    internal static async Task<bool> ConnectAsync(Func<CancellationToken,Task> activate,Func<CancellationToken,Task> connect,
+        Stream pipe,TimeSpan bound,CancellationToken ct)
+    {
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(bound);
+        await activate(limit.Token).WaitAsync(limit.Token);
+        await connect(limit.Token);
+        byte[] ready=new byte[1];
+        await pipe.ReadExactlyAsync(ready,limit.Token);
+        return ready[0]==1;
+    }
+
     [SupportedOSPlatform("windows")]
     internal static async Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,
         string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct)
@@ -86,18 +101,11 @@ internal static class SeatBroker
         bool sent=false;
         try
         {
-            // A worker that never connects is refused before anything is sent.
-            using(var connect=CancellationTokenSource.CreateLinkedTokenSource(ct))
-            {
-                connect.CancelAfter(ConnectBound);
-                await activate(name,connect.Token).WaitAsync(connect.Token);
-                await pipe.WaitForConnectionAsync(connect.Token);
-            }
-            byte[] ready=new byte[1];
-            await pipe.ReadExactlyAsync(ready,ct);
+            // A worker that never connects, or connects and stays silent, is refused before anything is sent.
+            bool ready=await ConnectAsync(token=>activate(name,token),pipe.WaitForConnectionAsync,pipe,ConnectBound,ct);
             SecurityIdentifier? peer=null;
             pipe.RunAsClient(()=>{using var identity=WindowsIdentity.GetCurrent();peer=identity.User;});
-            if(ready[0]!=1 || peer!=seatSid || !GetNamedPipeClientProcessId(pipe.SafePipeHandle,out uint pid))
+            if(!ready || peer!=seatSid || !GetNamedPipeClientProcessId(pipe.SafePipeHandle,out uint pid))
                 return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
             // Same-account processes may open their ticket. Require the expected trusted broker image,
             // read without administrator rights (decision 16).

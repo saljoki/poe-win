@@ -41,6 +41,7 @@ internal sealed record SeatTicket(string Pipe, DateTimeOffset ExpiresUtc)
 {
     static readonly Regex PipeName = new(@"\APoeRooms\.[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
     internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(13);
+    internal const int MaxBytes = 512;
     static readonly JsonSerializerOptions Strict = new() {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectNullableAnnotations = true
     };
@@ -49,7 +50,7 @@ internal sealed record SeatTicket(string Pipe, DateTimeOffset ExpiresUtc)
 
     internal static SeatTicket Parse(ReadOnlySpan<byte> bytes, DateTimeOffset now)
     {
-        if (bytes.Length > 512) throw new InvalidDataException("Seat ticket too large.");
+        if (bytes.Length > MaxBytes) throw new InvalidDataException("Seat ticket too large.");
         SeatTicket? ticket;
         try { ticket = JsonSerializer.Deserialize<SeatTicket>(bytes, Strict); }
         catch (JsonException) { throw new InvalidDataException("Invalid seat ticket."); }

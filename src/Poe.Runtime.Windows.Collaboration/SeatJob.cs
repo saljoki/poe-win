@@ -63,14 +63,12 @@ internal static partial class SeatJob
             pins.Image(seat.Executable,seat.ExecutableSha256);
             if(seat.Script!=null)pins.Image(seat.Script,seat.ScriptSha256!);
             failure="runtime.attestation_failed";
-            // Decisions 6a and 18: under the seat's own account, after the pin check and before the
-            // scratch or the process exists, on every turn and whatever the executable is.
-            result=await ManagedPolicy.GuardAsync(seat.Family,new WindowsManagedPolicyProbe(seat.AccountSid),policyRefused,async ()=>
+            // Decision 19, then decisions 6a and 18: under the seat's own account, after the pin check and
+            // before the scratch or the process exists, on every turn and whatever the executable is.
+            result=await SeatPreflight.RunAsync(()=>SeatOccupancy.CheckAsync(new WindowsSeatProcessProbe(),(uint)Environment.ProcessId,
+                seat.AccountSid,TimeSpan.FromSeconds(3),seatBusy,cancel),seat.Family,new WindowsManagedPolicyProbe(seat.AccountSid),policyRefused,async ()=>
             {
-                // Decision 19: nothing else may run in the seat before its job exists.
-                var busy=await SeatOccupancy.CheckAsync(new WindowsSeatProcessProbe(),(uint)Environment.ProcessId,seat.AccountSid,
-                    TimeSpan.FromSeconds(3),seatBusy,cancel);
-                if(busy!=null)return busy;
+                // Nothing here waits before the client is created suspended.
                 lease=ScratchLease.Create(local,sid);
                 using var scratchPin=lease.PinForExecution();
                 string scratch=lease.Path;
@@ -79,7 +77,7 @@ internal static partial class SeatJob
                 var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
                     .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
                 return await RunInJobAsync(seat,scratch,environment,prompt,cancel,measured);
-            },ManagedPolicy.SeatSources);
+            });
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){result=Cancelled();}
         catch(Exception e) when(BoundaryFailure(e)){result=Refuse(failure);}
