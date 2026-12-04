@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "data": {
+    "toolId": "fixtures.read-note",
+    "roomId": "00000000-0000-4000-8000-000000000001",
+    "agentId": "00000000-0000-4000-8000-00000000000b",
+    "turnId": "00000000-0000-4000-8000-000000000020",
+    "arguments": {
+      "note": "comparison"
+    },
+    "requestedEffect": "read",
+    "idempotencyKey": "00000000-0000-4000-8000-000000000066"
+  }
+}

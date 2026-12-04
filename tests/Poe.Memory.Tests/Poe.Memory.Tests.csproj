@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Poe.Memory/Poe.Memory.csproj" />
+    <ProjectReference Include="../../src/Poe.Collaboration.Engine/Poe.Collaboration.Engine.csproj" />
+    <ProjectReference Include="../../src/Poe.Providers/Poe.Providers.csproj" />
+    <Compile Include="../Poe.Collaboration.Engine.Tests/EngineFixture.cs" Link="EngineFixture.cs" />
+    <Compile Include="../Poe.Collaboration.Engine.Tests/MemoryStore.cs" Link="MemoryStore.cs" />
+  </ItemGroup>
+</Project>

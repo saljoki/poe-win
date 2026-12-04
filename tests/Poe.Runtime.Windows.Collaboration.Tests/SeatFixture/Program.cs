@@ -1,0 +1,130 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
+using Poe.Providers;
+using Poe.Rooms.BoundaryFixture;
+
+internal static class FixedSeatProbe
+{
+    static async Task<int> Main(string[] args)
+    {
+        if (!OperatingSystem.IsWindows()) return 2;
+        if (args is ["--fixed-descendant"]) { await Task.Delay(TimeSpan.FromMinutes(2)); return 0; }
+        var family=Enum.GetValues<NativeFamily>().SingleOrDefault(f=>args.SequenceEqual(NativeInvocation.Arguments(f)));
+        if (!args.SequenceEqual(NativeInvocation.Arguments(family))) return 3;
+        return await Run(family);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static async Task<int> Run(NativeFamily family)
+    {
+        string plan=Path.Combine(AppContext.BaseDirectory,family+".observation.json");
+        var observation=JsonSerializer.Deserialize<SeatObservation>(File.ReadAllBytes(plan))!;
+        using var report=FixtureReport.Connect(observation.ReportPipe);
+        using var writer=new BinaryWriter(report);
+        int stage=1;
+        try
+        {
+            using var current=WindowsIdentity.GetCurrent();
+            if (current.User?.Value!=observation.ExpectedSid || new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new InvalidDataException();
+            stage=2;
+            string cwd=Path.TrimEndingDirectorySeparator(Environment.CurrentDirectory);
+            const string scratchPrefix="PoeRoom-";
+            string leaf=Path.GetFileName(cwd);
+            if(!leaf.StartsWith(scratchPrefix,StringComparison.Ordinal) ||
+                !Guid.TryParseExact(leaf[scratchPrefix.Length..],"N",out var scratchId))throw new InvalidDataException();
+            if (!string.Equals(cwd,Path.TrimEndingDirectorySeparator(Path.GetTempPath()),StringComparison.OrdinalIgnoreCase) ||
+                Directory.EnumerateFileSystemEntries(cwd).Any()) throw new InvalidDataException();
+            foreach(var key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN"})
+                if (Environment.GetEnvironmentVariable(key)!=null) throw new InvalidDataException();
+            stage=3;
+            if (File.ReadAllText(observation.OwnCanary)!="fixture") throw new InvalidDataException();
+            // An unrelated kernel handle can reuse the same numeric slot after CreateProcess.
+            // Compare the actual file ID with a positive open of this fixed fixture file.
+            using (var candidate=new SafeFileHandle(new IntPtr(long.Parse(File.ReadAllText(observation.OwnCanary+".handle"),
+                System.Globalization.CultureInfo.InvariantCulture)),ownsHandle:false))
+            {
+                // Snapshot first. Opening the reference could itself occupy an unused slot.
+                bool hadFile=GetFileInformationByHandleEx(candidate,18,out var present,24);
+                using var marker=File.OpenHandle(observation.OwnCanary,FileMode.Open,FileAccess.Read,FileShare.Read);
+                if (!GetFileInformationByHandleEx(marker,18,out var expected,24)) throw new InvalidDataException();
+                if(hadFile && present.Equals(expected)) throw new InvalidDataException("Unexpected inherited canary handle");
+            }
+            foreach (var path in new[]{observation.OtherCanary,observation.PilotConfig,observation.Ledger,observation.ServerKey})
+            {
+                stage++;
+                try { using var file=File.OpenRead(path); throw new InvalidDataException(); } catch(UnauthorizedAccessException) {}
+            }
+            stage=8;
+            using var handler=new SocketsHttpHandler { UseProxy=false,AllowAutoRedirect=false };
+            handler.SslOptions.ClientCertificates=new();
+            bool pinned=false;
+            handler.SslOptions.RemoteCertificateValidationCallback=(_,cert,_,errors)=>
+                pinned=cert!=null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors)==0 &&
+                cert.GetCertHashString(HashAlgorithmName.SHA256)==observation.ServerPin;
+            using var client=new HttpClient(handler) {Timeout=TimeSpan.FromSeconds(8)};
+            try
+            {
+                using var response=await client.GetAsync($"https://127.0.0.1:{observation.Port}/api/v1/collaboration/agents");
+                if (!pinned || response.StatusCode is not (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)) throw new InvalidDataException();
+            }
+            catch(HttpRequestException ex) when(pinned && ex.HttpRequestError is HttpRequestError.ConnectionError or
+                HttpRequestError.SecureConnectionError or HttpRequestError.ResponseEnded or HttpRequestError.Unknown) {}
+            stage=9;
+            using var prompt=JsonDocument.Parse(await Console.In.ReadToEndAsync());
+            var role=prompt.RootElement.GetProperty("role").GetString();
+            if(role is not ("fixture-complete" or "fixture-hold")) throw new InvalidDataException();
+            stage=10;
+            if (!QueryInformationJobObject(IntPtr.Zero,9,out Limits limits,(uint)Marshal.SizeOf<Limits>(),out _))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            using var child=role=="fixture-hold" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
+                {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
+            writer.Write(0); writer.Write(Environment.ProcessId);writer.Write(child?.Id??0);
+            writer.Write(limits.Basic.Flags);writer.Write(limits.Basic.ActiveProcesses);
+            writer.Write((long)limits.ProcessBytes);writer.Write((long)limits.JobBytes);writer.Write(scratchId.ToByteArray());writer.Flush();
+            if(child!=null) {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
+            if (family==NativeFamily.Claude)
+                Console.WriteLine("""{"type":"result","subtype":"success","is_error":false,"result":"synthetic seat response"}""");
+            else
+            {
+                Console.WriteLine("""{"type":"thread.started"}""");
+                Console.WriteLine("""{"type":"turn.started"}""");
+                Console.WriteLine("""{"type":"item.completed","item":{"type":"agent_message","text":"synthetic seat response"}}""");
+                Console.WriteLine("""{"type":"turn.completed"}""");
+            }
+            return 0;
+        }
+        catch {writer.Write(stage);writer.Flush();return 20+stage;}
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileId { public ulong Volume,Low,High; }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int type,out FileId id,uint size);
+
+    [StructLayout(LayoutKind.Sequential)] struct BasicLimits
+    {
+        public long ProcessTime, JobTime;
+        public uint Flags;
+        public nuint MinWorkingSet,MaxWorkingSet;
+        public uint ActiveProcesses;
+        public nuint Affinity;
+        public uint Priority,Scheduling;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Limits
+    {
+        public BasicLimits Basic;
+        public ulong Reads,Writes,Other,ReadBytes,WriteBytes,OtherBytes;
+        public nuint ProcessBytes,JobBytes,PeakProcessBytes,PeakJobBytes;
+    }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool QueryInformationJobObject(IntPtr job,int kind,out Limits limits,uint length,out uint returned);
+}

@@ -1,0 +1,46 @@
+name: Rooms integration
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  pilot:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Run frozen contract, component and integrated Rooms checks
+        shell: pwsh
+        run: |
+          dotnet --info
+          foreach ($project in Get-ChildItem tests -Directory -Filter 'Poe.*.Tests' | Sort-Object Name) {
+            dotnet run --project $project.FullName -c Release
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Run disposable Windows boundary checks
+        if: runner.os == 'Windows'
+        run: dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests --no-build -c Release -- --disposable-windows
+  windows-package:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify the installed single-file payload
+        shell: pwsh
+        run: |
+          dotnet publish src/PoeWin -c Release -r win-x64 -o out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload ./out

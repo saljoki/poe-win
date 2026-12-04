@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "data": {
+    "code": "staleVersion",
+    "detail": "Room version changed."
+  }
+}

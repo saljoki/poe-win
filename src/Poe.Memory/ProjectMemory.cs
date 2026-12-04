@@ -1,0 +1,261 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Data.Sqlite;
+using Poe.Contracts;
+
+namespace Poe.Memory;
+
+// Single trusted host owner serializes calls (including revocation) and provides a protected SQLite path.
+// Source excerpts and approval sessions are process-local. Only approved notes reach SQLite.
+public sealed class ProjectMemory : IDisposable
+{
+    // SQLite application ID "PME1". Independently version the database schema below.
+    const int ApplicationId=0x504d4531;
+    readonly SqliteConnection db;
+    readonly Func<DateOnly> utcDay;
+    sealed record Session(Guid Project,Guid Room,Guid Actor,Guid? Provider,Classification Clearance,Guid[] Allowed);
+    sealed record Source(Guid Project,Message Message,long Version,Classification Classification,bool Shareable);
+    readonly Dictionary<Guid,Session> sessions=[];
+    readonly Dictionary<Guid,Source> sources=[];
+    readonly Dictionary<Guid,(Guid Operator,Guid Note,string Digest,int Expiry)> approvals=[];
+    int Today => utcDay().DayNumber;
+    static UnauthorizedAccessException Denied() => new("Memory operation refused");
+
+    public ProjectMemory(string dataSource,Func<DateOnly>? utcDay=null)
+    {
+        this.utcDay=utcDay??(()=>DateOnly.FromDateTime(DateTime.UtcNow));
+        db=new(new SqliteConnectionStringBuilder { DataSource=dataSource,Pooling=false }.ToString());
+        db.Open();
+        try
+        {
+            using var tx=db.BeginTransaction();
+            using var cmd=db.CreateCommand();
+            cmd.Transaction=tx;
+            long Number(string sql)
+            {
+                cmd.CommandText=sql;
+                return Convert.ToInt64(cmd.ExecuteScalar());
+            }
+            var version=Number("PRAGMA user_version");
+            var owner=Number("PRAGMA application_id");
+            if (version==0 && owner==0 && Number("SELECT count(*) FROM sqlite_schema")==0)
+            {
+                cmd.CommandText=$"""
+                    CREATE TABLE heads(id TEXT PRIMARY KEY, project TEXT NOT NULL, room TEXT NOT NULL, revision INTEGER NOT NULL, fingerprint TEXT NOT NULL);
+                    CREATE TABLE notes(entry INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL, project TEXT, version INTEGER, kind INTEGER NOT NULL, body TEXT,
+                        source TEXT, origin TEXT, revision INTEGER, clearance INTEGER, audience TEXT, provider TEXT, shared INTEGER,
+                        valid INTEGER, retain INTEGER, artifactId TEXT, artifactHash TEXT, sourceAuthor TEXT, promotedBy TEXT, promotion INTEGER, sourceProvenance TEXT);
+                    CREATE VIRTUAL TABLE words USING fts5(body);
+                    CREATE TRIGGER add_words AFTER INSERT ON notes BEGIN INSERT INTO words(rowid,body) VALUES(new.entry,new.body); END;
+                    CREATE TRIGGER remove_words AFTER DELETE ON notes BEGIN DELETE FROM words WHERE rowid=old.entry; END;
+                    CREATE TRIGGER change_words AFTER UPDATE OF body ON notes BEGIN UPDATE words SET body=new.body WHERE rowid=new.entry; END;
+                    CREATE TABLE retired(id TEXT PRIMARY KEY);
+                    PRAGMA application_id={ApplicationId};
+                    PRAGMA user_version=2;
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+            else if (version==1 && owner==ApplicationId)
+            {
+                // V1 kept only a sender UUID. The origin of an existing excerpt cannot be inferred.
+                cmd.CommandText="ALTER TABLE notes ADD COLUMN sourceProvenance TEXT; PRAGMA user_version=2;";
+                cmd.ExecuteNonQuery();
+            }
+            else if (version!=2 || owner!=ApplicationId) throw new InvalidOperationException("Unsupported project memory schema");
+            tx.Commit();
+        }
+        catch { db.Dispose(); throw; }
+    }
+
+    SqliteCommand Command(string sql,params (string,object?)[] args)
+    {
+        var cmd=db.CreateCommand(); cmd.CommandText=sql;
+        foreach (var (name,value) in args) cmd.Parameters.AddWithValue(name,value??DBNull.Value);
+        return cmd;
+    }
+    Guid Register(Room room,Guid actor,Guid? provider,Classification clearance)
+    {
+        room.Validate();
+        if (room.ProjectId is not {} project || actor==Guid.Empty || !Enum.IsDefined(clearance)) throw Denied();
+        var handle=Guid.NewGuid();
+        if (provider!=null && clearance>room.Classification) clearance=room.Classification;
+        sessions.Add(handle,new(project,room.RoomId,actor,provider,clearance,[..room.AllowedProviderIds]));
+        return handle;
+    }
+    public Guid RegisterOperator(Room room,Caller authenticatedOperator,Classification clearance) =>
+        Register(room,authenticatedOperator.ActorId,null,clearance);
+
+    public Guid RegisterAgent(Room room,AgentRegistration registration,Classification clearance)
+    {
+        room.Validate(); registration.Validate();
+        if (!registration.Enabled || registration.PolicyStatus!=Entitlement.Permitted ||
+            !room.Participants.Any(p=>p.AgentId==registration.AgentId) || !room.AllowedProviderIds.Contains(registration.ProviderId))
+            throw Denied();
+        return Register(room,registration.AgentId,registration.ProviderId,clearance);
+    }
+    public void Revoke(Guid handle) => sessions.Remove(handle);
+    Session Resolve(Guid handle) => sessions.TryGetValue(handle,out var actor)?actor:throw Denied();
+
+    // C02/C05 supply an immutable transcript row and trusted revision/policy. An ineligible
+    // revision still invalidates old evidence, without retaining its text or private reasoning.
+    public void Observe(Room room,Message message,long revision,SourceChannel channel,bool allowProjectSharing=false)
+    {
+        room.Validate(); message.Validate();
+        if (room.ProjectId is not {} project || message.RoomId!=room.RoomId || !Enum.IsDefined(channel) ||
+            (message.SenderKind==SenderKind.Agent && !room.Participants.Any(p=>p.AgentId==message.SenderId)) ||
+            message.RecipientIds.Any(id=>!room.Participants.Any(p=>p.AgentId==id)) ||
+            revision is <1 or >Wire.MaxExactInteger) throw Denied();
+        bool eligible=channel==SourceChannel.Visible && message.Visibility!=Visibility.Operator && !CredentialLike(message.Content);
+        // An identical observation may hydrate the process-local cache after a restart.
+        // A changed transcript or policy needs a new trusted revision, even at the same message ID.
+        string fingerprint=eligible ? string.Join("/",Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(message))),
+            (int)room.Classification,allowProjectSharing) : "withheld";
+        using var cmd=Command("""
+            INSERT INTO heads VALUES ($id,$p,$room,$v,$fingerprint) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,fingerprint=excluded.fingerprint
+            WHERE heads.project=excluded.project AND heads.room=excluded.room AND
+                (heads.revision<excluded.revision OR (heads.revision=excluded.revision AND heads.fingerprint=excluded.fingerprint))
+            """,("$id",message.MessageId.ToString()),("$p",project.ToString()),("$room",room.RoomId.ToString()),("$v",revision),("$fingerprint",fingerprint));
+        if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Invalid source revision");
+        if (!eligible) sources.Remove(message.MessageId);
+        else sources[message.MessageId]=new(project,message,revision,room.Classification,allowProjectSharing);
+    }
+
+    public Guid Approve(Guid handle,Candidate proposal)
+    {
+        ValidatePromotion(Resolve(handle),proposal);
+        var token=Guid.NewGuid();
+        approvals.Add(token,(handle,proposal.Note,Digest(proposal),Today+1));
+        return token;
+    }
+    Source ValidatePromotion(Session actor,Candidate p)
+    {
+        p.Validate();
+        if (actor.Provider!=null || !sources.TryGetValue(p.Source,out var s) || s.Project!=actor.Project ||
+            s.Message.RoomId!=actor.Room || s.Version!=p.SourceVersion || s.Classification>actor.Clearance ||
+            (p.ProjectWide && (!s.Shareable || s.Message.Visibility!=Visibility.Room)) || !actor.Allowed.Contains(p.Provider) ||
+            p.ValidUntil.DayNumber<=Today || !s.Message.Content.Contains(p.Excerpt,StringComparison.Ordinal) ||
+            CredentialLike(p.Excerpt) || (p.Artifact!=null && !s.Message.Artifacts.Contains(p.Artifact))) throw Denied();
+        return s;
+    }
+    static string Digest(Candidate p) => Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(p)));
+    static bool CredentialLike(string text) => Regex.IsMatch(text,
+        @"\b(?:(?:gh[pousr]_|github_pat_|sk-|xai-)[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35})|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|\b(?:access_token|refresh_token|id_token)[""]?\s*[:=]",
+        RegexOptions.CultureInvariant|RegexOptions.IgnoreCase|RegexOptions.NonBacktracking);
+
+    // Keep only host-defined origins. Message content and arbitrary provenance strings are never labels.
+    static string? Origin(Message m) => (m.SenderKind,m.Provenance) switch
+    {
+        (SenderKind.Agent,"engine.quoted-dissent") => "engine.quoted-dissent",
+        (SenderKind.Agent,"provider") => "provider",
+        (SenderKind.Operator,"operator") => "operator",
+        (SenderKind.System,"system") => "system",
+        _ => null
+    };
+
+    public void Promote(Guid handle,Guid token,Candidate p)
+    {
+        if (!approvals.TryGetValue(token,out var grant) || grant.Operator!=handle || grant.Digest!=Digest(p) ||
+            grant.Expiry<=Today) throw Denied();
+        var actor=Resolve(handle);
+        var s=ValidatePromotion(actor,p);
+        var m=s.Message;
+        var audience=m.Visibility==Visibility.Recipients ? m.RecipientIds.AsEnumerable() : null;
+        if (audience!=null && m.SenderKind==SenderKind.Agent) audience=audience.Append(m.SenderId);
+        using var cmd=Command("""
+            INSERT INTO notes(id,project,version,kind,body,source,origin,revision,clearance,audience,provider,shared,
+                valid,retain,artifactId,artifactHash,sourceAuthor,promotedBy,promotion,sourceProvenance)
+            SELECT $id,$project,1,$kind,$body,$source,$room,$rev,$level,$audience,$provider,$shared,$valid,$retain,$artifact,$hash,
+                $author,$actor,(SELECT coalesce(max(promotion),0)+1 FROM notes),$provenance
+            WHERE NOT EXISTS (SELECT 1 FROM retired WHERE id=$id)
+              AND ($expected=0 OR EXISTS (SELECT 1 FROM notes WHERE id=$id AND project=$project AND version=$expected))
+            ON CONFLICT(id) DO UPDATE SET version=notes.version+1,kind=excluded.kind,body=excluded.body,
+                source=excluded.source,revision=excluded.revision,clearance=excluded.clearance,audience=excluded.audience,
+                provider=excluded.provider,shared=excluded.shared,valid=excluded.valid,retain=excluded.retain,
+                artifactId=excluded.artifactId,artifactHash=excluded.artifactHash,sourceAuthor=excluded.sourceAuthor,
+                promotedBy=excluded.promotedBy,promotion=excluded.promotion,sourceProvenance=excluded.sourceProvenance
+            WHERE notes.version=$expected AND notes.project=excluded.project AND notes.origin=excluded.origin
+              AND notes.retain>$today AND notes.clearance<=$operatorClearance
+              AND (notes.kind!=$decision OR (excluded.kind=$decision AND notes.sourceAuthor=excluded.sourceAuthor))
+            """,("$id",p.Note.ToString()),("$project",s.Project.ToString()),("$kind",(int)p.Kind),("$body",p.Excerpt),
+            ("$source",m.MessageId.ToString()),("$room",m.RoomId.ToString()),("$rev",s.Version),("$level",(int)s.Classification),
+            ("$audience",audience==null?null:JsonSerializer.Serialize(audience.Distinct())),("$provider",p.Provider.ToString()),
+            ("$shared",p.ProjectWide),("$valid",p.ValidUntil.DayNumber),("$retain",p.RetainUntil.DayNumber),
+            ("$artifact",p.Artifact?.ArtifactId.ToString()),("$hash",p.Artifact?.Sha256),("$author",m.SenderId.ToString()),
+            ("$provenance",Origin(m)),("$actor",actor.Actor.ToString()),("$expected",p.ExpectedVersion),("$today",Today),("$decision",(int)NoteKind.Decision),
+            ("$operatorClearance",(int)actor.Clearance));
+        if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
+        approvals.Remove(token);
+    }
+
+    public byte[] Context(Guid handle,string keywords,int budget)
+    {
+        var s=Resolve(handle);
+        if (s.Provider==null) throw Denied();
+        if (budget<1 || budget>RoomLimits.Pilot.ContextBytes || keywords.Length is <1 or >128) throw new ArgumentOutOfRangeException();
+        var words=Regex.Matches(keywords,@"[\p{L}\p{N}]+").Select(m=>"\""+m.Value+"\"").ToArray();
+        if (words.Length is <1 or >12) throw new ArgumentException("Invalid search");
+        using var cmd=Command("""
+            SELECT n.id,n.version,n.kind,n.body,n.source,n.origin,n.revision,n.sourceAuthor,n.promotedBy,n.artifactId,n.artifactHash,n.sourceProvenance
+            FROM words JOIN notes n ON n.entry=words.rowid JOIN heads h ON h.id=n.source AND h.revision=n.revision
+            WHERE words MATCH $query AND n.project=$project AND n.provider=$provider AND n.clearance<=$level
+              AND (n.shared OR n.origin=$room) AND (n.audience IS NULL OR EXISTS (SELECT 1 FROM json_each(n.audience) WHERE value=$agent))
+              AND n.valid>$now AND n.retain>$now ORDER BY n.promotion DESC LIMIT 33
+            """,("$query",string.Join(" AND ",words)),("$project",s.Project.ToString()),("$provider",s.Provider.ToString()),
+            ("$level",(int)s.Clearance),("$room",s.Room.ToString()),("$agent",s.Actor.ToString()),("$now",Today));
+        using var rows=cmd.ExecuteReader();
+        var items=new List<Snippet>();
+        byte[] Encode(bool truncated) => Wire.Encode(new Packet([..items],truncated));
+        if (Encode(false).Length>budget) throw new ArgumentOutOfRangeException(nameof(budget));
+        while (rows.Read())
+        {
+            if (items.Count==32) return Encode(true);
+            items.Add(new(rows.GetGuid(0),rows.GetInt64(1),(NoteKind)rows.GetInt32(2),rows.GetString(3),rows.GetGuid(4),
+                rows.GetGuid(5),rows.GetInt64(6),rows.GetGuid(7),rows.GetGuid(8),
+                rows.IsDBNull(9)?null:new(rows.GetGuid(9),rows.GetString(10)),
+                SourceProvenance:rows.IsDBNull(11)?null:rows.GetString(11)));
+            if (Encode(false).Length>budget) { items.RemoveAt(items.Count-1); return Encode(true); }
+        }
+        return Encode(false);
+    }
+
+    public string[] Export(Guid handle)
+    {
+        var s=Resolve(handle);
+        if (s.Provider!=null) throw Denied();
+        using var cmd=Command("""
+            SELECT json_object('id',id,'version',version,'kind',CASE kind WHEN 0 THEN 'note' WHEN 1 THEN 'evidence'
+                WHEN 2 THEN 'decision' WHEN 3 THEN 'artifact' END,'text',body,'source',source,'sourceRoom',origin,
+                'sourceVersion',revision,'provider',provider,'classification',clearance,'audience',json(audience),'projectWide',shared,
+                'validUntilUtcDay',valid,'retainUntilUtcDay',retain,'artifactId',artifactId,'artifactHash',artifactHash,'project',project,
+                'sourceAuthor',sourceAuthor,'sourceProvenance',sourceProvenance,'promotedBy',promotedBy,
+                'stale',valid<=$now OR revision<>(SELECT h.revision FROM heads h WHERE h.id=notes.source))
+            FROM notes WHERE project=$p AND retain>$now AND clearance<=$level ORDER BY id
+            """,("$p",s.Project.ToString()),("$now",Today),("$level",(int)s.Clearance));
+        using var rows=cmd.ExecuteReader(); var result=new List<string>();
+        while (rows.Read()) result.Add(rows.GetString(0));
+        return result.ToArray();
+    }
+
+    public void Delete(Guid handle,Guid id,long expectedVersion)
+    {
+        var s=Resolve(handle);
+        if (s.Provider!=null) throw Denied();
+        using var tx=db.BeginTransaction();
+        using var cmd=Command("DELETE FROM notes WHERE id=$id AND project=$p AND version=$v AND clearance<=$level",
+            ("$id",id.ToString()),("$p",s.Project.ToString()),("$v",expectedVersion),("$level",(int)s.Clearance));
+        cmd.Transaction=tx;
+        if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
+        using var tombstone=Command("INSERT INTO retired VALUES ($id)",("$id",id.ToString())); tombstone.Transaction=tx;
+        tombstone.ExecuteNonQuery(); tx.Commit();
+        foreach (var key in approvals.Where(g=>g.Value.Note==id).Select(g=>g.Key).ToArray()) approvals.Remove(key);
+    }
+    public void Expire()
+    {
+        using var tx=db.BeginTransaction();
+        using var cmd=Command("INSERT INTO retired SELECT id FROM notes WHERE retain<=$now; DELETE FROM notes WHERE retain<=$now",("$now",Today));
+        cmd.Transaction=tx; cmd.ExecuteNonQuery(); tx.Commit();
+        foreach (var key in approvals.Where(g=>g.Value.Expiry<=Today).Select(g=>g.Key).ToArray()) approvals.Remove(key);
+    }
+    public void Dispose() => db.Dispose();
+}
