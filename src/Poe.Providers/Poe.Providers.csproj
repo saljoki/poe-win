@@ -9,5 +9,7 @@
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />
     <InternalsVisibleTo Include="Poe.Providers.Tests" />
+    <!-- The drill capture checks build census and reader output (Revision 3, decision 25). -->
+    <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration.Tests" />
   </ItemGroup>
 </Project>

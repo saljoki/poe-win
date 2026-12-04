@@ -42,6 +42,7 @@ internal static class Program
                 var result=await adapter.InvokeAsync(request,caller.Token);
                 Check(launcher.Calls==1 && result.Status==expected && result.Answer==(expected==TurnStatus.Success ? Answer : null),
                     family+" "+scenario+" => "+expected);
+                if (scenario=="tool") Check(result.DiagnosticCode==NativeTranscript.ToolCall,family+" tool call in the client's transcript => "+NativeTranscript.ToolCall);
                 if (expected==TurnStatus.Success) Check(scenario switch {
                     "unknown-usage" => result.Usage is null,
                     "partial-usage" => result.Usage==new TokenUsage(null,3),
@@ -62,6 +63,7 @@ internal static class Program
         }
         PromptChecks.Run(Request(Registration(NativeFamily.Codex)), Check);
         ProtocolCases.Run(Check);
+        await TranscriptChecks.Run(Check);
         Console.WriteLine($"{checks} provider checks passed");
         return 0;
     }
@@ -113,7 +115,7 @@ internal static class Program
         var r=Registration(family);
         var turn=Request(r);
         IReadOnlyList<string> expectedArgs=family==NativeFamily.Claude
-            ? ["-p","--restricted","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"]
+            ? ["-p","--restricted","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","stream-json","--verbose"]
             : ["exec","--strict-config","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules","--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","--disable","view_image",
                 "--disable","goals","--disable","image_generation","--disable","hooks","--disable","sleep_tool","--disable","plugins","--disable","code_mode_host",
                 "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","cloud.skills.enabled=false","-c","agents.enabled=false","-"];

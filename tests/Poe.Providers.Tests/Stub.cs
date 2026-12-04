@@ -17,7 +17,7 @@ internal static class Stub
         if (flags.Any(x=>x.Contains(Program.Canary,StringComparison.Ordinal) || x.Contains(Program.Prompt,StringComparison.Ordinal))) return 2;
         if (provider=="claude")
         {
-            if (flags.FirstOrDefault()!="-p" || !flags.Contains("--restricted") || Option("--tools")!="" || Option("--output-format")!="json"
+            if (flags.FirstOrDefault()!="-p" || !flags.Contains("--restricted") || Option("--tools")!="" || Option("--output-format")!="stream-json" || !flags.Contains("--verbose")
                 || Option("--setting-sources")!="" || !flags.Contains("--strict-mcp-config")
                 || Option("--settings")!="{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}" || Option("--mcp-config")!="{\"mcpServers\":{}}"
                 || !flags.Contains("--disable-slash-commands") || !flags.Contains("--no-session-persistence")) return 2;
@@ -52,9 +52,12 @@ internal static class Stub
         var usage=scenario=="unknown-usage" ? null : new { input_tokens=scenario=="partial-usage" ? (long?)null : 4, output_tokens=3,cache_creation_input_tokens=2,cache_read_input_tokens=5,cached_input_tokens=2 };
         if (provider=="claude")
         {
-            var envelope=new { type=scenario=="tool" ? "tool_use" : "result",subtype="success",is_error=false,
-                result=Program.Answer,usage };
-            if (scenario!="truncated") Console.WriteLine(JsonSerializer.Serialize(envelope));
+            // Revision 3, decision 23: the streamed print-mode transcript of the pinned version.
+            Console.WriteLine("""{"type":"system","subtype":"init","claude_code_version":"2.1.335","tools":[],"mcp_servers":[],"apiKeySource":"none","session_id":"synthetic-session-do-not-retain"}""");
+            Console.WriteLine(JsonSerializer.Serialize(new { type="assistant",parent_tool_use_id=(string?)null,message=new { content=scenario=="tool"
+                ? new object[]{new {type="tool_use",id="synthetic",name="Bash",input=new {command="echo"}}} : new object[]{new {type="text",text=Program.Answer}} } }));
+            if (scenario!="truncated") Console.WriteLine(JsonSerializer.Serialize(new { type="result",subtype="success",is_error=false,
+                result=Program.Answer,usage }));
         }
         else
         {
