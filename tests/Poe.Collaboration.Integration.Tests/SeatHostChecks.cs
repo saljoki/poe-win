@@ -1,0 +1,204 @@
+using System.Security.Cryptography.X509Certificates;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Poe.Collaboration.Engine;
+using Poe.Contracts;
+using Poe.Providers;
+using Poe.Runtime.Windows.Collaboration;
+
+// Revision 2, PR 3b-1: the host's Seats configuration, its startup refusals and PilotPolicy.
+internal static class SeatHostChecks
+{
+    const string HostSid = "S-1-5-21-1111-2222-3333-1050", ClaudeSid = "S-1-5-21-1111-2222-3333-1061", CodexSid = "S-1-5-21-1111-2222-3333-1062";
+    const string Install = @"C:\Program Files\PoeWin";
+    static readonly string Image = Install + @"\" + new string('c', 64) + @"\PoeWin.exe";
+    static readonly DateTimeOffset Consent = DateTimeOffset.UtcNow.AddMinutes(-10);
+
+    static void Check(bool value, string name)
+    {
+        if (!value) throw new InvalidOperationException("FAIL " + name);
+        Console.WriteLine("PASS " + name);
+    }
+
+    static void Refuses(Action action, string name, string? message = null)
+    {
+        try { action(); }
+        catch (InvalidDataException e) when (message is null || e.Message.Contains(message, StringComparison.Ordinal)) { Check(true, name); return; }
+        throw new InvalidOperationException("FAIL accepted: " + name);
+    }
+
+    static RoomsPilot.SeatOptions Entry(string family) => new(family, Guid.NewGuid(), Guid.NewGuid(), family + "-stand-in",
+        family == "claude" ? ClaudeSid : CodexSid, @"C:\Program Files\Stand-in\" + family + ".exe", new string(family == "claude" ? 'a' : 'b', 64),
+        null, Consent, family == "codex" ? [SeatRisks.CodexApplyPatchReads] : null);
+
+    static SeatEnrollment Record(RoomsPilot.SeatOptions entry) => new(entry.Family, entry.AgentId, entry.ProviderId, entry.ModelId,
+        entry.AccountSid, HostSid, entry.Executable, entry.ExecutableSha256, null, entry.ScriptSha256, Image, Consent.AddMinutes(-1));
+
+    static RoomsPilot.Options Config(params RoomsPilot.SeatOptions[] seats) =>
+        new(true, 8741, new string('1', 64), new string('2', 64), seats);
+
+    static IReadOnlyList<SeatActivation> Plan(RoomsPilot.Options options, Func<RoomsPilot.SeatOptions, SeatEnrollment>? record = null,
+        string? image = null, string host = HostSid) =>
+        RoomsPilot.PlanSeats(options, host, image ?? Image, Install,
+            directory => (record ?? Record)(options.Seats!.Single(s => directory == Install + @"\rooms-seat-" + s.Family)), TimeProvider.System);
+
+    internal static async Task Run(X509Certificate2 server, X509Certificate2 peer)
+    {
+        Configuration();
+        Refusals();
+        await Composition(server, peer);
+        await Policy();
+    }
+
+    static void Configuration()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "poe-rooms-seats-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "pilot.json");
+            var claude = Entry("claude");
+            string json = JsonSerializer.Serialize(Config(claude));
+            File.WriteAllText(path, json + new string(' ', RoomsPilot.MaxConfigurationBytes - Encoding.UTF8.GetByteCount(json)));
+            var read = RoomsPilot.ReadOptions(new FileInfo(path));
+            Check(new FileInfo(path).Length == 8192 && read.Seats is [{ } seat] && seat.AgentId == claude.AgentId &&
+                seat.OperatorConsentUtc == claude.OperatorConsentUtc && seat.AcceptedRisks is null,
+                "pilot.json of exactly 8192 bytes with a seat is read");
+            File.AppendAllText(path, " ");
+            Refuses(() => RoomsPilot.ReadOptions(new FileInfo(path)), "pilot.json over 8192 bytes is refused", "8192");
+            foreach (var (name, text) in new[] {
+                ("an unknown seat member", json.Replace("\"AccountSid\"", "\"Password\":\"x\",\"AccountSid\"")),
+                ("an unknown top-level member", json.Replace("\"Seats\"", "\"Extra\":1,\"Seats\"")) })
+            {
+                File.WriteAllText(path, text);
+                try { RoomsPilot.ReadOptions(new FileInfo(path)); throw new InvalidOperationException("FAIL accepted " + name); }
+                catch (JsonException) { Check(true, "pilot.json refuses " + name); }
+            }
+            foreach (var (name, text) in new[] { ("absent", "{\"Enabled\":true,\"Port\":8741,\"ServerCertificate\":\"" + new string('1', 64) +
+                "\",\"OperatorCertificate\":\"" + new string('2', 64) + "\"}"), ("empty", JsonSerializer.Serialize(Config())) })
+            {
+                File.WriteAllText(path, text);
+                var options = RoomsPilot.ReadOptions(new FileInfo(path));
+                Check(RoomsPilot.PlanSeats(options, HostSid, null, Install, _ => throw new InvalidOperationException("record read"), TimeProvider.System).Count == 0,
+                    "Seats " + name + " plans no seat and reads no enrolment record");
+            }
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    static void Refusals()
+    {
+        var claude = Entry("claude");
+        var codex = Entry("codex");
+        Check(Plan(Config(claude)).Single().Seat.Family == NativeFamily.Claude, "one Claude seat is planned");
+        Check(Plan(Config(codex)).Single().AcceptedRisks.SequenceEqual([SeatRisks.CodexApplyPatchReads]), "one Codex seat with its accepted risk is planned");
+        var both = Plan(Config(claude, codex));
+        Check(both.Count == 2 && both[0].Settings.TaskName == "PoeRooms-Seat-Claude" && both[1].Settings.TaskName == "PoeRooms-Seat-Codex" &&
+            both[0].Settings.TicketDirectory == Install + @"\rooms-seat-claude" && both.All(a => a.Settings.BrokerImage == Image && a.Settings.HostSid == HostSid),
+            "two seats are planned with their own task, ticket directory, the installed image and the host account");
+        var synthetic = RoomsPilot.SyntheticIds;
+        foreach (var (name, options, message) in new (string, RoomsPilot.Options, string?)[] {
+            ("more than two seats", Config(claude, codex, Entry("claude")), "at most two"),
+            ("two Claude seats", Config(claude, Entry("claude")), "one seat per family"),
+            ("two Codex seats", Config(codex, Entry("codex")), "one seat per family"),
+            ("an unknown family", Config(claude with { Family = "gemini" }), "claude or codex"),
+            ("a family in other case", Config(claude with { Family = "Claude" }), "claude or codex"),
+            ("a null seat", Config([null!]), null),
+            ("a seat without OperatorConsentUtc", Config(claude with { OperatorConsentUtc = null }), "OperatorConsentUtc"),
+            ("a seat with default OperatorConsentUtc", Config(claude with { OperatorConsentUtc = default(DateTimeOffset) }), "OperatorConsentUtc"),
+            ("a seat with future OperatorConsentUtc", Config(claude with { OperatorConsentUtc = DateTimeOffset.UtcNow.AddMinutes(5) }), "future"),
+            ("a seat on the host's own account", Config(claude with { AccountSid = HostSid }), "host's own account"),
+            ("a seat on the host's account in other case", Config(claude with { AccountSid = HostSid.ToLowerInvariant() }), "host's own account"),
+            ("equal agent and provider", Config(claude with { ProviderId = claude.AgentId }), "identifiers"),
+            ("a synthetic agent identifier", Config(claude with { AgentId = synthetic[0].Agent }), "identifiers"),
+            ("a synthetic provider identifier", Config(claude with { ProviderId = synthetic[1].Provider }), "identifiers"),
+            ("a provider shared between seats", Config(claude, codex with { ProviderId = claude.ProviderId }), "identifiers"),
+            ("an agent shared with the other seat's provider", Config(claude, codex with { AgentId = claude.ProviderId }), "identifiers"),
+            ("a Codex seat without accepted risks", Config(codex with { AcceptedRisks = null }), SeatRisks.CodexApplyPatchReads),
+            ("a Codex seat with an unknown risk", Config(codex with { AcceptedRisks = [SeatRisks.CodexApplyPatchReads, "codex.unknown"] }), "codex.unknown"),
+            ("a Claude seat with a Codex risk", Config(claude with { AcceptedRisks = [SeatRisks.CodexApplyPatchReads] }), SeatRisks.CodexApplyPatchReads),
+            ("an invalid seat record", Config(claude with { Executable = @"C:\tools\claude.cmd" }), "Invalid Rooms seat record"),
+            ("an invalid seat SID", Config(claude with { AccountSid = "S-1-5-18" }), "Invalid Rooms seat record") })
+            Refuses(() => Plan(options), "startup refuses " + name, message);
+        foreach (var (name, change) in new (string, Func<SeatEnrollment, SeatEnrollment>)[] {
+            ("agent", r => r with { AgentId = Guid.NewGuid() }), ("provider", r => r with { ProviderId = Guid.NewGuid() }),
+            ("model", r => r with { ModelId = "other" }), ("account", r => r with { AccountSid = CodexSid }),
+            ("executable", r => r with { Executable = @"C:\Other\claude.exe" }), ("executable hash", r => r with { ExecutableSha256 = new string('f', 64) }),
+            ("script hash", r => r with { ScriptSha256 = new string('e', 64) }), ("host account", r => r with { HostSid = CodexSid }),
+            ("broker image", r => r with { Image = Install + @"\" + new string('d', 64) + @"\PoeWin.exe" }), ("family", r => r with { Family = "codex" }) })
+            Refuses(() => Plan(Config(claude), e => change(Record(e))), "startup refuses an enrolment record with another " + name, "enrolment record");
+        Refuses(() => Plan(Config(claude), image: @"C:\Temp\PoeWin.exe", record: e => Record(e) with { Image = @"C:\Temp\PoeWin.exe" }),
+            "startup refuses a host that is not the installed, versioned PoeWin.exe", "installed, versioned");
+    }
+
+    static async Task Composition(X509Certificate2 server, X509Certificate2 peer)
+    {
+        var claude = Entry("claude");
+        var codex = Entry("codex");
+        foreach (var (label, seats, expected) in new[] {
+            ("no seat", Array.Empty<RoomsPilot.SeatOptions>(), new[] { "fixture.synthetic", "fixture.synthetic" }),
+            ("one Claude seat", new[] { claude }, new[] { "native.claude", "fixture.synthetic" }),
+            ("one Codex seat", new[] { codex }, new[] { "native.codex", "fixture.synthetic" }),
+            ("two seats", new[] { claude, codex }, new[] { "native.claude", "native.codex" }) })
+        {
+            string data = Integration.PrivateDirectory();
+            try
+            {
+                var options = new RoomsPilot.Options(true, 8741, server.GetCertHashString(HashAlgorithmName.SHA256), peer.GetCertHashString(HashAlgorithmName.SHA256), seats);
+                var activations = Plan(options);
+                await using var host = await RoomsPilot.BuildAsync(options, server, data, activations);
+                var actor = host.Services.GetRequiredService<Caller>();
+                var agents = (await host.Services.GetRequiredService<RoomService>().ListAgentsAsync(actor, null, 10, default)).Items;
+                var ids = seats.Select(s => s.AgentId).Concat(RoomsPilot.SyntheticIds.Take(2 - seats.Length).Select(i => i.Agent)).ToHashSet();
+                Check(agents.Length == 2 && agents.All(a => a.Enabled && ids.Contains(a.AgentId)) &&
+                    agents.Select(a => a.ExecutionProfile).Order().SequenceEqual(expected.Order()) &&
+                    (seats.Length != 1 || agents.Any(a => a.AgentId == RoomsPilot.SyntheticIds[0].Agent)),
+                    "host with " + label + " registers " + string.Join(" and ", expected));
+                if (seats.Length > 0)
+                {
+                    try { await using var _ = await RoomsPilot.BuildAsync(options, server, data); throw new InvalidOperationException("FAIL composed unactivated seats"); }
+                    catch (InvalidDataException) { Check(true, "host with " + label + " refuses to compose without activations"); }
+                }
+            }
+            finally { Directory.Delete(data, true); }
+        }
+    }
+
+    static async Task Policy()
+    {
+        var actor = new Caller(Guid.NewGuid());
+        var claude = Plan(Config(Entry("claude"))).Single().Seat;
+        var synthetic = RoomsPilot.SyntheticIds;
+        var policy = new RoomsPilot.PilotPolicy(actor, [(claude.AgentId, claude.ProviderId, "native.claude")], synthetic.Take(1));
+        var room = new Room(Guid.NewGuid(), null, "Policy", RoomMode.Roundtable, RoomState.Running, 1, DateTimeOffset.UtcNow,
+            [new(claude.AgentId, "Author"), new(synthetic[0].Agent, "Reviewer")], RoomLimits.Pilot, Classification.NonSensitive,
+            RoomsPilot.PolicyVersion, Visibility.Room, [claude.ProviderId, synthetic[0].Provider, synthetic[1].Provider]);
+        var agent = new AgentRegistration(claude.AgentId, claude.ProviderId, claude.ModelId, [Capability.StructuredResponse], "native.claude", true, Entitlement.Permitted);
+        var syntheticAgent = new AgentRegistration(synthetic[0].Agent, synthetic[0].Provider, "synthetic-v1", [Capability.StructuredResponse], "fixture.synthetic", true, Entitlement.Permitted);
+        TurnRequest Turn(AgentRegistration a) => new(room.RoomId, Guid.NewGuid(), a.AgentId, 1, TurnPurpose.InitialAssessment, RoomMode.Roundtable,
+            "Author", new([], false, null), DateTimeOffset.UtcNow.AddMinutes(1), [Capability.StructuredResponse]);
+        async Task Decision(PolicyDecision expected, string label, Room? r = null, AgentRegistration? a = null, TurnRequest? t = null) =>
+            Check(await policy.AuthorizeTurnAsync(actor, r ?? room, a ?? agent, t ?? Turn(a ?? agent), default) == expected, "seat policy " + label);
+        await Decision(PolicyDecision.Permitted, "permits native.claude for the enrolled seat's own agent and provider");
+        await Decision(PolicyDecision.Permitted, "keeps permitting the synthetic participant in use", a: syntheticAgent);
+        await Decision(PolicyDecision.Denied, "refuses the seat with the fixture.synthetic profile", a: agent with { ExecutionProfile = "fixture.synthetic" });
+        await Decision(PolicyDecision.Denied, "refuses the seat with the other family's profile", a: agent with { ExecutionProfile = "native.codex" });
+        await Decision(PolicyDecision.Denied, "refuses the seat with its fixture profile", a: agent with { ExecutionProfile = "fixture.claude" });
+        await Decision(PolicyDecision.Denied, "refuses the seat's agent with another provider", a: agent with { ProviderId = synthetic[1].Provider });
+        await Decision(PolicyDecision.Denied, "refuses another agent with the seat's provider", a: agent with { AgentId = synthetic[1].Agent });
+        await Decision(PolicyDecision.Denied, "refuses a synthetic identifier with a native profile", a: syntheticAgent with { ExecutionProfile = "native.claude" });
+        await Decision(PolicyDecision.Denied, "refuses the synthetic participant not in use",
+            a: syntheticAgent with { AgentId = synthetic[1].Agent, ProviderId = synthetic[1].Provider });
+        await Decision(PolicyDecision.Denied, "refuses a private room", r: room with { Classification = Classification.Private });
+        await Decision(PolicyDecision.Denied, "refuses a restricted room", r: room with { Classification = Classification.Restricted });
+        await Decision(PolicyDecision.Denied, "refuses Debate mode", r: room with { Mode = RoomMode.Debate });
+        await Decision(PolicyDecision.Denied, "refuses a turn asking for read-only tools",
+            t: Turn(agent) with { AllowedCapabilities = [Capability.StructuredResponse, Capability.ReadOnlyTools] });
+        await Decision(PolicyDecision.Denied, "refuses a seat registration advertising read-only tools",
+            a: agent with { Capabilities = [Capability.StructuredResponse, Capability.ReadOnlyTools] });
+        await Decision(PolicyDecision.Denied, "refuses a disabled seat registration", a: agent with { Enabled = false });
+        await Decision(PolicyDecision.Denied, "refuses a seat whose provider the room does not allow", r: room with { AllowedProviderIds = [synthetic[0].Provider] });
+    }
+}

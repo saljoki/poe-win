@@ -25,7 +25,7 @@ internal static class Integration
         Console.WriteLine("PASS " + name);
     }
 
-    static string PrivateDirectory()
+    internal static string PrivateDirectory()
     {
         var dir = new DirectoryInfo(Path.Combine(Path.GetTempPath(), "poe-rooms-integration-" + Guid.NewGuid().ToString("N")));
         if (OperatingSystem.IsWindows())
@@ -316,6 +316,7 @@ internal static class Integration
         await CheckStoreRecovery(server,peer);
         await CheckHostShutdown(server,peer,false);
         await CheckHostShutdown(server,peer,true);
+        await SeatHostChecks.Run(server,peer);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();

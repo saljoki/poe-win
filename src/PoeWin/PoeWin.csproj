@@ -20,6 +20,7 @@
     <ProjectReference Include="../Poe.Collaboration.Store/Poe.Collaboration.Store.csproj" />
     <ProjectReference Include="../Poe.Collaboration.Web/Poe.Collaboration.Web.csproj" />
     <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
+    <ProjectReference Include="../Poe.Runtime.Windows.Collaboration/Poe.Runtime.Windows.Collaboration.csproj" />
     <PackageReference Include="SQLitePCLRaw.provider.winsqlite3" Version="2.1.11" />
   </ItemGroup>
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
