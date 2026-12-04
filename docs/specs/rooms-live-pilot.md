@@ -159,6 +159,17 @@ Paths: `src/PoeWin/Program.cs` (the Rooms part and the new `rooms-seat` entry), 
 - **Portable tests** for everything that can run on Linux: configuration refusals, the policy conditions, the accepted-risk rule, the two new attestation sources through the injectable probe, the seat-busy rule through an injectable process list, the access-rule decision for `%ProgramData%\OpenAI` as a pure function over owner and rules, and that no public API reaches the launch path without the three things in decision 14.
 - For each guard, record the single-line change that was tried and the check that failed, as in Revision 1.
 
+##### Build notes (3b-1)
+
+Recorded after review of #73. Decisions 14 to 21 are unchanged.
+
+- The worker validates its seat with the enrolment time in place of `OperatorConsentUtc`, because only the host reads `pilot.json`. The host refuses a consent time that is not a UTC instant ending in `Z`.
+- Worker and host both refuse an enrolment record that anyone other than Administrators, SYSTEM or TrustedInstaller may write.
+- The seat-busy check (decision 19) runs before the managed-policy checks (decisions 6a and 18), and nothing waits between those and the client's creation.
+- The worker's ready byte is read inside the 60-second connect bound, so a silent worker is `Denied / runtime.attestation_failed` before anything is sent.
+- The seat task's working directory is the Windows system directory, not the host-writable ticket folder.
+- The limits that remain (what the image check and the seat-busy rule do not cover, consent enforced in the host process, `%ProgramData%\OpenAI` left in place, one diagnostic for every early worker refusal, direct Administrators membership only) are recorded in `security.md`.
+
 ##### Still closed after 3b-1
 
 The owner's gates above. No real client is installed, signed in or run by this change. `LivePilotDrill.ps1`, decision 6b's transcript check, the operator's steps in `release.md` and `README.md`, and the question of what else a real client needs in its environment all belong to 3b-2.
