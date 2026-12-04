@@ -19,8 +19,52 @@ internal static class SeatBroker
     static readonly TimeSpan StopVerification=TimeSpan.FromSeconds(10);
     static TurnResult Unverified()=>WindowsTurnLauncher.Stop(TurnStatus.Unknown,"runtime.cleanup_unverified");
 
+    static readonly TimeSpan ConnectBound=TimeSpan.FromSeconds(60);
+    const uint QueryLimited=0x1000; // PROCESS_QUERY_LIMITED_INFORMATION
+
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe,out uint pid);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern SafeProcessHandle OpenProcess(uint access,bool inherit,uint pid);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern bool QueryFullProcessImageNameW(SafeProcessHandle process,uint flags,System.Text.StringBuilder path,ref int chars);
+    [DllImport("kernel32.dll")] static extern nint GetCurrentProcess();
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool GetKernelObjectSecurity(nint handle,uint information,byte[]? descriptor,uint length,out uint needed);
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool SetKernelObjectSecurity(nint handle,uint information,byte[] descriptor);
+
+    // Decision 16, host side: the image path of the pipe client, read through a handle opened with
+    // only PROCESS_QUERY_LIMITED_INFORMATION. A worker that did not grant that right yields null.
+    [SupportedOSPlatform("windows")]
+    internal static string? ClientImage(uint pid)
+    {
+        using var process=OpenProcess(QueryLimited,false,pid);
+        if(process.IsInvalid)return null;
+        int chars=32768;
+        var path=new System.Text.StringBuilder(chars);
+        return QueryFullProcessImageNameW(process,0,path,ref chars) ? path.ToString() : null;
+    }
+
+    // Decision 16, worker side: before it connects, the worker adds one entry to its own process
+    // DACL that gives the host account PROCESS_QUERY_LIMITED_INFORMATION and nothing else.
+    [SupportedOSPlatform("windows")]
+    internal static void GrantImageQuery(SecurityIdentifier host)
+    {
+        const uint Dacl=4;
+        nint self=GetCurrentProcess();
+        GetKernelObjectSecurity(self,Dacl,null,0,out uint needed);
+        if(needed==0)throw new Win32Exception(Marshal.GetLastPInvokeError(),"read worker process DACL size");
+        var bytes=new byte[needed];
+        if(!GetKernelObjectSecurity(self,Dacl,bytes,needed,out _))throw new Win32Exception(Marshal.GetLastPInvokeError(),"read worker process DACL");
+        var descriptor=new RawSecurityDescriptor(bytes,0);
+        var dacl=descriptor.DiscretionaryAcl??throw new UnauthorizedAccessException("Worker process has no DACL");
+        dacl.InsertAce(dacl.Count,new CommonAce(AceFlags.None,AceQualifier.AccessAllowed,(int)QueryLimited,host,false,null));
+        descriptor.DiscretionaryAcl=dacl;
+        var updated=new byte[descriptor.BinaryLength];
+        descriptor.GetBinaryForm(updated,0);
+        if(!SetKernelObjectSecurity(self,Dacl,updated))throw new Win32Exception(Marshal.GetLastPInvokeError(),"grant host image query");
+    }
 
     [SupportedOSPlatform("windows")]
     internal static async Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,
@@ -42,17 +86,22 @@ internal static class SeatBroker
         bool sent=false;
         try
         {
-            await activate(name,ct).WaitAsync(ct);
-            await pipe.WaitForConnectionAsync(ct);
+            // A worker that never connects is refused before anything is sent.
+            using(var connect=CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                connect.CancelAfter(ConnectBound);
+                await activate(name,connect.Token).WaitAsync(connect.Token);
+                await pipe.WaitForConnectionAsync(connect.Token);
+            }
             byte[] ready=new byte[1];
             await pipe.ReadExactlyAsync(ready,ct);
             SecurityIdentifier? peer=null;
             pipe.RunAsClient(()=>{using var identity=WindowsIdentity.GetCurrent();peer=identity.User;});
             if(ready[0]!=1 || peer!=seatSid || !GetNamedPipeClientProcessId(pipe.SafePipeHandle,out uint pid))
                 return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
-            using var broker=Process.GetProcessById(checked((int)pid));
-            // Same-account processes may open their ticket. Require the expected trusted broker image.
-            if(!string.Equals(broker.MainModule?.FileName,brokerImage,StringComparison.OrdinalIgnoreCase))
+            // Same-account processes may open their ticket. Require the expected trusted broker image,
+            // read without administrator rights (decision 16).
+            if(!string.Equals(ClientImage(pid),brokerImage,StringComparison.OrdinalIgnoreCase))
                 return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
             sent=true;
             await WriteAsync(pipe,request,ct);
@@ -82,15 +131,21 @@ internal static class SeatBroker
     }
 
     [SupportedOSPlatform("windows")]
-    internal static async Task ServeFixtureAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
-        Func<string,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown)
+    internal static Task ServeFixtureAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
+        Func<string,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown) =>
+        ServeAsync(pipeName,hostSid,seat,renderer,run,workerShutdown,fixture:true);
+
+    [SupportedOSPlatform("windows")]
+    internal static async Task ServeAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
+        Func<string,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown,bool fixture)
     {
-        seat.Validate(DateTimeOffset.UtcNow,fixture:true);
+        seat.Validate(DateTimeOffset.UtcNow,fixture);
         if(!pipeName.StartsWith("PoeRooms.",StringComparison.Ordinal) || !Guid.TryParseExact(pipeName[9..],"N",out _))
             throw new ArgumentException("Invalid Rooms ticket");
         using var identity=WindowsIdentity.GetCurrent();
         if(identity.User?.Value!=seat.AccountSid || new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
             throw new UnauthorizedAccessException("Unprivileged enrolled seat required");
+        GrantImageQuery(new SecurityIdentifier(hostSid));
         using var bound=CancellationTokenSource.CreateLinkedTokenSource(workerShutdown);
         bound.CancelAfter(TimeSpan.FromMinutes(12)+StopVerification);
         await using var pipe=new NamedPipeClientStream(".",pipeName,PipeAccessRights.ReadWrite|PipeAccessRights.ReadPermissions,

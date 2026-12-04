@@ -21,23 +21,26 @@ public static class RoomPipeFrame
     }
 }
 
-// Real-client activation requires verified tool and hook isolation for the pinned client.
+// A real client is reachable only through a SeatActivation (decision 14). ForEnrolledSeat alone
+// keeps refusing with runtime.client_policy_unverified.
 public sealed class WindowsTurnLauncher : ITurnLauncher
 {
     readonly TimeProvider clock;
     readonly WindowsSeat? seat;
-    readonly Func<TurnRequest,CancellationToken,Task<TurnResult>>? fixtureBroker;
+    readonly bool fixture;
+    readonly Func<TurnRequest,CancellationToken,Task<TurnResult>>? broker;
 
     public WindowsTurnLauncher(TimeProvider? clock=null) => this.clock=clock??TimeProvider.System;
 
-    WindowsTurnLauncher(WindowsSeat seat,TimeProvider? clock,Func<TurnRequest,CancellationToken,Task<TurnResult>>? fixtureBroker) : this(clock)
+    WindowsTurnLauncher(WindowsSeat seat,TimeProvider? clock,bool fixture,Func<TurnRequest,CancellationToken,Task<TurnResult>>? broker) : this(clock)
     {
-        seat.Validate(this.clock.GetUtcNow(),fixtureBroker!=null);
+        seat.Validate(this.clock.GetUtcNow(),fixture);
         this.seat=seat;
-        this.fixtureBroker=fixtureBroker;
+        this.fixture=fixture;
+        this.broker=broker;
     }
 
-    public static WindowsTurnLauncher ForEnrolledSeat(WindowsSeat seat,TimeProvider? clock=null) => new(seat,clock,null);
+    public static WindowsTurnLauncher ForEnrolledSeat(WindowsSeat seat,TimeProvider? clock=null) => new(seat,clock,false,null);
 
     public static NativeAdapter CreateEnrolledAdapter(WindowsSeat seat,AgentRegistration registration,bool paidFallback=false,TimeProvider? clock=null)
     {
@@ -46,8 +49,27 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
         return NativeAdapter.ForUnverifiedWindowsSeat(seat.Family,registration,launcher,paidFallback,clock);
     }
 
+    // Decision 15: the host writes a ticket, starts the seat task, authenticates the worker and its image, then sends the turn.
+    public static WindowsTurnLauncher ForActivatedSeat(SeatActivation activation,TimeProvider? clock=null)
+    {
+        ArgumentNullException.ThrowIfNull(activation);
+        return new(activation.Seat,clock,false,(turn,ct)=>OperatingSystem.IsWindows()
+            ? SeatHost.RequestAsync(activation,turn,ct)
+            : Task.FromResult(Stop(TurnStatus.Denied,"runtime.containment_unverified")));
+    }
+
+    public static NativeAdapter CreateActivatedAdapter(SeatActivation activation,AgentRegistration registration,bool paidFallback=false,TimeProvider? clock=null)
+    {
+        ArgumentNullException.ThrowIfNull(activation);
+        return NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock),paidFallback,clock);
+    }
+
     internal static WindowsTurnLauncher ForBoundaryDrill(WindowsSeat seat,Func<TurnRequest,CancellationToken,Task<TurnResult>> broker) =>
-        new(seat,null,broker??throw new ArgumentNullException(nameof(broker)));
+        new(seat,null,true,broker??throw new ArgumentNullException(nameof(broker)));
+
+    // Portable checks substitute the Windows request for an activated seat.
+    internal static WindowsTurnLauncher ForActivationCheck(SeatActivation activation,Func<TurnRequest,CancellationToken,Task<TurnResult>> broker) =>
+        new(activation.Seat,null,false,broker??throw new ArgumentNullException(nameof(broker)));
 
     internal static TurnResult Stop(TurnStatus status,string code) => new(status,null,null,code,[]);
 
@@ -59,11 +81,11 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled,"runtime.cancelled");
         var remaining=request.DeadlineUtc-clock.GetUtcNow();
         if (remaining<=TimeSpan.Zero) return Stop(TurnStatus.TimedOut,"runtime.deadline");
-        if (seat is null || !seat.Admits(registration,request,fixtureBroker!=null))
+        if (seat is null || !seat.Admits(registration,request,fixture))
             return Stop(TurnStatus.Denied,"runtime.containment_unverified");
-        if (fixtureBroker is null) return Stop(TurnStatus.Denied,"runtime.client_policy_unverified");
-        if (!OperatingSystem.IsWindows()) return Stop(TurnStatus.Denied,"runtime.containment_unverified");
-        return await DispatchAsync(clock,request,remaining,fixtureBroker,cancellation);
+        if (broker is null) return Stop(TurnStatus.Denied,"runtime.client_policy_unverified");
+        if (fixture && !OperatingSystem.IsWindows()) return Stop(TurnStatus.Denied,"runtime.containment_unverified");
+        return await DispatchAsync(clock,request,remaining,broker,cancellation);
     }
 
     // Maps a broker outcome against caller cancellation and the turn deadline. It is reached only

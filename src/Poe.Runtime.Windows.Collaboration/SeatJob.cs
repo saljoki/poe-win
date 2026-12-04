@@ -33,7 +33,7 @@ internal static partial class SeatJob
         System.Security.SecurityException or ArgumentException or InvalidOperationException or NotSupportedException;
 
     internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null,
-        Action<ManagedPolicyFinding>? policyRefused=null)
+        Action<ManagedPolicyFinding>? policyRefused=null,bool fixture=true,Action<IReadOnlyList<SeatProcess>>? seatBusy=null)
     {
         if(cancel.IsCancellationRequested)return Cancelled();
         if(!Environment.Is64BitProcess)return Refuse();
@@ -44,8 +44,8 @@ internal static partial class SeatJob
         TurnResult result;
         try
         {
-            // Only the fixed fixture enrollment can reach this broker. Live clients need independent policy evidence.
-            seat.Validate(DateTimeOffset.UtcNow,fixture:true);
+            // The boundary drill runs the fixed fixture enrolment; the rooms-seat worker runs the production one.
+            seat.Validate(DateTimeOffset.UtcNow,fixture);
             using var identity=WindowsIdentity.GetCurrent();
             var sid=new SecurityIdentifier(seat.AccountSid);
             var own=ObserveIdentity(identity);
@@ -63,10 +63,14 @@ internal static partial class SeatJob
             pins.Image(seat.Executable,seat.ExecutableSha256);
             if(seat.Script!=null)pins.Image(seat.Script,seat.ScriptSha256!);
             failure="runtime.attestation_failed";
-            // Decision 6a: under the seat's own account, after the pin check and before the
+            // Decisions 6a and 18: under the seat's own account, after the pin check and before the
             // scratch or the process exists, on every turn and whatever the executable is.
             result=await ManagedPolicy.GuardAsync(seat.Family,new WindowsManagedPolicyProbe(seat.AccountSid),policyRefused,async ()=>
             {
+                // Decision 19: nothing else may run in the seat before its job exists.
+                var busy=await SeatOccupancy.CheckAsync(new WindowsSeatProcessProbe(),(uint)Environment.ProcessId,seat.AccountSid,
+                    TimeSpan.FromSeconds(3),seatBusy,cancel);
+                if(busy!=null)return busy;
                 lease=ScratchLease.Create(local,sid);
                 using var scratchPin=lease.PinForExecution();
                 string scratch=lease.Path;
@@ -75,7 +79,7 @@ internal static partial class SeatJob
                 var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
                     .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
                 return await RunInJobAsync(seat,scratch,environment,prompt,cancel,measured);
-            });
+            },ManagedPolicy.SeatSources);
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){result=Cancelled();}
         catch(Exception e) when(BoundaryFailure(e)){result=Refuse(failure);}

@@ -71,6 +71,8 @@ internal static class WindowsSeatDrill
         RequireDisposable(identity);
         // Decision 6a: a machine that already carries a managed source cannot host this drill.
         WindowsPolicyPlant.RequireNone(identity.User!.Value,"before the drill");
+        // Decision 18 applies to the Codex stand-in as it does to a real Codex client.
+        using var openAi=ProgramDataGuardFixture.Ensure();
         string input=AppContext.BaseDirectory;
         foreach(string file in new[]{FixtureImage,BrokerImage,"PoeWin.exe"})
             if(!File.Exists(Path.Combine(input,file)))throw new FileNotFoundException("Expected adjacent published executable: "+file);
