@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 $install = Join-Path $PSScriptRoot '../install'
 . (Join-Path $install 'RoomSeats.ps1')
 function Expect-Refusal([scriptblock]$Action,[string]$Message,[string]$Name) {
-    try { & $Action } catch { if ($_.Exception.Message -like "*$Message*") { Write-Output "PASS $Name"; return }; throw }
+    try { & $Action } catch { if ($_.Exception.Message -like "*$Message*") { Write-Output "PASS $Name"; return }; throw "FAIL $Name (refused for another reason: $($_.Exception.Message))" }
     throw "Missing refusal: $Name"
 }
 function Check([bool]$Value,[string]$Name) { if (-not $Value) { throw "FAIL $Name" }; Write-Output "PASS $Name" }
@@ -69,17 +69,75 @@ try {
     }
     Expect-Refusal { Assert-PoeRoomSeatIdentities -Root $tmp -HostSid $hostSid -Seats @{claude=$ids.runner} -Operators @($ids.runner) } 'the operator account' 'decision 20: a seat on the account running enrolment is refused'
 
-    # -Remove and Uninstall.ps1 delete the ticket, its temporary files and the record, and nothing else.
+    # A1: -Remove closes the folder first, then deletes the record, the ticket and its temporary files.
+    # Close-PoeRoomSeatDirectory sets Windows access rules; here it records when it ran.
+    $script:closedAt=@()
+    function Close-PoeRoomSeatDirectory([string]$Path) { $script:closedAt+=,@($Path,@(Get-PoeSeatEntryNames $Path)) }
     $seat=[IO.Directory]::CreateDirectory("$tmp/rooms-seat-codex").FullName
-    foreach ($name in @('seat.json','ticket.json',('ticket-'+[guid]::NewGuid().ToString('N')+'.tmp'))) { [IO.File]::WriteAllText((Join-Path $seat $name),'x') }
+    $outside=Join-Path $tmp 'outside.txt'; [IO.File]::WriteAllText($outside,'keep')
+    $tmpTicket='ticket-'+[guid]::NewGuid().ToString('N')+'.tmp'
+    foreach ($name in @('seat.json',$tmpTicket)) { [IO.File]::WriteAllText((Join-Path $seat $name),'x') }
+    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $seat 'ticket.json') -Target $outside)
     Remove-PoeRoomSeatDirectory $seat
-    Check (-not [IO.Directory]::Exists($seat)) 'seat folder with only its record, ticket and temporary ticket is removed'
+    Check (-not [IO.Directory]::Exists($seat) -and $script:closedAt.Count -eq 1 -and ($script:closedAt[0][1] -join ',') -ceq ((@('seat.json','ticket.json',$tmpTicket) | Sort-Object) -join ',')) 'A1: removal closes the folder while it still holds its record and tickets, then removes them and the folder'
+    Check ([IO.File]::ReadAllText($outside) -ceq 'keep') 'A1: removal deletes a linked ticket, not its target'
+    $script:closedAt=@()
     [IO.Directory]::CreateDirectory($seat)|Out-Null
     [IO.File]::WriteAllText((Join-Path $seat 'seat.json'),'x'); [IO.File]::WriteAllText((Join-Path $seat 'operator-notes.txt'),'keep')
-    Expect-Refusal { Remove-PoeRoomSeatDirectory $seat } 'Unexpected content' 'seat removal stops on content it did not create'
-    Check ([IO.File]::Exists((Join-Path $seat 'operator-notes.txt')) -and -not [IO.File]::Exists((Join-Path $seat 'seat.json'))) 'seat removal keeps the unexpected file'
-    Remove-PoeRoomSeatDirectory "$tmp/rooms-seat-claude"
+    [IO.File]::WriteAllText((Join-Path $seat 'ticket-ABC.tmp'),'x')
+    Expect-Refusal { Remove-PoeRoomSeatDirectory $seat } 'Unexpected content left' 'A1: seat removal stops on content it did not create'
+    try { Remove-PoeRoomSeatDirectory $seat } catch { Check ($_.Exception.Message.Contains('operator-notes.txt, ticket-ABC.tmp') -and $_.Exception.Message.Contains('closed')) 'A1: the refusal names every unexpected entry and says the folder is closed' }
+    Check ([IO.File]::Exists((Join-Path $seat 'operator-notes.txt')) -and -not [IO.File]::Exists((Join-Path $seat 'seat.json')) -and $script:closedAt.Count -eq 2) 'A1: seat removal keeps the unexpected file in the closed folder and deletes the record'
+    $script:closedAt=@()
+    $linkedFolder=Join-Path $tmp 'rooms-seat-claude'
+    $realFolder=[IO.Directory]::CreateDirectory((Join-Path $tmp 'elsewhere')).FullName
+    [IO.File]::WriteAllText((Join-Path $realFolder 'seat.json'),'x')
+    [void](New-Item -ItemType SymbolicLink -Path $linkedFolder -Target $realFolder)
+    Expect-Refusal { Remove-PoeRoomSeatDirectory $linkedFolder } 'reparse point' 'A1: removal refuses a seat folder that is a link'
+    Check ($script:closedAt.Count -eq 0 -and [IO.File]::Exists((Join-Path $realFolder 'seat.json'))) 'A1: a linked seat folder is neither closed nor emptied'
+    Expect-Refusal { Assert-PoeRoomSeatDirectoryRemovable $linkedFolder } 'reparse point' 'A2: uninstall refuses a seat folder that is a link before it changes anything'
+    [IO.Directory]::Delete($linkedFolder)
+    Remove-PoeRoomSeatDirectory $linkedFolder
     Write-Output 'PASS seat removal ignores an absent folder'
+
+    # A2: uninstall removes every file, links removed and never followed; a plain subfolder refuses.
+    $script:closedAt=@()
+    [IO.File]::WriteAllText((Join-Path $seat 'planted.bin'),'x')
+    [IO.File]::WriteAllText((Join-Path $seat 'read-only.bin'),'x'); [IO.File]::SetAttributes((Join-Path $seat 'read-only.bin'),[IO.FileAttributes]::ReadOnly)
+    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $seat 'to-file') -Target $outside)
+    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $seat 'to-folder') -Target $realFolder)
+    Assert-PoeRoomSeatDirectoryRemovable $seat
+    Remove-PoeRoomSeatDirectory $seat -Everything
+    Check (-not [IO.Directory]::Exists($seat) -and $script:closedAt.Count -eq 1 -and [IO.File]::ReadAllText($outside) -ceq 'keep' -and
+        [IO.File]::Exists((Join-Path $realFolder 'seat.json'))) 'A2: uninstall closes the folder, removes planted files and links without following them, and removes the folder'
+    [IO.Directory]::CreateDirectory("$seat/sub")|Out-Null
+    Expect-Refusal { Assert-PoeRoomSeatDirectoryRemovable $seat } 'subfolder sub' 'A2: uninstall refuses a seat folder with a subfolder, naming it'
+    [IO.Directory]::Delete("$seat/sub"); [IO.Directory]::Delete($seat)
+
+    # A3: enrolment clears stale tickets after it closes the folder and refuses anything else.
+    [IO.Directory]::CreateDirectory($seat)|Out-Null
+    foreach ($name in @('seat.json','ticket.json',$tmpTicket)) { [IO.File]::WriteAllText((Join-Path $seat $name),'x') }
+    Clear-PoeRoomSeatTickets $seat
+    Check ((Get-PoeSeatEntryNames $seat) -join ',' -ceq 'seat.json') 'A3: enrolment deletes a stale ticket and its temporary files and keeps the record'
+    [IO.File]::WriteAllText((Join-Path $seat 'ticket.json'),'x'); [IO.File]::WriteAllText((Join-Path $seat 'planted.txt'),'x')
+    Expect-Refusal { Clear-PoeRoomSeatTickets $seat } 'planted.txt' 'A3: enrolment refuses content other than seat.json, naming it'
+    Check (-not [IO.File]::Exists((Join-Path $seat 'ticket.json'))) 'A3: the stale ticket is gone even when enrolment refuses'
+    [IO.File]::Delete((Join-Path $seat 'planted.txt'))
+    [IO.File]::Delete((Join-Path $seat 'seat.json'))
+    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $seat 'seat.json') -Target $outside)
+    $wrote=try { New-PoeSeatRecordFile (Join-Path $seat 'seat.json') '{"new":1}'; $true } catch { $false }
+    Check ($wrote -and [IO.File]::ReadAllText($outside) -ceq 'keep' -and -not ([IO.File]::GetAttributes((Join-Path $seat 'seat.json')) -band [IO.FileAttributes]::ReparsePoint) -and
+        [IO.File]::ReadAllText((Join-Path $seat 'seat.json')) -ceq '{"new":1}') 'A3: a new record replaces a link at its path and never writes through it'
+    $wrote=try { New-PoeSeatRecordFile (Join-Path $seat 'seat.json') '{"newer":1}'; $true } catch { $false }
+    Check ($wrote -and [IO.File]::ReadAllText((Join-Path $seat 'seat.json')) -ceq '{"newer":1}') 'A3: a new record replaces an existing file'
+    $recordAces=@([pscustomobject]@{Allow=$true;Sid='S-1-5-18';Mask=0x1F01FF},[pscustomobject]@{Allow=$true;Sid='S-1-5-32-544';Mask=0x1F01FF},
+        [pscustomobject]@{Allow=$true;Sid=$hostSid;Mask=0x120089},[pscustomobject]@{Allow=$true;Sid=$claudeSid;Mask=0x120089})
+    Check ((Test-PoeSeatRecordTrusted (Evidence $recordAces)) -and (Test-PoeSeatRecordTrusted (Evidence $recordAces 'S-1-5-18'))) 'A3: an Administrators- or SYSTEM-owned record that only they may write is read'
+    foreach ($case in @(@('a record owned by TrustedInstaller',(Evidence $recordAces 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')),
+        @('a record owned by the host',(Evidence $recordAces $hostSid)),@('a record the host may write',(Evidence ($recordAces+[pscustomobject]@{Allow=$true;Sid=$hostSid;Mask=0x120116}))),
+        @('a link or folder at the record path',(Evidence $recordAces -Plain $false)),@('a missing record',(Evidence $recordAces -Exists $false)),@('a record without a DACL',(Evidence @() -Dacl $false)))) {
+        Check (-not (Test-PoeSeatRecordTrusted $case[1])) "A3: enrolment does not read $($case[0])"
+    }
 } finally { if ([IO.Directory]::Exists($tmp)) { [IO.Directory]::Delete($tmp,$true) } }
 
 # Mirrors WindowsSeat.Validate.
@@ -105,18 +163,70 @@ Check ($fragment.Seats.Count -eq 2 -and $names[0] -ceq 'Family,AgentId,ProviderI
 $shipped=@(Get-ChildItem -LiteralPath $install -Filter '*.ps1' -Recurse | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -match 'apply_patch_reads' })
 Check ($shipped.Count -eq 0) 'decision 17: no installer names an accepted risk code'
 
-# Enable-RoomSeats.ps1 checks %ProgramData%\OpenAI and every identity before its first change.
+# Enable-RoomSeats.ps1, read through its syntax tree: what it checks before its first change, and in
+# what order it changes things.
 $command=Get-Command (Join-Path $install 'Enable-RoomSeats.ps1')
-$text=$command.ScriptBlock.Ast.Extent.Text
-$firstChange=$text.IndexOf('# Changes start here.',[StringComparison]::Ordinal)
-foreach ($guard in @('Test-PoeProgramDataGuard $evidence','Assert-PoeRoomSeatIdentities','Assert-PoeSeatExecutableName','Get-PoeLocalSid $RoomsHost')) {
-    $at=$text.IndexOf($guard,[StringComparison]::Ordinal)
-    Check ($at -ge 0 -and $firstChange -gt $at) "Enable-RoomSeats checks $guard before its first change"
+$ast=$command.ScriptBlock.Ast
+$text=$ast.Extent.Text
+function Get-Calls($Tree,[string]$Name) { @($Tree.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq $Name},$true)) }
+function Get-MemberCalls($Tree,[string]$Name) { @($Tree.FindAll({param($n) $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -ceq $Name},$true)) }
+function Get-At($Nodes) { @($Nodes | ForEach-Object { $_.Extent.StartOffset }) }
+$changeNames=@('New-PoeProgramDataGuard','Close-PoeRoomSeatDirectory','Clear-PoeRoomSeatTickets','New-PoeSeatRecordFile','Set-Acl','Register-PoeRoomSeatTask')
+$changes=@(foreach ($name in $changeNames) { Get-Calls $ast $name }) + @(Get-MemberCalls $ast 'CreateDirectory')
+foreach ($name in $changeNames) { Check (@(Get-Calls $ast $name).Count -ge 1) "Enable-RoomSeats calls $name" }
+$batchCalls=@(Get-Calls $ast 'Enable-PoeBatchLogon')
+$firstChange=(@(Get-At ($changes+$batchCalls)) | Measure-Object -Minimum).Minimum
+foreach ($guard in @('Test-PoeProgramDataGuard','Assert-PoeRoomSeatIdentities','Assert-PoeSeatExecutableName','Get-PoeLocalSid','Get-FileHash')) {
+    $at=@(Get-At @(Get-Calls $ast $guard))
+    Check ($at.Count -ge 1 -and @($at | Where-Object { $_ -gt $firstChange }).Count -eq 0) "Enable-RoomSeats checks $guard before its first change"
 }
-foreach ($write in @('New-PoeProgramDataGuard $openAi','Enable-PoeBatchLogon','Register-PoeRoomSeatTask','Set-Acl','WriteAllText')) {
-    $at=$text.IndexOf($write,[StringComparison]::Ordinal)
-    Check ($at -gt $firstChange) "Enable-RoomSeats changes $write only after its checks"
+# A5: batch logon (where Windows first tests each password) for every seat, before any folder, record or task.
+$firstOther=(@(Get-At $changes) | Measure-Object -Minimum).Minimum
+Check ($batchCalls.Count -eq 1 -and @(Get-At $batchCalls | Where-Object { $_ -gt $firstOther }).Count -eq 0) 'A5: Enable-RoomSeats grants batch logon before it creates %ProgramData%\OpenAI or touches a seat folder, record or task'
+foreach ($call in $batchCalls) {
+    $loop=$call.Parent; while ($loop -and $loop -isnot [Management.Automation.Language.ForEachStatementAst]) { $loop=$loop.Parent }
+    $inside=@($changes | Where-Object { $loop -and $_.Extent.StartOffset -ge $loop.Extent.StartOffset -and $_.Extent.EndOffset -le $loop.Extent.EndOffset })
+    Check ($loop -and $loop.Condition.Extent.Text -ceq '$plans' -and $inside.Count -eq 0) 'A5: the batch logon loop covers every seat and changes nothing else'
 }
+# A3: in the seat loop the folder is closed, stale tickets go, the old record is read only if trusted, then a new file is created.
+$order=@('Close-PoeRoomSeatDirectory','Clear-PoeRoomSeatTickets','Test-PoeSeatRecordTrusted','New-PoeSeatRecordFile','Set-Acl','Register-PoeRoomSeatTask') | ForEach-Object { @(Get-At @(Get-Calls $ast $_))[0] }
+Check ((@($order) -join ',') -ceq (@($order | Sort-Object) -join ',')) 'A3: enrolment closes the folder, clears tickets, checks the old record, creates the new one, then opens the folder and registers the task'
+$reads=@(Get-MemberCalls $ast 'ReadAllText' | Where-Object { $_.Extent.Text -like '*$recordPath*' })
+$guarded=@($reads | Where-Object { $node=$_.Parent; $ok=$false
+    while ($node) { if ($node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -like '*Test-PoeSeatRecordTrusted*') { $ok=$true; break }; $node=$node.Parent }
+    $ok })
+Check ($reads.Count -eq 1 -and $guarded.Count -eq 1) 'A3: the old record is read only inside the trusted-record check'
+Check (-not $text.Contains('WriteAllText') -and -not $text.Contains('WriteAllBytes')) 'A3: enrolment writes the record only through New-PoeSeatRecordFile'
+# A4: the seat task runs in the system directory, not in the host-writable ticket folder.
+$action=@(Get-Calls $ast 'New-ScheduledTaskAction')
+$working=if ($action.Count -eq 1) { $elements=$action[0].CommandElements; for ($i=0;$i -lt $elements.Count-1;$i++) { if ($elements[$i] -is [Management.Automation.Language.CommandParameterAst] -and $elements[$i].ParameterName -ceq 'WorkingDirectory') { $elements[$i+1].Extent.Text } } }
+Check ($working -ceq '([Environment]::SystemDirectory)') 'A4: the seat task runs in the Windows system directory'
+# A6: timestamps are written with the invariant culture.
+$stamp=[DateTime]::new(2026,12,4,10,0,0,[DateTimeKind]::Utc)
+$culture=[Globalization.CultureInfo]::CurrentCulture
+try {
+    foreach ($name in @('th-TH','fi-FI','ar-SA')) {
+        [Globalization.CultureInfo]::CurrentCulture=[Globalization.CultureInfo]::GetCultureInfo($name)
+        Check ((Get-PoeUtcStamp $stamp) -ceq '2026-12-04T10:00:00Z') "A6: the enrolment time is 2026-12-04T10:00:00Z under $name"
+    }
+} finally { [Globalization.CultureInfo]::CurrentCulture=$culture }
+Check (@(Get-Calls $ast 'Get-PoeUtcStamp').Count -eq 1) 'A6: EnrolledUtc comes from Get-PoeUtcStamp'
+$cultureBound=@(Get-ChildItem -LiteralPath $install -Filter '*.ps1' | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -match "ToString\('[^']*(?:yyyy|HH)[^']*'\)" })
+Check ($cultureBound.Count -eq 0) 'A6: no installer formats a timestamp with the current culture'
+# A7: what -Remove says, and the consent format in the next steps.
+$removeText=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Write-Output'},$true) | ForEach-Object { $_.Extent.Text }) -join ' '
+Check ($removeText.Contains("'Log on as a batch job' right this installer granted") -and $removeText.Contains('not otherwise changed')) 'A7: -Remove says it releases the batch logon right it granted'
+Check ($text.Contains('"OperatorConsentUtc": "2026-12-04T10:00:00Z"') -and $text.Contains('The trailing Z') -and $text.Contains('is required')) 'A7: the next steps give the exact consent format and require the trailing Z'
+# A2: Uninstall.ps1 refuses a linked seat folder or one with a subfolder before it changes anything,
+# and removes every file at removal.
+$uninstallAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $install 'Uninstall.ps1'),[ref]$null,[ref]$null)
+$assertAt=@(Get-At @(Get-Calls $uninstallAst 'Assert-PoeRoomSeatDirectoryRemovable'))
+$uninstallChanges=@(Get-At (@(Get-Calls $uninstallAst 'Stop-PoeOwnedLive')+@(Get-Calls $uninstallAst 'Unregister-ScheduledTask')+@(Get-Calls $uninstallAst 'Remove-PoeRoomSeatDirectory')))
+Check ($assertAt.Count -eq 1 -and $assertAt[0] -lt ($uninstallChanges | Measure-Object -Minimum).Minimum) 'A2: Uninstall checks the seat folders before it changes anything'
+$removal=@(Get-Calls $uninstallAst 'Remove-PoeRoomSeatDirectory')
+Check ($removal.Count -eq 1 -and @($removal[0].CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'Everything' }).Count -eq 1) 'A2: Uninstall removes every file in a seat folder'
+$enrolRemoval=@(Get-Calls $ast 'Remove-PoeRoomSeatDirectory')
+Check ($enrolRemoval.Count -eq 1 -and -not @($enrolRemoval[0].CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] }).Count) 'A2: Enable-RoomSeats -Remove keeps the stricter removal'
 Check ($command.Parameters['Remove'].SwitchParameter -and $command.Parameters.ContainsKey('RoomsHost') -and
     -not $command.Parameters.ContainsKey('AcceptedRisks') -and -not $command.Parameters.ContainsKey('OperatorConsentUtc')) 'Enable-RoomSeats has -Remove and no consent or risk parameter'
 $tasks=[regex]::Matches($text,"'(Poe[A-Za-z]+-[A-Za-z-]+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique

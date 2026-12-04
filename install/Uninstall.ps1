@@ -13,15 +13,19 @@ try {
     $restoreTask='PoeWin-RestoreWorkerRegistry'
     Assert-PoeTask $restoreTask $taskTag
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag -AllowRunningLive:($name -ceq 'PoeWin-Live') }
+    # Rooms seat folders: refused before anything changes if one is a link or holds a subfolder.
+    . (Join-Path $PSScriptRoot RoomSeats.ps1)
+    $seatFolders = @('claude','codex') | ForEach-Object { Join-Path (Split-Path $state) "rooms-seat-$_" }
+    foreach ($folder in $seatFolders) { Assert-PoeRoomSeatDirectoryRemovable $folder }
     Stop-PoeOwnedLive $taskTag
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
         }
     }
-    # Rooms seats: their tasks went with the list above; their tickets and enrolment records go here.
-    . (Join-Path $PSScriptRoot RoomSeats.ps1)
-    foreach ($family in @('claude','codex')) { Remove-PoeRoomSeatDirectory (Join-Path (Split-Path $state) "rooms-seat-$family") }
+    # Rooms seats: their tasks went with the list above. Each folder is closed, then every file in it
+    # (links removed, never followed) and the folder go; a file the host planted does not stop uninstall.
+    foreach ($folder in $seatFolders) { Remove-PoeRoomSeatDirectory $folder -Everything }
     . (Join-Path $PSScriptRoot WorkerPackage.ps1)
     $root=Split-Path $state
     $packageSid=$null

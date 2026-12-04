@@ -122,26 +122,102 @@ function Test-PoeRoomSeatTaskSddl([string]$Sddl,[string]$HostSid) {
     return $hostAce
 }
 
-# -Remove and Uninstall.ps1: the ticket, its temporary files and the enrolment record, then the folder.
-# Anything else in the folder stays, and removal stops so the operator can inspect it.
-function Remove-PoeRoomSeatDirectory([string]$Path) {
+# The host may create files in its seat folder, so anything there but an Administrators-owned
+# seat.json is untrusted input to the scripts that run as administrator.
+function Test-PoeSeatTicketName([string]$Name) { $Name -ceq 'ticket.json' -or $Name -cmatch '\Aticket-[0-9a-f]{32}\.tmp\z' }
+
+# Leaves Administrators and SYSTEM as the only accounts with access, owner Administrators, protected.
+# Explicit entries on a file the host created stay, but deleting it needs only the folder's rights.
+function Close-PoeRoomSeatDirectory([string]$Path) {
+    $closed = New-Object Security.AccessControl.DirectorySecurity
+    $closed.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $closed.SetAccessRuleProtection($true,$false)
+    foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+        $closed.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    Set-Acl -LiteralPath $Path -AclObject $closed
+}
+
+# Deletes one folder entry without following it: a file or a link to a file goes with File.Delete,
+# a link to a folder with a non-recursive Directory.Delete, which removes the link and not its target.
+# A plain subfolder is refused.
+function Remove-PoeSeatEntry([string]$Entry) {
+    $attributes=[IO.File]::GetAttributes($Entry)
+    if ($attributes -band [IO.FileAttributes]::Directory) {
+        if (-not ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Refused subfolder $Entry" }
+        [IO.Directory]::Delete($Entry,$false)
+    } else {
+        # DeleteFile refuses a read-only file; the attribute is cleared on a plain file only, never through a link.
+        if (($attributes -band [IO.FileAttributes]::ReadOnly) -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            [IO.File]::SetAttributes($Entry,($attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
+        }
+        [IO.File]::Delete($Entry)
+    }
+}
+
+function Get-PoeSeatEntryNames([string]$Path) { @([IO.Directory]::EnumerateFileSystemEntries($Path) | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object) }
+
+# A seat folder must not be a link, and uninstall refuses one that holds a plain subfolder.
+# Uninstall.ps1 calls this before it changes anything.
+function Assert-PoeRoomSeatDirectoryRemovable([string]$Path) {
     if (-not [IO.Directory]::Exists($Path)) { return }
     if ((Get-Item -Force -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refused reparse point $Path" }
     foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
-        $name=[IO.Path]::GetFileName($entry)
-        if ($name -ceq 'seat.json' -or $name -ceq 'ticket.json' -or $name -cmatch '\Aticket-[0-9a-f]{32}\.tmp\z') {
-            if ([IO.File]::Exists($entry)) { [IO.File]::Delete($entry) }
-        }
+        $attributes=[IO.File]::GetAttributes($entry)
+        if (($attributes -band [IO.FileAttributes]::Directory) -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Refused $Path`: it contains the subfolder $([IO.Path]::GetFileName($entry))." }
     }
-    if (@([IO.Directory]::EnumerateFileSystemEntries($Path)).Count) { throw "Unexpected content left in $Path; it was not removed." }
+}
+
+# -Remove: closes the folder, deletes the record, the ticket and its temporary files, then the folder.
+# Anything else stays in the closed folder and removal stops, naming it, so the operator can inspect it.
+# -Everything (Uninstall.ps1): every entry goes, links removed and never followed; a plain subfolder refuses.
+function Remove-PoeRoomSeatDirectory([string]$Path,[switch]$Everything) {
+    if (-not [IO.Directory]::Exists($Path)) { return }
+    if ((Get-Item -Force -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refused reparse point $Path" }
+    Close-PoeRoomSeatDirectory $Path
+    foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
+        $name=[IO.Path]::GetFileName($entry)
+        if ($Everything -or $name -ceq 'seat.json' -or (Test-PoeSeatTicketName $name)) { Remove-PoeSeatEntry $entry }
+    }
+    $left=@(Get-PoeSeatEntryNames $Path)
+    if ($left.Count) { throw "Unexpected content left in $Path ($($left -join ', ')); the folder is closed to Administrators and SYSTEM and was not removed." }
     [IO.Directory]::Delete($Path)
 }
 
-function Get-PoeFolderEvidence([string]$Path) {
+# Enrolment, after it closed the folder: a stale ticket from an earlier host goes; anything else but
+# seat.json stops enrolment, naming it, with the folder left closed.
+function Clear-PoeRoomSeatTickets([string]$Path) {
+    foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
+        if (Test-PoeSeatTicketName ([IO.Path]::GetFileName($entry))) { Remove-PoeSeatEntry $entry }
+    }
+    $left=@(Get-PoeSeatEntryNames $Path | Where-Object { $_ -cne 'seat.json' })
+    if ($left.Count) { throw "Unexpected content in $Path ($($left -join ', ')); the folder is closed to Administrators and SYSTEM. Inspect and remove it, then run this script again." }
+}
+
+# An earlier record is read for its identifiers only if it is a plain file owned by Administrators or
+# SYSTEM that nobody else may write, the rule the host and the worker apply to it.
+function Test-PoeSeatRecordTrusted($Evidence) { $Evidence.Owner -in @('S-1-5-18','S-1-5-32-544') -and (Test-PoeProgramDataGuard $Evidence) }
+
+# Replaces whatever is at Path (file or link) with a new file; it never writes through an existing entry.
+function New-PoeSeatRecordFile([string]$Path,[string]$Text) {
+    $present=$true
+    try { [void][IO.File]::GetAttributes($Path) } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] { $present=$false }
+    if ($present) { Remove-PoeSeatEntry $Path }
+    $bytes=(New-Object Text.UTF8Encoding $false).GetBytes($Text)
+    $file=[IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $file.Write($bytes,0,$bytes.Length) } finally { $file.Dispose() }
+}
+
+# Culture-independent: the record's time must parse the same on every machine.
+function Get-PoeUtcStamp([DateTime]$Time=[DateTime]::UtcNow) { $Time.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ',[Globalization.CultureInfo]::InvariantCulture) }
+
+function Get-PoeFolderEvidence([string]$Path) { Get-PoeEntryEvidence $Path $true }
+
+function Get-PoeEntryEvidence([string]$Path,[bool]$Directory) {
     $none=[pscustomobject]@{Exists=$false;Plain=$false;Owner=$null;DaclPresent=$false;Aces=@()}
     $item=$null
     try { $item=Get-Item -Force -LiteralPath $Path -ErrorAction Stop } catch [Management.Automation.ItemNotFoundException] { return $none }
-    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    if ($item.PSIsContainer -ne $Directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         return [pscustomobject]@{Exists=$true;Plain=$false;Owner=$null;DaclPresent=$false;Aces=@()}
     }
     $raw=New-Object Security.AccessControl.RawSecurityDescriptor ((Get-Acl -LiteralPath $Path).GetSecurityDescriptorBinaryForm()),0

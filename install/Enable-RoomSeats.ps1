@@ -35,7 +35,7 @@ try {
             if (Get-PoeOwnedTask $name $tag) { Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false }
             Remove-PoeRoomSeatDirectory (Join-Path $root "rooms-seat-$family")
         }
-        Write-Output 'Rooms seat tasks, tickets and enrolment records removed. Seat accounts and their profiles were not changed.'
+        Write-Output "Rooms seat tasks, tickets and enrolment records removed. The 'Log on as a batch job' right this installer granted to a seat account is released. Seat accounts and their profiles were not otherwise changed."
         return
     }
     if (-not $Claude -and -not $Codex) { throw 'Enrol at least one seat: -Claude with -ClaudeExe, or -Codex with -CodexExe.' }
@@ -107,26 +107,23 @@ try {
         $plan | Add-Member -NotePropertyName ScriptSha256 -NotePropertyValue $(if ($plan.Script) { (Get-FileHash -Algorithm SHA256 -LiteralPath $plan.Script).Hash.ToLowerInvariant() } else { $null })
     }
 
-    # Changes start here.
+    # Changes start here. Batch logon first, for every seat: it is where Windows first tests each seat's
+    # password, so a wrong password leaves no folder, record or task (the finally releases unused grants).
+    foreach ($plan in $plans) { Enable-PoeBatchLogon $state $plan.Sid $plan.Credential }
     if ($createOpenAi) { New-PoeProgramDataGuard $openAi }
     $records = @()
     foreach ($plan in $plans) {
         $family = $plan.Family
         $directory = Join-Path $root "rooms-seat-$family"
-        Enable-PoeBatchLogon $state $plan.Sid $plan.Credential
         [IO.Directory]::CreateDirectory($directory) | Out-Null
         if ((Get-Item -Force -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refused reparse point $directory" }
-        # While the record is written, only SYSTEM and Administrators have access to the folder.
-        $closed = New-Object Security.AccessControl.DirectorySecurity
-        $closed.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
-        $closed.SetAccessRuleProtection($true,$false)
-        foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
-            $closed.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-        }
-        Set-Acl -LiteralPath $directory -AclObject $closed
+        # While the record is written, only SYSTEM and Administrators have access to the folder. Then a
+        # stale ticket goes, and anything else the host may have created there stops enrolment.
+        Close-PoeRoomSeatDirectory $directory
+        Clear-PoeRoomSeatTickets $directory
         $recordPath = Join-Path $directory 'seat.json'
         $agentId = [guid]::NewGuid().ToString(); $providerId = [guid]::NewGuid().ToString()
-        if ([IO.File]::Exists($recordPath)) {
+        if (Test-PoeSeatRecordTrusted (Get-PoeEntryEvidence $recordPath $false)) {
             $previous = [IO.File]::ReadAllText($recordPath) | ConvertFrom-Json
             if ($previous.Family -ceq $family -and $previous.AccountSid -ceq $plan.Sid.Value -and
                 $previous.AgentId -match '\A[0-9a-f-]{36}\z' -and $previous.ProviderId -match '\A[0-9a-f-]{36}\z') {
@@ -135,8 +132,9 @@ try {
         }
         $record = [ordered]@{Family=$family;AgentId=$agentId;ProviderId=$providerId;ModelId=$plan.Model;AccountSid=$plan.Sid.Value;
             HostSid=$hostSid.Value;Executable=$plan.Executable;ExecutableSha256=$plan.ExecutableSha256;Script=$plan.Script;
-            ScriptSha256=$plan.ScriptSha256;Image=$image;EnrolledUtc=[DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')}
-        [IO.File]::WriteAllText($recordPath,(ConvertTo-Json -InputObject ([pscustomobject]$record) -Compress))
+            ScriptSha256=$plan.ScriptSha256;Image=$image;EnrolledUtc=(Get-PoeUtcStamp)}
+        # The old record, or anything else at its path, is deleted and a new file is created.
+        New-PoeSeatRecordFile $recordPath (ConvertTo-Json -InputObject ([pscustomobject]$record) -Compress)
         # The record: readable by the host and the seat, writable by neither.
         $file = New-Object Security.AccessControl.FileSecurity
         $file.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
@@ -157,7 +155,7 @@ try {
         $open.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'S-1-3-0','Modify','ObjectInherit','InheritOnly','Allow'))
         $open.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($plan.Sid,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
         Set-Acl -LiteralPath $directory -AclObject $open
-        $action = New-ScheduledTaskAction -Execute $image -Argument "rooms-seat $family" -WorkingDirectory $directory
+        $action = New-ScheduledTaskAction -Execute $image -Argument "rooms-seat $family" -WorkingDirectory ([Environment]::SystemDirectory)
         $sddl = Register-PoeRoomSeatTask (Get-PoeRoomSeatTaskName $family) $action $plan.Credential $tag $hostSid.Value
         Write-Host "$(Get-PoeRoomSeatTaskName $family) access: $sddl"
         $records += [pscustomobject]$record
@@ -169,8 +167,10 @@ Next steps for the operator:
  1. For each seat account, sign in to Windows as that account, run the enrolled client once
     from a terminal and complete the vendor's own sign-in. Do not copy any login file.
  2. Sign out of every seat account. A seat with any other process running refuses its turn.
- 3. Add the Seats fragment above to rooms\pilot.json, with OperatorConsentUtc for each seat
-    once you consent. A Codex seat also needs AcceptedRisks: read docs/collaboration/security.md.
+ 3. Add the Seats fragment above to rooms\pilot.json. Once you consent, add to each seat the time
+    of your consent in UTC, for example "OperatorConsentUtc": "2026-12-04T10:00:00Z". The trailing Z
+    is required; the host refuses any other form. A Codex seat also needs AcceptedRisks: read
+    docs/collaboration/security.md.
  4. Restart the Rooms host. It refuses to start if a seat does not match this enrolment.
 "@
 } finally {
