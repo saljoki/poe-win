@@ -24,12 +24,17 @@ internal static class AntigravityProfileChecks
             check(Refuses(() => AntigravityProfile.CheckWorkspace(cwd)), "Antigravity refuses temporary workspace ancestor " + source);
             File.Delete(marker);
         }
-        string parentGemini = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(cwd)!, ".gemini")).FullName;
+        // Only the role account's own profile directory may hold .gemini above the turn directory.
+        string parent = Path.GetDirectoryName(cwd)!;
+        string parentGemini = Directory.CreateDirectory(Path.Combine(parent, ".gemini")).FullName;
         Directory.CreateDirectory(Path.Combine(parentGemini,"config"));
-        AntigravityProfile.CheckWorkspace(cwd);
+        AntigravityProfile.CheckWorkspace(cwd, parent);
+        check(Refuses(() => AntigravityProfile.CheckWorkspace(cwd)) && Refuses(() => AntigravityProfile.CheckWorkspace(cwd, home)),
+            "Antigravity refuses .gemini in a parent that is not the role account's profile");
         File.WriteAllText(Path.Combine(parentGemini,"config.json"), """{"personal_customization_dir":"people/{user}"}""");
-        check(Refuses(() => AntigravityProfile.CheckWorkspace(cwd)), "Antigravity rejects a workspace parent that redirects personal customizations");
+        check(Refuses(() => AntigravityProfile.CheckWorkspace(cwd, parent)), "Antigravity rejects a workspace parent that redirects personal customizations");
         File.Delete(Path.Combine(parentGemini,"config.json"));
+        Directory.Delete(parentGemini, true);
         File.WriteAllText(Path.Combine(cwd, "old-content"), "prior turn");
         check(Refuses(() => AntigravityProfile.CheckWorkspace(cwd)), "Antigravity requires an empty turn directory");
 
@@ -58,13 +63,11 @@ internal static class AntigravityProfileChecks
         check(true, "Antigravity permits the documented display and input settings and the default agent mode");
         File.WriteAllText(prefs, JsonSerializer.Serialize(new { trustedWorkspaces=new[]{home}, colorScheme="terminal", toolPermission="strict" }));
 
-        // Settings and MCP servers may also live under .antigravity, in the home directory or above the turn directory.
+        // Settings and MCP servers may also live under .antigravity. The role account may hold at most an empty one.
         string legacy = Directory.CreateDirectory(Path.Combine(home, ".antigravity")).FullName;
-        Directory.CreateDirectory(Path.Combine(legacy, "skills"));
-        File.WriteAllText(Path.Combine(legacy, "argv.json"), "{}");
         AntigravityProfile.Check(home);
-        check(true, "Antigravity permits a .antigravity directory without settings or customizations");
-        foreach (string name in new[]{"settings.json","mcp_config.json","mcp.json","hooks.json","plugins.json"})
+        check(true, "Antigravity permits an empty .antigravity directory in the role account's profile");
+        foreach (string name in new[]{"settings.json","mcp_config.json","mcp_settings.json","argv.json","rules.md"})
         {
             File.WriteAllText(Path.Combine(legacy, name), "{}");
             bool named = false;
@@ -73,18 +76,22 @@ internal static class AntigravityProfileChecks
             check(named, "Antigravity refuses and names home .antigravity/" + name);
             File.Delete(Path.Combine(legacy, name));
         }
-        File.WriteAllText(Path.Combine(legacy, "skills", "fixture.md"), "fixture");
-        check(Refuses(() => AntigravityProfile.Check(home)), "Antigravity refuses nonempty home .antigravity/skills");
+        foreach (string name in new[]{"skills","extensions","commands"})
+        {
+            Directory.CreateDirectory(Path.Combine(legacy, name));
+            check(Refuses(() => AntigravityProfile.Check(home)), "Antigravity refuses home .antigravity/" + name);
+            Directory.Delete(Path.Combine(legacy, name));
+        }
         Directory.Delete(legacy, true);
         File.Delete(Path.Combine(cwd, "old-content"));
-        string above = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(cwd)!, ".antigravity")).FullName;
-        AntigravityProfile.CheckWorkspace(cwd);
-        foreach (string name in new[]{"settings.json","mcp_config.json"})
-        {
-            File.WriteAllText(Path.Combine(above, name), "{}");
-            check(Refuses(() => AntigravityProfile.CheckWorkspace(cwd)), "Antigravity refuses a turn directory below .antigravity/" + name);
-            File.Delete(Path.Combine(above, name));
-        }
+        string above = Directory.CreateDirectory(Path.Combine(parent, ".antigravity")).FullName;
+        bool namedAbove = false;
+        try { AntigravityProfile.CheckWorkspace(cwd); }
+        catch (InvalidDataException e) { namedAbove = AntigravityProfile.RefusedEntry(e) == ".antigravity"; }
+        check(namedAbove, "Antigravity refuses and names .antigravity in a parent that is not the role account's profile");
+        AntigravityProfile.CheckWorkspace(cwd, parent);
+        File.WriteAllText(Path.Combine(above, "settings.json"), "{}");
+        check(Refuses(() => AntigravityProfile.CheckWorkspace(cwd, parent)), "Antigravity refuses a turn directory below a profile with .antigravity/settings.json");
         Directory.Delete(above, true);
         File.WriteAllText(Path.Combine(cwd, "old-content"), "prior turn");
 
@@ -110,7 +117,7 @@ internal static class AntigravityProfileChecks
             """{"title":{"command":"fixture"}}""", """{"statusLine":{"command":"fixture"}}""", """{"permissions":{"allow":["command(*)"]}}""",
             """{"toolPermission":"always-proceed"}""", """{"agentMode":"auto"}""", """{"agentMode":"accept-edits"}""",
             """{"editor":"notepad.exe C:\\Temp\\x"}""", """{"artifactReviewPolicy":"always-proceed"}""",
-            """{"altScreenMode":true}""", """{"sandboxProxy":{}}""", """{"allowNonWorkspaceAccess":true}""",
+            """{"altScreenMode":true}""", """{"sandboxProxy":{}}""", """{"editor":"\ud800"}""", """{"enableTerminalSandbox":false}""", """{"allowNonWorkspaceAccess":true}""",
             """{"useG1Credits":true}""", """{"trustedWorkspaces":["*"]}""", """{"trustedWorkspaces":["relative"]}""",
             """{"verbosity":"low","verbosity":"low"}""", "{", new string(' ',65537)})
         {

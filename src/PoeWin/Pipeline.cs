@@ -189,6 +189,23 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
         if (reports.Paused || runs.Cancelled(run.Id)) throw new OperationCanceledException("Operator stopped run");
     }
 
+    // The provider that built the branch under review, from the ledger. The author may have been
+    // re-enrolled since. Without a ledger row, the current enrollment is the best answer.
+    string BuiltBy(QueueEntry e)
+    {
+        string? agent=null;
+        static string? Text(JsonElement row,string name) =>
+            row.TryGetProperty(name,out var value) && value.ValueKind==JsonValueKind.String ? value.GetString() : null;
+        // An entry reaches review only after its latest authored build produced the published head. That run
+        // is recorded as failed when publication was interrupted, and the publisher's recovery run authored
+        // nothing. A provider stop built nothing either.
+        foreach (var row in runs.Rows())
+            if (Text(row,"job")=="build" && Text(row,"repo")==e.Repo && Text(row,"spec")==e.Spec &&
+                Text(row,"status") is "ok" or "deferred" or "fail" && Text(row,"agent") is "codex" or "antigravity")
+                agent=Text(row,"agent");
+        return agent ?? jobs.AuthorProvider;
+    }
+
     internal string Repository => target.Repository;
     internal bool AuthorAvailable => ProviderStop.Blocked(state,jobs.AuthorProvider)==null;
     internal bool ReviewerAvailable => ProviderStop.Blocked(state,jobs.ReviewerProvider)==null;
@@ -484,7 +501,7 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
             Verify();
             // A reviewer on the author's provider is not an independent check, and the published review says so.
             // The answer is stored with the verdict, so a replay after re-enrollment publishes the same text.
-            bool independent=replay ? intent!.Independent ?? true : jobs.AuthorProvider!=run.Agent;
+            bool independent=replay ? intent!.Independent ?? true : BuiltBy(e)!=run.Agent;
             RunStore.Atomic(draft,JsonSerializer.Serialize(new ReviewIntent(pr.Head,assessment,run.Agent,independent)));
             remote.SubmitReview(e,assessment,Verify,run.Agent,independent);
             Verify();

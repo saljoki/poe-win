@@ -80,7 +80,9 @@ public static class AgentBroker
             await Send(server,prompt,cancel);
             var result=await Receive<AgentAnswer>(server,cancel);
             // The agent account supplies the reason. ProviderStop keeps only a known code and a plain entry name.
-            if (!result.Ok && result.Text is "auth" or "limit" or "setup") throw new ProviderStop(settings.Provider!,result.Text,result.Reason);
+            // Only the Antigravity adapter reports a setup stop.
+            if (!result.Ok && (result.Text is "auth" or "limit" || result.Text=="setup" && settings.Provider=="antigravity"))
+                throw new ProviderStop(settings.Provider!,result.Text,result.Reason);
             if (!result.Ok) throw new InvalidOperationException(role+" CLI did not complete; check that account's login");
             return result.Text;
         }

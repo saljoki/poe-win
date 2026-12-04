@@ -56,27 +56,19 @@ public sealed class ProviderStop(string provider,string status,string? reason=nu
     public static string? Blocked(string state,string provider)
     {
         if (File.Exists(Path.Combine(state,"auth-"+provider))) return "auth";
-        return Deferred(Path.Combine(state,"setup-"+provider)) ? "setup" : Deferred(Path.Combine(state,"limit-"+provider)) ? "limit" : null;
+        // A setup file carries its reason on a second line, for the administrator reading the state directory.
+        return Deferred(Path.Combine(state,"setup-"+provider),text=>text.Split('\n')[0]) ? "setup"
+            : Deferred(Path.Combine(state,"limit-"+provider),text=>text) ? "limit" : null;
     }
 
-    static bool Deferred(string path)
+    static bool Deferred(string path,Func<string,string> expiry)
     {
         if (!File.Exists(path)) return false;
         string text;
         try { text=File.ReadAllText(path); } catch (IOException) { return true; }
         // An unreadable deferral file defers the provider (fail safe) rather than crashing health or the pipeline.
-        // A setup file carries its reason on a second line.
-        if (!DateTimeOffset.TryParse(text.Split('\n')[0],System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var until)) return true;
+        if (!DateTimeOffset.TryParse(expiry(text),System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var until)) return true;
         return until>DateTimeOffset.UtcNow;
-    }
-
-    // The reason recorded with a current setup deferral, for health and triage.
-    public static string? SetupReason(string state,string provider)
-    {
-        string path=Path.Combine(state,"setup-"+provider);
-        if (!Deferred(path)) return null;
-        try { return Describe(File.ReadAllText(path).Split('\n').ElementAtOrDefault(1)); }
-        catch (IOException) { return Describe(null); }
     }
 
     public void Record(string state)
@@ -97,16 +89,27 @@ internal static class ProviderCheck
         Func<string,string,CancellationToken,Task<string>> request,TextWriter output)
     {
         string provider=AgentRole.Read(home,role).Provider!;
-        using var limit=new CancellationTokenSource(TimeSpan.FromMinutes(5));
+        // A deferral belongs to the provider. When both roles use it, either role may have caused it,
+        // so both must complete a turn before it is cleared.
+        var roles=new List<string> { role };
+        string other=role=="Author" ? "Reviewer" : "Author";
+        try { if (AgentRole.Read(home,other).Provider==provider) roles.Add(other); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
+        using var limit=new CancellationTokenSource(TimeSpan.FromMinutes(5*roles.Count));
         try
         {
-            if (string.IsNullOrWhiteSpace(await request(role,Prompt,limit.Token)))
+            foreach (string each in roles)
             {
-                output.WriteLine($"{role} ({provider}) returned an empty answer.");
-                return 1;
+                role=each;
+                if (string.IsNullOrWhiteSpace(await request(role,Prompt,limit.Token)))
+                {
+                    output.WriteLine($"{role} ({provider}) returned an empty answer.");
+                    return 1;
+                }
+                output.WriteLine($"{role} ({provider}) completed a turn.");
             }
             File.Delete(Path.Combine(state,"setup-"+provider));
-            output.WriteLine($"{role} ({provider}) completed a turn. Any setup deferral for {provider} is cleared.");
+            output.WriteLine($"Any setup deferral for {provider} is cleared.");
             return 0;
         }
         catch (ProviderStop stop)

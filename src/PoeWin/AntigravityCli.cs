@@ -16,8 +16,10 @@ internal static class AntigravityCli
             "read_url(*)", "execute_url(*)", "mcp(*)" } }
     });
 
-    // The CLI, its profile or its protocol did not match what this adapter requires. Nothing was
-    // authored or reviewed, so the provider is deferred and the spec keeps its attempts.
+    // The CLI, its profile or its protocol did not match what this adapter requires before the session
+    // started. Nothing was authored or reviewed, so the provider is deferred and the spec keeps its
+    // attempts. Once the session has started the prompt is in play, and every failure counts against
+    // the spec, so that project text cannot hold a provider back without limit.
     static ProviderStop Setup(string code, string? entry = null) =>
         new("antigravity", "setup", entry == null ? code : code + ":" + entry);
 
@@ -32,8 +34,8 @@ internal static class AntigravityCli
 
     internal static async Task<string> Run(ProcessStartInfo start, string prompt, CancellationToken cancel)
     {
-        try { AntigravityProfile.CheckWorkspace(start.WorkingDirectory); }
-        catch (Exception e) when (Refusal(e)) { throw Setup("workspace"); }
+        try { AntigravityProfile.CheckWorkspace(start.WorkingDirectory, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); }
+        catch (Exception e) when (Refusal(e)) { throw Setup("workspace", AntigravityProfile.RefusedEntry(e)); }
         // Keep the native login profile, OS paths and locale. In particular, never inherit
         // cloud API credentials, model endpoints, plugin paths or CLI configuration overrides.
         string[] keep = ["APPDATA","LOCALAPPDATA","USERPROFILE","HOME","USERNAME","USERDOMAIN","HOMEDRIVE",
@@ -69,11 +71,27 @@ internal static class AntigravityCli
             var stderr = SubscriptionCli.ReadTail(process.StandardError, cancel);
             var response = ReadResponse(process.StandardOutput, start.WorkingDirectory, cancel);
             var input = SendPrompt();
-            // A bad stream must stop the child even while a long prompt is still being written.
-            await Task.WhenAny(input, response);
-            if (response.IsFaulted) await response;
-            try { await input; } catch (IOException) { /* Early auth/CLI errors can close stdin. Check the result below. */ }
-            var result = await response;
+            (string? Text, string? Error, bool Finished, bool Initialized) result;
+            try
+            {
+                // A bad stream must stop the child even while a long prompt is still being written.
+                await Task.WhenAny(input, response);
+                if (response.IsFaulted) await response;
+                try { await input; } catch (IOException) { /* Early auth/CLI errors can close stdin. Check the result below. */ }
+                result = await response;
+            }
+            catch (ProviderStop mismatch) when (mismatch.Status == "setup" && !cancel.IsCancellationRequested)
+            {
+                // A CLI that is signed out or over its quota can also fail before it starts a session.
+                // What it wrote to stderr decides. Only a stop from before the session is reconsidered,
+                // so text the model influences cannot turn a failed turn into a provider stop.
+                var gone = process.WaitForExitAsync(CancellationToken.None);
+                if (await Task.WhenAny(gone, Task.Delay(200)) != gone) Stop();
+                if (await Task.WhenAny(stderr, Task.Delay(TimeSpan.FromSeconds(2))) == stderr && stderr.IsCompletedSuccessfully &&
+                    ClassifyFailure(stderr.Result) is "auth" or "limit")
+                    throw new ProviderStop("antigravity", ClassifyFailure(stderr.Result));
+                throw;
+            }
             await process.WaitForExitAsync(cancel);
             string diagnostics = await stderr;
             cancel.ThrowIfCancellationRequested();
@@ -81,8 +99,8 @@ internal static class AntigravityCli
             {
                 string status = ClassifyFailure(result.Error + "\n" + diagnostics);
                 if (status is "auth" or "limit") throw new ProviderStop("antigravity", status);
-                // No terminal record at all: refused flags or model, or a changed protocol.
-                if (!result.Finished) throw Setup("no-result");
+                // The CLI ended before it started a session: refused flags or model, or a changed protocol.
+                if (!result.Finished && !result.Initialized) throw Setup("no-result");
                 throw new InvalidDataException("Antigravity did not complete the requested turn");
             }
             return result.Text;
@@ -118,7 +136,7 @@ internal static class AntigravityCli
         return ProviderStop.Classify(diagnostics);
     }
 
-    static async Task<(string? Text, string? Error, bool Finished)> ReadResponse(StreamReader stream, string cwd, CancellationToken cancel)
+    static async Task<(string? Text, string? Error, bool Finished, bool Initialized)> ReadResponse(StreamReader stream, string cwd, CancellationToken cancel)
     {
         var line = new StringBuilder();
         char[] buffer = new char[8192];
@@ -142,7 +160,7 @@ internal static class AntigravityCli
             }
         }
         if (line.Length > 0) ParseEvent();
-        return (answer, error, finished);
+        return (answer, error, finished, initialized);
 
         void ParseEvent()
         {
@@ -152,8 +170,10 @@ internal static class AntigravityCli
             var root = record.RootElement;
             // A record without the documented members is a protocol mismatch, as is an unknown event.
             try { Dispatch(root); }
-            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException) { throw Setup("protocol"); }
+            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException) { throw Mismatch(); }
         }
+
+        Exception Mismatch() => initialized ? new InvalidDataException("Unexpected Antigravity stream event") : Setup("protocol");
 
         void Dispatch(JsonElement root)
         {
@@ -186,9 +206,14 @@ internal static class AntigravityCli
                         if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 8*1024*1024)
                             throw new InvalidDataException("Invalid Antigravity response size");
                     }
-                    else if (result.TryGetProperty("error", out var reason)) error = reason.GetString();
+                    else if (result.TryGetProperty("error", out var reason))
+                    {
+                        // The error may be text or a structured value. Either is only searched for a known stop.
+                        error = reason.ValueKind == JsonValueKind.String ? reason.GetString() : reason.GetRawText();
+                        if (error is { Length: > 4096 }) error = error[..4096];
+                    }
                     break;
-                default: throw Setup("protocol");
+                default: throw Mismatch();
             }
         }
     }

@@ -29,22 +29,25 @@ static class AntigravityChecks
                 check(Invoke(Multiline,role) == "final result 🌙", role + " Antigravity receives one literal Unicode prompt on stdin");
         }
         finally { Environment.SetEnvironmentVariable("GEMINI_API_KEY", previous); }
-        foreach (var (prompt, expected) in new[]{("login","auth"),("login-required","auth"),("quota","limit")})
+        // A signed-out CLI that fails before the session starts is a sign-in stop, and a structured error still names a quota stop.
+        foreach (var (prompt, expected) in new[]{("login","auth"),("login-required","auth"),("quota","limit"),("early-signin","auth"),("quota-object","limit")})
         {
             try { Invoke(prompt); throw new Exception("Provider stop was lost"); }
             catch (ProviderStop stop) { check(stop.Provider=="antigravity" && stop.Status==expected,"Antigravity "+expected+" attributed to selected CLI"); }
         }
-        // A CLI, profile or protocol that does not match the adapter defers the provider. It is not a failed turn.
+        // A CLI, profile or protocol that does not match the adapter before the session starts defers the provider.
+        // It is not a failed turn.
         foreach (var (prompt, reason) in new[]{("wrong-policy","init-permissions"),("wrong-model","init-model"),("wrong-dir","init-cwd"),
-            ("empty-stream","no-result"),("unfinished","no-result"),("terminal-only","protocol"),("unknown-event","protocol"),
-            ("missing-member","protocol"),("second-init","protocol")})
+            ("empty-stream","no-result"),("terminal-only","protocol"),("early-event","protocol"),("missing-member","protocol")})
         {
             try { Invoke(prompt); throw new Exception("Accepted mismatched CLI: "+prompt); }
             catch (ProviderStop stop)
             { check(stop.Provider=="antigravity" && stop.Status=="setup" && stop.Reason==reason,"Antigravity "+prompt+" is a setup stop ("+reason+")"); }
         }
-        // What the model did in a turn stays a turn failure.
-        foreach (string prompt in new[]{"tool","tool-field","duplicate-key","duplicate","error","malformed","bad-exit","oversized"})
+        // Once the session has started, the prompt is in play. Every failure counts against the spec,
+        // so project text cannot hold the provider back without using attempts.
+        foreach (string prompt in new[]{"tool","tool-field","duplicate-key","duplicate","error","malformed","bad-exit","oversized",
+            "unfinished","unknown-event","second-init"})
         {
             try { Invoke(prompt); throw new Exception("Accepted invalid turn: "+prompt); }
             catch (Exception e) when (e is InvalidDataException or JsonException)
@@ -64,6 +67,16 @@ static class AntigravityChecks
             throw new Exception("Ran in a used directory");
         }
         catch (ProviderStop stop) { check(stop.Status=="setup" && stop.Reason=="workspace","an unsafe turn directory is a setup stop"); }
+        string planted=Directory.CreateDirectory(Path.Combine(directory,"agy-planted")).FullName;
+        string below=Directory.CreateDirectory(Path.Combine(planted,"turn")).FullName;
+        Directory.CreateDirectory(Path.Combine(planted,".antigravity"));
+        try
+        {
+            AntigravityCli.Run(new System.Diagnostics.ProcessStartInfo(executable) { WorkingDirectory=below },Multiline,timeout.Token).GetAwaiter().GetResult();
+            throw new Exception("Ran below a planted customization directory");
+        }
+        catch (ProviderStop stop)
+        { check(stop.Status=="setup" && stop.Reason=="workspace:.antigravity","a customization directory above the turn directory is a named setup stop"); }
         string home=Directory.CreateDirectory(Path.Combine(directory,"agy-refused-home")).FullName;
         string refused=Path.Combine(Directory.CreateDirectory(Path.Combine(home,".gemini","config")).FullName,"hooks.json");
         File.WriteAllText(refused,"{}");
@@ -100,6 +113,14 @@ static class AntigravityChecks
             Console.Out.Flush();
             Thread.Sleep(Timeout.Infinite);
         }
+        if (prompt=="early-signin")
+        {
+            Console.Error.WriteLine("Error: authentication required. Please sign in.");
+            Emit(new { @event="error", error=new { message="unavailable" } });
+            Environment.ExitCode=1;
+            return true;
+        }
+        if (prompt=="early-event") { Emit(new { @event="control_request", control_request=new { tool="run_command" } }); return true; }
         if (prompt=="missing-member") { Console.WriteLine("{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-neon-high\"}}"); return true; }
         if (prompt!="terminal-only")
             Emit(new { @event="init", init=new { permission_mode=prompt=="wrong-policy"?"auto":"strict", model=prompt=="wrong-model"?"wrong":"gemini-4-neon-high", cwd=prompt=="wrong-dir"?".":Environment.CurrentDirectory } });
@@ -114,6 +135,11 @@ static class AntigravityChecks
         if (prompt=="malformed") { Console.WriteLine("{"); return true; }
         Emit(new { @event="step_update", step_update=new { step_type=prompt=="tool"?"tool":"agent_response",text_delta="intermediate" } });
         if (prompt=="unfinished") return true;
+        if (prompt=="quota-object")
+        {
+            Emit(new { @event="result",result=new { status="ERROR",error=new { code=429,status="RESOURCE_EXHAUSTED" } } });
+            return true;
+        }
         if (prompt is "error" or "quota" or "login" or "login-required")
         {
             Emit(new { @event="result",result=new { status="ERROR",error=prompt switch { "quota"=>"RESOURCE_EXHAUSTED","login"=>"UNAUTHENTICATED","login-required"=>"authentication required",_=>"failed" } } });

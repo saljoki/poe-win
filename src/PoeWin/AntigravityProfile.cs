@@ -11,44 +11,47 @@ internal static class AntigravityProfile
     static readonly string[] DiscoveryNames =
         [".git", ".hg", ".svn", ".jj", ".antigravitycli", ".agents", ".agent", "_agents", "_agent", "AGENTS.md", "GEMINI.md"];
 
-    // Google documents settings under .gemini/antigravity-cli. Other guides place settings and MCP
-    // servers under .antigravity, in the home directory or a workspace. Until a real install settles
-    // which one the CLI reads, refuse the entries there that would change execution.
-    static readonly string[] LegacyFiles = ["settings.json", "mcp_config.json", "mcp.json", "hooks.json", "plugins.json", "sidecars.json"];
-    static readonly string[] LegacyDirectories = ["skills", "agents", "plugins", "rules", "hooks", "workflows", "sidecars"];
 
-    internal static void CheckWorkspace(string cwd)
+    // home is the role account's profile, which is normally a parent of its temporary directory.
+    internal static void CheckWorkspace(string cwd, string? home = null)
     {
-        CheckAncestors(cwd, workspace:true);
+        CheckAncestors(cwd, workspace:true, home);
         if (Directory.EnumerateFileSystemEntries(cwd).Any())
             throw new InvalidDataException("Antigravity requires an empty working directory.");
     }
 
     internal static void Check(string home)
     {
-        CheckAncestors(home, workspace:false);
-        CheckLegacy(home, home);
+        CheckAncestors(home, workspace:false, home);
+        CheckLegacy(home);
         string gemini = Path.Combine(home, ".gemini");
         if (Attributes(gemini) == null) return; // The native keyring can exist without file-based preferences.
         CheckDirectory(home, gemini, "home");
     }
 
-    static void CheckLegacy(string home, string parent)
+    // Google documents settings under .gemini/antigravity-cli. Other guides place settings and MCP
+    // servers under .antigravity. Until a real install settles whether the CLI reads it, the role
+    // account may hold at most an empty one.
+    static void CheckLegacy(string home)
     {
-        string legacy = Path.Combine(parent, ".antigravity");
+        string legacy = Path.Combine(home, ".antigravity");
         if (Attributes(legacy) is not { } attributes) return;
         if (!PlainDirectory(attributes)) throw Unsafe(home, legacy);
-        foreach (string name in LegacyFiles)
-            if (Attributes(Path.Combine(legacy, name)) != null) throw Unsafe(home, Path.Combine(legacy, name));
-        foreach (string name in LegacyDirectories)
-        {
-            string entry = Path.Combine(legacy, name);
-            if (Attributes(entry) is { } found && (!PlainDirectory(found) || Directory.EnumerateFileSystemEntries(entry).Any()))
-                throw Unsafe(home, entry);
-        }
+        if (Directory.EnumerateFileSystemEntries(legacy).FirstOrDefault() is string entry) throw Unsafe(home, entry);
     }
 
-    static void CheckAncestors(string path, bool workspace)
+    static bool SamePath(string a, string b) => string.Equals(Path.TrimEndingDirectorySeparator(a), Path.TrimEndingDirectorySeparator(b),
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    // Names a fixed discovery name, never a path, for the operator's diagnosis.
+    static InvalidDataException Workspace(string message, string name)
+    {
+        var refusal = new InvalidDataException(message);
+        refusal.Data["entry"] = name;
+        return refusal;
+    }
+
+    static void CheckAncestors(string path, bool workspace, string? home)
     {
         if (!Path.IsPathFullyQualified(path) || (OperatingSystem.IsWindows() &&
             (path.Length < 3 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\')) ||
@@ -58,16 +61,26 @@ internal static class AntigravityProfile
         {
             if (!PlainDirectory(File.GetAttributes(dir.FullName))) throw Unsafe(path, dir.FullName);
             if (!workspace) continue;
-            CheckLegacy(path, dir.FullName);
             foreach (string name in DiscoveryNames)
                 if (Attributes(Path.Combine(dir.FullName, name)) != null)
-                    throw new InvalidDataException("Antigravity requires a temporary directory outside repository and workspace customizations.");
-            // A shared repo can redirect personal customization discovery using
-            // .gemini/config.json. A normal login profile has .gemini/config/ instead.
+                    throw Workspace("Antigravity requires a temporary directory outside repository and workspace customizations.", name);
             string dotGemini = Path.Combine(dir.FullName, ".gemini");
-            if (Attributes(dotGemini) is { } attributes &&
-                (!PlainDirectory(attributes) || Attributes(Path.Combine(dotGemini, "config.json")) != null))
-                throw new InvalidDataException("Antigravity workspace customization directory is unsafe.");
+            if (home != null && SamePath(dir.FullName, home))
+            {
+                // The role account's own profile. Check(home) inspects it entry by entry before each turn.
+                // A shared repo can redirect personal customization discovery using
+                // .gemini/config.json. A normal login profile has .gemini/config/ instead.
+                if (Attributes(dotGemini) is { } attributes &&
+                    (!PlainDirectory(attributes) || Attributes(Path.Combine(dotGemini, "config.json")) != null))
+                    throw Workspace("Antigravity workspace customization directory is unsafe.", ".gemini");
+                CheckLegacy(home);
+                continue;
+            }
+            // Any other parent, the drive root included, may be writable by other accounts.
+            // Nothing there may offer the CLI settings or customizations.
+            foreach (string name in new[] { ".gemini", ".antigravity" })
+                if (Attributes(Path.Combine(dir.FullName, name)) != null)
+                    throw Workspace("Antigravity requires a temporary directory outside repository and workspace customizations.", name);
         }
     }
 
@@ -149,7 +162,8 @@ internal static class AntigravityProfile
     static void CheckSettings(string home, string path, bool shared)
     {
         try { CheckSettingsFile(home, path, shared); }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        // InvalidOperationException: a string value that is not valid text, such as a lone surrogate.
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException)
         { throw Unsafe(home, path); }
     }
 
@@ -176,8 +190,10 @@ internal static class AntigravityProfile
                     "colorScheme" or "verbosity" or "model" => value.ValueKind == JsonValueKind.String &&
                         Regex.IsMatch(value.GetString()!, @"\A[a-zA-Z0-9 _().-]{0,80}\z"),
                     "notifications" or "showTips" or "showFeedbackSurvey" or "copyOnSelect" or "vimInsertFirst" or
-                        "hideActiveItems" or "clearScrollbackOnResize" or "useTerminalCursor" or "enableTerminalSandbox" or
+                        "hideActiveItems" or "clearScrollbackOnResize" or "useTerminalCursor" or
                         "disableSlashCommands" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+                    // Commands are denied in any case. Turning the sandbox off would only remove a layer.
+                    "enableTerminalSandbox" => value.ValueKind == JsonValueKind.True,
                     // Display and input preferences from Google's settings reference, by their documented values.
                     // "editor" also accepts an arbitrary command, so only its named values pass.
                     "altScreenMode" => OneOf(value, "default", "always", "never"),
