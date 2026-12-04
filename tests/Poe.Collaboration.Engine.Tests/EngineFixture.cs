@@ -52,7 +52,6 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
     public Func<AgentRegistration,AgentRegistration> Discover { private get; set; }=a=>a;
     public int FailCompletions { set=>store.FailCompletions=value; }
     public bool LoseCompletionAck { set=>store.LoseCompletionAck=value; }
-    internal TurnResult? Submitted=>store.LastSubmitted;
     internal void SetHeader(Guid room,Func<Room,Room> change)=>store.SetHeader(room,change);
     public bool LoseNextTransition { set=>store.LoseNextTransition=value; }
     public void SeedPause(Guid room,string reason)=>store.SeedPause(room,reason);

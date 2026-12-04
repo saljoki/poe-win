@@ -19,8 +19,6 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
     readonly Dictionary<(Guid Actor,Guid Key,Guid? Room),(string Input,Room Ack)> receipts=[];
     internal int FailCompletions;
     internal bool LoseCompletionAck;
-    // The last result the engine asked the store to settle, before the store applies its own rules.
-    internal TurnResult? LastSubmitted;
     internal void SetHeader(Guid id,Func<Room,Room> change) => Get(id).Current=change(Get(id).Current);
     internal bool LoseNextTransition;
     internal void SeedPause(Guid id,string reason)=>Append(Get(id),RoomTransitions.ApplySystem(Get(id).Current.State,reason));
@@ -96,14 +94,16 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
     }
     public Task<Room> CompleteAsync(Guid roomId,Guid turnId,TurnResult result,MessageWrite? message,CancellationToken ct)
     {
-        LastSubmitted=result;
         if (FailCompletions>0) { FailCompletions--; throw new IOException("simulated owner loss"); }
         var s=Get(roomId);
         if (s.Closed.TryGetValue(turnId,out var prior))
             return prior.Result==result && prior.Message==message ? Task.FromResult(prior.Ack):throw new ContractException(ErrorCode.Conflict);
         var request=s.Open[turnId]; s.Open.Remove(turnId);
         bool interrupted=s.Interrupted.Remove(turnId);
-        var settled=s.Current.State==RoomState.Running && !interrupted ? result:new(TurnStatus.Cancelled,null,result.Usage,null,[]);
+        // Rule 2.6 as amended by Amendment 3: an interrupted or late Unknown stays Unknown.
+        var settled=s.Current.State==RoomState.Running && !interrupted ? result:
+            result.Status==TurnStatus.Unknown ? new(TurnStatus.Unknown,null,result.Usage,result.DiagnosticCode,[]):
+            new(TurnStatus.Cancelled,null,result.Usage,null,[]);
         if (message!=null && settled.Status==TurnStatus.Success)
         {
             if (message.TurnId!=turnId || message.SenderId!=request.AgentId || message.Content!=result.Answer)

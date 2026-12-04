@@ -163,6 +163,25 @@ public sealed partial class RoomService
         result.Answer is {} answer && Sensitive(answer) || result.Disagreements.Any(Sensitive) ||
         result.DiagnosticCode is {} code && Sensitive(code);
 
+    static bool Valid(Action check)
+    {
+        try { check(); return true; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
+    }
+
+    // An adapter's Unknown stays Unknown (Amendment 3). If validation or the reply screen
+    // refuses any of it, keep only usage that validates and record provider.diagnostic.
+    TurnResult Unverified(TurnResult raw)
+    {
+        bool screened=false;
+        bool accepted=Valid(raw.Validate) &&
+            Valid(()=>screened=raw.DiagnosticCode=="reply.sensitive" || SensitiveResult(raw)) && !screened;
+        var usage=raw.Usage is {} reported && Valid(reported.Validate)?reported:null;
+        var code=!accepted || raw.DiagnosticCode?.StartsWith("engine.",StringComparison.Ordinal)==true
+            ? "provider.diagnostic" : raw.DiagnosticCode;
+        return new(TurnStatus.Unknown,null,usage,code,accepted?raw.Disagreements:[]);
+    }
+
     async Task<(TurnResult Result,MessageWrite? Message)> Invoke(Caller caller,ActiveTurn turn,
         CancellationToken cancellation,CancellationToken timeout)
     {
@@ -182,6 +201,8 @@ public sealed partial class RoomService
             cancellation.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.Request.DeadlineUtc) return (Stopped(TurnStatus.TimedOut),null);
             var raw=await entry.Adapter.InvokeAsync(turn.Request,cancellation);
+            // Decided from the status alone, before validation or the screen can refuse the result.
+            if (raw is {Status:TurnStatus.Unknown}) return (Unverified(raw),null);
             // Bound all free text before invoking the host screen. Routing is validated separately by Project.
             (raw with {Reply=null}).Validate();
             if (raw.DiagnosticCode=="reply.sensitive" || SensitiveResult(raw))
