@@ -242,7 +242,7 @@ function Get-PoeEntryEvidence([string]$Path,[bool]$Directory) {
         foreach ($ace in $raw.DiscretionaryAcl) {
             if ($ace -is [Security.AccessControl.CommonAce] -and $ace.AceQualifier -in @('AccessAllowed','AccessDenied')) {
                 $aces+=[pscustomobject]@{Allow=($ace.AceQualifier -eq 'AccessAllowed');Sid=$ace.SecurityIdentifier.Value;Mask=$ace.AccessMask
-                    InheritOnly=[bool]($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly)}
+                    InheritOnly=((([int]$ace.AceFlags) -band 0x8) -ne 0)}
             } else { $aces+=[pscustomobject]@{Allow=$true;Sid='';Mask=-1;InheritOnly=$false} }
         }
     }
