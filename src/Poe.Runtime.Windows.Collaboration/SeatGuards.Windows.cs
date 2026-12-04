@@ -67,3 +67,33 @@ internal sealed class WindowsSeatProcessProbe : ISeatProcessProbe
         using(var identity=new WindowsIdentity(token.DangerousGetHandle()))return identity.User?.Value;
     }
 }
+
+// Decision 26: every group SID in the current token, whatever its attributes. WindowsIdentity.Groups
+// leaves out deny-only groups, so the token is read directly.
+[SupportedOSPlatform("windows")]
+internal static class HostToken
+{
+    [StructLayout(LayoutKind.Sequential)] struct SidAndAttributes { public nint Sid; public uint Attributes; }
+    [DllImport("advapi32",SetLastError=true)]
+    static extern bool GetTokenInformation(SafeAccessTokenHandle token,int kind,nint buffer,int length,out int needed);
+
+    internal static IReadOnlyList<string> GroupSids()
+    {
+        using var identity=WindowsIdentity.GetCurrent();
+        var token=identity.AccessToken;
+        GetTokenInformation(token,2,0,0,out int needed); // TokenGroups
+        if(needed<=0)throw new Win32Exception(Marshal.GetLastPInvokeError(),"size the token groups");
+        nint buffer=Marshal.AllocHGlobal(needed);
+        try
+        {
+            if(!GetTokenInformation(token,2,buffer,needed,out needed))throw new Win32Exception(Marshal.GetLastPInvokeError(),"read the token groups");
+            int count=Marshal.ReadInt32(buffer);
+            int size=Marshal.SizeOf<SidAndAttributes>();
+            var sids=new List<string>(count);
+            for(int i=0;i<count;i++)
+                sids.Add(new SecurityIdentifier(Marshal.PtrToStructure<SidAndAttributes>(buffer+IntPtr.Size+i*size).Sid).Value);
+            return sids;
+        }
+        finally{Marshal.FreeHGlobal(buffer);}
+    }
+}

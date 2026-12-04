@@ -54,11 +54,17 @@ internal static class SeatPortableChecks
         var expected=Convert.ToHexString(SHA256.HashData(inputs[0]));
         check(WindowsSeat.MatchesDigest(new MemoryStream(inputs[0]),expected) &&
             !WindowsSeat.MatchesDigest(new MemoryStream(inputs[1]),expected),"pin checks actual bytes and refuses a one-byte replacement");
-        var env=SeatEnvironment.Build("win","account","roaming","local","turnScratch");
-        check(env.Count==8 && env["TEMP"]=="turnScratch" && env["TMP"]=="turnScratch" && env["USERPROFILE"]=="account" &&
-            env["APPDATA"]=="roaming" && env["LOCALAPPDATA"]=="local" &&
-            new[]{"ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","OPENAI_API_KEY","GITHUB_TOKEN","GH_TOKEN","NODE_OPTIONS","CODEX_HOME","PATH"}.All(k=>!env.ContainsKey(k)),
-            "constructed environment retains seat profile and scratch only; tokens and inherited overrides are absent");
+        // The frozen environment, per family. Decision 28 adds only documented, fixed values (providers.md).
+        foreach(var family in new[]{NativeFamily.Claude,NativeFamily.Codex})
+        {
+            var env=SeatEnvironment.Build(family,"win","account","roaming","local","turnScratch");
+            var frozen=new Dictionary<string,string>{["SystemRoot"]="win",["WINDIR"]="win",["USERPROFILE"]="account",["HOME"]="account",
+                ["APPDATA"]="roaming",["LOCALAPPDATA"]="local",["TEMP"]="turnScratch",["TMP"]="turnScratch"};
+            if(family==NativeFamily.Claude)frozen["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]="1";
+            check(env.Count==frozen.Count && frozen.All(pair=>env.TryGetValue(pair.Key,out var value) && value==pair.Value) &&
+                new[]{"ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","OPENAI_API_KEY","GITHUB_TOKEN","GH_TOKEN","NODE_OPTIONS","CODEX_HOME","PATH"}.All(k=>!env.ContainsKey(k)),
+                family+" constructed environment is exactly the seat profile, scratch and the documented fixed values; tokens and inherited overrides are absent");
+        }
         foreach(var family in new[]{NativeFamily.Claude,NativeFamily.Codex})
         {
             var current=seat with {Family=family,Executable=@"C:\Seats\"+(family==NativeFamily.Claude?"claude":"codex")+".exe"};

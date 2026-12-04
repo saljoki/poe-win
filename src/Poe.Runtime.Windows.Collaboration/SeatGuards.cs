@@ -86,3 +86,12 @@ internal static class SeatPreflight
         return await ManagedPolicy.GuardAsync(family, probe, refused, start, ManagedPolicy.SeatSources);
     }
 }
+
+// Revision 3, decision 26: with Seats configured the host refuses to start if its own token carries the
+// Administrators group in any form, enabled or deny-only (a filtered administrator token lists it as
+// deny-only). This closes the gap that enrolment checks direct membership only.
+internal static class HostAdministrators
+{
+    internal static bool Carries(IEnumerable<string> groupSids) =>
+        groupSids.Any(sid => string.Equals(sid, ProgramDataAccess.Administrators, StringComparison.OrdinalIgnoreCase));
+}

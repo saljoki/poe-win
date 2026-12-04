@@ -1,0 +1,166 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Poe.Contracts;
+using Poe.Providers;
+
+namespace Poe.Runtime.Windows.Collaboration;
+
+// Revision 3, decision 25: an administrator opens a drill window on a seat by writing drill.json into
+// the seat's folder. The worker honours it only if the file passes the enrolment record's rule (owned by
+// Administrators, SYSTEM or TrustedInstaller and writable by nobody else), parses strictly and expires
+// within two hours. Anything else means no window, silently.
+internal static class DrillWindow
+{
+    internal const string FileName = "drill.json";
+    internal const int MaxBytes = 256;
+    internal static readonly TimeSpan Longest = TimeSpan.FromHours(2);
+    static readonly Regex UtcInstant = new(@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?Z\z", RegexOptions.CultureInvariant);
+    static readonly JsonSerializerOptions Strict = new() {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectNullableAnnotations = true
+    };
+    sealed record Document(string ExpiresUtc);
+
+    // evidence describes the file at the seat folder's drill.json; read is called only when the file
+    // exists and passes the rule. Returns the expiry of an open window, or null.
+    internal static DateTimeOffset? Open(Func<FolderEvidence> evidence, Func<byte[]> read, DateTimeOffset now)
+    {
+        try
+        {
+            // Safe also requires that the file exists.
+            if (!ProgramDataAccess.Safe(evidence())) return null;
+            byte[] bytes = read();
+            if (bytes.Length > MaxBytes) return null;
+            var document = JsonSerializer.Deserialize<Document>(bytes, Strict);
+            if (document is null || !UtcInstant.IsMatch(document.ExpiresUtc)) return null;
+            var expiry = DateTimeOffset.Parse(document.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
+            return expiry > now && expiry <= now + Longest ? expiry : null;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    // The worker's decision: a record exists only inside an open window. Outside one, nothing observes the turn.
+    internal static SeatTurnRecord? Begin(string family, Func<FolderEvidence> evidence, Func<byte[]> read, DateTimeOffset now) =>
+        Open(evidence, read, now) is null ? null : new SeatTurnRecord(family, now);
+}
+
+// What the worker saw of one turn, inside a drill window only. Outside a window the worker has none and
+// nothing here is created or kept.
+internal sealed class SeatTurnRecord(string family, DateTimeOffset start)
+{
+    internal string Family { get; } = family;
+    internal DateTimeOffset Start { get; } = start;
+    internal WindowsSeat? Seat { get; set; }
+    internal IReadOnlyList<string> EnvironmentNames { get; set; } = [];
+    internal bool ClientCreated { get; set; }
+    internal string? StoppedAt { get; private set; }
+    internal string? StopReason { get; private set; }
+    internal string? PolicySource { get; set; }
+    internal string? PolicyState { get; set; }
+    internal IReadOnlyList<string> BusyImages { get; set; } = [];
+    internal int? ExitCode { get; set; }
+    internal NativeOutput? Output { get; set; }
+    internal TurnResult? Result { get; set; }
+    internal SeatMetrics? Metrics { get; set; }
+
+    // The first place the turn stopped is kept; a later, more general catch does not overwrite it.
+    internal void Stop(string stage, string reason)
+    {
+        if (StoppedAt != null) return;
+        StoppedAt = stage;
+        StopReason = reason.Length > 512 ? reason[..512] : reason;
+    }
+
+    internal static string Describe(Exception e) => e.GetType().Name + ": " + e.Message;
+}
+
+// The capture file. Flat, versioned and stable: docs/collaboration/windows-runtime.md lists every member
+// for the operator drill that reads it. Standard output and the standard error head are base64.
+internal sealed record DrillCaptureFile(
+    int SchemaVersion, string Family, string StartUtc, string EndUtc,
+    string? Executable, string? ExecutableSha256, string? Script, string? ScriptSha256, string? RecognisedBuild,
+    IReadOnlyList<string> Arguments, IReadOnlyList<string> EnvironmentNames,
+    bool ClientCreated, string? StoppedAt, string? StopReason, string? PolicySource, string? PolicyState, IReadOnlyList<string> BusyImages,
+    int? ExitCode, string? StdoutBase64, long StdoutLength, bool StdoutOverLimit, bool StdoutScreened,
+    string? StderrHeadBase64, long StderrLength, bool StderrScreened,
+    string? Status, string? Diagnostic, string? ReaderStatus, string? ReaderDiagnostic, long? InputTokens, long? OutputTokens,
+    IReadOnlyDictionary<string, int> CensusEvents, IReadOnlyDictionary<string, int> CensusItems, int CensusToolCalls, int CensusLines,
+    int CensusMalformedLines, string? ClaudeVersion, IReadOnlyList<string>? ClaudeTools, IReadOnlyList<string>? ClaudeMcpServers,
+    string? ClaudeKeySource, long? ProcessesStarted, long? PeakJobBytes, long? LimitProcesses, long? LimitProcessBytes, long? LimitJobBytes);
+
+internal static class DrillCapture
+{
+    internal const int SchemaVersion = 1, MaxFiles = 64;
+    internal const string Folder = @"PoeRooms\drill";
+    internal const string Withheld = "[withheld by Poe: matched the host credential screen]";
+    static readonly JsonSerializerOptions Options = new() { WriteIndented = false };
+
+    static string Utc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+    static string Name(TurnStatus status) => JsonNamingPolicy.CamelCase.ConvertName(status.ToString());
+
+    // Standard output and standard error pass the host's credential screen before anything is kept; on a
+    // match the bytes are replaced by a marker. Strings the census took from the client pass it one by one.
+    internal static byte[] Serialize(SeatTurnRecord record, DateTimeOffset end, Func<string, bool> screen)
+    {
+        var lossy = new UTF8Encoding(false, false);
+        (string? Text, bool Screened) Bytes(byte[]? bytes)
+        {
+            if (bytes is null) return (null, false);
+            return screen(lossy.GetString(bytes)) ? (Convert.ToBase64String(Encoding.UTF8.GetBytes(Withheld)), true) : (Convert.ToBase64String(bytes), false);
+        }
+        string? Clean(string? value) => value is null ? null : screen(value) ? Withheld : value;
+        IReadOnlyList<string>? CleanAll(IEnumerable<string>? values) => values?.Select(v => Clean(v)!).ToList();
+        IReadOnlyDictionary<string, int> Counts(IReadOnlyDictionary<string, int>? counts)
+        {
+            var clean = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            foreach (var (key, count) in counts ?? new Dictionary<string, int>())
+            {
+                string name = Clean(key)!;
+                clean[name] = clean.TryGetValue(name, out int sum) ? sum + count : count;
+            }
+            return clean;
+        }
+        var output = record.Output;
+        var stdout = Bytes(output?.Stdout);
+        var stderr = Bytes(output?.StderrHead);
+        var census = output?.Census;
+        var seat = record.Seat;
+        var family = seat?.Family;
+        var file = new DrillCaptureFile(SchemaVersion, record.Family, Utc(record.Start), Utc(end),
+            seat?.Executable, seat?.ExecutableSha256, seat?.Script, seat?.ScriptSha256,
+            family is { } f && NativeInvocation.Recognise(f, seat!.ExecutableSha256) is { } build ? build.Package + "@" + build.PackageVersion : null,
+            family is { } g ? NativeInvocation.Arguments(g) : [], record.EnvironmentNames,
+            record.ClientCreated, record.StoppedAt, record.StopReason, record.PolicySource, record.PolicyState, record.BusyImages,
+            record.ExitCode, stdout.Text, output?.StdoutLength ?? 0, output?.StdoutOverLimit ?? false, stdout.Screened,
+            stderr.Text, output?.StderrLength ?? 0, stderr.Screened,
+            record.Result is { } result ? Name(result.Status) : null, record.Result?.DiagnosticCode,
+            output?.Result is { } read ? Name(read.Status) : null, output?.Result?.DiagnosticCode,
+            output?.Result?.Usage?.InputTokens, output?.Result?.Usage?.OutputTokens,
+            Counts(census?.Events), Counts(census?.Items), census?.ToolCalls ?? 0, census?.Lines ?? 0, census?.MalformedLines ?? 0,
+            Clean(census?.Init?.Version), CleanAll(census?.Init?.Tools), CleanAll(census?.Init?.McpServers), Clean(census?.Init?.KeySource),
+            record.Metrics?.ProcessCount, record.Metrics?.PeakJobBytes,
+            seat?.Limits.Processes, seat?.Limits.ProcessBytes, seat?.Limits.JobBytes);
+        return JsonSerializer.SerializeToUtf8Bytes(file, Options);
+    }
+
+    // Writes one new capture into folder, never over an existing file, and none once the folder holds
+    // 64 entries. The caller has pinned folder; it never follows a link.
+    internal static bool Write(string folder, byte[] json, DateTimeOffset now, string? suffix = null)
+    {
+        if (Directory.EnumerateFileSystemEntries(folder).Take(MaxFiles).Count() >= MaxFiles) return false;
+        string name = "capture-" + now.UtcDateTime.ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture) + "-" + (suffix ?? Guid.NewGuid().ToString("N")) + ".json";
+        using var file = new FileStream(Path.Combine(folder, name), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        file.Write(json);
+        return true;
+    }
+
+    // Failing to write a capture never changes a turn's result.
+    internal static void Save(SeatTurnRecord? record, Func<string, bool> screen, Func<byte[], bool> write, DateTimeOffset end)
+    {
+        if (record is null) return;
+        try { write(Serialize(record, end, screen)); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+    }
+}

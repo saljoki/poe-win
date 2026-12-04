@@ -141,6 +141,26 @@ internal static partial class SeatJob
         public void Dispose()=>original.Dispose();
     }
 
+    // Decision 25: one capture into %LOCALAPPDATA%\PoeRooms\drill of the seat's own profile. Each folder
+    // is created by the seat if absent, then pinned with every component above it, so no component can be
+    // a link or be replaced while the file is created. DrillCapture.Write never overwrites a file.
+    internal static bool WriteCapture(byte[] json,DateTimeOffset now)
+    {
+        using var pins=new Pins();
+        string profile=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile,Environment.SpecialFolderOption.DoNotVerify);
+        string current=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,Environment.SpecialFolderOption.DoNotVerify);
+        if(string.IsNullOrEmpty(profile) || !current.StartsWith(Path.TrimEndingDirectorySeparator(profile)+"\\",StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The capture folder must be inside the seat's own profile.");
+        pins.DirectoryPath(current);
+        foreach(var part in DrillCapture.Folder.Split('\\'))
+        {
+            current=Path.Combine(current,part);
+            if(!Directory.Exists(current))Directory.CreateDirectory(current);
+            pins.DirectoryPath(current);
+        }
+        return DrillCapture.Write(current,json,now);
+    }
+
     [DllImport("kernel32",SetLastError=true)]
     static extern bool SetFileInformationByHandle(SafeFileHandle file,int kind,ref uint flags,int length);
 

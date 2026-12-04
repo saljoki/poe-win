@@ -57,7 +57,7 @@ internal static class SeatHost
 [SupportedOSPlatform("windows")]
 internal static class SeatWorker
 {
-    static byte[] ReadBounded(string path,int limit)
+    internal static byte[] ReadBounded(string path,int limit)
     {
         using var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
         if(file.Length>limit)throw new InvalidDataException(Path.GetFileName(path)+" exceeds its size limit.");
@@ -74,21 +74,61 @@ internal static class SeatWorker
             throw new UnauthorizedAccessException("The seat enrolment record is not protected. Re-run Enable-RoomSeats.ps1.");
     }
 
+    // Decision 25: drill.json in the seat folder, read once, before every other check of the worker, with
+    // the enrolment record's rule and the same bounded reader. Anything but an open window is null.
+    internal static SeatTurnRecord? BeginDrill(string directory,string family,DateTimeOffset now)
+    {
+        string path=Path.Combine(directory,DrillWindow.FileName);
+        return DrillWindow.Begin(family,()=>WindowsManagedPolicyProbe.ReadEntry(path,directory:false),()=>ReadBounded(path,DrillWindow.MaxBytes),now);
+    }
+
     internal static async Task<int> ServeAsync(string home,string family,RoomPrompt renderer)
     {
         if(family is not ("claude" or "codex"))throw new ArgumentException("Unknown seat family");
         string directory=Path.Combine(home,"rooms-seat-"+family);
-        RequireProtectedRecord(Path.Combine(directory,SeatEnrollment.FileName));
-        var record=SeatEnrollment.Parse(ReadBounded(Path.Combine(directory,SeatEnrollment.FileName),SeatEnrollment.MaxBytes));
-        if(record.Family!=family)throw new InvalidDataException("Seat enrolment record names another family.");
-        string image=Environment.ProcessPath??throw new InvalidDataException("Missing worker image");
-        if(!string.Equals(image,record.Image,StringComparison.OrdinalIgnoreCase))
-            throw new UnauthorizedAccessException("This PoeWin.exe is not the enrolled seat broker.");
-        var seat=record.Seat();
-        SeatActivation.CheckSettings(seat,new("PoeRooms-Seat-"+(seat.Family==NativeFamily.Claude?"Claude":"Codex"),directory,record.Image,record.HostSid));
-        var ticket=SeatTicket.Parse(ReadBounded(Path.Combine(directory,SeatEnrollment.TicketName),SeatTicket.MaxBytes),DateTimeOffset.UtcNow);
-        await SeatBroker.ServeAsync(ticket.Pipe,record.HostSid,seat,renderer,
-            (prompt,ct)=>SeatJob.RunAsync(seat,prompt,ct,fixture:false),CancellationToken.None,fixture:false);
-        return 0;
+        // Outside a window there is no record: nothing below observes or keeps anything.
+        var drill=BeginDrill(directory,family,DateTimeOffset.UtcNow);
+        bool saved=false;
+        void Save()
+        {
+            if(saved)return;
+            saved=true;
+            DrillCapture.Save(drill,renderer.ContainsCredential,bytes=>SeatJob.WriteCapture(bytes,DateTimeOffset.UtcNow),DateTimeOffset.UtcNow);
+        }
+        string phase="record";
+        try
+        {
+            RequireProtectedRecord(Path.Combine(directory,SeatEnrollment.FileName));
+            var record=SeatEnrollment.Parse(ReadBounded(Path.Combine(directory,SeatEnrollment.FileName),SeatEnrollment.MaxBytes));
+            if(record.Family!=family)throw new InvalidDataException("Seat enrolment record names another family.");
+            phase="image";
+            string image=Environment.ProcessPath??throw new InvalidDataException("Missing worker image");
+            if(!string.Equals(image,record.Image,StringComparison.OrdinalIgnoreCase))
+                throw new UnauthorizedAccessException("This PoeWin.exe is not the enrolled seat broker.");
+            phase="settings";
+            var seat=record.Seat();
+            if(drill!=null)drill.Seat=seat;
+            SeatActivation.CheckSettings(seat,new("PoeRooms-Seat-"+(seat.Family==NativeFamily.Claude?"Claude":"Codex"),directory,record.Image,record.HostSid));
+            phase="ticket";
+            var ticket=SeatTicket.Parse(ReadBounded(Path.Combine(directory,SeatEnrollment.TicketName),SeatTicket.MaxBytes),DateTimeOffset.UtcNow);
+            phase="broker";
+            await SeatBroker.ServeAsync(ticket.Pipe,record.HostSid,seat,renderer,async (prompt,ct)=>{
+                var result=await SeatJob.RunAsync(seat,prompt,ct,fixture:false,record:drill);
+                // Written before the result is sent, so a capture cannot keep the seat busy for the next turn.
+                Save();
+                return result;
+            },CancellationToken.None,fixture:false);
+            return 0;
+        }
+        catch(Exception e) when(drill!=null)
+        {
+            drill.Stop("worker."+phase,SeatTurnRecord.Describe(e));
+            throw;
+        }
+        finally
+        {
+            if(drill!=null && !saved && drill.Result==null)drill.Stop("worker."+phase,"the turn ended before the seat job ran");
+            Save();
+        }
     }
 }
