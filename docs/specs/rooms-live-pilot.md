@@ -104,6 +104,16 @@ Recorded by the spec owner after the build. The decisions above stand.
 - The builder found more tools registered under the old vector than `view_image`. Decision 6 is met by switching off everything a fixed argument can switch off at the pinned version, not only the one flag named above. `NativeInvocation.cs` is the vector and `providers.md` holds the evidence for each argument and the tool table.
 - Codex `update_plan` is off by default at the pinned version. The sentence above that it is registered whatever flags are passed was wrong. It remains accepted under decision 6 if a later version turns it on.
 - Codex reads administrator-managed configuration on Windows that `--ignore-user-config` does not suppress, so decision 6a applies to it: `%ProgramData%\OpenAI\Codex` and `HKLM\SOFTWARE\Policies\OpenAI\Codex`.
-- Rows the builder could not establish are marked unverified in `providers.md`. No argument has been run against a real client. A mistyped `--disable` key stops the client at start. An ignored `-c` or `--settings` key would leave its tool on without any error, so the operator drill in PR 3b has to confirm the tool list from the client's own transcript (decision 6b) before a seat is enabled.
+- Rows the builder could not establish are marked unverified in `providers.md`. No argument has been run against a real client. A mistyped `--disable` key stops the client at start, and with `--strict-config` so does an unknown Codex `-c` key. A key that exists but does less than believed, and an ignored Claude `--settings` key, would leave a tool on without any error. The operator drill in PR 3b therefore has to confirm the tool list from the client's own transcript (decision 6b) before a seat is enabled.
 - The overnight author's Codex arguments in `src/PoeWin/SubscriptionCli.cs` are a separate vector and are unchanged here.
+
+##### Revision 1, open before a seat is enabled
+
+From the independent security audit of the build. None of these is reachable while `ForEnrolledSeat` refuses, and each has to be closed or accepted in writing by the owner before that changes.
+
+1. **Codex system configuration can be planted.** Ordinary users can create `%ProgramData%\OpenAI\Codex` by default, so another local account can add it after the worker's check and before Codex reads it. A `config.toml` there can start a program as the Codex seat. Seat provisioning in PR 3b creates `%ProgramData%\OpenAI` owned by Administrators with no create rights for other users, and the worker attests that folder's owner and access rules, not only that `Codex` is absent.
+2. **Codex `apply_patch` reads before it is refused.** Writes are rejected under the read-only sandbox, but the tool reads each target first and returns the failure text, so the model can test whether a file the seat can read exists and contains given lines. No fixed argument removes the tool at the pinned version. This breaks the third effect in decision 6.
+3. **Codex loads `.env` from its home at start-up,** before the command line is parsed, and no argument prevents it. The file is in the seat's own profile.
+4. **Claude's empty `--setting-sources` value is undocumented.** The vector now also passes the documented `--restricted`. Neither has been run against a real client.
+5. **Rows still unverified in `providers.md`:** Codex skill tools reached other than through cloud skills, and the Guardian reviewer tools.
 
