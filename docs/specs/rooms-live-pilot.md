@@ -62,3 +62,38 @@ Shared tools, memory, channels, additional providers, the Ubuntu runtime, paid A
 - Running `LivePilotDrill.ps1 -Consent` and deciding whether to keep the pilot enabled.
 
 Ship with every one of these still closed.
+
+#### Revision 1 (4 December 2026)
+
+The review of PR 3a (#67) found that decisions 5 and 6 could not both be attested for the pinned clients. Codex registers `view_image`, `update_plan` and, for some models, `apply_patch` whatever flags are passed, and "exactly `NativeInvocation.Arguments`" forbade the one flag that removes `view_image`. Claude Code's managed settings outrank the command line, so `disableAllHooks` passed with `--settings` cannot switch off a managed hook. Decisions 5 and 6 are replaced by the text below, and 6a and 6b are added. Every other decision stands.
+
+5. **Arguments are fixed per pinned client version.** `NativeInvocation.Arguments(family)` is the whole command line. Nothing in a request, a registration or a seat entry can alter it. It may contain any flag that the pinned version documents. Codex gains `--disable view_image`. `providers.md` cites the source for every flag at the pinned version.
+6. **The requirement is on effects, not on the tool list.** Inside a turn the client must have no way to run a program, write outside its scratch directory, read outside the seat's own profile and scratch, or open a connection other than to its provider. A built-in tool that can do none of those is accepted: Codex `update_plan`, and Codex `apply_patch` under `--sandbox read-only`. Every other tool is disabled by a fixed argument or does not exist in the pinned version. `providers.md` lists, for each family, every tool the pinned client registers under the fixed arguments and the rule that accepts or disables it.
+6a. **No managed policy on the machine.** Before a Claude seat's client is created, the seat worker attests that none of these exists:
+   - `%ProgramFiles%\ClaudeCode\managed-settings.json`
+   - `%ProgramFiles%\ClaudeCode\managed-settings.d`, present at all, even empty
+   - `%ProgramFiles%\ClaudeCode\managed-mcp.json`
+   - the registry key `HKLM\SOFTWARE\Policies\ClaudeCode`, in the 64-bit and the 32-bit view
+   - the registry key `HKCU\SOFTWARE\Policies\ClaudeCode` in the seat's own hive
+
+   Any of them present returns `Denied / runtime.client_policy_unverified` and nothing is started. So does a source that cannot be read for any reason other than not existing. The check runs in the seat worker, under the seat's own account, after the executable pin check and before the process is created, on every turn. It applies to the Claude family whatever the executable is, the stand-in included. Check Anthropic's managed-settings documentation for any further machine-local managed source, add it to the list and cite the page. Settings delivered from Anthropic's servers cannot be checked locally. Record that in `security.md` as an accepted pilot risk: the seat uses a personal subscription, and a hook, if one ran, would run inside the job as the seat.
+
+   For Codex, establish whether the pinned version reads an administrator-managed configuration on Windows that `--ignore-user-config` does not suppress. If it does, apply the same rule to its sources. If it does not, cite where that is established.
+6b. **The operator drill fails on an unaccepted tool call.** `LivePilotDrill.ps1` fails if a client's own transcript shows any tool call outside the accepted list in decision 6. That script belongs to PR 3b.
+
+##### PR 3a-r1: what to build
+
+Paths: `src/Poe.Providers`, `src/Poe.Runtime.Windows.Collaboration`, their test projects, `docs/collaboration/providers.md`, `windows-runtime.md`, `security.md`.
+
+- The door stays closed. `WindowsTurnLauncher.ForEnrolledSeat` keeps returning `Denied / runtime.client_policy_unverified` for every non-fixture seat, and the adapter keeps reporting such a seat as unavailable. Making an enrolled seat launchable belongs to PR 3b, once the host can provision and activate a seat. This change makes each revised decision true and tested, so that 3b only has to connect them.
+- Decision 5: the Codex argument vector, its frozen test, the stub and the seat stand-in.
+- Decision 6: the tool table in `providers.md`, each row checked against the pinned version's source or documentation.
+- Decision 6a: the attestation as a pure rule over an injectable probe, a Windows probe for the files and registry keys, and the call in the seat worker. A distinct internal reason for each source, so the drill can tell them apart, behind the one public diagnostic.
+- Portable tests: each source present alone gives the refusal; none present passes; an unreadable source gives the refusal; the Codex family skips the Claude sources; the refusal comes before any process is created.
+- Windows drill, in the existing seat boundary drill: with a policy key planted in the disposable seat's own hive, and separately with a `managed-settings.d` directory planted under Program Files, the Claude stand-in is refused before a child starts and the Codex stand-in is unaffected. The drill removes what it planted on every path. It refuses to run if a managed source is already present before it plants anything, and never deletes one it did not create.
+- The three gaps from the #67 review:
+  - `WindowsTurnLauncher.LaunchAsync` returns before the broker call on a non-Windows host, so its result mapping never runs in the portable suite: keeping `Unknown` over cancellation, turning a late success into `Cancelled`, and turning it into `TimedOut`. Let the portable suite reach those lines.
+  - `SeatBroker.ExecuteTurnAsync`: the rule that keeps `Unknown` when the deadline fired, and the stop-before-launch return.
+  - `NativeAdapter`: removing `!pendingClientPolicy` from `Enabled` passes every check today. Add the check that fails.
+- For each guard added or newly covered, record in the PR the single-line change that was tried and the test that failed.
+
