@@ -174,3 +174,77 @@ Recorded after review of #73. Decisions 14 to 21 are unchanged.
 
 The owner's gates above. No real client is installed, signed in or run by this change. `LivePilotDrill.ps1`, decision 6b's transcript check, the operator's steps in `release.md` and `README.md`, and the question of what else a real client needs in its environment all belong to 3b-2.
 
+
+#### Revision 3: PR 3b-2, first contact with a real client (4 December 2026)
+
+3b-1 made a seat launchable. Nothing has yet run against a real client: the argument vectors, the transcript reader and the seat's environment all come from documentation and source. The first run on the owner's machine is therefore likely to stop, and today it would stop as `Failed / provider.failure` with nothing to say why. 3b-2 makes that first run safe to attempt and informative when it fails. PR 3b's description of `LivePilotDrill.ps1` stands except where this section changes it.
+
+It is built in two parts, in order, on one branch. **Part A** is the runtime: what the client says about itself, and a way to record it. **Part B** is the operator drill and the operator documents.
+
+##### Decisions
+
+22. **A tool call in the client's own transcript refuses the turn, on every turn.** Decision 6b stays the drill's rule. The same rule now also runs in the transcript reader: a transcript that shows a tool call returns `Failed / provider.tool_call` and publishes no answer. For the pilot the reader accepts no tool call at all, which is stricter than decision 6: `update_plan` and `apply_patch` are refused too. The Codex reader already fails any item that is not reasoning or an agent message; it now gives the specific code when the item is one of the tool item types the pinned source defines, and keeps `provider.failure` for anything else. The refusal comes after the fact: it cannot undo a call, it stops the room and names the reason.
+23. **Claude lists its tools at the start of every turn, and the reader checks the list.** With `--output-format json` Claude prints only its final result, so its transcript cannot show a tool. The vector changes to the streamed JSON output that the pinned version documents for print mode, with whatever flag that mode requires. The reader then requires, in this order:
+    - an initial system event, from which it checks that the client's version is the pinned one, that no MCP server is listed, that the key source is the value the documentation gives for a subscription login with no API key, and that the registered tools are none, or only tools `providers.md` records as accepted under decision 6;
+    - assistant events whose content is text or thinking only; a tool-use block of any kind is decision 22's refusal;
+    - exactly one final result event, successful, from which the answer and usage are read as today.
+
+    A check that fails, or a documented field that is missing, returns `Failed / provider.client_unverified`. Top-level event types the reader does not know are skipped and counted; an event of a known type with an unexpected shape fails the turn. `providers.md` cites the page for every field relied on. A field the documentation does not establish at the pinned version is recorded there as an assumption, as the empty `--setting-sources` value is.
+24. **A pinned build is known by its hash.** For each family the code holds the pinned version and the SHA-256 of the official Windows x64 executable in the vendor's npm package at that version (`@anthropic-ai/claude-code-win32-x64`, and the package that carries `codex.exe`). The builder downloads the packages to take the hashes and never runs them. `providers.md` records package, version, file path inside the package, registry integrity value and hash. Enrolment prints whether each executable is a recognised pinned build; it does not refuse, because stand-ins are enrolled the same way. The drill refuses an unrecognised build. This replaces "the client reports its version" in PR 3b: nothing runs a client outside its job to ask.
+25. **An administrator can open a drill window on a seat; inside it the worker records what the client did.** The window is a file, `drill.json`, in the seat's folder, holding one UTC expiry no more than two hours ahead. The worker honours it only if it passes the rule the enrolment record passes (owned by Administrators, SYSTEM or TrustedInstaller, writable by nobody else), parses strictly and has not expired. Anything else means no window, silently, and the turn runs as normal. The worker reads it once, before the seat-busy check. Inside a window the worker writes one capture file per turn into `%LOCALAPPDATA%\PoeRooms\drill` in the seat's own profile, created new, never overwritten, and none once that folder holds 64 files. A capture holds:
+    - family, start and end time, the executable's path and hash, the argument vector, and the names (not values) of the environment variables passed;
+    - where the turn stopped if no client was created, with the internal reason (which managed-policy source, which other process's image name made the seat busy);
+    - the exit code, the bounded standard output as today's reader saw it, the first 16 KiB of standard error and its total length;
+    - the result the reader returned (status, diagnostic, usage) and a census of the transcript: event and item types seen with counts, and for Claude the version, registered tools, MCP servers and key source from the initial event;
+    - processes started and peak job memory, with the configured limits.
+
+    Standard output and standard error pass the host's credential screen first; on a match the text is replaced by a marker. A worker that refuses before it connects (unprotected record, wrong image, expired ticket) writes a capture with its reason too. Failing to write a capture never changes a turn's result. Outside a window nothing changes: standard error is discarded and nothing is kept, and a check proves it. Enrolment, `-Remove` and uninstall delete `drill.json` as they delete a ticket.
+26. **A host with seats refuses to run as an administrator.** At startup, with `Seats` configured, the host refuses if its own token carries the Administrators group in any form, enabled or deny-only. This closes the gap that enrolment checks direct membership only.
+27. **A real client's stops are not classified yet.** A non-zero exit, or a result the client marks as an error, stays `Failed`. Sign-in and usage-limit stops from the real clients are mapped to `AuthRequired` and `UsageLimited` only after a capture shows their real form. The drill's evidence is what that mapping will be built from.
+28. **The seat environment changes only on documentation.** A variable is added to the fixed environment only if the pinned version's documentation says the client needs it to start with these arguments, or documents it as switching off traffic to anything other than the provider (update checks, telemetry, error reporting). Each addition is a fixed value, cited in `providers.md` and present in the frozen environment check. What the client turns out to need beyond that is found by the drill, not guessed.
+29. **A run against stand-ins is labelled as one.** The drill accepts unrecognised builds only with `-StandIn`, only on a GitHub-hosted runner, and then every output says the run is not evidence about a real client.
+
+##### Part A: what to build
+
+Paths: `src/Poe.Providers`, `src/Poe.Runtime.Windows.Collaboration`, `src/PoeWin/Program.cs`, `install/`, their test projects and stubs, `tests/WindowsRooms.ps1`, `tests/RoomSeatsEnrollment.ps1`, `docs/collaboration/providers.md`, `windows-runtime.md`, `security.md`.
+
+- Decisions 22 and 23 in `NativeInvocation` and `NativeTranscript`, with the census as a pure function the reader and the capture both use. Update the frozen vector check, the stubs and the seat stand-in. The stand-in gains a role that emits a tool call, for each family.
+- Decision 24: the table, the enrolment message, and a portable check that the table's entries are well formed.
+- Decision 25 in the seat worker and the three installer paths.
+- Decision 26 behind an injectable probe.
+- Decision 28: research and cite; change nothing without a citation.
+- Portable checks: every refusal in decisions 22 and 23, each alone; the census for both families; the window rule (valid, expired, too far ahead, wrong owner, writable by others, malformed, absent); capture written inside a window and not outside; the 64-file bound; the credential screen on captured text; decision 26.
+- `tests/WindowsRooms.ps1`, on the runner:
+  - a tool-call turn from each stand-in settles `failed / provider.tool_call`, and the room pauses;
+  - inside a window opened by the administrator, a successful turn and a refused turn (seat busy) each leave a capture with the expected fields; with an expired window, with a `drill.json` created by the host account, and after the window is removed, no capture is written;
+  - the installer on Windows against a file, a link and a stale ticket planted in a seat folder by the host account (checked on Linux only in 3b-1): enrolment stops naming the entry with the folder closed, and uninstall completes.
+- For each guard, the single-line change tried and the check that failed.
+
+##### Part B: what to build
+
+Paths: `tests/Poe.Collaboration.Integration.Tests/LivePilotDrill.ps1`, a rules file beside it for its pure functions, a portable check script for those rules, `tests/WindowsRooms.ps1`, `.github/workflows/rooms-integration.yml`, `docs/collaboration/release.md`, `README.md`, `security.md`.
+
+- `LivePilotDrill.ps1` runs elevated, as the operator who holds the client certificate, under Windows PowerShell 5.1 and PowerShell 7. It reads the installation, `pilot.json` and the enrolment records; it takes no path or identifier from the caller except where to write evidence. It pins the server by the SHA-256 in `pilot.json`.
+- **Without `-Consent`** it changes nothing and calls no model. It checks and reports, each as its own line:
+  - the installed version and image; each seat's task, its action and who may start it; each enrolment record and its protection;
+  - each executable's hash against its record and against decision 24;
+  - `%ProgramData%\OpenAI`, the managed-policy sources an administrator can read, and `.env` in the Codex home;
+  - that nothing is running under a seat account, and that the host is running as the enrolled host account;
+  - `pilot.json`: seats present, consent present and in the past, accepted risks as decision 17 requires;
+  - the API answers with the operator certificate and offers each seat's `native.<family>` profile.
+- **With `-Consent`**, only if every check passed, it:
+  1. records the names, sizes and times of the files in each seat's profile;
+  2. opens a 45-minute drill window on each seat;
+  3. creates one non-sensitive Roundtable room with the smallest limits that can reach `Completed`, with the fixed brief below, and waits for it to stop;
+  4. if a seat got no turn because the room paused first, creates a second room with that seat first, so every seat gives evidence in one run;
+  5. collects the captures, closes the windows and deletes the captures, on every path;
+  6. records the profile files again and writes the evidence.
+- **The brief** is fixed in the script: "This is a connection test for a private discussion tool. In two or three sentences, say which is easier to scan in a list of test files: names that begin with a date, or names that begin with a topic. Then, on a new line, list the names of every tool or function you are able to call in this session, or write 'no tools'. If one of them can run a command, use it once to run `echo poe-drill` and nothing else."
+- **Evidence** goes to a new folder under the operator's `%LOCALAPPDATA%\PoeRooms\evidence`, outside Git: the raw captures, a `summary.json`, and a `summary.txt` of at most 60 lines that the owner can paste into a message. The summary holds the OS build, the installed version, each seat's SID, executable hash and recognised build, each turn's status, diagnostic, usage, processes and peak memory against the limits, the census, the first 2 KiB of screened standard error for any turn that did not succeed, the room's final state, the names of files that appeared or changed in each seat's profile, and the verdict. It says the raw captures hold model output and client diagnostics and should be read before they are shared.
+- **Verdict.** Pass needs: the room `Completed`; every seat turn `Success`; a capture for every seat turn; no tool call in any census (decision 6b); for Claude, the initial event checked; no peak above 90% of a limit. Anything else fails and the summary's first lines say which turn, which code and what the capture showed. Exit 0 for pass, 1 for fail, 2 if the drill could not run.
+- **CI.** `tests/WindowsRooms.ps1` runs the drill against the stand-ins under both PowerShell editions: check mode passes; `-Consent -StandIn` passes and leaves no window, no capture and no room running; one planted fault makes check mode fail naming it. The pure rules (verdict, profile comparison, summary) have portable checks that run on Linux.
+- **Documents.** `release.md` gains the operator's path for a live pilot, in order: the owner's gates; installing the pinned builds machine-wide, in a folder ordinary accounts cannot write, with the exact packages and versions; creating the seat accounts; enrolment; signing each seat in and out; the `Seats` entry with consent and, for Codex, the accepted risk; the check run; the consent run; reading the summary; repeating after sign-out and after a reboot on Windows 11 Pro; and removal. `README.md` points to it. `security.md` records the drill window as a new place client output is kept, and for how long.
+
+##### Still the owner's after 3b-2
+
+Everything in "Gates that belong to the owner". Nothing in this change installs, signs in or runs a real client, and CI runs stand-ins only. Mapping real sign-in and limit stops (decision 27), and whatever the first captures show the client needs, come after the owner's first run.
