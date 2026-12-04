@@ -106,7 +106,10 @@ public sealed partial class RoomService
                     }
                     // A stopped old claim may settle after a pause/start. Its stop
                     // was acknowledged already and must not pause the room again.
-                    PendingStop=claimSequence>LatestStart?StopReason(outcome.Status!.Value,outcome.DiagnosticCode):null;
+                    // An Unknown still pauses: this event follows the latest start,
+                    // because a later start clears PendingStop.
+                    PendingStop=outcome.Status==TurnStatus.Unknown || claimSequence>LatestStart
+                        ? StopReason(outcome.Status!.Value,outcome.DiagnosticCode):null;
                     break;
             }
         }
@@ -160,6 +163,27 @@ public sealed partial class RoomService
         result.Answer is {} answer && Sensitive(answer) || result.Disagreements.Any(Sensitive) ||
         result.DiagnosticCode is {} code && Sensitive(code);
 
+    static bool Valid(Action check)
+    {
+        try { check(); return true; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
+    }
+
+    // An adapter's Unknown stays Unknown (Amendment 3) with only its diagnostic and usage. If
+    // validation or the reply screen refuses any of it, keep only usage that validates and
+    // record provider.diagnostic. A host-reserved code is never taken from an adapter.
+    TurnResult Unverified(TurnResult raw)
+    {
+        bool screened=false;
+        bool accepted=Valid(raw.Validate) &&
+            Valid(()=>screened=raw.DiagnosticCode=="reply.sensitive" || SensitiveResult(raw)) && !screened;
+        var usage=raw.Usage is {} reported && Valid(reported.Validate)?reported:null;
+        var code=!accepted || raw.DiagnosticCode==RoomReasons.RecoveredUnknown ||
+            raw.DiagnosticCode?.StartsWith("engine.",StringComparison.Ordinal)==true
+            ? "provider.diagnostic" : raw.DiagnosticCode;
+        return new(TurnStatus.Unknown,null,usage,code,[]);
+    }
+
     async Task<(TurnResult Result,MessageWrite? Message)> Invoke(Caller caller,ActiveTurn turn,
         CancellationToken cancellation,CancellationToken timeout)
     {
@@ -179,6 +203,8 @@ public sealed partial class RoomService
             cancellation.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.Request.DeadlineUtc) return (Stopped(TurnStatus.TimedOut),null);
             var raw=await entry.Adapter.InvokeAsync(turn.Request,cancellation);
+            // Decided from the status alone, before validation or the screen can refuse the result.
+            if (raw is {Status:TurnStatus.Unknown}) return (Unverified(raw),null);
             // Bound all free text before invoking the host screen. Routing is validated separately by Project.
             (raw with {Reply=null}).Validate();
             if (raw.DiagnosticCode=="reply.sensitive" || SensitiveResult(raw))
@@ -234,18 +260,24 @@ public sealed partial class RoomService
             try
             {
                 var finished=clock.GetUtcNow();
-                if (turn.InterruptCallbacks!=null)
-                { result=Stopped(TurnStatus.Cancelled,result.Usage); message=null; }
-                else if (cancellation.IsCancellationRequested)
-                { result=Stopped(TurnStatus.Cancelled,result.Usage,HostStoppedDiagnostic); message=null; }
-                else if (finished>=turn.Request.DeadlineUtc || timeout.IsCancellationRequested)
-                { result=Stopped(TurnStatus.TimedOut,result.Usage); message=null; }
+                // The adapter cannot tell whether its client is still running. Never rewrite that.
+                bool unknown=result.Status==TurnStatus.Unknown;
+                if (!unknown)
+                {
+                    if (turn.InterruptCallbacks!=null)
+                    { result=Stopped(TurnStatus.Cancelled,result.Usage); message=null; }
+                    else if (cancellation.IsCancellationRequested)
+                    { result=Stopped(TurnStatus.Cancelled,result.Usage,HostStoppedDiagnostic); message=null; }
+                    else if (finished>=turn.Request.DeadlineUtc || timeout.IsCancellationRequested)
+                    { result=Stopped(TurnStatus.TimedOut,result.Usage); message=null; }
+                }
                 pendingCompletion=new(roomId,turn.Request.TurnId,result,message);
                 var room=await PersistCompletion(pendingCompletion);
-                if (room.State==RoomState.Running && turn.InterruptCallbacks==null)
+                // An Unknown pauses a Running room even after the operator paused and started again.
+                if (room.State==RoomState.Running && (turn.InterruptCallbacks==null || unknown))
                 {
                     string? reason=StopReason(result.Status,result.DiagnosticCode);
-                    if (finished>=turn.RoomDeadline && reason!=RoomReasons.HostStopped) reason=RoomReasons.RoomDeadline;
+                    if (finished>=turn.RoomDeadline && reason is not (RoomReasons.HostStopped or RoomReasons.TurnUnknown)) reason=RoomReasons.RoomDeadline;
                     else if (reason==null && turn.FinalSlot)
                         reason=turn.Request.Purpose==TurnPurpose.Synthesis?RoomReasons.SynthesisRecorded:RoomReasons.TurnPlanFinished;
                     if (reason!=null) await SystemChange(room,reason,CancellationToken.None);

@@ -100,7 +100,10 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
             return prior.Result==result && prior.Message==message ? Task.FromResult(prior.Ack):throw new ContractException(ErrorCode.Conflict);
         var request=s.Open[turnId]; s.Open.Remove(turnId);
         bool interrupted=s.Interrupted.Remove(turnId);
-        var settled=s.Current.State==RoomState.Running && !interrupted ? result:new(TurnStatus.Cancelled,null,result.Usage,null,[]);
+        // Rule 2.6 as amended by Amendment 3: an interrupted or late Unknown stays Unknown.
+        var settled=s.Current.State==RoomState.Running && !interrupted ? result:
+            result.Status==TurnStatus.Unknown ? new(TurnStatus.Unknown,null,result.Usage,result.DiagnosticCode,[]):
+            new(TurnStatus.Cancelled,null,result.Usage,null,[]);
         if (message!=null && settled.Status==TurnStatus.Success)
         {
             if (message.TurnId!=turnId || message.SenderId!=request.AgentId || message.Content!=result.Answer)

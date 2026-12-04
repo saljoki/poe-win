@@ -67,7 +67,9 @@ internal static class Program
         var dir = FixtureDirectory.Create();
         try
         {
-            using (var db = new SqliteRoomStore(dir.FullName, new FixedClock(DateTimeOffset.UtcNow)))
+            // The store's fixed instant and every expiry compared against it come from this one value (#68).
+            var instant = DateTimeOffset.UtcNow;
+            using (var db = new SqliteRoomStore(dir.FullName, new FixedClock(instant)))
             {
                 Refuses(() => { using var other = new SqliteRoomStore(dir.FullName); }, ErrorCode.Unavailable, "a live host excludes a second recovery owner");
                 Check(Directory.EnumerateFiles(dir.FullName).Any(f => Path.GetFileName(f) == "rooms.sqlite"), "dedicated Rooms database created");
@@ -141,9 +143,10 @@ internal static class Program
                 Immutable(dir.FullName, "UPDATE events SET data=x'00'", "event update refused");
                 Immutable(dir.FullName, "DELETE FROM events", "event delete refused");
                 Immutable(dir.FullName, "INSERT OR REPLACE INTO events SELECT * FROM events LIMIT 1", "event replacement refused");
-                VerifyEffects(db, dir.FullName, later);
-                VerifyDecisionLifecycle(db, dir.FullName);
+                VerifyEffects(db, dir.FullName, later, instant);
+                VerifyDecisionLifecycle(db, dir.FullName, instant);
                 VerifyLate(db, dir.FullName);
+                VerifyLateUnknown(db);
                 VerifyBytesAndExport(db);
                 Refuses(() => db.CreateAsync(Operator, null!, Proposal(), None), ErrorCode.InvalidInput, "null create input refused with contract error");
                 VerifyBrief(db);
@@ -219,7 +222,7 @@ internal static class Program
         finally { dir.Delete(true); }
     }
 
-    static void VerifyDecisionLifecycle(SqliteRoomStore db, string path)
+    static void VerifyDecisionLifecycle(SqliteRoomStore db, string path, DateTimeOffset now)
     {
         var room = FreshRunning(db);
         var previousTurn = Request(room);
@@ -230,7 +233,7 @@ internal static class Program
         var actor = new Caller(Author.AgentId);
         ToolRequest Tool() => new("fixture.read", room.RoomId, Author.AgentId, turn.TurnId, ImmutableDictionary<string,string>.Empty, ToolEffect.Read, Guid.NewGuid());
         ActionDecision Decision(ToolRequest tool, PolicyDecision state) => new(Guid.NewGuid(), room.RoomId, turn.TurnId, tool.IdempotencyKey,
-            tool.ComputeDigest(),room.PolicyVersion,room.Version,Operator.ActorId,DateTimeOffset.UtcNow.AddHours(1),state);
+            tool.ComputeDigest(),room.PolicyVersion,room.Version,Operator.ActorId,now.AddHours(1),state);
         foreach (var state in new[]{ PolicyDecision.Denied, PolicyDecision.Permitted })
         {
             var directTool = Tool();
@@ -284,7 +287,7 @@ internal static class Program
         Refuses(()=>db.ClaimApprovedActionAsync(actor,completed,None),ErrorCode.Denied,"effect cannot use a settled turn");
         Append(db,room,"cancel",new StateWrite(RoomState.Cancelled,RoomReasons.OperatorCancel));
     }
-    static void VerifyEffects(SqliteRoomStore db, string path, Room room)
+    static void VerifyEffects(SqliteRoomStore db, string path, Room room, DateTimeOffset now)
     {
         var req = Request(room); room = db.ClaimAsync(req, room.Version, None).Result.Room;
         var caller = new Caller(Author.AgentId);
@@ -294,17 +297,17 @@ internal static class Program
             var decision = new ActionDecision(Guid.NewGuid(), room.RoomId, req.TurnId, tool.IdempotencyKey, tool.ComputeDigest(), room.PolicyVersion, room.Version, Operator.ActorId, expiry, mode);
             room = db.RecordDecisionAsync(decision, None).Result; return decision;
         }
-        var stale = Tool(); var decision = Decide(stale, DateTimeOffset.UtcNow.AddHours(1));
+        var stale = Tool(); var decision = Decide(stale, now.AddHours(1));
         Check(db.FindDecisionAsync(room.RoomId, stale.IdempotencyKey, None).Result == decision &&
             db.FindDecisionAsync(Guid.NewGuid(), stale.IdempotencyKey, None).Result == null, "protected decision lookup is room-local");
         Check(db.RecordDecisionAsync(decision, None).Result.Version == room.Version, "identical decision replay has no side effects");
         room = Append(db, room, "post", Text("invalidate approval"));
         Refuses(() => db.ClaimApprovedActionAsync(caller, stale, None), ErrorCode.StaleVersion, "room advance invalidates the approval's post-decision version");
-        var expired = Tool(); Decide(expired, DateTimeOffset.UtcNow.AddSeconds(-5));
+        var expired = Tool(); Decide(expired, now.AddSeconds(-5));
         Refuses(() => db.ClaimApprovedActionAsync(caller, expired, None), ErrorCode.Denied, "expired approval refused");
-        var denied = Tool(); Decide(denied, DateTimeOffset.UtcNow.AddHours(1), PolicyDecision.Denied);
+        var denied = Tool(); Decide(denied, now.AddHours(1), PolicyDecision.Denied);
         Refuses(() => db.ClaimApprovedActionAsync(caller, denied, None), ErrorCode.Denied, "denied decision cannot authorize execution");
-        var valid = Tool(); Decide(valid, DateTimeOffset.UtcNow.AddHours(1));
+        var valid = Tool(); Decide(valid, now.AddHours(1));
         Refuses(() => db.ClaimApprovedActionAsync(new(Critic.AgentId), valid, None), ErrorCode.Denied, "requesting agent identity bound to effect");
         Refuses(() => db.ClaimApprovedActionAsync(caller, valid with { Arguments = valid.Arguments.Add("extra", "value") }, None), ErrorCode.Denied, "altered tool digest cannot consume approval");
         var claim = db.ClaimApprovedActionAsync(caller, valid, None).Result;
@@ -316,13 +319,48 @@ internal static class Program
         db.CompleteActionAsync(room.RoomId, valid.IdempotencyKey, claim.ClaimToken!.Value, answer, None).Wait();
         db.CompleteActionAsync(room.RoomId, valid.IdempotencyKey, claim.ClaimToken.Value, answer, None).Wait();
         Check(db.ClaimApprovedActionAsync(caller, valid, None).Result.PriorResult == answer, "completed effect returns original result without execution token");
-        var abandoned = Tool(); Decide(abandoned, DateTimeOffset.UtcNow.AddHours(1)); db.ClaimApprovedActionAsync(caller, abandoned, None).Wait();
+        var abandoned = Tool(); Decide(abandoned, now.AddHours(1)); db.ClaimApprovedActionAsync(caller, abandoned, None).Wait();
         Check(db.RecoverIncompleteAsync(None).Result.Contains(room.RoomId) &&
             db.ClaimApprovedActionAsync(caller, abandoned, None).Result.Disposition == ClaimDisposition.RecoveredUnknown &&
             db.GetAsync(room.RoomId, None).Result.State == RoomState.Paused, "interrupted effect and turn recover to Unknown and pause active room");
         Immutable(path, "UPDATE decisions SET data=x'00'", "decision update refused");
         Immutable(path, "DELETE FROM decisions", "decision delete refused");
         Immutable(path, "INSERT OR REPLACE INTO decisions SELECT * FROM decisions LIMIT 1", "decision replacement refused");
+    }
+    // Rule 2.6 as amended by Amendment 3: an interrupted or late Unknown stays Unknown; everything else is Cancelled.
+    static void VerifyLateUnknown(SqliteRoomStore db)
+    {
+        var usage = new TokenUsage(9, 4);
+        foreach (var stop in new[] { "interrupted", "Paused", "Cancelled" })
+            foreach (var status in new[] { TurnStatus.Unknown, TurnStatus.Success, TurnStatus.Failed, TurnStatus.TimedOut })
+            {
+                var room = FreshRunning(db); var req = Request(room); room = db.ClaimAsync(req, room.Version, None).Result.Room;
+                room = stop switch
+                {
+                    "interrupted" => Start(db, Append(db, room, "pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause))),
+                    "Paused" => Append(db, room, "pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause)),
+                    _ => Append(db, room, "cancel", new StateWrite(RoomState.Cancelled, RoomReasons.OperatorCancel))
+                };
+                bool success = status == TurnStatus.Success, unknown = status == TurnStatus.Unknown;
+                var message = success ? Answer(req, "late " + stop) : null;
+                var result = new TurnResult(status, message?.Content, usage, unknown ? "runtime.cleanup_unverified" : status == TurnStatus.Failed ? "provider.stop" : null,
+                    unknown ? ["late position"] : []);
+                room = db.CompleteAsync(room.RoomId, req.TurnId, result, message, None).Result;
+                var events = Events(db, room).Items;
+                Check(events.Last().Turn is { } t && t.TurnId == req.TurnId && t.Usage == usage && t.Disagreements.IsEmpty &&
+                    t.Status == (unknown ? TurnStatus.Unknown : TurnStatus.Cancelled) &&
+                    t.DiagnosticCode == (unknown ? "runtime.cleanup_unverified" : null) && events.All(e => e.Message?.TurnId != req.TurnId),
+                    unknown ? $"{stop} completion submitted as Unknown with disagreements is stored as Unknown with its diagnostic and usage, no disagreements and no message"
+                        : $"{stop} completion submitted as {status} is stored as Cancelled with its usage exactly as before");
+                if (unknown)
+                {
+                    Check(db.CompleteAsync(room.RoomId, req.TurnId, result, message, None).Result.Version == room.Version &&
+                        Events(db, room).Items.Length == events.Length, $"identical {stop} Unknown completion replays its receipt without an event");
+                    Refuses(() => db.CompleteAsync(room.RoomId, req.TurnId, result with { DiagnosticCode = "runtime.other" }, null, None),
+                        ErrorCode.Conflict, $"different second completion of a {stop} Unknown conflicts");
+                }
+                if (room.State == RoomState.Running) Append(db, room, "cancel", new StateWrite(RoomState.Cancelled, RoomReasons.OperatorCancel));
+            }
     }
     static void VerifyLate(SqliteRoomStore db, string path)
     {
