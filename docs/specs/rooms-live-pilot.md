@@ -97,3 +97,13 @@ Paths: `src/Poe.Providers`, `src/Poe.Runtime.Windows.Collaboration`, their test 
   - `NativeAdapter`: removing `!pendingClientPolicy` from `Enabled` passes every check today. Add the check that fails.
 - For each guard added or newly covered, record in the PR the single-line change that was tried and the test that failed.
 
+##### Revision 1, build notes (4 December 2026)
+
+Recorded by the spec owner after the build. The decisions above stand.
+
+- The builder found more tools registered under the old vector than `view_image`. Decision 6 is met by switching off everything a fixed argument can switch off at the pinned version, not only the one flag named above. `NativeInvocation.cs` is the vector and `providers.md` holds the evidence for each argument and the tool table.
+- Codex `update_plan` is off by default at the pinned version. The sentence above that it is registered whatever flags are passed was wrong. It remains accepted under decision 6 if a later version turns it on.
+- Codex reads administrator-managed configuration on Windows that `--ignore-user-config` does not suppress, so decision 6a applies to it: `%ProgramData%\OpenAI\Codex` and `HKLM\SOFTWARE\Policies\OpenAI\Codex`.
+- Rows the builder could not establish are marked unverified in `providers.md`. No argument has been run against a real client. A mistyped `--disable` key stops the client at start. An ignored `-c` or `--settings` key would leave its tool on without any error, so the operator drill in PR 3b has to confirm the tool list from the client's own transcript (decision 6b) before a seat is enabled.
+- The overnight author's Codex arguments in `src/PoeWin/SubscriptionCli.cs` are a separate vector and are unchanged here.
+
