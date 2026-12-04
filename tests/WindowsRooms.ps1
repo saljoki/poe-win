@@ -122,7 +122,8 @@ function Wait-AccountIdle($Account,[int]$Seconds=30) {
 function Invoke-Enrolment([string]$Mode,[string]$Fragment) {
     $environment = @{POE_DRILL_MODE=$Mode;POE_DRILL_REPO=$repo;POE_DRILL_HOST=$hostAccount.Name;POE_DRILL_FRAGMENT=$Fragment;
         POE_DRILL_CLAUDE=$claudeAccount.Name;POE_DRILL_CLAUDE_PW=$claudeAccount.Plain;POE_DRILL_CODEX=$codexAccount.Name;POE_DRILL_CODEX_PW=$codexAccount.Plain;
-        POE_DRILL_CLAUDE_EXE=(Join-Path $standInDir 'claude.exe');POE_DRILL_CODEX_EXE=(Join-Path $standInDir 'codex.exe')}
+        POE_DRILL_CLAUDE_EXE=(Join-Path $standInDir 'claude.exe');POE_DRILL_CODEX_EXE=(Join-Path $standInDir 'codex.exe')
+        POE_DRILL_WRITABLE_EXE=(Join-Path $standInDir 'writable\claude.exe')}
     foreach ($key in $environment.Keys) { [Environment]::SetEnvironmentVariable($key,$environment[$key]) }
     try {
         $output = & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $work 'enrol.ps1') 2>&1
@@ -289,6 +290,7 @@ switch ($env:POE_DRILL_MODE) {
     'same-account' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE -Codex $claude -CodexExe $env:POE_DRILL_CODEX_EXE }
     'host-as-seat' { $fragment = & $script -RoomsHost $env:POE_DRILL_CLAUDE -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
     'shim' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe (Join-Path $env:SystemRoot 'System32\cmd.exe') }
+    'writable-folder' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe $env:POE_DRILL_WRITABLE_EXE }
     'remove' { $fragment = & $script -Remove }
     default { throw 'Unknown drill mode' }
 }
@@ -402,14 +404,27 @@ try {
         ($drillGrantees -join ',') -cne ((@('S-1-5-18','S-1-5-32-544',$claudeAccount.Sid,$codexAccount.Sid) | Sort-Object -Unique) -join ',')) { Fail "rooms-drill has unexpected rules: $($drillRules.Sddl)" }
     Pass 'decision 25: enrolment creates rooms-drill owned by Administrators, protected, readable by the two seats only'
     $before = (Get-FileHash "$root\rooms-seat-claude\seat.json").Hash + (Get-FileHash "$root\rooms-seat-codex\seat.json").Hash
-    foreach ($mode in @('same-account','host-as-seat','shim')) {
+    # A copy of the stand-in in a folder under the stand-in folder that Users may write to.
+    $writable = Join-Path $standInDir 'writable'
+    [IO.Directory]::CreateDirectory($writable) | Out-Null
+    $writableRules = Get-Acl -LiteralPath $writable
+    $writableRules.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'S-1-5-32-545','Modify','ContainerInherit,ObjectInherit','None','Allow'))
+    Set-Acl -LiteralPath $writable -AclObject $writableRules
+    Copy-Item -LiteralPath $StandIn -Destination (Join-Path $writable 'claude.exe')
+    $drillBefore = (Get-Acl -LiteralPath (Get-PoeRoomDrillFolder $root)).Sddl
+    $tasksBefore = @(@('claude','codex') | ForEach-Object { (Get-ScheduledTask -TaskPath '\' -TaskName (Get-PoeRoomSeatTaskName $_)).Actions[0].Execute })
+    foreach ($mode in @('same-account','host-as-seat','shim','writable-folder')) {
         $refused = Invoke-Enrolment $mode (Join-Path $work "$mode.json")
         if (-not $refused.Code) { Fail "enrolment accepted $mode" }
         Write-Host ($refused.Output.Trim() -split "`n" | Select-Object -Last 3)
+        if ($mode -ceq 'writable-folder' -and (-not $refused.Output.Contains("is in $writable,") -or -not $refused.Output.Contains('Enrolment changed nothing') -or
+            -not $refused.Output.Contains('icacls'))) { Fail "enrolment did not name the writable folder: $($refused.Output)" }
     }
     $after = (Get-FileHash "$root\rooms-seat-claude\seat.json").Hash + (Get-FileHash "$root\rooms-seat-codex\seat.json").Hash
-    if ($before -cne $after) { Fail 'a refused enrolment changed a seat record' }
+    $tasksAfter = @(@('claude','codex') | ForEach-Object { (Get-ScheduledTask -TaskPath '\' -TaskName (Get-PoeRoomSeatTaskName $_)).Actions[0].Execute })
+    if ($before -cne $after -or ($tasksBefore -join '|') -cne ($tasksAfter -join '|') -or (Get-Acl -LiteralPath (Get-PoeRoomDrillFolder $root)).Sddl -cne $drillBefore) { Fail 'a refused enrolment changed a seat record, task or rooms-drill' }
     Pass 'enrolment refuses one account for two seats, the host as a seat and a shim, and changes no record'
+    Pass 'enrolment refuses an executable in a folder Users may write, naming the folder, and changes nothing'
     $again = Invoke-Enrolment 'enrol' (Join-Path $work 'again.json')
     if ($again.Code -or [IO.File]::ReadAllText((Join-Path $work 'again.json')) -cne $fragmentText) { Fail "re-run changed the fragment or failed: $($again.Output)" }
     Pass 're-running enrolment keeps the same seats'

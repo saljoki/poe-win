@@ -73,6 +73,13 @@ try {
             if ($scriptFile.PSProvider.Name -ne 'FileSystem' -or $scriptFile.PSIsContainer -or ($scriptFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Use the installed $family entry point." }
         }
         Assert-PoeSeatExecutableName $family $file.FullName $(if ($scriptFile) { $scriptFile.FullName } else { $null })
+        # A client that an ordinary account could change, in its folder or above it, is refused before any change.
+        $located = @(,@('executable',$file.FullName))
+        if ($scriptFile) { $located += ,@('script',$scriptFile.FullName) }
+        foreach ($entry in $located) {
+            $refusal = Get-PoeExecutableLocationRefusal $family $entry[0] $entry[1] (Get-PoeExecutableLocationEvidence $entry[1])
+            if ($refusal) { throw $refusal }
+        }
         $plans += [pscustomobject]@{Family=$family;Credential=$credential;Sid=(Get-PoeLocalSid $credential.UserName "$family seat account");
             Executable=$file.FullName;Script=$(if ($scriptFile) { $scriptFile.FullName } else { $null });
             Model=$(if ($family -eq 'claude') { $ClaudeModel } else { $CodexModel })}

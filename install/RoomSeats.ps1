@@ -173,6 +173,11 @@ function Remove-PoeSeatEntry([string]$Entry) {
 
 function Get-PoeSeatEntryNames([string]$Path) { @([IO.Directory]::EnumerateFileSystemEntries($Path) | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object) }
 
+# The folders uninstall checks and then removes with every entry: both seat folders and rooms-drill.
+function Get-PoeRoomSeatFolders([string]$Root) {
+    @(@('claude','codex') | ForEach-Object { Join-Path $Root "rooms-seat-$_" }) + @(Get-PoeRoomDrillFolder $Root)
+}
+
 # A seat folder must not be a link, and uninstall refuses one that holds a plain subfolder.
 # Uninstall.ps1 calls this before it changes anything.
 function Assert-PoeRoomSeatDirectoryRemovable([string]$Path) {
@@ -384,8 +389,7 @@ function Close-PoeDrillWindow([string]$Root,[ValidateSet('claude','codex')][stri
 
 
 # --- Where a client executable may live (from the audit of Part A) ------------------------------------
-# Pure rules over the evidence Get-PoeEntryEvidence reads; the operator drill uses them and enrolment
-# will. The executable's own folder: nobody but Administrators, SYSTEM or TrustedInstaller may create,
+# Pure rules over the evidence Get-PoeEntryEvidence reads; the operator drill and enrolment use them. The executable's own folder: nobody but Administrators, SYSTEM or TrustedInstaller may create,
 # write, delete or change permissions in it, inherit-only entries included (Test-PoeProgramDataGuard).
 function Test-PoeExecutableFolderEvidence($Evidence) { if ($null -eq $Evidence) { return $false }; Test-PoeProgramDataGuard $Evidence }
 
@@ -422,4 +426,40 @@ function Get-PoeExecutableLocationFault([string]$Folder,$Evidence) {
         if (-not (Test-PoeAncestorFolderEvidence $Evidence[$path])) { return $path }
     }
     return $null
+}
+
+# The folder that holds a file, by its Windows path, on any platform (C:\x.exe gives C:\).
+function Get-PoeWindowsParent([string]$File) {
+    if ($File -notmatch '\A[A-Za-z]:\\') { throw "Use an absolute local path: $File" }
+    $folder = $File.Substring(0, $File.TrimEnd('\').LastIndexOf('\'))
+    if ($folder.Length -eq 2) { return $folder + '\' }
+    return $folder
+}
+
+# Enrolment's refusal for a client an ordinary account could change: $null when the folder and every
+# ancestor pass, else the message, which names the folder, says what is wrong and what to do. Label is
+# 'executable' or 'script'. Pure: Evidence maps each path to what Get-PoeEntryEvidence read for it.
+function Get-PoeExecutableLocationRefusal([string]$Family,[string]$Label,[string]$File,$Evidence) {
+    $folder = Get-PoeWindowsParent $File
+    $fault = Get-PoeExecutableLocationFault $folder $Evidence
+    if (-not $fault) { return $null }
+    if ($fault -ceq $folder) {
+        return ("The $Family $Label $File is in $folder, which lets an account other than Administrators, SYSTEM or TrustedInstaller " +
+            "create, write, delete or change permissions in it, or is not a plain folder they own. Enrolment changed nothing. " +
+            "Give the folder its own rules, as docs/collaboration/release.md, step 3 does, then run this script again: " +
+            "icacls `"$folder`" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' " +
+            "and icacls `"$folder`" /setowner '*S-1-5-32-544'.")
+    }
+    return ("The $Family $Label $File is under $fault, which an ordinary account could rename, delete or replace, or which is a link " +
+        "or not owned by Administrators, SYSTEM or TrustedInstaller. Enrolment changed nothing. Install the client under " +
+        "C:\Program Files as docs/collaboration/release.md, step 3 describes, then run this script again.")
+}
+
+# What Get-PoeEntryEvidence reads for a file's folder and every ancestor. An entry that cannot be read is
+# left out, so the rule above refuses it.
+function Get-PoeExecutableLocationEvidence([string]$File) {
+    $folder = Get-PoeWindowsParent $File
+    $evidence = @{}
+    foreach ($path in @(@($folder) + @(Get-PoeAncestorPaths $folder))) { try { $evidence[$path] = Get-PoeEntryEvidence $path $true } catch { } }
+    return $evidence
 }

@@ -71,6 +71,23 @@ $map['C:\Program Files\PoeClients']=$userWritable
 Check ((Get-PoeExecutableLocationFault $exeFolder $map) -ceq 'C:\Program Files\PoeClients') 'executable location: the first ancestor that fails is named'
 $map['C:\Program Files\PoeClients']=$protectedFolder; $map[$exeFolder]=$programFiles
 Check ((Get-PoeExecutableLocationFault $exeFolder $map) -ceq $exeFolder) 'executable location: an executable folder that fails its rule is named'
+# Enrolment's refusal (from the review of Part B): the same rules, with a message that names the folder and says what to do.
+Check ((Get-PoeWindowsParent 'C:\Program Files\PoeClients\claude.exe') -ceq 'C:\Program Files\PoeClients' -and (Get-PoeWindowsParent 'C:\claude.exe') -ceq 'C:\') 'enrolment: the folder of a client is read from its Windows path'
+$exeFile="$exeFolder\claude.exe"
+$map[$exeFolder]=$protectedFolder
+Check ($null -eq (Get-PoeExecutableLocationRefusal 'claude' 'executable' $exeFile $map)) 'enrolment: a client in a protected folder under the default Program Files is accepted'
+$map[$exeFolder]=$programFiles
+$message=Get-PoeExecutableLocationRefusal 'claude' 'executable' $exeFile $map
+Check ($message.Contains("The claude executable $exeFile is in $exeFolder,") -and $message.Contains('Enrolment changed nothing') -and
+    $message.Contains("icacls `"$exeFolder`" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'") -and
+    $message.Contains("icacls `"$exeFolder`" /setowner '*S-1-5-32-544'")) 'enrolment: a client folder that inherits the rules of Program Files is refused, naming it, with the icacls commands of release.md'
+$map[$exeFolder]=$userWritable
+Check ((Get-PoeExecutableLocationRefusal 'codex' 'script' $exeFile $map).Contains("The codex script $exeFile is in $exeFolder,")) 'enrolment: a script in a folder Users may write is refused, naming it'
+$map[$exeFolder]=$protectedFolder; $map['C:\Program Files\PoeClients']=$userWritable
+$message=Get-PoeExecutableLocationRefusal 'claude' 'executable' $exeFile $map
+Check ($message.Contains('is under C:\Program Files\PoeClients, which an ordinary account could rename') -and $message.Contains('Enrolment changed nothing')) 'enrolment: a client under a folder an ordinary account may rename is refused, naming that folder'
+$map['C:\Program Files\PoeClients']=$protectedFolder; $map.Remove('C:\')
+Check ((Get-PoeExecutableLocationRefusal 'claude' 'executable' $exeFile $map).Contains('is under C:\,')) 'enrolment: a folder whose rules could not be read is refused'
 # Decision 25 as amended: the window file is UTF-8 without a byte-order mark.
 $bytes=Get-PoeDrillWindowBytes ([DateTime]::SpecifyKind([DateTime]'2026-12-04T10:00:00',[DateTimeKind]::Utc)) ([DateTime]::SpecifyKind([DateTime]'2026-12-04T10:45:00',[DateTimeKind]::Utc))
 Check ($bytes[0] -eq [byte][char]'{' -and [Text.Encoding]::UTF8.GetString($bytes) -ceq '{"OpenedUtc":"2026-12-04T10:00:00Z","ExpiresUtc":"2026-12-04T10:45:00Z"}') 'decision 25: the window file is {"OpenedUtc","ExpiresUtc"} in UTF-8 with no byte-order mark'
@@ -199,6 +216,17 @@ try {
     Assert-PoeRoomSeatDirectoryRemovable $drill
     Remove-PoeRoomSeatDirectory $drill -Everything
     Check (-not [IO.Directory]::Exists($drill) -and $script:closedAt.Count -eq 1 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'decision 25: -Remove and uninstall close rooms-drill, remove every entry without following links, and remove it'
+    # Uninstall.ps1's folder list, run as Uninstall.ps1 runs it: both seat folders and rooms-drill, every entry.
+    $uninstallRoot=[IO.Directory]::CreateDirectory((Join-Path $tmp 'uninstall-root')).FullName
+    foreach ($name in @('rooms-seat-claude','rooms-drill')) { [IO.Directory]::CreateDirectory((Join-Path $uninstallRoot $name)) | Out-Null }
+    foreach ($name in @('seat.json','ticket.json','planted.txt')) { [IO.File]::WriteAllText((Join-Path $uninstallRoot "rooms-seat-claude\$name"),'x') }
+    foreach ($name in @('claude.json','codex.json')) { [IO.File]::WriteAllText((Join-Path $uninstallRoot "rooms-drill\$name"),'{}') }
+    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $uninstallRoot 'rooms-drill\old.json') -Target $outside)
+    $folders=@(Get-PoeRoomSeatFolders $uninstallRoot)
+    Check ((($folders | ForEach-Object { Split-Path -Leaf $_ }) -join ',') -ceq 'rooms-seat-claude,rooms-seat-codex,rooms-drill') 'uninstall: the folders it removes are both seat folders and rooms-drill'
+    foreach ($folder in $folders) { Assert-PoeRoomSeatDirectoryRemovable $folder }
+    foreach ($folder in $folders) { Remove-PoeRoomSeatDirectory $folder -Everything }
+    Check (@(Get-PoeSeatEntryNames $uninstallRoot).Count -eq 0 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'uninstall: rooms-drill with its windows and a link, and a seat folder with planted content, are removed; the link target stays'
     $seatSid='S-1-5-21-1-2-3-1101'
     $opened=[DateTime]::SpecifyKind([DateTime]'2026-12-04T10:00:00',[DateTimeKind]::Utc)
     Expect-Refusal { Open-PoeDrillWindow $tmp 'claude' $seatSid $opened $opened.AddHours(2).AddSeconds(1) } 'at most two hours' 'decision 25: the opening helper refuses a span over two hours'
@@ -286,10 +314,13 @@ $changes=@(foreach ($name in $changeNames) { Get-Calls $ast $name }) + @(Get-Mem
 foreach ($name in $changeNames) { Check (@(Get-Calls $ast $name).Count -ge 1) "Enable-RoomSeats calls $name" }
 $batchCalls=@(Get-Calls $ast 'Enable-PoeBatchLogon')
 $firstChange=(@(Get-At ($changes+$batchCalls)) | Measure-Object -Minimum).Minimum
-foreach ($guard in @('Test-PoeProgramDataGuard','Assert-PoeRoomSeatIdentities','Assert-PoeSeatExecutableName','Get-PoeLocalSid','Get-FileHash')) {
+foreach ($guard in @('Test-PoeProgramDataGuard','Assert-PoeRoomSeatIdentities','Assert-PoeSeatExecutableName','Get-PoeLocalSid','Get-FileHash','Get-PoeExecutableLocationRefusal')) {
     $at=@(Get-At @(Get-Calls $ast $guard))
     Check ($at.Count -ge 1 -and @($at | Where-Object { $_ -gt $firstChange }).Count -eq 0) "Enable-RoomSeats checks $guard before its first change"
 }
+Check ($text.Contains("`$located = @(,@('executable',`$file.FullName))") -and $text.Contains("`$located += ,@('script',`$scriptFile.FullName)") -and
+    $text.Contains('Get-PoeExecutableLocationRefusal $family $entry[0] $entry[1] (Get-PoeExecutableLocationEvidence $entry[1])') -and
+    $text.Contains('if ($refusal) { throw $refusal }')) 'enrolment checks the location of each seat''s executable and of its script'
 $buildAt=@(Get-At @(Get-Calls $ast 'Get-PoeSeatBuildMessage'))
 Check ($buildAt.Count -eq 1 -and $buildAt[0] -lt $firstChange -and $buildAt[0] -gt (@(Get-At @(Get-Calls $ast 'Get-FileHash')) | Measure-Object -Minimum).Minimum) 'decision 24: Enable-RoomSeats reports each recognised build after hashing and before its first change'
 # A5: batch logon (where Windows first tests each password) for every seat, before any folder, record or task.
@@ -351,6 +382,6 @@ $tasks=[regex]::Matches($text,"'(Poe[A-Za-z]+-[A-Za-z-]+)'") | ForEach-Object { 
 Check ((@($tasks) -join ',') -ceq 'PoeRooms-Seat-Claude,PoeRooms-Seat-Codex') 'Enable-RoomSeats names only the seat tasks'
 $uninstall=Get-Content -Raw -LiteralPath (Join-Path $install 'Uninstall.ps1')
 Check ($uninstall.Contains("'PoeRooms-Seat-Claude','PoeRooms-Seat-Codex'") -and $uninstall.Contains('Remove-PoeRoomSeatDirectory')) 'Uninstall removes the seat tasks and folders'
-Check ($uninstall -match '\$seatFolders = .*\+ @\(Get-PoeRoomDrillFolder \(Split-Path \$state\)\)') 'decision 25: Uninstall checks and removes rooms-drill with the seat folders'
+Check ($uninstall.Contains('$seatFolders = Get-PoeRoomSeatFolders (Split-Path $state)') -and @(Get-Calls $uninstallAst 'Get-PoeRoomSeatFolders').Count -eq 1) 'decision 25: Uninstall checks and removes rooms-drill with the seat folders'
 $batch=Get-Content -Raw -LiteralPath (Join-Path $install 'BatchLogon.ps1')
 Check ($batch.Contains("'PoeRooms-Seat-Claude','PoeRooms-Seat-Codex'")) 'batch logon grants for seat accounts stay while their tasks exist'
