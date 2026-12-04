@@ -68,7 +68,10 @@ internal sealed class WindowsManagedPolicyProbe : IManagedPolicyProbe
         return ManagedSourceState.Absent;
     }
 
-    internal static FolderEvidence ReadFolder(string path)
+    internal static FolderEvidence ReadFolder(string path)=>ReadEntry(path,directory:true);
+
+    // The same evidence for a file: PlainDirectory then means a plain file that is not a link.
+    internal static FolderEvidence ReadEntry(string path,bool directory)
     {
         uint attributes=GetFileAttributesW(path);
         if(attributes==InvalidAttributes)
@@ -77,8 +80,10 @@ internal sealed class WindowsManagedPolicyProbe : IManagedPolicyProbe
             if(error is FileNotFound or PathNotFound)return new(false,false,null,false,[]);
             throw new System.ComponentModel.Win32Exception(error,"inspect "+path);
         }
-        if((attributes&DirectoryAttribute)==0 || (attributes&ReparseAttribute)!=0)return new(true,false,null,false,[]);
-        var security=new DirectoryInfo(path).GetAccessControl(AccessControlSections.Owner|AccessControlSections.Access);
+        if(((attributes&DirectoryAttribute)!=0)!=directory || (attributes&ReparseAttribute)!=0)return new(true,false,null,false,[]);
+        FileSystemSecurity security=directory
+            ? new DirectoryInfo(path).GetAccessControl(AccessControlSections.Owner|AccessControlSections.Access)
+            : new FileInfo(path).GetAccessControl(AccessControlSections.Owner|AccessControlSections.Access);
         var raw=new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(),0);
         var aces=new List<FolderAce>();
         if(raw.DiscretionaryAcl!=null)

@@ -9,7 +9,7 @@ try {
     . (Join-Path $PSScriptRoot 'TaskOwnership.ps1')
     $ownerFile = Join-Path $state 'task-owner'
     $taskTag = if ([IO.File]::Exists($ownerFile)) { [IO.File]::ReadAllText($ownerFile) } else { '' }
-    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-Live','PoeWin-LiveSetup','PoeWin-WhatsApp')
+    $tasks = @('PoeWin-Fixture','PoeWin-Recover','PoeWin-Health','PoeWin-Triage','PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight','PoeWin-Console','PoeWin-Interactive','PoeWin-Live','PoeWin-LiveSetup','PoeWin-WhatsApp','PoeRooms-Seat-Claude','PoeRooms-Seat-Codex')
     $restoreTask='PoeWin-RestoreWorkerRegistry'
     Assert-PoeTask $restoreTask $taskTag
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag -AllowRunningLive:($name -ceq 'PoeWin-Live') }
@@ -19,6 +19,9 @@ try {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
         }
     }
+    # Rooms seats: their tasks went with the list above; their tickets and enrolment records go here.
+    . (Join-Path $PSScriptRoot RoomSeats.ps1)
+    foreach ($family in @('claude','codex')) { Remove-PoeRoomSeatDirectory (Join-Path (Split-Path $state) "rooms-seat-$family") }
     . (Join-Path $PSScriptRoot WorkerPackage.ps1)
     $root=Split-Path $state
     $packageSid=$null

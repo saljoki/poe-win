@@ -66,10 +66,19 @@ internal static class SeatWorker
         return bytes;
     }
 
+    // The enrolment record must be owned by Administrators, SYSTEM or TrustedInstaller and writable by
+    // nobody else, so neither the host nor the seat can have written it.
+    internal static void RequireProtectedRecord(string path)
+    {
+        if(!ProgramDataAccess.Safe(WindowsManagedPolicyProbe.ReadEntry(path,directory:false)))
+            throw new UnauthorizedAccessException("The seat enrolment record is not protected. Re-run Enable-RoomSeats.ps1.");
+    }
+
     internal static async Task<int> ServeAsync(string home,string family,RoomPrompt renderer)
     {
         if(family is not ("claude" or "codex"))throw new ArgumentException("Unknown seat family");
         string directory=Path.Combine(home,"rooms-seat-"+family);
+        RequireProtectedRecord(Path.Combine(directory,SeatEnrollment.FileName));
         var record=SeatEnrollment.Parse(ReadBounded(Path.Combine(directory,SeatEnrollment.FileName),SeatEnrollment.MaxBytes));
         if(record.Family!=family)throw new InvalidDataException("Seat enrolment record names another family.");
         string image=Environment.ProcessPath??throw new InvalidDataException("Missing worker image");

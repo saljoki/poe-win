@@ -23,7 +23,7 @@ function Remove-PoeBatchGrant([string]$State,[string]$SidValue) {
 function Get-PoeBatchTaskSids([string]$State) {
     $tag=[IO.File]::ReadAllText((Join-Path $State 'task-owner'))
     if ($tag -cnotmatch '\APoeWin:[0-9a-f-]{36}\z') { throw 'Invalid task ownership record.' }
-    $names=@('PoeWin-Author','PoeWin-Reviewer','PoeWin-WhatsApp','PoeWin-Live','PoeWin-Console')
+    $names=@('PoeWin-Author','PoeWin-Reviewer','PoeWin-WhatsApp','PoeWin-Live','PoeWin-Console','PoeRooms-Seat-Claude','PoeRooms-Seat-Codex')
     foreach ($task in @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop)) {
         if ($task.TaskName -notin $names -or $task.Description -cne $tag) { continue }
         $account=$task.Principal.UserId

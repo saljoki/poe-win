@@ -339,6 +339,7 @@ internal static class RoomsPilot
         var path = Path.Combine(directory, SeatEnrollment.FileName);
         if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
             throw new UnauthorizedAccessException("Linked seat enrolment record.");
+        if (OperatingSystem.IsWindows()) SeatWorker.RequireProtectedRecord(path);
         using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (input.Length > SeatEnrollment.MaxBytes) throw new InvalidDataException("Seat enrolment record exceeds 4096 bytes.");
         var bytes = new byte[input.Length];
