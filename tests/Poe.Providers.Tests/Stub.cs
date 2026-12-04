@@ -24,7 +24,7 @@ internal static class Stub
         }
         else if (flags.FirstOrDefault()!="exec" || flags.LastOrDefault()!="-" || !flags.Contains("--json") || !flags.Contains("--ephemeral")
             || Option("--sandbox")!="read-only" || !flags.Contains("--ignore-user-config") || !flags.Contains("--ignore-rules")
-            || Option("-c")!="web_search=\"disabled\"" || !new[]{"apps","multi_agent","unified_exec","shell_tool"}
+            || Option("-c")!="web_search=\"disabled\"" || !new[]{"apps","multi_agent","unified_exec","shell_tool","view_image"}
                 .All(feature=>flags.Zip(flags.Skip(1)).Any(pair=>pair.First=="--disable" && pair.Second==feature))) return 2;
         var expected=new HashSet<string>(["SystemRoot","WINDIR","SystemDrive","DOTNET_ROOT","HOME","USERPROFILE","TMPDIR","TEMP","TMP","DOTNET_CLI_HOME"],
             StringComparer.OrdinalIgnoreCase);

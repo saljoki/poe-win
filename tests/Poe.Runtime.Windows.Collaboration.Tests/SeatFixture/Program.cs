@@ -19,6 +19,8 @@ internal static class FixedSeatProbe
         if (args is ["--fixed-descendant"]) { await Task.Delay(TimeSpan.FromMinutes(2)); return 0; }
         var family=Enum.GetValues<NativeFamily>().SingleOrDefault(f=>args.SequenceEqual(NativeInvocation.Arguments(f)));
         if (!args.SequenceEqual(NativeInvocation.Arguments(family))) return 3;
+        // Revision 1, decision 5: the pinned Codex vector must switch off view_image.
+        if (family==NativeFamily.Codex && !args.Zip(args.Skip(1)).Contains(("--disable","view_image"))) return 3;
         return await Run(family);
     }
 

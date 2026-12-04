@@ -2,6 +2,7 @@ namespace Poe.Providers;
 
 // These arguments and fixture environment have no account, token, endpoint or
 // executable selector. Runtime resolution and containment are owned by C05.
+// Each flag is fixed for the pinned client version; providers.md cites its source.
 public static class NativeInvocation
 {
     public static IReadOnlyList<string> Arguments(NativeFamily family) => family switch
@@ -11,7 +12,8 @@ public static class NativeInvocation
                    "--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"],
         NativeFamily.Codex =>
             ["exec","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules",
-                   "--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","-c","web_search=\"disabled\"","-"],
+                   "--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","--disable","view_image",
+                   "-c","web_search=\"disabled\"","-"],
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };
 
