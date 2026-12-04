@@ -313,7 +313,7 @@ internal static class RoomsPilot
             using var self = WindowsIdentity.GetCurrent();
             string install = Path.GetDirectoryName(Path.GetFullPath(root)) ?? throw new InvalidDataException("Missing Rooms installation.");
             seats = PlanSeats(options, self.User?.Value ?? throw new UnauthorizedAccessException("Missing Rooms account SID."),
-                Environment.ProcessPath, install, ReadEnrollment, TimeProvider.System, HostToken.GroupSids);
+                Environment.ProcessPath, install, ReadEnrollment, TimeProvider.System, HostToken.Read);
         }
         using var certificates = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         certificates.Open(OpenFlags.ReadOnly);
@@ -372,17 +372,17 @@ internal static class RoomsPilot
 
     // Startup refusals for Seats (decisions 14, 17, 20 and 21). Every refusal stops the host before it
     // opens its store or listener. enrolment reads the record that Enable-RoomSeats.ps1 wrote.
-    // hostGroups lists every group in the host's own token, deny-only groups included (decision 26).
+    // hostToken reads every group and privilege in the host's own token, whatever their attributes (decision 26).
     internal static IReadOnlyList<SeatActivation> PlanSeats(Options options, string hostSid, string? image, string install,
-        Func<string, SeatEnrollment> enrolment, TimeProvider clock, Func<IEnumerable<string>> hostGroups)
+        Func<string, SeatEnrollment> enrolment, TimeProvider clock, Func<HostTokenFacts> hostToken)
     {
         var entries = options.Seats ?? [];
         if (entries.Length == 0) return [];
-        bool administrator;
-        try { administrator = HostAdministrators.Carries(hostGroups()); }
-        catch (Exception e) when (e is not OutOfMemoryException) { throw new InvalidDataException("The Rooms host could not read the groups of its own token, so Seats stay off.", e); }
-        if (administrator)
-            throw new InvalidDataException("The Rooms host's token carries the Administrators group (enabled or deny-only). With Seats configured the host must run as an ordinary account.");
+        string? refusal;
+        try { refusal = HostTokenRule.Refusal(hostToken()); }
+        catch (Exception e) when (e is not OutOfMemoryException) { throw new InvalidDataException("The Rooms host could not read the groups and privileges of its own token, so Seats stay off.", e); }
+        if (refusal != null)
+            throw new InvalidDataException($"The Rooms host's token {refusal}. With Seats configured the host must run as an ordinary account.");
         if (entries.Length > 2) throw new InvalidDataException("Rooms allows at most two seats.");
         var now = clock.GetUtcNow();
         var families = new List<NativeFamily>();

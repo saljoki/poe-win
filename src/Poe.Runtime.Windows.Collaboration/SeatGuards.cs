@@ -87,11 +87,35 @@ internal static class SeatPreflight
     }
 }
 
-// Revision 3, decision 26: with Seats configured the host refuses to start if its own token carries the
-// Administrators group in any form, enabled or deny-only (a filtered administrator token lists it as
-// deny-only). This closes the gap that enrolment checks direct membership only.
-internal static class HostAdministrators
+// One group or privilege of a token with its attribute bits. The rule below ignores the attributes:
+// a deny-only group and a disabled privilege refuse as surely as enabled ones.
+internal sealed record HostTokenEntry(string Name, uint Attributes);
+internal sealed record HostTokenFacts(IReadOnlyList<HostTokenEntry> Groups, IReadOnlyList<HostTokenEntry> Privileges);
+
+// Revision 3, decision 26 as amended after the audit: with Seats configured the host refuses to start if
+// its own token carries the Administrators or Backup Operators group in any form, enabled or deny-only
+// (a filtered administrator token lists Administrators as deny-only), or holds any privilege below,
+// enabled or not. An ordinary account's token (SeChangeNotify, SeShutdown, SeUndock,
+// SeIncreaseWorkingSet, SeTimeZone) passes. This closes the gap that enrolment checks direct membership only.
+internal static class HostTokenRule
 {
-    internal static bool Carries(IEnumerable<string> groupSids) =>
-        groupSids.Any(sid => string.Equals(sid, ProgramDataAccess.Administrators, StringComparison.OrdinalIgnoreCase));
+    internal const string BackupOperators = "S-1-5-32-551";
+    internal static readonly string[] Groups = [ProgramDataAccess.Administrators, BackupOperators];
+    internal static readonly string[] Privileges = [
+        "SeTcbPrivilege", "SeCreateTokenPrivilege", "SeAssignPrimaryTokenPrivilege", "SeLoadDriverPrivilege", "SeDebugPrivilege",
+        "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege", "SeImpersonatePrivilege"];
+
+    static string GroupName(string sid) => sid == BackupOperators ? "Backup Operators" : "Administrators";
+
+    // The reason the host refuses, or null when the token passes.
+    internal static string? Refusal(HostTokenFacts token)
+    {
+        foreach (var group in token.Groups)
+            if (Groups.FirstOrDefault(g => string.Equals(g, group.Name, StringComparison.OrdinalIgnoreCase)) is { } sid)
+                return $"carries the {GroupName(sid)} group (enabled or deny-only)";
+        foreach (var privilege in token.Privileges)
+            if (Privileges.FirstOrDefault(p => string.Equals(p, privilege.Name, StringComparison.OrdinalIgnoreCase)) is { } name)
+                return $"holds {name} (enabled or not)";
+        return null;
+    }
 }
