@@ -116,6 +116,9 @@ foreach ($case in @(@('version',@{ClaudeVersion='2.1.336'}),@('key source',@{Cla
     Check ($null -ne $check) "decision 23: a successful Claude turn with an unexpected $($case[0]) in its init census fails the drill"
 }
 Check ($null -eq (Test-DrillClaudeInit (New-Capture 'claude' 1 @{ClaudeTools=@('EndConversation')}) '2.1.335')) 'decision 23: EndConversation alone is accepted'
+$apiKey = New-Capture 'claude' 1 @{ClaudeKeySource='ANTHROPIC_API_KEY'}
+$result = Summarise (New-Run @(Room 1 'completed' 'turnPlanFinished' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @((Capture-Entry $apiKey 'c1'),(Capture-Entry (New-Capture 'codex' 12) 'x1')))
+Check ($result.Summary.Verdict -ceq 'FAIL' -and $result.Summary.Problems[0] -clike "*Claude's init event did not check out*key source ANTHROPIC_API_KEY*") 'decision 23: a successful Claude turn whose init event fails the check fails the drill'
 # The seat that got no turn because the room paused first.
 Check ((Get-DrillSecondRoomFamily @('claude','codex') (Room 1 'paused' 'turnFailed' @(Turn 1 1 'claude' 0 10 'failed' 'provider.failure'))) -ceq 'codex') 'step 4: a seat with no turn in a paused room gets a second room'
 Check ($null -eq (Get-DrillSecondRoomFamily @('claude','codex') (Room 1 'paused' 'turnFailed' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20 'failed' 'x'))))) 'step 4: no second room when every seat had a turn'

@@ -215,7 +215,7 @@ function Format-DrillCheckLine($Check) {
 
 function Test-DrillChecksPassed($Checks) { return (@($Checks | Where-Object { $_.Result -ceq 'FAIL' }).Count -eq 0) }
 
-function Get-DrillReenrol { 'Run install\Enable-RoomSeats.ps1 again (release.md, step 6) and restart the Rooms host.' }
+function Get-DrillReenrol { 'Run install\Enable-RoomSeats.ps1 again (release.md, step 5) and restart the Rooms host.' }
 
 function Test-DrillInstallCheck($Version,[bool]$ImageExists,[string]$Image) {
     if ($Version -isnot [string] -or $Version -cnotmatch '\A[0-9A-Fa-f]{64}\z') {
@@ -227,7 +227,7 @@ function Test-DrillInstallCheck($Version,[bool]$ImageExists,[string]$Image) {
 
 function Test-DrillSeatsEnrolledCheck($Families) {
     $list = @($Families)
-    if (-not $list.Count) { return New-DrillCheck 'seats.enrolled' 'FAIL' 'No seat is enrolled on this machine.' 'Enrol the seats with install\Enable-RoomSeats.ps1 (release.md, step 6).' }
+    if (-not $list.Count) { return New-DrillCheck 'seats.enrolled' 'FAIL' 'No seat is enrolled on this machine.' 'Enrol the seats with install\Enable-RoomSeats.ps1 (release.md, step 5).' }
     return New-DrillCheck 'seats.enrolled' 'PASS' "Enrolled: $($list -join ', ')."
 }
 
@@ -309,7 +309,7 @@ function Test-DrillExecutableProtectedCheck([string]$Family,$Evidence,$ScriptEvi
 
 function Test-DrillProfileCheck([string]$Family,[string]$ProfilePath) {
     if (-not $ProfilePath) {
-        return New-DrillCheck "seat.$Family.profile" 'FAIL' 'The seat account has no Windows profile, so it has never signed in.' 'Sign in to Windows as the seat once and complete the client sign-in (release.md, step 7).'
+        return New-DrillCheck "seat.$Family.profile" 'FAIL' 'The seat account has no Windows profile, so it has never signed in.' 'Sign in to Windows as the seat once and complete the client sign-in (release.md, step 6).'
     }
     return New-DrillCheck "seat.$Family.profile" 'PASS' "Profile $ProfilePath."
 }
@@ -398,7 +398,7 @@ function Test-DrillHostCheck($Processes,$HostSids,[string]$Image) {
     $sids = @($HostSids | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant() } | Sort-Object -Unique)
     if ($sids.Count -ne 1) { return New-DrillCheck 'host.process' 'FAIL' 'The seat records name different Rooms host accounts.' (Get-DrillReenrol) }
     $hosts = @($Processes | Where-Object { $_.Path -ieq $Image -and $_.CommandLine -cmatch '(?:\A|[\s"])rooms\s*\z' })
-    if (-not $hosts.Count) { return New-DrillCheck 'host.process' 'FAIL' 'The Rooms host (PoeWin.exe rooms) is not running.' 'Start the installed PoeWin.exe rooms as the Rooms host account (release.md, step 9).' }
+    if (-not $hosts.Count) { return New-DrillCheck 'host.process' 'FAIL' 'The Rooms host (PoeWin.exe rooms) is not running.' 'Start the installed PoeWin.exe rooms as the Rooms host account (release.md, step 8).' }
     if ($hosts.Count -gt 1) { return New-DrillCheck 'host.process' 'FAIL' "$($hosts.Count) Rooms hosts are running." 'Stop all but one.' }
     if ($hosts[0].Sid -ine $sids[0]) {
         return New-DrillCheck 'host.process' 'FAIL' "The Rooms host runs as $(Get-DrillShortSid $hosts[0].Sid), not the enrolled host $(Get-DrillShortSid $sids[0])." 'Stop it and start it as the enrolled Rooms host account.'
@@ -430,7 +430,7 @@ function Test-DrillPilotChecks($Pilot,$Records,[DateTime]$Now) {
     }
     if ((Get-DrillMember $Pilot 'Enabled') -ne $true) { $problems += 'Enabled is not true' }
     if ($problems.Count) {
-        $checks.Add((New-DrillCheck 'pilot.seats' 'FAIL' ("pilot.json: " + ($problems -join '; ') + '.') 'Copy the Seats fragment that Enable-RoomSeats.ps1 printed into rooms\pilot.json (release.md, step 8), then restart the host.'))
+        $checks.Add((New-DrillCheck 'pilot.seats' 'FAIL' ("pilot.json: " + ($problems -join '; ') + '.') 'Copy the Seats fragment that Enable-RoomSeats.ps1 printed into rooms\pilot.json (release.md, step 7), then restart the host.'))
     } else { $checks.Add((New-DrillCheck 'pilot.seats' 'PASS' "pilot.json has one entry per enrolled seat and each matches its record.")) }
     foreach ($family in $families) {
         $entry = @($seats | Where-Object { (Get-DrillMember $_ 'Family') -ceq $family }) | Select-Object -First 1

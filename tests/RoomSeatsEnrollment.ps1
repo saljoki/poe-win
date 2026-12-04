@@ -351,5 +351,6 @@ $tasks=[regex]::Matches($text,"'(Poe[A-Za-z]+-[A-Za-z-]+)'") | ForEach-Object { 
 Check ((@($tasks) -join ',') -ceq 'PoeRooms-Seat-Claude,PoeRooms-Seat-Codex') 'Enable-RoomSeats names only the seat tasks'
 $uninstall=Get-Content -Raw -LiteralPath (Join-Path $install 'Uninstall.ps1')
 Check ($uninstall.Contains("'PoeRooms-Seat-Claude','PoeRooms-Seat-Codex'") -and $uninstall.Contains('Remove-PoeRoomSeatDirectory')) 'Uninstall removes the seat tasks and folders'
+Check ($uninstall -match '\$seatFolders = .*\+ @\(Get-PoeRoomDrillFolder \(Split-Path \$state\)\)') 'decision 25: Uninstall checks and removes rooms-drill with the seat folders'
 $batch=Get-Content -Raw -LiteralPath (Join-Path $install 'BatchLogon.ps1')
 Check ($batch.Contains("'PoeRooms-Seat-Claude','PoeRooms-Seat-Codex'")) 'batch logon grants for seat accounts stay while their tasks exist'
