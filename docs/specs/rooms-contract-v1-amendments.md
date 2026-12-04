@@ -181,6 +181,7 @@ The engine overwrites an adapter's answer in three places. When the host is stop
 | Turn deadline or room deadline passed | `TimedOut` | `Unknown`, adapter's diagnostic |
 
 1. An adapter's `Unknown` is never rewritten. The turn is settled as `Unknown` with the adapter's diagnostic code and its reported usage, and with no message. The existing rule that an adapter cannot use the `engine.` diagnostic prefix still applies first.
+   - An adapter's `Unknown` never carries disagreements, and never the diagnostic `recoveredUnknown`, which is stored as `provider.diagnostic`. Startup recovery alone writes that code on a turn. (Added after the security audit of this change.)
    - A result whose status is `Unknown` stays `Unknown` even when the rest of it is refused. If it fails validation, or the reply screen refuses any of its text, the turn is settled `Unknown / provider.diagnostic`. Reported usage is kept only if it validates. Nothing else from the result is stored.
    - Rule 2.6 is amended to match. When the room is not Running as the completion commits, or the claim was interrupted, the store still discards the message and keeps the usage. It records the turn as `Cancelled` unless the submitted status is `Unknown`, which it records as `Unknown` with the submitted diagnostic code.
 2. Every other status keeps today's behaviour in all three situations. A late `Success`, `Failed`, `Denied`, `AuthRequired` or `UsageLimited` is still recorded as `Cancelled` or `TimedOut` exactly as now, and a thrown cancellation is still `Cancelled` or `TimedOut`.
