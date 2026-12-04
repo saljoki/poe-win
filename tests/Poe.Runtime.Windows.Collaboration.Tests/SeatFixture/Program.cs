@@ -19,8 +19,13 @@ internal static class FixedSeatProbe
         if (args is ["--fixed-descendant"]) { await Task.Delay(TimeSpan.FromMinutes(2)); return 0; }
         var family=Enum.GetValues<NativeFamily>().SingleOrDefault(f=>args.SequenceEqual(NativeInvocation.Arguments(f)));
         if (!args.SequenceEqual(NativeInvocation.Arguments(family))) return 3;
-        // Revision 1, decision 5: the pinned Codex vector must switch off view_image.
-        if (family==NativeFamily.Codex && !args.Zip(args.Skip(1)).Contains(("--disable","view_image"))) return 3;
+        // Revision 1, decisions 5 and 6: the stand-in refuses a vector that leaves a switchable tool on.
+        var pairs=args.Zip(args.Skip(1)).ToArray();
+        if (family==NativeFamily.Codex && (!new[]{"apps","multi_agent","unified_exec","shell_tool","view_image","goals","image_generation",
+                "hooks","sleep_tool","plugins","code_mode_host"}.All(key=>pairs.Contains(("--disable",key))) ||
+            !new[]{"web_search=\"disabled\"","tools.experimental_request_user_input.enabled=false","cloud.skills.enabled=false"}
+                .All(value=>pairs.Contains(("-c",value))))) return 3;
+        if (family==NativeFamily.Claude && !pairs.Contains(("--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}"))) return 3;
         return await Run(family);
     }
 

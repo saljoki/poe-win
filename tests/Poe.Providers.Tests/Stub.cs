@@ -19,12 +19,14 @@ internal static class Stub
         {
             if (flags.FirstOrDefault()!="-p" || Option("--tools")!="" || Option("--output-format")!="json"
                 || Option("--setting-sources")!="" || !flags.Contains("--strict-mcp-config")
-                || Option("--settings")!="{\"disableAllHooks\":true}" || Option("--mcp-config")!="{\"mcpServers\":{}}"
+                || Option("--settings")!="{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}" || Option("--mcp-config")!="{\"mcpServers\":{}}"
                 || !flags.Contains("--disable-slash-commands") || !flags.Contains("--no-session-persistence")) return 2;
         }
         else if (flags.FirstOrDefault()!="exec" || flags.LastOrDefault()!="-" || !flags.Contains("--json") || !flags.Contains("--ephemeral")
             || Option("--sandbox")!="read-only" || !flags.Contains("--ignore-user-config") || !flags.Contains("--ignore-rules")
-            || Option("-c")!="web_search=\"disabled\"" || !new[]{"apps","multi_agent","unified_exec","shell_tool","view_image"}
+            || !flags.Zip(flags.Skip(1)).Where(pair=>pair.First=="-c").Select(pair=>pair.Second).Order(StringComparer.Ordinal).SequenceEqual(
+                new[]{"web_search=\"disabled\"","tools.experimental_request_user_input.enabled=false","cloud.skills.enabled=false"}.Order(StringComparer.Ordinal))
+            || !new[]{"apps","multi_agent","unified_exec","shell_tool","view_image","goals","image_generation","hooks","sleep_tool","plugins","code_mode_host"}
                 .All(feature=>flags.Zip(flags.Skip(1)).Any(pair=>pair.First=="--disable" && pair.Second==feature))) return 2;
         var expected=new HashSet<string>(["SystemRoot","WINDIR","SystemDrive","DOTNET_ROOT","HOME","USERPROFILE","TMPDIR","TEMP","TMP","DOTNET_CLI_HOME"],
             StringComparer.OrdinalIgnoreCase);

@@ -113,8 +113,10 @@ internal static class Program
         var r=Registration(family);
         var turn=Request(r);
         IReadOnlyList<string> expectedArgs=family==NativeFamily.Claude
-            ? ["-p","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true}","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"]
-            : ["exec","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules","--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","--disable","view_image","-c","web_search=\"disabled\"","-"];
+            ? ["-p","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","json"]
+            : ["exec","--json","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--ignore-user-config","--ignore-rules","--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","--disable","view_image",
+                "--disable","goals","--disable","image_generation","--disable","hooks","--disable","sleep_tool","--disable","plugins","--disable","code_mode_host",
+                "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","cloud.skills.enabled=false","-"];
         Check(NativeInvocation.Arguments(family).SequenceEqual(expectedArgs),family+" complete fixed argument vector including empty arguments");
         foreach(var timer in new[]{false,true})
         {
