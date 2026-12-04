@@ -645,6 +645,8 @@ try {
     $recordRules = (Get-Acl -LiteralPath $recordPath).GetSecurityDescriptorSddlForm('Owner,Access')
     & icacls $recordPath /grant "*$($hostAccount.Sid):(W)" | Out-Null
     if ($LASTEXITCODE) { Fail 'could not open the record for the drill' }
+    Clear-Captures $claudeAccount
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
     try {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $unprotected = Start-Room 'Unprotected record' 'fixture-complete' 'fixture-complete'
@@ -663,7 +665,16 @@ try {
             Fail "unprotected record: room $($room.state) after $([int]$elapsed) s, client seen $clientSeen`: $text"
         }
         Pass "the seat worker refuses an enrolment record the host may write: the Claude turn is denied/runtime.attestation_failed after $([int]$elapsed) s and no client starts"
+        $captures = @(Get-Captures $claudeAccount)
+        if ($captures.Count -ne 1) { Fail "expected one capture from the worker's refusal, found $($captures.Count)" }
+        $capture = Read-Capture $captures[0].FullName
+        Show-Capture $capture
+        if ($capture.StoppedAt -cne 'worker.record' -or $capture.StopReason -notlike '*not protected*' -or $capture.ClientCreated -or
+            $null -ne $capture.Executable -or @($capture.Arguments).Count -ne 0 -or $null -ne $capture.Status) { Fail "unexpected capture of the worker's refusal: $([IO.File]::ReadAllText($captures[0].FullName))" }
+        Pass 'inside a window a worker that refuses before it connects leaves a capture with its reason'
+        Clear-Captures $claudeAccount
     } finally {
+        Close-DrillWindow 'claude'
         $restore = Get-Acl -LiteralPath $recordPath
         $restore.SetSecurityDescriptorSddlForm($recordRules,'Owner,Access')
         Set-Acl -LiteralPath $recordPath -AclObject $restore
@@ -761,8 +772,9 @@ $target = Join-Path $env:LOCALAPPDATA 'poe-link-target.txt'
 [IO.File]::WriteAllText($target,'host target')
 New-Item -ItemType HardLink -Path (Join-Path $folder 'linked.txt') -Value $target | Out-Null
 '@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($plant))
-    $planted = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) @{POE_SEAT_FOLDER="$root\rooms-seat-claude";POE_STALE_TICKET=$staleTicket}
+    # CreateProcessWithLogonW takes at most 1024 characters of command line, so the script travels in the environment.
+    $planted = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_PLANT') `
+        @{POE_PLANT=$plant;POE_SEAT_FOLDER="$root\rooms-seat-claude";POE_STALE_TICKET=$staleTicket}
     if ($planted.Code) { Fail "the host account could not plant entries: $($planted.Out) $($planted.Err)" }
     $plantedNames = @(Get-PoeSeatEntryNames "$root\rooms-seat-claude")
     $linkTarget = Join-Path (Get-ProfilePath $hostAccount.Sid) 'AppData\Local\poe-link-target.txt'
