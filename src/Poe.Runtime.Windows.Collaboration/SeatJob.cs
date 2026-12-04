@@ -190,7 +190,7 @@ internal static partial class SeatJob
             exit.TrySetResult(unchecked((int)code));exited=true;
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){outcome=Cancelled();}
-        catch(Exception e) when(BoundaryFailure(e)){outcome=Refuse();}
+        catch(Exception e) when(BoundaryFailure(e)){record?.Stop("job",SeatTurnRecord.Describe(e));outcome=Refuse();}
         finally
         {
             // Terminate even on normal leader exit. A descendant can still own a pipe endpoint.
@@ -209,7 +209,8 @@ internal static partial class SeatJob
             {
                 _=io.ContinueWith(static t=>_ = t.Exception,CancellationToken.None,
                     TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
-                if(exited)outcome=WindowsTurnLauncher.Stop(TurnStatus.Failed,"runtime.io_failed");
+                if(exited){record?.Stop("job",e is TimeoutException?"standard input or output did not finish within 3 s of the exit":SeatTurnRecord.Describe(e));
+                    outcome=WindowsTurnLauncher.Stop(TurnStatus.Failed,"runtime.io_failed");}
             }
         }
         return !clean?Unknown():cancel.IsCancellationRequested?Cancelled():outcome;

@@ -195,9 +195,9 @@ $result = Summarise (New-Run @(Room 1 'paused' 'turnFailed' @((Turn 1 1 'claude'
 Check (($result.Text -join ' ').Contains('standard output was over 128 KiB (500000 bytes), so the reader saw none')) 'output over the limit is named'
 
 # 7. A screened capture.
-$screened = New-Capture 'claude' 1 @{ExitCode=1;StderrHeadBase64=(B64 '[withheld by Poe: matched the host credential screen]');StderrScreened=$true;StderrLength=400;Status='failed';Diagnostic='provider.failure'}
+$screened = New-Capture 'claude' 1 @{ExitCode=1;StderrHeadBase64=(B64 '[withheld by Poe: matched the capture credential screen]');StderrScreened=$true;StderrLength=400;Status='failed';Diagnostic='provider.failure'}
 $result = Summarise (New-Run @(Room 1 'paused' 'turnFailed' @(Turn 1 1 'claude' 0 10 'failed' 'provider.failure')) @(Capture-Entry $screened 'c1'))
-Check (($result.Text -join "`n").Contains('(400 bytes, withheld by the credential screen)') -and ($result.Text -join "`n").Contains('| [withheld by Poe: matched the host credential screen]')) 'a screened capture shows the marker and says it was withheld'
+Check (($result.Text -join "`n").Contains('(400 bytes, withheld by the credential screen)') -and ($result.Text -join "`n").Contains('| [withheld by Poe: matched the capture credential screen]')) 'a screened capture shows the marker and says it was withheld'
 
 # 8. A missing capture: the window was not honoured.
 $result = Summarise (New-Run @(Room 1 'completed' 'turnPlanFinished' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @(Capture-Entry (New-Capture 'claude' 1) 'c1'))

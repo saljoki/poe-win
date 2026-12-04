@@ -43,7 +43,9 @@ internal static class DrillWindow
             if (!ProgramDataAccess.Safe(evidence())) return null;
             byte[] bytes = read();
             if (bytes.Length > MaxBytes) return null;
-            var document = JsonSerializer.Deserialize<Document>(bytes, Strict);
+            // A UTF-8 byte-order mark, as Windows PowerShell 5.1 writes, is allowed; UTF-16 still opens nothing.
+            ReadOnlySpan<byte> text = bytes.AsSpan().StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF]) ? bytes.AsSpan(3) : bytes;
+            var document = JsonSerializer.Deserialize<Document>(text, Strict);
             if (document is null) return null;
             var opened = Instant(document.OpenedUtc);
             var expiry = Instant(document.ExpiresUtc);
@@ -101,20 +103,42 @@ internal sealed record DrillCaptureFile(
     int CensusMalformedLines, string? ClaudeVersion, IReadOnlyList<string>? ClaudeTools, IReadOnlyList<string>? ClaudeMcpServers,
     string? ClaudeKeySource, long? ProcessesStarted, long? PeakJobBytes, long? LimitProcesses, long? LimitProcessBytes, long? LimitJobBytes);
 
+// Decision 25 as amended: the worker's screen for captures only, stricter than the host's. It withholds what
+// the host's predicate matches, and also a JSON Web Token, a Bearer token, or a token, key, secret, password
+// or cookie given as a name and a value. Prose that names a password without giving one passes.
+internal static class CaptureScreen
+{
+    static readonly TimeSpan Bound = TimeSpan.FromSeconds(2);
+    const RegexOptions Flags = RegexOptions.CultureInvariant | RegexOptions.IgnoreCase;
+    static readonly Regex Jwt = new(@"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", RegexOptions.CultureInvariant, Bound);
+    static readonly Regex Bearer = new(@"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}", Flags, Bound);
+    static readonly Regex Named = new(
+        @"[""']?(?:access_token|refresh_token|id_token|api_key|apikey|secret|password|authorization|set-cookie|cookie)[""']?\s*[:=]\s*(?:""[^""]{8,}""|'[^']{8,}'|[^\s""',;]{8,})",
+        Flags, Bound);
+
+    internal static bool Withholds(string text, Func<string, bool> host)
+    {
+        try { return host(text) || Jwt.IsMatch(text) || Bearer.IsMatch(text) || Named.IsMatch(text); }
+        catch (RegexMatchTimeoutException) { return true; }
+    }
+}
+
 internal static class DrillCapture
 {
     internal const int SchemaVersion = 1, MaxFiles = 64;
     internal const string Folder = @"PoeRooms\drill";
-    internal const string Withheld = "[withheld by Poe: matched the host credential screen]";
+    internal const string Withheld = "[withheld by Poe: matched the capture credential screen]";
     static readonly JsonSerializerOptions Options = new() { WriteIndented = false };
 
     static string Utc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
     static string Name(TurnStatus status) => JsonNamingPolicy.CamelCase.ConvertName(status.ToString());
 
-    // Standard output and standard error pass the host's credential screen before anything is kept; on a
-    // match the bytes are replaced by a marker. Strings the census took from the client pass it one by one.
-    internal static byte[] Serialize(SeatTurnRecord record, DateTimeOffset end, Func<string, bool> screen)
+    // Standard output and standard error pass the capture screen (the host's predicate and CaptureScreen)
+    // before anything is kept; on a match the bytes are replaced by a marker. Strings the census took from the
+    // client, the reason the turn stopped and the names taken from other processes pass it one by one.
+    internal static byte[] Serialize(SeatTurnRecord record, DateTimeOffset end, Func<string, bool> hostScreen)
     {
+        Func<string, bool> screen = text => CaptureScreen.Withholds(text, hostScreen);
         var lossy = new UTF8Encoding(false, false);
         (string? Text, bool Screened) Bytes(byte[]? bytes)
         {
@@ -143,7 +167,7 @@ internal static class DrillCapture
             seat?.Executable, seat?.ExecutableSha256, seat?.Script, seat?.ScriptSha256,
             family is { } f && NativeInvocation.Recognise(f, seat!.ExecutableSha256) is { } build ? build.Package + "@" + build.PackageVersion : null,
             family is { } g ? NativeInvocation.Arguments(g) : [], record.EnvironmentNames,
-            record.ClientCreated, record.StoppedAt, record.StopReason, record.PolicySource, record.PolicyState, record.BusyImages,
+            record.ClientCreated, record.StoppedAt, Clean(record.StopReason), Clean(record.PolicySource), Clean(record.PolicyState), CleanAll(record.BusyImages)!,
             record.ExitCode, stdout.Text, output?.StdoutLength ?? 0, output?.StdoutOverLimit ?? false, stdout.Screened,
             stderr.Text, output?.StderrLength ?? 0, stderr.Screened,
             record.Result is { } result ? Name(result.Status) : null, record.Result?.DiagnosticCode,

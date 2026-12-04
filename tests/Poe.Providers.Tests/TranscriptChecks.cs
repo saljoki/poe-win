@@ -269,6 +269,11 @@ internal static class TranscriptChecks
             kept.StderrHead.SequenceEqual(stderrBytes[..NativeOutput.StderrHeadBytes]) && kept.StderrLength == stderrBytes.Length &&
             kept.Census!.Events.ContainsKey("system/init"),
             "decision 25: inside a window the reader keeps stdout, the first 16 KiB of stderr and its length, the result and the census, and reads the same");
+        var oddHead = new NativeOutput();
+        await NativeTranscript.CaptureAsync(NativeFamily.Claude, new MemoryStream(Encoding.UTF8.GetBytes(transcript)), new OddReads(stderrBytes, 999),
+            Task.FromResult(0), default, oddHead);
+        check(oddHead.StderrHead.Length == NativeOutput.StderrHeadBytes && oddHead.StderrHead.SequenceEqual(stderrBytes[..NativeOutput.StderrHeadBytes]) &&
+            oddHead.StderrLength == stderrBytes.Length, "decision 25: the stderr head is cut at exactly 16 KiB when reads do not align");
         var big = new NativeOutput();
         var over = await NativeTranscript.CaptureAsync(NativeFamily.Codex, new MemoryStream(new byte[NativeTranscript.MaxOutputBytes + 10]), new MemoryStream([]),
             Task.FromResult(0), default, big);
