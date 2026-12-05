@@ -224,7 +224,8 @@ function Test-DrillCaptureSchema($Data,[string]$Family) {
     foreach ($name in @($kinds.Lists + $kinds.OptionalLists)) {
         $v = Raw $name
         if ($null -eq $v -and $name -cin $kinds.OptionalLists) { continue }
-        if ($v -isnot [Array] -or $v.Count -gt 10000) { return "$name is not a list of text" }
+        # Windows PowerShell 5.1 reads a JSON array inside an object as an ArrayList, PowerShell 7 as an array.
+        if ($v -isnot [Collections.IList] -or $v -is [string] -or $v.Count -gt 10000) { return "$name is not a list of text" }
         foreach ($item in $v) { if (-not (IsText $item)) { return "$name is not a list of text" } }
     }
     foreach ($name in $kinds.Maps) {
@@ -1007,8 +1008,9 @@ function New-DrillSummary($Run,$Pinned) {
         if ($busyAfter -and $busyAfter.Contains($seat.Family)) { $skipped = 'not listed after the run: something still ran as the seat' }
         elseif ($null -eq $after) { $skipped = 'not listed after the run' }
         $names = { param($list) @($list | ForEach-Object { ConvertTo-DrillSafeText $_ 260 }) }
-        $profiles += [ordered]@{Family=$seat.Family;Skipped=$skipped;Appeared=(& $names $compared.Appeared);Changed=(& $names $compared.Changed);Removed=(& $names $compared.Removed)
-            Unreadable=(& $names $compared.Unreadable);Truncated=$compared.Truncated;Unreached=(& $names $compared.Unreached)}
+        # @(...) around each call: an empty result of a call is no value, which Windows PowerShell 5.1 writes as {} in JSON.
+        $profiles += [ordered]@{Family=$seat.Family;Skipped=$skipped;Appeared=@(& $names $compared.Appeared);Changed=@(& $names $compared.Changed);Removed=@(& $names $compared.Removed)
+            Unreadable=@(& $names $compared.Unreadable);Truncated=$compared.Truncated;Unreached=@(& $names $compared.Unreached)}
     }
     $notes = @(Get-DrillNotice) + @(Get-DrillAuthorNotes)
     if ($Run.StandIn) { $notes = @(Get-DrillStandInNotice) + $notes }

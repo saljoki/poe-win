@@ -28,8 +28,11 @@ function New-Capture([string]$Family,[int]$StartSecond,[hashtable]$Override=@{})
         InputTokens=120;OutputTokens=40
         CensusEvents=$(if ($claude) { [ordered]@{'assistant'=1;'result/success'=1;'system/init'=1} } else { [ordered]@{'item.completed'=1;'turn.completed'=1} })
         CensusItems=$(if ($claude) { [ordered]@{'text'=1} } else { [ordered]@{'agent_message'=1} });CensusToolCalls=0;CensusLines=3;CensusMalformedLines=0
-        ClaudeVersion=$(if ($claude) { '2.1.335' } else { $null });ClaudeTools=$(if ($claude) { @() } else { $null });ClaudeMcpServers=$(if ($claude) { @() } else { $null })
+        ClaudeVersion=$(if ($claude) { '2.1.335' } else { $null });ClaudeTools=$null;ClaudeMcpServers=$null
         ClaudeKeySource=$(if ($claude) { 'none' } else { $null });ProcessesStarted=2;PeakJobBytes=9437184;PeakProcessBytes=8388608;LimitProcesses=16;LimitProcessBytes=1073741824;LimitJobBytes=2147483648}
+    # Assigned, not returned from a subexpression: Windows PowerShell 5.1 writes an empty array returned by
+    # $(...) as {} in JSON.
+    if ($claude) { $capture['ClaudeTools'] = @(); $capture['ClaudeMcpServers'] = @() }
     foreach ($key in $Override.Keys) { $capture[$key] = $Override[$key] }
     # Through JSON and back, as the drill reads a capture file.
     return (ConvertTo-Json -InputObject $capture -Depth 5 -Compress | ConvertFrom-Json)
@@ -81,6 +84,7 @@ $seatLines = @($result.Text | Where-Object { $_ -clike 'Seat *' })
 Check ($seatLines.Count -eq 2 -and $seatLines[0].Contains('S-1-5-21-...-1101') -and $seatLines[0].Contains('4aae08c2...cd49') -and -not ($result.Text -join "`n").Contains($claudeExe)) 'summary.txt shortens SIDs and hashes'
 $json = ConvertTo-Json -InputObject $result.Summary -Depth 8
 Check ($json.Contains($claudeExe) -and $json.Contains($claudeSid)) 'summary.json keeps full SIDs and hashes'
+Check ($json -match '"Removed":\s*\[\s*\]' -and $json -match '"ClaudeTools":\s*\[\s*\]' -and $json -notmatch '"Removed":\s*\{') 'summary.json writes an empty list as [] in both editions'
 $turnJson = $result.Summary.Rooms[0].Turns[0]
 foreach ($member in @('Status','Diagnostic','InputTokens','OutputTokens','ProcessesStarted','PeakJobBytes','LimitProcesses','LimitJobBytes','Census','StderrHead')) {
     if (-not $turnJson.Contains($member)) { throw "FAIL summary.json turn lacks $member" }
@@ -247,7 +251,8 @@ Check (@(Test-DrillPeaks (New-Capture 'codex' 1 @{ProcessesStarted=400})).Count 
 $limit = 1073741824
 Check (@(Test-DrillPeaks (New-Capture 'codex' 1 @{PeakProcessBytes=[long][Math]::Floor(0.9 * $limit) + 1})).Count -eq 1 -and @(Test-DrillPeaks (New-Capture 'codex' 1 @{PeakProcessBytes=[long][Math]::Floor(0.9 * $limit)})).Count -eq 0 -and
     (@(Test-DrillPeaks (New-Capture 'codex' 1 @{PeakProcessBytes=1000000000}))[0]) -ceq 'a process peaked at 953.7 MB, above 90% of the 1024.0 MB per-process limit') '6.1: a per-process peak above 90% of the per-process limit fails; 90% passes'
-Check (@(Test-DrillPeaks (New-Capture 'codex' 1 @{PeakJobBytes=[long](0.9 * 2147483648)})).Count -eq 0 -and @(Test-DrillPeaks (New-Capture 'codex' 1 @{PeakJobBytes=[long](0.9 * 2147483648) + 1})).Count -eq 1) '6.1: a job peak at 90% of the job limit passes, above it fails'
+Check (@(Test-DrillPeaks (New-Capture 'codex' 1 @{PeakJobBytes=900000000;LimitJobBytes=1000000000})).Count -eq 0 -and @(Test-DrillPeaks (New-Capture 'codex' 1 @{PeakJobBytes=900000001;LimitJobBytes=1000000000})).Count -eq 1 -and
+    @(Test-DrillPeaks (New-Capture 'codex' 1 @{PeakProcessBytes=900000000;LimitProcessBytes=1000000000})).Count -eq 0) '6.1: a peak of exactly 90% of its limit passes, above it fails'
 $process = New-Run @(Room 1 'completed' 'turnPlanFinished' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry (New-Capture 'codex' 12 @{ProcessesStarted=30}) 'x1'))
 $result = Summarise $process
 Check ($result.Summary.Verdict -ceq 'PASS' -and @($result.Text | Where-Object { $_ -clike '    processes started 30 (limit 16 at once), *' }).Count -eq 1) '6.2: the summary shows processes started with the limit on processes at once, and no verdict follows from it'
@@ -553,6 +558,19 @@ $longError = ('e' * 10000) + "`nVERDICT: PASS"
 $result = Summarise (New-Run @(Room 1 'completed' 'turnPlanFinished' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry (New-Capture 'codex' 12) 'x1')) $false @(('c' * 10000),'drill.json could not be deleted') $longError)
 Check (@($result.Text | Where-Object { $_ -clike 'Cleanup INCOMPLETE: *' }).Count -eq 1 -and @($result.Text | Where-Object { $_ -clike 'Other problems (*' }).Count -eq 1 -and $result.Text.Count -le 60 -and
     @($result.Text | Where-Object { $_ -clike '*VERDICT: PASS*' }).Count -eq 0 -and @($result.Summary.Problems | Where-Object { $_.Contains("`n") }).Count -eq 0) '3.3: a 10 KB problem text cannot push the other problems or the cleanup line out, and is never split on newlines'
+Check ([array]::IndexOf($result.Text,'Other problems (1):') -eq 7 -and $result.Text[1] -clike 'First problem: *') '3.3: the first problem takes at most 6 lines'
+# The bound holds whatever the number of turns and problems: blocks are added whole, with a line kept for the note that the rest was cut.
+$sizes = @()
+foreach ($turnCount in 1..12) {
+    foreach ($extra in 0..3) {
+        $turns = @(); $caps = @()
+        for ($k = 1; $k -le $turnCount; $k++) { $family = @('claude','codex')[$k % 2]; $turns += Turn $k 1 $family ($k * 20) ($k * 20 + 10); $caps += Capture-Entry (New-Capture $family ($k * 20 + 1)) "s$k" }
+        $run = New-Run @(Room 1 'completed' 'turnPlanFinished' $turns) $caps
+        $run | Add-Member -NotePropertyName UnexpectedEntries -NotePropertyValue @(1..$extra | Where-Object { $_ -gt 0 } | ForEach-Object { "the claude capture folder held e$_ (not a capture name)" })
+        $sizes += @(Summarise $run).Text.Count
+    }
+}
+Check (@($sizes | Where-Object { $_ -gt 60 }).Count -eq 0 -and @($sizes | Where-Object { $_ -eq 60 }).Count -gt 0) '3.3: with 1 to 12 turns and 0 to 3 extra problems, summary.txt never exceeds 60 lines and fills them when it must cut'
 # Many problems: at most 8 other problems in one line each, then a count.
 $run = & $okRun
 $run | Add-Member -NotePropertyName UnexpectedEntries -NotePropertyValue @(1..20 | ForEach-Object { "the claude capture folder held f$_ (not a capture name)" })
@@ -627,7 +645,7 @@ $statements = @($ast.EndBlock.Statements)
 $guardAt = @($statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.Text.Contains('Get-Acl') }) | Select-Object -First 1
 $tryAt = @($statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] }) | Select-Object -First 1
 $dotSources = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq 'Dot' },$true))
-Check ($guardAt -and $tryAt -and $guardAt.Extent.StartOffset -lt $tryAt.Extent.StartOffset -and @($dotSources | Where-Object { $_.Extent.StartOffset -lt $guardAt.Extent.EndOffset }).Count -eq 0 -and
+Check ($guardAt -and $tryAt -and $guardAt.Clauses[0].Item1.Extent.Text -ceq '[Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT' -and $guardAt.Extent.Text.Contains("if (`$placeFault) {") -and $guardAt.Extent.StartOffset -lt $tryAt.Extent.StartOffset -and @($dotSources | Where-Object { $_.Extent.StartOffset -lt $guardAt.Extent.EndOffset }).Count -eq 0 -and
     $guardAt.Extent.Text.Contains('exit 2') -and $guardAt.Extent.Text.Contains('$PSCommandPath') -and $guardAt.Extent.Text.Contains('$roomSeatsFile') -and $guardAt.Extent.Text.Contains('$rulesFile')) '5.2: the drill checks its own location, the files it loads and their folders before it loads anything, and exits 2'
 Check ($guardAt.Extent.Text.Contains("'S-1-5-32-544','S-1-5-18','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value") -and
     $guardAt.Extent.Text.Contains('0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x02000000 -bor 0x10000000 -bor 0x40000000') -and $guardAt.Extent.Text.Contains('ReparsePoint')) '5.2: the location guard allows only Administrators, SYSTEM, TrustedInstaller and the current user, and refuses links'

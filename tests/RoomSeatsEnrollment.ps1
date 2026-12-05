@@ -248,6 +248,12 @@ try {
     Assert-PoeRoomDrillFolder $drill
     Clear-PoeRoomDrillFamilyFolder $captureFolder
     Check (@(Get-PoeSeatEntryNames $captureFolder).Count -eq 0 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'decision 25: a capture folder is emptied of files of any name, a link removed without following it'
+    [IO.File]::WriteAllText((Join-Path $captureFolder 'held'),'seat')
+    & {
+        function Remove-PoeDrillEntry([string]$Folder,[string]$Name) { }
+        Expect-Refusal { Clear-PoeRoomDrillFamilyFolder $captureFolder } 'still holds 1 entry after deletion (held)' 'decision 25: a capture folder that still holds an entry after deletion stops, naming it'
+    }
+    [IO.File]::Delete((Join-Path $captureFolder 'held'))
     [IO.Directory]::CreateDirectory((Join-Path $captureFolder 'sub')) | Out-Null
     Expect-Refusal { Assert-PoeRoomDrillFolder $drill } 'subfolder sub' 'decision 25: a plain subfolder in a capture folder, which a seat cannot create, refuses in the check phase'
     Expect-Refusal { Assert-PoeRoomDrillRemovable $drill } 'subfolder sub' 'decision 25: -Remove and uninstall refuse a plain subfolder in a capture folder before any change'
