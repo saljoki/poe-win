@@ -640,16 +640,31 @@ try {
     if (-not (Wait-AccountIdle $claudeAccount 30)) { Fail 'the Claude seat did not become idle after its attempts' }
     $planted = @(Get-PoeDrillEntryNames $claudeCaptures)
     Write-Host "As the Claude seat in its capture folder: $($attempt.Out.Trim()) $($attempt.Err.Trim()); entries now: $(($planted | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', ')"
-    if ($attempt.Out.Trim() -match 'refused') { $script:deferred += "the seat could not create files with rules of its own choosing: $($attempt.Out.Trim())" }
+    # Run 47489283563: Windows refused the seat a file created there with rules of its own choosing (access denied,
+    # through CreateFileW with SECURITY_ATTRIBUTES and through FileStream with FileSecurity). Shown, not relied on.
+    if ($attempt.Out.Trim() -match 'own-rules-refused') { Write-Host 'The seat could not create a file with rules of its own choosing in its capture folder; it was created plainly instead.' }
     if (($attempt.Out.Trim() -replace ',(?:own-rules|read-only)-refused[^,]*','') -cne 'folder-denied,junction-denied,delete-denied,planted' -or $planted.Count -ne 7) { Fail "the seat's attempts in its capture folder: $($attempt.Out) $($attempt.Err)" }
     Pass 'decision 25: a process running as the seat cannot create a folder or a junction in its capture folder, or delete a file it does not own'
-    # Item 2 of the second audit: what each planted entry is, as the administrator sees it, before enrolment deletes it.
+    # Item 2 of the second audit: a read-only entry whose rules leave Administrators out, which a plain DELETE cannot
+    # remove (ignoring the read-only attribute needs FILE_WRITE_ATTRIBUTES by the entry's rules). The seat cannot
+    # create one here, so the administrator does: read-only first, then rules that name the seat only.
+    $lockedOut = Join-Path $claudeCaptures 'readonly-no-administrators.txt'
+    [IO.File]::WriteAllText($lockedOut,'planted')
+    [IO.File]::SetAttributes($lockedOut,[IO.FileAttributes]::ReadOnly)
+    $seatOnly = New-Object Security.AccessControl.FileSecurity
+    $seatOnly.SetAccessRuleProtection($true,$false)
+    $seatOnly.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule ([Security.Principal.SecurityIdentifier]$claudeAccount.Sid),'FullControl','Allow'))
+    Set-Acl -LiteralPath $lockedOut -AclObject $seatOnly
+    $planted = @(Get-PoeDrillEntryNames $claudeCaptures)
+    # What each planted entry is, as the administrator sees it, before enrolment deletes it.
     foreach ($name in $planted) {
         $rules = try { (Get-Acl -LiteralPath ('\\?\' + (Join-Path $claudeCaptures $name))).Sddl } catch { 'unreadable: ' + $_.Exception.GetBaseException().Message }
         Write-Host "  planted $(ConvertTo-PoeEntryLabel $name): attributes $(Get-PoeDrillEntryAttributes $claudeCaptures $name); rules $rules"
     }
     $cleared = Invoke-Enrolment 'enrol' (Join-Path $work 'planted-captures.json')
-    Write-Host "Enrolment on the planted files: $(@($cleared.Output -split "`r?`n" | Where-Object { $_ -like 'Deleted * with backup intent*' }) -join ' | ')"
+    $backup = @($cleared.Output -split "`r?`n" | Where-Object { $_ -like 'Deleted * with backup intent*' })
+    Write-Host "Enrolment on the planted files, deleted with backup intent: $($backup -join ' | ')"
+    if (-not @($backup | Where-Object { $_ -like 'Deleted readonly-no-administrators.txt from *' }).Count) { $script:deferred += "enrolment did not report deleting readonly-no-administrators.txt with backup intent: $($cleared.Output)" }
     if ($cleared.Code -or @(Get-PoeDrillEntryNames $claudeCaptures).Count) {
         # Reported at the end, so the run also shows the later steps; enrolment runs again below.
         Write-Host "Enrolment with files the seat planted: $($cleared.Output)"
@@ -664,7 +679,7 @@ try {
         }
         $again = Invoke-Enrolment 'enrol' (Join-Path $work 'planted-captures-again.json')
         if ($again.Code) { Fail "enrolment after the planted files: $($again.Output)" }
-    } else { Pass 'decision 25: files of odd names the seat planted (a trailing dot and space, CON, a bidirectional character, read-only, rules without Administrators) do not stop enrolment, which deletes them' }
+    } else { Pass 'decision 25, item 2: files of odd names the seat planted (a trailing dot and space, CON, a bidirectional character, read-only) and a read-only file whose rules leave Administrators out do not stop enrolment, which deletes them without setting an owner or rules' }
     # 9.2: re-enrolling ends a window, end to end.
     Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
     $ended = Invoke-Enrolment 'enrol' (Join-Path $work 'ends-window.json')
