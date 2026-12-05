@@ -992,6 +992,9 @@ try {
     try { $disabled = Invoke-Drill $editions[1] @('-StandIn') } finally { Enable-ScheduledTask -TaskPath '\' -TaskName 'PoeRooms-Seat-Claude' | Out-Null }
     if ($disabled.Code -ne 1 -or $disabled.Output -notmatch '(?m)^FAIL seat\.claude\.task: .* is disabled') { Write-Host $disabled.Output; Fail 'check mode accepted a disabled seat task' }
     Pass '4.2: check mode fails naming the seat task when it is disabled'
+    # Enabling a task through the scheduler may rewrite its access rules; enrolment registers it again.
+    $reenabled = Invoke-Enrolment 'enrol' (Join-Path $work 'after-disabled-task.json')
+    if ($reenabled.Code) { Fail "re-enrolment after the disabled task failed: $($reenabled.Output)" }
 
     # 9.4 (a), Windows PowerShell 5.1: a .env planted in the Codex home after the checks refuses the Codex turn.
     $label = 'failing run (a) under Windows PowerShell'
@@ -1000,7 +1003,7 @@ try {
     $madeHome = -not (Test-Path -LiteralPath $codexHome)
     $drill = Start-DrillAsync $editions[0] @('-Consent','-StandIn')
     try {
-        if (-not (Wait-Window 'codex' $drill)) { Fail "$label opened no Codex window" }
+        if (-not (Wait-Window 'codex' $drill)) { if ($drill.HasExited) { Write-Host (Wait-DrillAsync $drill).Output }; Fail "$label opened no Codex window" }
         if ($madeHome) { [void](New-Item -ItemType Directory -Path $codexHome -Force) }
         [IO.File]::WriteAllText((Join-Path $codexHome '.env'),'POE_DRILL=1')
         $runA = Wait-DrillAsync $drill
@@ -1027,7 +1030,7 @@ try {
     $busy = $null
     $drill = Start-DrillAsync $editions[1] @('-Consent','-StandIn','-EvidenceRoot',(Join-Path $work 'drill-evidence'))
     try {
-        if (-not (Wait-Window 'claude' $drill)) { Fail "$label opened no Claude window" }
+        if (-not (Wait-Window 'claude' $drill)) { if ($drill.HasExited) { Write-Host (Wait-DrillAsync $drill).Output }; Fail "$label opened no Claude window" }
         $busy = Start-AsUser $claudeAccount (Join-Path ([Environment]::SystemDirectory) 'PING.EXE') @('-n','600','127.0.0.1')
         $planted = Invoke-AsUser $claudeAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_PLANT') @{POE_SEAT_PLANT=$seatPlant;POE_CAPTURE_FOLDER=(Get-DrillFolder $claudeAccount);POE_PLANT='1'} -Seconds 180
         Write-Host "Planted by the Claude seat during the drill: $($planted.Out.Trim()) $($planted.Err.Trim())"
