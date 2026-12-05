@@ -672,5 +672,5 @@ Check ($snapshot.Extent.Text.Contains('EnumerateFileSystemInfos()') -and -not $s
 foreach ($file in @((Join-Path $drillFolder 'LivePilotDrill.ps1'),(Join-Path $drillFolder 'LivePilotDrill.Rules.ps1'),(Join-Path $PSScriptRoot '../install/RoomSeats.ps1'),
     (Join-Path $PSScriptRoot '../install/Enable-RoomSeats.ps1'),(Join-Path $PSScriptRoot '../install/Uninstall.ps1'),$PSCommandPath,(Join-Path $PSScriptRoot 'WindowsRooms.ps1'))) {
     $bytes = [IO.File]::ReadAllBytes($file)
-    Check (@($bytes | Where-Object { $_ -gt 0x7E -or ($_ -lt 0x20 -and $_ -notin @(9,10,13)) }).Count -eq 0) "$(Split-Path -Leaf $file) is plain ASCII, so Windows PowerShell 5.1 reads it as written"
+    Check (@($bytes | Where-Object { $_ -gt 0x7E -or ($_ -lt 0x20 -and $_ -ne 10) }).Count -eq 0) "$(Split-Path -Leaf $file) is plain ASCII without tabs or carriage returns, so Windows PowerShell 5.1 reads it as written"
 }

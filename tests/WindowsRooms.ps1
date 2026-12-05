@@ -372,10 +372,8 @@ public static class PoeSeatPlant {
     $long = '\\?\' + $f
     [PoeSeatPlant]::Make("$long\odd name. ", 0x80)
     [PoeSeatPlant]::Make("$long\CON", 0x80)
-    [PoeSeatPlant]::Make(("$long
-tl" + [char]0x202E + 'txt.json'), 0x80)
-    [PoeSeatPlant]::Make("$long
-eadonly.txt", 0x1)
+    [PoeSeatPlant]::Make(("$long\rtl" + [char]0x202E + 'txt.json'), 0x80)
+    [PoeSeatPlant]::Make("$long\readonly.txt", 0x1)
     [PoeSeatPlant]::Make(("$long\capture-20261204T100000000Z-" + ('a' * 32) + '.json'), 0x1)
     [PoeSeatPlant]::Make("$long\denied.txt", 0x80)
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
