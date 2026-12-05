@@ -603,8 +603,14 @@ try {
     if ($attempt.Out.Trim() -cne 'folder-denied,junction-denied,delete-denied,planted' -or $planted.Count -ne 7) { Fail "the seat's attempts in its capture folder: $($attempt.Out) $($attempt.Err)" }
     Pass 'decision 25: a process running as the seat cannot create a folder or a junction in its capture folder, or delete a file it does not own'
     $cleared = Invoke-Enrolment 'enrol' (Join-Path $work 'planted-captures.json')
-    if ($cleared.Code -or @(Get-PoeDrillEntryNames $claudeCaptures).Count) { Fail "enrolment with files the seat planted in its capture folder: $($cleared.Output)" }
-    Pass 'decision 25: files of odd names the seat planted (a trailing dot and space, CON, a bidirectional character, read-only, rules without Administrators) do not stop enrolment, which deletes them'
+    if ($cleared.Code -or @(Get-PoeDrillEntryNames $claudeCaptures).Count) {
+        # Reported at the end, so the run also shows the later steps; enrolment runs again below.
+        Write-Host "Enrolment with files the seat planted: $($cleared.Output)"
+        $script:deferred += 'enrolment with files the seat planted in its capture folder failed'
+        foreach ($name in @(Get-PoeDrillEntryNames $claudeCaptures)) { try { Remove-PoeDrillEntry $claudeCaptures $name } catch { Write-Host "Could not delete $(ConvertTo-PoeEntryLabel $name): $($_.Exception.Message)" } }
+        $again = Invoke-Enrolment 'enrol' (Join-Path $work 'planted-captures-again.json')
+        if ($again.Code) { Fail "enrolment after the planted files: $($again.Output)" }
+    } else { Pass 'decision 25: files of odd names the seat planted (a trailing dot and space, CON, a bidirectional character, read-only, rules without Administrators) do not stop enrolment, which deletes them' }
     # 9.2: re-enrolling ends a window, end to end.
     Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
     $ended = Invoke-Enrolment 'enrol' (Join-Path $work 'ends-window.json')

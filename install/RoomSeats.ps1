@@ -445,9 +445,35 @@ namespace PoeRoomSeatsHASH
             return attributes;
         }
 
-        static SafeFileHandle OpenEntry(string path, uint access)
+        [StructLayout(LayoutKind.Sequential)] struct UnicodeName { public ushort Length, MaximumLength; public IntPtr Buffer; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ObjectAttributes { public int Length; public IntPtr Root; public IntPtr Name; public uint Attributes; public IntPtr Descriptor; public IntPtr Quality; }
+        [StructLayout(LayoutKind.Sequential)] struct IoStatus { public IntPtr Status; public IntPtr Information; }
+        [DllImport("ntdll.dll")] static extern int NtOpenFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes, out IoStatus io, uint share, uint options);
+        [DllImport("ntdll.dll")] static extern int RtlNtStatusToDosError(int status);
+
+        // Opens the entry itself (FILE_OPEN_REPARSE_POINT: a link is never followed) with exactly the access asked
+        // for. CreateFileW would add SYNCHRONIZE and FILE_READ_ATTRIBUTES, which a file whose own rules leave
+        // Administrators out does not grant even when the folder grants delete-child. Error is a Win32 code.
+        static SafeFileHandle OpenEntry(string path, uint access, out int error)
         {
-            return CreateFileW(path, access, 7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero);
+            string nt = @"\??\" + path.Substring(4);
+            IntPtr buffer = Marshal.StringToHGlobalUni(nt), name = IntPtr.Zero;
+            try
+            {
+                UnicodeName text = new UnicodeName();
+                text.Length = checked((ushort)(nt.Length * 2)); text.MaximumLength = checked((ushort)(nt.Length * 2 + 2)); text.Buffer = buffer;
+                name = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeName)));
+                Marshal.StructureToPtr(text, name, false);
+                ObjectAttributes attributes = new ObjectAttributes();
+                attributes.Length = Marshal.SizeOf(typeof(ObjectAttributes)); attributes.Name = name; attributes.Attributes = 0x40;
+                IoStatus io;
+                SafeFileHandle handle;
+                int status = NtOpenFile(out handle, access, ref attributes, out io, 7, 0x00200000);
+                error = status < 0 ? RtlNtStatusToDosError(status) : 0;
+                return handle;
+            }
+            finally { if (name != IntPtr.Zero) Marshal.FreeHGlobal(name); Marshal.FreeHGlobal(buffer); }
         }
 
         // Only when DELETE is refused: an entry whose own rules leave Administrators out is first taken over,
@@ -470,15 +496,16 @@ namespace PoeRoomSeatsHASH
             {
                 IntPtr owner, dacl; bool defaulted, present;
                 if (!GetSecurityDescriptorOwner(descriptor, out owner, out defaulted) || !GetSecurityDescriptorDacl(descriptor, out present, out dacl, out defaulted)) throw new Win32Exception(Marshal.GetLastWin32Error(), "read the take-over rules");
-                using (SafeFileHandle handle = OpenEntry(path, 0x80000))
+                int error;
+                using (SafeFileHandle handle = OpenEntry(path, 0x80000, out error))
                 {
-                    if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); throw new Win32Exception(error, "take ownership (Windows error " + error + ")"); }
+                    if (error != 0 || handle.IsInvalid) throw new Win32Exception(error, "take ownership (Windows error " + error + ")");
                     uint result = SetSecurityInfo(handle, 1, 0x1, owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                     if (result != 0) throw new Win32Exception((int)result, "set the owner (Windows error " + result + ")");
                 }
-                using (SafeFileHandle handle = OpenEntry(path, 0x40000))
+                using (SafeFileHandle handle = OpenEntry(path, 0x40000, out error))
                 {
-                    if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); throw new Win32Exception(error, "open to change rules (Windows error " + error + ")"); }
+                    if (error != 0 || handle.IsInvalid) throw new Win32Exception(error, "open to change rules (Windows error " + error + ")");
                     uint result = SetSecurityInfo(handle, 1, 0x80000004, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
                     if (result != 0) throw new Win32Exception((int)result, "set the rules (Windows error " + result + ")");
                 }
@@ -490,18 +517,17 @@ namespace PoeRoomSeatsHASH
         {
             CheckName(name);
             string path = Long(folder) + "\\" + name;
-            using (SafeFileHandle probe = OpenEntry(path, 0x10000))
+            int refused;
+            using (SafeFileHandle probe = OpenEntry(path, 0x10000, out refused)) { }
+            if (refused == 5) TakeOver(path);
+            // DELETE alone, which the folder's delete-child right grants whatever the entry's own rules say.
+            int error;
+            using (SafeFileHandle handle = OpenEntry(path, 0x10000, out error))
             {
-                if (probe.IsInvalid && Marshal.GetLastWin32Error() == 5) { probe.Dispose(); TakeOver(path); }
-            }
-            // DELETE alone (the folder's delete-child right grants it whatever the entry's own rules say), every share
-            // mode, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
-            using (SafeFileHandle handle = CreateFileW(Long(folder) + "\\" + name, 0x10000, 7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero))
-            {
-                if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); throw new Win32Exception(error, "open an entry of " + folder + " for deletion (Windows error " + error + ")"); }
+                if (error != 0 || handle.IsInvalid) throw new Win32Exception(error, "open an entry of " + folder + " for deletion (Windows error " + error + ")");
                 // FileDispositionInfoEx: FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
                 uint flags = 0x13;
-                if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) { int error = Marshal.GetLastWin32Error(); throw new Win32Exception(error, "delete an entry of " + folder + " (Windows error " + error + ")"); }
+                if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) { int failed = Marshal.GetLastWin32Error(); throw new Win32Exception(failed, "delete an entry of " + folder + " (Windows error " + failed + ")"); }
             }
         }
     }
