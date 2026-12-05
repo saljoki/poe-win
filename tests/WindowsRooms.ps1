@@ -893,6 +893,11 @@ try {
         return $all
     }
     function Get-RoomCount { @(Get-AllRooms).Count }
+    # Fails naming every condition that does not hold.
+    function Assert-Conditions([string]$Label,$Conditions) {
+        $false_ = @($Conditions.Keys | Where-Object { -not $Conditions[$_] })
+        if ($false_.Count) { Fail "$Label`: $($false_ -join '; ') did not hold" }
+    }
     function Get-Evidence([string]$Output,[string]$Label) {
         if ($Output -notmatch '(?m)^Evidence folder: (.+?)\s*$') { Fail "$Label did not name its evidence folder" }
         $folder = $Matches[1]
@@ -1033,9 +1038,16 @@ try {
     Show-Summary $evidence $label
     Assert-SummaryShape $evidence $label
     $codexTurn = @($evidence.Summary.Rooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'codex') | Select-Object -First 1
-    if ($runA.Code -ne 1 -or $evidence.Summary.Verdict -cne 'FAIL' -or $evidence.Lines[1] -notlike 'First problem: codex turn T2 (room 1, round 1): denied / runtime.client_policy_unverified*' -or
-        -not $codexTurn -or $codexTurn.StoppedAt -cne 'managed_policy' -or $codexTurn.PolicySource -cne 'codex.home_env_file' -or -not $evidence.Summary.Cleanup.Complete -or
-        @($evidence.Summary.Rooms).Count -ne 1 -or -not $evidence.Summary.Rooms[0].CancelledAtCleanup -or (Get-RoomCount) -ne $roomsBefore + 1) { Fail "$label exited $($runA.Code) with unexpected evidence" }
+    Assert-Conditions $label ([ordered]@{
+        'exit 1'=($runA.Code -eq 1)
+        'verdict FAIL'=($evidence.Summary.Verdict -ceq 'FAIL')
+        'leads with the Codex turn'=($evidence.Lines[2] -like 'First problem: codex turn T2 (room 1, round 1): denied / runtime.client_policy_unverified*')
+        'stopped at managed_policy'=([bool]$codexTurn -and $codexTurn.StoppedAt -ceq 'managed_policy' -and $codexTurn.PolicySource -ceq 'codex.home_env_file')
+        'cleanup complete'=([bool]$evidence.Summary.Cleanup.Complete)
+        'one room'=(@($evidence.Summary.Rooms).Count -eq 1)
+        'room cancelled at cleanup'=([bool]$evidence.Summary.Rooms[0].CancelledAtCleanup)
+        'one room created'=((Get-RoomCount) -eq $roomsBefore + 1)
+    })
     Assert-DrillLeftNothing $label
     Pass '9.4 (a): under Windows PowerShell 5.1 a .env planted after the checks refuses the Codex turn at managed_policy: exit 1, the summary leads with it, the paused room is cancelled and cleanup is complete'
 
@@ -1063,13 +1075,20 @@ try {
     $claudeTurns = @($rooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'claude')
     $codexTurns = @($rooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'codex')
     $text = $evidence.Lines -join "`n"
-    if ($runB.Code -ne 1 -or $rooms.Count -ne 2 -or $rooms[1].FirstFamily -cne 'codex' -or @($claudeTurns | Where-Object { $_.Status -ceq 'denied' -and $_.Diagnostic -ceq 'runtime.seat_busy' -and $_.StoppedAt -ceq 'seat_busy' }).Count -lt 1 -or
-        @($codexTurns | Where-Object { $_.Status -ceq 'success' }).Count -ne 1 -or $evidence.Lines[1] -notlike 'First problem: claude turn T1 (room 1, round 1): denied / runtime.seat_busy*' -or
-        -not $text.Contains('PING.EXE') -or @($evidence.Summary.Problems | Where-Object { $_ -like 'Still running as the claude seat*PING.EXE*' }).Count -ne 1 -or
-        @($evidence.Summary.Problems | Where-Object { $_ -like 'Unexpected capture: the claude capture folder held*' }).Count -lt 4 -or
-        @($evidence.Summary.Problems | Where-Object { $_ -like 'Unreadable capture: the claude capture capture-20261204T100000000Z-*' }).Count -ne 1 -or
-        -not $evidence.Summary.Cleanup.Complete -or @($rooms | Where-Object { -not $_.CancelledAtCleanup }).Count -or (Get-RoomCount) -ne $roomsBefore + 2 -or
-        @(Get-PoeDrillEntryNames (Get-DrillFolder $claudeAccount)).Count) { Fail "$label exited $($runB.Code) with unexpected evidence" }
+    Assert-Conditions $label ([ordered]@{
+        'exit 1'=($runB.Code -eq 1)
+        'two rooms, the second with Codex first'=($rooms.Count -eq 2 -and $rooms[1].FirstFamily -ceq 'codex')
+        'a Claude turn refused at seat_busy'=(@($claudeTurns | Where-Object { $_.Status -ceq 'denied' -and $_.Diagnostic -ceq 'runtime.seat_busy' -and $_.StoppedAt -ceq 'seat_busy' }).Count -ge 1)
+        'the Codex turn succeeded'=(@($codexTurns | Where-Object { $_.Status -ceq 'success' }).Count -eq 1)
+        'leads with the Claude turn'=($evidence.Lines[2] -like 'First problem: claude turn T1 (room 1, round 1): denied / runtime.seat_busy*')
+        'names PING.EXE still running'=($text.Contains('PING.EXE') -and @($evidence.Summary.Problems | Where-Object { $_ -like 'Still running as the claude seat*PING.EXE*' }).Count -eq 1)
+        'names the planted files'=(@($evidence.Summary.Problems | Where-Object { $_ -like 'Unexpected capture: the claude capture folder held*' }).Count -ge 4)
+        'names the unreadable planted capture'=(@($evidence.Summary.Problems | Where-Object { $_ -like 'Unreadable capture: the claude capture capture-20261204T100000000Z-*' }).Count -eq 1)
+        'cleanup complete'=([bool]$evidence.Summary.Cleanup.Complete)
+        'rooms cancelled at cleanup'=(@($rooms | Where-Object { -not $_.CancelledAtCleanup }).Count -eq 0)
+        'two rooms created'=((Get-RoomCount) -eq $roomsBefore + 2)
+        'capture folder empty'=(@(Get-PoeDrillEntryNames (Get-DrillFolder $claudeAccount)).Count -eq 0)
+    })
     Assert-DrillLeftNothing $label
     Pass '9.4 (b): under PowerShell 7 a busy Claude seat is refused in room 1 and room 2 starts with Codex: exit 1, the summary names both and the process still running, files the seat planted are named and deleted, and cleanup is complete'
 
@@ -1084,9 +1103,14 @@ try {
     $evidence = Get-Evidence $runC.Output $label
     Show-Summary $evidence $label
     Assert-SummaryShape $evidence $label
-    if ($runC.Code -ne 2 -or $evidence.Summary.Verdict -cne 'ERROR' -or @($evidence.Summary.Rooms).Count -or (Get-RoomCount) -ne $roomsBefore -or
-        $evidence.Lines[1] -notlike "First problem: The drill stopped during 'worker probe': NO PROBE CAPTURE: the claude seat*" -or -not $runC.Output.Contains('No room was created.') -or
-        -not $evidence.Summary.Cleanup.Complete) { Fail "$label exited $($runC.Code) with unexpected evidence" }
+    Assert-Conditions $label ([ordered]@{
+        'exit 2'=($runC.Code -eq 2)
+        'verdict ERROR'=($evidence.Summary.Verdict -ceq 'ERROR')
+        'no room'=(@($evidence.Summary.Rooms).Count -eq 0 -and (Get-RoomCount) -eq $roomsBefore)
+        'leads with the probe'=($evidence.Lines[2] -like "First problem: The drill stopped during 'worker probe': NO PROBE CAPTURE: the claude seat*")
+        'says no room was created'=($runC.Output.Contains('No room was created.'))
+        'cleanup complete'=([bool]$evidence.Summary.Cleanup.Complete)
+    })
     Assert-DrillLeftNothing $label
     Pass '9.4 (c): with a seat task that cannot start, the worker probe fails: exit 2, no room created, windows closed'
     $restored = Invoke-Enrolment 'enrol' (Join-Path $work 'after-stale-password.json')
