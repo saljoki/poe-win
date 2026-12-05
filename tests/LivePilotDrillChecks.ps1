@@ -607,6 +607,14 @@ Check ($null -eq (Get-DrillSecondRoomFamily @('claude','codex') (Room 1 'cancell
 $records2 = @{claude=$record}
 Check ((@(Test-DrillPilotChecks (Pilot @((Seat-Entry $record @{OperatorConsentUtc='2026-12-04T10:00:00Z'}),(Seat-Entry $codexRecord @{OperatorConsentUtc='2026-12-04T10:00:00Z';AcceptedRisks=@('codex.apply_patch_reads')}))) $records2 $now) | Where-Object Name -ceq 'pilot.seats').Result -ceq 'FAIL') 'pilot.json with an entry for a seat that is not enrolled fails'
 
+$run = & $okRun
+$run | Add-Member -NotePropertyName Probes -NotePropertyValue @((& { [pscustomobject]@{Family='claude';Name='p1';Data=(New-Capture 'claude' -20 @{StoppedAt='worker.ticket';ClientCreated=$false});Error=$null} }),
+    (& { [pscustomobject]@{Family='claude';Name='p2';Data=(New-Capture 'claude' -19 @{StoppedAt='worker.ticket';ClientCreated=$false});Error=$null} }),
+    (& { [pscustomobject]@{Family='codex';Name='p3';Data=$null;Error='it could not be read: access denied'} }))
+$result = Summarise $run
+Check ($result.Summary.Verdict -ceq 'FAIL' -and @($result.Summary.Problems) -contains 'Unexpected capture: the claude seat''s probe left 2 captures; one worker run writes one.' -and
+    @($result.Summary.Problems) -contains 'Unreadable capture: the codex capture p3: it could not be read: access denied.') '2.1: a second probe capture, or an unreadable one, fails the verdict'
+
 # 4.1: the worker probe.
 $probe = { param([string]$Family,[string]$Stopped) [pscustomobject]@{Family=$Family;Name='p';Data=(New-Capture $Family 1 @{StoppedAt=$Stopped;ClientCreated=$false});Error=$null} }
 Check ($null -eq (Get-DrillProbeProblem 'claude' @((& $probe 'claude' 'worker.ticket'),(& $probe 'codex' 'worker.ticket')) '')) '4.1: a probe capture that stopped at worker.ticket passes'

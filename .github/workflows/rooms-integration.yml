@@ -57,7 +57,7 @@ jobs:
           ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload ./out
   windows-seats:
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:

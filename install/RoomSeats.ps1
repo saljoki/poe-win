@@ -384,6 +384,7 @@ namespace PoeRoomSeatsHASH
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, ref uint info, int size);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern uint GetFileAttributesW(string name);
 
         static string Long(string folder)
         {
@@ -413,9 +414,28 @@ namespace PoeRoomSeatsHASH
             return names.ToArray();
         }
 
-        public static void Delete(string folder, string name)
+        static void CheckName(string name)
         {
             if (string.IsNullOrEmpty(name) || name == "." || name == ".." || name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0) throw new ArgumentException("Not an entry name.");
+        }
+
+        // The entry's own attributes (a link is not followed), or -1 if it is gone.
+        public static long Attributes(string folder, string name)
+        {
+            CheckName(name);
+            uint attributes = GetFileAttributesW(Long(folder) + "\\" + name);
+            if (attributes == 0xFFFFFFFF)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 2 || error == 3) return -1;
+                throw new Win32Exception(error, "inspect an entry of " + folder);
+            }
+            return attributes;
+        }
+
+        public static void Delete(string folder, string name)
+        {
+            CheckName(name);
             // DELETE | FILE_READ_ATTRIBUTES, every share mode, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
             using (SafeFileHandle handle = CreateFileW(Long(folder) + "\\" + name, 0x10080, 7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero))
             {
@@ -444,6 +464,12 @@ function Test-PoeWindowsHost { return ([Environment]::OSVersion.Platform -eq [Pl
 function Get-PoeDrillEntryNames([string]$Folder) {
     if (Test-PoeWindowsHost) { return @((Get-PoeEntryType)::Names($Folder)) }
     return @(Get-PoeSeatEntryNames $Folder)
+}
+
+# An entry's own attributes by its stored name, or $null if it is gone.
+function Get-PoeDrillEntryAttributes([string]$Folder,[string]$Name) {
+    if (Test-PoeWindowsHost) { $value = (Get-PoeEntryType)::Attributes($Folder,$Name); if ($value -lt 0) { return $null }; return [IO.FileAttributes][int]$value }
+    try { return [IO.File]::GetAttributes((Join-Path $Folder $Name)) } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] { return $null }
 }
 
 function Remove-PoeDrillEntry([string]$Folder,[string]$Name) {
@@ -484,9 +510,8 @@ function Assert-PoeRoomDrillFolder([string]$Path) {
             throw "Refused $folder`: it is a link or a file, not a capture folder. Remove it, then run this script again."
         }
         foreach ($name in @(Get-PoeDrillEntryNames $folder)) {
-            $entry = Join-Path $folder $name
-            $inner = $null
-            try { $inner = [IO.File]::GetAttributes($entry) } catch { continue }
+            $inner = Get-PoeDrillEntryAttributes $folder $name
+            if ($null -eq $inner) { continue }
             if (($inner -band [IO.FileAttributes]::Directory) -and -not ($inner -band [IO.FileAttributes]::ReparsePoint)) {
                 throw "Refused $folder`: it holds the subfolder $(ConvertTo-PoeEntryLabel $name), which a seat cannot create. Inspect and remove it, then run this script again."
             }

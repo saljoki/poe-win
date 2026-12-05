@@ -860,8 +860,13 @@ function Get-DrillVerdict($Run,$Joined,$Pinned) {
     foreach ($capture in @($Joined.Unmatched)) {
         $problems.Add([pscustomobject]@{Text="Unexpected capture: the $($capture.Family) capture $(ConvertTo-DrillIdentifier $capture.Name) belongs to no seat turn of this run.";Turn=$null})
     }
-    foreach ($capture in @($Run.Captures | Where-Object { $_.Error })) {
-        $problems.Add([pscustomobject]@{Text="Unreadable capture: the $($capture.Family) capture $(ConvertTo-DrillIdentifier $capture.Name): $($capture.Error).";Turn=$null})
+    $probes = @(Get-DrillMember $Run 'Probes' | Where-Object { $_ })
+    foreach ($capture in @(@($Run.Captures) + $probes | Where-Object { $_ -and $_.Error })) {
+        $problems.Add([pscustomobject]@{Text="Unreadable capture: the $($capture.Family) capture $(ConvertTo-DrillIdentifier $capture.Name): $(ConvertTo-DrillSafeText $capture.Error 300).";Turn=$null})
+    }
+    foreach ($family in @('claude','codex')) {
+        $readable = @($probes | Where-Object { $_.Family -ceq $family -and -not $_.Error })
+        if ($readable.Count -gt 1) { $problems.Add([pscustomobject]@{Text="Unexpected capture: the $family seat's probe left $($readable.Count) captures; one worker run writes one.";Turn=$null}) }
     }
     foreach ($entry in @(Get-DrillMember $Run 'UnexpectedEntries')) {
         $problems.Add([pscustomobject]@{Text="Unexpected capture: $(ConvertTo-DrillSafeText $entry 200). It was deleted unread.";Turn=$null})
