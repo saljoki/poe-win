@@ -258,24 +258,43 @@ internal static class DrillChecks
         // Decision 25 as amended after the audit of Part B: captures go to rooms-drill\<family>, a folder only an
         // administrator can change, in which the seat may list and create files only.
         const int SeatRights = 0x1 | 0x2 | 0x20 | 0x80 | 0x20000 | 0x100000;
-        FolderEvidence Family(string owner = "S-1-5-32-544", int seatMask = SeatRights, bool plain = true, bool exists = true) =>
-            new(exists, plain, owner, true, [new(true, "S-1-5-18", 0x1F01FF, false), new(true, "S-1-5-32-544", 0x1F01FF, false), new(true, Seat, seatMask, false)]);
+        FolderAce OwnerRights(int mask = 0x20000, int flags = 0x9) => new(true, "S-1-3-4", mask, (flags & 0x8) != 0, flags);
+        FolderEvidence Family(string owner = "S-1-5-32-544", int seatMask = SeatRights, bool plain = true, bool exists = true, int seatFlags = 0, params FolderAce[] extra) =>
+            new(exists, plain, owner, true, [new(true, "S-1-5-18", 0x1F01FF, false, 3), new(true, "S-1-5-32-544", 0x1F01FF, false, 3), OwnerRights(),
+                new(true, Seat, seatMask, (seatFlags & 0x8) != 0, seatFlags), ..extra]);
         check(DrillCapture.FamilyFolder(@"C:\Program Files\PoeWin", "codex") == Path.Combine(@"C:\Program Files\PoeWin", "rooms-drill", "codex"),
             "decision 25: a capture goes to rooms-drill\\<family> under the installation folder");
         bool unknownFamily = false;
         try { DrillCapture.FamilyFolder("C:\\x", "other"); } catch (ArgumentException) { unknownFamily = true; }
         check(unknownFamily, "decision 25: there is no capture folder for an unknown family");
-        check(DrillCapture.FolderSafe(Protected(), Family()) && DrillCapture.FolderSafe(Protected(), Family("S-1-5-18")),
-            "decision 25: a protected rooms-drill and a family folder owned by Administrators or SYSTEM in which the seat may list and create files take a capture");
-        check(!DrillCapture.FolderSafe(Protected(Host), Family()), "decision 25: no capture when rooms-drill has an untrusted owner");
-        check(!DrillCapture.FolderSafe(Protected("S-1-5-32-544", new FolderAce(true, Seat, 0x2, false)), Family()), "decision 25: no capture when rooms-drill lets the seat create entries");
-        check(!DrillCapture.FolderSafe(Protected(), Family(Seat)), "decision 25: no capture when the seat owns its family folder");
-        check(!DrillCapture.FolderSafe(Protected(), Family(plain: false)), "decision 25: no capture when the family folder is a link or a file");
-        check(!DrillCapture.FolderSafe(Protected(), Family(exists: false)), "decision 25: no capture when the family folder is missing");
+        check(DrillCapture.FolderSafe(Protected(), Family(), Seat) && DrillCapture.FolderSafe(Protected(), Family("S-1-5-18"), Seat) && DrillCapture.FolderSafe(Protected(), Family(seatMask: 0x3), Seat),
+            "decision 25: a protected rooms-drill and a family folder owned by Administrators or SYSTEM in which this seat may list and create files, with the OWNER RIGHTS entry, take a capture");
+        check(!DrillCapture.FolderSafe(Protected(Host), Family(), Seat), "decision 25: no capture when rooms-drill has an untrusted owner");
+        check(!DrillCapture.FolderSafe(Protected("S-1-5-32-544", new FolderAce(true, Seat, 0x2, false)), Family(), Seat), "decision 25: no capture when rooms-drill lets the seat create entries");
+        check(!DrillCapture.FolderSafe(Protected(), Family(Seat), Seat), "decision 25: no capture when the seat owns its family folder");
+        check(!DrillCapture.FolderSafe(Protected(), Family(plain: false), Seat), "decision 25: no capture when the family folder is a link or a file");
+        check(!DrillCapture.FolderSafe(Protected(), Family(exists: false), Seat), "decision 25: no capture when the family folder is missing");
         foreach (var (mask, what) in new[] { (0x4, "create a subfolder"), (0x40, "delete a child"), (0x10000, "delete"), (0x40000, "change permissions"),
-            (0x80000, "take ownership"), (0x100, "write attributes"), (0x10, "write extended attributes"), (0x10000000, "generic all"), (0x40000000, "generic write") })
-            check(!DrillCapture.FolderSafe(Protected(), Family(seatMask: SeatRights | mask)), $"decision 25: no capture when the seat may {what} in its family folder");
-        check(!DrillCapture.FolderSafe(Protected(), new FolderEvidence(true, true, "S-1-5-32-544", false, [])), "decision 25: no capture when the family folder has no DACL");
+            (0x80000, "take ownership"), (0x100, "write attributes"), (0x10, "write extended attributes"), (0x10000000, "generic all"), (0x40000000, "generic write"), (0x8, "read extended attributes") })
+            check(!DrillCapture.FolderSafe(Protected(), Family(seatMask: SeatRights | mask), Seat), $"decision 25: no capture when the seat may {what} in its family folder");
+        check(!DrillCapture.FolderSafe(Protected(), Family(seatMask: 0x1), Seat), "decision 25: no capture when the seat may not create files in its family folder");
+        check(!DrillCapture.FolderSafe(Protected(), new FolderEvidence(true, true, "S-1-5-32-544", false, []), Seat), "decision 25: no capture when the family folder has no DACL");
+        // Item 3 of the second audit: the OWNER RIGHTS entry, and nothing else but SYSTEM, Administrators and this seat.
+        FolderEvidence Without(Func<FolderAce, bool> drop) { var f = Family(); return f with { Aces = f.Aces.Where(a => !drop(a)).ToList() }; }
+        check(!DrillCapture.FolderSafe(Protected(), Without(a => a.Sid == "S-1-3-4"), Seat), "decision 25: no capture when the family folder lacks the OWNER RIGHTS entry");
+        check(!DrillCapture.FolderSafe(Protected(), Family(extra: OwnerRights()), Seat), "decision 25: no capture when the family folder has two OWNER RIGHTS entries");
+        foreach (var (entry, what) in new[] { (OwnerRights(mask: 0x20000 | 0x2), "grants the owner more than READ_CONTROL"), (OwnerRights(flags: 0x1), "applies to the folder itself"),
+            (OwnerRights(flags: 0xB), "is inherited by subfolders"), (OwnerRights(flags: 0x8), "is inherited by nothing") })
+            check(!DrillCapture.FolderSafe(Protected(), Without(a => a.Sid == "S-1-3-4") with { Aces = [.. Without(a => a.Sid == "S-1-3-4").Aces, entry] }, Seat),
+                $"decision 25: no capture when the OWNER RIGHTS entry {what}");
+        check(!DrillCapture.FolderSafe(Protected(), Family(), "S-1-5-21-1111-2222-3333-1999"), "decision 25: no capture when the seat entry names another account than the worker's own");
+        check(!DrillCapture.FolderSafe(Protected(), Family(), ""), "decision 25: no capture when the worker does not know its own SID");
+        check(!DrillCapture.FolderSafe(Protected(), Family(extra: new FolderAce(true, Seat, 0x1, false)), Seat), "decision 25: no capture when the seat has two entries");
+        check(!DrillCapture.FolderSafe(Protected(), Family(seatFlags: 0x1), Seat) && !DrillCapture.FolderSafe(Protected(), Family(seatFlags: 0x2), Seat),
+            "decision 25: no capture when the seat entry is inherited by files or folders");
+        foreach (var (sid, what) in new[] { (ProgramDataAccess.TrustedInstaller, "TrustedInstaller"), ("S-1-5-32-545", "Users"), ("S-1-3-0", "CREATOR OWNER"), (Host, "the host") })
+            check(!DrillCapture.FolderSafe(Protected(), Family(extra: new FolderAce(true, sid, 0x1, false)), Seat), $"decision 25: no capture when {what} has an allow entry on the family folder");
+        check(DrillCapture.FolderSafe(Protected(), Family(extra: new FolderAce(false, "S-1-1-0", 0x1F01FF, false)), Seat), "decision 25: a deny entry on the family folder only takes rights away");
         string folder = Directory.CreateTempSubdirectory("poe-drill-").FullName;
         try
         {

@@ -3,9 +3,9 @@ using Poe.Providers;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
-// One entry of a folder's discretionary ACL. An entry that is not a plain allow or deny entry is
-// recorded as an allow entry for an unknown SID with every right, so it can only refuse.
-internal sealed record FolderAce(bool Allow, string Sid, int Mask, bool InheritOnly);
+// One entry of a folder's discretionary ACL, with its ACE flags. An entry that is not a plain allow or deny
+// entry is recorded as an allow entry for an unknown SID with every right, so it can only refuse.
+internal sealed record FolderAce(bool Allow, string Sid, int Mask, bool InheritOnly, int Flags = 0);
 internal sealed record FolderEvidence(bool Exists, bool PlainDirectory, string? OwnerSid, bool DaclPresent, IReadOnlyList<FolderAce> Aces);
 
 // Decision 18, codex.system_config_parent: %ProgramData%\OpenAI must exist as a plain directory,

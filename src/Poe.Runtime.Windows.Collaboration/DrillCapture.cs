@@ -130,19 +130,31 @@ internal static class DrillCapture
     // created by enrolment owned by Administrators, in which the seat may list and create files and nothing
     // more. Every folder on the path is one only an administrator can change, so the administrator's drill
     // that reads and deletes captures cannot be led elsewhere. %LOCALAPPDATA% is not used.
-    // Rights an account other than Administrators, SYSTEM or TrustedInstaller must not hold on the family
-    // folder: create a subfolder, delete a child, delete, change permissions or owner, write attributes or
-    // extended attributes, generic all or write, maximum allowed. Creating files is the seat's one write right.
-    internal const int FamilyFolderForbidden = 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x02000000 | 0x10000000 | 0x40000000;
+    // The most the seat's entry on its family folder may grant: list, create files, traverse, read attributes and
+    // permissions, synchronize. Creating files is its one write right; it must hold list and create files.
+    internal const int SeatFolderRights = 0x1 | 0x2 | 0x20 | 0x80 | 0x20000 | 0x100000;
+    // OWNER RIGHTS, on the family folder for files only (object inherit, inherit only): READ_CONTROL. A file the
+    // worker creates there gives its owner, the seat, no right to write, delete, rename or re-rule it; the worker
+    // writes through the handle that created it.
+    internal const string OwnerRights = "S-1-3-4";
+    internal const int OwnerRightsMask = 0x20000, OwnerRightsFlags = 0x1 | 0x8;
 
     internal static string FamilyFolder(string home, string family) =>
         family is "claude" or "codex" ? Path.Combine(home, DrillWindow.FolderName, family) : throw new ArgumentException("Unknown seat family");
 
     // The worker writes a capture only when rooms-drill passes the window rule and the family folder is a plain
-    // folder owned by Administrators, SYSTEM or TrustedInstaller that grants nobody else a forbidden right.
-    internal static bool FolderSafe(FolderEvidence drill, FolderEvidence family) =>
+    // folder owned by Administrators, SYSTEM or TrustedInstaller whose only allow entries are SYSTEM,
+    // Administrators, exactly one OWNER RIGHTS entry as above and exactly one entry for this seat (the worker's
+    // own SID) on the folder only, granting at most SeatFolderRights and at least list and create files.
+    internal static bool FolderSafe(FolderEvidence drill, FolderEvidence family, string seatSid) =>
         ProgramDataAccess.Safe(drill) && family.Exists && family.PlainDirectory && ProgramDataAccess.IsTrusted(family.OwnerSid) && family.DaclPresent &&
-        !family.Aces.Any(ace => ace.Allow && !ProgramDataAccess.IsTrusted(ace.Sid) && (ace.Mask & FamilyFolderForbidden) != 0);
+        family.Aces.Where(ace => ace.Allow).All(ace => ace.Sid is ProgramDataAccess.SystemSid or ProgramDataAccess.Administrators || OwnerEntry(ace) || SeatEntry(ace, seatSid)) &&
+        family.Aces.Count(ace => ace.Allow && OwnerEntry(ace)) == 1 && family.Aces.Count(ace => ace.Allow && SeatEntry(ace, seatSid)) == 1;
+
+    static bool OwnerEntry(FolderAce ace) => ace.Sid == OwnerRights && ace.Mask == OwnerRightsMask && (ace.Flags & 0x1F) == OwnerRightsFlags;
+    static bool SeatEntry(FolderAce ace, string seatSid) =>
+        !string.IsNullOrEmpty(seatSid) && string.Equals(ace.Sid, seatSid, StringComparison.OrdinalIgnoreCase) && (ace.Flags & 0xB) == 0 &&
+        (ace.Mask & ~SeatFolderRights) == 0 && (ace.Mask & 0x3) == 0x3;
     internal const string Withheld = "[withheld by Poe: matched the capture credential screen]";
     static readonly JsonSerializerOptions Options = new() { WriteIndented = false };
 

@@ -90,7 +90,7 @@ internal sealed class WindowsManagedPolicyProbe : IManagedPolicyProbe
             foreach(GenericAce entry in raw.DiscretionaryAcl)
                 aces.Add(entry is CommonAce common && common.AceQualifier is AceQualifier.AccessAllowed or AceQualifier.AccessDenied
                     ? new(common.AceQualifier==AceQualifier.AccessAllowed,common.SecurityIdentifier.Value,common.AccessMask,
-                        (common.AceFlags&AceFlags.InheritOnly)!=0)
+                        (common.AceFlags&AceFlags.InheritOnly)!=0,(int)common.AceFlags)
                     : new(true,"",-1,false));
         return new(true,true,raw.Owner?.Value,raw.DiscretionaryAcl!=null,aces);
     }
