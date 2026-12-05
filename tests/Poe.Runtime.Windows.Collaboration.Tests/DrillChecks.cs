@@ -20,7 +20,7 @@ internal static class DrillChecks
         "Status","Diagnostic","ReaderStatus","ReaderDiagnostic","InputTokens","OutputTokens",
         "CensusEvents","CensusItems","CensusToolCalls","CensusLines","CensusMalformedLines",
         "ClaudeVersion","ClaudeTools","ClaudeMcpServers","ClaudeKeySource",
-        "ProcessesStarted","PeakJobBytes","LimitProcesses","LimitProcessBytes","LimitJobBytes"];
+        "ProcessesStarted","PeakJobBytes","PeakProcessBytes","LimitProcesses","LimitProcessBytes","LimitJobBytes"];
 
     static FolderEvidence Protected(string owner = "S-1-5-32-544", params FolderAce[] extra) => new(true, true, owner, true, [
         new(true, "S-1-5-18", 0x1F01FF, false), new(true, "S-1-5-32-544", 0x1F01FF, false),
@@ -102,7 +102,7 @@ internal static class DrillChecks
             Seat = seat, EnvironmentNames = ["HOME", "TEMP"], ClientCreated = true, ExitCode = 0,
             Output = new NativeOutput { Stdout = stdoutBytes, StdoutLength = 5, StderrHead = Encoding.UTF8.GetBytes("diagnostic line"), StderrLength = 99,
                 Result = new TurnResult(TurnStatus.Success, "a", new TokenUsage(7, 3), null, []), Census = NativeCensus.Of(NativeFamily.Claude, transcript) },
-            Result = new TurnResult(TurnStatus.Success, "a", new TokenUsage(7, 3), null, []), Metrics = new SeatMetrics(4, 123456) };
+            Result = new TurnResult(TurnStatus.Success, "a", new TokenUsage(7, 3), null, []), Metrics = new SeatMetrics(4, 123456, 65432) };
         using (var json = JsonDocument.Parse(DrillCapture.Serialize(record, now.AddSeconds(3), _ => false)))
         {
             var root = json.RootElement;
@@ -123,7 +123,7 @@ internal static class DrillChecks
                 root.GetProperty("InputTokens").GetInt64() == 7 && root.GetProperty("OutputTokens").GetInt64() == 3 &&
                 root.GetProperty("CensusEvents").GetProperty("system/init").GetInt32() == 1 && root.GetProperty("ClaudeVersion").GetString() == "2.1.335" &&
                 root.GetProperty("ClaudeTools")[0].GetString() == "EndConversation" && root.GetProperty("ClaudeKeySource").GetString() == "none" &&
-                root.GetProperty("ProcessesStarted").GetInt64() == 4 && root.GetProperty("PeakJobBytes").GetInt64() == 123456 &&
+                root.GetProperty("ProcessesStarted").GetInt64() == 4 && root.GetProperty("PeakJobBytes").GetInt64() == 123456 && root.GetProperty("PeakProcessBytes").GetInt64() == 65432 &&
                 root.GetProperty("LimitProcesses").GetInt64() == 16 && root.GetProperty("LimitJobBytes").GetInt64() == 2L << 30,
                 "decision 25: a capture records the result, the reader's result and usage, the census, processes and peak memory against the limits");
         }
@@ -255,6 +255,27 @@ internal static class DrillChecks
         try { DrillCapture.Save(record, _ => false, _ => throw new IOException("disk full"), now); DrillCapture.Save(record, _ => throw new InvalidOperationException("screen"), _ => true, now); }
         catch { quiet = false; }
         check(quiet, "decision 25: a capture that cannot be written or screened does not reach the turn");
+        // Decision 25 as amended after the audit of Part B: captures go to rooms-drill\<family>, a folder only an
+        // administrator can change, in which the seat may list and create files only.
+        const int SeatRights = 0x1 | 0x2 | 0x20 | 0x80 | 0x20000 | 0x100000;
+        FolderEvidence Family(string owner = "S-1-5-32-544", int seatMask = SeatRights, bool plain = true, bool exists = true) =>
+            new(exists, plain, owner, true, [new(true, "S-1-5-18", 0x1F01FF, false), new(true, "S-1-5-32-544", 0x1F01FF, false), new(true, Seat, seatMask, false)]);
+        check(DrillCapture.FamilyFolder(@"C:\Program Files\PoeWin", "codex") == Path.Combine(@"C:\Program Files\PoeWin", "rooms-drill", "codex"),
+            "decision 25: a capture goes to rooms-drill\\<family> under the installation folder");
+        bool unknownFamily = false;
+        try { DrillCapture.FamilyFolder("C:\\x", "other"); } catch (ArgumentException) { unknownFamily = true; }
+        check(unknownFamily, "decision 25: there is no capture folder for an unknown family");
+        check(DrillCapture.FolderSafe(Protected(), Family()) && DrillCapture.FolderSafe(Protected(), Family("S-1-5-18")),
+            "decision 25: a protected rooms-drill and a family folder owned by Administrators or SYSTEM in which the seat may list and create files take a capture");
+        check(!DrillCapture.FolderSafe(Protected(Host), Family()), "decision 25: no capture when rooms-drill has an untrusted owner");
+        check(!DrillCapture.FolderSafe(Protected("S-1-5-32-544", new FolderAce(true, Seat, 0x2, false)), Family()), "decision 25: no capture when rooms-drill lets the seat create entries");
+        check(!DrillCapture.FolderSafe(Protected(), Family(Seat)), "decision 25: no capture when the seat owns its family folder");
+        check(!DrillCapture.FolderSafe(Protected(), Family(plain: false)), "decision 25: no capture when the family folder is a link or a file");
+        check(!DrillCapture.FolderSafe(Protected(), Family(exists: false)), "decision 25: no capture when the family folder is missing");
+        foreach (var (mask, what) in new[] { (0x4, "create a subfolder"), (0x40, "delete a child"), (0x10000, "delete"), (0x40000, "change permissions"),
+            (0x80000, "take ownership"), (0x100, "write attributes"), (0x10, "write extended attributes"), (0x10000000, "generic all"), (0x40000000, "generic write") })
+            check(!DrillCapture.FolderSafe(Protected(), Family(seatMask: SeatRights | mask)), $"decision 25: no capture when the seat may {what} in its family folder");
+        check(!DrillCapture.FolderSafe(Protected(), new FolderEvidence(true, true, "S-1-5-32-544", false, [])), "decision 25: no capture when the family folder has no DACL");
         string folder = Directory.CreateTempSubdirectory("poe-drill-").FullName;
         try
         {

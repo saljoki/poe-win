@@ -19,12 +19,12 @@ internal static class ProgramDataAccess
     // DELETE, WRITE_DAC, WRITE_OWNER, MAXIMUM_ALLOWED, GENERIC_ALL and GENERIC_WRITE.
     internal const int WriteRights = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x02000000 | 0x10000000 | 0x40000000;
 
-    static bool Trusted(string? sid) => sid is SystemSid or Administrators or TrustedInstaller;
+    internal static bool IsTrusted(string? sid) => sid is SystemSid or Administrators or TrustedInstaller;
 
     // Inherit-only entries count as well: they decide what a child created later would grant.
     internal static bool Safe(FolderEvidence evidence) =>
-        evidence.Exists && evidence.PlainDirectory && Trusted(evidence.OwnerSid) && evidence.DaclPresent &&
-        !evidence.Aces.Any(ace => ace.Allow && !Trusted(ace.Sid) && (ace.Mask & WriteRights) != 0);
+        evidence.Exists && evidence.PlainDirectory && IsTrusted(evidence.OwnerSid) && evidence.DaclPresent &&
+        !evidence.Aces.Any(ace => ace.Allow && !IsTrusted(ace.Sid) && (ace.Mask & WriteRights) != 0);
 }
 
 internal sealed record SeatProcess(uint Pid, uint ParentPid, string Name, string? Sid);

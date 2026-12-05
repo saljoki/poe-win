@@ -101,7 +101,7 @@ internal sealed record DrillCaptureFile(
     string? Status, string? Diagnostic, string? ReaderStatus, string? ReaderDiagnostic, long? InputTokens, long? OutputTokens,
     IReadOnlyDictionary<string, int> CensusEvents, IReadOnlyDictionary<string, int> CensusItems, int CensusToolCalls, int CensusLines,
     int CensusMalformedLines, string? ClaudeVersion, IReadOnlyList<string>? ClaudeTools, IReadOnlyList<string>? ClaudeMcpServers,
-    string? ClaudeKeySource, long? ProcessesStarted, long? PeakJobBytes, long? LimitProcesses, long? LimitProcessBytes, long? LimitJobBytes);
+    string? ClaudeKeySource, long? ProcessesStarted, long? PeakJobBytes, long? PeakProcessBytes, long? LimitProcesses, long? LimitProcessBytes, long? LimitJobBytes);
 
 // Decision 25 as amended: the worker's screen for captures only, stricter than the host's. It withholds what
 // the host's predicate matches, and also a JSON Web Token, a Bearer token, or a token, key, secret, password
@@ -126,7 +126,23 @@ internal static class CaptureScreen
 internal static class DrillCapture
 {
     internal const int SchemaVersion = 1, MaxFiles = 64;
-    internal const string Folder = @"PoeRooms\drill";
+    // Decision 25 as amended after the audit of Part B: rooms-drill\<family> under the installation folder,
+    // created by enrolment owned by Administrators, in which the seat may list and create files and nothing
+    // more. Every folder on the path is one only an administrator can change, so the administrator's drill
+    // that reads and deletes captures cannot be led elsewhere. %LOCALAPPDATA% is not used.
+    // Rights an account other than Administrators, SYSTEM or TrustedInstaller must not hold on the family
+    // folder: create a subfolder, delete a child, delete, change permissions or owner, write attributes or
+    // extended attributes, generic all or write, maximum allowed. Creating files is the seat's one write right.
+    internal const int FamilyFolderForbidden = 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x02000000 | 0x10000000 | 0x40000000;
+
+    internal static string FamilyFolder(string home, string family) =>
+        family is "claude" or "codex" ? Path.Combine(home, DrillWindow.FolderName, family) : throw new ArgumentException("Unknown seat family");
+
+    // The worker writes a capture only when rooms-drill passes the window rule and the family folder is a plain
+    // folder owned by Administrators, SYSTEM or TrustedInstaller that grants nobody else a forbidden right.
+    internal static bool FolderSafe(FolderEvidence drill, FolderEvidence family) =>
+        ProgramDataAccess.Safe(drill) && family.Exists && family.PlainDirectory && ProgramDataAccess.IsTrusted(family.OwnerSid) && family.DaclPresent &&
+        !family.Aces.Any(ace => ace.Allow && !ProgramDataAccess.IsTrusted(ace.Sid) && (ace.Mask & FamilyFolderForbidden) != 0);
     internal const string Withheld = "[withheld by Poe: matched the capture credential screen]";
     static readonly JsonSerializerOptions Options = new() { WriteIndented = false };
 
@@ -175,13 +191,13 @@ internal static class DrillCapture
             output?.Result?.Usage?.InputTokens, output?.Result?.Usage?.OutputTokens,
             Counts(census?.Events), Counts(census?.Items), census?.ToolCalls ?? 0, census?.Lines ?? 0, census?.MalformedLines ?? 0,
             Clean(census?.Init?.Version), CleanAll(census?.Init?.Tools), CleanAll(census?.Init?.McpServers), Clean(census?.Init?.KeySource),
-            record.Metrics?.ProcessCount, record.Metrics?.PeakJobBytes,
+            record.Metrics?.ProcessCount, record.Metrics?.PeakJobBytes, record.Metrics?.PeakProcessBytes,
             seat?.Limits.Processes, seat?.Limits.ProcessBytes, seat?.Limits.JobBytes);
         return JsonSerializer.SerializeToUtf8Bytes(file, Options);
     }
 
     // Writes one new capture into folder, never over an existing file, and none once the folder holds
-    // 64 entries. The caller has pinned folder; it never follows a link.
+    // 64 entries. The caller has checked folder with FolderSafe; the seat cannot create a link in it.
     internal static bool Write(string folder, byte[] json, DateTimeOffset now, string? suffix = null)
     {
         if (Directory.EnumerateFileSystemEntries(folder).Take(MaxFiles).Count() >= MaxFiles) return false;

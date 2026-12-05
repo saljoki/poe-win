@@ -96,7 +96,7 @@ internal static class SeatWorker
         {
             if(saved)return;
             saved=true;
-            DrillCapture.Save(drill,renderer.ContainsCredential,bytes=>SeatJob.WriteCapture(bytes,DateTimeOffset.UtcNow),DateTimeOffset.UtcNow);
+            DrillCapture.Save(drill,renderer.ContainsCredential,bytes=>SeatJob.WriteCapture(home,family,bytes,DateTimeOffset.UtcNow),DateTimeOffset.UtcNow);
         }
         string phase="record";
         try

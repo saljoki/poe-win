@@ -11,7 +11,7 @@ using Poe.Providers;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
-internal sealed record SeatMetrics(uint ProcessCount,long PeakJobBytes);
+internal sealed record SeatMetrics(uint ProcessCount,long PeakJobBytes,long PeakProcessBytes=0);
 
 // This predicate receives values read from the suspended process and its job by Attest.
 // The executable and optional script are separately pinned by open, hash-verified file handles.
@@ -226,7 +226,7 @@ internal static partial class SeatJob
             if(stats.Active==0)
             {
                 if(measured!=null && QueryLimits(job,9,out var limits,Marshal.SizeOf<JobLimits>(),0))
-                    measured(new SeatMetrics(stats.Total,checked((long)limits.PeakJob)));
+                    measured(new SeatMetrics(stats.Total,checked((long)limits.PeakJob),checked((long)limits.PeakProcess)));
                 return true;
             }
             await Task.Delay(25);
