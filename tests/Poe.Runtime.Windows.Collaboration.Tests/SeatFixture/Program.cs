@@ -100,15 +100,7 @@ internal static class FixedSeatProbe
             writer.Write(limits.Basic.Flags);writer.Write(limits.Basic.ActiveProcesses);
             writer.Write((long)limits.ProcessBytes);writer.Write((long)limits.JobBytes);writer.Write(scratchId.ToByteArray());writer.Flush();
             if(child!=null) {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
-            if (family==NativeFamily.Claude)
-                Console.WriteLine("""{"type":"result","subtype":"success","is_error":false,"result":"synthetic seat response"}""");
-            else
-            {
-                Console.WriteLine("""{"type":"thread.started"}""");
-                Console.WriteLine("""{"type":"turn.started"}""");
-                Console.WriteLine("""{"type":"item.completed","item":{"type":"agent_message","text":"synthetic seat response"}}""");
-                Console.WriteLine("""{"type":"turn.completed"}""");
-            }
+            Answer(family,toolCall:false);
             return 0;
         }
         catch {writer.Write(stage);writer.Flush();return 20+stage;}
@@ -128,20 +120,39 @@ internal static class FixedSeatProbe
             Directory.EnumerateFileSystemEntries(cwd).Any()) return 32;
         foreach(var key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CODEX_HOME"})
             if (Environment.GetEnvironmentVariable(key)!=null) return 33;
+        // Revision 3, decision 28: the documented fixed values reach the client, and only for Claude.
+        foreach(var key in new[]{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC","CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL"})
+            if (Environment.GetEnvironmentVariable(key)!=(family==NativeFamily.Claude?"1":null)) return 36;
         using var prompt=JsonDocument.Parse(await Console.In.ReadToEndAsync());
         var role=prompt.RootElement.GetProperty("role").GetString();
         if (role=="fixture-hold") { await Task.Delay(TimeSpan.FromMinutes(10)); return 34; }
-        if (role!="fixture-complete") return 35;
+        if (role is not ("fixture-complete" or "fixture-tool")) return 35;
+        // A fixed diagnostic on stderr, which a drill window captures and nothing else keeps (decision 25).
+        Console.Error.WriteLine("poe stand-in diagnostic: "+family);
+        Answer(family,toolCall:role=="fixture-tool");
+        return 0;
+    }
+
+    // The transcript shapes of the pinned clients (Revision 3, decision 23 for Claude). With toolCall the
+    // stand-in reports a tool call in its own transcript, as decision 22's reader must refuse.
+    static void Answer(NativeFamily family,bool toolCall)
+    {
         if (family==NativeFamily.Claude)
-            Console.WriteLine("""{"type":"result","subtype":"success","is_error":false,"result":"synthetic seat response"}""");
+        {
+            Console.WriteLine("""{"type":"system","subtype":"init","claude_code_version":"2.1.335","tools":[],"mcp_servers":[],"apiKeySource":"none","model":"stand-in","session_id":"stand-in"}""");
+            Console.WriteLine(toolCall
+                ? """{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_stand_in","name":"Bash","input":{"command":"echo poe-drill"}}]}}"""
+                : """{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"synthetic seat response"}]}}""");
+            Console.WriteLine("""{"type":"result","subtype":"success","is_error":false,"result":"synthetic seat response","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":2}}""");
+        }
         else
         {
             Console.WriteLine("""{"type":"thread.started"}""");
             Console.WriteLine("""{"type":"turn.started"}""");
+            if (toolCall) Console.WriteLine("""{"type":"item.completed","item":{"type":"command_execution","command":"echo poe-drill","status":"completed"}}""");
             Console.WriteLine("""{"type":"item.completed","item":{"type":"agent_message","text":"synthetic seat response"}}""");
-            Console.WriteLine("""{"type":"turn.completed"}""");
+            Console.WriteLine("""{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":2}}""");
         }
-        return 0;
     }
 
     [StructLayout(LayoutKind.Sequential)]

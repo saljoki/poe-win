@@ -67,3 +67,74 @@ internal sealed class WindowsSeatProcessProbe : ISeatProcessProbe
         using(var identity=new WindowsIdentity(token.DangerousGetHandle()))return identity.User?.Value;
     }
 }
+
+// Decision 26: every group SID and every privilege in the current token, whatever their attributes.
+// WindowsIdentity.Groups leaves out deny-only groups, so the token is read directly.
+// TOKEN_GROUPS is a DWORD count followed by SID_AND_ATTRIBUTES entries aligned to a pointer; TOKEN_PRIVILEGES
+// is a DWORD count followed by LUID_AND_ATTRIBUTES entries, 12 bytes each with 4-byte packing (winnt.h,
+// pshpack4). Privilege names come from LookupPrivilegeNameW. Anything that cannot be read throws, and the
+// host refuses.
+[SupportedOSPlatform("windows")]
+internal static class HostToken
+{
+    [StructLayout(LayoutKind.Sequential)] struct SidAndAttributes { public nint Sid; public uint Attributes; }
+    [StructLayout(LayoutKind.Sequential,Pack=4)] internal struct Luid { public uint LowPart; public int HighPart; }
+    [StructLayout(LayoutKind.Sequential,Pack=4)] internal struct LuidAndAttributes { public Luid Luid; public uint Attributes; }
+    [DllImport("advapi32",SetLastError=true)]
+    static extern bool GetTokenInformation(SafeAccessTokenHandle token,int kind,nint buffer,int length,out int needed);
+    [DllImport("advapi32",SetLastError=true,CharSet=CharSet.Unicode,EntryPoint="LookupPrivilegeNameW")]
+    static extern bool LookupPrivilegeName(string? system,ref Luid luid,char[]? name,ref int length);
+
+    internal static HostTokenFacts Read()
+    {
+        if(Marshal.SizeOf<LuidAndAttributes>()!=12)throw new InvalidOperationException("Unexpected LUID_AND_ATTRIBUTES layout.");
+        using var identity=WindowsIdentity.GetCurrent();
+        var token=identity.AccessToken;
+        var groups=Query(token,2,"token groups",buffer=>{ // TokenGroups
+            int count=Marshal.ReadInt32(buffer);
+            int size=Marshal.SizeOf<SidAndAttributes>();
+            var list=new List<HostTokenEntry>(count);
+            for(int i=0;i<count;i++)
+            {
+                var entry=Marshal.PtrToStructure<SidAndAttributes>(buffer+IntPtr.Size+i*size);
+                list.Add(new(new SecurityIdentifier(entry.Sid).Value,entry.Attributes));
+            }
+            return list;
+        });
+        var privileges=Query(token,3,"token privileges",buffer=>{ // TokenPrivileges
+            int count=Marshal.ReadInt32(buffer);
+            var list=new List<HostTokenEntry>(count);
+            for(int i=0;i<count;i++)
+            {
+                var entry=Marshal.PtrToStructure<LuidAndAttributes>(buffer+sizeof(uint)+i*12);
+                list.Add(new(Name(entry.Luid),entry.Attributes));
+            }
+            return list;
+        });
+        return new(groups,privileges);
+    }
+
+    static string Name(Luid luid)
+    {
+        int length=0;
+        LookupPrivilegeName(null,ref luid,null,ref length);
+        if(length<=0 || length>1024)throw new Win32Exception(Marshal.GetLastPInvokeError(),"size a privilege name");
+        var name=new char[length+1];
+        int capacity=name.Length;
+        if(!LookupPrivilegeName(null,ref luid,name,ref capacity))throw new Win32Exception(Marshal.GetLastPInvokeError(),"name a privilege");
+        return new string(name,0,capacity);
+    }
+
+    static List<HostTokenEntry> Query(SafeAccessTokenHandle token,int kind,string what,Func<nint,List<HostTokenEntry>> parse)
+    {
+        GetTokenInformation(token,kind,0,0,out int needed);
+        if(needed<=0)throw new Win32Exception(Marshal.GetLastPInvokeError(),"size the "+what);
+        nint buffer=Marshal.AllocHGlobal(needed);
+        try
+        {
+            if(!GetTokenInformation(token,kind,buffer,needed,out needed))throw new Win32Exception(Marshal.GetLastPInvokeError(),"read the "+what);
+            return parse(buffer);
+        }
+        finally{Marshal.FreeHGlobal(buffer);}
+    }
+}

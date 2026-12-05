@@ -1,6 +1,10 @@
 #Requires -RunAsAdministrator
 # Revision 2, PR 3b-1: a Rooms host running as an ordinary account with two enrolled stand-in seats,
 # through the installed payload and the HTTPS API. Disposable GitHub-hosted windows-2025 runner only.
+# Revision 3, PR 3b-2 Part A adds tool-call turns, drill windows and captures, and the installer against
+# entries the host account planted in a seat folder. The review and audit of Part B move captures into
+# rooms-drill\<family>, run the operator drill from a copy only administrators can change, and add its
+# failure paths under both PowerShell editions.
 # It creates its own accounts, certificates and folders and removes them on every path it controls.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Payload,[Parameter(Mandatory)][string]$StandIn)
@@ -31,7 +35,9 @@ if ($openAiExisted -and -not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $o
 $id = [guid]::NewGuid().ToString('N').Substring(0,8)
 $accounts = @()
 $serverCert = $null; $clientCert = $null; $standInDir = $null; $installed = $false
-$hostProcess = $null; $hostLogs = $null; $http = $null; $port = 0
+$hostProcess = $null; $hostLogs = $null; $http = $null; $port = 0; $drillCopy = $null
+$script:drillEvidence = @(); $script:drillDefaultEvidence = $null; $script:drillDefaultExisted = $true
+$script:deferred = @()
 $work = Join-Path $env:RUNNER_TEMP "rooms-$id"
 [void](New-Item -ItemType Directory -Path $work)
 
@@ -119,7 +125,8 @@ function Wait-AccountIdle($Account,[int]$Seconds=30) {
 function Invoke-Enrolment([string]$Mode,[string]$Fragment) {
     $environment = @{POE_DRILL_MODE=$Mode;POE_DRILL_REPO=$repo;POE_DRILL_HOST=$hostAccount.Name;POE_DRILL_FRAGMENT=$Fragment;
         POE_DRILL_CLAUDE=$claudeAccount.Name;POE_DRILL_CLAUDE_PW=$claudeAccount.Plain;POE_DRILL_CODEX=$codexAccount.Name;POE_DRILL_CODEX_PW=$codexAccount.Plain;
-        POE_DRILL_CLAUDE_EXE=(Join-Path $standInDir 'claude.exe');POE_DRILL_CODEX_EXE=(Join-Path $standInDir 'codex.exe')}
+        POE_DRILL_CLAUDE_EXE=(Join-Path $standInDir 'claude.exe');POE_DRILL_CODEX_EXE=(Join-Path $standInDir 'codex.exe')
+        POE_DRILL_WRITABLE_EXE=(Join-Path $standInDir 'writable\claude.exe')}
     foreach ($key in $environment.Keys) { [Environment]::SetEnvironmentVariable($key,$environment[$key]) }
     try {
         $output = & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $work 'enrol.ps1') 2>&1
@@ -229,6 +236,55 @@ function Assert-CodexRefused([string]$RoomId,[string]$Code,[string]$Label) {
     Pass "$Label refuses the Codex turn with $Code while the Claude seat completes"
 }
 
+function Assert-ToolCall([string]$RoomId,[string]$Family) {
+    $room = Wait-Room $RoomId
+    $turns = @(Get-Turns $RoomId)
+    $text = Show-Turns $RoomId
+    $agent = if ($Family -eq 'claude') { $script:claudeAgent } else { $script:codexAgent }
+    $last = if ($turns.Count) { $turns[-1] } else { $null }
+    $before = @($turns | Select-Object -SkipLast 1)
+    if ($room.state -ne 'paused' -or -not $last -or $last.agentId -ne $agent -or $last.status -ne 'failed' -or $last.diagnosticCode -cne 'provider.tool_call' -or
+        @($before | Where-Object status -ne 'success').Count -or @($turns | Where-Object agentId -eq $agent).Count -ne 1) {
+        Fail "$Family tool call expected failed/provider.tool_call and a paused room, room $($room.state): $text"
+    }
+    Pass "a tool call in the $Family stand-in's own transcript settles failed/provider.tool_call and the room pauses"
+}
+
+# Revision 3, decision 25 as amended after the audit of Part B: captures go to rooms-drill\<family>.
+function Get-DrillFolder($Account) {
+    $family = if ($Account.Sid -ceq $claudeAccount.Sid) { 'claude' } elseif ($Account.Sid -ceq $codexAccount.Sid) { 'codex' } else { Fail "no capture folder for $($Account.Name)" }
+    Get-PoeRoomDrillFamilyFolder $root $family
+}
+function Get-Captures($Account) {
+    $folder = Get-DrillFolder $Account
+    if (-not (Test-Path -LiteralPath $folder)) { return @() }
+    return @(Get-ChildItem -LiteralPath $folder -Force | Sort-Object Name)
+}
+function Clear-Captures($Account) { $folder = Get-DrillFolder $Account; foreach ($name in @(Get-PoeDrillEntryNames $folder)) { [void](Remove-PoeDrillEntry $folder $name) } }
+# Decision 25 as amended: windows live in rooms-drill and are opened and closed only through the helpers
+# in install/RoomSeats.ps1. A window here opens 50 minutes before its expiry (expired windows included).
+function Open-DrillWindow([string]$Family,$Account,[DateTime]$Expiry) {
+    $path = Open-PoeDrillWindow $root $Family $Account.Sid ($Expiry.AddMinutes(-50)) $Expiry
+    $first = [IO.File]::ReadAllBytes($path)[0]
+    if ($first -ne [byte][char]'{') { Fail "the window file starts with byte $first, not '{'" }
+}
+function Close-DrillWindow([string]$Family) { Close-PoeDrillWindow $root $Family }
+function Read-Capture([string]$Path) { [IO.File]::ReadAllText($Path) | ConvertFrom-Json }
+function Show-Capture($Capture) {
+    Write-Host ("  capture {0}: stopped={1} reason={2} client={3} exit={4} status={5}/{6} reader={7}/{8} events={9} tools={10} processes={11} peak={12}" -f
+        $Capture.Family,$Capture.StoppedAt,$Capture.StopReason,$Capture.ClientCreated,$Capture.ExitCode,$Capture.Status,$Capture.Diagnostic,
+        $Capture.ReaderStatus,$Capture.ReaderDiagnostic,($Capture.CensusEvents | ConvertTo-Json -Compress),$Capture.CensusToolCalls,$Capture.ProcessesStarted,$Capture.PeakJobBytes)
+}
+# A room in which both stand-ins complete, then the number of captures each seat wrote.
+function Measure-CaptureRoom([string]$Title) {
+    $roomId = Start-Room $Title 'fixture-complete' 'fixture-complete'
+    $room = Wait-Room $roomId
+    $text = Show-Turns $roomId
+    if ($room.state -ne 'completed') { Fail "$Title ended $($room.state): $text" }
+    return [pscustomobject]@{Room=$roomId;Claude=@(Get-Captures $claudeAccount).Count;Codex=@(Get-Captures $codexAccount).Count;
+        ClaudeTurns=@(Get-Turns $roomId | Where-Object agentId -eq $script:claudeAgent).Count}
+}
+
 $enrolScript = @'
 $ErrorActionPreference = 'Stop'
 function Credential([string]$Name,[string]$Plain) { New-Object PSCredential ("$env:COMPUTERNAME\$Name",(ConvertTo-SecureString $Plain -AsPlainText -Force)) }
@@ -240,6 +296,7 @@ switch ($env:POE_DRILL_MODE) {
     'same-account' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE -Codex $claude -CodexExe $env:POE_DRILL_CODEX_EXE }
     'host-as-seat' { $fragment = & $script -RoomsHost $env:POE_DRILL_CLAUDE -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
     'shim' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe (Join-Path $env:SystemRoot 'System32\cmd.exe') }
+    'writable-folder' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe $env:POE_DRILL_WRITABLE_EXE }
     'remove' { $fragment = & $script -Remove }
     default { throw 'Unknown drill mode' }
 }
@@ -289,7 +346,76 @@ public static class PoeImpostor {
 [IO.File]::WriteAllText($marker,($notes -join ','))
 '@
 
+# Run as a seat inside its capture folder: try to create a folder and a junction and to delete a file it does
+# not own; with POE_WORKER_FILE, try to append to, overwrite, rename, delete and re-rule a capture its worker
+# wrote; and with POE_PLANT=1 create files no script should stumble on: names Win32 rewrites or reserves, a
+# bidirectional character, a read-only file and files created with rules of the seat's choosing that leave
+# Administrators out (one of them read-only too).
+$seatPlant = @'
+$ErrorActionPreference = 'Continue'
+$f = $env:POE_CAPTURE_FOLDER
+$notes = @()
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+try { [void][IO.Directory]::CreateDirectory((Join-Path $f 'sub')); $notes += 'folder-created' } catch { $notes += 'folder-denied' }
+$null = & cmd.exe /c mklink /J "$f\junction" "$env:TEMP" 2>&1
+if (Test-Path -LiteralPath "$f\junction") { $notes += 'junction-created' } else { $notes += 'junction-denied' }
+if ($env:POE_ADMIN_FILE) {
+    try { [IO.File]::Delete((Join-Path $f $env:POE_ADMIN_FILE)) } catch { }
+    if (Test-Path -LiteralPath (Join-Path $f $env:POE_ADMIN_FILE)) { $notes += 'delete-denied' } else { $notes += 'deleted' }
+}
+if ($env:POE_WORKER_FILE) {
+    $w = Join-Path $f $env:POE_WORKER_FILE
+    try { [IO.File]::AppendAllText($w,'x'); $notes += 'appended' } catch { $notes += 'append-denied' }
+    try { [IO.File]::WriteAllText($w,'{}'); $notes += 'overwritten' } catch { $notes += 'overwrite-denied' }
+    try { [IO.File]::Move($w,"$w.moved"); $notes += 'renamed' } catch { $notes += 'rename-denied' }
+    try { [IO.File]::Delete($w) } catch { }
+    if (Test-Path -LiteralPath $w) { $notes += 'delete-denied' } else { $notes += 'deleted' }
+    $null = & icacls.exe $w /grant "*$($sid):(F)" 2>&1
+    if ($LASTEXITCODE) { $notes += 'rules-denied' } else { $notes += 'rules-changed' }
+}
+if ($env:POE_PLANT -eq '1') {
+    Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class PoeSeatPlant {
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sec, uint d, uint f, IntPtr t);
+    public static void Make(string path, uint attributes) {
+        using (SafeFileHandle h = CreateFileW(path, 0x40000000, 0, IntPtr.Zero, 1, attributes, IntPtr.Zero)) { if (h.IsInvalid) { int e = Marshal.GetLastWin32Error(); throw new System.ComponentModel.Win32Exception(e, path + " (error " + e + ")"); } }
+    }
+}
+"@
+    $long = '\\?\' + $f
+    [PoeSeatPlant]::Make("$long\odd name. ", 0x80)
+    [PoeSeatPlant]::Make("$long\CON", 0x80)
+    [PoeSeatPlant]::Make(("$long\rtl" + [char]0x202E + 'txt.json'), 0x80)
+    [PoeSeatPlant]::Make("$long\readonly.txt", 0x1)
+    # Rules of the seat's own choosing, given in the creating call (it cannot change them afterwards): only the seat.
+    $own = New-Object Security.AccessControl.FileSecurity
+    $own.SetAccessRuleProtection($true,$false)
+    $own.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule ([Security.Principal.SecurityIdentifier]$sid),'FullControl','Allow'))
+    # If that is refused, the file is created plainly so the later steps still run, and the note says why.
+    foreach ($name in @(('capture-20261204T100000000Z-' + ('a' * 32) + '.json'),'denied.txt')) {
+        try {
+            $stream = New-Object IO.FileStream (Join-Path $f $name),([IO.FileMode]::CreateNew),([Security.AccessControl.FileSystemRights]::Write),([IO.FileShare]::None),4096,([IO.FileOptions]::None),$own
+            $stream.Dispose()
+        } catch { $notes += ('own-rules-refused ' + $name + ': ' + $_.Exception.GetBaseException().Message); [PoeSeatPlant]::Make("$long\$name", 0x80) }
+    }
+    try { [IO.File]::SetAttributes((Join-Path $f ('capture-20261204T100000000Z-' + ('a' * 32) + '.json')),[IO.FileAttributes]::ReadOnly) } catch { $notes += ('read-only-refused: ' + $_.Exception.GetBaseException().Message) }
+    $notes += 'planted'
+}
+Write-Output ($notes -join ',')
+'@
+
 try {
+    # 9.3: the drill's portable checks under both editions on Windows.
+    Step 'portable drill checks'
+    foreach ($shell in @($windowsPowerShell,(Join-Path $PSHOME 'pwsh.exe'))) {
+        $output = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repo 'tests\LivePilotDrillChecks.ps1') 2>&1 | Out-String
+        $passes = @([regex]::Matches($output,'(?m)^PASS ')).Count
+        # A failure here is reported at the end, so one run also shows how the later steps fare.
+        if ($LASTEXITCODE -or $passes -lt 300) { Write-Host $output; $script:deferred += "LivePilotDrillChecks.ps1 under $shell exited $LASTEXITCODE with $passes PASS lines"; continue }
+        Pass "LivePilotDrillChecks.ps1 passes under $(Split-Path -Leaf $shell) ($passes PASS)"
+    }
+
     Step 'accounts'
     $hostAccount = New-DrillAccount 'poeRH'
     $claudeAccount = New-DrillAccount 'poeRC'
@@ -311,7 +437,9 @@ try {
 
     Step 'stand-ins'
     $standInDir = Join-Path $env:ProgramFiles "PoeRoomsStandIn-$id"
-    [void](New-Item -ItemType Directory -Path $standInDir)
+    # As release.md installs a client: a folder whose rules are set when it is created (SYSTEM and
+    # Administrators full control, Users read), so the drill's executable-folder rule holds.
+    New-PoeProgramDataGuard $standInDir
     foreach ($name in @('claude.exe','codex.exe')) { Copy-Item -LiteralPath $StandIn -Destination (Join-Path $standInDir $name) }
     [IO.File]::WriteAllText((Join-Path $standInDir 'impostor.ps1'),$impostor)
     Pass 'seat fixture copied as claude.exe and codex.exe'
@@ -343,15 +471,45 @@ try {
     if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $openAi))) { Fail "$openAi is not protected after enrolment" }
     Write-Host "$openAi access: $((Get-Acl -LiteralPath $openAi).Sddl)"
     Pass 'seat tasks run the installed PoeWin.exe as each seat and only the host may start them; %ProgramData%\OpenAI is protected'
+    $drillFolder = Get-PoeRoomDrillFolder $root
+    $drillRules = Get-Acl -LiteralPath $drillFolder
+    $drillGrantees = @($drillRules.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+    Write-Host "rooms-drill access: $($drillRules.Sddl)"
+    if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $drillFolder)) -or -not $drillRules.AreAccessRulesProtected -or $hostAccount.Sid -cin $drillGrantees -or
+        ($drillGrantees -join ',') -cne ((@('S-1-5-18','S-1-5-32-544',$claudeAccount.Sid,$codexAccount.Sid) | Sort-Object -Unique) -join ',')) { Fail "rooms-drill has unexpected rules: $($drillRules.Sddl)" }
+    Pass 'decision 25: enrolment creates rooms-drill owned by Administrators, protected, readable by the two seats only'
+    foreach ($pair in @(@('claude',$claudeAccount),@('codex',$codexAccount))) {
+        $familyFolder = Get-PoeRoomDrillFamilyFolder $root $pair[0]
+        $familyRules = Get-Acl -LiteralPath $familyFolder
+        Write-Host "rooms-drill\$($pair[0]) access: $($familyRules.Sddl)"
+        if (-not (Test-PoeRoomDrillFamilyEvidence (Get-PoeFolderEvidence $familyFolder) $pair[1].Sid) -or -not $familyRules.AreAccessRulesProtected -or
+            $familyRules.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-32-544') { Fail "rooms-drill\$($pair[0]) has unexpected rules: $($familyRules.Sddl)" }
+    }
+    Pass 'decision 25: enrolment creates rooms-drill\claude and rooms-drill\codex owned by Administrators, protected, in which only their seat may list and create files'
     $before = (Get-FileHash "$root\rooms-seat-claude\seat.json").Hash + (Get-FileHash "$root\rooms-seat-codex\seat.json").Hash
-    foreach ($mode in @('same-account','host-as-seat','shim')) {
+    # A copy of the stand-in in a folder under the stand-in folder that Users may write to.
+    $writable = Join-Path $standInDir 'writable'
+    [IO.Directory]::CreateDirectory($writable) | Out-Null
+    $writableRules = Get-Acl -LiteralPath $writable
+    $writableRules.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'S-1-5-32-545','Modify','ContainerInherit,ObjectInherit','None','Allow'))
+    Set-Acl -LiteralPath $writable -AclObject $writableRules
+    Copy-Item -LiteralPath $StandIn -Destination (Join-Path $writable 'claude.exe')
+    $drillBefore = (Get-Acl -LiteralPath (Get-PoeRoomDrillFolder $root)).Sddl
+    $tasksBefore = @(@('claude','codex') | ForEach-Object { (Get-ScheduledTask -TaskPath '\' -TaskName (Get-PoeRoomSeatTaskName $_)).Actions[0].Execute })
+    foreach ($mode in @('same-account','host-as-seat','shim','writable-folder')) {
         $refused = Invoke-Enrolment $mode (Join-Path $work "$mode.json")
         if (-not $refused.Code) { Fail "enrolment accepted $mode" }
         Write-Host ($refused.Output.Trim() -split "`n" | Select-Object -Last 3)
+        # The console wraps an error record's message; spaces and line breaks are folded before matching.
+        $flat = $refused.Output -replace '\s+',' '
+        if ($mode -ceq 'writable-folder' -and (-not $flat.Contains("is in $writable,") -or -not $flat.Contains('Enrolment changed nothing') -or
+            -not $flat.Contains('icacls'))) { Fail "enrolment did not name the writable folder: $($refused.Output)" }
     }
     $after = (Get-FileHash "$root\rooms-seat-claude\seat.json").Hash + (Get-FileHash "$root\rooms-seat-codex\seat.json").Hash
-    if ($before -cne $after) { Fail 'a refused enrolment changed a seat record' }
+    $tasksAfter = @(@('claude','codex') | ForEach-Object { (Get-ScheduledTask -TaskPath '\' -TaskName (Get-PoeRoomSeatTaskName $_)).Actions[0].Execute })
+    if ($before -cne $after -or ($tasksBefore -join '|') -cne ($tasksAfter -join '|') -or (Get-Acl -LiteralPath (Get-PoeRoomDrillFolder $root)).Sddl -cne $drillBefore) { Fail 'a refused enrolment changed a seat record, task or rooms-drill' }
     Pass 'enrolment refuses one account for two seats, the host as a seat and a shim, and changes no record'
+    Pass 'enrolment refuses an executable in a folder Users may write, naming the folder, and changes nothing'
     $again = Invoke-Enrolment 'enrol' (Join-Path $work 'again.json')
     if ($again.Code -or [IO.File]::ReadAllText((Join-Path $work 'again.json')) -cne $fragmentText) { Fail "re-run changed the fragment or failed: $($again.Output)" }
     Pass 're-running enrolment keeps the same seats'
@@ -376,8 +534,10 @@ try {
     $pfx = Join-Path $hostProfile "AppData\Local\Temp\rooms-$id.pfx"
     $pfxPassword = [guid]::NewGuid().ToString('N')
     [void](Export-PfxCertificate -Cert $serverCert -FilePath $pfx -Password (ConvertTo-SecureString $pfxPassword -AsPlainText -Force))
+    # The host account's first Windows PowerShell start loads its profile and modules: 44 s in run 47380541147,
+    # over 60 s in run 47383415171.
     $import = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command',
-        'Import-PfxCertificate -FilePath $env:POE_PFX -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString $env:POE_PFX_PASSWORD -AsPlainText -Force) | Out-Null') @{POE_PFX=$pfx;POE_PFX_PASSWORD=$pfxPassword}
+        'Import-PfxCertificate -FilePath $env:POE_PFX -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString $env:POE_PFX_PASSWORD -AsPlainText -Force) | Out-Null') @{POE_PFX=$pfx;POE_PFX_PASSWORD=$pfxPassword} -Seconds 180
     Remove-Item -LiteralPath $pfx -Force
     if ($import.Code) { Fail "server certificate import as host failed: $($import.Out) $($import.Err)" }
     $serverPublic = [Security.Cryptography.X509Certificates.X509Certificate2]::new($serverCert.RawData)
@@ -421,6 +581,139 @@ try {
     if ($room.state -ne 'completed' -or -not $turns.Count -or @($turns | Where-Object status -ne 'success').Count -or
         -not @($turns | Where-Object agentId -eq $claudeAgent).Count -or -not @($turns | Where-Object agentId -eq $codexAgent).Count) { Fail "room ended $($room.state): $text" }
     Pass "a room with the two stand-in seats reaches Completed ($($turns.Count) turns)"
+    if (@(Get-Captures $claudeAccount).Count -or @(Get-Captures $codexAccount).Count) { Fail 'a capture was written without a drill window' }
+    Pass 'without a drill window no seat writes a capture'
+
+    Step 'tool calls'
+    Assert-ToolCall (Start-Room 'Claude tool call' 'fixture-tool' 'fixture-complete') 'claude'
+    Assert-ToolCall (Start-Room 'Codex tool call' 'fixture-complete' 'fixture-tool') 'codex'
+
+    Step 'drill window'
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
+    try { $inside = Measure-CaptureRoom 'Inside a Claude drill window' } finally { Close-DrillWindow 'claude' }
+    $captures = @(Get-Captures $claudeAccount)
+    if ($inside.Claude -ne $inside.ClaudeTurns -or $inside.Codex -ne 0 -or @($captures | Where-Object { $_.Name -notmatch '\Acapture-[0-9]{8}T[0-9]{9}Z-[0-9a-f]{32}\.json\z' }).Count) {
+        Fail "inside the window: $($inside.Claude) Claude captures for $($inside.ClaudeTurns) turns, $($inside.Codex) Codex captures: $(($captures | ForEach-Object Name) -join ', ')"
+    }
+    $folderRules = (Get-Acl -LiteralPath (Get-DrillFolder $claudeAccount)).Owner
+    foreach ($item in $captures) {
+        $capture = Read-Capture $item.FullName
+        Show-Capture $capture
+        $stderr = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($capture.StderrHeadBase64))
+        $stdout = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($capture.StdoutBase64))
+        if ($capture.SchemaVersion -ne 1 -or $capture.Family -cne 'claude' -or -not $capture.ClientCreated -or $null -ne $capture.StoppedAt -or $capture.ExitCode -ne 0 -or
+            $capture.Status -cne 'success' -or $capture.ReaderStatus -cne 'success' -or $capture.Executable -ine (Join-Path $standInDir 'claude.exe') -or
+            $capture.ExecutableSha256 -cne $claudeSeat.ExecutableSha256 -or $null -ne $capture.RecognisedBuild -or ($capture.Arguments -join ' ') -notlike '*--output-format stream-json --verbose' -or
+            'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' -cnotin @($capture.EnvironmentNames) -or 'TEMP' -cnotin @($capture.EnvironmentNames) -or
+            $capture.CensusEvents.'system/init' -ne 1 -or $capture.CensusToolCalls -ne 0 -or $capture.ClaudeVersion -cne '2.1.335' -or $capture.ClaudeKeySource -cne 'none' -or
+            @($capture.ClaudeMcpServers).Count -ne 0 -or $stderr -notlike '*poe stand-in diagnostic: Claude*' -or $capture.StderrLength -lt 20 -or $stdout -notlike '*"subtype":"init"*' -or
+            $capture.InputTokens -ne 3 -or $capture.OutputTokens -ne 2 -or $capture.ProcessesStarted -lt 1 -or $capture.PeakJobBytes -le 0 -or
+            $capture.LimitProcesses -ne 16 -or $capture.LimitJobBytes -ne 2147483648) { Fail "unexpected capture $($item.Name): $([IO.File]::ReadAllText($item.FullName))" }
+    }
+    Write-Host "Capture folder owner: $folderRules"
+    Pass "inside a window the administrator opened, each successful Claude turn left one capture with the expected fields ($($captures.Count) captures)"
+    # Item 3 of the second audit: a capture the worker wrote takes the folder's OWNER RIGHTS entry, so another
+    # process running as the seat can read its rules and nothing more.
+    $claudeCaptures = Get-DrillFolder $claudeAccount
+    $folderSddl = (Get-Acl -LiteralPath $claudeCaptures).Sddl
+    $target = $captures[0]
+    $targetAcl = Get-Acl -LiteralPath $target.FullName
+    $before = (Get-FileHash -Algorithm SHA256 -LiteralPath $target.FullName).Hash
+    Write-Host "Capture folder rules: $folderSddl"
+    Write-Host "Worker-written capture $($target.Name): owner $($targetAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value), rules $($targetAcl.Sddl)"
+    # Reported at the end, so the run also shows the later steps: enrolment would then re-create the folder each time.
+    if (-not (Test-PoeRoomDrillFamilyExact (Get-PoeFolderEvidence $claudeCaptures) $claudeAccount.Sid)) { $script:deferred += "the capture folder does not read back as exactly the rules enrolment gives it: $folderSddl" }
+    if ($targetAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $claudeAccount.Sid -or $targetAcl.Sddl -notmatch '\(A;ID;(?:RC|0x20000);;;(?:OW|S-1-3-4)\)') { Fail "the worker-written capture is not owned by the seat with the inherited OWNER RIGHTS entry: $($targetAcl.Sddl)" }
+    $tamper = Invoke-AsUser $claudeAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_PLANT') @{POE_SEAT_PLANT=$seatPlant;POE_CAPTURE_FOLDER=$claudeCaptures;POE_WORKER_FILE=$target.Name} -Seconds 180
+    if (-not (Wait-AccountIdle $claudeAccount 30)) { Fail 'the Claude seat did not become idle after its attempts on a capture' }
+    $after = if (Test-Path -LiteralPath $target.FullName) { (Get-FileHash -Algorithm SHA256 -LiteralPath $target.FullName).Hash } else { 'gone' }
+    $afterSddl = if (Test-Path -LiteralPath $target.FullName) { (Get-Acl -LiteralPath $target.FullName).Sddl } else { 'gone' }
+    Write-Host "As the Claude seat on the capture its worker wrote: $($tamper.Out.Trim()) $($tamper.Err.Trim()); rules after: $afterSddl"
+    if ($tamper.Out.Trim() -cne 'folder-denied,junction-denied,append-denied,overwrite-denied,rename-denied,delete-denied,rules-denied' -or $after -cne $before -or $afterSddl -cne $targetAcl.Sddl -or
+        @(Get-PoeDrillEntryNames $claudeCaptures).Count -ne $captures.Count) { Fail "the seat changed a capture its worker wrote: $($tamper.Out) $($tamper.Err)" }
+    Pass 'item 3: another process running as the seat cannot append to, overwrite, rename, delete or re-rule a capture its worker wrote; the capture and its rules are unchanged'
+    Clear-Captures $claudeAccount
+    # Decision 25 as amended after the audit of Part B: a process running as the seat cannot create a folder or a
+    # junction in its capture folder, nor delete a file it does not own; files it plants do not stop enrolment.
+    [IO.File]::WriteAllText((Join-Path $claudeCaptures 'admin-owned.txt'),'administrator')
+    $attempt = Invoke-AsUser $claudeAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_PLANT') @{POE_SEAT_PLANT=$seatPlant;POE_CAPTURE_FOLDER=$claudeCaptures;POE_ADMIN_FILE='admin-owned.txt';POE_PLANT='1'} -Seconds 180
+    if (-not (Wait-AccountIdle $claudeAccount 30)) { Fail 'the Claude seat did not become idle after its attempts' }
+    $planted = @(Get-PoeDrillEntryNames $claudeCaptures)
+    Write-Host "As the Claude seat in its capture folder: $($attempt.Out.Trim()) $($attempt.Err.Trim()); entries now: $(($planted | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', ')"
+    # Run 47489283563: Windows refused the seat a file created there with rules of its own choosing (access denied,
+    # through CreateFileW with SECURITY_ATTRIBUTES and through FileStream with FileSecurity). Shown, not relied on.
+    if ($attempt.Out.Trim() -match 'own-rules-refused') { Write-Host 'The seat could not create a file with rules of its own choosing in its capture folder; it was created plainly instead.' }
+    if (($attempt.Out.Trim() -replace ',(?:own-rules|read-only)-refused[^,]*','') -cne 'folder-denied,junction-denied,delete-denied,planted' -or $planted.Count -ne 7) { Fail "the seat's attempts in its capture folder: $($attempt.Out) $($attempt.Err)" }
+    Pass 'decision 25: a process running as the seat cannot create a folder or a junction in its capture folder, or delete a file it does not own'
+    # Item 2 of the second audit: a read-only entry whose rules leave Administrators out, which a plain DELETE cannot
+    # remove (ignoring the read-only attribute needs FILE_WRITE_ATTRIBUTES by the entry's rules). The seat cannot
+    # create one here, so the administrator does: read-only first, then rules that name the seat only.
+    $lockedOut = Join-Path $claudeCaptures 'readonly-no-administrators.txt'
+    [IO.File]::WriteAllText($lockedOut,'planted')
+    [IO.File]::SetAttributes($lockedOut,[IO.FileAttributes]::ReadOnly)
+    $seatOnly = New-Object Security.AccessControl.FileSecurity
+    $seatOnly.SetAccessRuleProtection($true,$false)
+    $seatOnly.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule ([Security.Principal.SecurityIdentifier]$claudeAccount.Sid),'FullControl','Allow'))
+    Set-Acl -LiteralPath $lockedOut -AclObject $seatOnly
+    $planted = @(Get-PoeDrillEntryNames $claudeCaptures)
+    # What each planted entry is, as the administrator sees it, before enrolment deletes it.
+    foreach ($name in $planted) {
+        $rules = try { (Get-Acl -LiteralPath ('\\?\' + (Join-Path $claudeCaptures $name))).Sddl } catch { 'unreadable: ' + $_.Exception.GetBaseException().Message }
+        Write-Host "  planted $(ConvertTo-PoeEntryLabel $name): attributes $(Get-PoeDrillEntryAttributes $claudeCaptures $name); rules $rules"
+    }
+    $cleared = Invoke-Enrolment 'enrol' (Join-Path $work 'planted-captures.json')
+    $backup = @($cleared.Output -split "`r?`n" | Where-Object { $_ -like 'Deleted * with backup intent*' })
+    Write-Host "Enrolment on the planted files, deleted with backup intent: $($backup -join ' | ')"
+    if (-not @($backup | Where-Object { $_ -like 'Deleted readonly-no-administrators.txt from *' }).Count) { $script:deferred += "enrolment did not report deleting readonly-no-administrators.txt with backup intent: $($cleared.Output)" }
+    if ($cleared.Code -or @(Get-PoeDrillEntryNames $claudeCaptures).Count) {
+        # Reported at the end, so the run also shows the later steps; enrolment runs again below.
+        Write-Host "Enrolment with files the seat planted: $($cleared.Output)"
+        $script:deferred += 'enrolment with files the seat planted in its capture folder failed'
+        foreach ($name in @(Get-PoeDrillEntryNames $claudeCaptures)) { try { [void](Remove-PoeDrillEntry $claudeCaptures $name) } catch { Write-Host "Could not delete $(ConvertTo-PoeEntryLabel $name): $($_.Exception.Message)" } }
+        # What the administrator could not delete, the seat that created it with its own rules can, so the later steps still run.
+        $left = @(Get-PoeDrillEntryNames $claudeCaptures)
+        if ($left.Count) {
+            $byOwner = Invoke-AsUser $claudeAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_DELETE') @{POE_CAPTURE_FOLDER=$claudeCaptures;POE_NAMES=($left -join '|')
+                POE_SEAT_DELETE='foreach ($n in ($env:POE_NAMES -split ''[|]'')) { $p = ''\\?\'' + (Join-Path $env:POE_CAPTURE_FOLDER $n); try { [IO.File]::SetAttributes($p,''Normal''); [IO.File]::Delete($p) } catch { Write-Output ($n + '': '' + $_.Exception.Message) } }'}
+            Write-Host "Deleted by the seat that created them: $(($left | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', '); $($byOwner.Out.Trim()) $($byOwner.Err.Trim())"
+        }
+        $again = Invoke-Enrolment 'enrol' (Join-Path $work 'planted-captures-again.json')
+        if ($again.Code) { Fail "enrolment after the planted files: $($again.Output)" }
+    } else { Pass 'decision 25, item 2: files of odd names the seat planted (a trailing dot and space, CON, a bidirectional character, read-only) and a read-only file whose rules leave Administrators out do not stop enrolment, which deletes them without setting an owner or rules' }
+    # 9.2: re-enrolling ends a window, end to end.
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
+    $ended = Invoke-Enrolment 'enrol' (Join-Path $work 'ends-window.json')
+    if ($ended.Code -or (Test-PoeEntryPresent (Get-PoeRoomDrillFile $root 'claude'))) { Fail "re-enrolment left the window: $($ended.Output)" }
+    $afterEnrol = Measure-CaptureRoom 'After re-enrolment ended the window'
+    if ($afterEnrol.Claude -or $afterEnrol.Codex) { Fail "a capture was written after re-enrolment ended the window" }
+    Pass 'decision 25: re-enrolling deletes an open window, and the next room writes no capture'
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(-1))
+    try { $expired = Measure-CaptureRoom 'Expired Claude drill window' } finally { Close-DrillWindow 'claude' }
+    if ($expired.Claude -or $expired.Codex) { Fail "an expired window wrote $($expired.Claude) Claude and $($expired.Codex) Codex captures" }
+    Pass 'with an expired window no capture is written'
+    $windowText = '{"OpenedUtc":"' + (Get-PoeUtcStamp ([DateTime]::UtcNow.AddMinutes(-1))) + '","ExpiresUtc":"' + (Get-PoeUtcStamp ([DateTime]::UtcNow.AddMinutes(45))) + '"}'
+    $hostWindow = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','[IO.File]::WriteAllText($env:POE_DRILL_PATH,$env:POE_DRILL_TEXT)') `
+        @{POE_DRILL_PATH=(Get-PoeRoomDrillFile $root 'claude');POE_DRILL_TEXT=$windowText}
+    if (-not $hostWindow.Code -or (Test-PoeEntryPresent (Get-PoeRoomDrillFile $root 'claude')) -or ($hostWindow.Err + $hostWindow.Out) -notmatch 'denied') {
+        Fail "the host account created a window in rooms-drill: exit $($hostWindow.Code) $($hostWindow.Err)"
+    }
+    Pass 'decision 25: the host account cannot create a file in rooms-drill (access denied)'
+    $hostWindow = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','[IO.File]::WriteAllText($env:POE_DRILL_PATH,$env:POE_DRILL_TEXT)') `
+        @{POE_DRILL_PATH="$root\rooms-seat-claude\drill.json";POE_DRILL_TEXT=$windowText}
+    $hostOwner = (Get-Acl -LiteralPath "$root\rooms-seat-claude\drill.json").GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($hostWindow.Code -or $hostOwner -cne $hostAccount.Sid) { Fail "the host account could not plant drill.json: $($hostWindow.Code) $hostOwner $($hostWindow.Err)" }
+    $planted = Measure-CaptureRoom 'Host-written drill.json in the seat folder'
+    if ($planted.Claude -or $planted.Codex) { Fail "a drill.json written by the host account opened a window ($($planted.Claude) captures)" }
+    Pass 'decision 25: a drill.json the host planted in the seat folder opens no window and no capture is written'
+    $refusedByPlant = Invoke-Enrolment 'enrol' (Join-Path $work 'drill-json.json')
+    if (-not $refusedByPlant.Code -or -not $refusedByPlant.Output.Contains('drill.json')) { Fail "enrolment accepted a seat folder holding drill.json: $($refusedByPlant.Output)" }
+    Remove-Item -LiteralPath "$root\rooms-seat-claude\drill.json" -Force
+    $restoredByPlant = Invoke-Enrolment 'enrol' (Join-Path $work 'drill-json-restored.json')
+    if ($restoredByPlant.Code -or [IO.File]::ReadAllText((Join-Path $work 'drill-json-restored.json')) -cne $fragmentText) { Fail "re-enrolment after removing drill.json failed: $($restoredByPlant.Output)" }
+    Pass 'decision 25: the planted drill.json stops enrolment as unexpected content; once it is removed enrolment succeeds again'
+    $after = Measure-CaptureRoom 'After the drill window is removed'
+    if ($after.Claude -or $after.Codex) { Fail "a capture was written after the window was removed" }
+    Pass 'after the window is removed no capture is written'
 
     Step 'host stopped mid-turn'
     $hold = Start-Room 'Host stops mid-turn' 'fixture-hold' 'fixture-complete'
@@ -476,12 +769,26 @@ try {
     Pass 'a seat worker killed mid-turn with the host alive settles the turn unknown/runtime.cleanup_unverified, pauses the room, claims no further turn and leaves the seat idle'
 
     Step 'seat busy'
+    Clear-Captures $codexAccount
+    Open-DrillWindow 'codex' $codexAccount ([DateTime]::UtcNow.AddMinutes(45))
     $busy = Start-AsUser $codexAccount (Join-Path ([Environment]::SystemDirectory) 'PING.EXE') @('-n','600','127.0.0.1')
     Start-Sleep -Seconds 2
     [void](Show-AccountProcesses $codexAccount 'the Codex seat with a left-over process')
-    Assert-CodexRefused (Start-Room 'Busy Codex seat' 'fixture-complete' 'fixture-complete') 'runtime.seat_busy' 'a second process left running in the Codex seat'
+    try { Assert-CodexRefused (Start-Room 'Busy Codex seat' 'fixture-complete' 'fixture-complete') 'runtime.seat_busy' 'a second process left running in the Codex seat' }
+    finally { Close-DrillWindow 'codex' }
     $busy.Kill($true); $busy.WaitForExit()
     if (-not (Wait-AccountIdle $codexAccount 30)) { Fail 'the Codex seat did not become idle' }
+    $captures = @(Get-Captures $codexAccount)
+    if ($captures.Count -ne 1) { Fail "expected one Codex capture for the refused turn, found $($captures.Count)" }
+    $capture = Read-Capture $captures[0].FullName
+    Show-Capture $capture
+    if ($capture.Family -cne 'codex' -or $capture.ClientCreated -or $capture.StoppedAt -cne 'seat_busy' -or 'PING.EXE' -notin @($capture.BusyImages) -or
+        $capture.Status -cne 'denied' -or $capture.Diagnostic -cne 'runtime.seat_busy' -or $null -ne $capture.StdoutBase64 -or $null -ne $capture.ExitCode -or
+        $capture.Executable -ine (Join-Path $standInDir 'codex.exe') -or ($capture.Arguments -join ' ') -notlike 'exec --strict-config*' -or $capture.LimitProcesses -ne 16) {
+        Fail "unexpected capture of the refused turn: $([IO.File]::ReadAllText($captures[0].FullName))"
+    }
+    Pass 'inside a window the refused (seat busy) Codex turn left one capture naming where it stopped and the other process'
+    Clear-Captures $codexAccount
 
     Step 'planted .env'
     $codexProfile = Get-ProfilePath $codexAccount.Sid
@@ -509,6 +816,8 @@ try {
     $recordRules = (Get-Acl -LiteralPath $recordPath).GetSecurityDescriptorSddlForm('Owner,Access')
     & icacls $recordPath /grant "*$($hostAccount.Sid):(W)" | Out-Null
     if ($LASTEXITCODE) { Fail 'could not open the record for the drill' }
+    Clear-Captures $claudeAccount
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
     try {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $unprotected = Start-Room 'Unprotected record' 'fixture-complete' 'fixture-complete'
@@ -527,7 +836,16 @@ try {
             Fail "unprotected record: room $($room.state) after $([int]$elapsed) s, client seen $clientSeen`: $text"
         }
         Pass "the seat worker refuses an enrolment record the host may write: the Claude turn is denied/runtime.attestation_failed after $([int]$elapsed) s and no client starts"
+        $captures = @(Get-Captures $claudeAccount)
+        if ($captures.Count -ne 1) { Fail "expected one capture from the worker's refusal, found $($captures.Count)" }
+        $capture = Read-Capture $captures[0].FullName
+        Show-Capture $capture
+        if ($capture.StoppedAt -cne 'worker.record' -or $capture.StopReason -notlike '*not protected*' -or $capture.ClientCreated -or
+            $null -ne $capture.Executable -or @($capture.Arguments).Count -ne 0 -or $null -ne $capture.Status) { Fail "unexpected capture of the worker's refusal: $([IO.File]::ReadAllText($captures[0].FullName))" }
+        Pass 'inside a window a worker that refuses before it connects leaves a capture with its reason'
+        Clear-Captures $claudeAccount
     } finally {
+        Close-DrillWindow 'claude'
         $restore = Get-Acl -LiteralPath $recordPath
         $restore.SetSecurityDescriptorSddlForm($recordRules,'Owner,Access')
         Set-Acl -LiteralPath $recordPath -AclObject $restore
@@ -584,6 +902,292 @@ try {
     if ($room.state -ne 'completed') { Fail "room after re-enrolment ended $($room.state): $text" }
     Pass 're-running Enable-RoomSeats restores the seat task and a room completes again'
 
+    Step 'operator drill'
+    # Revision 3, Part B: LivePilotDrill.ps1 against the two stand-in seats under both editions, run from a copy
+    # of install\ and the drill's files in a folder only administrators can change (5.3): the runner's
+    # checkout is in a folder other accounts can write, and the drill refuses to run from there.
+    $drillCopy = Join-Path $env:ProgramFiles "PoeDrillCopy-$id"
+    New-PoeProgramDataGuard $drillCopy
+    Copy-Item -LiteralPath (Join-Path $repo 'install') -Destination (Join-Path $drillCopy 'install') -Recurse
+    $copyTests = Join-Path $drillCopy 'tests\Poe.Collaboration.Integration.Tests'
+    [void](New-Item -ItemType Directory -Path $copyTests)
+    foreach ($name in @('LivePilotDrill.ps1','LivePilotDrill.Rules.ps1')) { Copy-Item -LiteralPath (Join-Path $repo "tests\Poe.Collaboration.Integration.Tests\$name") -Destination $copyTests }
+    $drillScript = Join-Path $copyTests 'LivePilotDrill.ps1'
+    Write-Host "Drill copy: $drillCopy ($((Get-Acl -LiteralPath $drillCopy).Sddl)); drill file $((Get-Acl -LiteralPath $drillScript).Sddl)"
+    function New-Edition([string]$Name,[string]$Script) {
+        if ($Name -ceq 'Windows PowerShell') { return [pscustomobject]@{Name=$Name;Exe=$windowsPowerShell;Args=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$Script)} }
+        return [pscustomobject]@{Name=$Name;Exe=(Join-Path $PSHOME 'pwsh.exe');Args=@('-NoProfile','-NonInteractive','-File',$Script)}
+    }
+    $editions = @((New-Edition 'Windows PowerShell' $drillScript),(New-Edition 'PowerShell 7' $drillScript))
+    function Invoke-Drill($Edition,[string[]]$Extra) {
+        $output = & $Edition.Exe @($Edition.Args + $Extra) 2>&1 | Out-String
+        return [pscustomobject]@{Code=$LASTEXITCODE;Output=$output}
+    }
+    function Start-DrillAsync($Edition,[string[]]$Extra) {
+        $start = [Diagnostics.ProcessStartInfo]::new($Edition.Exe)
+        foreach ($argument in @($Edition.Args + $Extra)) { $start.ArgumentList.Add($argument) }
+        $start.UseShellExecute = $false; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+        # Started directly, Windows PowerShell would inherit PowerShell 7's module path and load its modules (Get-Acl
+        # then fails); & corrects this for a child it starts, ProcessStartInfo does not.
+        if ($Edition.Name -ceq 'Windows PowerShell') { [void]$start.Environment.Remove('PSModulePath') }
+        $process = [Diagnostics.Process]::Start($start)
+        $process | Add-Member -NotePropertyName Out -NotePropertyValue $process.StandardOutput.ReadToEndAsync()
+        $process | Add-Member -NotePropertyName Err -NotePropertyValue $process.StandardError.ReadToEndAsync()
+        return $process
+    }
+    function Wait-DrillAsync($Process,[int]$Seconds=1800) {
+        if (-not $Process.WaitForExit($Seconds * 1000)) { $Process.Kill($true); Fail 'the drill did not finish' }
+        $Process.WaitForExit()
+        return [pscustomobject]@{Code=$Process.ExitCode;Output=($Process.Out.Result + $Process.Err.Result)}
+    }
+    function Wait-Window([string]$Family,$Process,[int]$Seconds=600) {
+        $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+        while (-not (Test-PoeEntryPresent (Get-PoeRoomDrillFile $root $Family))) {
+            if ($Process.HasExited -or [DateTime]::UtcNow -ge $until) { return $false }
+            Start-Sleep -Milliseconds 100
+        }
+        return $true
+    }
+    # Every room, page by page: by now the runner holds more than one page of rooms.
+    function Get-AllRooms {
+        $all = @(); $after = $null
+        for ($page = 0; $page -lt 100; $page++) {
+            $query = '/rooms?limit=100'
+            if ($after) { $query += "&afterId=$after" }
+            $items = @((Get-Api $query).items)
+            $all += $items
+            if ($items.Count -lt 100) { break }
+            $after = $items[-1].roomId
+        }
+        return $all
+    }
+    function Get-RoomCount { @(Get-AllRooms).Count }
+    # Fails naming every condition that does not hold.
+    function Assert-Conditions([string]$Label,$Conditions) {
+        $false_ = @($Conditions.Keys | Where-Object { -not $Conditions[$_] })
+        if ($false_.Count) { Fail "$Label`: $($false_ -join '; ') did not hold" }
+    }
+    function Get-Evidence([string]$Output,[string]$Label) {
+        if ($Output -notmatch '(?m)^Evidence folder: (.+?)\s*$') { Fail "$Label did not name its evidence folder" }
+        $folder = $Matches[1]
+        $script:drillEvidence += @($folder)
+        return [pscustomobject]@{Folder=$folder;Summary=([IO.File]::ReadAllText((Join-Path $folder 'summary.json')) | ConvertFrom-Json);Lines=@([IO.File]::ReadAllLines((Join-Path $folder 'summary.txt')))}
+    }
+    function Show-Summary($Evidence,[string]$Label) { Write-Host "summary.txt from $Label`:"; foreach ($line in $Evidence.Lines) { Write-Host "  | $line" } }
+    function Assert-SummaryShape($Evidence,[string]$Label) {
+        $lines = $Evidence.Lines
+        if ($lines.Count -gt 60 -or @($lines | Where-Object { $_.Length -gt 100 }).Count -or $lines[0] -notlike 'VERDICT: *' -or $lines[-1] -notlike 'Evidence: *') { Fail "summary.txt from $Label is out of shape" }
+    }
+    function Assert-DrillLeftNothing([string]$Label) {
+        foreach ($family in @('claude','codex')) { if (Test-PoeEntryPresent (Get-PoeRoomDrillFile $root $family)) { Fail "$Label left the $family window open" } }
+        if (@(Get-Captures $claudeAccount).Count -or @(Get-Captures $codexAccount).Count) { Fail "$Label left a capture in a capture folder" }
+        if (@(Get-AllRooms | Where-Object { $_.state -in @('running','waitingApproval','paused','draft') }).Count) { Fail "$Label left a room open" }
+        foreach ($account in @($claudeAccount,$codexAccount)) { if (-not (Wait-AccountIdle $account 30)) { Fail "$Label left a process in $($account.Name)" } }
+    }
+    # Earlier scenarios left paused rooms; the drill's own rooms are checked from here on.
+    foreach ($item in @(Get-AllRooms | Where-Object { $_.state -in @('paused','draft') })) {
+        $current = Get-Api "/rooms/$($item.roomId)"
+        [void](Send-Api "/rooms/$($item.roomId)/cancel" ([ordered]@{expectedVersion=$current.version;idempotencyKey=[guid]::NewGuid().ToString()}))
+    }
+    foreach ($account in @($claudeAccount,$codexAccount)) { if (-not (Wait-AccountIdle $account 60)) { Fail "the seat $($account.Name) is not idle before the drill" } }
+    Clear-Captures $claudeAccount; Clear-Captures $codexAccount
+    $script:drillDefaultEvidence = Join-Path $env:LOCALAPPDATA 'PoeRooms'
+    $script:drillDefaultExisted = Test-Path -LiteralPath $script:drillDefaultEvidence
+
+    # 5.2 and 5.3: from the runner's own checkout the drill refuses to run.
+    $fromCheckout = Invoke-Drill (New-Edition 'PowerShell 7' (Join-Path $repo 'tests\Poe.Collaboration.Integration.Tests\LivePilotDrill.ps1')) @('-StandIn')
+    Write-Host "From the runner's checkout: exit $($fromCheckout.Code): $($fromCheckout.Output.Trim())"
+    Write-Host "Checkout rules: $((Get-Acl -LiteralPath $repo).Sddl)"
+    $refusedAt = $repo
+    if ($fromCheckout.Code -ne 2) {
+        # The checkout passed the rule: plant a folder that fails it and run a copy from there.
+        $loose = Join-Path $work 'loose-checkout'
+        foreach ($folder in @('install','tests\Poe.Collaboration.Integration.Tests')) { [void](New-Item -ItemType Directory -Path (Join-Path $loose $folder) -Force) }
+        Copy-Item -Path (Join-Path $repo 'install\*') -Destination (Join-Path $loose 'install')
+        foreach ($name in @('LivePilotDrill.ps1','LivePilotDrill.Rules.ps1')) { Copy-Item -LiteralPath (Join-Path $repo "tests\Poe.Collaboration.Integration.Tests\$name") -Destination (Join-Path $loose 'tests\Poe.Collaboration.Integration.Tests') }
+        & icacls $loose /grant '*S-1-5-32-545:(OI)(CI)M' /T | Out-Null
+        $fromCheckout = Invoke-Drill (New-Edition 'PowerShell 7' (Join-Path $loose 'tests\Poe.Collaboration.Integration.Tests\LivePilotDrill.ps1')) @('-StandIn')
+        Write-Host "The runner's checkout passed the location rule; from a folder Users may modify: exit $($fromCheckout.Code): $($fromCheckout.Output.Trim())"
+        $refusedAt = $loose
+    }
+    if ($fromCheckout.Code -ne 2 -or $fromCheckout.Output -notmatch '(?m)^Refused: .*move the checkout under your own profile' -or -not $fromCheckout.Output.Contains($refusedAt)) { Fail "the drill ran from a folder other accounts can write: $($fromCheckout.Output)" }
+    Pass "5.2: the drill refuses to run from a folder other accounts can change, with exit 2, naming the location ($refusedAt)"
+
+    foreach ($edition in $editions) {
+        $label = "the drill under $($edition.Name)"
+        $checkRun = Invoke-Drill $edition @('-StandIn')
+        Write-Host $checkRun.Output
+        if ($checkRun.Code -ne 0 -or $checkRun.Output -match '(?m)^FAIL ' -or -not $checkRun.Output.Contains('STAND-IN RUN') -or $checkRun.Output -notmatch '(?m)^PASS seat\.codex\.exe-folder' -or
+            $checkRun.Output -notmatch '(?m)^PASS seat\.claude\.captures: .*has its rules and is empty' -or $checkRun.Output -notmatch '(?m)^PASS seat\.claude\.task: .* is enabled' -or
+            $checkRun.Output -notmatch "(?m)^PASS install\.version: Installed version $version, image .*; the enrolment records name ") { Fail "check mode of $label exited $($checkRun.Code)" }
+        Pass "check mode of $label passes against the stand-ins ($(@([regex]::Matches($checkRun.Output,'(?m)^(?:PASS|SKIP) ')).Count) PASS or SKIP lines)"
+
+        $roomsBefore = Get-RoomCount
+        $arguments = @('-Consent','-StandIn')
+        if ($edition.Name -ne 'Windows PowerShell') { $arguments += @('-EvidenceRoot',(Join-Path $work 'drill-evidence')) }
+        $consentRun = Invoke-Drill $edition $arguments
+        Write-Host $consentRun.Output
+        if ($consentRun.Code -ne 0) { Fail "$label with -Consent -StandIn exited $($consentRun.Code)" }
+        $evidence = Get-Evidence $consentRun.Output $label
+        $summary = $evidence.Summary; $lines = $evidence.Lines
+        Show-Summary $evidence $label
+        Assert-SummaryShape $evidence $label
+        foreach ($member in @('Verdict','ExitCode','Problems','StandIn','Notes','StartedUtc','EndedUtc','OsBuild','PowerShell','InstalledVersion','Brief','Limits','Seats','Probes','Rooms','Profiles','Cleanup','Evidence')) {
+            if (-not $summary.PSObject.Properties[$member]) { Fail "summary.json from $label lacks $member" }
+        }
+        $turns = @($summary.Rooms | ForEach-Object { $_.Turns })
+        foreach ($turn in $turns) {
+            foreach ($member in @('Status','Diagnostic','InputTokens','OutputTokens','ProcessesStarted','PeakJobBytes','PeakProcessBytes','LimitProcesses','LimitProcessBytes','LimitJobBytes','Census','StderrHead','ExitCode','Capture')) {
+                if (-not $turn.PSObject.Properties[$member]) { Fail "a turn in summary.json from $label lacks $member" }
+            }
+        }
+        foreach ($seat in @($summary.Seats)) { foreach ($member in @('AccountSid','ExecutableSha256','RecognisedBuild')) { if (-not $seat.PSObject.Properties[$member]) { Fail "a seat in summary.json lacks $member" } } }
+        foreach ($profile in @($summary.Profiles)) { foreach ($member in @('Appeared','Changed')) { if (-not $profile.PSObject.Properties[$member]) { Fail "a profile in summary.json lacks $member" } } }
+        $captureFiles = @(Get-ChildItem -LiteralPath (Join-Path $evidence.Folder 'captures') -Recurse -File)
+        if ($summary.Verdict -cne 'PASS' -or -not $summary.StandIn -or @($summary.Notes)[0] -notlike 'STAND-IN RUN*' -or @($summary.Rooms).Count -ne 1 -or $summary.Rooms[0].FinalState -cne 'completed' -or
+            $turns.Count -ne 2 -or @($turns | Where-Object { $_.Status -cne 'success' -or -not $_.Capture -or $_.PeakProcessBytes -le 0 }).Count -or @($summary.Seats).Count -ne 2 -or
+            ($summary.Seats | Where-Object Family -eq 'claude').AccountSid -cne $claudeAccount.Sid -or -not $summary.Cleanup.Complete -or
+            $lines[0] -cne 'VERDICT: PASS (stand-in run, not evidence about a real client)' -or @($summary.Probes | Where-Object { $_.StoppedAt -ceq 'worker.ticket' }).Count -ne 2 -or
+            @($captureFiles | Where-Object { $_.Directory.Name -ceq 'probe' }).Count -ne 2 -or @($captureFiles | Where-Object { $_.Directory.Name -cne 'probe' }).Count -ne 2 -or
+            -not (Test-Path -LiteralPath (Join-Path $evidence.Folder 'STAND-IN.txt'))) { Fail "unexpected evidence from $label in $($evidence.Folder)" }
+        Assert-DrillLeftNothing $label
+        if ((Get-RoomCount) -ne $roomsBefore + 1) { Fail "$label created $((Get-RoomCount) - $roomsBefore) rooms" }
+        Pass "-Consent -StandIn under $($edition.Name) passes: a probe capture per seat at worker.ticket, one capture per turn from rooms-drill, every summary.json member, a stand-in label and STAND-IN.txt, and nothing left behind"
+
+        $roomsBefore = Get-RoomCount
+        $real = Invoke-Drill $edition @('-Consent')
+        if ($real.Code -ne 2 -or $real.Output -notmatch '(?m)^FAIL seat\.claude\.build' -or $real.Output -notmatch '(?m)^FAIL seat\.codex\.build' -or (Get-RoomCount) -ne $roomsBefore) {
+            Write-Host $real.Output; Fail "$label with -Consent and unrecognised builds exited $($real.Code)"
+        }
+        Assert-DrillLeftNothing $label
+        Pass "-Consent without -StandIn under $($edition.Name) exits 2 because the builds are not recognised, and creates no room"
+
+        $previous = $env:RUNNER_ENVIRONMENT
+        try { $env:RUNNER_ENVIRONMENT = 'self-hosted'; $selfHosted = Invoke-Drill $edition @('-Consent','-StandIn') } finally { $env:RUNNER_ENVIRONMENT = $previous }
+        if ($selfHosted.Code -ne 2 -or -not $selfHosted.Output.Contains('-StandIn is for CI') -or (Get-RoomCount) -ne $roomsBefore) { Write-Host $selfHosted.Output; Fail "$label accepted -StandIn off a GitHub-hosted runner" }
+        Pass "decision 29: $label refuses -StandIn off a GitHub-hosted runner with exit 2 and no room"
+
+        $codexHome = Join-Path (Get-ProfilePath $codexAccount.Sid) '.codex'
+        $madeHome = -not (Test-Path -LiteralPath $codexHome)
+        if ($madeHome) { [void](New-Item -ItemType Directory -Path $codexHome) }
+        [IO.File]::WriteAllText((Join-Path $codexHome '.env'),'POE_DRILL=1')
+        try { $fault = Invoke-Drill $edition @('-StandIn') }
+        finally { Remove-Item -LiteralPath (Join-Path $codexHome '.env') -Force; if ($madeHome) { Remove-Item -LiteralPath $codexHome -Force } }
+        if ($fault.Code -ne 1 -or $fault.Output -notmatch '(?m)^FAIL codex\.env: .* Do this: ') { Write-Host $fault.Output; Fail "$label check mode did not name a planted .env" }
+        Pass "check mode of $label fails naming codex.env when a .env is planted in the Codex home"
+    }
+
+    # 4.2: a disabled seat task fails check mode.
+    Disable-ScheduledTask -TaskPath '\' -TaskName 'PoeRooms-Seat-Claude' | Out-Null
+    try { $disabled = Invoke-Drill $editions[1] @('-StandIn') } finally { Enable-ScheduledTask -TaskPath '\' -TaskName 'PoeRooms-Seat-Claude' | Out-Null }
+    if ($disabled.Code -ne 1 -or $disabled.Output -notmatch '(?m)^FAIL seat\.claude\.task: .* is disabled') { Write-Host $disabled.Output; Fail 'check mode accepted a disabled seat task' }
+    Pass '4.2: check mode fails naming the seat task when it is disabled'
+    # Enabling a task through the scheduler may rewrite its access rules; enrolment registers it again.
+    $reenabled = Invoke-Enrolment 'enrol' (Join-Path $work 'after-disabled-task.json')
+    if ($reenabled.Code) { Fail "re-enrolment after the disabled task failed: $($reenabled.Output)" }
+
+    # 9.4 (a), Windows PowerShell 5.1: a .env planted in the Codex home after the checks refuses the Codex turn.
+    $label = 'failing run (a) under Windows PowerShell'
+    $roomsBefore = Get-RoomCount
+    $codexHome = Join-Path (Get-ProfilePath $codexAccount.Sid) '.codex'
+    $madeHome = -not (Test-Path -LiteralPath $codexHome)
+    $drill = Start-DrillAsync $editions[0] @('-Consent','-StandIn')
+    try {
+        if (-not (Wait-Window 'codex' $drill)) { if ($drill.HasExited) { Write-Host (Wait-DrillAsync $drill).Output }; Fail "$label opened no Codex window" }
+        if ($madeHome) { [void](New-Item -ItemType Directory -Path $codexHome -Force) }
+        [IO.File]::WriteAllText((Join-Path $codexHome '.env'),'POE_DRILL=1')
+        $runA = Wait-DrillAsync $drill
+    } finally {
+        if (-not $drill.HasExited) { $drill.Kill($true) }
+        if (Test-Path -LiteralPath (Join-Path $codexHome '.env')) { Remove-Item -LiteralPath (Join-Path $codexHome '.env') -Force }
+        if ($madeHome -and (Test-Path -LiteralPath $codexHome)) { Remove-Item -LiteralPath $codexHome -Recurse -Force }
+    }
+    Write-Host $runA.Output
+    $evidence = Get-Evidence $runA.Output $label
+    Show-Summary $evidence $label
+    Assert-SummaryShape $evidence $label
+    $codexTurn = @($evidence.Summary.Rooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'codex') | Select-Object -First 1
+    Assert-Conditions $label ([ordered]@{
+        'exit 1'=($runA.Code -eq 1)
+        'verdict FAIL'=($evidence.Summary.Verdict -ceq 'FAIL')
+        'leads with the Codex turn'=($evidence.Lines[2] -like 'First problem: codex turn T2 (room 1, round 1): denied / runtime.client_policy_unverified*')
+        'stopped at managed_policy'=([bool]$codexTurn -and $codexTurn.StoppedAt -ceq 'managed_policy' -and $codexTurn.PolicySource -ceq 'codex.home_env_file')
+        'cleanup complete'=([bool]$evidence.Summary.Cleanup.Complete)
+        'one room'=(@($evidence.Summary.Rooms).Count -eq 1)
+        'room cancelled at cleanup'=([bool]$evidence.Summary.Rooms[0].CancelledAtCleanup)
+        'one room created'=((Get-RoomCount) -eq $roomsBefore + 1)
+    })
+    Assert-DrillLeftNothing $label
+    Pass '9.4 (a): under Windows PowerShell 5.1 a .env planted after the checks refuses the Codex turn at managed_policy: exit 1, the summary leads with it, the paused room is cancelled and cleanup is complete'
+
+    # 9.4 (b), PowerShell 7: a process started as the Claude seat once its window opens makes the seat busy;
+    # the seat also plants files of odd names in its capture folder.
+    $label = 'failing run (b) under PowerShell 7'
+    $roomsBefore = Get-RoomCount
+    $busy = $null
+    $drill = Start-DrillAsync $editions[1] @('-Consent','-StandIn','-EvidenceRoot',(Join-Path $work 'drill-evidence'))
+    try {
+        if (-not (Wait-Window 'claude' $drill)) { if ($drill.HasExited) { Write-Host (Wait-DrillAsync $drill).Output }; Fail "$label opened no Claude window" }
+        $busy = Start-AsUser $claudeAccount (Join-Path ([Environment]::SystemDirectory) 'PING.EXE') @('-n','600','127.0.0.1')
+        $planted = Invoke-AsUser $claudeAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_PLANT') @{POE_SEAT_PLANT=$seatPlant;POE_CAPTURE_FOLDER=(Get-DrillFolder $claudeAccount);POE_PLANT='1'} -Seconds 180
+        Write-Host "Planted by the Claude seat during the drill: $($planted.Out.Trim()) $($planted.Err.Trim())"
+        $runB = Wait-DrillAsync $drill
+    } finally {
+        if (-not $drill.HasExited) { $drill.Kill($true) }
+        if ($busy -and -not $busy.HasExited) { $busy.Kill($true); $busy.WaitForExit() }
+    }
+    Write-Host $runB.Output
+    $evidence = Get-Evidence $runB.Output $label
+    Show-Summary $evidence $label
+    Assert-SummaryShape $evidence $label
+    $drillRooms = @($evidence.Summary.Rooms)
+    $claudeTurns = @($drillRooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'claude')
+    $codexTurns = @($drillRooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'codex')
+    $text = $evidence.Lines -join "`n"
+    Assert-Conditions $label ([ordered]@{
+        'exit 1'=($runB.Code -eq 1)
+        'two rooms, the second with Codex first'=($drillRooms.Count -eq 2 -and $drillRooms[1].FirstFamily -ceq 'codex')
+        'a Claude turn refused at seat_busy'=(@($claudeTurns | Where-Object { $_.Status -ceq 'denied' -and $_.Diagnostic -ceq 'runtime.seat_busy' -and $_.StoppedAt -ceq 'seat_busy' }).Count -ge 1)
+        'the Codex turn succeeded'=(@($codexTurns | Where-Object { $_.Status -ceq 'success' }).Count -eq 1)
+        'leads with the Claude turn'=($evidence.Lines[2] -like 'First problem: claude turn T1 (room 1, round 1): denied / runtime.seat_busy*')
+        'names PING.EXE still running'=($text.Contains('PING.EXE') -and @($evidence.Summary.Problems | Where-Object { $_ -like 'Still running as the claude seat*PING.EXE*' }).Count -eq 1)
+        'names the planted files'=(@($evidence.Summary.Problems | Where-Object { $_ -like 'Unexpected capture: the claude capture folder held*' }).Count -ge 4)
+        'names the unreadable planted capture'=(@($evidence.Summary.Problems | Where-Object { $_ -like 'Unreadable capture: the claude capture capture-20261204T100000000Z-*' }).Count -eq 1)
+        'cleanup complete'=([bool]$evidence.Summary.Cleanup.Complete)
+        'rooms cancelled at cleanup'=(@($drillRooms | Where-Object { -not $_.CancelledAtCleanup }).Count -eq 0)
+        'two rooms created'=((Get-RoomCount) -eq $roomsBefore + 2)
+        'capture folder empty'=(@(Get-PoeDrillEntryNames (Get-DrillFolder $claudeAccount)).Count -eq 0)
+    })
+    Assert-DrillLeftNothing $label
+    Pass '9.4 (b): under PowerShell 7 a busy Claude seat is refused in room 1 and room 2 starts with Codex: exit 1, the summary names both and the process still running, files the seat planted are named and deleted, and cleanup is complete'
+
+    # 9.4 (c), PowerShell 7: a seat task that cannot start (its stored password is stale) fails the worker probe.
+    $label = 'failing run (c) under PowerShell 7'
+    $roomsBefore = Get-RoomCount
+    $claudeAccount.Plain = 'aA7!' + [guid]::NewGuid().ToString('N')
+    $claudeAccount.Secure = ConvertTo-SecureString $claudeAccount.Plain -AsPlainText -Force
+    Set-LocalUser -SID $claudeAccount.Sid -Password $claudeAccount.Secure
+    $runC = Invoke-Drill $editions[1] @('-Consent','-StandIn','-EvidenceRoot',(Join-Path $work 'drill-evidence'))
+    Write-Host $runC.Output
+    $evidence = Get-Evidence $runC.Output $label
+    Show-Summary $evidence $label
+    Assert-SummaryShape $evidence $label
+    Assert-Conditions $label ([ordered]@{
+        'exit 2'=($runC.Code -eq 2)
+        'verdict ERROR'=($evidence.Summary.Verdict -ceq 'ERROR')
+        'no room'=(@($evidence.Summary.Rooms).Count -eq 0 -and (Get-RoomCount) -eq $roomsBefore)
+        'leads with the probe'=($evidence.Lines[2] -like "First problem: The drill stopped during 'worker probe': NO PROBE CAPTURE: the claude seat*")
+        'says no room was created'=($runC.Output.Contains('No room was created.'))
+        'cleanup complete'=([bool]$evidence.Summary.Cleanup.Complete)
+    })
+    Assert-DrillLeftNothing $label
+    Pass '9.4 (c): with a seat task that cannot start, the worker probe fails: exit 2, no room created, windows closed'
+    $restored = Invoke-Enrolment 'enrol' (Join-Path $work 'after-stale-password.json')
+    if ($restored.Code) { Fail "re-enrolment with the new password failed: $($restored.Output)" }
+    $again = Start-Room 'After the stale password' 'fixture-complete' 'fixture-complete'
+    if ((Wait-Room $again).state -ne 'completed') { Fail 'a room after re-enrolment with the new password did not complete' }
+    Pass 're-enrolling with the seat''s current password lets its task start again'
+
     Step 'one seat and a synthetic participant'
     Stop-Host
     Write-Pilot @($claudeSeat)
@@ -601,6 +1205,59 @@ try {
         Fail "room with one seat ended $($room.state): $text"
     }
     Pass "a room with the Claude seat and the synthetic participant reaches Completed ($($turns.Count) turns)"
+
+    Step 'remove with a drill window open'
+    Stop-Host
+    Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
+    $plantedAgain = Invoke-AsUser $codexAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_PLANT') @{POE_SEAT_PLANT=$seatPlant;POE_CAPTURE_FOLDER=(Get-DrillFolder $codexAccount);POE_PLANT='1'} -Seconds 180
+    if (($plantedAgain.Out.Trim() -replace ',(?:own-rules|read-only)-refused[^,]*','') -cne 'folder-denied,junction-denied,planted' -or @(Get-PoeDrillEntryNames (Get-DrillFolder $codexAccount)).Count -ne 6) { Fail "the Codex seat could not plant files: $($plantedAgain.Out) $($plantedAgain.Err)" }
+    if (-not (Wait-AccountIdle $codexAccount 30)) { Fail 'the Codex seat did not become idle' }
+    $removed = Invoke-Enrolment 'remove' (Join-Path $work 'removed-early.txt')
+    if ($removed.Code -or (Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or (Test-Path -LiteralPath (Get-PoeRoomDrillFolder $root)) -or
+        (Get-ScheduledTask -TaskPath '\' -TaskName 'PoeRooms-Seat-Claude' -ErrorAction SilentlyContinue)) { Fail "Enable-RoomSeats -Remove with a drill window: $($removed.Output)" }
+    Pass 'Enable-RoomSeats -Remove deletes the seat tasks, tickets and records and rooms-drill with the window and the files of odd names the Codex seat planted in its capture folder'
+    $again = Invoke-Enrolment 'enrol' (Join-Path $work 'after-remove.json')
+    if ($again.Code) { Fail "re-enrolment after -Remove failed: $($again.Output)" }
+    Pass 're-enrolment after -Remove succeeds'
+
+    Step 'installer against entries planted by the host'
+    Open-DrillWindow 'codex' $codexAccount ([DateTime]::UtcNow.AddMinutes(45))
+    $staleTicket = '{"Pipe":"PoeRooms.' + ('0' * 32) + '","ExpiresUtc":"2026-01-01T00:00:00Z"}'
+    $plant = @'
+$ErrorActionPreference = 'Stop'
+$folder = $env:POE_SEAT_FOLDER
+[IO.File]::WriteAllText((Join-Path $folder 'planted.txt'),'host')
+[IO.File]::WriteAllText((Join-Path $folder 'ticket.json'),$env:POE_STALE_TICKET)
+$target = Join-Path $env:LOCALAPPDATA 'poe-link-target.txt'
+[IO.File]::WriteAllText($target,'host target')
+New-Item -ItemType HardLink -Path (Join-Path $folder 'linked.txt') -Value $target | Out-Null
+'@
+    # CreateProcessWithLogonW takes at most 1024 characters of command line, so the script travels in the environment.
+    $planted = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_PLANT') `
+        @{POE_PLANT=$plant;POE_SEAT_FOLDER="$root\rooms-seat-claude";POE_STALE_TICKET=$staleTicket}
+    if ($planted.Code) { Fail "the host account could not plant entries: $($planted.Out) $($planted.Err)" }
+    $plantedNames = @(Get-PoeSeatEntryNames "$root\rooms-seat-claude")
+    $linkTarget = Join-Path (Get-ProfilePath $hostAccount.Sid) 'AppData\Local\poe-link-target.txt'
+    Write-Host "Planted by the host: $($plantedNames -join ', ')"
+    if (($plantedNames -join ',') -cne 'linked.txt,planted.txt,seat.json,ticket.json') { Fail "unexpected seat folder content: $($plantedNames -join ', ')" }
+    $refused = Invoke-Enrolment 'enrol' (Join-Path $work 'planted.json')
+    $message = $refused.Output
+    $left = @(Get-PoeSeatEntryNames "$root\rooms-seat-claude")
+    $closed = Get-Acl -LiteralPath "$root\rooms-seat-claude"
+    $grantees = @($closed.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+    Write-Host "Enrolment refusal: $(($message.Trim() -split "`n" | Select-Object -Last 3) -join ' ')"
+    Write-Host "Seat folder after the refusal: $($left -join ', '); access $($closed.Sddl)"
+    if (-not $refused.Code -or -not $message.Contains('linked.txt') -or -not $message.Contains('planted.txt') -or 'ticket.json' -cin $left -or
+        ($grantees -join ',') -cne 'S-1-5-18,S-1-5-32-544' -or -not $closed.AreAccessRulesProtected -or
+        $closed.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-32-544') { Fail 'enrolment did not stop naming the planted entries with the folder closed' }
+    Pass 'enrolment deletes the stale ticket the host planted, stops naming the planted file and link, and leaves the folder closed to Administrators and SYSTEM'
+    & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repo 'install\Uninstall.ps1')
+    if ($LASTEXITCODE) { Fail "Uninstall.ps1 exited $LASTEXITCODE with planted entries in a seat folder" }
+    $installed = $false
+    if ((Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or (Test-Path -LiteralPath (Get-PoeRoomDrillFolder $root)) -or
+        [IO.File]::ReadAllText($linkTarget) -cne 'host target') { Fail 'uninstall left a seat folder or rooms-drill, or changed the link target' }
+    Pass 'uninstall completes with the planted file, link and drill window in the seat folders, and leaves the link target alone'
+    if ($script:deferred.Count) { $script:step = 'portable drill checks'; Fail ($script:deferred -join '; ') }
 } catch {
     Write-Host "WindowsRooms failed at step '$script:step': $($_.Exception.Message)"
     throw
@@ -624,6 +1281,7 @@ try {
         if ($LASTEXITCODE) { $problems += "Uninstall.ps1 exited $LASTEXITCODE" }
     }
     if (Test-Path -LiteralPath $root) { try { Remove-Item -LiteralPath $root -Recurse -Force } catch { $problems += "PoeWin folder: $($_.Exception.Message)" } }
+    if ($drillCopy -and (Test-Path -LiteralPath $drillCopy)) { try { Remove-Item -LiteralPath $drillCopy -Recurse -Force } catch { $problems += "drill copy: $($_.Exception.Message)" } }
     if ($standInDir -and (Test-Path -LiteralPath $standInDir)) { try { Remove-Item -LiteralPath $standInDir -Recurse -Force } catch { $problems += "stand-in folder: $($_.Exception.Message)" } }
     if (-not $openAiExisted -and (Test-Path -LiteralPath $openAi)) { try { Remove-Item -LiteralPath $openAi -Force } catch { $problems += "OpenAI folder: $($_.Exception.Message)" } }
     foreach ($cert in @($serverCert,$clientCert)) {
@@ -652,6 +1310,11 @@ try {
                 Start-Sleep -Seconds 5
             }
         }
+    }
+    # The drill's evidence folders, and the operator's PoeRooms folder if the drill created it.
+    foreach ($folder in @($script:drillEvidence)) { if ($folder -and (Test-Path -LiteralPath $folder)) { try { Remove-Item -LiteralPath $folder -Recurse -Force } catch { $problems += "drill evidence: $($_.Exception.Message)" } } }
+    if ($script:drillDefaultEvidence -and -not $script:drillDefaultExisted -and (Test-Path -LiteralPath $script:drillDefaultEvidence)) {
+        try { Remove-Item -LiteralPath $script:drillDefaultEvidence -Recurse -Force } catch { $problems += "drill evidence root: $($_.Exception.Message)" }
     }
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
     if ($problems.Count) { throw ('Cleanup incomplete: ' + ($problems -join '; ')) }

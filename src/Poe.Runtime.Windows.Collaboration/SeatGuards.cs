@@ -3,9 +3,9 @@ using Poe.Providers;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
-// One entry of a folder's discretionary ACL. An entry that is not a plain allow or deny entry is
-// recorded as an allow entry for an unknown SID with every right, so it can only refuse.
-internal sealed record FolderAce(bool Allow, string Sid, int Mask, bool InheritOnly);
+// One entry of a folder's discretionary ACL, with its ACE flags. An entry that is not a plain allow or deny
+// entry is recorded as an allow entry for an unknown SID with every right, so it can only refuse.
+internal sealed record FolderAce(bool Allow, string Sid, int Mask, bool InheritOnly, int Flags = 0);
 internal sealed record FolderEvidence(bool Exists, bool PlainDirectory, string? OwnerSid, bool DaclPresent, IReadOnlyList<FolderAce> Aces);
 
 // Decision 18, codex.system_config_parent: %ProgramData%\OpenAI must exist as a plain directory,
@@ -19,12 +19,12 @@ internal static class ProgramDataAccess
     // DELETE, WRITE_DAC, WRITE_OWNER, MAXIMUM_ALLOWED, GENERIC_ALL and GENERIC_WRITE.
     internal const int WriteRights = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x02000000 | 0x10000000 | 0x40000000;
 
-    static bool Trusted(string? sid) => sid is SystemSid or Administrators or TrustedInstaller;
+    internal static bool IsTrusted(string? sid) => sid is SystemSid or Administrators or TrustedInstaller;
 
     // Inherit-only entries count as well: they decide what a child created later would grant.
     internal static bool Safe(FolderEvidence evidence) =>
-        evidence.Exists && evidence.PlainDirectory && Trusted(evidence.OwnerSid) && evidence.DaclPresent &&
-        !evidence.Aces.Any(ace => ace.Allow && !Trusted(ace.Sid) && (ace.Mask & WriteRights) != 0);
+        evidence.Exists && evidence.PlainDirectory && IsTrusted(evidence.OwnerSid) && evidence.DaclPresent &&
+        !evidence.Aces.Any(ace => ace.Allow && !IsTrusted(ace.Sid) && (ace.Mask & WriteRights) != 0);
 }
 
 internal sealed record SeatProcess(uint Pid, uint ParentPid, string Name, string? Sid);
@@ -84,5 +84,38 @@ internal static class SeatPreflight
         var busy = await occupancy();
         if (busy != null) return busy;
         return await ManagedPolicy.GuardAsync(family, probe, refused, start, ManagedPolicy.SeatSources);
+    }
+}
+
+// One group or privilege of a token with its attribute bits. The rule below ignores the attributes:
+// a deny-only group and a disabled privilege refuse as surely as enabled ones.
+internal sealed record HostTokenEntry(string Name, uint Attributes);
+internal sealed record HostTokenFacts(IReadOnlyList<HostTokenEntry> Groups, IReadOnlyList<HostTokenEntry> Privileges);
+
+// Revision 3, decision 26 as amended after the audit: with Seats configured the host refuses to start if
+// its own token carries the Administrators or Backup Operators group in any form, enabled or deny-only
+// (a filtered administrator token lists Administrators as deny-only), or holds any privilege below,
+// enabled or not. An ordinary account's token (SeChangeNotify, SeShutdown, SeUndock,
+// SeIncreaseWorkingSet, SeTimeZone) passes. This closes the gap that enrolment checks direct membership only.
+internal static class HostTokenRule
+{
+    internal const string BackupOperators = "S-1-5-32-551";
+    internal static readonly string[] Groups = [ProgramDataAccess.Administrators, BackupOperators];
+    internal static readonly string[] Privileges = [
+        "SeTcbPrivilege", "SeCreateTokenPrivilege", "SeAssignPrimaryTokenPrivilege", "SeLoadDriverPrivilege", "SeDebugPrivilege",
+        "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege", "SeImpersonatePrivilege"];
+
+    static string GroupName(string sid) => sid == BackupOperators ? "Backup Operators" : "Administrators";
+
+    // The reason the host refuses, or null when the token passes.
+    internal static string? Refusal(HostTokenFacts token)
+    {
+        foreach (var group in token.Groups)
+            if (Groups.FirstOrDefault(g => string.Equals(g, group.Name, StringComparison.OrdinalIgnoreCase)) is { } sid)
+                return $"carries the {GroupName(sid)} group (enabled or deny-only)";
+        foreach (var privilege in token.Privileges)
+            if (Privileges.FirstOrDefault(p => string.Equals(p, privilege.Name, StringComparison.OrdinalIgnoreCase)) is { } name)
+                return $"holds {name} (enabled or not)";
+        return null;
     }
 }

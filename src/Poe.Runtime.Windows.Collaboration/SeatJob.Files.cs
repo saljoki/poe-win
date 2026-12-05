@@ -141,6 +141,19 @@ internal static partial class SeatJob
         public void Dispose()=>original.Dispose();
     }
 
+    // Decision 25 as amended after the audit of Part B: one capture into rooms-drill\<family> under the
+    // installation folder. Both folders are Administrators' and are checked before the write; the seat may only
+    // list and create files there. DrillCapture.Write never overwrites a file.
+    internal static bool WriteCapture(string home,string family,byte[] json,DateTimeOffset now)
+    {
+        string folder=DrillCapture.FamilyFolder(home,family);
+        string? self=WindowsIdentity.GetCurrent().User?.Value;
+        if(self is null || !DrillCapture.FolderSafe(WindowsManagedPolicyProbe.ReadEntry(Path.Combine(home,DrillWindow.FolderName),directory:true),
+            WindowsManagedPolicyProbe.ReadEntry(folder,directory:true),self))
+            throw new InvalidDataException("The capture folder is not protected.");
+        return DrillCapture.Write(folder,json,now);
+    }
+
     [DllImport("kernel32",SetLastError=true)]
     static extern bool SetFileInformationByHandle(SafeFileHandle file,int kind,ref uint flags,int length);
 

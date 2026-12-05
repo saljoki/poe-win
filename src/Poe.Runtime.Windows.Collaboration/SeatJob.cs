@@ -11,7 +11,7 @@ using Poe.Providers;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
-internal sealed record SeatMetrics(uint ProcessCount,long PeakJobBytes);
+internal sealed record SeatMetrics(uint ProcessCount,long PeakJobBytes,long PeakProcessBytes=0);
 
 // This predicate receives values read from the suspended process and its job by Attest.
 // The executable and optional script are separately pinned by open, hash-verified file handles.
@@ -32,15 +32,36 @@ internal static partial class SeatJob
     static bool BoundaryFailure(Exception e)=>e is Win32Exception or IOException or InvalidDataException or UnauthorizedAccessException or
         System.Security.SecurityException or ArgumentException or InvalidOperationException or NotSupportedException;
 
+    // record is given only inside an administrator's drill window (decision 25); it observes the turn and
+    // changes nothing about it.
     internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null,
-        Action<ManagedPolicyFinding>? policyRefused=null,bool fixture=true,Action<IReadOnlyList<SeatProcess>>? seatBusy=null)
+        Action<ManagedPolicyFinding>? policyRefused=null,bool fixture=true,Action<IReadOnlyList<SeatProcess>>? seatBusy=null,SeatTurnRecord? record=null)
     {
-        if(cancel.IsCancellationRequested)return Cancelled();
+        if(record!=null)
+        {
+            var (measure,policy,busy)=(measured,policyRefused,seatBusy);
+            measured=value=>{record.Metrics=value;measure?.Invoke(value);};
+            policyRefused=finding=>{
+                record.PolicySource=finding.Source.Reason;record.PolicyState=finding.State.ToString();
+                record.Stop("managed_policy",finding.Source.Reason+" "+finding.State);policy?.Invoke(finding);};
+            seatBusy=others=>{
+                record.BusyImages=others.Select(p=>p.Name).ToList();
+                record.Stop("seat_busy",others.Count==0?"the process list could not be read":string.Join(", ",record.BusyImages));busy?.Invoke(others);};
+        }
+        var result=await RunCoreAsync(seat,prompt,cancel,measured,policyRefused,fixture,seatBusy,record);
+        if(record!=null)record.Result=result;
+        return result;
+    }
+
+    static async Task<TurnResult> RunCoreAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured,
+        Action<ManagedPolicyFinding>? policyRefused,bool fixture,Action<IReadOnlyList<SeatProcess>>? seatBusy,SeatTurnRecord? record)
+    {
+        if(cancel.IsCancellationRequested){record?.Stop("cancelled","cancelled before the turn started");return Cancelled();}
         if(!Environment.Is64BitProcess)return Refuse();
         using var pins=new Pins();
         ScratchLease? lease=null;
         bool cleanupFailed=false;
-        string failure="runtime.attestation_failed";
+        string failure="runtime.attestation_failed",stage="identity";
         TurnResult result;
         try
         {
@@ -49,7 +70,8 @@ internal static partial class SeatJob
             using var identity=WindowsIdentity.GetCurrent();
             var sid=new SecurityIdentifier(seat.AccountSid);
             var own=ObserveIdentity(identity);
-            if(own.Sid!=sid.Value || own.Elevated || own.Admin || !own.Unsplit)return Refuse();
+            if(own.Sid!=sid.Value || own.Elevated || own.Admin || !own.Unsplit)
+            {record?.Stop("identity","the worker's own token is not the seat's ordinary token");return Refuse();}
             string Folder(Environment.SpecialFolder name)
             {
                 var value=Environment.GetFolderPath(name);
@@ -59,28 +81,31 @@ internal static partial class SeatJob
             var profile=Folder(Environment.SpecialFolder.UserProfile);
             var local=Folder(Environment.SpecialFolder.LocalApplicationData);
             var roaming=Folder(Environment.SpecialFolder.ApplicationData);
-            failure="runtime.executable_changed";
+            failure="runtime.executable_changed";stage="pin";
             pins.Image(seat.Executable,seat.ExecutableSha256);
             if(seat.Script!=null)pins.Image(seat.Script,seat.ScriptSha256!);
-            failure="runtime.attestation_failed";
+            failure="runtime.attestation_failed";stage="preflight";
             // Decision 19, then decisions 6a and 18: under the seat's own account, after the pin check and
             // before the scratch or the process exists, on every turn and whatever the executable is.
             result=await SeatPreflight.RunAsync(()=>SeatOccupancy.CheckAsync(new WindowsSeatProcessProbe(),(uint)Environment.ProcessId,
                 seat.AccountSid,TimeSpan.FromSeconds(3),seatBusy,cancel),seat.Family,new WindowsManagedPolicyProbe(seat.AccountSid),policyRefused,async ()=>
             {
                 // Nothing here waits before the client is created suspended.
+                stage="scratch";
                 lease=ScratchLease.Create(local,sid);
                 using var scratchPin=lease.PinForExecution();
                 string scratch=lease.Path;
-                var values=SeatEnvironment.Build(Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,scratch);
+                var values=SeatEnvironment.Build(seat.Family,Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,scratch);
+                if(record!=null)record.EnvironmentNames=values.Keys.Order(StringComparer.OrdinalIgnoreCase).ToList();
                 if(values.Any(pair=>pair.Key.Contains('\0') || pair.Value.Contains('\0')))throw new InvalidDataException("Invalid seat environment");
                 var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
                     .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
-                return await RunInJobAsync(seat,scratch,environment,prompt,cancel,measured);
+                stage="job";
+                return await RunInJobAsync(seat,scratch,environment,prompt,cancel,measured,record);
             });
         }
-        catch(OperationCanceledException) when(cancel.IsCancellationRequested){result=Cancelled();}
-        catch(Exception e) when(BoundaryFailure(e)){result=Refuse(failure);}
+        catch(OperationCanceledException) when(cancel.IsCancellationRequested){record?.Stop("cancelled","cancelled at "+stage);result=Cancelled();}
+        catch(Exception e) when(BoundaryFailure(e)){record?.Stop(stage,SeatTurnRecord.Describe(e));result=Refuse(failure);}
         finally
         {
             if(lease!=null)
@@ -118,7 +143,7 @@ internal static partial class SeatJob
     }
 
     static async Task<TurnResult> RunInJobAsync(WindowsSeat seat,string scratch,string environment,string prompt,
-        CancellationToken cancel,Action<SeatMetrics>? measured)
+        CancellationToken cancel,Action<SeatMetrics>? measured,SeatTurnRecord? record)
     {
         using var job=CreateJobObjectW(0,0);
         Require(!job.IsInvalid,"create seat job");
@@ -130,6 +155,7 @@ internal static partial class SeatJob
         using var error=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable);
         cancel.ThrowIfCancellationRequested();
         var child=StartSuspended(seat,job,scratch,environment,input,output,error);
+        if(record!=null){record.ClientCreated=true;record.Output=new NativeOutput();}
         using var process=child.Process;
         using var thread=child.Thread;
         var exit=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -140,12 +166,13 @@ internal static partial class SeatJob
         try
         {
             input.DisposeLocalCopyOfClientHandle();output.DisposeLocalCopyOfClientHandle();error.DisposeLocalCopyOfClientHandle();
-            Attest(process,job,seat);
+            try{Attest(process,job,seat);}
+            catch(Exception e) when(BoundaryFailure(e)){record?.Stop("attestation",SeatTurnRecord.Describe(e));throw;}
             cancel.ThrowIfCancellationRequested();
             Require(ResumeThread(thread)==1,"resume attested seat");
             // Anonymous pipes are synchronous Windows handles. Use independent threads for both
             // directions so a child filling stdout before reading stdin cannot block cancellation.
-            capture=Task.Run(()=>NativeTranscript.CaptureAsync(seat.Family,output,error,exit.Task,CancellationToken.None));
+            capture=Task.Run(()=>NativeTranscript.CaptureAsync(seat.Family,output,error,exit.Task,CancellationToken.None,record?.Output));
             writing=Task.Run(async ()=>{
                 try {await input.WriteAsync(Encoding.UTF8.GetBytes(prompt));}
                 finally {input.Dispose();}
@@ -159,10 +186,11 @@ internal static partial class SeatJob
                 await Task.Delay(30,cancel);
             }
             Require(GetExitCodeProcess(process,out uint code),"read seat exit status");
+            if(record!=null)record.ExitCode=unchecked((int)code);
             exit.TrySetResult(unchecked((int)code));exited=true;
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){outcome=Cancelled();}
-        catch(Exception e) when(BoundaryFailure(e)){outcome=Refuse();}
+        catch(Exception e) when(BoundaryFailure(e)){record?.Stop("job",SeatTurnRecord.Describe(e));outcome=Refuse();}
         finally
         {
             // Terminate even on normal leader exit. A descendant can still own a pipe endpoint.
@@ -181,7 +209,8 @@ internal static partial class SeatJob
             {
                 _=io.ContinueWith(static t=>_ = t.Exception,CancellationToken.None,
                     TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
-                if(exited)outcome=WindowsTurnLauncher.Stop(TurnStatus.Failed,"runtime.io_failed");
+                if(exited){record?.Stop("job",e is TimeoutException?"standard input or output did not finish within 3 s of the exit":SeatTurnRecord.Describe(e));
+                    outcome=WindowsTurnLauncher.Stop(TurnStatus.Failed,"runtime.io_failed");}
             }
         }
         return !clean?Unknown():cancel.IsCancellationRequested?Cancelled():outcome;
@@ -197,7 +226,7 @@ internal static partial class SeatJob
             if(stats.Active==0)
             {
                 if(measured!=null && QueryLimits(job,9,out var limits,Marshal.SizeOf<JobLimits>(),0))
-                    measured(new SeatMetrics(stats.Total,checked((long)limits.PeakJob)));
+                    measured(new SeatMetrics(stats.Total,checked((long)limits.PeakJob),checked((long)limits.PeakProcess)));
                 return true;
             }
             await Task.Delay(25);

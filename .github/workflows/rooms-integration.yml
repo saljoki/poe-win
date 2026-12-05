@@ -38,6 +38,7 @@ jobs:
             if ($errors) { throw ($errors -join [Environment]::NewLine) }
           }
           ./tests/RoomSeatsEnrollment.ps1
+          ./tests/LivePilotDrillChecks.ps1
   windows-package:
     runs-on: windows-2025
     timeout-minutes: 10
@@ -56,7 +57,7 @@ jobs:
           ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload ./out
   windows-seats:
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:

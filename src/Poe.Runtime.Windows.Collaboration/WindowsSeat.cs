@@ -58,9 +58,25 @@ public sealed record WindowsSeat(NativeFamily Family, Guid AgentId, Guid Provide
 
 internal static class SeatEnvironment
 {
-    internal static Dictionary<string,string> Build(string windows,string profile,string roaming,string local,string scratch) =>
-        new(StringComparer.OrdinalIgnoreCase) {
+    // Revision 3, decision 28: a variable is added only with the pinned version's documentation, as a
+    // fixed value. providers.md cites each one.
+    internal static IReadOnlyDictionary<string,string> Fixed(NativeFamily family) => family switch {
+        // Documented to switch off auto-updates, telemetry, error reporting and other nonessential traffic,
+        // and, separately, the automatic registration of the official plugin marketplace, which the first
+        // variable does not cover.
+        NativeFamily.Claude => new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase) {
+            ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]="1",["CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL"]="1" },
+        NativeFamily.Codex => new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase),
+        _ => throw new ArgumentOutOfRangeException(nameof(family))
+    };
+
+    internal static Dictionary<string,string> Build(NativeFamily family,string windows,string profile,string roaming,string local,string scratch)
+    {
+        var values=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase) {
             ["SystemRoot"]=windows,["WINDIR"]=windows,["USERPROFILE"]=profile,["HOME"]=profile,
             ["APPDATA"]=roaming,["LOCALAPPDATA"]=local,["TEMP"]=scratch,["TMP"]=scratch
         };
+        foreach(var (key,value) in Fixed(family))values.Add(key,value);
+        return values;
+    }
 }

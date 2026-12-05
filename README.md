@@ -102,3 +102,5 @@ On an explicitly dispatched native run, choose a single offline drill to diagnos
 ## Collaboration Rooms pilot
 
 A separate, opt-in `PoeWin.exe rooms` process serves the Rooms dashboard over authenticated loopback HTTPS. Its two read-only synthetic participants can complete a roundtable offline. The existing scheduled jobs continue to use their own state and commands. See the [pilot setup, rollback and release gates](docs/collaboration/release.md).
+
+The live pilot puts the official Claude Code and Codex clients in two dedicated seat accounts. Its operator path, from installing the pinned builds to the drill that checks the machine and records the first real turns, is in [release.md: Live pilot](docs/collaboration/release.md#live-pilot-the-operators-path-revision-3-pr-3b-2). It has run only against stand-ins in CI, never against a real client.

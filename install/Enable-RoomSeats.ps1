@@ -1,7 +1,8 @@
 #Requires -RunAsAdministrator
 # Enrols the Rooms seats (Revision 2, decisions 15, 18 and 20). The operator creates the seat accounts
 # and signs in to each client inside its seat account. Nothing secret is written: Task Scheduler keeps
-# each seat's credential. Safe to re-run. -Remove deletes the seat tasks, tickets and enrolment records.
+# each seat's credential. Safe to re-run. -Remove deletes the seat tasks, tickets and enrolment records
+# and rooms-drill, the folder of drill windows and captures.
 [CmdletBinding(DefaultParameterSetName='Enrol')]
 param(
     [Parameter(Mandatory,ParameterSetName='Enrol')][string]$RoomsHost,
@@ -30,12 +31,16 @@ try {
     # Refuses a task of the same name that this installation does not own, and a running one.
     foreach ($family in $families) { Assert-PoeTask (Get-PoeRoomSeatTaskName $family) $tag }
     if ($Remove) {
+        # Decision 25: refused before anything changes if rooms-drill is a link or holds a subfolder.
+        Assert-PoeRoomDrillRemovable (Get-PoeRoomDrillFolder $root)
         foreach ($family in $families) {
             $name = Get-PoeRoomSeatTaskName $family
             if (Get-PoeOwnedTask $name $tag) { Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false }
             Remove-PoeRoomSeatDirectory (Join-Path $root "rooms-seat-$family")
         }
-        Write-Output "Rooms seat tasks, tickets and enrolment records removed. The 'Log on as a batch job' right this installer granted to a seat account is released. Seat accounts and their profiles were not otherwise changed."
+        # Decision 25: rooms-drill goes with every window, capture folder and capture in it; links removed, never followed.
+        Remove-PoeRoomDrillFolder (Get-PoeRoomDrillFolder $root)
+        Write-Output "Rooms seat tasks, tickets, enrolment records, drill windows and drill captures removed. The 'Log on as a batch job' right this installer granted to a seat account is released. Seat accounts and their profiles were not otherwise changed."
         return
     }
     if (-not $Claude -and -not $Codex) { throw 'Enrol at least one seat: -Claude with -ClaudeExe, or -Codex with -CodexExe.' }
@@ -70,6 +75,13 @@ try {
             if ($scriptFile.PSProvider.Name -ne 'FileSystem' -or $scriptFile.PSIsContainer -or ($scriptFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Use the installed $family entry point." }
         }
         Assert-PoeSeatExecutableName $family $file.FullName $(if ($scriptFile) { $scriptFile.FullName } else { $null })
+        # A client that an ordinary account could change, in its folder or above it, is refused before any change.
+        $located = @(,@('executable',$file.FullName))
+        if ($scriptFile) { $located += ,@('script',$scriptFile.FullName) }
+        foreach ($entry in $located) {
+            $refusal = Get-PoeExecutableLocationRefusal $family $entry[0] $entry[1] (Get-PoeExecutableLocationEvidence $entry[1])
+            if ($refusal) { throw $refusal }
+        }
         $plans += [pscustomobject]@{Family=$family;Credential=$credential;Sid=(Get-PoeLocalSid $credential.UserName "$family seat account");
             Executable=$file.FullName;Script=$(if ($scriptFile) { $scriptFile.FullName } else { $null });
             Model=$(if ($family -eq 'claude') { $ClaudeModel } else { $CodexModel })}
@@ -101,10 +113,15 @@ try {
         }
         $createOpenAi = -not $evidence.Exists
     }
+    # Decision 25: an existing rooms-drill must be a plain folder.
+    $drillFolder = Get-PoeRoomDrillFolder $root
+    Assert-PoeRoomDrillFolder $drillFolder
     # Hashes are taken last before the changes so the record pins what is on disk now.
     foreach ($plan in $plans) {
         $plan | Add-Member -NotePropertyName ExecutableSha256 -NotePropertyValue (Get-FileHash -Algorithm SHA256 -LiteralPath $plan.Executable).Hash.ToLowerInvariant()
         $plan | Add-Member -NotePropertyName ScriptSha256 -NotePropertyValue $(if ($plan.Script) { (Get-FileHash -Algorithm SHA256 -LiteralPath $plan.Script).Hash.ToLowerInvariant() } else { $null })
+        # Decision 24: reported, not enforced.
+        Write-Host (Get-PoeSeatBuildMessage $plan.Family $plan.ExecutableSha256)
     }
 
     # Changes start here. Batch logon first, for every seat: it is where Windows first tests each seat's
@@ -160,6 +177,16 @@ try {
         Write-Host "$(Get-PoeRoomSeatTaskName $family) access: $sddl"
         $records += [pscustomobject]$record
     }
+    # Decision 25: rooms-drill and its capture folders name the seats enrolled now (this run's, and another
+    # family's earlier protected record); re-enrolling deletes every window and every capture.
+    $drillSeats = @{}
+    foreach ($plan in $plans) { $drillSeats[$plan.Family] = $plan.Sid.Value }
+    foreach ($family in $families) {
+        if ($drillSeats.ContainsKey($family)) { continue }
+        $earlier = Join-Path (Join-Path $root "rooms-seat-$family") 'seat.json'
+        if (Test-PoeSeatRecordTrusted (Get-PoeEntryEvidence $earlier $false)) { $drillSeats[$family] = [string]([IO.File]::ReadAllText($earlier) | ConvertFrom-Json).AccountSid }
+    }
+    Set-PoeRoomDrillFolder $drillFolder $drillSeats
     Get-PoeRoomSeatFragment $records
     Write-Host @"
 
