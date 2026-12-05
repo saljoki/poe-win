@@ -299,6 +299,13 @@ function ConvertTo-DrillConsentUtc($Value) {
     return $null
 }
 
+# An instant as the drill prints it in both editions (PowerShell 7 reads an ISO time in JSON as a DateTime).
+function Format-DrillInstant($Value) {
+    $instant = ConvertTo-DrillInstant $Value
+    if ($null -eq $instant) { return '-' }
+    return (Format-DrillUtc $instant)
+}
+
 # Any instant from the API or a capture, in either edition's parsed form, as a UTC DateTime or $null.
 function ConvertTo-DrillInstant($Value) {
     if ($Value -is [DateTime]) {
@@ -375,7 +382,7 @@ function Test-DrillRecordCheck([string]$Family,$Record,$Evidence,[string]$Image,
     foreach ($member in @('AccountSid','HostSid','AgentId','ProviderId','Executable','ExecutableSha256')) {
         if (-not (Get-DrillMember $Record $member)) { return New-DrillCheck $name 'FAIL' "The enrolment record has no $member." (Get-DrillReenrol) }
     }
-    return New-DrillCheck $name 'PASS' "Protected record, enrolled $(Get-DrillMember $Record 'EnrolledUtc'), seat $(Get-DrillShortSid (Get-DrillMember $Record 'AccountSid'))."
+    return New-DrillCheck $name 'PASS' "Protected record, enrolled $(Format-DrillInstant (Get-DrillMember $Record 'EnrolledUtc')), seat $(Get-DrillShortSid (Get-DrillMember $Record 'AccountSid'))."
 }
 
 # Decision 15: the seat task runs the installed PoeWin.exe as the seat, and only the host may start it.

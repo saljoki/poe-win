@@ -338,6 +338,9 @@ Expect (Test-DrillInstallCheck 'x' $true $image) 'FAIL' 'install.version' 'insta
 Expect (Test-DrillInstallCheck ('ab' * 32) $false $image) 'FAIL' 'install.version' 'install.version fails without the image'
 Expect (Test-DrillSeatsEnrolledCheck @()) 'FAIL' 'seats.enrolled' 'seats.enrolled fails with no seat'
 Expect (Test-DrillRecordCheck 'claude' $record $protected $image $null) 'PASS' 'seat.claude.record' 'seat record passes when protected and matching'
+$dated = [pscustomobject]@{}; foreach ($p in $record.PSObject.Properties) { $dated | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
+$dated.EnrolledUtc = [DateTime]::SpecifyKind([DateTime]'2026-12-04T09:00:00',[DateTimeKind]::Utc)
+Check ((Test-DrillRecordCheck 'claude' $dated $protected $image $null).Detail.Contains('enrolled 2026-12-04T09:00:00Z,') -and (Test-DrillRecordCheck 'claude' $record $protected $image $null).Detail.Contains('enrolled 2026-12-04T09:00:00Z,')) '8: an instant prints as yyyy-MM-ddTHH:mm:ssZ whether the edition read it as text or as a date'
 Expect (Test-DrillRecordCheck 'claude' $record $hostWritable $image $null) 'FAIL' 'seat.claude.record' 'seat record fails when the host may write it'
 Expect (Test-DrillRecordCheck 'claude' $record $protected ($image -replace 'ab','cd') $null) 'FAIL' 'seat.claude.record' 'seat record fails when it names another image'
 Expect (Test-DrillRecordCheck 'codex' $record $protected $image $null) 'FAIL' 'seat.codex.record' 'seat record fails when it names another family'
