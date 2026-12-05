@@ -1071,13 +1071,13 @@ try {
     $evidence = Get-Evidence $runB.Output $label
     Show-Summary $evidence $label
     Assert-SummaryShape $evidence $label
-    $rooms = @($evidence.Summary.Rooms)
-    $claudeTurns = @($rooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'claude')
-    $codexTurns = @($rooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'codex')
+    $drillRooms = @($evidence.Summary.Rooms)
+    $claudeTurns = @($drillRooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'claude')
+    $codexTurns = @($drillRooms | ForEach-Object { $_.Turns } | Where-Object Family -ceq 'codex')
     $text = $evidence.Lines -join "`n"
     Assert-Conditions $label ([ordered]@{
         'exit 1'=($runB.Code -eq 1)
-        'two rooms, the second with Codex first'=($rooms.Count -eq 2 -and $rooms[1].FirstFamily -ceq 'codex')
+        'two rooms, the second with Codex first'=($drillRooms.Count -eq 2 -and $drillRooms[1].FirstFamily -ceq 'codex')
         'a Claude turn refused at seat_busy'=(@($claudeTurns | Where-Object { $_.Status -ceq 'denied' -and $_.Diagnostic -ceq 'runtime.seat_busy' -and $_.StoppedAt -ceq 'seat_busy' }).Count -ge 1)
         'the Codex turn succeeded'=(@($codexTurns | Where-Object { $_.Status -ceq 'success' }).Count -eq 1)
         'leads with the Claude turn'=($evidence.Lines[2] -like 'First problem: claude turn T1 (room 1, round 1): denied / runtime.seat_busy*')
@@ -1085,7 +1085,7 @@ try {
         'names the planted files'=(@($evidence.Summary.Problems | Where-Object { $_ -like 'Unexpected capture: the claude capture folder held*' }).Count -ge 4)
         'names the unreadable planted capture'=(@($evidence.Summary.Problems | Where-Object { $_ -like 'Unreadable capture: the claude capture capture-20261204T100000000Z-*' }).Count -eq 1)
         'cleanup complete'=([bool]$evidence.Summary.Cleanup.Complete)
-        'rooms cancelled at cleanup'=(@($rooms | Where-Object { -not $_.CancelledAtCleanup }).Count -eq 0)
+        'rooms cancelled at cleanup'=(@($drillRooms | Where-Object { -not $_.CancelledAtCleanup }).Count -eq 0)
         'two rooms created'=((Get-RoomCount) -eq $roomsBefore + 2)
         'capture folder empty'=(@(Get-PoeDrillEntryNames (Get-DrillFolder $claudeAccount)).Count -eq 0)
     })
