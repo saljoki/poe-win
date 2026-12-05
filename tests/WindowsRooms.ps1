@@ -37,6 +37,7 @@ $accounts = @()
 $serverCert = $null; $clientCert = $null; $standInDir = $null; $installed = $false
 $hostProcess = $null; $hostLogs = $null; $http = $null; $port = 0; $drillCopy = $null
 $script:drillEvidence = @(); $script:drillDefaultEvidence = $null; $script:drillDefaultExisted = $true
+$script:deferred = @()
 $work = Join-Path $env:RUNNER_TEMP "rooms-$id"
 [void](New-Item -ItemType Directory -Path $work)
 
@@ -389,7 +390,8 @@ try {
     foreach ($shell in @($windowsPowerShell,(Join-Path $PSHOME 'pwsh.exe'))) {
         $output = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repo 'tests\LivePilotDrillChecks.ps1') 2>&1 | Out-String
         $passes = @([regex]::Matches($output,'(?m)^PASS ')).Count
-        if ($LASTEXITCODE -or $passes -lt 300) { Write-Host $output; Fail "LivePilotDrillChecks.ps1 under $shell exited $LASTEXITCODE with $passes PASS lines" }
+        # A failure here is reported at the end, so one run also shows how the later steps fare.
+        if ($LASTEXITCODE -or $passes -lt 300) { Write-Host $output; $script:deferred += "LivePilotDrillChecks.ps1 under $shell exited $LASTEXITCODE with $passes PASS lines"; continue }
         Pass "LivePilotDrillChecks.ps1 passes under $(Split-Path -Leaf $shell) ($passes PASS)"
     }
 
@@ -1137,6 +1139,7 @@ New-Item -ItemType HardLink -Path (Join-Path $folder 'linked.txt') -Value $targe
     if ((Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or (Test-Path -LiteralPath (Get-PoeRoomDrillFolder $root)) -or
         [IO.File]::ReadAllText($linkTarget) -cne 'host target') { Fail 'uninstall left a seat folder or rooms-drill, or changed the link target' }
     Pass 'uninstall completes with the planted file, link and drill window in the seat folders, and leaves the link target alone'
+    if ($script:deferred.Count) { $script:step = 'portable drill checks'; Fail ($script:deferred -join '; ') }
 } catch {
     Write-Host "WindowsRooms failed at step '$script:step': $($_.Exception.Message)"
     throw

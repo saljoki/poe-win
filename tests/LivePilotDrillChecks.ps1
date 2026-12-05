@@ -671,6 +671,7 @@ Check ($snapshot.Extent.Text.Contains('EnumerateFileSystemInfos()') -and -not $s
 # Windows PowerShell 5.1 reads a script without a byte-order mark in the ANSI code page: the drill's files are ASCII.
 foreach ($file in @((Join-Path $drillFolder 'LivePilotDrill.ps1'),(Join-Path $drillFolder 'LivePilotDrill.Rules.ps1'),(Join-Path $PSScriptRoot '../install/RoomSeats.ps1'),
     (Join-Path $PSScriptRoot '../install/Enable-RoomSeats.ps1'),(Join-Path $PSScriptRoot '../install/Uninstall.ps1'),$PSCommandPath,(Join-Path $PSScriptRoot 'WindowsRooms.ps1'))) {
-    $bytes = [IO.File]::ReadAllBytes($file)
-    Check (@($bytes | Where-Object { $_ -gt 0x7E -or ($_ -lt 0x20 -and $_ -ne 10) }).Count -eq 0) "$(Split-Path -Leaf $file) is plain ASCII without tabs or carriage returns, so Windows PowerShell 5.1 reads it as written"
+    # A Windows checkout may end lines with CR LF; any other carriage return, a tab or a byte above 0x7E fails.
+    $latin = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file))
+    Check (-not [regex]::IsMatch($latin,'[^\x0A\x0D\x20-\x7E]|\x0D(?!\x0A)')) "$(Split-Path -Leaf $file) is plain ASCII without tabs or stray carriage returns, so Windows PowerShell 5.1 reads it as written"
 }
