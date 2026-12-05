@@ -93,17 +93,21 @@ function Get-DrillCaptureAction([string]$Name,[int]$Taken) {
 
 # Escapes every character that is not plainly printable: C0 and C1 controls (tab, ESC and DEL included;
 # newlines are split by the callers), the bidirectional controls, U+2028 and U+2029, other format,
-# private-use, unassigned and surrogate characters, and the replacement character from invalid UTF-8.
+# private-use, unassigned and surrogate characters, and the replacement character from invalid UTF-8; and
+# every blank that is not the plain space (no-break, ideographic and the other space separators, and the
+# blank fillers U+034F, U+115F, U+1160, U+2800, U+3164 and U+FFA0), so no padding can imitate indentation.
 # They appear as \xNN or \uNNNN, so nothing decoded from a capture reaches a console raw.
 function ConvertTo-DrillPrintable([string]$Text) {
     if ($null -eq $Text) { return '' }
     $escaped = @([Globalization.UnicodeCategory]::Control,[Globalization.UnicodeCategory]::Format,[Globalization.UnicodeCategory]::Surrogate,
         [Globalization.UnicodeCategory]::PrivateUse,[Globalization.UnicodeCategory]::OtherNotAssigned,
-        [Globalization.UnicodeCategory]::LineSeparator,[Globalization.UnicodeCategory]::ParagraphSeparator)
+        [Globalization.UnicodeCategory]::LineSeparator,[Globalization.UnicodeCategory]::ParagraphSeparator,[Globalization.UnicodeCategory]::SpaceSeparator)
+    $blanks = @(0x034F,0x115F,0x1160,0x2800,0x3164,0xFFA0)
     $builder = New-Object Text.StringBuilder
     foreach ($c in $Text.ToCharArray()) {
         $code = [int]$c
-        if ($code -eq 0xFFFD -or $code -eq 0x7F -or ($code -ge 0x80 -and $code -le 0x9F) -or $escaped -contains ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($c))) {
+        if ($code -eq 0x20) { [void]$builder.Append($c); continue }
+        if ($code -eq 0xFFFD -or $code -eq 0x7F -or ($code -ge 0x80 -and $code -le 0x9F) -or $blanks -contains $code -or $escaped -contains ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($c))) {
             if ($code -le 0xFF) { [void]$builder.Append(('\x{0:X2}' -f $code)) } else { [void]$builder.Append(('\u{0:X4}' -f $code)) }
         } else { [void]$builder.Append($c) }
     }
@@ -129,12 +133,18 @@ function Test-DrillCredential([string]$Text) {
 
 function Get-DrillWithheld { '[withheld by the drill: matched its credential screen]' }
 
-# Zero-width and bidirectional characters, removed before anything else so they can neither hide a
-# credential from the screen nor reorder what the reader sees: U+00AD, U+061C, U+180E, U+200B to U+200F,
-# U+202A to U+202E, U+2060 to U+2064, U+2066 to U+2069 and U+FEFF.
+# Before anything else, the text is put in compatibility form (FormKC), so a token written in full-width
+# letters or other compatibility forms screens as the plain one and no-break and ideographic spaces become
+# plain spaces (a lone surrogate, which the normaliser refuses, becomes U+FFFD first). Then zero-width,
+# bidirectional and blank filler characters are removed, so they can neither hide a credential from the
+# screen, nor reorder what the reader sees, nor imitate indentation: U+00AD, U+034F, U+061C, U+115F, U+1160,
+# U+180E, U+200B to U+200F, U+202A to U+202E, U+2060 to U+2064, U+2066 to U+2069, U+2800, U+3164, U+FEFF
+# and U+FFA0.
 function Remove-DrillInvisible($Text) {
     if ($null -eq $Text) { return '' }
-    return [regex]::Replace([string]$Text,'[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]','')
+    $value = [regex]::Replace([string]$Text,'[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]',[string][char]0xFFFD)
+    $value = $value.Normalize([Text.NormalizationForm]::FormKC)
+    return [regex]::Replace($value,'[\u00AD\u034F\u061C\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u2800\u3164\uFEFF\uFFA0]','')
 }
 
 # A value as text. Under PowerShell 7 ConvertFrom-Json turns an ISO time into a DateTime; it is written back
@@ -260,6 +270,30 @@ function Split-DrillText([string]$Text,[int]$Width) {
         }
         $out.Add($line)
     }
+    return $out.ToArray()
+}
+
+# The prefix of every continuation line of the drill's own wrapped text in summary.txt.
+function Get-DrillContinuation { '  > ' }
+
+# Wraps one line of the drill's own words that carries values from a capture, the API, a file name or a
+# process list (the first problem, the stop line, a note). The first line starts with the drill's words; every
+# continuation line starts with Get-DrillContinuation and is that much narrower, so no line of summary.txt can
+# begin with text the drill did not write. Newlines are escaped, never split on.
+function Split-DrillContinued([string]$Text,[int]$Width) {
+    $out = New-Object Collections.Generic.List[string]
+    $prefix = Get-DrillContinuation
+    $line = (ConvertTo-DrillPrintable $Text).TrimEnd()
+    $room = $Width
+    while ($line.Length -gt $room) {
+        $cut = $line.LastIndexOf(' ',$room)
+        if ($cut -lt [int]($room / 2)) { $cut = $room }
+        $piece = $line.Substring(0,$cut).TrimEnd()
+        if ($out.Count) { $piece = $prefix + $piece }
+        $out.Add($piece); $line = $line.Substring($cut).TrimStart(' ')
+        $room = $Width - $prefix.Length
+    }
+    if ($line) { if ($out.Count) { $out.Add($prefix + $line) } else { $out.Add($line) } }
     return $out.ToArray()
 }
 
@@ -498,7 +532,7 @@ function Test-DrillExecutableFolderCheck([string]$Family,[string]$Folder,$Eviden
 function Test-DrillCaptureFolderCheck([string]$Family,$Evidence,[string]$SeatSid,$Names,[string]$Path) {
     $name = "seat.$Family.captures"
     if (-not (Test-PoeRoomDrillFamilyEvidence $Evidence $SeatSid)) {
-        return New-DrillCheck $name 'FAIL' "$Path is missing, is not a plain folder, or does not have its rules (owner Administrators; the seat may only list it and create files in it)." 'Run install\Enable-RoomSeats.ps1 again (release.md, step 5); it creates the capture folders with their rules.'
+        return New-DrillCheck $name 'FAIL' "$Path is missing, is not a plain folder, or does not have its rules (owner Administrators; the seat may only list it and create files in it; files in it give their owner READ_CONTROL only)." 'Run install\Enable-RoomSeats.ps1 again (release.md, step 5); it creates the capture folders with their rules.'
     }
     $list = @($Names)
     if ($list.Count) {
@@ -896,7 +930,7 @@ function Get-DrillVerdict($Run,$Joined,$Pinned) {
     foreach ($seat in @($Run.Seats)) {
         if (-not @($Views | Where-Object { $_.Family -ceq $seat.Family }).Count) { $problems.Add([pscustomobject]@{Text="The $($seat.Family) seat got no turn.";Turn=$null}) }
     }
-    if (@($Run.Cleanup).Count) { $problems.Add([pscustomobject]@{Text="Cleanup incomplete: $((@($Run.Cleanup) | ForEach-Object { ConvertTo-DrillSafeText $_ 300 }) -join '; ').";Turn=$null}) }
+    if (@($Run.Cleanup).Count) { $problems.Add([pscustomobject]@{Text="Cleanup incomplete: $((@($Run.Cleanup) | ForEach-Object { ConvertTo-DrillSafeText $_ 600 }) -join '; ').";Turn=$null}) }
     return [pscustomobject]@{Result=(Get-DrillVerdictResult ([bool]$Run.Error) $problems.Count);Problems=$problems.ToArray()}
 }
 
@@ -960,7 +994,7 @@ function Get-DrillNotice { 'Raw captures hold model output and client diagnostic
 function Get-DrillStandInNotice { 'STAND-IN RUN: the clients are CI stand-ins. Nothing here is evidence about a real client.' }
 # 2.4: who wrote what. Two lines of at most 100 characters each.
 function Get-DrillAuthorNotes {
-    'Captures are written by the seat account: a model with a file tool could have altered them.'
+    'Captures are written by the seat account: a model with a file tool could plant or withhold one.'
     'Statuses and diagnostics come from the host''s own record. Read raw captures before sharing.'
 }
 
@@ -1033,7 +1067,7 @@ function New-DrillSummary($Run,$Pinned) {
         Probes=$probes;Rooms=$rooms;UnmatchedCaptures=@($joined.Unmatched | ForEach-Object { $_.Name })
         CaptureFiles=@($Run.Captures | ForEach-Object { "$($_.Family)\$(ConvertTo-DrillIdentifier $_.Name)" })
         UnexpectedEntries=@(@(Get-DrillMember $Run 'UnexpectedEntries') | ForEach-Object { ConvertTo-DrillSafeText $_ 200 })
-        Profiles=$profiles;Cleanup=[ordered]@{Complete=(-not @($Run.Cleanup).Count -and -not $windowsLeft.Count);Problems=@(@($Run.Cleanup) | ForEach-Object { ConvertTo-DrillSafeText $_ 300 });WindowsLeftOpen=$windowsLeft}
+        Profiles=$profiles;Cleanup=[ordered]@{Complete=(-not @($Run.Cleanup).Count -and -not $windowsLeft.Count);Problems=@(@($Run.Cleanup) | ForEach-Object { ConvertTo-DrillSafeText $_ 600 });WindowsLeftOpen=$windowsLeft}
         Evidence=$Run.Evidence
         LeadTurn=$(if ($verdict.Problems.Count -and $verdict.Problems[0].Turn) { $verdict.Problems[0].Turn.Number } else { $null })
     }
@@ -1099,7 +1133,8 @@ function Get-DrillTurnLines($Turn) {
 #   6. seats, rooms, turns and profiles, block by block while they fit; 7. the fenced standard error of each
 #   turn that did not succeed, in the lines left (at least 4 are kept for it when such a turn has any);
 #   8. the two notes on who wrote what; 9. the evidence path, always last.
-# Client text appears only inside a fenced block, every line prefixed.
+# Client text appears only inside a fenced block, every line prefixed, or after the drill's own words on a
+# line; a wrapped line of the head continues after Get-DrillContinuation.
 function Format-DrillSummaryText($Summary) {
     $maxLines = 60; $width = 100
     $head = New-Object Collections.Generic.List[string]
@@ -1112,13 +1147,13 @@ function Format-DrillSummaryText($Summary) {
     if ($null -ne $Summary.LeadTurn) { $lead = @($turns | Where-Object { $_.Number -eq $Summary.LeadTurn }) | Select-Object -First 1 }
     $problems = @($Summary.Problems)
     if ($problems.Count) {
-        $first = @(Split-DrillText ("First problem: " + $problems[0]) $width)
+        $first = @(Split-DrillContinued ("First problem: " + $problems[0]) $width)
         if ($lead) {
             if ($lead.Capture) {
-                $first += @(Split-DrillText (Get-DrillStopLine $lead) $width)
+                $first += @(Split-DrillContinued (Get-DrillStopLine $lead) $width)
                 $note = Get-DrillLimitNote $lead
-                if ($note) { $first += @(Split-DrillText $note $width) }
-            } elseif ($lead.Status -cne 'success') { $first += @(Split-DrillText 'No capture for this turn: its seat task did not start the installed worker, the worker did not honour its drill window, or it was killed.' $width) }
+                if ($note) { $first += @(Split-DrillContinued $note $width) }
+            } elseif ($lead.Status -cne 'success') { $first += @(Split-DrillContinued 'No capture for this turn: its seat task did not start the installed worker, the worker did not honour its drill window, or it was killed.' $width) }
         }
         foreach ($line in @($first | Select-Object -First 6)) { $head.Add($line) }
         if ($problems.Count -gt 1) {

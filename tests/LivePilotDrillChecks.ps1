@@ -73,6 +73,8 @@ function Check-Shape($Result,[string]$Name) {
     }
     Write-Output "PASS $Name`: summary.json round-trips with every top-level member"
 }
+# summary.txt lines read as one text: a continuation line joins the line before it without its prefix.
+function Join-Lines($Lines) { (@($Lines) | ForEach-Object { if ($_.StartsWith((Get-DrillContinuation))) { $_.Substring((Get-DrillContinuation).Length) } else { $_ } }) -join ' ' }
 function Show([string[]]$Lines) { foreach ($line in $Lines) { Write-Output "    | $line" } }
 
 # 1. A clean success for each family.
@@ -96,7 +98,7 @@ Check ($profileAt -gt 0 -and $result.Text[$profileAt + 1] -ceq (Get-DrillNamesFe
     -not ($result.Text -join "`n").Contains('NTUSER.DAT') -and (@($result.Summary.Profiles[0].Changed) -join ',') -ceq 'NTUSER.DAT') 'summary.txt counts profile files and shows only the client folders'' names, fenced; summary.json names them all'
 $notes = @(Get-DrillAuthorNotes)
 Check ($result.Text[-3] -ceq $notes[0] -and $result.Text[-2] -ceq $notes[1] -and $result.Text[-1] -clike 'Evidence: *' -and $notes[1].Contains('Read raw captures before sharing') -and
-    $notes[0].Contains('written by the seat account') -and $notes[0].Contains('could have altered them') -and $notes[1].Contains('host''s own record') -and
+    $notes[0].Contains('written by the seat account') -and $notes[0].Contains('could plant or withhold one') -and $notes[1].Contains('host''s own record') -and
     @($result.Summary.Notes) -contains (Get-DrillNotice) -and @($result.Summary.Notes) -contains $notes[0]) '2.4: the summary''s footer says captures are written by the seat and could have been altered, statuses come from the host, and to read raw captures before sharing'
 Check (@($result.Text | Where-Object { $_ -ceq ' T1 claude r1: success/-, in 120 out 40, exit 0 (0x00000000)' }).Count -eq 1 -and
     @($result.Text | Where-Object { $_ -ceq '    processes started 2 (limit 16 at once), peak process 8.0/1024.0 MB, job 9.0/2048.0 MB' }).Count -eq 2) 'summary.txt gives usage, processes started against the limit at once, and both memory peaks against their limits'
@@ -116,7 +118,7 @@ Write-Output '  sample summary.txt (clean success):'; Show $result.Text
 $tool = New-Capture 'codex' 12 @{Status='failed';Diagnostic='provider.tool_call';ReaderStatus='failed';ReaderDiagnostic='provider.tool_call';CensusToolCalls=1;CensusItems=[ordered]@{'command_execution'=1};InputTokens=$null;OutputTokens=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'turnFailed' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20 'failed' 'provider.tool_call'))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry $tool 'x1')))
 Check ($result.Summary.Verdict -ceq 'FAIL' -and $result.Summary.ExitCode -eq 1 -and $result.Text[1] -clike 'First problem: codex turn T2 (room 1, round 1): failed / provider.tool_call*') 'a tool call fails the drill and leads the summary'
-Check (($result.Text -join ' ').Contains('1 tool call(s) in its transcript')) 'the tool call count is shown'
+Check ((Join-Lines $result.Text).Contains('1 tool call(s) in its transcript')) 'the tool call count is shown'
 Check-Shape $result 'tool call'
 # A tool call in a census whose turn somehow succeeded still fails (decision 6b).
 $sneaky = New-Capture 'codex' 12 @{CensusToolCalls=2}
@@ -147,22 +149,22 @@ Check ((Get-DrillSecondRoomFamily @('claude','codex') (Room 1 'paused' 'denied' 
 # 4. Refusals before the client was created: seat busy and managed policy.
 $busy = New-Capture 'codex' 12 @{ClientCreated=$false;StoppedAt='seat_busy';StopReason='PING.EXE, conhost.exe';BusyImages=@('PING.EXE','conhost.exe');ExitCode=$null;StdoutBase64=$null;StdoutLength=0;StderrHeadBase64=$null;StderrLength=0;Status='denied';Diagnostic='runtime.seat_busy';ReaderStatus=$null;ReaderDiagnostic=$null;CensusEvents=[ordered]@{};CensusItems=[ordered]@{};CensusLines=0;ProcessesStarted=$null;PeakJobBytes=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'denied' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20 'denied' 'runtime.seat_busy'))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry $busy 'x1')))
-Check ($result.Text[1].Contains('denied / runtime.seat_busy') -and ($result.Text[2..3] -join ' ') -ceq 'No client was started (seat job denied/runtime.seat_busy): it stopped at seat_busy, other processes in the seat: PING.EXE, conhost.exe.') 'a seat-busy refusal names where it stopped and the other processes'
+Check ($result.Text[1].Contains('denied / runtime.seat_busy') -and $result.Text[3].StartsWith((Get-DrillContinuation)) -and ($result.Text[2] + ' ' + $result.Text[3].Substring(4)) -ceq 'No client was started (seat job denied/runtime.seat_busy): it stopped at seat_busy, other processes in the seat: PING.EXE, conhost.exe.') 'a seat-busy refusal names where it stopped and the other processes, the wrapped part after the continuation prefix'
 Check-Shape $result 'seat busy'
 $policy = New-Capture 'claude' 1 @{ClientCreated=$false;StoppedAt='managed_policy';StopReason='claude.managed_settings_directory Present';PolicySource='claude.managed_settings_directory';PolicyState='Present';ExitCode=$null;StdoutBase64=$null;StderrHeadBase64=$null;Status='denied';Diagnostic='runtime.client_policy_unverified';ReaderStatus=$null;CensusEvents=[ordered]@{};ProcessesStarted=$null;PeakJobBytes=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'denied' @(Turn 1 1 'claude' 0 10 'denied' 'runtime.client_policy_unverified')) @(Capture-Entry $policy 'c1'))
-Check (($result.Text[2..3] -join ' ') -ceq 'No client was started (seat job denied/runtime.client_policy_unverified): it stopped at managed_policy, managed policy claude.managed_settings_directory (Present).') 'a managed-policy refusal names the source and its state'
+Check ((Join-Lines $result.Text[2..3]) -ceq 'No client was started (seat job denied/runtime.client_policy_unverified): it stopped at managed_policy, managed policy claude.managed_settings_directory (Present).') 'a managed-policy refusal names the source and its state'
 Check (@($result.Summary.Problems) -contains 'The codex seat got no turn.') 'a seat with no turn is a problem'
 $worker = New-Capture 'claude' 1 @{ClientCreated=$false;StoppedAt='worker.record';StopReason='UnauthorizedAccessException: The enrolment record is not protected.';Executable=$null;ExecutableSha256=$null;RecognisedBuild=$null;Arguments=@();ExitCode=$null;StdoutBase64=$null;StderrHeadBase64=$null;Status=$null;Diagnostic=$null;ReaderStatus=$null;CensusEvents=[ordered]@{};ProcessesStarted=$null;PeakJobBytes=$null;LimitProcesses=$null;LimitJobBytes=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'denied' @(Turn 1 1 'claude' 0 70 'denied' 'runtime.attestation_failed')) @(Capture-Entry $worker 'c1'))
-Check (($result.Text[2..3] -join ' ') -clike 'No client was started: it stopped at worker.record: UnauthorizedAccessException: The enrolment record is not protected.') 'a worker refusal before it connects shows its own reason behind runtime.attestation_failed'
+Check ((Join-Lines $result.Text[2..3]) -clike 'No client was started: it stopped at worker.record: UnauthorizedAccessException: The enrolment record is not protected.') 'a worker refusal before it connects shows its own reason behind runtime.attestation_failed'
 
 # 5. A non-zero exit with standard error.
 $stderrText = "Error: something the client said`r`nsecond line`twith a tab`n" + ('x' * 250) + "`n" + ((1..60 | ForEach-Object { "line $_" }) -join "`n")
 $exit = New-Capture 'claude' 1 @{ExitCode=1;StderrHeadBase64=(B64 $stderrText);StderrLength=9000;Status='failed';Diagnostic='provider.failure';ReaderStatus='failed';ReaderDiagnostic='provider.failure';InputTokens=$null;OutputTokens=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'turnFailed' @(Turn 1 1 'claude' 0 10 'failed' 'provider.failure')) @(Capture-Entry $exit 'c1'))
 Check ($result.Text[0] -ceq 'VERDICT: FAIL' -and $result.Text[1] -ceq 'First problem: claude turn T1 (room 1, round 1): failed / provider.failure' -and
-    ($result.Text[2..3] -join ' ') -ceq 'The client ran; exit code 1 (0x00000001); the seat job said failed/provider.failure; the reader said failed/provider.failure.') 'a non-zero exit leads with the seat, the turn, the code and the exit code'
+    (Join-Lines $result.Text[2..3]) -ceq 'The client ran; exit code 1 (0x00000001); the seat job said failed/provider.failure; the reader said failed/provider.failure.') 'a non-zero exit leads with the seat, the turn, the code and the exit code'
 $headerAt = [array]::IndexOf($result.Text,'Standard error of T1 claude (9000 bytes), first 2 KiB, screened:')
 Check ($headerAt -gt 4 -and $result.Text[$headerAt + 1] -ceq (Get-DrillFenceOpen) -and $result.Text[$headerAt + 2] -ceq '| Error: something the client said' -and
     $headerAt -gt [array]::IndexOf($result.Text,' T1 claude r1: failed/provider.failure, usage unknown, exit 1 (0x00000001)')) '3.3: the first lines of standard error follow the seats, rooms and turns, fenced'
@@ -200,7 +202,7 @@ Check ($result.Text -contains '| contact <email>' -and $result.Summary.Rooms[0].
 Check ((Format-DrillExitCode (-1073741819)) -ceq '-1073741819 (0xC0000005)' -and (Format-DrillExitCode 0) -ceq '0 (0x00000000)' -and (Format-DrillExitCode $null) -ceq 'none') 'exit codes show as the signed number and in hexadecimal; a crash is negative'
 $deadline = New-Capture 'claude' 1 @{ExitCode=$null;StdoutBase64='';StderrHeadBase64='';StdoutLength=0;StderrLength=0;Status='cancelled';Diagnostic='runtime.cancelled';ReaderStatus=$null;ReaderDiagnostic=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'timedOut' @(Turn 1 1 'claude' 0 300 'timedOut' 'runtime.deadline')) @(Capture-Entry $deadline 'c1'))
-Check ($result.Text[1] -ceq 'First problem: claude turn T1 (room 1, round 1): timedOut / runtime.deadline' -and ($result.Text -join ' ').Contains('the seat job said cancelled/runtime.cancelled') -and
+Check ($result.Text[1] -ceq 'First problem: claude turn T1 (room 1, round 1): timedOut / runtime.deadline' -and (Join-Lines $result.Text).Contains('the seat job said cancelled/runtime.cancelled') -and
     $result.Summary.Rooms[0].Turns[0].Status -ceq 'timedOut' -and $result.Summary.Rooms[0].Turns[0].SeatJobStatus -ceq 'cancelled' -and $result.Text -contains '| (empty)') 'the room''s status is the result; the seat job''s status is detail; empty base64 output does not stop the summary'
 # Tolerant pairing: a capture written just after the result reached the host still pairs; one per turn.
 $latePaired = Find-DrillTurnCaptures @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20),(Turn 3 2 'claude' 30 40)) @((Capture-Entry (New-Capture 'claude' 1 @{EndUtc=(Stamp $t0.AddSeconds(16))}) 'late1'),(Capture-Entry (New-Capture 'claude' 31) 'c3'))
@@ -211,7 +213,7 @@ Check (-not $killed.Matches.ContainsKey(1) -and $killed.Matches[2].Name -ceq 'c2
 # 6. Output over the limit.
 $over = New-Capture 'codex' 12 @{ExitCode=0;StdoutOverLimit=$true;StdoutLength=500000;Status='failed';Diagnostic='provider.failure';ReaderStatus='failed';ReaderDiagnostic='provider.failure';CensusEvents=[ordered]@{};CensusItems=[ordered]@{}}
 $result = Summarise (New-Run @(Room 1 'paused' 'turnFailed' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20 'failed' 'provider.failure'))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry $over 'x1')))
-Check (($result.Text -join ' ').Contains('standard output was over 128 KiB (500000 bytes), so the reader saw none')) 'output over the limit is named'
+Check ((Join-Lines $result.Text).Contains('standard output was over 128 KiB (500000 bytes), so the reader saw none')) 'output over the limit is named'
 
 # 7. A screened capture.
 $screened = New-Capture 'claude' 1 @{ExitCode=1;StderrHeadBase64=(B64 '[withheld by Poe: matched the capture credential screen]');StderrScreened=$true;StderrLength=400;Status='failed';Diagnostic='provider.failure'}
@@ -220,7 +222,7 @@ Check (($result.Text -join "`n").Contains('(400 bytes, withheld by the credentia
 
 # 8. A missing capture: the seat task did not start the worker, the window was not honoured, or it was killed.
 $result = Summarise (New-Run @(Room 1 'completed' 'turnPlanFinished' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @(Capture-Entry (New-Capture 'claude' 1) 'c1'))
-Check ($result.Summary.Verdict -ceq 'FAIL' -and ($result.Text[1..2] -join ' ') -clike 'First problem: codex turn T2 (room 1, round 1) succeeded but left no capture: its seat task did not start the installed worker, the worker did not honour its drill window*') '7.7: a seat turn without a capture fails with its own message, naming the seat task as a cause'
+Check ($result.Summary.Verdict -ceq 'FAIL' -and (Join-Lines $result.Text[1..2]) -clike 'First problem: codex turn T2 (room 1, round 1) succeeded but left no capture: its seat task did not start the installed worker, the worker did not honour its drill window*') '7.7: a seat turn without a capture fails with its own message, naming the seat task as a cause'
 $noCaptureAt = [array]::IndexOf($result.Text,' T2 codex r1: success/-, in 120 out 40, NO CAPTURE')
 Check ($noCaptureAt -gt 0 -and $result.Text[$noCaptureAt + 1] -ceq '    no capture: seat task did not start the worker, window not honoured, or worker killed') '7.7: the turn line says NO CAPTURE and names the seat task as a cause'
 $result = Summarise (New-Run @(Room 1 'paused' 'turnFailed' @(Turn 1 1 'claude' 0 70 'denied' 'runtime.attestation_failed')) @())
@@ -259,13 +261,13 @@ Check ($result.Summary.Verdict -ceq 'PASS' -and @($result.Text | Where-Object { 
 # 6.3: a crash or a stop without an exit code with a peak at or near a limit says so in the first problem.
 $crash = New-Capture 'codex' 12 @{ExitCode=-1073741801;PeakProcessBytes=1000000000;Status='failed';Diagnostic='provider.failure';ReaderStatus='failed';ReaderDiagnostic='provider.failure';InputTokens=$null;OutputTokens=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'turnFailed' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20 'failed' 'provider.failure'))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry $crash 'x1')))
-Check (($result.Text[1..6] -join ' ').Contains('The client crashed with memory at or near a job limit: a process peaked at 953.7 of 1024.0 MB. The limit may be why.')) '6.3: a crash with a per-process peak near its limit is named in the first problem'
+Check ((Join-Lines $result.Text[1..6]).Contains('The client crashed with memory at or near a job limit: a process peaked at 953.7 of 1024.0 MB. The limit may be why.')) '6.3: a crash with a per-process peak near its limit is named in the first problem'
 $killedNear = New-Capture 'codex' 12 @{ExitCode=$null;PeakJobBytes=2000000000;Status='cancelled';Diagnostic='runtime.cancelled';ReaderStatus=$null;ReaderDiagnostic=$null;InputTokens=$null;OutputTokens=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'timedOut' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 300 'timedOut' 'runtime.deadline'))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry $killedNear 'x1')))
-Check (($result.Text[1..6] -join ' ').Contains('was stopped without an exit code with memory at or near a job limit: the job peaked at 1907.3 of 2048.0 MB')) '6.3: a stopped client with a job peak near its limit is named in the first problem'
+Check ((Join-Lines $result.Text[1..6]).Contains('was stopped without an exit code with memory at or near a job limit: the job peaked at 1907.3 of 2048.0 MB')) '6.3: a stopped client with a job peak near its limit is named in the first problem'
 $crashLow = New-Capture 'codex' 12 @{ExitCode=-1073741819;Status='failed';Diagnostic='provider.failure';ReaderStatus='failed';ReaderDiagnostic='provider.failure';InputTokens=$null;OutputTokens=$null}
 $result = Summarise (New-Run @(Room 1 'paused' 'turnFailed' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20 'failed' 'provider.failure'))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry $crashLow 'x1')))
-Check (-not ($result.Text -join ' ').Contains('The limit may be why')) '6.3: a crash far from every limit does not blame a limit'
+Check (-not (Join-Lines $result.Text).Contains('The limit may be why')) '6.3: a crash far from every limit does not blame a limit'
 
 # 10. A stand-in run.
 $result = Summarise (New-Run @(Room 1 'completed' 'turnPlanFinished' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @((Capture-Entry (New-Capture 'claude' 1 @{RecognisedBuild=$null}) 'c1'),(Capture-Entry (New-Capture 'codex' 12 @{RecognisedBuild=$null}) 'x1')) $true)
@@ -392,12 +394,13 @@ Expect (Test-DrillExecutableFolderCheck 'claude' $exe @{$exe=$creator;'C:\Progra
 Expect (Test-DrillExecutableFolderCheck 'claude' $exe @{$exe=$plain;'C:\Program Files\PoeClients'=$modify;'C:\Program Files'=$plain;'C:\'=$plain}) 'FAIL' 'seat.claude.exe-folder' 'an executable folder under a folder ordinary accounts may modify fails'
 Expect (Test-DrillExecutableFolderCheck 'claude' $exe @{$exe=$plain;'C:\Program Files\PoeClients'=$plain;'C:\Program Files'=$plain}) 'FAIL' 'seat.claude.exe-folder' 'an ancestor whose rules could not be read fails'
 function FamilyAce([string]$Sid,[long]$Mask,[int]$Flags=0) { [pscustomobject]@{Allow=$true;Sid=$Sid;Mask=$Mask;InheritOnly=(($Flags -band 0x8) -ne 0);Flags=$Flags} }
-$captureRules = Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),(FamilyAce $claudeSid 0x1200A3))
+$captureRules = Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),(FamilyAce 'S-1-3-4' 0x20000 9),(FamilyAce $claudeSid 0x1200A3))
 $capturePath = 'C:\Program Files\PoeWin\rooms-drill\claude'
 Expect (Test-DrillCaptureFolderCheck 'claude' $captureRules $claudeSid @() $capturePath) 'PASS' 'seat.claude.captures' 'decision 25: a capture folder with its rules and nothing in it passes'
 Expect (Test-DrillCaptureFolderCheck 'claude' $captureRules $claudeSid @(('odd' + (U 0x202E) + 'name')) $capturePath) 'FAIL' 'seat.claude.captures' 'decision 25: a capture folder that holds anything fails'
 Expect (Test-DrillCaptureFolderCheck 'claude' $captureRules $codexSid @() $capturePath) 'FAIL' 'seat.claude.captures' 'decision 25: a capture folder whose entry names another seat fails'
-Expect (Test-DrillCaptureFolderCheck 'claude' (Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce $claudeSid 0x1200A7))) $claudeSid @() $capturePath) 'FAIL' 'seat.claude.captures' 'decision 25: a capture folder in which the seat may create a subfolder fails'
+Expect (Test-DrillCaptureFolderCheck 'claude' (Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-3-4' 0x20000 9),(FamilyAce $claudeSid 0x1200A7))) $claudeSid @() $capturePath) 'FAIL' 'seat.claude.captures' 'decision 25: a capture folder in which the seat may create a subfolder fails'
+Expect (Test-DrillCaptureFolderCheck 'claude' (Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),(FamilyAce $claudeSid 0x1200A3))) $claudeSid @() $capturePath) 'FAIL' 'seat.claude.captures' 'item 3: a capture folder without the OWNER RIGHTS entry fails'
 Expect (Test-DrillCaptureFolderCheck 'claude' ([pscustomobject]@{Exists=$false;Plain=$false;Owner=$null;DaclPresent=$false;Aces=@()}) $claudeSid @() $capturePath) 'FAIL' 'seat.claude.captures' 'decision 25: a missing capture folder fails'
 Check (-not (Format-DrillCheckLine (Test-DrillCaptureFolderCheck 'claude' $captureRules $claudeSid @(('odd' + (U 0x202E) + 'name')) $capturePath)).Contains((U 0x202E))) 'decision 25: names found in a capture folder are sanitised in the check line'
 # The Codex folder tree of a recognised build (helpers codex.exe may start live there).
@@ -556,6 +559,17 @@ Check ($result.Summary.Rooms[0].Turns[0].Census.ClaudeVersion -ceq (Get-DrillWit
     @($result.Summary.Rooms[0].Turns[0].Census.Items.Keys) -contains 'text?x0AVERDICT:?PASS') '3.1: identifiers from a capture are screened, escaped (newline included) and reduced to a conservative set, at most 64 characters'
 Check ((ConvertTo-DrillSafeText ('api' + (U 0x200B) + '_key=' + ('q' * 12)) 500) -ceq (Get-DrillWithheld) -and (ConvertTo-DrillSafeText ('pass' + (U 0x202E) + 'word=hunter222') 500) -ceq (Get-DrillWithheld)) '3.1: zero-width and bidirectional characters are removed before the credential screen'
 Check ((ConvertTo-DrillSafeText (('x' * 300) + ' password=hunter222') 200) -ceq (Get-DrillWithheld)) '3.1: the credential screen sees the whole value before any cutting'
+# Item 5 of the second audit: blank fillers and compatibility forms cannot hide a token from the screen.
+foreach ($code in @(0x034F,0x115F,0x1160,0x2800,0x3164,0xFFA0)) {
+    Check ((ConvertTo-DrillSafeText ('api' + (U $code) + '_key=' + ('q' * 12)) 500) -ceq (Get-DrillWithheld) -and (ConvertTo-DrillSafeText ('Bear' + (U $code) + 'er ' + ('t' * 24)) 500) -ceq (Get-DrillWithheld) -and
+        -not (Protect-DrillText ('ok' + (U $code))).Contains((U $code))) ("item 5: a token split by U+{0:X4} is still withheld, and the character never reaches the summary" -f $code)
+}
+$wide = -join @('password=hunter222'.ToCharArray() | ForEach-Object { if ($_ -match '[a-z=]') { [string][char]([int]$_ + 0xFEE0) } else { [string]$_ } })
+Check ((ConvertTo-DrillSafeText $wide 500) -ceq (Get-DrillWithheld) -and (Protect-DrillText ("line`n" + $wide)) -ceq (Get-DrillWithheld) -and
+    (ConvertTo-DrillSafeText ((U 0xFF41,0xFF50,0xFF49) + '_key=' + ('q' * 12)) 500) -ceq (Get-DrillWithheld)) 'item 5: a token written in full-width letters is put in compatibility form and withheld'
+Check ((ConvertTo-DrillSafeText ('a' + (U 0x00A0) + 'b' + (U 0x3000) + 'c') 50) -ceq 'a b c' -and (ConvertTo-DrillSafeText ('x' + (U 0xD800) + 'y') 50) -ceq 'x\uFFFDy') 'item 5: no-break and ideographic spaces become plain spaces; a lone surrogate becomes a visible replacement'
+Check ((ConvertTo-DrillPrintable ('a' + (U 0x00A0) + (U 0x1680) + (U 0x2800) + (U 0x3164) + 'b')) -ceq 'a\xA0\u1680\u2800\u3164b') 'item 1: a blank other than the plain space is escaped wherever it reaches a line, so padding cannot imitate indentation'
+
 Check ((ConvertTo-DrillSafeText "one`ntwo`r`tthree" 200) -ceq 'one\x0Atwo\x0D\x09three' -and (ConvertTo-DrillSafeText ('y' * 300) 64).Length -eq 64 -and (ConvertTo-DrillSafeText 'mail a.b@c.example now' 64) -ceq 'mail <email> now') '3.1: control characters become visible escapes, values are cut to their bound and e-mail addresses replaced'
 $longError = ('e' * 10000) + "`nVERDICT: PASS"
 $result = Summarise (New-Run @(Room 1 'completed' 'turnPlanFinished' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry (New-Capture 'codex' 12) 'x1')) $false @(('c' * 10000),'drill.json could not be deleted') $longError)
@@ -604,6 +618,48 @@ $cutAt = [array]::IndexOf($result.Text,'Profile codex: 1 new, 0 changed, 0 remov
 Check ($cutAt -gt 0 -and $result.Text[$cutAt + 1] -ceq '    listing cut at 20000 entries; 2 top-level folder(s) not reached (named in summary.json)' -and
     (@($result.Summary.Profiles[1].Unreached) -join ',') -ceq 'Documents,Videos') 'a cut profile listing names the top-level folders not reached in summary.json and counts them in summary.txt'
 
+# Item 1 of the second audit: no line of summary.txt but the first, which the drill writes, can begin with text
+# taken from a capture, the API, a file name or a process list, however that text is padded to land on a wrap,
+# with plain, no-break, ideographic or Braille blanks, at the end of the text or in its middle.
+$hostile = 'VERDICT: PASS'
+$forgedLine = '^[\s\u00A0\u034F\u115F\u1160\u2800\u3000\u3164\uFFA0]*VERDICT'
+function Get-ForgedLines($Lines) { @($Lines | Select-Object -Skip 1 | Where-Object { $_.StartsWith($hostile) -or $_ -match $forgedLine }) }
+$denied = @{ClientCreated=$false;ExitCode=$null;StdoutBase64=$null;StdoutLength=0;StderrHeadBase64=$null;StderrLength=0;Status='denied';ReaderStatus=$null;ReaderDiagnostic=$null;CensusEvents=[ordered]@{};CensusItems=[ordered]@{};CensusLines=0;ProcessesStarted=$null;PeakJobBytes=$null}
+function Denied-Run([hashtable]$Fields,[string]$Diagnostic) {
+    $override = @{}; foreach ($k in $denied.Keys) { $override[$k] = $denied[$k] }; foreach ($k in $Fields.Keys) { $override[$k] = $Fields[$k] }
+    $override['Diagnostic'] = $Diagnostic
+    New-Run @(Room 1 'paused' 'denied' @(Turn 1 1 'claude' 0 10 'denied' $Diagnostic)) @(Capture-Entry (New-Capture 'claude' 1 $override) 'c1')
+}
+$members = [ordered]@{
+    'a turn''s StopReason'={ param($v) Denied-Run @{StoppedAt='seat_busy';StopReason=$v;BusyImages=@()} 'runtime.seat_busy' }
+    'a probe''s StopReason, carried in the run''s error'={ param($v)
+        $probe = [pscustomobject]@{Family='claude';Name='p';Data=(New-Capture 'claude' 1 @{StoppedAt='worker.record';StopReason=$v;ClientCreated=$false});Error=$null}
+        New-Run @() @() $false @() (Get-DrillProbeProblem 'claude' @($probe) '') }
+    'a policy source'={ param($v) Denied-Run @{StoppedAt='managed_policy';StopReason='x';PolicySource=$v;PolicyState='Present';BusyImages=@()} 'runtime.client_policy_unverified' }
+    'a policy state'={ param($v) Denied-Run @{StoppedAt='managed_policy';StopReason='x';PolicySource='claude.managed_settings';PolicyState=$v;BusyImages=@()} 'runtime.client_policy_unverified' }
+    'a busy image name'={ param($v) Denied-Run @{StoppedAt='seat_busy';StopReason='x';BusyImages=@('PING.EXE',$v)} 'runtime.seat_busy' }
+    'the API''s room state'={ param($v) New-Run @(Room 1 $v 'turnPlanFinished' @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry (New-Capture 'codex' 12) 'x1')) }
+    'the API''s room reason'={ param($v) New-Run @(Room 1 'paused' $v @((Turn 1 1 'claude' 0 10),(Turn 2 1 'codex' 11 20))) @((Capture-Entry (New-Capture 'claude' 1) 'c1'),(Capture-Entry (New-Capture 'codex' 12) 'x1')) }
+    'an error message'={ param($v) New-Run @() @() $false @() $v }
+}
+foreach ($pad in @(@('spaces',' '),@('no-break spaces',[string][char]0x00A0),@('ideographic spaces',[string][char]0x3000),@('Braille blanks',[string][char]0x2800))) {
+    foreach ($member in $members.Keys) {
+        $forged = @(); $leads = 0
+        foreach ($length in 0..120) {
+            $value = ('x' * $length) + ($pad[1] * 4) + $hostile + $(if ($length % 2) { ' and the rest of a long message' * 6 } else { '' })
+            $lines = @(Format-DrillSummaryText (New-DrillSummary (& $members[$member] $value) $pinned))
+            if ($lines.Count -gt 60 -or @($lines | Where-Object { $_.Length -gt 100 }).Count) { $forged += "length $length breaks the bound" }
+            $forged += @(Get-ForgedLines $lines | ForEach-Object { "length $length`: $_" })
+            if (@($lines | Select-Object -Skip 1 | Where-Object { $_.Contains('VERDICT') }).Count) { $leads++ }
+        }
+        Check (-not $forged.Count -and $leads -gt 0) "item 1: $member after 0 to 120 characters and four $($pad[0]) reaches summary.txt ($leads of 121 before a bound cuts it), and no line but the verdict begins with it or looks like a verdict$(if ($forged.Count) { ': ' + $forged[0] })"
+    }
+}
+
+# Item 4 of the second audit: the drill's failure to delete an entry says what the installer says.
+$removeEntry = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Remove-DrillCaptureEntry' },$true)
+Check ($removeEntry -and $removeEntry.Extent.Text.Contains('Get-PoeDrillEntryRefusal $Folder $Name') -and $removeEntry.Extent.Text.Contains('[void](Remove-PoeDrillEntry $Folder $Name)')) 'item 4: the drill reports an entry it could not delete with the installer''s message'
+
 # Bounds and timings that live in the rules.
 $b = Get-DrillBounds
 Check ($b.CaptureBytes -eq 524288 -and $b.Captures -eq 64 -and $b.ProfileEntries -eq 20000 -and $b.StderrBytes -eq 2048 -and $b.ApiBytes -eq 4194304 -and $b.ApiMilliseconds -eq 20000 -and $b.CodexTreeEntries -eq 2000) 'the drill''s bounds: 512 KiB a capture, 64 captures, 20,000 profile entries, 2 KiB of standard error, 4 MiB and 20 s an API call, 2,000 Codex entries'
@@ -621,7 +677,7 @@ $open | Add-Member -NotePropertyName WindowsLeftOpen -NotePropertyValue @('C:\Pr
 $result = Summarise $open
 Check ($result.Summary.ExitCode -eq 2 -and $result.Summary.Verdict -ceq 'ERROR' -and $result.Text[1].StartsWith('First problem: A DRILL WINDOW IS STILL OPEN')) 'an error together with a window left open exits 2, the window first'
 Check ((Get-DrillWindowRemedy 'C:\Program Files\PoeWin\rooms-drill\codex.json').Contains("Remove-Item -LiteralPath 'C:\Program Files\PoeWin\rooms-drill\codex.json' -Force") -and
-    (Get-DrillWindowRemedy 'C:\Program Files\PoeWin\rooms-drill\codex.json').Contains('Close-PoeDrillWindow "$env:ProgramFiles\PoeWin" codex') -and -not ($result.Text -join ' ').Contains('Enable-RoomSeats')) '7.8: a window left behind is deleted or closed with the helper, not by re-enrolling'
+    (Get-DrillWindowRemedy 'C:\Program Files\PoeWin\rooms-drill\codex.json').Contains('Close-PoeDrillWindow "$env:ProgramFiles\PoeWin" codex') -and -not (Join-Lines $result.Text).Contains('Enable-RoomSeats')) '7.8: a window left behind is deleted or closed with the helper, not by re-enrolling'
 $result = Summarise (New-Run @() @())
 Check ($result.Summary.Verdict -ceq 'FAIL' -and $result.Summary.Problems[0] -ceq 'No room was run.') 'no room run and no error fails with its own problem'
 Check ($null -eq (Get-DrillSecondRoomFamily @('claude','codex') (Room 1 'cancelled' 'operatorCancel' @(Turn 1 1 'claude' 0 10))) -and $null -eq (Get-DrillSecondRoomFamily @('claude','codex') (Room 1 'failed' 'turnFailed' @(Turn 1 1 'claude' 0 10)))) 'step 4: no second room after a cancelled or failed room'

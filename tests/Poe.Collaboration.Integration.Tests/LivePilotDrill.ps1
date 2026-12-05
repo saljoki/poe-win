@@ -706,9 +706,11 @@ function Read-DrillRoomOutcome($Room,[hashtable]$Families) {
     $Room.Turns = $turns
 }
 
+# A failure says what the installer says (Get-PoeDrillEntryRefusal): the entry, that a seat process may hold
+# it, and what to do.
 function Remove-DrillCaptureEntry([string]$Family,[string]$Folder,[string]$Name) {
-    try { Remove-PoeDrillEntry $Folder $Name }
-    catch { $run.Cleanup.Add("$Family`: $(ConvertTo-DrillIdentifier $Name) could not be deleted from its capture folder: $(ConvertTo-DrillSafeText $_.Exception.GetBaseException().Message 200)") }
+    try { [void](Remove-PoeDrillEntry $Folder $Name) }
+    catch { $run.Cleanup.Add("$Family`: $(ConvertTo-DrillSafeText (Get-PoeDrillEntryRefusal $Folder $Name (ConvertTo-DrillSafeText $_.Exception.GetBaseException().Message 160)) 600)") }
 }
 
 # Moves every capture out of a seat's capture folder, rooms-drill\<family>, into the evidence folder (probes
