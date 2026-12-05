@@ -88,6 +88,31 @@ $message=Get-PoeExecutableLocationRefusal 'claude' 'executable' $exeFile $map
 Check ($message.Contains('is under C:\Program Files\PoeClients, which an ordinary account could rename') -and $message.Contains('Enrolment changed nothing')) 'enrolment: a client under a folder an ordinary account may rename is refused, naming that folder'
 $map['C:\Program Files\PoeClients']=$protectedFolder; $map.Remove('C:\')
 Check ((Get-PoeExecutableLocationRefusal 'claude' 'executable' $exeFile $map).Contains('is under C:\,')) 'enrolment: a folder whose rules could not be read is refused'
+$map['C:\']=$driveRoot; $map.Remove($exeFolder)
+Check (-not (Test-PoeExecutableFolderEvidence $null) -and (Get-PoeExecutableLocationFault $exeFolder $map) -ceq $exeFolder -and
+    (Get-PoeExecutableLocationRefusal 'claude' 'executable' $exeFile $map).Contains("is in $exeFolder,")) 'executable location: an executable folder whose rules could not be read fails the rule and is named'
+$map[$exeFolder]=$protectedFolder
+# Decision 25 as amended after the audit of Part B: the capture folder's rules.
+$seatSidA='S-1-5-21-1111-2222-3333-1101'
+function FamilyAce([string]$Sid,[long]$Mask,[int]$Flags=0) { [pscustomobject]@{Allow=$true;Sid=$Sid;Mask=$Mask;InheritOnly=(($Flags -band 0x8) -ne 0);Flags=$Flags} }
+$familyBase=@((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3))
+Check ((Test-PoeRoomDrillFamilyEvidence (Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3))) $seatSidA) -and
+    (Test-PoeRoomDrillFamilyEvidence (Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x3))) $seatSidA)) 'decision 25: a capture folder owned by Administrators in which only the seat may list and create files passes'
+foreach ($case in @(@('the seat may create a subfolder',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A7)))),
+    @('the seat may delete children',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200E3)))),
+    @('the seat may change permissions',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1600A3)))),
+    @('the seat may write attributes',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1201A3)))),
+    @('the seat entry is inherited by files',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3 1)))),
+    @('the seat entry is inherited by folders',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3 2)))),
+    @('the seat may not create files',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A1)))),
+    @('another account has an entry',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3)+(FamilyAce 'S-1-5-32-545' 0x1200A9)))),
+    @('another seat has the entry',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce 'S-1-5-21-1111-2222-3333-1102' 0x1200A3)))),
+    @('the seat has no entry',(Folder 'S-1-5-32-544' $familyBase)),
+    @('the seat owns it',(Folder $seatSidA ($familyBase+(FamilyAce $seatSidA 0x1200A3)))),
+    @('it is a link',([pscustomobject]@{Exists=$true;Plain=$false;Owner=$null;DaclPresent=$false;Aces=@()})),
+    @('it is missing',$null))) {
+    Check (-not (Test-PoeRoomDrillFamilyEvidence $case[1] $seatSidA)) "decision 25: a capture folder fails when $($case[0])"
+}
 # Decision 25 as amended: the window file is UTF-8 without a byte-order mark.
 $bytes=Get-PoeDrillWindowBytes ([DateTime]::SpecifyKind([DateTime]'2026-12-04T10:00:00',[DateTimeKind]::Utc)) ([DateTime]::SpecifyKind([DateTime]'2026-12-04T10:45:00',[DateTimeKind]::Utc))
 Check ($bytes[0] -eq [byte][char]'{' -and [Text.Encoding]::UTF8.GetString($bytes) -ceq '{"OpenedUtc":"2026-12-04T10:00:00Z","ExpiresUtc":"2026-12-04T10:45:00Z"}') 'decision 25: the window file is {"OpenedUtc","ExpiresUtc"} in UTF-8 with no byte-order mark'
@@ -211,22 +236,53 @@ try {
     Check (@(Get-PoeSeatEntryNames $drill).Count -eq 0 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'decision 25: re-enrolling deletes every window file in rooms-drill, a link without following it'
     [IO.File]::WriteAllText((Join-Path $drill 'notes.txt'),'x')
     Expect-Refusal { Clear-PoeRoomDrillFolder $drill } 'notes.txt' 'decision 25: enrolment stops on anything else in rooms-drill, naming it'
+    [IO.File]::Delete((Join-Path $drill 'notes.txt'))
+    # Decision 25 as amended after the audit of Part B: the capture folders rooms-drill\<family>.
+    Check ((Get-PoeRoomDrillFamilyFolder $tmp 'codex') -ceq (Join-Path $drill 'codex')) 'decision 25: captures go to rooms-drill\<family> under the installation folder'
+    $captureFolder=[IO.Directory]::CreateDirectory((Join-Path $drill 'claude')).FullName
+    Clear-PoeRoomDrillFolder $drill
+    Write-Output 'PASS decision 25: re-enrolling keeps the capture folders when it deletes the windows'
+    # The seat may create files of any name; every one goes, links removed and never followed.
+    foreach ($name in @('capture-20261204T100000000Z-0123456789abcdef0123456789abcdef.json','odd name ;$(x)','--','x.json.lnk')) { [IO.File]::WriteAllText((Join-Path $captureFolder $name),'seat') }
+    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $captureFolder 'link') -Target $outside)
+    Assert-PoeRoomDrillFolder $drill
+    Clear-PoeRoomDrillFamilyFolder $captureFolder
+    Check (@(Get-PoeSeatEntryNames $captureFolder).Count -eq 0 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'decision 25: a capture folder is emptied of files of any name, a link removed without following it'
+    [IO.Directory]::CreateDirectory((Join-Path $captureFolder 'sub')) | Out-Null
+    Expect-Refusal { Assert-PoeRoomDrillFolder $drill } 'subfolder sub' 'decision 25: a plain subfolder in a capture folder, which a seat cannot create, refuses in the check phase'
+    Expect-Refusal { Assert-PoeRoomDrillRemovable $drill } 'subfolder sub' 'decision 25: -Remove and uninstall refuse a plain subfolder in a capture folder before any change'
+    [IO.Directory]::Delete((Join-Path $captureFolder 'sub'))
+    [IO.Directory]::Delete($captureFolder)
+    [IO.File]::WriteAllText($captureFolder,'x')
+    Expect-Refusal { Assert-PoeRoomDrillFolder $drill } 'not a capture folder' 'decision 25: a file at a capture folder''s path refuses in the check phase'
+    [IO.File]::Delete($captureFolder)
+    [void](New-Item -ItemType SymbolicLink -Path $captureFolder -Target $realFolder)
+    Expect-Refusal { Assert-PoeRoomDrillFolder $drill } 'not a capture folder' 'decision 25: a link at a capture folder''s path refuses in the check phase'
+    [IO.Directory]::Delete($captureFolder)
+    [IO.Directory]::CreateDirectory((Join-Path $drill 'other')) | Out-Null
+    Expect-Refusal { Assert-PoeRoomDrillRemovable $drill } 'subfolder other' 'decision 25: -Remove and uninstall refuse another plain subfolder in rooms-drill before any change'
+    [IO.Directory]::Delete((Join-Path $drill 'other'))
     $script:closedAt=@()
     [void](New-Item -ItemType SymbolicLink -Path (Join-Path $drill 'codex.json') -Target $outside)
-    Assert-PoeRoomSeatDirectoryRemovable $drill
-    Remove-PoeRoomSeatDirectory $drill -Everything
-    Check (-not [IO.Directory]::Exists($drill) -and $script:closedAt.Count -eq 1 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'decision 25: -Remove and uninstall close rooms-drill, remove every entry without following links, and remove it'
-    # Uninstall.ps1's folder list, run as Uninstall.ps1 runs it: both seat folders and rooms-drill, every entry.
+    foreach ($family in @('claude','codex')) { [IO.Directory]::CreateDirectory((Join-Path $drill $family)) | Out-Null; [IO.File]::WriteAllText((Join-Path $drill "$family\odd name. "),'seat') }
+    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $drill 'codex\link') -Target $outside)
+    Remove-PoeRoomDrillFolder $drill
+    Check (-not [IO.Directory]::Exists($drill) -and $script:closedAt.Count -eq 1 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'decision 25: -Remove and uninstall close rooms-drill, empty and remove its capture folders and every other entry without following links, and remove it'
+    Remove-PoeRoomDrillFolder $drill
+    Write-Output 'PASS decision 25: removing an absent rooms-drill succeeds'
+    # Uninstall.ps1's folder lists, run as Uninstall.ps1 runs them: both seat folders, then rooms-drill.
     $uninstallRoot=[IO.Directory]::CreateDirectory((Join-Path $tmp 'uninstall-root')).FullName
-    foreach ($name in @('rooms-seat-claude','rooms-drill')) { [IO.Directory]::CreateDirectory((Join-Path $uninstallRoot $name)) | Out-Null }
+    foreach ($name in @('rooms-seat-claude','rooms-drill','rooms-drill\codex')) { [IO.Directory]::CreateDirectory((Join-Path $uninstallRoot $name)) | Out-Null }
     foreach ($name in @('seat.json','ticket.json','planted.txt')) { [IO.File]::WriteAllText((Join-Path $uninstallRoot "rooms-seat-claude\$name"),'x') }
-    foreach ($name in @('claude.json','codex.json')) { [IO.File]::WriteAllText((Join-Path $uninstallRoot "rooms-drill\$name"),'{}') }
+    foreach ($name in @('claude.json','codex.json','codex\capture-x.json')) { [IO.File]::WriteAllText((Join-Path $uninstallRoot "rooms-drill\$name"),'{}') }
     [void](New-Item -ItemType SymbolicLink -Path (Join-Path $uninstallRoot 'rooms-drill\old.json') -Target $outside)
     $folders=@(Get-PoeRoomSeatFolders $uninstallRoot)
-    Check ((($folders | ForEach-Object { Split-Path -Leaf $_ }) -join ',') -ceq 'rooms-seat-claude,rooms-seat-codex,rooms-drill') 'uninstall: the folders it removes are both seat folders and rooms-drill'
+    Check ((($folders | ForEach-Object { Split-Path -Leaf $_ }) -join ',') -ceq 'rooms-seat-claude,rooms-seat-codex') 'uninstall: the seat folders it removes are both seat folders; rooms-drill has its own removal'
     foreach ($folder in $folders) { Assert-PoeRoomSeatDirectoryRemovable $folder }
+    Assert-PoeRoomDrillRemovable (Get-PoeRoomDrillFolder $uninstallRoot)
     foreach ($folder in $folders) { Remove-PoeRoomSeatDirectory $folder -Everything }
-    Check (@(Get-PoeSeatEntryNames $uninstallRoot).Count -eq 0 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'uninstall: rooms-drill with its windows and a link, and a seat folder with planted content, are removed; the link target stays'
+    Remove-PoeRoomDrillFolder (Get-PoeRoomDrillFolder $uninstallRoot)
+    Check (@(Get-PoeSeatEntryNames $uninstallRoot).Count -eq 0 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'uninstall: rooms-drill with its windows, a capture folder and a link, and a seat folder with planted content, are removed; the link target stays'
     $seatSid='S-1-5-21-1-2-3-1101'
     $opened=[DateTime]::SpecifyKind([DateTime]'2026-12-04T10:00:00',[DateTimeKind]::Utc)
     Expect-Refusal { Open-PoeDrillWindow $tmp 'claude' $seatSid $opened $opened.AddHours(2).AddSeconds(1) } 'at most two hours' 'decision 25: the opening helper refuses a span over two hours'
@@ -370,9 +426,12 @@ $removal=@(Get-Calls $uninstallAst 'Remove-PoeRoomSeatDirectory')
 Check ($removal.Count -eq 1 -and @($removal[0].CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'Everything' }).Count -eq 1) 'A2: Uninstall removes every file in a seat folder'
 $enrolRemoval=@(Get-Calls $ast 'Remove-PoeRoomSeatDirectory')
 $seatRemoval=@($enrolRemoval | Where-Object { -not @($_.CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] }).Count })
-$drillRemoval=@($enrolRemoval | Where-Object { $_.Extent.Text -ceq 'Remove-PoeRoomSeatDirectory (Get-PoeRoomDrillFolder $root) -Everything' })
-Check ($enrolRemoval.Count -eq 2 -and $seatRemoval.Count -eq 1 -and $seatRemoval[0].Extent.Text.Contains('rooms-seat-')) 'A2: Enable-RoomSeats -Remove keeps the stricter removal for seat folders'
-Check ($drillRemoval.Count -eq 1) 'decision 25: Enable-RoomSeats -Remove deletes rooms-drill with every entry, links never followed'
+$drillRemoval=@(Get-Calls $ast 'Remove-PoeRoomDrillFolder' | Where-Object { $_.Extent.Text -ceq 'Remove-PoeRoomDrillFolder (Get-PoeRoomDrillFolder $root)' })
+Check ($enrolRemoval.Count -eq 1 -and $seatRemoval.Count -eq 1 -and $seatRemoval[0].Extent.Text.Contains('rooms-seat-')) 'A2: Enable-RoomSeats -Remove keeps the stricter removal for seat folders'
+Check ($drillRemoval.Count -eq 1) 'decision 25: Enable-RoomSeats -Remove deletes rooms-drill with every window, capture folder and capture, links never followed'
+$removableAt=@(Get-At @(Get-Calls $ast 'Assert-PoeRoomDrillRemovable'))
+$unregisterAt=@(Get-At @(Get-Calls $ast 'Unregister-ScheduledTask'))
+Check ($removableAt.Count -eq 1 -and $removableAt[0] -lt $unregisterAt[0]) 'decision 25: Enable-RoomSeats -Remove checks rooms-drill before it changes anything'
 $assertDrillAt=@(Get-At @(Get-Calls $ast 'Assert-PoeRoomDrillFolder'))
 $firstChangeAt=@(Get-At @(Get-Calls $ast 'Enable-PoeBatchLogon'))
 Check ($assertDrillAt.Count -eq 1 -and $assertDrillAt[0] -lt $firstChangeAt[0] -and @(Get-Calls $ast 'Set-PoeRoomDrillFolder').Count -eq 1) 'decision 25: enrolment checks rooms-drill before any change and then sets its rules and clears it'
@@ -382,6 +441,14 @@ $tasks=[regex]::Matches($text,"'(Poe[A-Za-z]+-[A-Za-z-]+)'") | ForEach-Object { 
 Check ((@($tasks) -join ',') -ceq 'PoeRooms-Seat-Claude,PoeRooms-Seat-Codex') 'Enable-RoomSeats names only the seat tasks'
 $uninstall=Get-Content -Raw -LiteralPath (Join-Path $install 'Uninstall.ps1')
 Check ($uninstall.Contains("'PoeRooms-Seat-Claude','PoeRooms-Seat-Codex'") -and $uninstall.Contains('Remove-PoeRoomSeatDirectory')) 'Uninstall removes the seat tasks and folders'
-Check ($uninstall.Contains('$seatFolders = Get-PoeRoomSeatFolders (Split-Path $state)') -and @(Get-Calls $uninstallAst 'Get-PoeRoomSeatFolders').Count -eq 1) 'decision 25: Uninstall checks and removes rooms-drill with the seat folders'
+$drillAssertAt=@(Get-At @(Get-Calls $uninstallAst 'Assert-PoeRoomDrillRemovable'))
+Check ($uninstall.Contains('$seatFolders = Get-PoeRoomSeatFolders (Split-Path $state)') -and @(Get-Calls $uninstallAst 'Get-PoeRoomSeatFolders').Count -eq 1 -and
+    $drillAssertAt.Count -eq 1 -and $drillAssertAt[0] -lt ($uninstallChanges | Measure-Object -Minimum).Minimum -and @(Get-Calls $uninstallAst 'Remove-PoeRoomDrillFolder').Count -eq 1) 'decision 25: Uninstall checks rooms-drill before any change and removes it with the seat folders'
+# The window helper checks the folder and the file after it writes, with the worker's rule.
+$seatsAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $install 'RoomSeats.ps1'),[ref]$null,[ref]$null)
+$openFn=$seatsAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Open-PoeDrillWindow'},$true)
+$writeAt=@(Get-At @($openFn.FindAll({param($n) $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -ceq 'Write'},$true)))
+$resultAt=@(Get-At @(Get-Calls $openFn 'Assert-PoeDrillWindowResult'))
+Check ($resultAt.Count -eq 1 -and $writeAt.Count -eq 1 -and $resultAt[0] -gt $writeAt[0]) 'decision 25: the opening helper checks the folder and the file with the worker''s rule after it writes'
 $batch=Get-Content -Raw -LiteralPath (Join-Path $install 'BatchLogon.ps1')
 Check ($batch.Contains("'PoeRooms-Seat-Claude','PoeRooms-Seat-Codex'")) 'batch logon grants for seat accounts stay while their tasks exist'

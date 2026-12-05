@@ -173,9 +173,10 @@ function Remove-PoeSeatEntry([string]$Entry) {
 
 function Get-PoeSeatEntryNames([string]$Path) { @([IO.Directory]::EnumerateFileSystemEntries($Path) | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object) }
 
-# The folders uninstall checks and then removes with every entry: both seat folders and rooms-drill.
+# The seat folders uninstall checks and then removes with every entry; rooms-drill, which holds the
+# capture folders, has its own pair (Assert-PoeRoomDrillRemovable, Remove-PoeRoomDrillFolder).
 function Get-PoeRoomSeatFolders([string]$Root) {
-    @(@('claude','codex') | ForEach-Object { Join-Path $Root "rooms-seat-$_" }) + @(Get-PoeRoomDrillFolder $Root)
+    @(@('claude','codex') | ForEach-Object { Join-Path $Root "rooms-seat-$_" })
 }
 
 # A seat folder must not be a link, and uninstall refuses one that holds a plain subfolder.
@@ -247,8 +248,8 @@ function Get-PoeEntryEvidence([string]$Path,[bool]$Directory) {
         foreach ($ace in $raw.DiscretionaryAcl) {
             if ($ace -is [Security.AccessControl.CommonAce] -and $ace.AceQualifier -in @('AccessAllowed','AccessDenied')) {
                 $aces+=[pscustomobject]@{Allow=($ace.AceQualifier -eq 'AccessAllowed');Sid=$ace.SecurityIdentifier.Value;Mask=$ace.AccessMask
-                    InheritOnly=((([int]$ace.AceFlags) -band 0x8) -ne 0)}
-            } else { $aces+=[pscustomobject]@{Allow=$true;Sid='';Mask=-1;InheritOnly=$false} }
+                    InheritOnly=((([int]$ace.AceFlags) -band 0x8) -ne 0);Flags=([int]$ace.AceFlags)}
+            } else { $aces+=[pscustomobject]@{Allow=$true;Sid='';Mask=-1;InheritOnly=$false;Flags=0} }
         }
     }
     $owner=if ($raw.Owner) { $raw.Owner.Value } else { $null }
@@ -311,33 +312,264 @@ function New-PoeRoomDrillSecurity([string[]]$SeatSids) {
     return $acl
 }
 
-# Before enrolment changes anything: an existing rooms-drill must be a plain folder, not a link or a file.
+# --- Capture folders (decision 25 as amended after the audit of Part B) ---------------------------------
+# A capture is written by the seat's worker into rooms-drill\<family>. That folder is owned by
+# Administrators with inheritance off: SYSTEM and Administrators have full control of it and of the files
+# in it, and the seat may, on this folder only, list it, create files, traverse it, read its attributes and
+# permissions, and synchronize: no subfolder, no link to one, no delete of a file it does not own, no change
+# of attributes or rules. Every folder on the path to a capture is therefore one only an administrator can
+# change. The seat can create files of any name there at any time, so the scripts never fail on a name:
+# they delete every file, links removed and never followed.
+function Get-PoeRoomDrillFamilyFolder([string]$Root,[ValidateSet('claude','codex')][string]$Family) { Join-Path (Get-PoeRoomDrillFolder $Root) $Family }
+# ListDirectory, CreateFiles, Traverse, ReadAttributes, ReadPermissions and Synchronize.
+$script:PoeDrillSeatRights = 0x1 -bor 0x2 -bor 0x20 -bor 0x80 -bor 0x20000 -bor 0x100000
+
+function New-PoeRoomDrillFamilySecurity([string]$SeatSid) {
+    if ($SeatSid -notmatch '\AS-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}\z') { throw 'A capture folder names a local seat account.' }
+    $acl=New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$SeatSid,
+        [Security.AccessControl.FileSystemRights]$script:PoeDrillSeatRights,'None','None','Allow'))
+    return $acl
+}
+
+# The capture folder's rules, as Get-PoeEntryEvidence reads them: a plain folder owned by Administrators,
+# SYSTEM or TrustedInstaller; besides those three, exactly one allow entry, for the seat, with at most the
+# rights above, list and create files among them, on this folder only (no inheritance flag). Deny entries
+# only take rights away.
+function Test-PoeRoomDrillFamilyEvidence($Evidence,[string]$SeatSid) {
+    if ($null -eq $Evidence -or -not $Evidence.Exists -or -not $Evidence.Plain -or $Evidence.Owner -notin $script:PoeSeatTrusted -or -not $Evidence.DaclPresent) { return $false }
+    $seat = 0
+    foreach ($ace in @($Evidence.Aces)) {
+        if (-not $ace.Allow -or $ace.Sid -in $script:PoeSeatTrusted) { continue }
+        if (-not $SeatSid -or $ace.Sid -ine $SeatSid) { return $false }
+        $flags = 0; if ($ace.PSObject.Properties['Flags']) { $flags = [int]$ace.Flags }
+        if ($flags -band 0xB) { return $false }
+        if (([long]$ace.Mask -band (-bnot [long]$script:PoeDrillSeatRights)) -or (([long]$ace.Mask -band 0x3) -ne 0x3)) { return $false }
+        $seat++
+    }
+    return ($seat -eq 1)
+}
+
+# Reads a folder's entry names and deletes one entry without following it, by the folder's path and the
+# name as Windows stores it (\\?\ paths, so a name Win32 would rewrite, such as one ending in a dot or a
+# space, is still the entry that is deleted). The handle is opened on the entry itself with DELETE only,
+# which the folder's delete-child right grants whatever the file's own rules say, and the entry is removed
+# with POSIX semantics, read-only attribute ignored. Compiled once per session under a name that carries a
+# hash of its source. Off Windows (the portable checks) the plain .NET calls stand in.
+$script:PoeEntrySource = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace PoeRoomSeatsHASH
+{
+    public static class Entries
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct FindData
+        {
+            public uint Attributes; public long Created, Accessed, Written; public uint SizeHigh, SizeLow, Reserved0, Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string ShortName;
+        }
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr FindFirstFileW(string pattern, out FindData data);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool FindNextFileW(IntPtr find, out FindData data);
+        [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr find);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, ref uint info, int size);
+
+        static string Long(string folder)
+        {
+            if (folder == null || folder.Length < 3 || folder[1] != ':' || folder[2] != '\\') throw new ArgumentException("Use an absolute local path.");
+            return @"\\?\" + folder.TrimEnd('\\');
+        }
+
+        public static string[] Names(string folder)
+        {
+            List<string> names = new List<string>();
+            FindData data;
+            IntPtr find = FindFirstFileW(Long(folder) + @"\*", out data);
+            if (find == new IntPtr(-1))
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 2 || error == 18) return names.ToArray();
+                throw new Win32Exception(error, "list " + folder);
+            }
+            try
+            {
+                do { if (data.Name != "." && data.Name != "..") names.Add(data.Name); } while (FindNextFileW(find, out data));
+                int last = Marshal.GetLastWin32Error();
+                if (last != 18) throw new Win32Exception(last, "list " + folder);
+            }
+            finally { FindClose(find); }
+            names.Sort(StringComparer.Ordinal);
+            return names.ToArray();
+        }
+
+        public static void Delete(string folder, string name)
+        {
+            if (string.IsNullOrEmpty(name) || name == "." || name == ".." || name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0) throw new ArgumentException("Not an entry name.");
+            // DELETE | FILE_READ_ATTRIBUTES, every share mode, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
+            using (SafeFileHandle handle = CreateFileW(Long(folder) + "\\" + name, 0x10080, 7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "open an entry of " + folder + " for deletion");
+                // FileDispositionInfoEx: FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
+                uint flags = 0x13;
+                if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) throw new Win32Exception(Marshal.GetLastWin32Error(), "delete an entry of " + folder);
+            }
+        }
+    }
+}
+'@
+
+function Get-PoeEntryType {
+    if (-not $script:PoeEntryType) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = (($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:PoeEntrySource)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+        $name = "PoeRoomSeats$hash.Entries"
+        if (-not ($name -as [type])) { Add-Type -TypeDefinition ($script:PoeEntrySource.Replace('PoeRoomSeatsHASH',"PoeRoomSeats$hash")) -Language CSharp }
+        $script:PoeEntryType = $name -as [type]
+    }
+    return $script:PoeEntryType
+}
+function Test-PoeWindowsHost { return ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) }
+
+function Get-PoeDrillEntryNames([string]$Folder) {
+    if (Test-PoeWindowsHost) { return @((Get-PoeEntryType)::Names($Folder)) }
+    return @(Get-PoeSeatEntryNames $Folder)
+}
+
+function Remove-PoeDrillEntry([string]$Folder,[string]$Name) {
+    if (Test-PoeWindowsHost) { (Get-PoeEntryType)::Delete($Folder,$Name); return }
+    Remove-PoeSeatEntry (Join-Path $Folder $Name)
+}
+
+# A name the seat chose, fit for a message: escape sequences for anything outside printable ASCII, at most 64 characters.
+function ConvertTo-PoeEntryLabel([string]$Name) {
+    $builder = New-Object Text.StringBuilder
+    foreach ($c in $Name.ToCharArray()) {
+        if ([int]$c -ge 0x20 -and [int]$c -le 0x7E) { [void]$builder.Append($c) } else { [void]$builder.Append(('\u{0:X4}' -f [int]$c)) }
+    }
+    $text = $builder.ToString()
+    if ($text.Length -gt 64) { $text = $text.Substring(0,61) + '...' }
+    return $text
+}
+
+# Deletes every entry in a capture folder: files and links to files, links removed and never followed.
+# A plain subfolder, which the seat cannot create, stops it (the check phase refuses one first).
+function Clear-PoeRoomDrillFamilyFolder([string]$Path) {
+    foreach ($name in @(Get-PoeDrillEntryNames $Path)) { Remove-PoeDrillEntry $Path $name }
+    $left = @(Get-PoeDrillEntryNames $Path)
+    if ($left.Count) { throw "$Path still holds $($left.Count) entr$(if ($left.Count -eq 1) { 'y' } else { 'ies' }) after deletion ($((@($left | Select-Object -First 3) | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', ')); a process running as the seat may hold it open. Sign the seat out and run this script again." }
+}
+
+# The check phase, before any change: rooms-drill is absent or a plain folder; a family name in it is a plain
+# folder holding no plain subfolder; every other entry is a window file or a link (deleted later).
 function Assert-PoeRoomDrillFolder([string]$Path) {
-    $evidence=Get-PoeEntryEvidence $Path $true
-    if ($evidence.Exists -and -not $evidence.Plain) { throw "Refused $Path`: it is a link or a file. Remove it, then run this script again." }
+    if (-not (Test-PoeEntryPresent $Path)) { return }
+    $own = [IO.File]::GetAttributes($Path)
+    if (($own -band [IO.FileAttributes]::ReparsePoint) -or -not ($own -band [IO.FileAttributes]::Directory)) { throw "Refused $Path`: it is a link or a file. Remove it, then run this script again." }
+    foreach ($family in @('claude','codex')) {
+        $folder = Join-Path $Path $family
+        if (-not (Test-PoeEntryPresent $folder)) { continue }
+        $attributes = [IO.File]::GetAttributes($folder)
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or -not ($attributes -band [IO.FileAttributes]::Directory)) {
+            throw "Refused $folder`: it is a link or a file, not a capture folder. Remove it, then run this script again."
+        }
+        foreach ($name in @(Get-PoeDrillEntryNames $folder)) {
+            $entry = Join-Path $folder $name
+            $inner = $null
+            try { $inner = [IO.File]::GetAttributes($entry) } catch { continue }
+            if (($inner -band [IO.FileAttributes]::Directory) -and -not ($inner -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Refused $folder`: it holds the subfolder $(ConvertTo-PoeEntryLabel $name), which a seat cannot create. Inspect and remove it, then run this script again."
+            }
+        }
+    }
+}
+
+# Creates a capture folder with its final rules in one call, or applies them again, then checks the result.
+function Set-PoeRoomDrillFamilyFolder([string]$Path,[string]$SeatSid) {
+    $acl = New-PoeRoomDrillFamilySecurity $SeatSid
+    if (-not (Test-PoeEntryPresent $Path)) {
+        if ([IO.Directory].GetMethod('CreateDirectory',[type[]]@([string],[Security.AccessControl.DirectorySecurity]))) {
+            [void][IO.Directory]::CreateDirectory($Path,$acl)
+        } else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl) }
+    } else { Set-Acl -LiteralPath $Path -AclObject $acl }
+    if (-not (Test-PoeRoomDrillFamilyEvidence (Get-PoeFolderEvidence $Path) $SeatSid)) { throw "$Path does not have the expected access rules." }
 }
 
 # Enrolment: creates rooms-drill with its final rules in one call, or re-applies them so they name the
-# seats enrolled now; then deletes every window file (re-enrolling ends a window) and stops on anything else.
-function Set-PoeRoomDrillFolder([string]$Path,[string[]]$SeatSids) {
+# seats enrolled now; then, per family, creates or re-applies the capture folder of an enrolled seat and
+# empties it, removes the capture folder of a seat no longer enrolled, and deletes every window file
+# (re-enrolling ends a window). Seats maps a family to its seat SID.
+function Set-PoeRoomDrillFolder([string]$Path,[hashtable]$Seats) {
     Assert-PoeRoomDrillFolder $Path
-    $acl=New-PoeRoomDrillSecurity $SeatSids
+    $sids = @($Seats.Values | Where-Object { $_ })
+    $acl=New-PoeRoomDrillSecurity $sids
     if (-not [IO.Directory]::Exists($Path)) {
         if ([IO.Directory].GetMethod('CreateDirectory',[type[]]@([string],[Security.AccessControl.DirectorySecurity]))) {
             [void][IO.Directory]::CreateDirectory($Path,$acl)
         } else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl) }
     } else { Set-Acl -LiteralPath $Path -AclObject $acl }
     if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $Path))) { throw "$Path does not have the expected access rules." }
+    foreach ($family in @('claude','codex')) {
+        $folder = Join-Path $Path $family
+        if ($Seats.ContainsKey($family) -and $Seats[$family]) {
+            Set-PoeRoomDrillFamilyFolder $folder $Seats[$family]
+            Clear-PoeRoomDrillFamilyFolder $folder
+        } elseif (Test-PoeEntryPresent $folder) {
+            Clear-PoeRoomDrillFamilyFolder $folder
+            [IO.Directory]::Delete($folder)
+        }
+    }
     Clear-PoeRoomDrillFolder $Path
 }
 
-# Deletes every *.json entry (links removed, never followed) and stops, naming it, on anything else.
+# Deletes every window file (*.json, links removed, never followed) and stops, naming it, on anything else
+# but the two capture folders.
 function Clear-PoeRoomDrillFolder([string]$Path) {
     foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
         if ([IO.Path]::GetFileName($entry) -like '*.json') { Remove-PoeSeatEntry $entry }
     }
-    $left=@(Get-PoeSeatEntryNames $Path)
+    $left=@(Get-PoeSeatEntryNames $Path | Where-Object { $_ -cnotin @('claude','codex') })
     if ($left.Count) { throw "Unexpected content in $Path ($($left -join ', ')). Inspect and remove it, then run this script again." }
+}
+
+# -Remove and uninstall, check phase: rooms-drill must not be a link, and may hold only window files, links
+# and the two capture folders, which hold no plain subfolder.
+function Assert-PoeRoomDrillRemovable([string]$Path) {
+    if (-not (Test-PoeEntryPresent $Path)) { return }
+    Assert-PoeRoomDrillFolder $Path
+    foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
+        $name = [IO.Path]::GetFileName($entry)
+        if ($name -cin @('claude','codex')) { continue }
+        $attributes=[IO.File]::GetAttributes($entry)
+        if (($attributes -band [IO.FileAttributes]::Directory) -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Refused $Path`: it contains the subfolder $name." }
+    }
+}
+
+# -Remove and uninstall: everything under rooms-drill goes. rooms-drill is closed to Administrators and
+# SYSTEM, each capture folder is emptied (links removed, never followed) and removed, every other entry is
+# removed, then rooms-drill.
+function Remove-PoeRoomDrillFolder([string]$Path) {
+    if (-not (Test-PoeEntryPresent $Path)) { return }
+    Assert-PoeRoomDrillRemovable $Path
+    Close-PoeRoomSeatDirectory $Path
+    foreach ($family in @('claude','codex')) {
+        $folder = Join-Path $Path $family
+        if (Test-PoeEntryPresent $folder) { Clear-PoeRoomDrillFamilyFolder $folder; [IO.Directory]::Delete($folder) }
+    }
+    foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) { Remove-PoeSeatEntry $entry }
+    $left=@(Get-PoeSeatEntryNames $Path)
+    if ($left.Count) { throw "Unexpected content left in $Path ($($left -join ', ')); it was not removed." }
+    [IO.Directory]::Delete($Path)
 }
 
 # The window file's bytes: UTF-8 through an encoding object that writes no byte-order mark (the worker does
@@ -374,10 +606,15 @@ function Open-PoeDrillWindow([string]$Root,[ValidateSet('claude','codex')][strin
         $stream=New-Object IO.FileStream $path,([IO.FileMode]::CreateNew),$rights,([IO.FileShare]::None),4096,([IO.FileOptions]::None),$rules
     }
     try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
-    if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $folder)) -or -not (Test-PoeProgramDataGuard (Get-PoeEntryEvidence $path $false))) {
-        throw "The drill window $path or its folder does not pass the worker's rule."
-    }
+    Assert-PoeDrillWindowResult $folder $path
     return $path
+}
+
+# After the window file is written: the folder and the file must pass the worker's rule, or the window is refused.
+function Assert-PoeDrillWindowResult([string]$Folder,[string]$Path) {
+    if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $Folder)) -or -not (Test-PoeProgramDataGuard (Get-PoeEntryEvidence $Path $false))) {
+        throw "The drill window $Path or its folder does not pass the worker's rule."
+    }
 }
 
 # Closes a window: deletes the file (a link is removed, never followed) and confirms it is gone.

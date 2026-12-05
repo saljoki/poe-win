@@ -15,9 +15,12 @@ try {
     foreach ($name in $tasks) { Assert-PoeTask $name $taskTag -AllowRunningLive:($name -ceq 'PoeWin-Live') }
     # Rooms seat folders: refused before anything changes if one is a link or holds a subfolder.
     . (Join-Path $PSScriptRoot RoomSeats.ps1)
-    # The seat folders and the drill window folder (decision 25): every entry goes, links never followed.
+    # The seat folders, and rooms-drill with its windows and capture folders (decision 25): every entry
+    # goes, links never followed.
     $seatFolders = Get-PoeRoomSeatFolders (Split-Path $state)
+    $drillFolder = Get-PoeRoomDrillFolder (Split-Path $state)
     foreach ($folder in $seatFolders) { Assert-PoeRoomSeatDirectoryRemovable $folder }
+    Assert-PoeRoomDrillRemovable $drillFolder
     Stop-PoeOwnedLive $taskTag
     foreach ($name in $tasks) {
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
@@ -27,6 +30,7 @@ try {
     # Rooms seats: their tasks went with the list above. Each folder is closed, then every file in it
     # (links removed, never followed) and the folder go; a file the host planted does not stop uninstall.
     foreach ($folder in $seatFolders) { Remove-PoeRoomSeatDirectory $folder -Everything }
+    Remove-PoeRoomDrillFolder $drillFolder
     . (Join-Path $PSScriptRoot WorkerPackage.ps1)
     $root=Split-Path $state
     $packageSid=$null
