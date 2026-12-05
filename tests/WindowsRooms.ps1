@@ -260,7 +260,7 @@ function Get-Captures($Account) {
     if (-not (Test-Path -LiteralPath $folder)) { return @() }
     return @(Get-ChildItem -LiteralPath $folder -Force | Sort-Object Name)
 }
-function Clear-Captures($Account) { $folder = Get-DrillFolder $Account; foreach ($name in @(Get-PoeDrillEntryNames $folder)) { Remove-PoeDrillEntry $folder $name } }
+function Clear-Captures($Account) { $folder = Get-DrillFolder $Account; foreach ($name in @(Get-PoeDrillEntryNames $folder)) { [void](Remove-PoeDrillEntry $folder $name) } }
 # Decision 25 as amended: windows live in rooms-drill and are opened and closed only through the helpers
 # in install/RoomSeats.ps1. A window here opens 50 minutes before its expiry (expired windows included).
 function Open-DrillWindow([string]$Family,$Account,[DateTime]$Expiry) {
@@ -347,12 +347,15 @@ public static class PoeImpostor {
 '@
 
 # Run as a seat inside its capture folder: try to create a folder and a junction and to delete a file it does
-# not own, and with POE_PLANT=1 create files no script should stumble on: names Win32 rewrites or reserves, a
-# bidirectional character, a read-only file and files whose rules leave Administrators out.
+# not own; with POE_WORKER_FILE, try to append to, overwrite, rename, delete and re-rule a capture its worker
+# wrote; and with POE_PLANT=1 create files no script should stumble on: names Win32 rewrites or reserves, a
+# bidirectional character, a read-only file and files created with rules of the seat's choosing that leave
+# Administrators out (one of them read-only too).
 $seatPlant = @'
 $ErrorActionPreference = 'Continue'
 $f = $env:POE_CAPTURE_FOLDER
 $notes = @()
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 try { [void][IO.Directory]::CreateDirectory((Join-Path $f 'sub')); $notes += 'folder-created' } catch { $notes += 'folder-denied' }
 $null = & cmd.exe /c mklink /J "$f\junction" "$env:TEMP" 2>&1
 if (Test-Path -LiteralPath "$f\junction") { $notes += 'junction-created' } else { $notes += 'junction-denied' }
@@ -360,25 +363,41 @@ if ($env:POE_ADMIN_FILE) {
     try { [IO.File]::Delete((Join-Path $f $env:POE_ADMIN_FILE)) } catch { }
     if (Test-Path -LiteralPath (Join-Path $f $env:POE_ADMIN_FILE)) { $notes += 'delete-denied' } else { $notes += 'deleted' }
 }
+if ($env:POE_WORKER_FILE) {
+    $w = Join-Path $f $env:POE_WORKER_FILE
+    try { [IO.File]::AppendAllText($w,'x'); $notes += 'appended' } catch { $notes += 'append-denied' }
+    try { [IO.File]::WriteAllText($w,'{}'); $notes += 'overwritten' } catch { $notes += 'overwrite-denied' }
+    try { [IO.File]::Move($w,"$w.moved"); $notes += 'renamed' } catch { $notes += 'rename-denied' }
+    try { [IO.File]::Delete($w) } catch { }
+    if (Test-Path -LiteralPath $w) { $notes += 'delete-denied' } else { $notes += 'deleted' }
+    $null = & icacls.exe $w /grant "*$($sid):(F)" 2>&1
+    if ($LASTEXITCODE) { $notes += 'rules-denied' } else { $notes += 'rules-changed' }
+}
 if ($env:POE_PLANT -eq '1') {
     Add-Type -TypeDefinition @"
 using System; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
 public static class PoeSeatPlant {
-    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sec, uint d, uint f, IntPtr t);
-    public static void Make(string path, uint attributes) {
-        using (SafeFileHandle h = CreateFileW(path, 0x40000000, 0, IntPtr.Zero, 1, attributes, IntPtr.Zero)) { if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), path); }
+    [StructLayout(LayoutKind.Sequential)] struct Attributes { public int Length; public IntPtr Descriptor; public int Inherit; }
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, ref Attributes sec, uint d, uint f, IntPtr t);
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, IntPtr size);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    // Creates a new file; with an SDDL, the file takes those rules in the creating call instead of inheriting.
+    public static void Make(string path, uint attributes, string sddl) {
+        Attributes sec = new Attributes(); sec.Length = Marshal.SizeOf(typeof(Attributes));
+        if (sddl != null && !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sec.Descriptor, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), sddl);
+        try { using (SafeFileHandle h = CreateFileW(path, 0x40000000, 0, ref sec, 1, attributes, IntPtr.Zero)) { if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), path); } }
+        finally { if (sec.Descriptor != IntPtr.Zero) LocalFree(sec.Descriptor); }
     }
 }
 "@
     $long = '\\?\' + $f
-    [PoeSeatPlant]::Make("$long\odd name. ", 0x80)
-    [PoeSeatPlant]::Make("$long\CON", 0x80)
-    [PoeSeatPlant]::Make(("$long\rtl" + [char]0x202E + 'txt.json'), 0x80)
-    [PoeSeatPlant]::Make("$long\readonly.txt", 0x1)
-    [PoeSeatPlant]::Make(("$long\capture-20261204T100000000Z-" + ('a' * 32) + '.json'), 0x1)
-    [PoeSeatPlant]::Make("$long\denied.txt", 0x80)
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    foreach ($name in @('denied.txt',('capture-20261204T100000000Z-' + ('a' * 32) + '.json'))) { & icacls.exe (Join-Path $f $name) /inheritance:r /grant:r "*$($sid):(F)" | Out-Null }
+    $own = "D:P(A;;FA;;;$sid)"
+    [PoeSeatPlant]::Make("$long\odd name. ", 0x80, $null)
+    [PoeSeatPlant]::Make("$long\CON", 0x80, $null)
+    [PoeSeatPlant]::Make(("$long\rtl" + [char]0x202E + 'txt.json'), 0x80, $null)
+    [PoeSeatPlant]::Make("$long\readonly.txt", 0x1, $null)
+    [PoeSeatPlant]::Make(("$long\capture-20261204T100000000Z-" + ('a' * 32) + '.json'), 0x1, $own)
+    [PoeSeatPlant]::Make("$long\denied.txt", 0x80, $own)
     $notes += 'planted'
 }
 Write-Output ($notes -join ',')
@@ -591,10 +610,29 @@ try {
     }
     Write-Host "Capture folder owner: $folderRules"
     Pass "inside a window the administrator opened, each successful Claude turn left one capture with the expected fields ($($captures.Count) captures)"
+    # Item 3 of the second audit: a capture the worker wrote takes the folder's OWNER RIGHTS entry, so another
+    # process running as the seat can read its rules and nothing more.
+    $claudeCaptures = Get-DrillFolder $claudeAccount
+    $folderSddl = (Get-Acl -LiteralPath $claudeCaptures).Sddl
+    $target = $captures[0]
+    $targetAcl = Get-Acl -LiteralPath $target.FullName
+    $before = (Get-FileHash -Algorithm SHA256 -LiteralPath $target.FullName).Hash
+    Write-Host "Capture folder rules: $folderSddl"
+    Write-Host "Worker-written capture $($target.Name): owner $($targetAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value), rules $($targetAcl.Sddl)"
+    # Reported at the end, so the run also shows the later steps: enrolment would then re-create the folder each time.
+    if (-not (Test-PoeRoomDrillFamilyExact (Get-PoeFolderEvidence $claudeCaptures) $claudeAccount.Sid)) { $script:deferred += "the capture folder does not read back as exactly the rules enrolment gives it: $folderSddl" }
+    if ($targetAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $claudeAccount.Sid -or $targetAcl.Sddl -notmatch '\(A;ID;(?:RC|0x20000);;;(?:OW|S-1-3-4)\)') { Fail "the worker-written capture is not owned by the seat with the inherited OWNER RIGHTS entry: $($targetAcl.Sddl)" }
+    $tamper = Invoke-AsUser $claudeAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_PLANT') @{POE_SEAT_PLANT=$seatPlant;POE_CAPTURE_FOLDER=$claudeCaptures;POE_WORKER_FILE=$target.Name} -Seconds 180
+    if (-not (Wait-AccountIdle $claudeAccount 30)) { Fail 'the Claude seat did not become idle after its attempts on a capture' }
+    $after = if (Test-Path -LiteralPath $target.FullName) { (Get-FileHash -Algorithm SHA256 -LiteralPath $target.FullName).Hash } else { 'gone' }
+    $afterSddl = if (Test-Path -LiteralPath $target.FullName) { (Get-Acl -LiteralPath $target.FullName).Sddl } else { 'gone' }
+    Write-Host "As the Claude seat on the capture its worker wrote: $($tamper.Out.Trim()) $($tamper.Err.Trim()); rules after: $afterSddl"
+    if ($tamper.Out.Trim() -cne 'folder-denied,junction-denied,append-denied,overwrite-denied,rename-denied,delete-denied,rules-denied' -or $after -cne $before -or $afterSddl -cne $targetAcl.Sddl -or
+        @(Get-PoeDrillEntryNames $claudeCaptures).Count -ne $captures.Count) { Fail "the seat changed a capture its worker wrote: $($tamper.Out) $($tamper.Err)" }
+    Pass 'item 3: another process running as the seat cannot append to, overwrite, rename, delete or re-rule a capture its worker wrote; the capture and its rules are unchanged'
     Clear-Captures $claudeAccount
     # Decision 25 as amended after the audit of Part B: a process running as the seat cannot create a folder or a
     # junction in its capture folder, nor delete a file it does not own; files it plants do not stop enrolment.
-    $claudeCaptures = Get-DrillFolder $claudeAccount
     [IO.File]::WriteAllText((Join-Path $claudeCaptures 'admin-owned.txt'),'administrator')
     $attempt = Invoke-AsUser $claudeAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_PLANT') @{POE_SEAT_PLANT=$seatPlant;POE_CAPTURE_FOLDER=$claudeCaptures;POE_ADMIN_FILE='admin-owned.txt';POE_PLANT='1'} -Seconds 180
     if (-not (Wait-AccountIdle $claudeAccount 30)) { Fail 'the Claude seat did not become idle after its attempts' }
@@ -602,12 +640,25 @@ try {
     Write-Host "As the Claude seat in its capture folder: $($attempt.Out.Trim()) $($attempt.Err.Trim()); entries now: $(($planted | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', ')"
     if ($attempt.Out.Trim() -cne 'folder-denied,junction-denied,delete-denied,planted' -or $planted.Count -ne 7) { Fail "the seat's attempts in its capture folder: $($attempt.Out) $($attempt.Err)" }
     Pass 'decision 25: a process running as the seat cannot create a folder or a junction in its capture folder, or delete a file it does not own'
+    # Item 2 of the second audit: what each planted entry is, as the administrator sees it, before enrolment deletes it.
+    foreach ($name in $planted) {
+        $rules = try { (Get-Acl -LiteralPath ('\\?\' + (Join-Path $claudeCaptures $name))).Sddl } catch { 'unreadable: ' + $_.Exception.GetBaseException().Message }
+        Write-Host "  planted $(ConvertTo-PoeEntryLabel $name): attributes $(Get-PoeDrillEntryAttributes $claudeCaptures $name); rules $rules"
+    }
     $cleared = Invoke-Enrolment 'enrol' (Join-Path $work 'planted-captures.json')
+    Write-Host "Enrolment on the planted files: $(@($cleared.Output -split "`r?`n" | Where-Object { $_ -like 'Deleted * with backup intent*' }) -join ' | ')"
     if ($cleared.Code -or @(Get-PoeDrillEntryNames $claudeCaptures).Count) {
         # Reported at the end, so the run also shows the later steps; enrolment runs again below.
         Write-Host "Enrolment with files the seat planted: $($cleared.Output)"
         $script:deferred += 'enrolment with files the seat planted in its capture folder failed'
-        foreach ($name in @(Get-PoeDrillEntryNames $claudeCaptures)) { try { Remove-PoeDrillEntry $claudeCaptures $name } catch { Write-Host "Could not delete $(ConvertTo-PoeEntryLabel $name): $($_.Exception.Message)" } }
+        foreach ($name in @(Get-PoeDrillEntryNames $claudeCaptures)) { try { [void](Remove-PoeDrillEntry $claudeCaptures $name) } catch { Write-Host "Could not delete $(ConvertTo-PoeEntryLabel $name): $($_.Exception.Message)" } }
+        # What the administrator could not delete, the seat that created it with its own rules can, so the later steps still run.
+        $left = @(Get-PoeDrillEntryNames $claudeCaptures)
+        if ($left.Count) {
+            $byOwner = Invoke-AsUser $claudeAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_DELETE') @{POE_CAPTURE_FOLDER=$claudeCaptures;POE_NAMES=($left -join '|')
+                POE_SEAT_DELETE='foreach ($n in ($env:POE_NAMES -split ''[|]'')) { $p = ''\\?\'' + (Join-Path $env:POE_CAPTURE_FOLDER $n); try { [IO.File]::SetAttributes($p,''Normal''); [IO.File]::Delete($p) } catch { Write-Output ($n + '': '' + $_.Exception.Message) } }'}
+            Write-Host "Deleted by the seat that created them: $(($left | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', '); $($byOwner.Out.Trim()) $($byOwner.Err.Trim())"
+        }
         $again = Invoke-Enrolment 'enrol' (Join-Path $work 'planted-captures-again.json')
         if ($again.Code) { Fail "enrolment after the planted files: $($again.Output)" }
     } else { Pass 'decision 25: files of odd names the seat planted (a trailing dot and space, CON, a bidirectional character, read-only, rules without Administrators) do not stop enrolment, which deletes them' }
