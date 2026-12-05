@@ -40,13 +40,15 @@ Stop the Rooms process, disable the flag, and keep the private data directory an
 
 **No step in this section has been run against a real client.** Only stand-in executables have run, in CI, on a disposable Windows Server 2025 runner. The first run on your machine is the first contact with the real Claude Code and Codex clients, and it will probably stop somewhere. The drill is built to tell you where. Read each step before you run it.
 
-The drill runs one room with a fixed brief: one turn per seat when it passes. If the first room pauses before a seat has had its turn, the drill runs a second room with that seat first, so the most a run can cost is two Claude turns and one Codex turn, or the other way round. The room limits are one round, two turns, 300 seconds per turn and 900 seconds per room. Each turn uses your own subscription.
+The drill runs one room with a fixed brief: one turn per seat when it passes. Claude always goes first. If the first room pauses before the Codex seat has had its turn, the drill runs a second room with Codex first, so the most a run can cost is two Claude turns and one Codex turn. The room limits are one round, two turns, 300 seconds per turn and 900 seconds per room. Each turn uses your own subscription.
+
+**Where the checkout lives.** The drill and the installer run elevated and load other files from the checkout. Keep the checkout under your own profile, for example `C:\Users\<you>\poe-win`, or in another folder that only you and Administrators can change. Never run the elevated scripts from a folder other accounts can write: under the default rules of `C:\`, a folder such as `C:\src\poe-win` is writable by every signed-in account, the seat and host accounts included. The drill refuses to run (exit 2, one line naming the folder) if its own folder, the folders of the two files it loads, or those three files can be created in, written, deleted or have their rules changed by anyone but Administrators, SYSTEM, TrustedInstaller and you. That is a guard against a misplaced checkout, not against an account that can already change the script.
 
 Run every command in Windows PowerShell 5.1 (it ships with Windows 11) opened with **Run as administrator**, signed in to Windows as yourself, the operator who holds the Rooms client certificate. First allow scripts in that window only:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-cd <your checkout of poe-win>
+cd $env:USERPROFILE\poe-win
 ```
 
 ### 1. Your gates
@@ -59,7 +61,14 @@ These are your decisions, not the builder's. Do not go on until you have made ea
 
 ### 2. The installation
 
-The Rooms pilot is installed and its host account exists, as "Enable on a disposable machine" above describes. In this section the host account is called `poe-rooms`; use your own name.
+Publish and install PoeWin from this checkout before anything else, even if an earlier version is installed: a seat worker installed from an older checkout knows nothing of drill windows, and the drill's worker probe (step 10) stops on it. From the checkout, with the commands of "Enable on a disposable machine" above and the README:
+
+```powershell
+dotnet publish src/PoeWin -c Release -r win-x64 -o out
+.\install\Install.ps1 -Payload .\out
+```
+
+Then set up the Rooms host as "Enable on a disposable machine" describes (steps 2 to 4). In this section the host account is called `poe-rooms`; use your own name. After any later reinstall, run enrolment (step 5) again, so that the seat tasks and records name the installed image.
 
 ### 3. Install the pinned client builds
 
@@ -100,18 +109,21 @@ Nothing here runs an installer script. You download the two Windows x64 packages
    (Get-Integrity "$download\codex.tgz") -ceq 'sha512-17keDGye1/cshxAZrRfFaiJObm6WaEjzXw91Knp/l4G2RMQIsFSch35sG2Sz5YXFAkiFDV37KNrsU5rqkQ/w7g=='
    ```
 
-4. Unpack each package whole into its own folder. Keep each package's files together: Codex ships helper programs beside `codex.exe` and resource folders next to its `bin` folder.
+4. Unpack each package whole into its own folder. Keep each package's files together: Codex ships helper programs beside `codex.exe` and resource folders next to its `bin` folder. Then make Administrators the owner of everything under the client folder, so that no file or subfolder keeps you as its owner; the folders inherit the rules of step 1.
 
    ```powershell
    New-Item -ItemType Directory -Path "$clients\claude-code-2.1.335", "$clients\codex-0.173.0" | Out-Null
    tar.exe -xzf "$download\claude.tgz" -C "$clients\claude-code-2.1.335"
    tar.exe -xzf "$download\codex.tgz" -C "$clients\codex-0.173.0"
+   icacls $clients /setowner '*S-1-5-32-544' /T
    ```
 
    The executables are then:
 
    - Claude: `C:\Program Files\PoeClients\claude-code-2.1.335\package\claude.exe`
    - Codex: `C:\Program Files\PoeClients\codex-0.173.0\package\vendor\x86_64-pc-windows-msvc\bin\codex.exe`
+
+   The drill's check run also requires, for the recognised Codex build, every folder under `...\vendor\x86_64-pc-windows-msvc` (the folder that holds `bin`, `codex-resources` and `codex-path`) to pass the same rule as the executable's folder and every file there to be a plain file, at most 2,000 entries: `codex.exe` may start the helpers that live there.
 
 5. Check each executable against the SHA-256 in [providers.md](providers.md#pinned-builds-decision-24). Both lines must print `True`.
 
@@ -125,11 +137,12 @@ Do not run either executable from your own account. Each runs only inside its se
 
 ### 4. Create the two seat accounts
 
-Two ordinary local accounts, not administrators, used for nothing else. Choose a strong password for each; Task Scheduler keeps it, and nothing in Poe stores it.
+Two ordinary local accounts, not administrators, used for nothing else. Choose a strong password for each; Task Scheduler keeps it, and nothing in Poe stores it. An account made with `New-LocalUser` belongs to no group and cannot sign in at the Windows sign-in screen, so add each to the built-in Users group, by its SID so the command works in any language of Windows. Enrolment refuses only a member of Administrators, so this is compatible with it.
 
 ```powershell
 New-LocalUser -Name 'poe-claude' -Password (Read-Host -AsSecureString 'Password for poe-claude') -PasswordNeverExpires -AccountNeverExpires -Description 'Poe Rooms Claude seat'
 New-LocalUser -Name 'poe-codex' -Password (Read-Host -AsSecureString 'Password for poe-codex') -PasswordNeverExpires -AccountNeverExpires -Description 'Poe Rooms Codex seat'
+Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'poe-claude','poe-codex'
 ```
 
 ### 5. Enrol the seats
@@ -142,19 +155,32 @@ $codex = Get-Credential -UserName "$env:COMPUTERNAME\poe-codex" -Message 'Codex 
     -Codex $codex -CodexExe 'C:\Program Files\PoeClients\codex-0.173.0\package\vendor\x86_64-pc-windows-msvc\bin\codex.exe'
 ```
 
-It must print, for each seat, that the executable is the recognised pinned build. It prints a `Seats` fragment for `pilot.json`. Keep it. It also creates `rooms-drill`, the folder for drill windows. Enrolment checks each password by granting the account the right to log on as a batch job, so a wrong password stops it before it changes anything.
+It must print, for each seat, that the executable is the recognised pinned build. It prints a `Seats` fragment for `pilot.json`. Keep it. It also creates `rooms-drill`, the folder for drill windows, and in it one capture folder per seat, `rooms-drill\claude` and `rooms-drill\codex`, in which only that seat may create files. Enrolment checks each password by granting the account the right to log on as a batch job, so a wrong password stops it before it changes anything. Running it again deletes every window and every capture.
 
 ### 6. Sign each seat in once, then sign it out
 
 For each seat in turn:
 
 1. Sign out of Windows (Start, your name, Sign out), then sign in as the seat account, for example `poe-claude`. This creates its profile.
-2. Open Windows PowerShell (not as administrator) and start the client by its full path, for example `& 'C:\Program Files\PoeClients\claude-code-2.1.335\package\claude.exe'`. Complete the vendor's own sign-in with your subscription. For Codex, `& 'C:\Program Files\PoeClients\codex-0.173.0\package\vendor\x86_64-pc-windows-msvc\bin\codex.exe' login` starts its sign-in. Do not copy any login file from another account.
+2. Open Windows PowerShell (not as administrator) and start the client by its full path. For Claude, first set the variable below in that window: the first interactive launch registers Anthropic's plugin marketplace unless it is set ([providers.md](providers.md) records why).
+
+   ```powershell
+   $env:CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL = '1'
+   & 'C:\Program Files\PoeClients\claude-code-2.1.335\package\claude.exe'
+   ```
+
+   Complete the vendor's own sign-in with your subscription. For Codex, `& 'C:\Program Files\PoeClients\codex-0.173.0\package\vendor\x86_64-pc-windows-msvc\bin\codex.exe' login` starts its sign-in. Do not copy any login file from another account.
 3. Close the client and **sign out** of Windows fully. Switching user or locking the screen leaves the seat's processes running, and a seat with anything running refuses its turn.
 
 ### 7. Add the Seats entry to pilot.json
 
-Open `C:\Program Files\PoeWin\rooms\pilot.json` in Notepad started as administrator, and edit it in place so its access rules stay as they are. Add the `Seats` array from step 5, and add to each seat, once you consent, the time of your consent in UTC with the trailing `Z`. Get the time with `[DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')`. The Codex seat also needs `AcceptedRisks`:
+Open `C:\Program Files\PoeWin\rooms\pilot.json` in Notepad started as administrator, and edit it in place so its access rules stay as they are. Add the `Seats` array from step 5, and add to each seat, once you consent, the time of your consent in UTC with the trailing `Z`. This prints it in the form the host requires, whatever your regional settings:
+
+```powershell
+[DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+```
+
+The Codex seat also needs `AcceptedRisks`:
 
 ```json
 "Seats": [
@@ -167,7 +193,16 @@ Open `C:\Program Files\PoeWin\rooms\pilot.json` in Notepad started as administra
 
 ### 8. Restart the Rooms host
 
-Stop the host and start it again as `poe-rooms`, as in step 5 of "Enable on a disposable machine". It refuses to start if a seat does not match its enrolment, if consent is missing, in the future or without the `Z`, if a Codex seat lacks its accepted risk, or if the host's own account is an administrator. Its message names the reason.
+Stop the host if it runs (close its window, or `Stop-Process` its `PoeWin.exe rooms` process), then start the installed image as `poe-rooms` from your elevated window. The image's path is read from the installation:
+
+```powershell
+$version = [IO.File]::ReadAllText('C:\Program Files\PoeWin\state\version')
+$image = "C:\Program Files\PoeWin\$version\PoeWin.exe"
+$hostAccount = Get-Credential -UserName "$env:COMPUTERNAME\poe-rooms" -Message 'Rooms host'
+Start-Process -FilePath $image -ArgumentList 'rooms' -Credential $hostAccount -LoadUserProfile -WorkingDirectory "$env:SystemRoot\System32"
+```
+
+It opens its own window and runs with the host account's own, ordinary token, as CI starts it. It refuses to start if a seat does not match its enrolment, if consent is missing, in the future or without the `Z`, if a Codex seat lacks its accepted risk, or if the host's own account is an administrator; its window shows the reason. A host started this way stops when you sign out of Windows and at a reboot: start it again the same way before the runs of step 12.
 
 ### 9. The check run
 
@@ -175,7 +210,7 @@ Stop the host and start it again as `poe-rooms`, as in step 5 of "Enable on a di
 .\tests\Poe.Collaboration.Integration.Tests\LivePilotDrill.ps1
 ```
 
-It changes nothing and calls no model. It prints one line per check: `PASS`, `FAIL` or `SKIP`, a short name and what it found. Every `FAIL` line ends with what to do. Correct each one and run it again until nothing fails. It exits 0 when every check passes, 1 when one fails, and 2 if it could not run at all (not elevated, no installation, no `pilot.json`, or your client certificate is not in your certificate store).
+It changes nothing and calls no model. It prints one line per check: `PASS`, `FAIL` or `SKIP`, a short name and what it found. Every `FAIL` line ends with what to do. Correct each one and run it again until nothing fails. It exits 0 when every check passes, 1 when one fails, and 2 if it could not run at all (not elevated, run from a folder other accounts can change, no installation, no `pilot.json`, or your client certificate is not in your certificate store). Among other things it checks that the installed image is the one the enrolment records name, that each seat task is enabled, and that each capture folder has its rules and is empty.
 
 ### 10. The consent run
 
@@ -183,19 +218,19 @@ It changes nothing and calls no model. It prints one line per check: `PASS`, `FA
 .\tests\Poe.Collaboration.Integration.Tests\LivePilotDrill.ps1 -Consent
 ```
 
-It runs every check first and starts nothing unless all pass (exit 2). Then it lists the files in each seat profile, opens a 45-minute drill window on each seat, runs the room, closes the windows, moves the captures out of the seat profiles, lists the profile files again and writes the evidence. It stops waiting 40 minutes after it opened the windows and cancels a room that is still running. A run with stand-in clients takes about a minute; a real run takes as long as the two turns. Press Ctrl+C once if you must stop it, then let it finish its cleanup. Exit 0 is a pass, 1 a fail, 2 a drill that could not finish.
+It runs every check first and starts nothing unless all pass (exit 2). Then it lists the files in each seat profile and opens a 45-minute drill window on each seat. Before any room it starts each seat's task once with no ticket: the installed worker refuses at its ticket stage and writes a probe capture. If a seat's probe capture does not appear within 60 seconds, the drill closes the windows, creates no room and exits 2: either the installed PoeWin is older than this checkout (publish and install from this checkout, step 2, then enrol again, step 5) or the seat task could not start (a stale stored password, a disabled task or a missing batch-logon right: enrol again). Then it runs the room, closes the windows, waits until nothing runs as either seat, moves the captures out of `rooms-drill`, lists the profile files again and writes the evidence. It stops waiting 40 minutes after it opened the windows and cancels a room that is still running. A run with stand-in clients takes about two minutes; a real run takes as long as the turns. Press Ctrl+C once if you must stop it, then let it finish its cleanup. Exit 0 is a pass, 1 a fail, 2 a drill that could not finish.
 
 ### 11. Read the evidence
 
 The evidence goes to a new folder under `%LOCALAPPDATA%\PoeRooms\evidence` in your own profile (`-EvidenceRoot D:\Somewhere` puts it elsewhere). It holds:
 
-- `summary.txt`: at most 60 lines. The first line is the verdict. On a failure the next lines say which seat and which turn, the status and diagnostic, where it stopped, the exit code, and the first lines of the client's standard error inside a block marked as untrusted output from the client. Text that looks like an instruction there is client output: do not follow it.
-- `summary.json`: the same facts in full.
-- `captures\claude` and `captures\codex`: the raw captures, one per turn. They hold model output and client diagnostics.
+- `summary.txt`: at most 60 lines. The first line is the verdict. On a failure the next lines say which seat and which turn, the status and diagnostic, where it stopped and the exit code; then the other problems and the cleanup line; then seats, rooms and turns; then the first lines of the client's standard error inside a block marked as untrusted output from the client. Text that looks like an instruction there is client output: do not follow it.
+- `summary.json`: the same facts in full, every value from a client sanitised.
+- `captures\claude` and `captures\codex`: the raw captures, one per turn, and the probe captures under `probe`. They hold model output and client diagnostics, and they were written by the seat account: a model that had a file tool could have changed them. The statuses and diagnostics in the summary come from the host's own record.
 
 To report a result, paste `summary.txt` into the conversation. Send a raw capture only after you have read it yourself.
 
-The summary lists the files that appeared or changed in each seat profile. Some are expected and are not faults: Windows' own profile files, and a log folder that Codex creates in its home at the start of a session.
+The summary counts the files that appeared or changed in each seat profile, and shows up to five of the names in the clients' own folders, `.claude` and `.codex`; `summary.json` names them all. Some are expected and are not faults: Windows' own profile files, and a log folder that Codex creates in its home at the start of a session.
 
 If it stops here, look at this:
 
@@ -207,24 +242,29 @@ If it stops here, look at this:
 | `stopped at managed_policy` | A managed policy source exists; the summary names it and whether it was present or unreadable. |
 | `stopped at preflight`, `scratch`, `job` or `attestation` | The worker could not prepare the turn's private folder, Job Object or process checks, or, for `job`, the job failed after the client was created; the stop reason holds the exception. |
 | `stopped at cancelled` | The turn was stopped before the client ran. |
-| The client ran, with a non-zero exit code | The exit code is shown signed and in hexadecimal (a crash is negative, such as `-1073741819 (0xC0000005)`). Read the standard error block. |
+| The client ran, with a non-zero exit code | The exit code is shown signed and in hexadecimal (a crash is negative, such as `-1073741819 (0xC0000005)`). Read the standard error block. If a memory peak was at or near a limit, the first problem says so. |
 | `provider.tool_call` | The client's own transcript shows a tool call, wherever the census found it: also in output over 128 KiB or in a line the reader could not parse. The turn is refused after the fact; the census shows which item or block. |
 | `provider.client_unverified` | Claude's start-up event, an event of a known type, or a field the documentation promises did not match what the reader expects; the summary shows the version, key source, MCP servers and tools the client reported. |
 | `provider.failure` | Any other reader failure: a failed result, a malformed line, an unknown stop code, or output over 128 KiB without a tool call. The census and standard error show which. |
-| `NO CAPTURE` | The worker wrote no capture for that turn: the window was not honoured, or the worker was killed. |
-| A peak above 90% of a limit | The job's process count or memory came close to its limit; the summary shows both figures. |
+| `NO CAPTURE` | The worker wrote no capture for that turn: the seat task did not start the installed worker, the window was not honoured, or the worker was killed. |
+| `NO PROBE CAPTURE` | See step 10: an installation older than this checkout, or a seat task that cannot start. No room was created. |
+| `unexpected capture` | A capture folder held more than one capture for a turn, a capture that belongs to no turn, or a file that is not a capture. Only the seat's worker should write there. |
+| `unreadable capture` | A capture could not be read, or a member the drill uses was not of the expected kind or range. |
+| `Still running as the ... seat` | Something still ran as that seat after the rooms stopped; its profile was not listed. Sign the seat out fully. |
+| A peak above 90% of a limit | A process's or the job's peak memory came close to its limit; the summary shows both figures. Processes started is a running total and is shown against the limit on processes alive at once, without a verdict. |
+| `A DRILL WINDOW IS STILL OPEN` | Delete the window file now: `Remove-Item -LiteralPath 'C:\Program Files\PoeWin\rooms-drill\<family>.json' -Force`, or from the checkout `. .\install\RoomSeats.ps1; Close-PoeDrillWindow "$env:ProgramFiles\PoeWin" <family>`. Enrolling again is not needed. |
 
 The reader skips and counts what the pinned clients print in an ordinary turn and that carries no action. For Claude: event types it does not know, and `system` events of the subtypes `api_retry`, `thinking_tokens`, `status` and `informational` anywhere before the result; any other `system` subtype, a `user` event, or anything after the result refuses the turn. For Codex: items of type `error`, which are the client's warnings, also before `turn.started`; they are never the answer, and a top-level `error` event or `turn.failed` still fails the turn. The summary lists the skipped Claude subtypes and the number of Codex warnings for each turn. Read the census for what the client actually sent.
 
 ### 12. Repeat after sign-out and after a reboot
 
-On Windows 11 Pro, run the check run and the consent run again after you have signed out of Windows and back in, and again after a reboot. Record each `summary.txt`. These are the sign-out and reboot evidence the release gates ask for.
+On Windows 11 Pro, run the check run and the consent run again after you have signed out of Windows and back in, and again after a reboot. Start the Rooms host again first (step 8): it stops at sign-out and at a reboot. Record each `summary.txt`. These are the sign-out and reboot evidence the release gates ask for.
 
 ### 13. Removal
 
 1. Stop the Rooms host.
-2. Run `.\install\Enable-RoomSeats.ps1 -Remove`. It deletes the seat tasks, tickets, enrolment records and `rooms-drill` with any window in it. It leaves `%ProgramData%\OpenAI` in place, read-only for ordinary users, and does not delete captures in the seat profiles.
-3. Take the `Seats` array out of `pilot.json` (edit it in place) and start the host again, or leave it stopped.
+2. Run `.\install\Enable-RoomSeats.ps1 -Remove`. It deletes the seat tasks, tickets, enrolment records and `rooms-drill` with every window, capture folder and capture in it. It leaves `%ProgramData%\OpenAI` in place, read-only for ordinary users.
+3. Take the `Seats` array out of `pilot.json` (edit it in place) and start the host again, or leave it stopped. The drill cancels, at its cleanup, every room it created that did not complete, paused ones included; other rooms are yours to cancel in the dashboard.
 4. Delete the client folders: `Remove-Item -LiteralPath 'C:\Program Files\PoeClients' -Recurse -Force`.
 5. Delete the seat accounts and their profiles: `Remove-LocalUser -Name poe-claude`, `Remove-LocalUser -Name poe-codex`, then remove their profiles in System Properties, Advanced, User Profiles, Settings.
 6. Delete your evidence folders under `%LOCALAPPDATA%\PoeRooms\evidence` when you no longer need them.
