@@ -240,6 +240,8 @@ try {
     # The entry helper compiles under strict mode on any platform (its calls run on Windows only).
     $entryType = Get-PoeEntryType
     Check ($entryType.Name -ceq 'Entries' -and $entryType.Namespace -cmatch '\APoeRoomSeats[0-9a-f]{12}\z' -and $null -ne $entryType.GetMethod('Attributes') -and (Get-PoeEntryType) -eq $entryType) 'the entry helper compiles once per session under a name that carries a hash of its source'
+    Check ([Runtime.InteropServices.Marshal]::SizeOf([type]$entryType.GetNestedType('FindData')) -eq 592 -and
+        [Runtime.InteropServices.Marshal]::OffsetOf([type]$entryType.GetNestedType('FindData'),'Name').ToInt32() -eq 44) 'the entry helper''s WIN32_FIND_DATAW is 592 bytes with the name at offset 44'
     # Decision 25 as amended after the audit of Part B: the capture folders rooms-drill\<family>.
     Check ((Get-PoeRoomDrillFamilyFolder $tmp 'codex') -ceq (Join-Path $drill 'codex')) 'decision 25: captures go to rooms-drill\<family> under the installation folder'
     $captureFolder=[IO.Directory]::CreateDirectory((Join-Path $drill 'claude')).FullName

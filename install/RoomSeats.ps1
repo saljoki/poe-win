@@ -371,10 +371,11 @@ namespace PoeRoomSeatsHASH
 {
     public static class Entries
     {
+        // WIN32_FIND_DATAW: FILETIME is two DWORDs with 4-byte alignment, so no field here is a long. 592 bytes.
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        struct FindData
+        public struct FindData
         {
-            public uint Attributes; public long Created, Accessed, Written; public uint SizeHigh, SizeLow, Reserved0, Reserved1;
+            public uint Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh, SizeHigh, SizeLow, Reserved0, Reserved1;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string ShortName;
         }
