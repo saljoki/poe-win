@@ -400,7 +400,7 @@ namespace PoeRoomSeatsHASH
             if (find == new IntPtr(-1))
             {
                 int error = Marshal.GetLastWin32Error();
-                if (error == 2 || error == 18) return names.ToArray();
+                if (error == 2 || error == 3 || error == 18) return names.ToArray();
                 throw new Win32Exception(error, "list " + folder);
             }
             try
@@ -449,6 +449,7 @@ namespace PoeRoomSeatsHASH
 }
 '@
 
+$script:PoeEntryType = $null
 function Get-PoeEntryType {
     if (-not $script:PoeEntryType) {
         $sha = [Security.Cryptography.SHA256]::Create()

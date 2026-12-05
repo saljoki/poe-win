@@ -237,6 +237,9 @@ try {
     [IO.File]::WriteAllText((Join-Path $drill 'notes.txt'),'x')
     Expect-Refusal { Clear-PoeRoomDrillFolder $drill } 'notes.txt' 'decision 25: enrolment stops on anything else in rooms-drill, naming it'
     [IO.File]::Delete((Join-Path $drill 'notes.txt'))
+    # The entry helper compiles under strict mode on any platform (its calls run on Windows only).
+    $entryType = Get-PoeEntryType
+    Check ($entryType.Name -ceq 'Entries' -and $entryType.Namespace -cmatch '\APoeRoomSeats[0-9a-f]{12}\z' -and $null -ne $entryType.GetMethod('Attributes') -and (Get-PoeEntryType) -eq $entryType) 'the entry helper compiles once per session under a name that carries a hash of its source'
     # Decision 25 as amended after the audit of Part B: the capture folders rooms-drill\<family>.
     Check ((Get-PoeRoomDrillFamilyFolder $tmp 'codex') -ceq (Join-Path $drill 'codex')) 'decision 25: captures go to rooms-drill\<family> under the installation folder'
     $captureFolder=[IO.Directory]::CreateDirectory((Join-Path $drill 'claude')).FullName
