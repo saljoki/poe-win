@@ -377,27 +377,29 @@ if ($env:POE_PLANT -eq '1') {
     Add-Type -TypeDefinition @"
 using System; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
 public static class PoeSeatPlant {
-    [StructLayout(LayoutKind.Sequential)] struct Attributes { public int Length; public IntPtr Descriptor; public int Inherit; }
-    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, ref Attributes sec, uint d, uint f, IntPtr t);
-    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, IntPtr size);
-    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
-    // Creates a new file; with an SDDL, the file takes those rules in the creating call instead of inheriting.
-    public static void Make(string path, uint attributes, string sddl) {
-        Attributes sec = new Attributes(); sec.Length = Marshal.SizeOf(typeof(Attributes));
-        if (sddl != null && !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sec.Descriptor, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), sddl);
-        try { using (SafeFileHandle h = CreateFileW(path, 0x40000000, 0, ref sec, 1, attributes, IntPtr.Zero)) { if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), path); } }
-        finally { if (sec.Descriptor != IntPtr.Zero) LocalFree(sec.Descriptor); }
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sec, uint d, uint f, IntPtr t);
+    public static void Make(string path, uint attributes) {
+        using (SafeFileHandle h = CreateFileW(path, 0x40000000, 0, IntPtr.Zero, 1, attributes, IntPtr.Zero)) { if (h.IsInvalid) { int e = Marshal.GetLastWin32Error(); throw new System.ComponentModel.Win32Exception(e, path + " (error " + e + ")"); } }
     }
 }
 "@
     $long = '\\?\' + $f
-    $own = "D:P(A;;FA;;;$sid)"
-    [PoeSeatPlant]::Make("$long\odd name. ", 0x80, $null)
-    [PoeSeatPlant]::Make("$long\CON", 0x80, $null)
-    [PoeSeatPlant]::Make(("$long\rtl" + [char]0x202E + 'txt.json'), 0x80, $null)
-    [PoeSeatPlant]::Make("$long\readonly.txt", 0x1, $null)
-    [PoeSeatPlant]::Make(("$long\capture-20261204T100000000Z-" + ('a' * 32) + '.json'), 0x1, $own)
-    [PoeSeatPlant]::Make("$long\denied.txt", 0x80, $own)
+    [PoeSeatPlant]::Make("$long\odd name. ", 0x80)
+    [PoeSeatPlant]::Make("$long\CON", 0x80)
+    [PoeSeatPlant]::Make(("$long\rtl" + [char]0x202E + 'txt.json'), 0x80)
+    [PoeSeatPlant]::Make("$long\readonly.txt", 0x1)
+    # Rules of the seat's own choosing, given in the creating call (it cannot change them afterwards): only the seat.
+    $own = New-Object Security.AccessControl.FileSecurity
+    $own.SetAccessRuleProtection($true,$false)
+    $own.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule ([Security.Principal.SecurityIdentifier]$sid),'FullControl','Allow'))
+    # If that is refused, the file is created plainly so the later steps still run, and the note says why.
+    foreach ($name in @(('capture-20261204T100000000Z-' + ('a' * 32) + '.json'),'denied.txt')) {
+        try {
+            $stream = New-Object IO.FileStream (Join-Path $f $name),([IO.FileMode]::CreateNew),([Security.AccessControl.FileSystemRights]::Write),([IO.FileShare]::None),4096,([IO.FileOptions]::None),$own
+            $stream.Dispose()
+        } catch { $notes += ('own-rules-refused ' + $name + ': ' + $_.Exception.GetBaseException().Message); [PoeSeatPlant]::Make("$long\$name", 0x80) }
+    }
+    try { [IO.File]::SetAttributes((Join-Path $f ('capture-20261204T100000000Z-' + ('a' * 32) + '.json')),[IO.FileAttributes]::ReadOnly) } catch { $notes += ('read-only-refused: ' + $_.Exception.GetBaseException().Message) }
     $notes += 'planted'
 }
 Write-Output ($notes -join ',')
@@ -638,7 +640,8 @@ try {
     if (-not (Wait-AccountIdle $claudeAccount 30)) { Fail 'the Claude seat did not become idle after its attempts' }
     $planted = @(Get-PoeDrillEntryNames $claudeCaptures)
     Write-Host "As the Claude seat in its capture folder: $($attempt.Out.Trim()) $($attempt.Err.Trim()); entries now: $(($planted | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', ')"
-    if ($attempt.Out.Trim() -cne 'folder-denied,junction-denied,delete-denied,planted' -or $planted.Count -ne 7) { Fail "the seat's attempts in its capture folder: $($attempt.Out) $($attempt.Err)" }
+    if ($attempt.Out.Trim() -match 'refused') { $script:deferred += "the seat could not create files with rules of its own choosing: $($attempt.Out.Trim())" }
+    if (($attempt.Out.Trim() -replace ',(?:own-rules|read-only)-refused[^,]*','') -cne 'folder-denied,junction-denied,delete-denied,planted' -or $planted.Count -ne 7) { Fail "the seat's attempts in its capture folder: $($attempt.Out) $($attempt.Err)" }
     Pass 'decision 25: a process running as the seat cannot create a folder or a junction in its capture folder, or delete a file it does not own'
     # Item 2 of the second audit: what each planted entry is, as the administrator sees it, before enrolment deletes it.
     foreach ($name in $planted) {
@@ -1192,7 +1195,7 @@ try {
     Stop-Host
     Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
     $plantedAgain = Invoke-AsUser $codexAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SEAT_PLANT') @{POE_SEAT_PLANT=$seatPlant;POE_CAPTURE_FOLDER=(Get-DrillFolder $codexAccount);POE_PLANT='1'} -Seconds 180
-    if ($plantedAgain.Out.Trim() -cne 'folder-denied,junction-denied,planted' -or @(Get-PoeDrillEntryNames (Get-DrillFolder $codexAccount)).Count -ne 6) { Fail "the Codex seat could not plant files: $($plantedAgain.Out) $($plantedAgain.Err)" }
+    if (($plantedAgain.Out.Trim() -replace ',(?:own-rules|read-only)-refused[^,]*','') -cne 'folder-denied,junction-denied,planted' -or @(Get-PoeDrillEntryNames (Get-DrillFolder $codexAccount)).Count -ne 6) { Fail "the Codex seat could not plant files: $($plantedAgain.Out) $($plantedAgain.Err)" }
     if (-not (Wait-AccountIdle $codexAccount 30)) { Fail 'the Codex seat did not become idle' }
     $removed = Invoke-Enrolment 'remove' (Join-Path $work 'removed-early.txt')
     if ($removed.Code -or (Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or (Test-Path -LiteralPath (Get-PoeRoomDrillFolder $root)) -or
