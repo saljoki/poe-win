@@ -513,22 +513,33 @@ namespace PoeRoomSeatsHASH
             finally { LocalFree(descriptor); }
         }
 
+        // Returns 0 when the entry is gone, else the Win32 error and the stage that failed.
+        static int TryDelete(string path, out string stage)
+        {
+            int error;
+            stage = "open";
+            using (SafeFileHandle handle = OpenEntry(path, 0x10000, out error))
+            {
+                if (error != 0 || handle.IsInvalid) return error == 0 ? 6 : error;
+                stage = "delete";
+                // FileDispositionInfoEx: FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
+                uint flags = 0x13;
+                if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) return Marshal.GetLastWin32Error();
+                return 0;
+            }
+        }
+
+        // DELETE alone, which the folder's delete-child right grants whatever the entry's own rules say. Windows
+        // still refuses when those rules leave Administrators out and the entry is read-only (ignoring the
+        // attribute needs FILE_WRITE_ATTRIBUTES by the entry's rules); the entry is then taken over and deleted.
         public static void Delete(string folder, string name)
         {
             CheckName(name);
             string path = Long(folder) + "\\" + name;
-            int refused;
-            using (SafeFileHandle probe = OpenEntry(path, 0x10000, out refused)) { }
-            if (refused == 5) TakeOver(path);
-            // DELETE alone, which the folder's delete-child right grants whatever the entry's own rules say.
-            int error;
-            using (SafeFileHandle handle = OpenEntry(path, 0x10000, out error))
-            {
-                if (error != 0 || handle.IsInvalid) throw new Win32Exception(error, "open an entry of " + folder + " for deletion (Windows error " + error + ")");
-                // FileDispositionInfoEx: FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
-                uint flags = 0x13;
-                if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) { int failed = Marshal.GetLastWin32Error(); throw new Win32Exception(failed, "delete an entry of " + folder + " (Windows error " + failed + ")"); }
-            }
+            string stage;
+            int error = TryDelete(path, out stage);
+            if (error == 5) { TakeOver(path); error = TryDelete(path, out stage); }
+            if (error != 0) throw new Win32Exception(error, stage + " an entry of " + folder + " (Windows error " + error + ")");
         }
     }
 }
