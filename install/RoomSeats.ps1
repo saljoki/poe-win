@@ -386,6 +386,17 @@ namespace PoeRoomSeatsHASH
         static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, ref uint info, int size);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern uint GetFileAttributesW(string name);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out SafeFileHandle token);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValueW(string system, string name, out long luid);
+        [StructLayout(LayoutKind.Sequential, Pack = 4)] struct OnePrivilege { public uint Count; public long Luid; public uint Attributes; }
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(SafeFileHandle token, bool disableAll, ref OnePrivilege state, uint length, IntPtr previous, IntPtr returned);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, IntPtr size);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorOwner(IntPtr descriptor, out IntPtr owner, out bool defaulted);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorDacl(IntPtr descriptor, out bool present, out IntPtr dacl, out bool defaulted);
+        [DllImport("advapi32.dll")] static extern uint SetSecurityInfo(SafeFileHandle handle, int type, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+        [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
 
         static string Long(string folder)
         {
@@ -434,16 +445,63 @@ namespace PoeRoomSeatsHASH
             return attributes;
         }
 
+        static SafeFileHandle OpenEntry(string path, uint access)
+        {
+            return CreateFileW(path, access, 7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero);
+        }
+
+        // Only when DELETE is refused: an entry whose own rules leave Administrators out is first taken over,
+        // owner Administrators (SeTakeOwnershipPrivilege, which an elevated administrator holds), then rules
+        // that give Administrators full control. Still on the entry itself, never following a link.
+        static void TakeOver(string path)
+        {
+            SafeFileHandle token;
+            if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) throw new Win32Exception(Marshal.GetLastWin32Error(), "open the process token");
+            using (token)
+            {
+                OnePrivilege privilege = new OnePrivilege();
+                privilege.Count = 1; privilege.Attributes = 2;
+                if (!LookupPrivilegeValueW(null, "SeTakeOwnershipPrivilege", out privilege.Luid)) throw new Win32Exception(Marshal.GetLastWin32Error(), "look up SeTakeOwnershipPrivilege");
+                if (!AdjustTokenPrivileges(token, false, ref privilege, 0, IntPtr.Zero, IntPtr.Zero) || Marshal.GetLastWin32Error() != 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "enable SeTakeOwnershipPrivilege");
+            }
+            IntPtr descriptor;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)", 1, out descriptor, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error(), "build the take-over rules");
+            try
+            {
+                IntPtr owner, dacl; bool defaulted, present;
+                if (!GetSecurityDescriptorOwner(descriptor, out owner, out defaulted) || !GetSecurityDescriptorDacl(descriptor, out present, out dacl, out defaulted)) throw new Win32Exception(Marshal.GetLastWin32Error(), "read the take-over rules");
+                using (SafeFileHandle handle = OpenEntry(path, 0x80000))
+                {
+                    if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); throw new Win32Exception(error, "take ownership (Windows error " + error + ")"); }
+                    uint result = SetSecurityInfo(handle, 1, 0x1, owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                    if (result != 0) throw new Win32Exception((int)result, "set the owner (Windows error " + result + ")");
+                }
+                using (SafeFileHandle handle = OpenEntry(path, 0x40000))
+                {
+                    if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); throw new Win32Exception(error, "open to change rules (Windows error " + error + ")"); }
+                    uint result = SetSecurityInfo(handle, 1, 0x80000004, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
+                    if (result != 0) throw new Win32Exception((int)result, "set the rules (Windows error " + result + ")");
+                }
+            }
+            finally { LocalFree(descriptor); }
+        }
+
         public static void Delete(string folder, string name)
         {
             CheckName(name);
-            // DELETE | FILE_READ_ATTRIBUTES, every share mode, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
-            using (SafeFileHandle handle = CreateFileW(Long(folder) + "\\" + name, 0x10080, 7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero))
+            string path = Long(folder) + "\\" + name;
+            using (SafeFileHandle probe = OpenEntry(path, 0x10000))
             {
-                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "open an entry of " + folder + " for deletion");
+                if (probe.IsInvalid && Marshal.GetLastWin32Error() == 5) { probe.Dispose(); TakeOver(path); }
+            }
+            // DELETE alone (the folder's delete-child right grants it whatever the entry's own rules say), every share
+            // mode, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
+            using (SafeFileHandle handle = CreateFileW(Long(folder) + "\\" + name, 0x10000, 7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); throw new Win32Exception(error, "open an entry of " + folder + " for deletion (Windows error " + error + ")"); }
                 // FileDispositionInfoEx: FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
                 uint flags = 0x13;
-                if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) throw new Win32Exception(Marshal.GetLastWin32Error(), "delete an entry of " + folder);
+                if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) { int error = Marshal.GetLastWin32Error(); throw new Win32Exception(error, "delete an entry of " + folder + " (Windows error " + error + ")"); }
             }
         }
     }
@@ -493,7 +551,11 @@ function ConvertTo-PoeEntryLabel([string]$Name) {
 # Deletes every entry in a capture folder: files and links to files, links removed and never followed.
 # A plain subfolder, which the seat cannot create, stops it (the check phase refuses one first).
 function Clear-PoeRoomDrillFamilyFolder([string]$Path) {
-    foreach ($name in @(Get-PoeDrillEntryNames $Path)) { Remove-PoeDrillEntry $Path $name }
+    $failures = @()
+    foreach ($name in @(Get-PoeDrillEntryNames $Path)) {
+        try { Remove-PoeDrillEntry $Path $name } catch { $failures += "$(ConvertTo-PoeEntryLabel $name): $($_.Exception.GetBaseException().Message)" }
+    }
+    if ($failures.Count) { throw "Could not delete from $Path`: $($failures -join '; ')" }
     $left = @(Get-PoeDrillEntryNames $Path)
     if ($left.Count) { throw "$Path still holds $($left.Count) entr$(if ($left.Count -eq 1) { 'y' } else { 'ies' }) after deletion ($((@($left | Select-Object -First 3) | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', ')); a process running as the seat may hold it open. Sign the seat out and run this script again." }
 }
