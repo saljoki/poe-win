@@ -879,7 +879,20 @@ try {
         }
         return $true
     }
-    function Get-RoomCount { @((Get-Api '/rooms?limit=100').items).Count }
+    # Every room, page by page: by now the runner holds more than one page of rooms.
+    function Get-AllRooms {
+        $all = @(); $after = $null
+        for ($page = 0; $page -lt 100; $page++) {
+            $query = '/rooms?limit=100'
+            if ($after) { $query += "&afterId=$after" }
+            $items = @((Get-Api $query).items)
+            $all += $items
+            if ($items.Count -lt 100) { break }
+            $after = $items[-1].roomId
+        }
+        return $all
+    }
+    function Get-RoomCount { @(Get-AllRooms).Count }
     function Get-Evidence([string]$Output,[string]$Label) {
         if ($Output -notmatch '(?m)^Evidence folder: (.+?)\s*$') { Fail "$Label did not name its evidence folder" }
         $folder = $Matches[1]
@@ -894,11 +907,11 @@ try {
     function Assert-DrillLeftNothing([string]$Label) {
         foreach ($family in @('claude','codex')) { if (Test-PoeEntryPresent (Get-PoeRoomDrillFile $root $family)) { Fail "$Label left the $family window open" } }
         if (@(Get-Captures $claudeAccount).Count -or @(Get-Captures $codexAccount).Count) { Fail "$Label left a capture in a capture folder" }
-        if (@((Get-Api '/rooms?limit=100').items | Where-Object { $_.state -in @('running','waitingApproval','paused','draft') }).Count) { Fail "$Label left a room open" }
+        if (@(Get-AllRooms | Where-Object { $_.state -in @('running','waitingApproval','paused','draft') }).Count) { Fail "$Label left a room open" }
         foreach ($account in @($claudeAccount,$codexAccount)) { if (-not (Wait-AccountIdle $account 30)) { Fail "$Label left a process in $($account.Name)" } }
     }
     # Earlier scenarios left paused rooms; the drill's own rooms are checked from here on.
-    foreach ($item in @((Get-Api '/rooms?limit=100').items | Where-Object { $_.state -in @('paused','draft') })) {
+    foreach ($item in @(Get-AllRooms | Where-Object { $_.state -in @('paused','draft') })) {
         $current = Get-Api "/rooms/$($item.roomId)"
         [void](Send-Api "/rooms/$($item.roomId)/cancel" ([ordered]@{expectedVersion=$current.version;idempotencyKey=[guid]::NewGuid().ToString()}))
     }
