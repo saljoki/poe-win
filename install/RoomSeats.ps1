@@ -253,7 +253,8 @@ function Get-PoeEntryEvidence([string]$Path,[bool]$Directory) {
         }
     }
     $owner=if ($raw.Owner) { $raw.Owner.Value } else { $null }
-    return [pscustomobject]@{Exists=$true;Plain=$true;Owner=$owner;DaclPresent=($null -ne $raw.DiscretionaryAcl);Aces=$aces}
+    $protected=(([int]$raw.ControlFlags) -band 0x1000) -ne 0
+    return [pscustomobject]@{Exists=$true;Plain=$true;Owner=$owner;DaclPresent=($null -ne $raw.DiscretionaryAcl);Aces=$aces;Protected=$protected}
 }
 
 # Creates %ProgramData%\OpenAI with its final rules in one call, then checks the result with the worker's rule.
@@ -317,50 +318,77 @@ function New-PoeRoomDrillSecurity([string[]]$SeatSids) {
 # Administrators with inheritance off: SYSTEM and Administrators have full control of it and of the files
 # in it, and the seat may, on this folder only, list it, create files, traverse it, read its attributes and
 # permissions, and synchronize: no subfolder, no link to one, no delete of a file it does not own, no change
-# of attributes or rules. Every folder on the path to a capture is therefore one only an administrator can
-# change. The seat can create files of any name there at any time, so the scripts never fail on a name:
-# they delete every file, links removed and never followed.
+# of attributes or rules. Files created there take an OWNER RIGHTS entry that grants their owner READ_CONTROL
+# only, so the seat's other processes cannot write, delete, rename or re-rule a capture its worker wrote (the
+# worker writes through the handle that created it). Every folder on the path to a capture is therefore one
+# only an administrator can change. The seat can still create files of any name, with rules of its own
+# choosing, at any time, so the scripts never fail on a name: they delete every file, links removed and never
+# followed.
 function Get-PoeRoomDrillFamilyFolder([string]$Root,[ValidateSet('claude','codex')][string]$Family) { Join-Path (Get-PoeRoomDrillFolder $Root) $Family }
 # ListDirectory, CreateFiles, Traverse, ReadAttributes, ReadPermissions and Synchronize.
 $script:PoeDrillSeatRights = 0x1 -bor 0x2 -bor 0x20 -bor 0x80 -bor 0x20000 -bor 0x100000
 
-function New-PoeRoomDrillFamilySecurity([string]$SeatSid) {
+# The capture folder's rules as SDDL: owner Administrators, inheritance off; SYSTEM and Administrators full
+# control of the folder and everything in it; OWNER RIGHTS READ_CONTROL on files only (object inherit, inherit
+# only); the seat the rights above on the folder only.
+function Get-PoeRoomDrillFamilySddl([string]$SeatSid) {
     if ($SeatSid -notmatch '\AS-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}\z') { throw 'A capture folder names a local seat account.' }
+    return ('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OIIO;RC;;;S-1-3-4)(A;;0x{0:x};;;{1})' -f $script:PoeDrillSeatRights,$SeatSid)
+}
+
+function New-PoeRoomDrillFamilySecurity([string]$SeatSid) {
     $acl=New-Object Security.AccessControl.DirectorySecurity
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
-    $acl.SetAccessRuleProtection($true,$false)
-    foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-    }
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$SeatSid,
-        [Security.AccessControl.FileSystemRights]$script:PoeDrillSeatRights,'None','None','Allow'))
+    $acl.SetSecurityDescriptorSddlForm((Get-PoeRoomDrillFamilySddl $SeatSid),[Security.AccessControl.AccessControlSections]'Owner,Access')
     return $acl
 }
 
+# The OWNER RIGHTS entry of a capture folder: READ_CONTROL only, object inherit and inherit only, nothing else.
+function Test-PoeDrillOwnerRightsAce($Ace) {
+    $flags = 0; if ($Ace.PSObject.Properties['Flags']) { $flags = [int]$Ace.Flags }
+    return ($Ace.Allow -and $Ace.Sid -ceq 'S-1-3-4' -and [long]$Ace.Mask -eq 0x20000 -and ($flags -band 0x1F) -eq 0x9)
+}
+
 # The capture folder's rules, as Get-PoeEntryEvidence reads them: a plain folder owned by Administrators,
-# SYSTEM or TrustedInstaller; besides those three, exactly one allow entry, for the seat, with at most the
-# rights above, list and create files among them, on this folder only (no inheritance flag). Deny entries
-# only take rights away.
+# SYSTEM or TrustedInstaller whose only allow entries are SYSTEM, Administrators, exactly one OWNER RIGHTS
+# entry as above and exactly one entry for the enrolled seat, with at most the rights above, list and create
+# files among them, on this folder only (no inheritance flag). Deny entries only take rights away.
 function Test-PoeRoomDrillFamilyEvidence($Evidence,[string]$SeatSid) {
     if ($null -eq $Evidence -or -not $Evidence.Exists -or -not $Evidence.Plain -or $Evidence.Owner -notin $script:PoeSeatTrusted -or -not $Evidence.DaclPresent) { return $false }
-    $seat = 0
+    $seat = 0; $ownerRights = 0
     foreach ($ace in @($Evidence.Aces)) {
-        if (-not $ace.Allow -or $ace.Sid -in $script:PoeSeatTrusted) { continue }
+        if (-not $ace.Allow -or $ace.Sid -cin @('S-1-5-18','S-1-5-32-544')) { continue }
+        if (Test-PoeDrillOwnerRightsAce $ace) { $ownerRights++; continue }
         if (-not $SeatSid -or $ace.Sid -ine $SeatSid) { return $false }
         $flags = 0; if ($ace.PSObject.Properties['Flags']) { $flags = [int]$ace.Flags }
         if ($flags -band 0xB) { return $false }
         if (([long]$ace.Mask -band (-bnot [long]$script:PoeDrillSeatRights)) -or (([long]$ace.Mask -band 0x3) -ne 0x3)) { return $false }
         $seat++
     }
-    return ($seat -eq 1)
+    return ($seat -eq 1 -and $ownerRights -eq 1)
+}
+
+# Whether a capture folder has exactly the rules enrolment gives it: owner Administrators, inheritance off,
+# and the four entries of Get-PoeRoomDrillFamilySddl, nothing else.
+function Test-PoeRoomDrillFamilyExact($Evidence,[string]$SeatSid) {
+    if (-not (Test-PoeRoomDrillFamilyEvidence $Evidence $SeatSid) -or $Evidence.Owner -cne 'S-1-5-32-544' -or -not $Evidence.PSObject.Properties['Protected'] -or -not $Evidence.Protected) { return $false }
+    $want = @(@('S-1-5-18',0x1F01FF,3),@('S-1-5-32-544',0x1F01FF,3),@('S-1-3-4',0x20000,9),@($SeatSid,[long]$script:PoeDrillSeatRights,0))
+    $aces = @($Evidence.Aces)
+    if ($aces.Count -ne $want.Count) { return $false }
+    foreach ($entry in $want) {
+        $found = @($aces | Where-Object { $flags = 0; if ($_.PSObject.Properties['Flags']) { $flags = [int]$_.Flags }
+            $_.Allow -and $_.Sid -ieq $entry[0] -and [long]$_.Mask -eq [long]$entry[1] -and $flags -eq $entry[2] })
+        if ($found.Count -ne 1) { return $false }
+    }
+    return $true
 }
 
 # Reads a folder's entry names and deletes one entry without following it, by the folder's path and the
 # name as Windows stores it (\\?\ paths, so a name Win32 would rewrite, such as one ending in a dot or a
 # space, is still the entry that is deleted). The handle is opened on the entry itself with DELETE only,
 # which the folder's delete-child right grants whatever the file's own rules say, and the entry is removed
-# with POSIX semantics, read-only attribute ignored. Compiled once per session under a name that carries a
-# hash of its source. Off Windows (the portable checks) the plain .NET calls stand in.
+# with POSIX semantics, read-only attribute ignored; if that is refused, the same open and delete are tried
+# once more with backup intent. Nothing sets an owner or rules. Compiled once per session under a name that
+# carries a hash of its source. Off Windows (the portable checks) the plain .NET calls stand in.
 $script:PoeEntrySource = @'
 using System;
 using System.Collections.Generic;
@@ -389,28 +417,13 @@ namespace PoeRoomSeatsHASH
         [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
         [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out SafeFileHandle token);
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValueW(string system, string name, out long luid);
-        [StructLayout(LayoutKind.Sequential, Pack = 4)] struct OnePrivilege { public uint Count; public long Luid; public uint Attributes; }
-        [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(SafeFileHandle token, bool disableAll, ref OnePrivilege state, uint length, IntPtr previous, IntPtr returned);
-        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, IntPtr size);
-        [DllImport("ntdll.dll")] static extern int NtSetSecurityObject(SafeFileHandle handle, uint information, IntPtr descriptor);
-        [StructLayout(LayoutKind.Sequential)] struct StandardInformation { public long Allocation, End; public uint Links; public byte DeletePending, Directory; }
-        [DllImport("ntdll.dll")] static extern int NtQueryInformationFile(SafeFileHandle handle, out IoStatus io, out StandardInformation info, int length, int kind);
-
-        // FileStandardInformation through a handle opened with FILE_READ_ATTRIBUTES, which the folder's list right
-        // grants; -1 when it cannot be read.
-        static long LinkCount(string path)
-        {
-            int error;
-            using (SafeFileHandle handle = OpenEntry(path, 0x80, out error))
-            {
-                if (error != 0 || handle.IsInvalid) return -1;
-                IoStatus io; StandardInformation info;
-                if (NtQueryInformationFile(handle, out io, out info, Marshal.SizeOf(typeof(StandardInformation)), 5) < 0) return -1;
-                return info.Links;
-            }
-        }
-        [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+        // TOKEN_PRIVILEGES holding two LUID_AND_ATTRIBUTES: a DWORD count, then (LUID, DWORD) pairs at 4-byte
+        // alignment, 28 bytes. A LUID is a DWORD and a LONG, read here as one little-endian long.
+        [StructLayout(LayoutKind.Sequential, Pack = 4)] struct TwoPrivileges { public uint Count; public long Luid0; public uint Attributes0; public long Luid1; public uint Attributes1; }
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AdjustTokenPrivileges(SafeFileHandle token, bool disableAll, ref TwoPrivileges state, uint length, ref TwoPrivileges previous, out uint returned);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AdjustTokenPrivileges(SafeFileHandle token, bool disableAll, ref TwoPrivileges state, uint length, IntPtr previous, IntPtr returned);
 
         static string Long(string folder)
         {
@@ -468,8 +481,10 @@ namespace PoeRoomSeatsHASH
 
         // Opens the entry itself (FILE_OPEN_REPARSE_POINT: a link is never followed) with exactly the access asked
         // for. CreateFileW would add SYNCHRONIZE and FILE_READ_ATTRIBUTES, which a file whose own rules leave
-        // Administrators out does not grant even when the folder grants delete-child. Error is a Win32 code.
-        static SafeFileHandle OpenEntry(string path, uint access, out int error)
+        // Administrators out does not grant even when the folder grants delete-child. FILE_COMPLETE_IF_OPLOCKED: a
+        // seat process holding an oplock cannot make this wait; STATUS_OPLOCK_BREAK_IN_PROGRESS (0x108, a success
+        // code) is a refusal, its handle closed. Error is a Win32 code.
+        static SafeFileHandle OpenEntry(string path, uint access, uint options, out int error)
         {
             string nt = @"\??\" + path.Substring(4);
             IntPtr buffer = Marshal.StringToHGlobalUni(nt), name = IntPtr.Zero;
@@ -483,85 +498,83 @@ namespace PoeRoomSeatsHASH
                 attributes.Length = Marshal.SizeOf(typeof(ObjectAttributes)); attributes.Name = name; attributes.Attributes = 0x40;
                 IoStatus io;
                 SafeFileHandle handle;
-                int status = NtOpenFile(out handle, access, ref attributes, out io, 7, 0x00200000);
+                int status = NtOpenFile(out handle, access, ref attributes, out io, 7, 0x00200000 | 0x00000100 | options);
+                if (status == 0x108) { handle.Dispose(); error = 742; return handle; }
                 error = status < 0 ? RtlNtStatusToDosError(status) : 0;
                 return handle;
             }
             finally { if (name != IntPtr.Zero) Marshal.FreeHGlobal(name); Marshal.FreeHGlobal(buffer); }
         }
 
-        // Only when DELETE is refused: an entry whose own rules leave Administrators out is first taken over,
-        // owner Administrators (SeTakeOwnershipPrivilege, which an elevated administrator holds), then rules
-        // that give Administrators full control. Still on the entry itself, never following a link.
-        static void TakeOver(string path)
-        {
-            // A hard link shares its owner and rules with its other names, wherever they are: never taken over.
-            long links = LinkCount(path);
-            if (links != 1) throw new InvalidOperationException(links < 0 ? "its link count could not be read, so it was not taken over" : "it is a hard link with " + links + " names, so it was not taken over");
-            SafeFileHandle token;
-            if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) throw new Win32Exception(Marshal.GetLastWin32Error(), "open the process token");
-            using (token)
-            {
-                OnePrivilege privilege = new OnePrivilege();
-                privilege.Count = 1; privilege.Attributes = 2;
-                if (!LookupPrivilegeValueW(null, "SeTakeOwnershipPrivilege", out privilege.Luid)) throw new Win32Exception(Marshal.GetLastWin32Error(), "look up SeTakeOwnershipPrivilege");
-                if (!AdjustTokenPrivileges(token, false, ref privilege, 0, IntPtr.Zero, IntPtr.Zero) || Marshal.GetLastWin32Error() != 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "enable SeTakeOwnershipPrivilege");
-            }
-            IntPtr descriptor;
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)", 1, out descriptor, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error(), "build the take-over rules");
-            try
-            {
-                // NtSetSecurityObject (as SetKernelObjectSecurity) writes the descriptor as given and reads nothing, with exactly the access each change needs: WRITE_OWNER (granted by the privilege)
-                // for the owner, then WRITE_DAC (granted to the new owner) for the rules; the descriptor's DACL is protected.
-                int error;
-                using (SafeFileHandle handle = OpenEntry(path, 0x80000, out error))
-                {
-                    if (error != 0 || handle.IsInvalid) throw new Win32Exception(error, "take ownership (Windows error " + error + ")");
-                    int status = NtSetSecurityObject(handle, 0x1, descriptor);
-                    if (status < 0) { int code = RtlNtStatusToDosError(status); throw new Win32Exception(code, "set the owner (Windows error " + code + ")"); }
-                }
-                using (SafeFileHandle handle = OpenEntry(path, 0x40000, out error))
-                {
-                    if (error != 0 || handle.IsInvalid) throw new Win32Exception(error, "open to change rules (Windows error " + error + ")");
-                    int status = NtSetSecurityObject(handle, 0x4, descriptor);
-                    if (status < 0) { int code = RtlNtStatusToDosError(status); throw new Win32Exception(code, "set the rules (Windows error " + code + ")"); }
-                }
-            }
-            finally { LocalFree(descriptor); }
-        }
-
-        // Returns 0 when the entry is gone, else the Win32 error and the stage that failed.
-        static int TryDelete(string path, out string stage)
+        // Returns 0 when the entry is gone, else the Win32 error and the stage that failed. The disposition is
+        // FileDispositionInfoEx: FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
+        static int TryDelete(string path, uint access, uint options, out string stage)
         {
             int error;
             stage = "open";
-            using (SafeFileHandle handle = OpenEntry(path, 0x10000, out error))
+            using (SafeFileHandle handle = OpenEntry(path, access, options, out error))
             {
                 if (error != 0 || handle.IsInvalid) return error == 0 ? 6 : error;
                 stage = "delete";
-                // FileDispositionInfoEx: FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
                 uint flags = 0x13;
                 if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) return Marshal.GetLastWin32Error();
                 return 0;
             }
         }
 
-        // DELETE alone, which the folder's delete-child right grants whatever the entry's own rules say. Windows
-        // still refuses when those rules leave Administrators out and the entry is read-only (ignoring the
-        // attribute needs FILE_WRITE_ATTRIBUTES by the entry's rules); the entry is then taken over and deleted.
-        public static void Delete(string folder, string name)
+        // The second attempt, for an entry whose own rules refuse the first: the same open and the same delete,
+        // asking for DELETE | FILE_WRITE_ATTRIBUTES with FILE_OPEN_FOR_BACKUP_INTENT, SeRestorePrivilege and
+        // SeBackupPrivilege enabled for this call only (an elevated administrator holds both).
+        // https://learn.microsoft.com/windows/win32/secauthz/privilege-constants: SE_RESTORE_NAME "causes the system
+        // to grant all write access control to any file, regardless of the ACL specified for the file", listing
+        // DELETE and FILE_GENERIC_WRITE (which holds FILE_WRITE_ATTRIBUTES).
+        // https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile: with
+        // FILE_OPEN_FOR_BACKUP_INTENT "the system should check for certain access rights and grant the caller the
+        // appropriate access to the file - before checking the DesiredAccess parameter against the file's security
+        // descriptor". Nothing sets an owner or rules, so a name swapped for a hard link costs at most the removal of
+        // a name in this folder. The token's earlier state of both privileges is restored on every path.
+        static int TryBackupDelete(string path, out string stage)
+        {
+            stage = "enable SeRestorePrivilege and SeBackupPrivilege";
+            SafeFileHandle token;
+            if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) return Marshal.GetLastWin32Error();
+            using (token)
+            {
+                TwoPrivileges wanted = new TwoPrivileges();
+                wanted.Count = 2; wanted.Attributes0 = 2; wanted.Attributes1 = 2;
+                if (!LookupPrivilegeValueW(null, "SeRestorePrivilege", out wanted.Luid0)) return Marshal.GetLastWin32Error();
+                if (!LookupPrivilegeValueW(null, "SeBackupPrivilege", out wanted.Luid1)) return Marshal.GetLastWin32Error();
+                TwoPrivileges previous = new TwoPrivileges();
+                uint returned;
+                bool adjusted = AdjustTokenPrivileges(token, false, ref wanted, (uint)Marshal.SizeOf(typeof(TwoPrivileges)), ref previous, out returned);
+                // ERROR_NOT_ALL_ASSIGNED (1300) comes with success when the token lacks a privilege: a refusal.
+                int adjustError = Marshal.GetLastWin32Error();
+                if (!adjusted) return adjustError;
+                int result;
+                try { result = adjustError != 0 ? adjustError : TryDelete(path, 0x10000 | 0x100, 0x00004000, out stage); }
+                finally
+                {
+                    if (previous.Count > 0 && !AdjustTokenPrivileges(token, false, ref previous, 0, IntPtr.Zero, IntPtr.Zero))
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "restore the token's earlier privileges");
+                }
+                return result;
+            }
+        }
+
+        // DELETE alone first, which the folder's delete-child right grants whatever the entry's own rules say.
+        // Windows still refuses when those rules leave Administrators out and the entry is read-only (ignoring the
+        // attribute needs FILE_WRITE_ATTRIBUTES by the entry's rules); on access denied the entry is opened again
+        // with backup intent. Returns true when that second open was needed.
+        public static bool Delete(string folder, string name)
         {
             CheckName(name);
             string path = Long(folder) + "\\" + name;
             string stage;
-            int error = TryDelete(path, out stage);
-            if (error == 5)
-            {
-                try { TakeOver(path); }
-                catch (Exception e) { throw new InvalidOperationException("could not delete an entry of " + folder + ": " + e.Message, e); }
-                error = TryDelete(path, out stage);
-            }
-            if (error != 0) throw new Win32Exception(error, stage + " an entry of " + folder + " (Windows error " + error + ")");
+            int error = TryDelete(path, 0x10000, 0, out stage);
+            bool backup = false;
+            if (error == 5) { backup = true; error = TryBackupDelete(path, out stage); }
+            if (error != 0) throw new Win32Exception(error, stage + (backup ? " with backup intent" : "") + " failed: " + new Win32Exception(error).Message + " (Windows error " + error + ")");
+            return backup;
         }
     }
 }
@@ -591,9 +604,11 @@ function Get-PoeDrillEntryAttributes([string]$Folder,[string]$Name) {
     try { return [IO.File]::GetAttributes((Join-Path $Folder $Name)) } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] { return $null }
 }
 
+# Returns $true when the entry's own rules refused a plain delete and backup intent was needed.
 function Remove-PoeDrillEntry([string]$Folder,[string]$Name) {
-    if (Test-PoeWindowsHost) { (Get-PoeEntryType)::Delete($Folder,$Name); return }
+    if (Test-PoeWindowsHost) { return [bool](Get-PoeEntryType)::Delete($Folder,$Name) }
     Remove-PoeSeatEntry (Join-Path $Folder $Name)
+    return $false
 }
 
 # A name the seat chose, fit for a message: escape sequences for anything outside printable ASCII, at most 64 characters.
@@ -607,16 +622,28 @@ function ConvertTo-PoeEntryLabel([string]$Name) {
     return $text
 }
 
+# The one message for an entry of a capture folder that could not be deleted, in enrolment, -Remove, uninstall
+# and the drill: the entry, why it may be held, and what to do.
+function Get-PoeDrillEntryRefusal([string]$Folder,[string]$Name,[string]$Detail) {
+    "Could not delete $(ConvertTo-PoeEntryLabel $Name) from $Folder ($Detail). Something running as the seat may be holding it open. " +
+        'Sign the seat account out or end its processes, then run install\Enable-RoomSeats.ps1 (with -Remove if you were removing) or install\Uninstall.ps1 again; each deletes it.'
+}
+
 # Deletes every entry in a capture folder: files and links to files, links removed and never followed.
 # A plain subfolder, which the seat cannot create, stops it (the check phase refuses one first).
 function Clear-PoeRoomDrillFamilyFolder([string]$Path) {
     $failures = @()
     foreach ($name in @(Get-PoeDrillEntryNames $Path)) {
-        try { Remove-PoeDrillEntry $Path $name } catch { $failures += "$(ConvertTo-PoeEntryLabel $name): $($_.Exception.GetBaseException().Message)" }
+        try { if (Remove-PoeDrillEntry $Path $name) { Write-Host "Deleted $(ConvertTo-PoeEntryLabel $name) from $Path with backup intent: its own rules refused a plain delete." } }
+        catch { $failures += (Get-PoeDrillEntryRefusal $Path $name $_.Exception.GetBaseException().Message) }
     }
-    if ($failures.Count) { throw "Could not delete from $Path`: $($failures -join '; ')" }
+    if ($failures.Count) { throw ($failures -join ' ') }
     $left = @(Get-PoeDrillEntryNames $Path)
-    if ($left.Count) { throw "$Path still holds $($left.Count) entr$(if ($left.Count -eq 1) { 'y' } else { 'ies' }) after deletion ($((@($left | Select-Object -First 3) | ForEach-Object { ConvertTo-PoeEntryLabel $_ }) -join ', ')); a process running as the seat may hold it open. Sign the seat out and run this script again." }
+    if ($left.Count) {
+        $detail = 'it was still there after deletion'
+        if ($left.Count -gt 1) { $detail += " with $($left.Count - 1) other entries" }
+        throw (Get-PoeDrillEntryRefusal $Path $left[0] $detail)
+    }
 }
 
 # The check phase, before any change: rooms-drill is absent or a plain folder; a family name in it is a plain
@@ -642,50 +669,59 @@ function Assert-PoeRoomDrillFolder([string]$Path) {
     }
 }
 
-# Creates a capture folder with its final rules in one call, or applies them again, then checks the result.
+# Creates a folder with its final rules in the creating call.
+function New-PoeProtectedFolder([string]$Path,$Acl) {
+    if ([IO.Directory].GetMethod('CreateDirectory',[type[]]@([string],[Security.AccessControl.DirectorySecurity]))) {
+        [void][IO.Directory]::CreateDirectory($Path,$Acl)
+    } else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$Acl) }
+}
+
+# A capture folder of an enrolled seat, after it was emptied: kept if its rules are exactly the ones wanted;
+# otherwise the empty folder is removed and created again with its rules in the creating call. Rules are never
+# set on an existing capture folder: Set-Acl would push inheritable entries through to every file in it, and
+# through a hard link the seat planted there to the file it shares a body with.
 function Set-PoeRoomDrillFamilyFolder([string]$Path,[string]$SeatSid) {
     $acl = New-PoeRoomDrillFamilySecurity $SeatSid
-    if (-not (Test-PoeEntryPresent $Path)) {
-        if ([IO.Directory].GetMethod('CreateDirectory',[type[]]@([string],[Security.AccessControl.DirectorySecurity]))) {
-            [void][IO.Directory]::CreateDirectory($Path,$acl)
-        } else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl) }
-    } else { Set-Acl -LiteralPath $Path -AclObject $acl }
+    if (Test-PoeEntryPresent $Path) {
+        if (Test-PoeRoomDrillFamilyExact (Get-PoeFolderEvidence $Path) $SeatSid) { return }
+        [IO.Directory]::Delete($Path)
+    }
+    New-PoeProtectedFolder $Path $acl
     if (-not (Test-PoeRoomDrillFamilyEvidence (Get-PoeFolderEvidence $Path) $SeatSid)) { throw "$Path does not have the expected access rules." }
 }
 
-# Enrolment: creates rooms-drill with its final rules in one call, or re-applies them so they name the
-# seats enrolled now; then, per family, creates or re-applies the capture folder of an enrolled seat and
-# empties it, removes the capture folder of a seat no longer enrolled, and deletes every window file
-# (re-enrolling ends a window). Seats maps a family to its seat SID.
+# Enrolment: first deletes every window file, so re-enrolling always ends a window whatever happens next;
+# then creates rooms-drill with its final rules in one call, or re-applies them so they name the seats
+# enrolled now (only Administrators can create anything in it); then empties every capture folder, keeps or
+# re-creates the one of each enrolled seat (Set-PoeRoomDrillFamilyFolder) and removes the one of a seat no
+# longer enrolled. Seats maps a family to its seat SID.
 function Set-PoeRoomDrillFolder([string]$Path,[hashtable]$Seats) {
     Assert-PoeRoomDrillFolder $Path
+    if (Test-PoeEntryPresent $Path) { Remove-PoeRoomDrillWindows $Path }
     $sids = @($Seats.Values | Where-Object { $_ })
     $acl=New-PoeRoomDrillSecurity $sids
-    if (-not [IO.Directory]::Exists($Path)) {
-        if ([IO.Directory].GetMethod('CreateDirectory',[type[]]@([string],[Security.AccessControl.DirectorySecurity]))) {
-            [void][IO.Directory]::CreateDirectory($Path,$acl)
-        } else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl) }
-    } else { Set-Acl -LiteralPath $Path -AclObject $acl }
+    if (-not [IO.Directory]::Exists($Path)) { New-PoeProtectedFolder $Path $acl } else { Set-Acl -LiteralPath $Path -AclObject $acl }
     if (-not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $Path))) { throw "$Path does not have the expected access rules." }
     foreach ($family in @('claude','codex')) {
         $folder = Join-Path $Path $family
-        if ($Seats.ContainsKey($family) -and $Seats[$family]) {
-            Set-PoeRoomDrillFamilyFolder $folder $Seats[$family]
-            Clear-PoeRoomDrillFamilyFolder $folder
-        } elseif (Test-PoeEntryPresent $folder) {
-            Clear-PoeRoomDrillFamilyFolder $folder
-            [IO.Directory]::Delete($folder)
-        }
+        if (Test-PoeEntryPresent $folder) { Clear-PoeRoomDrillFamilyFolder $folder }
+        if ($Seats.ContainsKey($family) -and $Seats[$family]) { Set-PoeRoomDrillFamilyFolder $folder $Seats[$family] }
+        elseif (Test-PoeEntryPresent $folder) { [IO.Directory]::Delete($folder) }
     }
     Clear-PoeRoomDrillFolder $Path
+}
+
+# Deletes every window file in rooms-drill (*.json, links removed, never followed).
+function Remove-PoeRoomDrillWindows([string]$Path) {
+    foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
+        if ([IO.Path]::GetFileName($entry) -like '*.json') { Remove-PoeSeatEntry $entry }
+    }
 }
 
 # Deletes every window file (*.json, links removed, never followed) and stops, naming it, on anything else
 # but the two capture folders.
 function Clear-PoeRoomDrillFolder([string]$Path) {
-    foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
-        if ([IO.Path]::GetFileName($entry) -like '*.json') { Remove-PoeSeatEntry $entry }
-    }
+    Remove-PoeRoomDrillWindows $Path
     $left=@(Get-PoeSeatEntryNames $Path | Where-Object { $_ -cnotin @('claude','codex') })
     if ($left.Count) { throw "Unexpected content in $Path ($($left -join ', ')). Inspect and remove it, then run this script again." }
 }

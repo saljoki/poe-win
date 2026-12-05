@@ -95,9 +95,10 @@ $map[$exeFolder]=$protectedFolder
 # Decision 25 as amended after the audit of Part B: the capture folder's rules.
 $seatSidA='S-1-5-21-1111-2222-3333-1101'
 function FamilyAce([string]$Sid,[long]$Mask,[int]$Flags=0) { [pscustomobject]@{Allow=$true;Sid=$Sid;Mask=$Mask;InheritOnly=(($Flags -band 0x8) -ne 0);Flags=$Flags} }
-$familyBase=@((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3))
+$ownerRights=FamilyAce 'S-1-3-4' 0x20000 9
+$familyBase=@((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),$ownerRights)
 Check ((Test-PoeRoomDrillFamilyEvidence (Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3))) $seatSidA) -and
-    (Test-PoeRoomDrillFamilyEvidence (Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x3))) $seatSidA)) 'decision 25: a capture folder owned by Administrators in which only the seat may list and create files passes'
+    (Test-PoeRoomDrillFamilyEvidence (Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x3))) $seatSidA)) 'decision 25: a capture folder owned by Administrators in which only the seat may list and create files, with the OWNER RIGHTS entry, passes'
 foreach ($case in @(@('the seat may create a subfolder',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A7)))),
     @('the seat may delete children',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200E3)))),
     @('the seat may change permissions',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1600A3)))),
@@ -106,12 +107,31 @@ foreach ($case in @(@('the seat may create a subfolder',(Folder 'S-1-5-32-544' (
     @('the seat entry is inherited by folders',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3 2)))),
     @('the seat may not create files',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A1)))),
     @('another account has an entry',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3)+(FamilyAce 'S-1-5-32-545' 0x1200A9)))),
+    @('TrustedInstaller has an allow entry',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3)+(FamilyAce 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' 0x1)))),
     @('another seat has the entry',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce 'S-1-5-21-1111-2222-3333-1102' 0x1200A3)))),
+    @('the seat has two entries',(Folder 'S-1-5-32-544' ($familyBase+(FamilyAce $seatSidA 0x1200A3)+(FamilyAce $seatSidA 0x3)))),
     @('the seat has no entry',(Folder 'S-1-5-32-544' $familyBase)),
+    @('the OWNER RIGHTS entry is missing',(Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),(FamilyAce $seatSidA 0x1200A3)))),
+    @('there are two OWNER RIGHTS entries',(Folder 'S-1-5-32-544' ($familyBase+$ownerRights+(FamilyAce $seatSidA 0x1200A3)))),
+    @('the OWNER RIGHTS entry grants more than READ_CONTROL',(Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),(FamilyAce 'S-1-3-4' 0x20002 9),(FamilyAce $seatSidA 0x1200A3)))),
+    @('the OWNER RIGHTS entry applies to the folder itself',(Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),(FamilyAce 'S-1-3-4' 0x20000 1),(FamilyAce $seatSidA 0x1200A3)))),
+    @('the OWNER RIGHTS entry is inherited by subfolders',(Folder 'S-1-5-32-544' @((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),(FamilyAce 'S-1-3-4' 0x20000 11),(FamilyAce $seatSidA 0x1200A3)))),
     @('the seat owns it',(Folder $seatSidA ($familyBase+(FamilyAce $seatSidA 0x1200A3)))),
     @('it is a link',([pscustomobject]@{Exists=$true;Plain=$false;Owner=$null;DaclPresent=$false;Aces=@()})),
     @('it is missing',$null))) {
     Check (-not (Test-PoeRoomDrillFamilyEvidence $case[1] $seatSidA)) "decision 25: a capture folder fails when $($case[0])"
+}
+# The rules enrolment writes, read back through the portable SDDL reader, pass the rule; the exact match decides
+# whether an existing capture folder is kept or created again.
+$familySddl=Get-PoeRoomDrillFamilySddl $seatSidA
+Check ($familySddl -ceq "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OIIO;RC;;;S-1-3-4)(A;;0x1200a3;;;$seatSidA)") 'decision 25: the capture folder''s rules: SYSTEM and Administrators full control, OWNER RIGHTS READ_CONTROL on files only, the seat list and create files on the folder only'
+$exact=[pscustomobject]@{Exists=$true;Plain=$true;Owner='S-1-5-32-544';DaclPresent=$true;Protected=$true;Aces=@($familyBase+(FamilyAce $seatSidA 0x1200A3))}
+Check (Test-PoeRoomDrillFamilyExact $exact $seatSidA) 'decision 25: a capture folder with exactly the rules enrolment gives it is kept'
+foreach ($case in @(@('inheritance is on',@{Protected=$false}),@('the owner is SYSTEM',@{Owner='S-1-5-18'}),@('the seat may only list and create files',@{Aces=@($familyBase+(FamilyAce $seatSidA 0x3))}),
+    @('an extra deny entry is present',@{Aces=@($familyBase+(FamilyAce $seatSidA 0x1200A3)+[pscustomobject]@{Allow=$false;Sid='S-1-1-0';Mask=0x1;InheritOnly=$false;Flags=0})}))) {
+    $copy=[pscustomobject]@{Exists=$true;Plain=$true;Owner='S-1-5-32-544';DaclPresent=$true;Protected=$true;Aces=$exact.Aces}
+    foreach ($key in $case[1].Keys) { $copy.$key=$case[1][$key] }
+    Check (-not (Test-PoeRoomDrillFamilyExact $copy $seatSidA)) "decision 25: a capture folder is created again when $($case[0])"
 }
 # Decision 25 as amended: the window file is UTF-8 without a byte-order mark.
 $bytes=Get-PoeDrillWindowBytes ([DateTime]::SpecifyKind([DateTime]'2026-12-04T10:00:00',[DateTimeKind]::Utc)) ([DateTime]::SpecifyKind([DateTime]'2026-12-04T10:45:00',[DateTimeKind]::Utc))
@@ -256,7 +276,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $captureFolder 'held'),'seat')
     & {
         function Remove-PoeDrillEntry([string]$Folder,[string]$Name) { }
-        Expect-Refusal { Clear-PoeRoomDrillFamilyFolder $captureFolder } 'still holds 1 entry after deletion (held)' 'decision 25: a capture folder that still holds an entry after deletion stops, naming it'
+        Expect-Refusal { Clear-PoeRoomDrillFamilyFolder $captureFolder } 'Could not delete held from' 'decision 25: a capture folder that still holds an entry after deletion stops, naming it'
     }
     [IO.File]::Delete((Join-Path $captureFolder 'held'))
     [IO.Directory]::CreateDirectory((Join-Path $captureFolder 'sub')) | Out-Null
@@ -294,6 +314,50 @@ try {
     foreach ($folder in $folders) { Remove-PoeRoomSeatDirectory $folder -Everything }
     Remove-PoeRoomDrillFolder (Get-PoeRoomDrillFolder $uninstallRoot)
     Check (@(Get-PoeSeatEntryNames $uninstallRoot).Count -eq 0 -and [IO.File]::ReadAllText($outside) -ceq 'keep') 'uninstall: rooms-drill with its windows, a capture folder and a link, and a seat folder with planted content, are removed; the link target stays'
+    # Item 4 of the second audit: re-enrolment deletes the windows first, empties each capture folder, and never
+    # sets rules on an existing capture folder: one whose rules are not exactly right is removed and created again.
+    $orderDrill=Get-PoeRoomDrillFolder ([IO.Directory]::CreateDirectory((Join-Path $tmp 'enrol-order')).FullName)
+    foreach ($name in @('claude','codex')) { [IO.Directory]::CreateDirectory((Join-Path $orderDrill $name)) | Out-Null; [IO.File]::WriteAllText((Join-Path (Join-Path $orderDrill $name) 'capture-x.json'),'seat') }
+    [IO.File]::WriteAllText((Join-Path $orderDrill 'claude.json'),'{}')
+    $script:events=@(); $script:exact=@(); $script:failRoot=$false
+    & {
+        function New-PoeRoomDrillSecurity($SeatSids) { 'root-rules' }
+        function New-PoeRoomDrillFamilySecurity([string]$SeatSid) { 'family-rules' }
+        function New-PoeProtectedFolder([string]$Path,$Acl) { $script:events+="create $(Split-Path -Leaf $Path) $Acl present $([IO.Directory]::Exists($Path))"; [void][IO.Directory]::CreateDirectory($Path) }
+        function Set-Acl([string]$LiteralPath,$AclObject) {
+            $script:events+="set-acl $(Split-Path -Leaf $LiteralPath) windows $(@(Get-PoeSeatEntryNames $LiteralPath | Where-Object { $_ -like '*.json' }).Count)"
+            if ($script:failRoot) { throw 'root rules failed' }
+        }
+        function Get-PoeFolderEvidence([string]$Path) { [pscustomobject]@{Path=$Path} }
+        function Test-PoeProgramDataGuard($Evidence) { $true }
+        function Test-PoeRoomDrillFamilyEvidence($Evidence,[string]$SeatSid) { $true }
+        function Test-PoeRoomDrillFamilyExact($Evidence,[string]$SeatSid) {
+            $leaf=Split-Path -Leaf $Evidence.Path
+            $script:events+="exact $leaf entries $(@(Get-PoeSeatEntryNames $Evidence.Path).Count)"
+            return ($script:exact -contains $leaf)
+        }
+        try { Set-PoeRoomDrillFolder $orderDrill @{claude=$seatSidA} } catch { $script:events+="error $($_.Exception.Message)" }
+        Check ((($script:events) -join ',') -ceq 'set-acl rooms-drill windows 0,exact claude entries 0,create claude family-rules present False' -and
+            -not (Test-PoeEntryPresent (Join-Path $orderDrill 'codex')) -and (@(Get-PoeSeatEntryNames $orderDrill) -join ',') -ceq 'claude' -and
+            @(Get-PoeSeatEntryNames (Join-Path $orderDrill 'claude')).Count -eq 0) 'item 4: re-enrolment deletes the windows before anything else, empties a capture folder before it looks at its rules, creates one whose rules are not exact again with its rules in the creating call, never sets rules on it, and removes the one of a seat no longer enrolled'
+        $script:events=@(); $script:exact=@('claude')
+        [IO.File]::WriteAllText((Join-Path (Join-Path $orderDrill 'claude') 'capture-y.json'),'seat')
+        Set-PoeRoomDrillFolder $orderDrill @{claude=$seatSidA}
+        Check ((($script:events) -join ',') -ceq 'set-acl rooms-drill windows 0,exact claude entries 0' -and @(Get-PoeSeatEntryNames (Join-Path $orderDrill 'claude')).Count -eq 0) 'item 4: a capture folder whose rules are exactly right is emptied and kept, its rules untouched'
+        $script:events=@(); $script:failRoot=$true
+        [IO.File]::WriteAllText((Join-Path $orderDrill 'codex.json'),'{}')
+        Expect-Refusal { Set-PoeRoomDrillFolder $orderDrill @{claude=$seatSidA} } 'root rules failed' 'item 4: a later step of re-enrolment can fail'
+        Check (-not (Test-PoeEntryPresent (Join-Path $orderDrill 'codex.json'))) 'item 4: re-enrolling ends a window even when a later step fails'
+    }
+    $script:failRoot=$false
+    # The one message for an entry that could not be deleted names it, says a seat process may hold it, and what to do.
+    [IO.File]::WriteAllText((Join-Path (Join-Path $orderDrill 'claude') 'held;name'),'seat')
+    & {
+        function Remove-PoeDrillEntry([string]$Folder,[string]$Name) { throw 'open failed: The process cannot access the file (Windows error 32)' }
+        try { Clear-PoeRoomDrillFamilyFolder (Join-Path $orderDrill 'claude'); $refusal='' } catch { $refusal=$_.Exception.Message }
+        Check ($refusal.StartsWith("Could not delete held;name from $(Join-Path $orderDrill 'claude') (open failed:") -and $refusal.Contains('Something running as the seat may be holding it open.') -and
+            $refusal.Contains('Sign the seat account out or end its processes, then run install\Enable-RoomSeats.ps1 (with -Remove if you were removing) or install\Uninstall.ps1 again')) 'item 4: an entry that cannot be deleted is named, with why a seat process may hold it and what to do'
+    }
     $seatSid='S-1-5-21-1-2-3-1101'
     $opened=[DateTime]::SpecifyKind([DateTime]'2026-12-04T10:00:00',[DateTimeKind]::Utc)
     Expect-Refusal { Open-PoeDrillWindow $tmp 'claude' $seatSid $opened $opened.AddHours(2).AddSeconds(1) } 'at most two hours' 'decision 25: the opening helper refuses a span over two hours'
@@ -455,6 +519,29 @@ Check ($uninstall.Contains("'PoeRooms-Seat-Claude','PoeRooms-Seat-Codex'") -and 
 $drillAssertAt=@(Get-At @(Get-Calls $uninstallAst 'Assert-PoeRoomDrillRemovable'))
 Check ($uninstall.Contains('$seatFolders = Get-PoeRoomSeatFolders (Split-Path $state)') -and @(Get-Calls $uninstallAst 'Get-PoeRoomSeatFolders').Count -eq 1 -and
     $drillAssertAt.Count -eq 1 -and $drillAssertAt[0] -lt ($uninstallChanges | Measure-Object -Minimum).Minimum -and @(Get-Calls $uninstallAst 'Remove-PoeRoomDrillFolder').Count -eq 1) 'decision 25: Uninstall checks rooms-drill before any change and removes it with the seat folders'
+# Item 2 of the second audit: the compiled delete, read as text (it runs on Windows only). No take-over: nothing
+# sets an owner or rules. A refused DELETE is retried with backup intent and the two privileges, which are put
+# back as they were in a finally block. Every open passes FILE_COMPLETE_IF_OPLOCKED and treats an oplock break
+# in progress as a refusal.
+$entrySource=$script:PoeEntrySource
+Check (-not $entrySource.Contains('TakeOver') -and -not $entrySource.Contains('NtSetSecurityObject') -and -not $entrySource.Contains('SeTakeOwnershipPrivilege') -and
+    -not $entrySource.Contains('ConvertStringSecurityDescriptor')) 'item 2: the entry helper never takes an entry over, sets an owner or rewrites rules'
+Check ($entrySource.Contains('NtOpenFile(out handle, access, ref attributes, out io, 7, 0x00200000 | 0x00000100 | options)') -and
+    $entrySource.Contains('if (status == 0x108) { handle.Dispose(); error = 742; return handle; }')) 'item 4: every open of an entry passes FILE_OPEN_REPARSE_POINT and FILE_COMPLETE_IF_OPLOCKED, and an oplock break in progress is a refusal'
+Check ($entrySource.Contains('int error = TryDelete(path, 0x10000, 0, out stage);') -and $entrySource.Contains('if (error == 5) { backup = true; error = TryBackupDelete(path, out stage); }') -and
+    $entrySource.Contains('TryDelete(path, 0x10000 | 0x100, 0x00004000, out stage)') -and $entrySource.Contains('"SeRestorePrivilege"') -and $entrySource.Contains('"SeBackupPrivilege"')) 'item 2: an entry whose rules refuse DELETE is opened again with backup intent for DELETE and FILE_WRITE_ATTRIBUTES, with the restore and backup privileges'
+$restoreAt=$entrySource.IndexOf('finally', $entrySource.IndexOf('static int TryBackupDelete'))
+Check ($restoreAt -gt 0 -and $entrySource.IndexOf('AdjustTokenPrivileges(token, false, ref previous, 0, IntPtr.Zero, IntPtr.Zero)',$restoreAt) -gt $restoreAt -and
+    $entrySource.Contains('ref TwoPrivileges previous, out uint returned') -and [Runtime.InteropServices.Marshal]::SizeOf([type](Get-PoeEntryType).GetNestedType('TwoPrivileges',[Reflection.BindingFlags]'NonPublic')) -eq 28) 'item 2: the privileges'' earlier state is taken in the enabling call and restored in a finally block; TOKEN_PRIVILEGES with two entries is 28 bytes'
+# Item 4 of the second audit: a seat that holds a file open cannot stop the rest of uninstall. The seat folders
+# and rooms-drill go last, each in its own try, and a failure is raised only after everything else.
+$lastOthers=@(Get-At (@(Get-Calls $uninstallAst 'Invoke-PoeWorkerPackage')+@(Get-Calls $uninstallAst 'Remove-NetFirewallRule')+@(Get-Calls $uninstallAst 'Remove-PoeBatchGrants')+
+    @(Get-Calls $uninstallAst 'Remove-LocalUser')+@(Get-Calls $uninstallAst 'Invoke-PoeEnrollmentUpdate')+@(Get-Calls $uninstallAst 'Remove-PoeWorkerRead')))
+$seatRemovalAt=@(Get-At (@(Get-Calls $uninstallAst 'Remove-PoeRoomSeatDirectory')+@(Get-Calls $uninstallAst 'Remove-PoeRoomDrillFolder')))
+$inTry=@((@(Get-Calls $uninstallAst 'Remove-PoeRoomSeatDirectory')+@(Get-Calls $uninstallAst 'Remove-PoeRoomDrillFolder')) | Where-Object {
+    $node=$_.Parent; $found=$false; while ($node) { if ($node -is [Management.Automation.Language.TryStatementAst] -and $node.CatchClauses.Count -and $node.Body.Extent.Text.Contains($_.Extent.Text)) { $found=$true; break }; $node=$node.Parent }; $found })
+Check ($lastOthers.Count -ge 6 -and $seatRemovalAt.Count -eq 2 -and ($seatRemovalAt | Measure-Object -Minimum).Minimum -gt ($lastOthers | Measure-Object -Maximum).Maximum -and $inTry.Count -eq 2 -and
+    $uninstall.Contains('if ($seatFailures.Count) { throw "Uninstall removed everything else.')) 'item 4: Uninstall removes the seat folders and rooms-drill after the worker package, registry, firewall and batch-logon clean-up, and fails only after the rest is done'
 # The window helper checks the folder and the file after it writes, with the worker's rule.
 $seatsAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $install 'RoomSeats.ps1'),[ref]$null,[ref]$null)
 $openFn=$seatsAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Open-PoeDrillWindow'},$true)

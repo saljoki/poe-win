@@ -27,10 +27,6 @@ try {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
         }
     }
-    # Rooms seats: their tasks went with the list above. Each folder is closed, then every file in it
-    # (links removed, never followed) and the folder go; a file the host planted does not stop uninstall.
-    foreach ($folder in $seatFolders) { Remove-PoeRoomSeatDirectory $folder -Everything }
-    Remove-PoeRoomDrillFolder $drillFolder
     . (Join-Path $PSScriptRoot WorkerPackage.ps1)
     $root=Split-Path $state
     $packageSid=$null
@@ -98,5 +94,13 @@ try {
         Restore-PoeOvernightActivation $state
         foreach ($name in @('worker.sid','worker.dpapi','publisher.dpapi','telegram.dpapi','chat.sid','operator.sid','task-owner','worker-package-version','overnight-roles-pending','target-access.json')) { [IO.File]::Delete((Join-Path $state $name)) }
     }
+    # Last, because a process left running as a seat can hold a file in them open: the Rooms seat folders (their
+    # tasks went with the list above; each is closed, then every file in it, links removed and never followed,
+    # and the folder go; a file the host planted does not stop uninstall), then rooms-drill. A failure here
+    # comes after everything else is done, and names what is left.
+    $seatFailures = @()
+    foreach ($folder in $seatFolders) { try { Remove-PoeRoomSeatDirectory $folder -Everything } catch { $seatFailures += $_.Exception.Message } }
+    try { Remove-PoeRoomDrillFolder $drillFolder } catch { $seatFailures += $_.Exception.Message }
+    if ($seatFailures.Count) { throw "Uninstall removed everything else. $($seatFailures -join ' ') If a seat holds it, sign the seat account out or end its processes, then run install\Uninstall.ps1 again." }
 } finally { $guard.Dispose() }
 Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace and versioned binaries retained for operator inspection.'
