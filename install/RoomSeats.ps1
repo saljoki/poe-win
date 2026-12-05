@@ -393,9 +393,23 @@ namespace PoeRoomSeatsHASH
         [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(SafeFileHandle token, bool disableAll, ref OnePrivilege state, uint length, IntPtr previous, IntPtr returned);
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, IntPtr size);
-        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorOwner(IntPtr descriptor, out IntPtr owner, out bool defaulted);
-        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorDacl(IntPtr descriptor, out bool present, out IntPtr dacl, out bool defaulted);
-        [DllImport("advapi32.dll")] static extern uint SetSecurityInfo(SafeFileHandle handle, int type, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+        [DllImport("ntdll.dll")] static extern int NtSetSecurityObject(SafeFileHandle handle, uint information, IntPtr descriptor);
+        [StructLayout(LayoutKind.Sequential)] struct StandardInformation { public long Allocation, End; public uint Links; public byte DeletePending, Directory; }
+        [DllImport("ntdll.dll")] static extern int NtQueryInformationFile(SafeFileHandle handle, out IoStatus io, out StandardInformation info, int length, int kind);
+
+        // FileStandardInformation through a handle opened with FILE_READ_ATTRIBUTES, which the folder's list right
+        // grants; -1 when it cannot be read.
+        static long LinkCount(string path)
+        {
+            int error;
+            using (SafeFileHandle handle = OpenEntry(path, 0x80, out error))
+            {
+                if (error != 0 || handle.IsInvalid) return -1;
+                IoStatus io; StandardInformation info;
+                if (NtQueryInformationFile(handle, out io, out info, Marshal.SizeOf(typeof(StandardInformation)), 5) < 0) return -1;
+                return info.Links;
+            }
+        }
         [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
 
         static string Long(string folder)
@@ -481,6 +495,9 @@ namespace PoeRoomSeatsHASH
         // that give Administrators full control. Still on the entry itself, never following a link.
         static void TakeOver(string path)
         {
+            // A hard link shares its owner and rules with its other names, wherever they are: never taken over.
+            long links = LinkCount(path);
+            if (links != 1) throw new InvalidOperationException(links < 0 ? "its link count could not be read, so it was not taken over" : "it is a hard link with " + links + " names, so it was not taken over");
             SafeFileHandle token;
             if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) throw new Win32Exception(Marshal.GetLastWin32Error(), "open the process token");
             using (token)
@@ -494,20 +511,20 @@ namespace PoeRoomSeatsHASH
             if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)", 1, out descriptor, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error(), "build the take-over rules");
             try
             {
-                IntPtr owner, dacl; bool defaulted, present;
-                if (!GetSecurityDescriptorOwner(descriptor, out owner, out defaulted) || !GetSecurityDescriptorDacl(descriptor, out present, out dacl, out defaulted)) throw new Win32Exception(Marshal.GetLastWin32Error(), "read the take-over rules");
+                // NtSetSecurityObject (as SetKernelObjectSecurity) writes the descriptor as given and reads nothing, with exactly the access each change needs: WRITE_OWNER (granted by the privilege)
+                // for the owner, then WRITE_DAC (granted to the new owner) for the rules; the descriptor's DACL is protected.
                 int error;
                 using (SafeFileHandle handle = OpenEntry(path, 0x80000, out error))
                 {
                     if (error != 0 || handle.IsInvalid) throw new Win32Exception(error, "take ownership (Windows error " + error + ")");
-                    uint result = SetSecurityInfo(handle, 1, 0x1, owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-                    if (result != 0) throw new Win32Exception((int)result, "set the owner (Windows error " + result + ")");
+                    int status = NtSetSecurityObject(handle, 0x1, descriptor);
+                    if (status < 0) { int code = RtlNtStatusToDosError(status); throw new Win32Exception(code, "set the owner (Windows error " + code + ")"); }
                 }
                 using (SafeFileHandle handle = OpenEntry(path, 0x40000, out error))
                 {
                     if (error != 0 || handle.IsInvalid) throw new Win32Exception(error, "open to change rules (Windows error " + error + ")");
-                    uint result = SetSecurityInfo(handle, 1, 0x80000004, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
-                    if (result != 0) throw new Win32Exception((int)result, "set the rules (Windows error " + result + ")");
+                    int status = NtSetSecurityObject(handle, 0x4, descriptor);
+                    if (status < 0) { int code = RtlNtStatusToDosError(status); throw new Win32Exception(code, "set the rules (Windows error " + code + ")"); }
                 }
             }
             finally { LocalFree(descriptor); }
@@ -538,7 +555,12 @@ namespace PoeRoomSeatsHASH
             string path = Long(folder) + "\\" + name;
             string stage;
             int error = TryDelete(path, out stage);
-            if (error == 5) { TakeOver(path); error = TryDelete(path, out stage); }
+            if (error == 5)
+            {
+                try { TakeOver(path); }
+                catch (Exception e) { throw new InvalidOperationException("could not delete an entry of " + folder + ": " + e.Message, e); }
+                error = TryDelete(path, out stage);
+            }
             if (error != 0) throw new Win32Exception(error, stage + " an entry of " + folder + " (Windows error " + error + ")");
         }
     }
