@@ -792,10 +792,11 @@ function Invoke-DrillWorkerProbe {
         try { Start-ScheduledTask -TaskPath '\' -TaskName (Get-PoeRoomSeatTaskName $seat.Family) -ErrorAction Stop }
         catch { $startErrors[$seat.Family] = ConvertTo-DrillSafeText $_.Exception.GetBaseException().Message 200 }
     }
+    # Captures are collected only while no seat worker runs, so none is read while its worker writes it.
     $until = [DateTime]::UtcNow.AddSeconds($timing.ProbeSeconds)
     while ($true) {
-        foreach ($seat in $order) { Save-DrillCaptures $seat -Probe }
-        $missing = @($order | Where-Object { $family = $_.Family; -not $startErrors.ContainsKey($family) -and -not @($run.Probes.ToArray() | Where-Object { $_.Family -ceq $family }).Count })
+        if (-not (Get-DrillSeatProcesses -WorkerOnly).Count) { foreach ($seat in $order) { Save-DrillCaptures $seat -Probe } }
+        $missing = @($order | Where-Object { -not $startErrors.ContainsKey($_.Family) -and (Get-DrillProbeProblem $_.Family $run.Probes.ToArray() '') })
         if (-not $missing.Count -or [DateTime]::UtcNow -ge $until) { break }
         Start-Sleep -Seconds 1
     }

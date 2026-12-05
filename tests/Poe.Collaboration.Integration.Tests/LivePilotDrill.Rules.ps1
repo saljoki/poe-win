@@ -134,7 +134,7 @@ function Get-DrillWithheld { '[withheld by the drill: matched its credential scr
 # U+202A to U+202E, U+2060 to U+2064, U+2066 to U+2069 and U+FEFF.
 function Remove-DrillInvisible($Text) {
     if ($null -eq $Text) { return '' }
-    return [regex]::Replace([string]$Text,'[­؜᠎​-‏‪-‮⁠-⁤⁦-⁩﻿]','')
+    return [regex]::Replace([string]$Text,'[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]','')
 }
 
 # A value as text. Under PowerShell 7 ConvertFrom-Json turns an ISO time into a DateTime; it is written back

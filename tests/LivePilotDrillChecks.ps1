@@ -665,3 +665,9 @@ Check ($cancelAt.Count -eq 1 -and $saveAt.Count -eq 1 -and $cancelAt[0] -gt $sav
 Check ($cleanup.Extent.Text.Contains("if (`$run.BusyAfter.ContainsKey(`$seat.Family))") -and $text -notmatch 'AppData\\\\Local\\\\PoeRooms\\\\drill' -and $text -notmatch "'PoeRooms','drill'") '1, 2.3: captures are read only from the capture folders, and a busy seat''s profile is not listed'
 $snapshot = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-DrillProfileSnapshot' },$true)
 Check ($snapshot.Extent.Text.Contains('EnumerateFileSystemInfos()') -and -not $snapshot.Extent.Text.Contains('GetFileSystemInfos()') -and $snapshot.Extent.Text.Contains("@('.claude','.codex')") -and $snapshot.Extent.Text.Contains('ReparsePoint') -and $snapshot.Extent.Text.Contains('$unreached.Add')) '8: the profile listing walks .claude and .codex first, lazily, never into a reparse point, and names what it did not reach'
+# Windows PowerShell 5.1 reads a script without a byte-order mark in the ANSI code page: the drill's files are ASCII.
+foreach ($file in @((Join-Path $drillFolder 'LivePilotDrill.ps1'),(Join-Path $drillFolder 'LivePilotDrill.Rules.ps1'),(Join-Path $PSScriptRoot '../install/RoomSeats.ps1'),
+    (Join-Path $PSScriptRoot '../install/Enable-RoomSeats.ps1'),(Join-Path $PSScriptRoot '../install/Uninstall.ps1'),$PSCommandPath,(Join-Path $PSScriptRoot 'WindowsRooms.ps1'))) {
+    $bytes = [IO.File]::ReadAllBytes($file)
+    Check (@($bytes | Where-Object { $_ -gt 0x7E -or ($_ -lt 0x20 -and $_ -notin @(9,10,13)) }).Count -eq 0) "$(Split-Path -Leaf $file) is plain ASCII, so Windows PowerShell 5.1 reads it as written"
+}
