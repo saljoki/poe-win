@@ -858,6 +858,9 @@ try {
         $start = [Diagnostics.ProcessStartInfo]::new($Edition.Exe)
         foreach ($argument in @($Edition.Args + $Extra)) { $start.ArgumentList.Add($argument) }
         $start.UseShellExecute = $false; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+        # Started directly, Windows PowerShell would inherit PowerShell 7's module path and load its modules (Get-Acl
+        # then fails); & corrects this for a child it starts, ProcessStartInfo does not.
+        if ($Edition.Name -ceq 'Windows PowerShell') { [void]$start.Environment.Remove('PSModulePath') }
         $process = [Diagnostics.Process]::Start($start)
         $process | Add-Member -NotePropertyName Out -NotePropertyValue $process.StandardOutput.ReadToEndAsync()
         $process | Add-Member -NotePropertyName Err -NotePropertyValue $process.StandardError.ReadToEndAsync()
