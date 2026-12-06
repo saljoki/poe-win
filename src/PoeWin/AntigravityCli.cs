@@ -100,8 +100,9 @@ internal static class AntigravityCli
             {
                 string status = ClassifyFailure(result.Error + "\n" + diagnostics);
                 if (status is "auth" or "limit") throw new ProviderStop("antigravity", status);
-                // The CLI ended before it started a session: refused flags or model, or a changed protocol.
-                if (!result.Finished && !result.Initialized) throw Setup("no-result");
+                // The CLI ended before it started a session: refused flags or model, or a changed protocol. A terminal error it
+                // reported before init (other than sign-in or quota, above) is the same refusal, however the output ended.
+                if (!result.Initialized) throw Setup(result.Finished ? "protocol" : "no-result");
                 throw new InvalidDataException("Antigravity did not complete the requested turn");
             }
             return result.Text;
@@ -153,6 +154,9 @@ internal static class AntigravityCli
             if (total > 4L * MaxEvent) throw Oversize("Antigravity stream too large");
             for (int start = 0; start < count;)
             {
+                // Any byte after a result that came before init: the error that result reported decides at once, before
+                // any size or decoding check can replace it.
+                if (finished && !initialized) throw AfterPreSessionResult();
                 int end = Array.IndexOf(buffer, (byte)'\n', start, count - start);
                 int len = (end < 0 ? count : end) - start;
                 if (line.Length + len > MaxEvent) throw Oversize("Antigravity event too large");
@@ -166,7 +170,7 @@ internal static class AntigravityCli
         return (answer, error, finished, initialized);
 
         // Output too large to be a session before init is a CLI that does not speak the protocol; after init it fails the turn.
-        Exception Oversize(string what) => initialized ? new InvalidDataException(what) : Setup("protocol");
+        Exception Oversize(string what) => initialized ? new InvalidDataException(what) : finished ? AfterPreSessionResult() : Setup("protocol");
 
         // Output after a result that came before init: the CLI never started a session. The error it reported decides,
         // so a signed-out or over-quota CLI is still reported as such; anything else is a protocol mismatch.

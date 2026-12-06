@@ -37,7 +37,8 @@ static class AntigravityChecks
         // A signed-out CLI that fails before the session starts is a sign-in stop, and a structured error still names a quota stop.
         foreach (var (prompt, expected) in new[]{("login","auth"),("login-required","auth"),("quota","limit"),("early-signin","auth"),("quota-object","limit"),
             ("malformed-early-signin","auth"),("malformed-early-quota","limit"),("bad-utf8-early-signin","auth"),("bad-utf8-early-quota","limit"),
-            ("error-then-malformed-signin","auth"),("error-then-malformed-quota","limit")})
+            ("error-then-malformed-signin","auth"),("error-then-malformed-quota","limit"),
+            ("error-then-oversized-signin","auth"),("error-then-oversized-quota","limit")})
         {
             try { Invoke(prompt); throw new Exception("Provider stop was lost"); }
             catch (ProviderStop stop) { check(stop.Provider=="antigravity" && stop.Status==expected,"Antigravity "+expected+" attributed to selected CLI ("+prompt+")"); }
@@ -46,7 +47,8 @@ static class AntigravityChecks
         // It is not a failed turn.
         foreach (var (prompt, reason) in new[]{("wrong-policy","init-permissions"),("wrong-model","init-model"),("wrong-dir","init-cwd"),
             ("empty-stream","no-result"),("terminal-only","protocol"),("early-event","protocol"),("missing-member","protocol"),
-            ("malformed-early","protocol"),("bad-utf8-early","protocol"),("oversized","protocol"),("error-then-malformed","protocol")})
+            ("malformed-early","protocol"),("bad-utf8-early","protocol"),("oversized","protocol"),("error-then-malformed","protocol"),
+            ("flag-error","protocol"),("flag-error-trailing","protocol")})
         {
             try { Invoke(prompt); throw new Exception("Accepted mismatched CLI: "+prompt); }
             catch (ProviderStop stop)
@@ -146,6 +148,25 @@ static class AntigravityChecks
             if (prompt=="bad-utf8-early-quota") Console.Error.WriteLine("Error: RESOURCE_EXHAUSTED");
             WriteRaw(InvalidUtf8Line);
             if (prompt!="bad-utf8-early") Environment.ExitCode=1;
+            return true;
+        }
+        // A refused flag reported as a terminal error before any session, ending at EOF or followed by one stray byte.
+        if (prompt is "flag-error" or "flag-error-trailing")
+        {
+            Emit(new { @event="result",result=new { status="ERROR",error="unknown flag: --strict-mode" } });
+            if (prompt=="flag-error-trailing") Console.Write("?");
+            Environment.ExitCode=1;
+            return true;
+        }
+        // A sign-in or quota error before any session, followed by an unterminated line one byte over the event limit.
+        if (prompt is "error-then-oversized-signin" or "error-then-oversized-quota")
+        {
+            Emit(new { @event="result",result=new { status="ERROR",error=prompt=="error-then-oversized-signin"?"UNAUTHENTICATED":"RESOURCE_EXHAUSTED" } });
+            string block = new string('x',1024*1024);
+            for (int i=0;i<16;i++) Console.Write(block);
+            Console.Write("x");
+            Console.Out.Flush();
+            Environment.ExitCode=1;
             return true;
         }
         // An error result before any session, followed by the malformed line.

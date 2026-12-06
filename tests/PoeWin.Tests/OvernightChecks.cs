@@ -353,7 +353,8 @@ static class OvernightChecks
         // Each case: the stub's output, then the provider stop it must produce (null: the turn fails and uses the attempt).
         foreach (var (prompt,stopStatus) in new (string,string?)[]{("malformed-early","setup"),("malformed",null),
             ("bad-utf8-early","setup"),("bad-utf8-early-signin","auth"),("bad-utf8",null),("oversized","setup"),("oversized-late",null),
-            ("error-then-malformed","setup"),("error-then-malformed-signin","auth"),("error-then-malformed-quota","limit")})
+            ("error-then-malformed","setup"),("error-then-malformed-signin","auth"),("error-then-malformed-quota","limit"),
+            ("flag-error","setup"),("flag-error-trailing","setup"),("error-then-oversized-signin","auth"),("error-then-oversized-quota","limit")})
         {
             bool beforeInit=stopStatus!=null;
             string state=Directory.CreateDirectory(Path.Combine(home,prompt)).FullName;
