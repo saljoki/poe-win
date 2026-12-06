@@ -310,7 +310,9 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
                 cancellation.ThrowIfCancellationRequested();
                 // Only recovery writes recoveredUnknown. Live pause reasons originate in the scheduler.
                 if (item is StateWrite {Reason:RoomReasons.RecoveredUnknown}) throw new ContractException(ErrorCode.Denied);
-                if (item is StateWrite {Reason:RoomReasons.HostStopped or RoomReasons.TurnUnknown})
+                // Contract 2.2: start, pause and cancel are the operator's only state changes. Every other reason
+                // (turnFailed and the rest of 2.5) is a system transition, so only the system actor may write it.
+                if (item is StateWrite {Reason: not (RoomReasons.OperatorStart or RoomReasons.OperatorPause or RoomReasons.OperatorCancel)})
                     Require(mutation.ActorId==Message.SystemSenderId, ErrorCode.Denied);
                 if (item is MessageWrite { SenderKind: SenderKind.Operator } m) Require(m.SenderId == mutation.ActorId, ErrorCode.Denied);
                 room = item switch { StateWrite state => State(q, room, state), MessageWrite msg => Post(q, room, msg), _ => throw new ContractException(ErrorCode.InvalidInput) };
