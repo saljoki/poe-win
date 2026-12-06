@@ -123,27 +123,14 @@ try {
             $response = $http.GetAsync($url).GetAwaiter().GetResult()
             $status = [int]$response.StatusCode
             [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, "HTTP $status")
-            if ($status -in 401,403) { exit 0 }
+            if (Test-PackageDrillAnonymousStatus $status) { exit 0 }
             exit 12
         } catch {
-            $errorObject = $_.Exception
-            while ($errorObject -isnot [Net.Http.HttpRequestException] -and $errorObject.InnerException) {
-                $errorObject = $errorObject.InnerException
-            }
-            if ($errorObject -isnot [Net.Http.HttpRequestException]) { exit 13 }
-            $kind = $errorObject.HttpRequestError.ToString()
-            $cause = $errorObject
-            $types = @($cause.GetType().Name)
-            while ($cause.InnerException) { $cause = $cause.InnerException; $types += $cause.GetType().Name }
-            $causeCode = if ($cause -is [Net.Sockets.SocketException]) { $cause.SocketErrorCode.ToString() } else { $cause.GetType().Name }
-            $native = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode.ToString('X8') } else { $cause.HResult.ToString('X8') }
-            $detail = "$kind $causeCode $native " + ($types -join '/')
-            [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, $detail)
-            # A completed TCP connection to this live mTLS server may close during TLS or before its first HTTP response.
-            if ($kind -in 'SecureConnectionError','ResponseEnded' -or
-                ($kind -eq 'ConnectionError' -and $causeCode -in 'ConnectionReset','ConnectionAborted') -or
-                ($detail -ceq 'Unknown ConnectionAborted 00002745 HttpRequestException/IOException/SocketException') -or
-                ($cause -is [ComponentModel.Win32Exception] -and $native -in '8009030C','8009030E','80090326' -and 'AuthenticationException' -in $types)) { exit 0 }
+            # The refusal rules come from PackageDrill.Rules.ps1, copied above this block in the fixed script.
+            $verdict = Get-PackageDrillRefusal $_.Exception
+            if (!$verdict.Found) { exit 13 }
+            [IO.File]::WriteAllText($env:POE_FIXTURE_STATUS, $verdict.Detail)
+            if ($verdict.Refused) { exit 0 }
             exit 14
         } finally { $http.Dispose(); $cert.Dispose() }
     }
@@ -166,8 +153,11 @@ try {
     $start.Environment['POE_FIXTURE_SID'] = $fixtureUser.SID.Value
     # CreateProcessWithLogonW accepts at most 1,024 command-line characters.
     # The test account can read this fixed script through Program Files and cannot replace it.
+    # The refusal rules travel inside the same fixed script, so the probe reads nothing else.
+    $rules = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'PackageDrill.Rules.ps1'))
+    if ($rules -cmatch '[^\x09\x0A\x0D\x20-\x7E]') { throw 'PackageDrill.Rules.ps1 must be plain ASCII.' }
     $probe = Join-Path $root 'rooms-access-fixture.ps1'
-    Set-Content -LiteralPath $probe -Value $childScript.ToString() -Encoding ascii
+    Set-Content -LiteralPath $probe -Value ($rules + [Environment]::NewLine + $childScript.ToString()) -Encoding ascii
     foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive','-File',$probe)) { $start.ArgumentList.Add($arg) }
     $child = [Diagnostics.Process]::Start($start)
     try {
@@ -179,6 +169,7 @@ try {
     } finally { $child.Dispose() }
     $stillAvailable = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/agents").GetAwaiter().GetResult() | ConvertFrom-Json
     if ($stillAvailable.data.items.Count -ne 2) { throw 'Trusted operator lost access during the ordinary-user probe.' }
+    Write-Host 'PASS trusted operator still served after the anonymous refusal'
     $process.Kill()
     $process.WaitForExit()
     $evidence = @(Get-Content -LiteralPath $hostLog | Where-Object { $_ -cmatch '^Rooms SQLite version [0-9]+(?:\.[0-9]+){2,3}$' })
