@@ -36,6 +36,12 @@ internal static class Program
         var cmd = new RoomCommand(room.Version, Guid.NewGuid());
         return db.AppendAsync(room.RoomId, room.Version, Identity(cmd.IdempotencyKey, op, cmd), [.. writes], None).Result;
     }
+    // System transitions (contract 2.3) are written by the system actor, as the engine's TurnPump does.
+    static Room SystemAppend(IRoomStore db, Room room, string op, params EventWrite[] writes)
+    {
+        var cmd = new RoomCommand(room.Version, Guid.NewGuid());
+        return db.AppendAsync(room.RoomId, room.Version, Identity(cmd.IdempotencyKey, op, cmd) with { ActorId = Message.SystemSenderId }, [.. writes], None).Result;
+    }
     static MessageWrite Text(string text) => new(Guid.NewGuid(), SenderKind.Operator, Operator.ActorId, [], MessageKind.Proposal, null, null, text, [], "fixture", Visibility.Room);
     static Room Start(IRoomStore db, Room room) => Append(db, room, "start", new StateWrite(RoomState.Running, RoomReasons.OperatorStart));
     static Room FreshRunning(IRoomStore db) => Start(db, Append(db, Create(db), "post", Text("brief")));
@@ -155,6 +161,7 @@ internal static class Program
                 Refuses(() => Create(db), ErrorCode.Unavailable, "busy database maps to typed Unavailable"); busy.Rollback();
             }
             AmendmentPauses();
+            SystemReasonWriters();
             ReopenWaitTests();
             CrashTests();
             FormatTests();
@@ -191,6 +198,73 @@ internal static class Program
                 upgraded.RecordDecisionAsync(pending,None).Result.Version==room.Version,"legacy pending request resolves without rewriting original receipt");
         }
         finally { directory.Delete(true); }
+    }
+    // Issue #75: contract 2.2 lists the operator's only state changes (start, pause, cancel); 2.3 and 2.5 leave every other
+    // reason to the system. The store must refuse an operator-identified append of a system reason, leave the room exactly
+    // as it was, and still accept the same reason from the system actor.
+    static readonly string[] SystemOnlyReasons = [RoomReasons.UsageLimited, RoomReasons.AuthRequired, RoomReasons.TimedOut, RoomReasons.Denied,
+        RoomReasons.HostStopped, RoomReasons.TurnUnknown, RoomReasons.TurnFailed, RoomReasons.PolicyDenied, RoomReasons.ContextBudget,
+        RoomReasons.SynthesisRecorded, RoomReasons.TurnPlanFinished, RoomReasons.RoomDeadline, RoomReasons.InternalError];
+    static void SystemReasonWriters()
+    {
+        var dir = FixtureDirectory.Create();
+        try
+        {
+            foreach (var reason in SystemOnlyReasons)
+            {
+                Room room; int events;
+                // Resulting state per contract 2.5.
+                var next = reason switch
+                {
+                    RoomReasons.SynthesisRecorded or RoomReasons.TurnPlanFinished or RoomReasons.RoomDeadline => RoomState.Completed,
+                    RoomReasons.InternalError => RoomState.Failed,
+                    _ => RoomState.Paused,
+                };
+                using (var db = new SqliteRoomStore(dir.FullName))
+                {
+                    room = FreshRunning(db); events = Events(db, room).Items.Length;
+                    var cmd = new RoomCommand(room.Version, Guid.NewGuid());
+                    var write = new StateWrite(next, reason);
+                    Refuses(() => db.AppendAsync(room.RoomId, room.Version, Identity(cmd.IdempotencyKey, "transition", cmd), [write], None),
+                        ErrorCode.Denied, $"operator cannot append {reason}");
+                    if (reason == RoomReasons.TurnFailed)
+                    {
+                        var batch = new RoomCommand(room.Version, Guid.NewGuid());
+                        Refuses(() => db.AppendAsync(room.RoomId, room.Version, Identity(batch.IdempotencyKey, "post", batch), [Text("before the forged failure"), write], None),
+                            ErrorCode.Denied, "operator batch ending in turnFailed is refused whole");
+                    }
+                }
+                using (var reopened = new SqliteRoomStore(dir.FullName))
+                {
+                    var after = reopened.GetAsync(room.RoomId, None).Result;
+                    var history = Events(reopened, room).Items;
+                    Check(after.State == RoomState.Running && after.Version == room.Version && history.Length == events &&
+                        history.All(e => e.Reason != reason) && history.Count(e => e.Message != null) == 1,
+                        $"refused operator {reason} leaves the room Running at the same version after reopen");
+                    // The refused room still holds the host slot and still obeys the operator.
+                    var paused = Append(reopened, after, "pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause));
+                    Check(paused.State == RoomState.Paused && Events(reopened, paused).Items[^1].Reason == RoomReasons.OperatorPause,
+                        $"room refused {reason} still accepts the operator's own pause");
+                    Append(reopened, paused, "cancel", new StateWrite(RoomState.Cancelled, RoomReasons.OperatorCancel));
+                }
+            }
+            // A genuine failure from the system actor is still recorded.
+            Room failed;
+            using (var db = new SqliteRoomStore(dir.FullName))
+            {
+                var room = FreshRunning(db);
+                var cmd = new RoomCommand(room.Version, Guid.NewGuid());
+                var system = Identity(cmd.IdempotencyKey, "transition", cmd) with { ActorId = Message.SystemSenderId };
+                failed = db.AppendAsync(room.RoomId, room.Version, system, [new StateWrite(RoomState.Paused, RoomReasons.TurnFailed)], None).Result;
+            }
+            using (var reopened = new SqliteRoomStore(dir.FullName))
+            {
+                var history = Events(reopened, failed).Items;
+                Check(reopened.GetAsync(failed.RoomId, None).Result.State == RoomState.Paused && history[^1].Reason == RoomReasons.TurnFailed &&
+                    history[^1].State == RoomState.Paused, "system actor still records turnFailed and it survives reopen");
+            }
+        }
+        finally { dir.Delete(true); }
     }
     static void AmendmentPauses()
     {
@@ -376,7 +450,8 @@ internal static class Program
                 RoomState.Completed => RoomReasons.RoomDeadline,
                 _ => RoomReasons.InternalError
             };
-            room = Append(db, room, "stop", new StateWrite(target, reason));
+            room = target is RoomState.Completed or RoomState.Failed
+                ? SystemAppend(db, room, "stop", new StateWrite(target, reason)) : Append(db, room, "stop", new StateWrite(target, reason));
             Refuses(() => db.ClaimAsync(Request(room), room.Version, None), ErrorCode.InvalidState, $"new claim on {target} refused");
             Refuses(() => db.ClaimAsync(req, room.Version, None), ErrorCode.InvalidState, $"existing turn cannot be claimed again on {target}");
             var msg = Answer(req, "late " + target); var result = Success(msg.Content);

@@ -75,6 +75,74 @@ internal static class SettlementChecks
     {
         await OperatorStopThenUnknown(RoomAction.Pause);
         await OperatorStopThenUnknown(RoomAction.Cancel);
+        await GenuineFailureAndForgedFailure();
+    }
+
+    // Reports a genuine provider failure with usage, as an adapter whose turn failed.
+    sealed class FailingSeat(IProviderAdapter adapter) : IProviderAdapter
+    {
+        internal int Calls;
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => adapter.DiscoverAsync(ct);
+        public Task<ProviderHealth> HealthAsync(CancellationToken ct) => adapter.HealthAsync(ct);
+        public Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Calls);
+            return Task.FromResult(new TurnResult(TurnStatus.Failed, null, Usage, "fixture.failed", []));
+        }
+    }
+
+    // Issue #75: the engine still records a genuine turn failure through SQLite, while an operator-identified append of
+    // turnFailed is refused without changing the room (contract 2.2 and 2.3).
+    static async Task GenuineFailureAndForgedFailure()
+    {
+        var actor = new Caller(Guid.NewGuid());
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            Guid roomId;
+            var seats = new List<FailingSeat>();
+            using (var store = new SqliteRoomStore(data))
+            {
+                var engine = Engine(store, actor, a => { var seat = new FailingSeat(a); seats.Add(seat); return seat; });
+                var agents = RoomsPilot.SyntheticIds;
+                var draft = await engine.CreateRoomAsync(actor, new(Guid.NewGuid(), null, "Failure fixture", RoomMode.Roundtable,
+                    [new(agents[0].Agent, "Author"), new(agents[1].Agent, "Reviewer")], RoomLimits.Pilot, Classification.NonSensitive), default);
+                roomId = draft.RoomId;
+                var brief = await engine.PostMessageAsync(actor, roomId, new(draft.Version, Guid.NewGuid(), [], MessageKind.Question, null, "Fail the turn."), default);
+                await engine.CommandAsync(actor, roomId, RoomAction.Start, new(brief.Version, Guid.NewGuid()), default);
+                await engine.StepAsync(actor, roomId, default);
+            }
+            using (var reopened = new SqliteRoomStore(data))
+            {
+                var engine = Engine(reopened, actor, a => { var seat = new FailingSeat(a); seats.Add(seat); return seat; });
+                var room = await reopened.GetAsync(roomId, default);
+                var events = await Events(reopened, roomId);
+                var settled = events.Where(e => e.Kind == EventKind.TurnCompleted).ToArray();
+                Check(room.State == RoomState.Paused && events[^1] is { Kind: EventKind.StateChanged, State: RoomState.Paused, Reason: RoomReasons.TurnFailed } &&
+                    settled.Length == 1 && settled[0].Turn is { Status: TurnStatus.Failed, DiagnosticCode: "fixture.failed" } t && t.Usage == Usage &&
+                    !events.Any(e => e.Message?.TurnId == t.TurnId) && seats.Sum(s => s.Calls) == 1,
+                    "genuine adapter failure: the engine records turnFailed, the Failed turn and its usage through SQLite after reopen");
+                Check(!await engine.StepAsync(actor, roomId, default) && seats.Sum(s => s.Calls) == 1,
+                    "genuine adapter failure: the paused room is not dispatched without an operator start");
+
+                // The operator resumes, then tries to write turnFailed directly to the store under its own identity.
+                var running = await engine.CommandAsync(actor, roomId, RoomAction.Start, new(room.Version, Guid.NewGuid()), default);
+                var before = await Events(reopened, roomId);
+                var forged = new MutationIdentity(actor.ActorId, Guid.NewGuid(), "transition", new string('0', 64));
+                try
+                {
+                    await reopened.AppendAsync(roomId, running.Version, forged, [new StateWrite(RoomState.Paused, RoomReasons.TurnFailed)], default);
+                    throw new InvalidOperationException("FAIL an operator-identified turnFailed append was accepted");
+                }
+                catch (ContractException e) when (e.Code == ErrorCode.Denied) { }
+                var after = await reopened.GetAsync(roomId, default);
+                Check(after.State == RoomState.Running && after.Version == running.Version && (await Events(reopened, roomId)).Length == before.Length,
+                    "operator-identified turnFailed is Denied and leaves the room Running at the same version");
+                var cancelled = await engine.CommandAsync(actor, roomId, RoomAction.Cancel, new(after.Version, Guid.NewGuid()), default);
+                Check(cancelled.State == RoomState.Cancelled, "the room refused a forged turnFailed still obeys the operator");
+            }
+        }
+        finally { Directory.Delete(data, true); }
     }
 
     static async Task OperatorStopThenUnknown(RoomAction action)
