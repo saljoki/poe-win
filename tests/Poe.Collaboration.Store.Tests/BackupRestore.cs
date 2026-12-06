@@ -36,18 +36,21 @@ internal static class BackupRestore
                 running = c.RoomId;
                 foreach (var id in new[] { paused, cancelled, running }) before[id] = Snapshot(db, id);
                 inventory = Ids(db);
-                // While the host runs, its lease makes a whole-directory copy fail at rooms.lock instead of copying a live database.
+                // The lease makes a .NET or ordinary Windows copy of rooms.lock fail while the store is open. It is a hint only:
+                // the database files themselves are not locked between operations, so this does not make a live copy safe.
+                string lockPath = Path.Combine(source.FullName, "rooms.lock");
                 bool refused = false;
-                try { File.Copy(Path.Combine(source.FullName, "rooms.lock"), Path.Combine(Path.GetTempPath(), "poe-lock-" + Guid.NewGuid().ToString("N"))); }
-                catch (IOException) { refused = true; }
-                check(refused, "copying the data directory while the host runs fails at the leased rooms.lock");
+                check(File.Exists(lockPath), "the open store holds rooms.lock in its data directory");
+                try { File.Copy(lockPath, Path.Combine(source.FullName, "lock-copy")); }
+                catch (IOException e) when (e is not FileNotFoundException) { refused = true; }
+                check(refused, "copying rooms.lock while the store is open fails");
             }
             // The host is stopped: the store above is disposed. Back up the entire directory, then lose the original.
             check(!restored.EnumerateFileSystemInfos().Any(), "backup restore target starts empty");
             var files = source.GetFiles();
             foreach (var file in files) file.CopyTo(Path.Combine(restored.FullName, file.Name));
             source.Delete(true);
-            check(files.Any(f => f.Name == "rooms.sqlite") && !Directory.Exists(source.FullName),
+            check(files.Any(f => f.Name == "rooms.sqlite") && files.Any(f => f.Name == "rooms.lock") && !Directory.Exists(source.FullName),
                 $"backup copies the whole stopped data directory ({string.Join(", ", files.Select(f => f.Name).Order())}) and the original is gone");
 
             using (var db = new SqliteRoomStore(restored.FullName))
