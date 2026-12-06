@@ -316,6 +316,7 @@ internal static class Integration
         await CheckStoreRecovery(server,peer);
         await CheckHostShutdown(server,peer,false);
         await CheckHostShutdown(server,peer,true);
+        await SettlementChecks.Run();
         await SeatHostChecks.Run(server,peer);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
