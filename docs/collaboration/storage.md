@@ -21,6 +21,10 @@ Room inventory uses an exclusive canonical UUID cursor. The trusted operator eve
 
 `ExportAsync(roomId, destination, cancellation)` streams a consistent read snapshot. The first JSON line is the canonical v1 room envelope with its high-water version. Each subsequent line is a room event envelope in sequence through that version. Message records include their artifact IDs, hashes and provenance. Protected approval records, claim tokens and tool receipts stay inside SQLite. The operator-authorized host must supply a private destination, discard partial output on cancellation or I/O failure, and publish the finished export atomically. Release a slow destination promptly so its WAL reader can close.
 
+### Backup and restore
+
+Back up with the host stopped. Copy every file in the private data directory, including `rooms.sqlite`, any `-wal` or `-shm` file and `rooms.lock`. Nothing prevents a copy of a running host: the lease makes an ordinary Windows copy report an error at `rooms.lock`, but the database files are still copied, other platforms and snapshot tools are not blocked, and a store recreates a missing `rooms.lock` on start. Discard any copy taken while the host was running. To restore, create a new private directory with the same owner-only ACL, copy the files in and start the host. Startup recovery runs as usual. A restored store keeps each room's state, version and event history and its deduplication receipts, so a replayed mutation returns its original acknowledgement and runs nothing again. Receipts are only as recent as the backup: anything acknowledged after it is forgotten, so restoring an older backup can let a later action run again. `BackupRestore.cs` in the store tests exercises this procedure. How long to retain backups and exports, and where an export may go, are the operator's decisions and are not set here.
+
 Live retention is append-only. Keep room events, decisions and deduplication receipts together for the life of this schema. C11 owns any future operator-approved expiry period and archival procedure. Purging an individual receipt would permit an old action to execute again.
 
 ## Installation, format and upgrades
