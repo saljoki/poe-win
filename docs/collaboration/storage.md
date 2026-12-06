@@ -34,10 +34,11 @@ The owner set these for the pilot (#75). They hold until the owner changes them.
 | Room history (rooms, events, decisions, receipts) | Kept locally in `%ProgramFiles%\PoeWin\rooms\data`, with no expiry, until the owner explicitly deletes it |
 | Automatic deletion | Disabled. Nothing deletes or expires history on a schedule, at startup or on upgrade |
 | Backups | Allowed when the operator starts one, to local storage the operator controls, using the procedure above. Nothing backs up automatically |
-| External export | Disabled. Nothing sends room history off the machine |
+| External export | Disabled. Poe provides no external history export. An enrolled live provider can receive the room messages authorized for its turn |
 
 - **Deleting history** is an explicit operator action, and it removes everything at once. Stop the host and delete the files in the data directory (or move them somewhere you control), keeping the directory itself and its access rules; the next start creates an empty store. The store has no per-room or per-event delete, and its triggers refuse updates and deletes of events and decisions. Deleting the directory also forgets every deduplication receipt, so an action replayed against the new store can run again. Delete or keep backups separately, in the same deliberate way.
 - **Backups** stay with the operator. A backup holds the same private history as the live store, so keep it in storage with the same owner-only access, and delete it when you no longer want that history.
+- **What a provider receives is not an export.** For each turn, `RoomPrompt.Render` puts the room messages authorized for that turn into the prompt sent to the seat's provider. For an enrolled live provider that text leaves the machine under the provider's own terms (see `security.md`). These defaults do not change that; they cover exporting stored history.
 - **Export.** `ExportAsync` writes a room's history only to a stream the calling code supplies, on this machine. No Rooms HTTP route, console action, connector or scheduled job calls it, and the Rooms API has no export, delete, purge or backup route (the Web tests check this). Adding any of them, or any automatic expiry, needs the owner's approval and a change to this section first.
 
 Live retention is append-only. Keep room events, decisions and deduplication receipts together for the life of this schema. C11 owns any future operator-approved expiry period and archival procedure. Purging an individual receipt would permit an old action to execute again.
