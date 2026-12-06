@@ -154,6 +154,7 @@ internal static class Program
                 Refuses(() => Create(db), ErrorCode.Unavailable, "busy database maps to typed Unavailable"); busy.Rollback();
             }
             AmendmentPauses();
+            ReopenWaitTests();
             CrashTests();
             FormatTests();
             UpgradeFormatOne();
@@ -555,6 +556,45 @@ internal static class Program
         return 2;
     }
     static void Hold() { Console.WriteLine("boundary"); Console.Out.Flush(); Thread.Sleep(Timeout.Infinite); }
+    static readonly TimeSpan ReopenBudget = TimeSpan.FromSeconds(10);
+    static void ReopenWaitTests()
+    {
+        var dir = FixtureDirectory.Create();
+        try
+        {
+            using (new SqliteRoomStore(dir.FullName)) { }
+            var lease = Path.Combine(dir.FullName, "rooms.lock");
+            // Another handle keeps rooms.lock exclusive until the second refused open signals its release, so the first
+            // refusal and its probe always meet the held lock.
+            using (var refused = new ManualResetEventSlim())
+            {
+                var holder = new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                var release = Task.Run(() => { refused.Wait(); holder.Dispose(); });
+                int refusals = 0;
+                SqliteRoomStore Open()
+                {
+                    try { return new SqliteRoomStore(dir.FullName); }
+                    catch (ContractException) { if (++refusals == 2) refused.Set(); throw; }
+                }
+                using (var store = ReopenAfterExit.Open(dir.FullName, ReopenBudget, TimeProvider.System, out var trace, Open))
+                    Check(trace.Attempts >= 3 && trace.FirstRefusal?.StartsWith("probe IOException", StringComparison.Ordinal) == true,
+                        "reopen waits for a released rooms.lock and records the refusal");
+                release.Wait(TimeSpan.FromSeconds(10));
+            }
+            // A lock that is never released exhausts the elapsed-time budget and surfaces the store's last refusal.
+            using (new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var budget = TimeSpan.FromMilliseconds(300); var started = Stopwatch.GetTimestamp();
+                try { using var never = ReopenAfterExit.Open(dir.FullName, budget, TimeProvider.System, out _); throw new Exception("FAIL held rooms.lock reopened"); }
+                catch (Exception e) when (e.Message.StartsWith("FAIL reopen after child exit", StringComparison.Ordinal))
+                {
+                    Check(e.InnerException is ContractException { Code: ErrorCode.Unavailable } && Stopwatch.GetElapsedTime(started) >= budget &&
+                        e.Message.Contains("probe IOException", StringComparison.Ordinal), "held rooms.lock times out with the last Unavailable and its cause");
+                }
+            }
+        }
+        finally { dir.Delete(true); }
+    }
     static void CrashTests()
     {
         var dir = FixtureDirectory.Create();
@@ -574,7 +614,9 @@ internal static class Program
                     Refuses(() => { using var db = new SqliteRoomStore(dir.FullName); }, ErrorCode.Unavailable, "live process excludes premature recovery " + stage);
                 }
                 finally { if (!child.HasExited) child.Kill(true); child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)).Wait(); }
-                using var reopened = new SqliteRoomStore(dir.FullName);
+                // Windows can report the child's exit before rooms.lock opens exclusively again (#78); only this reopen waits.
+                using var reopened = ReopenAfterExit.Open(dir.FullName, ReopenBudget, TimeProvider.System, out var trace);
+                if (trace.Attempts > 1) Console.WriteLine($"NOTE {stage} reopen needed {trace.Attempts} attempts over {trace.Waited.TotalMilliseconds:F0} ms; first refusal: {trace.FirstRefusal}");
                 if (stage == "before-commit")
                 {
                     using var raw = Raw(dir.FullName); using var query = raw.CreateCommand(); query.CommandText = "SELECT holds FROM rooms";
