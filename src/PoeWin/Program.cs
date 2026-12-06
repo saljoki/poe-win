@@ -623,27 +623,47 @@ internal static class RoomsPilot
             await base.StartAsync(ct);
         }
         // Amendment 4: stop dispatching (a turn in flight settles as hostStopped), then pause every room still Running so
-        // the host's downtime uses none of its budget. The writes must land even after the shutdown token fires.
+        // the host's downtime uses none of its budget. Report the stop as unsuccessful, by throwing, unless both happened:
+        // the scheduler finished and every pause is durable. Anything less is an unclean exit, and the host must say so.
         public override async Task StopAsync(CancellationToken ct)
         {
             await base.StopAsync(ct);
-            try
+            // base.StopAsync returns when the shutdown budget runs out even if a turn is still settling. That turn has no
+            // durable outcome yet; the scheduler keeps running and settles it when the provider returns.
+            bool finished = ExecuteTask is null || ExecuteTask.IsCompleted;
+            int unpaused = 0;
+            Guid? after = null;
+            while (true)
             {
-                Guid? after = null;
-                while (true)
-                {
-                    var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
-                    foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
-                        await engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None);
-                    if (page.Items.Length < RoomApi.MaxPageSize) break;
-                    after = page.Items[^1].RoomId;
-                }
+                var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
+                foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
+                    if (!await PauseAsync(room.RoomId, ct)) unpaused++;
+                if (page.Items.Length < RoomApi.MaxPageSize) break;
+                after = page.Items[^1].RoomId;
             }
-            catch (Exception e) when (e is not OutOfMemoryException)
+            if (finished && unpaused == 0) return;
+            logger.LogError(new EventId(5102, "RoomsHostStopUnclean"),
+                "Rooms host stop was not clean: scheduler finished {Finished}, rooms left running {Unpaused}. Treat it as an unclean exit.",
+                finished, unpaused);
+            throw new InvalidOperationException("The Rooms host stop was not clean.");
+        }
+
+        // The pause is written with no cancellation, so it is never torn. A busy or briefly unavailable store is retried
+        // within the shutdown budget; each attempt re-reads the room, so a write that landed before an error is not repeated.
+        async Task<bool> PauseAsync(Guid roomId, CancellationToken ct)
+        {
+            for (int attempt = 1; ; attempt++)
             {
-                logger.LogWarning(new EventId(5102, "RoomsHostStopPause"),
-                    "Rooms could not be paused for the host stop ({Reason}); their downtime counts as running time.",
-                    e is ContractException contract ? contract.Code.ToString() : "Unexpected");
+                try { await engine.PauseForHostStopAsync(actor, roomId, CancellationToken.None); return true; }
+                catch (Exception e) when (e is IOException or ContractException { Code: ErrorCode.Unavailable })
+                {
+                    logger.LogWarning(new EventId(5103, "RoomsHostStopRetry"),
+                        "Rooms host-stop pause could not be written ({Reason}, attempt {Attempt}).",
+                        e is ContractException contract ? contract.Code.ToString() : "IO", attempt);
+                    if (ct.IsCancellationRequested) return false;
+                    try { await Task.Delay(TimeSpan.FromMilliseconds(100), ct); }
+                    catch (OperationCanceledException) { return false; }
+                }
             }
         }
         protected override async Task ExecuteAsync(CancellationToken ct)

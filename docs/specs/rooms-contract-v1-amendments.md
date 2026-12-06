@@ -222,6 +222,8 @@ A clean host stop between turns records nothing today. The room stays `Running`,
 3. Paused time does not count (rule 2.8), so the host's downtime uses none of the room's budget. Startup does not resume anything: nothing resumes a room automatically (rule 2.2). The operator decides, and Start re-dispatches the next slot as after any other pause (Amendment 2 point 3).
 4. Only the operator resumes a room. The store enforces the writer for every state change: operator reasons (`operatorStart`, `operatorPause`, `operatorCancel`) are refused with `Denied` when the writer is the system actor, as system reasons already are for any other writer (#82).
 5. An unclean exit cannot record a pause. The room stays `Running` and its downtime counts under rule 2.8, as before; this amendment does not change that.
+   - A host stop is clean only if the scheduler finished, so that any turn in flight has a durable outcome, and every pause in point 1 is durable. A pause that hits a busy or briefly unavailable store is retried within the host's shutdown budget; each attempt re-reads the room, so nothing is written twice.
+   - If the scheduler is still settling a turn when the budget runs out, or a pause still cannot be written, the host reports the stop as unsuccessful. It does not report a clean stop. Such a stop is an unclean exit for this rule. A turn still settling keeps running and settles normally when its provider returns, so an eventual `Unknown` still pauses the room with `turnUnknown` (Amendment 3).
 6. No reason is added and no wire shape or table changes. `schemaVersion` stays 1, existing events are not rewritten, and an older binary reads `Paused / hostStopped` already, so rollback needs no note.
 
 Tests to add:
@@ -229,4 +231,6 @@ Tests to add:
 - Engine on SQLite, controlled clock: a clean host stop between turns records exactly `Paused / hostStopped`. A restart long after the room budget would have run out records nothing more and dispatches nothing. Only an operator Start resumes it, and the remaining budget is what was left at the stop: a turn is still dispatched just before it runs out, and `roomDeadline` is recorded only once that remaining time has passed.
 - Engine: a lost `turnUnknown` pause and an exhausted budget at stop time are recorded as `turnUnknown` and `roomDeadline`, not `hostStopped`.
 - Host: stopping the pilot pump between turns pauses the Running room.
+- Host: with another SQLite writer briefly holding the database, the pause is retried and lands and the stop is clean. With a writer that outlasts the shutdown budget, the stop is reported unsuccessful and the room is still `Running` after reopening.
+- Host: the real host stopped with a short budget while a turn is still finishing its cancellation reports an unsuccessful stop. The claim has no durable outcome at that point; the eventual `Unknown` still settles and pauses the room with `turnUnknown`.
 - Store: the system actor cannot append `operatorStart`, `operatorPause` or `operatorCancel`, and the room is unchanged.
