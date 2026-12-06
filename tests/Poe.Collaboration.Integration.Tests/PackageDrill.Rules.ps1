@@ -26,11 +26,17 @@ function Get-PackageDrillRefusal([Exception]$Exception) {
     $causeCode = if ($cause -is [Net.Sockets.SocketException]) { $cause.SocketErrorCode.ToString() } else { $cause.GetType().Name }
     $native = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode.ToString('X8') } else { $cause.HResult.ToString('X8') }
     $detail = "$kind $causeCode $native $chain"
-    $sspiRefusal = $cause -is [ComponentModel.Win32Exception] -and $native -in '8009030C','8009030E','80090326'
+    # SSPI codes for a handshake the server refused: SEC_E_LOGON_DENIED, SEC_E_NO_CREDENTIALS,
+    # SEC_E_ILLEGAL_MESSAGE and SEC_E_CERT_UNKNOWN. The list is closed: any other Win32 code, such as
+    # SEC_E_UNTRUSTED_ROOT, is not accepted by these two rules.
+    $sspiRefusal = $cause -is [ComponentModel.Win32Exception] -and $native -in '8009030C','8009030E','80090326','80090327'
     # A completed TCP connection to this live mTLS server may close during TLS or before its first HTTP response.
+    # Depending on handshake timing, Windows reports an SSPI refusal under an AuthenticationException, or with
+    # HttpRequestError Unknown directly under an IOException (issue #76).
     $refused = $kind -in 'SecureConnectionError','ResponseEnded' -or
         ($kind -eq 'ConnectionError' -and $causeCode -in 'ConnectionReset','ConnectionAborted') -or
         ($detail -ceq 'Unknown ConnectionAborted 00002745 HttpRequestException/IOException/SocketException') -or
-        ($sspiRefusal -and 'AuthenticationException' -in $types)
+        ($sspiRefusal -and 'AuthenticationException' -in $types) -or
+        ($sspiRefusal -and $kind -ceq 'Unknown' -and $chain -ceq 'HttpRequestException/IOException/Win32Exception')
     return [pscustomobject]@{ Found = $true; Detail = $detail; Refused = [bool]$refused }
 }
