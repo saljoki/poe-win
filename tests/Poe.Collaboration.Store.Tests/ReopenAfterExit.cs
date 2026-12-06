@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Microsoft.Data.Sqlite;
 using Microsoft.Win32.SafeHandles;
 using Poe.Collaboration.Store;
 using Poe.Contracts;
@@ -28,6 +29,8 @@ internal static class ReopenAfterExit
                 try { using (Exclusive(Path.Combine(directory, name))) { } }
                 catch (FileNotFoundException) { }
                 catch (IOException e) { refusal = e; why = name + ": " + Describe(Path.Combine(directory, name), e); break; }
+                // Windows reports a file with a pending delete as access denied rather than a sharing violation.
+                catch (UnauthorizedAccessException e) { refusal = e; why = $"{name}: probe UnauthorizedAccessException 0x{e.HResult:X8}"; break; }
             }
             if (refusal == null)
             {
@@ -38,6 +41,10 @@ internal static class ReopenAfterExit
                     return store;
                 }
                 catch (ContractException e) when (e.Code == ErrorCode.Unavailable) { refusal = e; why = "rooms.lock: " + Describe(Path.Combine(directory, "rooms.lock")); }
+                // The dead child's shared-memory mapping can outlive its file handles, so SQLite may still report a disk
+                // I/O error (10) while Initialize starts its transaction. Retried under the same budget; a persistent
+                // error still surfaces as FAIL with this exception inside.
+                catch (SqliteException e) when (e.SqliteErrorCode == 10) { refusal = e; why = $"Initialize: SQLite error {e.SqliteErrorCode} ({e.SqliteExtendedErrorCode})"; }
             }
             first ??= why;
             refused?.Invoke();
