@@ -63,6 +63,7 @@ internal static class Program
     static int Main(string[] args)
     {
         if (args is ["--crash-fixture", var path, var stage]) return CrashChild(path, stage);
+        if (args is ["--crash-repeat", var n]) return int.TryParse(n, out var count) && count > 0 ? CrashRepeat(count) : 2;
         if (args.Length != 0) return 2;
         var dir = FixtureDirectory.Create();
         try
@@ -557,15 +558,52 @@ internal static class Program
     }
     static void Hold() { Console.WriteLine("boundary"); Console.Out.Flush(); Thread.Sleep(Timeout.Infinite); }
     static readonly TimeSpan ReopenBudget = TimeSpan.FromSeconds(10);
+
+    // Runs body, then cleanup. If body failed, a cleanup failure (for example Windows still holding a handle in the
+    // fixture directory) is logged and the original exception propagates; if body passed, a cleanup failure propagates.
+    internal static void Guarded(Action body, Action cleanup)
+    {
+        try { body(); }
+        catch (Exception)
+        {
+            try { cleanup(); }
+            catch (Exception secondary) { Console.WriteLine($"NOTE cleanup also failed after the primary failure: {secondary.GetType().Name} 0x{secondary.HResult:X8} {secondary.Message}"); }
+            throw;
+        }
+        cleanup();
+    }
+    static void InFixture(Action<DirectoryInfo> body) { var dir = FixtureDirectory.Create(); Guarded(() => body(dir), () => dir.Delete(true)); }
+
+    // A TimeProvider whose clock moves only when the test advances it.
+    sealed class ControlledTime : TimeProvider
+    {
+        long ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref ticks);
+        public void Advance(TimeSpan by) => Interlocked.Add(ref ticks, by.Ticks);
+        public TimeSpan Now => TimeSpan.FromTicks(Interlocked.Read(ref ticks));
+    }
+    static Exception Thrown(Action action, string name)
+    {
+        try { action(); } catch (Exception e) { return e; }
+        throw new Exception("FAIL " + name + " did not throw");
+    }
+
     static void ReopenWaitTests()
     {
-        var dir = FixtureDirectory.Create();
-        try
+        // Cleanup never hides the failure that caused it, and still reports its own failure when nothing else failed.
+        var primary = new InvalidOperationException("primary"); var secondary = new IOException("cleanup");
+        Check(ReferenceEquals(Thrown(() => Guarded(() => throw primary, () => throw secondary), "guarded primary"), primary), "a cleanup failure preserves the original exception");
+        Check(ReferenceEquals(Thrown(() => Guarded(() => { }, () => throw secondary), "guarded cleanup"), secondary), "a cleanup failure alone still surfaces");
+
+        InFixture(dir =>
         {
             using (new SqliteRoomStore(dir.FullName)) { }
+            var lockPath = Path.Combine(dir.FullName, "rooms.lock");
             // Another handle keeps the file exclusive until the helper reports its first refusal, so that refusal always
             // meets the held file and a single attempt can never succeed.
-            foreach (var (name, prefix) in new[] { ("rooms.lock", "rooms.lock: probe IOException"), ("rooms.sqlite", "rooms.sqlite: probe IOException") })
+            foreach (var (name, prefix) in new[] { ("rooms.lock", "store refused: ContractException Unavailable; independent rooms.lock probe: probe IOException"),
+                ("rooms.sqlite", "pre-wait rooms.sqlite held: probe IOException") })
             {
                 using var refused = new ManualResetEventSlim();
                 var holder = new FileStream(Path.Combine(dir.FullName, name), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
@@ -576,23 +614,101 @@ internal static class Program
                 Check(release.Wait(TimeSpan.FromSeconds(10)), $"{name} holder released");
             }
             // A lock that is never released exhausts the elapsed-time budget and surfaces the store's last refusal.
-            using (new FileStream(Path.Combine(dir.FullName, "rooms.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            using (new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
                 var budget = TimeSpan.FromMilliseconds(300); var started = Stopwatch.GetTimestamp();
-                try { using var never = ReopenAfterExit.Open(dir.FullName, budget, TimeProvider.System, out _); throw new Exception("FAIL held rooms.lock reopened"); }
-                catch (Exception e) when (e.Message.StartsWith("FAIL reopen after child exit", StringComparison.Ordinal))
-                {
-                    Check(e.InnerException is ContractException { Code: ErrorCode.Unavailable } && Stopwatch.GetElapsedTime(started) >= budget &&
-                        e.Message.Contains("last refusal: rooms.lock: probe IOException", StringComparison.Ordinal), "held rooms.lock times out with the last Unavailable and its cause");
-                }
+                var e = Thrown(() => { using var never = ReopenAfterExit.Open(dir.FullName, budget, TimeProvider.System, out _); }, "held rooms.lock");
+                Check(e.Message.StartsWith("FAIL reopen after child exit still refused", StringComparison.Ordinal) &&
+                    e.InnerException is ContractException { Code: ErrorCode.Unavailable } && Stopwatch.GetElapsedTime(started) >= budget &&
+                    e.Message.Contains("last refusal: store refused: ContractException Unavailable; independent rooms.lock probe: probe IOException", StringComparison.Ordinal),
+                    "held rooms.lock times out with the last Unavailable and its cause");
             }
-        }
-        finally { dir.Delete(true); }
+
+            // Scripted cases: a controlled clock, scripted store results and a pause that only advances the clock.
+            var budget10 = TimeSpan.FromMilliseconds(100);
+            SqliteRoomStore Real() => new(dir.FullName);
+            ReopenAfterExit.Seams Script(ControlledTime clock, Func<int, SqliteRoomStore> open, Action<string, int>? probe = null, List<TimeSpan>? starts = null)
+            {
+                int opens = 0, probes = 0;
+                return new(_ => { starts?.Add(clock.Now); return open(++opens); },
+                    path => { probe?.Invoke(path, path.EndsWith("rooms.sqlite", StringComparison.Ordinal) ? ++probes : probes); ReopenAfterExit.Real.ProbeExclusive(path); },
+                    clock.Advance);
+            }
+
+            {   // SQLite error 10 from Initialize is retried, then the real store opens.
+                var clock = new ControlledTime();
+                using var store = ReopenAfterExit.Open(dir.FullName, budget10, clock, out var trace, seams: Script(clock,
+                    n => n == 1 ? throw new SqliteException("disk I/O error", 10, 4618) : Real()));
+                Check(trace.Attempts == 2 && trace.FirstRefusal?.StartsWith("store refused: SqliteException error 10 extended 4618; independent rooms.lock probe: probe opened", StringComparison.Ordinal) == true,
+                    "SQLite error 10 is retried and reported with the lock probe separately");
+            }
+            {   // Access denied on a SQLite file (pending delete) is retried, then the real store opens.
+                var clock = new ControlledTime();
+                using var store = ReopenAfterExit.Open(dir.FullName, budget10, clock, out var trace, seams: Script(clock, _ => Real(),
+                    (path, n) => { if (n == 1 && path.EndsWith("rooms.sqlite", StringComparison.Ordinal)) throw new UnauthorizedAccessException("pending delete"); }));
+                Check(trace.Attempts == 2 && trace.FirstRefusal?.StartsWith("pre-wait rooms.sqlite denied: probe UnauthorizedAccessException", StringComparison.Ordinal) == true,
+                    "access denied in the pre-wait is retried and reported");
+            }
+            {   // The constructor's Unavailable with a free rooms.lock (SQLite contention) is told apart from a held lease.
+                var clock = new ControlledTime();
+                using var store = ReopenAfterExit.Open(dir.FullName, budget10, clock, out var trace, seams: Script(clock,
+                    n => n == 1 ? throw new ContractException(ErrorCode.Unavailable) : Real()));
+                Check(trace.Attempts == 2 && trace.FirstRefusal?.StartsWith("store refused: ContractException Unavailable; independent rooms.lock probe: probe opened", StringComparison.Ordinal) == true,
+                    "Unavailable with a free rooms.lock reports the store error and the lock probe separately");
+            }
+            // Unrelated errors propagate unchanged on the first attempt, with no pause.
+            foreach (var (label, unrelated) in new (string, Exception)[] { ("InvalidOperationException", new InvalidOperationException("unrelated")),
+                ("SQLite corrupt (11)", new SqliteException("corrupt", 11)), ("ContractException UnsupportedVersion", new ContractException(ErrorCode.UnsupportedVersion)) })
+            {
+                var clock = new ControlledTime(); int opens = 0;
+                var e = Thrown(() => ReopenAfterExit.Open(dir.FullName, budget10, clock, out _, seams: Script(clock, _ => { opens++; throw unrelated; })), label);
+                Check(ReferenceEquals(e, unrelated) && opens == 1 && clock.Now == TimeSpan.Zero, $"unrelated {label} propagates at once without retry");
+            }
+            {
+                var clock = new ControlledTime(); var unrelated = new InvalidOperationException("probe bug");
+                var e = Thrown(() => ReopenAfterExit.Open(dir.FullName, budget10, clock, out _, seams: Script(clock, _ => Real(), (_, _) => throw unrelated)), "probe unrelated");
+                Check(ReferenceEquals(e, unrelated), "unrelated pre-wait error propagates at once");
+            }
+            {   // No attempt starts after the deadline: refusals stop at the cutoff and the last error is inside.
+                var clock = new ControlledTime(); var starts = new List<TimeSpan>();
+                var e = Thrown(() => ReopenAfterExit.Open(dir.FullName, budget10, clock, out _, seams: Script(clock, _ => throw new ContractException(ErrorCode.Unavailable), starts: starts)), "deadline");
+                Check(e.InnerException is ContractException { Code: ErrorCode.Unavailable } && starts.Count == 10 && starts.All(t => t < budget10) && clock.Now == budget10,
+                    "retries stop at the deadline and no attempt starts after it");
+            }
+            {   // A refusal that itself ends past the deadline is not followed by a pause or another attempt.
+                var clock = new ControlledTime(); int opens = 0;
+                var e = Thrown(() => ReopenAfterExit.Open(dir.FullName, budget10, clock, out _, seams: Script(clock, _ => { opens++; clock.Advance(TimeSpan.FromMilliseconds(150)); throw new SqliteException("disk I/O error", 10); })), "slow refusal");
+                Check(e.InnerException is SqliteException { SqliteErrorCode: 10 } && opens == 1 && clock.Now == TimeSpan.FromMilliseconds(150), "a refusal past the deadline ends the wait without another attempt");
+            }
+            {   // A success after the deadline is rejected and the late store is released.
+                var clock = new ControlledTime();
+                var e = Thrown(() => ReopenAfterExit.Open(dir.FullName, budget10, clock, out _, seams: Script(clock, n =>
+                {
+                    if (n == 1) throw new ContractException(ErrorCode.Unavailable);
+                    var late = Real(); clock.Advance(TimeSpan.FromMilliseconds(120)); return late;
+                })), "late success");
+                Check(e.Message.StartsWith("FAIL reopen after child exit succeeded late at 130 ms (budget 100 ms; that store open took 120 ms)", StringComparison.Ordinal),
+                    "a reopen that succeeds after the deadline fails");
+                using var again = new SqliteRoomStore(dir.FullName);
+                Check(true, "the late store was disposed and released rooms.lock");
+            }
+        });
     }
-    static void CrashTests()
+    static int CrashRepeat(int count)
     {
-        var dir = FixtureDirectory.Create();
-        try
+        Console.WriteLine($"ProcessPath={Environment.ProcessPath}");
+        int ok = 0, failed = 0;
+        for (int i = 1; i <= count; i++)
+        {
+            try { CrashTests(); ok++; }
+            catch (Exception e) { failed++; Console.WriteLine($"ITER {i} FAIL {e.ToString().ReplaceLineEndings(" | ")}"); }
+        }
+        Console.WriteLine($"SUMMARY iterations={count} passed={ok} failed={failed}");
+        // Any failed iteration fails the run.
+        return failed == 0 && ok == count ? 0 : 1;
+    }
+    static void CrashTests() => InFixture(dir =>
+    {
         {
             Room room; using (var store = new SqliteRoomStore(dir.FullName)) room = FreshRunning(store);
             foreach (var stage in new[] { "before-commit", "after-claim" })
@@ -610,7 +726,8 @@ internal static class Program
                 finally { if (!child.HasExited) child.Kill(true); child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)).Wait(); }
                 // Windows can report the child's exit before rooms.lock opens exclusively again (#78); only this reopen waits.
                 using var reopened = ReopenAfterExit.Open(dir.FullName, ReopenBudget, TimeProvider.System, out var trace);
-                if (trace.Attempts > 1) Console.WriteLine($"NOTE {stage} reopen needed {trace.Attempts} attempts over {trace.Waited.TotalMilliseconds:F0} ms; first refusal: {trace.FirstRefusal}");
+                if (trace.Attempts > 1) Console.WriteLine($"NOTE child={child.Id} {stage} reopen needed {trace.Attempts} attempts over {trace.Waited.TotalMilliseconds:F0} ms " +
+                    $"(last store open {trace.LastOpen.TotalMilliseconds:F0} ms); first refusal: {trace.FirstRefusal}");
                 if (stage == "before-commit")
                 {
                     using var raw = Raw(dir.FullName); using var query = raw.CreateCommand(); query.CommandText = "SELECT holds FROM rooms";
@@ -626,6 +743,5 @@ internal static class Program
                 }
             }
         }
-        finally { dir.Delete(true); }
-    }
+    });
 }
