@@ -165,7 +165,12 @@ internal static class AntigravityCli
         void ParseEvent()
         {
             if (finished) throw new InvalidDataException("Unexpected data after the Antigravity result");
-            using var record = JsonDocument.Parse(line.ToString(), new JsonDocumentOptions { AllowDuplicateProperties=false });
+            JsonDocument record;
+            // A line that is not JSON is a protocol mismatch like any other: before init the CLI does not speak the
+            // protocol and the provider is deferred; after init the turn fails and uses its attempt.
+            try { record = JsonDocument.Parse(line.ToString(), new JsonDocumentOptions { AllowDuplicateProperties=false }); }
+            catch (JsonException) { throw Mismatch(); }
+            using var parsed = record;
             line.Clear();
             var root = record.RootElement;
             // A record without the documented members is a protocol mismatch, as is an unknown event.

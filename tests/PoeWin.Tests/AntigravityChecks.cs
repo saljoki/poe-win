@@ -4,21 +4,26 @@ using PoeWin;
 static class AntigravityChecks
 {
     const string Multiline = "/review \"a file\"\nsecond line 🌙";
+    // The one malformed stream line used on both sides of init.
+    internal const string MalformedLine = "{";
+
+    // The test executable doubles as the Antigravity stub. The production child receives no runtime overrides, so on a
+    // portable host whose .NET installation lives outside the system search path, a small script launches it.
+    internal static string StubExecutable(string directory)
+    {
+        if (OperatingSystem.IsWindows()) return Environment.ProcessPath!;
+        var framework = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
+        string dotnet = Path.Combine(framework.Parent!.Parent!.Parent!.FullName,"dotnet");
+        string executable = Path.Combine(directory,"agy-stub");
+        static string Quote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
+        File.WriteAllText(executable,"#!/bin/sh\nexec "+Quote(dotnet)+" "+Quote(Path.Combine(AppContext.BaseDirectory,"PoeWin.Tests.dll"))+" \"$@\"\n");
+        File.SetUnixFileMode(executable,UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        return executable;
+    }
     public static void Run(string directory, Action<bool,string> check)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
-        string executable = Environment.ProcessPath!;
-        if (!OperatingSystem.IsWindows())
-        {
-            // The production child receives no runtime overrides. Use the same filter even on a
-            // portable test host whose .NET installation lives outside the system search path.
-            var framework = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
-            string dotnet = Path.Combine(framework.Parent!.Parent!.Parent!.FullName,"dotnet");
-            executable = Path.Combine(directory,"agy-stub");
-            static string Quote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
-            File.WriteAllText(executable,"#!/bin/sh\nexec "+Quote(dotnet)+" "+Quote(Path.Combine(AppContext.BaseDirectory,"PoeWin.Tests.dll"))+" \"$@\"\n");
-            File.SetUnixFileMode(executable,UnixFileMode.UserRead | UnixFileMode.UserExecute);
-        }
+        string executable = StubExecutable(directory);
         string Invoke(string prompt,string role="Reviewer") =>
             SubscriptionCli.Invoke(role, executable, prompt, timeout.Token, "antigravity").GetAwaiter().GetResult();
         string? previous = Environment.GetEnvironmentVariable("GEMINI_API_KEY");
@@ -30,15 +35,17 @@ static class AntigravityChecks
         }
         finally { Environment.SetEnvironmentVariable("GEMINI_API_KEY", previous); }
         // A signed-out CLI that fails before the session starts is a sign-in stop, and a structured error still names a quota stop.
-        foreach (var (prompt, expected) in new[]{("login","auth"),("login-required","auth"),("quota","limit"),("early-signin","auth"),("quota-object","limit")})
+        foreach (var (prompt, expected) in new[]{("login","auth"),("login-required","auth"),("quota","limit"),("early-signin","auth"),("quota-object","limit"),
+            ("malformed-early-signin","auth"),("malformed-early-quota","limit")})
         {
             try { Invoke(prompt); throw new Exception("Provider stop was lost"); }
-            catch (ProviderStop stop) { check(stop.Provider=="antigravity" && stop.Status==expected,"Antigravity "+expected+" attributed to selected CLI"); }
+            catch (ProviderStop stop) { check(stop.Provider=="antigravity" && stop.Status==expected,"Antigravity "+expected+" attributed to selected CLI ("+prompt+")"); }
         }
         // A CLI, profile or protocol that does not match the adapter before the session starts defers the provider.
         // It is not a failed turn.
         foreach (var (prompt, reason) in new[]{("wrong-policy","init-permissions"),("wrong-model","init-model"),("wrong-dir","init-cwd"),
-            ("empty-stream","no-result"),("terminal-only","protocol"),("early-event","protocol"),("missing-member","protocol")})
+            ("empty-stream","no-result"),("terminal-only","protocol"),("early-event","protocol"),("missing-member","protocol"),
+            ("malformed-early","protocol")})
         {
             try { Invoke(prompt); throw new Exception("Accepted mismatched CLI: "+prompt); }
             catch (ProviderStop stop)
@@ -53,6 +60,9 @@ static class AntigravityChecks
             catch (Exception e) when (e is InvalidDataException or JsonException)
             { check(true,"Rejected Antigravity "+prompt); }
         }
+        // The same malformed line after a valid init fails the turn as invalid data, never as a provider stop.
+        try { Invoke("malformed"); throw new Exception("Accepted a malformed line after init"); }
+        catch (Exception e) { check(e is InvalidDataException && e is not ProviderStop,"a malformed line after init fails the turn ("+e.GetType().Name+")"); }
         try
         {
             SubscriptionCli.Invoke("Reviewer",Path.Combine(directory,"no-such-agy"),Multiline,timeout.Token,"antigravity").GetAwaiter().GetResult();
@@ -120,6 +130,14 @@ static class AntigravityChecks
             Environment.ExitCode=1;
             return true;
         }
+        if (prompt is "malformed-early" or "malformed-early-signin" or "malformed-early-quota")
+        {
+            if (prompt=="malformed-early-signin") Console.Error.WriteLine("Error: authentication required. Please sign in.");
+            if (prompt=="malformed-early-quota") Console.Error.WriteLine("Error: RESOURCE_EXHAUSTED");
+            Console.WriteLine(MalformedLine);
+            if (prompt!="malformed-early") Environment.ExitCode=1;
+            return true;
+        }
         if (prompt=="early-event") { Emit(new { @event="control_request", control_request=new { tool="run_command" } }); return true; }
         if (prompt=="missing-member") { Console.WriteLine("{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-neon-high\"}}"); return true; }
         if (prompt!="terminal-only")
@@ -132,7 +150,7 @@ static class AntigravityChecks
         if (prompt=="unknown-event") { Emit(new { @event="control_request", control_request=new { tool="run_command" } }); return true; }
         if (prompt=="tool-field") { Emit(new { @event="step_update", step_update=new {step_type="agent_response",tool_name="run_command"} }); return true; }
         if (prompt=="duplicate-key") { Console.WriteLine("{\"event\":\"step_update\",\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"wrong\"}}"); return true; }
-        if (prompt=="malformed") { Console.WriteLine("{"); return true; }
+        if (prompt=="malformed") { Console.WriteLine(MalformedLine); return true; }
         Emit(new { @event="step_update", step_update=new { step_type=prompt=="tool"?"tool":"agent_response",text_delta="intermediate" } });
         if (prompt=="unfinished") return true;
         if (prompt=="quota-object")
