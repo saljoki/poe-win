@@ -100,6 +100,7 @@ static class OvernightChecks
         RateLimitedAttempts(state,Check);
         PlanApproval(state,Check);
         ProviderEnrollment(state,Check);
+        AntigravityMalformedStartup(state,Check);
         Lifecycle(Check);
         var leakState=Directory.CreateDirectory(Path.Combine(state,"credential-case")).FullName;
         string token="gh"+"p_"+new string('A',36);
@@ -339,6 +340,45 @@ static class OvernightChecks
             github.RateLimitedPath=null;
             check(pipe.Tick() && queue.Read().Single().Value.State==(plan ? "awaiting_plan" : "review"),
                 (plan ? "planning" : "building")+" resumes after GitHub throttling clears");
+        }
+    }
+
+    // The same malformed stream line from the real Antigravity adapter, through a real build. Before a valid init the CLI
+    // does not speak the protocol: the provider is deferred and the job keeps its attempt. After a valid init the prompt is
+    // in play: the turn fails and the attempt is used.
+    static void AntigravityMalformedStartup(string root,Action<bool,string> check)
+    {
+        var home=Directory.CreateDirectory(Path.Combine(root,"antigravity-malformed")).FullName;
+        string executable=AntigravityChecks.StubExecutable(home);
+        foreach (var (prompt,beforeInit) in new[]{("malformed-early",true),("malformed",false)})
+        {
+            string state=Directory.CreateDirectory(Path.Combine(home,prompt)).FullName;
+            using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(40));
+            var jobs=new Jobs { AuthorProvider="antigravity", AuthorCall=() =>
+            {
+                SubscriptionCli.Invoke("Author",executable,prompt,timeout.Token,"antigravity").GetAwaiter().GetResult();
+                throw new Exception("The malformed stream produced an answer");
+            } };
+            using var handler=new RepoService();
+            using var http=new HttpClient(handler);
+            var pipe=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs);
+            Exception? stopped=null;
+            try { pipe.Tick(); } catch (Exception e) { stopped=e; }
+            var entry=new QueueStore(state).Read().Single().Value;
+            var ledger=new RunStore(state).Rows().Last();
+            string status=ledger.GetProperty("status").GetString()!;
+            if (beforeInit)
+            {
+                check(stopped is ProviderStop { Provider:"antigravity", Status:"setup", Reason:"protocol" } && entry.Attempts==0 && entry.State=="ready" &&
+                    ProviderStop.Blocked(state,"antigravity")=="setup" && status=="setup" && !pipe.Tick() && jobs.Authors==1,
+                    "malformed line before init defers Antigravity and the job keeps its attempt ("+stopped?.GetType().Name+", attempts "+entry.Attempts+", "+entry.State+")");
+            }
+            else
+            {
+                check(stopped is InvalidDataException && stopped is not ProviderStop && entry.Attempts==1 &&
+                    ProviderStop.Blocked(state,"antigravity")==null && status=="fail",
+                    "the same malformed line after init fails the turn and uses the attempt ("+stopped?.GetType().Name+", attempts "+entry.Attempts+", "+entry.State+")");
+            }
         }
     }
 
@@ -617,7 +657,7 @@ static class OvernightChecks
     {
         public string AuthorProvider {get;set;}="codex";
         public string ReviewerProvider {get;set;}="claude";
-        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits; public bool BadVerdict;
+        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public Func<Edit[]>? AuthorCall; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits; public bool BadVerdict;
         public string Plan(QueueEntry e,Snapshot s,string rejectedPlan,string? operatorNote)
         {
             PlanFeedback=rejectedPlan+"|"+operatorNote;
@@ -628,6 +668,7 @@ static class OvernightChecks
         {
             Feedback=feedback; Authors++;
             if (AuthorStop!=null) throw AuthorStop;
+            if (AuthorCall!=null) return AuthorCall();
             if (s.Head!=Base || e.Spec!=Spec) throw new Exception("Wrong author inputs");
             return AuthorEdits ?? [new("src/result.txt","new")];
         }
