@@ -165,6 +165,12 @@ internal static class Program
             ReopenWaitTests();
             CrashTests();
             FormatTests();
+            BackupRestore.Run(FreshRunning, (db, room, op, writes) =>
+            {
+                var cmd = new RoomCommand(room.Version, Guid.NewGuid());
+                var mutation = Identity(cmd.IdempotencyKey, op, cmd);
+                return (db.AppendAsync(room.RoomId, room.Version, mutation, [.. writes], None).Result, mutation);
+            }, r => Request(r), Answer, Text, Check);
             UpgradeFormatOne();
         }
         finally { dir.Delete(true); }
