@@ -350,8 +350,12 @@ static class OvernightChecks
     {
         var home=Directory.CreateDirectory(Path.Combine(root,"antigravity-malformed")).FullName;
         string executable=AntigravityChecks.StubExecutable(home);
-        foreach (var (prompt,beforeInit) in new[]{("malformed-early",true),("malformed",false)})
+        // Each case: the stub's output, then the provider stop it must produce (null: the turn fails and uses the attempt).
+        foreach (var (prompt,stopStatus) in new (string,string?)[]{("malformed-early","setup"),("malformed",null),
+            ("bad-utf8-early","setup"),("bad-utf8-early-signin","auth"),("bad-utf8",null),("oversized","setup"),("oversized-late",null),
+            ("error-then-malformed","setup"),("error-then-malformed-signin","auth"),("error-then-malformed-quota","limit")})
         {
+            bool beforeInit=stopStatus!=null;
             string state=Directory.CreateDirectory(Path.Combine(home,prompt)).FullName;
             using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(40));
             var jobs=new Jobs { AuthorProvider="antigravity", AuthorCall=() =>
@@ -367,17 +371,21 @@ static class OvernightChecks
             var entry=new QueueStore(state).Read().Single().Value;
             var ledger=new RunStore(state).Rows().Last();
             string status=ledger.GetProperty("status").GetString()!;
+            string seen=$"{stopped?.GetType().Name}{(stopped is ProviderStop p ? "/"+p.Status : "")}, attempts {entry.Attempts}, {entry.State}, ledger {status}";
             if (beforeInit)
             {
-                check(stopped is ProviderStop { Provider:"antigravity", Status:"setup", Reason:"protocol" } && entry.Attempts==0 && entry.State=="ready" &&
-                    ProviderStop.Blocked(state,"antigravity")=="setup" && status=="setup" && !pipe.Tick() && jobs.Authors==1,
-                    "malformed line before init defers Antigravity and the job keeps its attempt ("+stopped?.GetType().Name+", attempts "+entry.Attempts+", "+entry.State+")");
+                check(stopped is ProviderStop { Provider:"antigravity" } stop && stop.Status==stopStatus && (stopStatus!="setup" || stop.Reason=="protocol") &&
+                    entry.Attempts==0 && entry.State=="ready" && ProviderStop.Blocked(state,"antigravity")==stopStatus && status==stopStatus &&
+                    !pipe.Tick() && jobs.Authors==1,
+                    prompt=="malformed-early" ? "malformed line before init defers Antigravity and the job keeps its attempt ("+seen+")"
+                        : $"Antigravity {prompt}: {stopStatus} stop, the job keeps its attempt ({seen})");
             }
             else
             {
                 check(stopped is InvalidDataException && stopped is not ProviderStop && entry.Attempts==1 &&
                     ProviderStop.Blocked(state,"antigravity")==null && status=="fail",
-                    "the same malformed line after init fails the turn and uses the attempt ("+stopped?.GetType().Name+", attempts "+entry.Attempts+", "+entry.State+")");
+                    prompt=="malformed" ? "the same malformed line after init fails the turn and uses the attempt ("+seen+")"
+                        : $"Antigravity {prompt}: the turn fails and uses the attempt ({seen})");
             }
         }
     }

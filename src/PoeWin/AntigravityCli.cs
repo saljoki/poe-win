@@ -69,7 +69,8 @@ internal static class AntigravityCli
         try
         {
             var stderr = SubscriptionCli.ReadTail(process.StandardError, cancel);
-            var response = ReadResponse(process.StandardOutput, start.WorkingDirectory, cancel);
+            // Read raw bytes so each line is decoded on its own: invalid UTF-8 is then attributed to the phase it arrived in.
+            var response = ReadResponse(process.StandardOutput.BaseStream, start.WorkingDirectory, cancel);
             var input = SendPrompt();
             (string? Text, string? Error, bool Finished, bool Initialized) result;
             try
@@ -136,24 +137,26 @@ internal static class AntigravityCli
         return ProviderStop.Classify(diagnostics);
     }
 
-    static async Task<(string? Text, string? Error, bool Finished, bool Initialized)> ReadResponse(StreamReader stream, string cwd, CancellationToken cancel)
+    static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    static async Task<(string? Text, string? Error, bool Finished, bool Initialized)> ReadResponse(Stream stream, string cwd, CancellationToken cancel)
     {
-        var line = new StringBuilder();
-        char[] buffer = new char[8192];
-        bool initialized = false, finished = false;
+        var line = new MemoryStream();
+        byte[] buffer = new byte[8192];
+        bool initialized = false, finished = false, first = true;
         string? answer = null, error = null;
         long total = 0;
         int count;
         while ((count = await stream.ReadAsync(buffer, cancel)) > 0)
         {
             total += count;
-            if (total > 4L * MaxEvent) throw new InvalidDataException("Antigravity stream too large");
+            if (total > 4L * MaxEvent) throw Oversize("Antigravity stream too large");
             for (int start = 0; start < count;)
             {
-                int end = Array.IndexOf(buffer, '\n', start, count - start);
+                int end = Array.IndexOf(buffer, (byte)'\n', start, count - start);
                 int len = (end < 0 ? count : end) - start;
-                if (line.Length + len > MaxEvent) throw new InvalidDataException("Antigravity event too large");
-                line.Append(buffer, start, len);
+                if (line.Length + len > MaxEvent) throw Oversize("Antigravity event too large");
+                line.Write(buffer, start, len);
                 if (end < 0) break;
                 ParseEvent();
                 start = end + 1;
@@ -162,16 +165,31 @@ internal static class AntigravityCli
         if (line.Length > 0) ParseEvent();
         return (answer, error, finished, initialized);
 
+        // Output too large to be a session before init is a CLI that does not speak the protocol; after init it fails the turn.
+        Exception Oversize(string what) => initialized ? new InvalidDataException(what) : Setup("protocol");
+
+        // Output after a result that came before init: the CLI never started a session. The error it reported decides,
+        // so a signed-out or over-quota CLI is still reported as such; anything else is a protocol mismatch.
+        Exception AfterPreSessionResult() =>
+            error != null && ClassifyFailure(error) is "auth" or "limit" ? new ProviderStop("antigravity", ClassifyFailure(error)) : Setup("protocol");
+
         void ParseEvent()
         {
-            if (finished) throw new InvalidDataException("Unexpected data after the Antigravity result");
+            if (finished) throw initialized ? new InvalidDataException("Unexpected data after the Antigravity result") : AfterPreSessionResult();
+            var bytes = line.GetBuffer().AsSpan(0, (int)line.Length);
+            // A UTF-8 byte order mark at the start of the stream is skipped, as the decoding reader did.
+            if (first && bytes.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF])) bytes = bytes[3..];
+            first = false;
+            string text;
             JsonDocument record;
-            // A line that is not JSON is a protocol mismatch like any other: before init the CLI does not speak the
-            // protocol and the provider is deferred; after init the turn fails and uses its attempt.
-            try { record = JsonDocument.Parse(line.ToString(), new JsonDocumentOptions { AllowDuplicateProperties=false }); }
+            // A line that is not UTF-8 or not JSON is a protocol mismatch like any other: before init the CLI does not speak
+            // the protocol and the provider is deferred; after init the turn fails and uses its attempt.
+            try { text = StrictUtf8.GetString(bytes); }
+            catch (DecoderFallbackException) { throw Mismatch(); }
+            try { record = JsonDocument.Parse(text, new JsonDocumentOptions { AllowDuplicateProperties=false }); }
             catch (JsonException) { throw Mismatch(); }
             using var parsed = record;
-            line.Clear();
+            line.SetLength(0);
             var root = record.RootElement;
             // A record without the documented members is a protocol mismatch, as is an unknown event.
             try { Dispatch(root); }
