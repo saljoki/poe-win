@@ -238,6 +238,35 @@ public sealed partial class RoomService
         { return (Stopped(TurnStatus.Failed,code:"provider.failure"),null); }
     }
 
+    /// <summary>
+    /// Amendment 4: on a clean host stop, pause a Running room that has no turn in flight, so the host's downtime uses
+    /// none of its budget. Call after dispatching has stopped. Returns whether a state change was recorded.
+    /// </summary>
+    public async Task<bool> PauseForHostStopAsync(Caller caller,Guid roomId,CancellationToken cancellation)
+    {
+        Authorize(caller);
+        await gate.WaitAsync(cancellation);
+        try
+        {
+            // A turn in flight settles through its own host-stop path (Amendment 2).
+            if (active?.Room.RoomId==roomId) return false;
+            if (pendingCompletion is {} pending) await PersistCompletion(pending);
+            var room=await store.GetAsync(roomId,cancellation);
+            if (room.State!=RoomState.Running) return false;
+            var schedule=new Schedule(room);
+            await foreach (var item in History(room,cancellation)) schedule.Observe(item);
+            if (!schedule.RunningSince.HasValue || schedule.OpenTurn.HasValue) return false; // Startup recovery owns these.
+            // Follow Prepare's order: a lost pause keeps its own reason, and a spent budget completes the room.
+            var deadline=schedule.RunningSince.Value+schedule.Remaining;
+            string reason=schedule.PendingStop is RoomReasons.HostStopped or RoomReasons.TurnUnknown ? schedule.PendingStop
+                : clock.GetUtcNow()>=deadline ? RoomReasons.RoomDeadline
+                : schedule.PendingStop ?? RoomReasons.HostStopped;
+            await SystemChange(room,reason,cancellation);
+            return true;
+        }
+        finally { gate.Release(); }
+    }
+
     /// <summary>Attempt one dispatch. The host calls again after work or an explicit start.</summary>
     public async Task<bool> StepAsync(Caller caller,Guid roomId,CancellationToken cancellation)
     {

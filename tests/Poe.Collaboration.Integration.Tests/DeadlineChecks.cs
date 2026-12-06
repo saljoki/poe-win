@@ -1,14 +1,15 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using Poe.Collaboration.Engine;
 using Poe.Collaboration.Store;
 using Poe.Contracts;
 using Poe.Providers;
 using PoeWin;
 
-// Issue #75: a clean host stop between turns, then a restart after the room deadline. Contract rule 2.8 counts
-// accumulated Running time from StateChanged timestamps. Amendment 2 point 4 gives hostStopped only to a host token
-// signalled while a turn is in flight, so a stop between turns records nothing and the room stays Running.
-// Driven through the real RoomService and SqliteRoomStore with a controlled clock. The restart runs startup recovery
-// (RecoverIncompleteAsync) and then the scheduler step the pilot pump runs.
+// Issue #75 and Amendment 4: a clean host stop between turns, then a restart after the room's budget would have run out.
+// The pilot pump's StopAsync records Paused/hostStopped for the Running room, so the downtime uses none of the budget;
+// startup resumes nothing and only the operator can start the room again. Driven through the real RoomService,
+// SqliteRoomStore and PilotPump with a controlled clock. The pump is never started, so its stop runs only the host-stop
+// pause and no scheduler pass races the test; stopping during a turn is covered by the host shutdown check.
 internal static class DeadlineChecks
 {
     static readonly TimeSpan Bound = TimeSpan.FromSeconds(15);
@@ -56,15 +57,13 @@ internal static class DeadlineChecks
     internal static async Task Run()
     {
         var roomTime = TimeSpan.FromSeconds(RoomLimits.Pilot.RoomTimeoutSeconds);
-        // Control: restarting while room time remains dispatches the next turn.
-        await StopBetweenTurnsThenRestart(TimeSpan.FromMinutes(10), expired: false);
-        // The case under test: the restart comes after the absolute room deadline.
-        await StopBetweenTurnsThenRestart(roomTime + TimeSpan.FromMinutes(1), expired: true);
+        await StopBetweenTurnsThenRestart(TimeSpan.FromMinutes(10), roomTime);
+        await StopBetweenTurnsThenRestart(roomTime + TimeSpan.FromMinutes(1), roomTime);
     }
 
-    static async Task StopBetweenTurnsThenRestart(TimeSpan downtime, bool expired)
+    static async Task StopBetweenTurnsThenRestart(TimeSpan downtime, TimeSpan roomTime)
     {
-        string label = expired ? "restart after the room deadline" : "restart within room time";
+        string label = $"host stop between turns, restart after {downtime.TotalMinutes:F0} min";
         var actor = new Caller(Guid.NewGuid());
         // Start at the real time: the synthetic adapter checks a turn's deadline against the wall clock. The test clock
         // only moves forward, so a dispatched turn's deadline is always in the adapter's future.
@@ -72,7 +71,8 @@ internal static class DeadlineChecks
         string data = Integration.PrivateDirectory();
         try
         {
-            Guid roomId; long stoppedVersion; int stoppedEvents;
+            Guid roomId; int stoppedEvents; long stoppedVersion;
+            var ran = TimeSpan.FromMinutes(1);
             var first = new List<Counting>();
             using (var store = new SqliteRoomStore(data, clock))
             {
@@ -83,15 +83,17 @@ internal static class DeadlineChecks
                 roomId = draft.RoomId;
                 var brief = await engine.PostMessageAsync(actor, roomId, new(draft.Version, Guid.NewGuid(), [], MessageKind.Question, null, "Assess the plan."), default);
                 await engine.CommandAsync(actor, roomId, RoomAction.Start, new(brief.Version, Guid.NewGuid()), default);
-                clock.Advance(TimeSpan.FromMinutes(1));
+                clock.Advance(ran);
                 Check(await engine.StepAsync(actor, roomId, default).WaitAsync(Bound) && first.Sum(s => s.Calls) == 1, $"{label}: the first turn completes before the stop");
-                // Clean stop between turns: no turn is in flight, so nothing is recorded and the room stays Running.
+                int before = (await Events(store, roomId)).Length;
+                // Clean stop between turns: the pilot pump's StopAsync pauses the Running room.
+                await new RoomsPilot.PilotPump(store, engine, actor, NullLogger<RoomsPilot.PilotPump>.Instance).StopAsync(default).WaitAsync(Bound);
                 var stopped = await store.GetAsync(roomId, default);
                 var events = await Events(store, roomId);
                 stoppedVersion = stopped.Version; stoppedEvents = events.Length;
-                Check(stopped.State == RoomState.Running && events[^1].Kind == EventKind.TurnCompleted &&
-                    !events.Any(e => e.Reason == RoomReasons.HostStopped),
-                    $"{label}: a clean stop between turns leaves the room Running with no hostStopped");
+                Check(stopped.State == RoomState.Paused && events.Length == before + 1 &&
+                    events[^1] is { Kind: EventKind.StateChanged, State: RoomState.Paused, Reason: RoomReasons.HostStopped },
+                    $"{label}: the pump's clean stop records exactly Paused/hostStopped");
             }
 
             clock.Advance(downtime);
@@ -100,31 +102,39 @@ internal static class DeadlineChecks
             {
                 var engine = Engine(reopened, actor, clock, second);
                 await reopened.RecoverIncompleteAsync(default); // the pilot pump's startup recovery
-                var afterRecovery = await reopened.GetAsync(roomId, default);
-                Check(afterRecovery.State == RoomState.Running && afterRecovery.Version == stoppedVersion,
-                    $"{label}: startup recovery finds no abandoned claim and leaves the room unchanged");
-                bool stepped = await engine.StepAsync(actor, roomId, default).WaitAsync(Bound);
-                var room = await reopened.GetAsync(roomId, default);
-                var events = await Events(reopened, roomId);
-                var added = events[stoppedEvents..];
-                if (expired)
-                {
-                    // Rule 2.8: Running time ran out while the host was down, so the room completes with roomDeadline.
-                    Check(room.State == RoomState.Completed && added is [{ Kind: EventKind.StateChanged, State: RoomState.Completed, Reason: RoomReasons.RoomDeadline }],
-                        $"{label}: the restart records exactly one Completed/roomDeadline");
-                    Check(second.Sum(s => s.Calls) == 0 && !added.Any(e => e.Kind == EventKind.TurnClaimed) &&
-                        !events.Any(e => e.Reason is RoomReasons.HostStopped or RoomReasons.RecoveredUnknown) &&
-                        !await engine.StepAsync(actor, roomId, default).WaitAsync(Bound) && second.Sum(s => s.Calls) == 0,
-                        $"{label}: no further turn is claimed or dispatched, and no hostStopped or recoveredUnknown is written");
-                }
-                else
-                {
-                    Check(stepped && room.State == RoomState.Running && second.Sum(s => s.Calls) == 1 &&
-                        added.Any(e => e.Kind == EventKind.TurnClaimed) && !added.Any(e => e.Reason == RoomReasons.RoomDeadline),
-                        $"{label}: the next turn is dispatched and no deadline is recorded");
-                }
+                Check(!await engine.StepAsync(actor, roomId, default).WaitAsync(Bound) && second.Sum(s => s.Calls) == 0 &&
+                    await reopened.GetAsync(roomId, default) is { State: RoomState.Paused, Version: var v } && v == stoppedVersion &&
+                    (await Events(reopened, roomId)).Length == stoppedEvents,
+                    $"{label}: startup recovery and the scheduler resume nothing and record no deadline");
+
+                // Nobody but the operator can resume: not the system actor at the store, not another caller at the engine.
+                var system = new MutationIdentity(Message.SystemSenderId, Guid.NewGuid(), "transition", new string('0', 64));
+                await Refused(ErrorCode.Denied, () => reopened.AppendAsync(roomId, stoppedVersion, system,
+                    [new StateWrite(RoomState.Running, RoomReasons.OperatorStart)], default));
+                await Refused(ErrorCode.Unauthorized, () => engine.CommandAsync(new Caller(Guid.NewGuid()), roomId, RoomAction.Start,
+                    new(stoppedVersion, Guid.NewGuid()), default));
+                Check((await reopened.GetAsync(roomId, default)).Version == stoppedVersion && (await Events(reopened, roomId)).Length == stoppedEvents,
+                    $"{label}: the system actor and a non-operator caller cannot resume the room");
+
+                var resumed = await engine.CommandAsync(actor, roomId, RoomAction.Start, new(stoppedVersion, Guid.NewGuid()), default);
+                Check(resumed.State == RoomState.Running && await engine.StepAsync(actor, roomId, default).WaitAsync(Bound) && second.Sum(s => s.Calls) == 1,
+                    $"{label}: the operator's Start dispatches the next turn, so the downtime used no budget");
+                clock.Advance(roomTime - ran - TimeSpan.FromMinutes(1));
+                Check(await engine.StepAsync(actor, roomId, default).WaitAsync(Bound) && second.Sum(s => s.Calls) == 2,
+                    $"{label}: a turn is still dispatched a minute before the budget left at the stop runs out");
+                clock.Advance(TimeSpan.FromMinutes(2));
+                Check(!await engine.StepAsync(actor, roomId, default).WaitAsync(Bound) && second.Sum(s => s.Calls) == 2 &&
+                    (await Events(reopened, roomId))[^1] is { State: RoomState.Completed, Reason: RoomReasons.RoomDeadline },
+                    $"{label}: roomDeadline is recorded once the budget left at the stop has run out");
             }
         }
         finally { Directory.Delete(data, true); }
+    }
+
+    static async Task Refused(ErrorCode code, Func<Task> action)
+    {
+        try { await action(); }
+        catch (ContractException e) when (e.Code == code) { return; }
+        throw new InvalidOperationException($"FAIL expected {code}");
     }
 }

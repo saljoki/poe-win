@@ -206,3 +206,27 @@ Tests to add:
 
 Also in this change, because it sits in the Rooms test suite and has no other home: fix issue #68. `tests/Poe.Collaboration.Store.Tests/Program.cs` must take the store's fixed instant and every expiry it compares against it from one value. No product code changes for that.
 
+
+## 11. Amendment 4
+
+A clean host stop between turns records nothing today. The room stays `Running`, so under rule 2.8 the whole time the host is down counts as Running time, and a restart after the room's budget has run out completes the room with `roomDeadline` before the operator can act (issue #75). The owner chose to pause the room instead: time while no host is running must not use up the room's budget, and only the operator may resume it.
+
+| Situation | Recorded today | Recorded after this amendment |
+| --- | --- | --- |
+| Clean host stop while a turn is in flight | `Paused / hostStopped` (Amendment 2) | unchanged |
+| Clean host stop with no turn in flight, room `Running` | nothing; the room stays `Running` | `Paused / hostStopped` |
+| Unclean exit (process killed, power loss) | nothing | unchanged: nothing can be recorded |
+
+1. When the host stops cleanly, it first stops dispatching and lets any turn in flight settle as Amendment 2 requires. It then records `Paused / hostStopped` for every room that is still `Running`, as the system actor. `hostStopped` is no longer produced only by the host token during a turn; Amendment 2 point 4 is amended to "only a host stop produces `hostStopped`".
+2. The host pause follows the engine's own order for a stop that is already due. If a settled turn's pause write was lost (Amendment 3 point 4), that pause is written with its own reason (`turnUnknown` and the others) instead of `hostStopped`. If the room's budget is already spent when the host stops, the room completes with `roomDeadline`, as the next step would have done. A room with an open claim that this host is not running is left to startup recovery.
+3. Paused time does not count (rule 2.8), so the host's downtime uses none of the room's budget. Startup does not resume anything: nothing resumes a room automatically (rule 2.2). The operator decides, and Start re-dispatches the next slot as after any other pause (Amendment 2 point 3).
+4. Only the operator resumes a room. The store enforces the writer for every state change: operator reasons (`operatorStart`, `operatorPause`, `operatorCancel`) are refused with `Denied` when the writer is the system actor, as system reasons already are for any other writer (#82).
+5. An unclean exit cannot record a pause. The room stays `Running` and its downtime counts under rule 2.8, as before; this amendment does not change that.
+6. No reason is added and no wire shape or table changes. `schemaVersion` stays 1, existing events are not rewritten, and an older binary reads `Paused / hostStopped` already, so rollback needs no note.
+
+Tests to add:
+
+- Engine on SQLite, controlled clock: a clean host stop between turns records exactly `Paused / hostStopped`. A restart long after the room budget would have run out records nothing more and dispatches nothing. Only an operator Start resumes it, and the remaining budget is what was left at the stop: a turn is still dispatched just before it runs out, and `roomDeadline` is recorded only once that remaining time has passed.
+- Engine: a lost `turnUnknown` pause and an exhausted budget at stop time are recorded as `turnUnknown` and `roomDeadline`, not `hostStopped`.
+- Host: stopping the pilot pump between turns pauses the Running room.
+- Store: the system actor cannot append `operatorStart`, `operatorPause` or `operatorCancel`, and the room is unchanged.

@@ -622,6 +622,30 @@ internal static class RoomsPilot
             await store.RecoverIncompleteAsync(ct);
             await base.StartAsync(ct);
         }
+        // Amendment 4: stop dispatching (a turn in flight settles as hostStopped), then pause every room still Running so
+        // the host's downtime uses none of its budget. The writes must land even after the shutdown token fires.
+        public override async Task StopAsync(CancellationToken ct)
+        {
+            await base.StopAsync(ct);
+            try
+            {
+                Guid? after = null;
+                while (true)
+                {
+                    var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
+                    foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
+                        await engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None);
+                    if (page.Items.Length < RoomApi.MaxPageSize) break;
+                    after = page.Items[^1].RoomId;
+                }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                logger.LogWarning(new EventId(5102, "RoomsHostStopPause"),
+                    "Rooms could not be paused for the host stop ({Reason}); their downtime counts as running time.",
+                    e is ContractException contract ? contract.Code.ToString() : "Unexpected");
+            }
+        }
         protected override async Task ExecuteAsync(CancellationToken ct)
         {
             int failures = 0;

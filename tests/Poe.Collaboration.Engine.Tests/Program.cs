@@ -236,6 +236,51 @@ async Task Interruptions()
             "restart after lost pause write preserves turnUnknown beyond the deadline without redispatch, host stopping="+hostStops);
     }
 
+    // Amendment 4: a clean host stop between turns pauses the room, the downtime uses none of its budget, and only the
+    // operator resumes it.
+    {
+        var d=NewDriver(); var r=await Started(d);
+        var budget=TimeSpan.FromSeconds((await Read(d,r)).Limits.RoomTimeoutSeconds);
+        var ran=TimeSpan.FromMinutes(1);
+        d.Advance(ran);
+        int before=(await History(d,r)).Length;
+        Check(await d.HostStop(r) && (await History(d,r)) is var stopped && stopped.Length==before+1 &&
+            stopped[^1] is {Kind:EventKind.StateChanged,State:RoomState.Paused,Reason:RoomReasons.HostStopped} && d.Calls.Count==0,
+            "clean host stop between turns records exactly Paused/hostStopped");
+        Check(!await d.HostStop(r) && (await History(d,r)).Length==before+1,"a second host stop on the paused room records nothing");
+        d.Advance(budget*2);
+        d.Reopen(recover:true);
+        Check(!await d.Step(r) && (await Read(d,r)).State==RoomState.Paused && (await History(d,r)).Length==before+1 && d.Calls.Count==0,
+            "restart long after the budget would have run out records nothing and dispatches nothing");
+        await Act(d,r,RoomAction.Start);
+        Check(await d.Step(r) && d.Calls.Count==1,"operator Start after hostStopped dispatches: the downtime used no budget");
+        d.Advance(budget-ran-TimeSpan.FromMinutes(1));
+        Check(await d.Step(r) && d.Calls.Count==2,"a turn is still dispatched a minute before the budget left at the stop runs out");
+        d.Advance(TimeSpan.FromMinutes(2));
+        Check(!await d.Step(r) && (await History(d,r))[^1] is {State:RoomState.Completed,Reason:RoomReasons.RoomDeadline} && d.Calls.Count==2,
+            "roomDeadline is recorded once the budget left at the stop has run out");
+    }
+    {
+        var d=NewDriver(); var r=await Started(d);
+        d.Advance(TimeSpan.FromSeconds((await Read(d,r)).Limits.RoomTimeoutSeconds)+TimeSpan.FromMinutes(1));
+        Check(await d.HostStop(r) && (await History(d,r))[^1] is {State:RoomState.Completed,Reason:RoomReasons.RoomDeadline},
+            "a host stop after the budget is spent completes the room with roomDeadline, not hostStopped");
+    }
+    {
+        var d=NewDriver(); var r=await Started(d);
+        d.LoseNextTransition=true;
+        d.Reply=(_,_)=>Task.FromResult(new TurnResult(TurnStatus.Unknown,null,null,null,[]));
+        try { await d.Step(r); throw new Exception("Expected transition write failure"); } catch (IOException) {}
+        d.Reopen();
+        Check(await d.HostStop(r) && (await History(d,r))[^1] is {State:RoomState.Paused,Reason:RoomReasons.TurnUnknown} && d.Calls.Count==1,
+            "a host stop after a lost turnUnknown pause records turnUnknown, not hostStopped");
+    }
+    {
+        var d=NewDriver(); var r=await Started(d); await Act(d,r,RoomAction.Pause);
+        int before=(await History(d,r)).Length;
+        Check(!await d.HostStop(r) && (await History(d,r)).Length==before,"a host stop leaves a room the operator paused untouched");
+    }
+
     var spoof=NewDriver();var spoofRoom=await Started(spoof);
     spoof.Reply=(_,_)=>Task.FromResult(new TurnResult(TurnStatus.Cancelled,null,null,"engine.hostStopped",[]));
     await spoof.Step(spoofRoom);

@@ -254,6 +254,26 @@ internal static class Program
                     Append(reopened, paused, "cancel", new StateWrite(RoomState.Cancelled, RoomReasons.OperatorCancel));
                 }
             }
+            // Amendment 4: only the operator starts, pauses or cancels a room. The system actor cannot write those reasons.
+            using (var db = new SqliteRoomStore(dir.FullName))
+            {
+                var running = FreshRunning(db);
+                var paused = Append(db, running, "pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause));
+                foreach (var (room, write) in new[] { (paused, new StateWrite(RoomState.Running, RoomReasons.OperatorStart)),
+                    (paused, new StateWrite(RoomState.Cancelled, RoomReasons.OperatorCancel)) })
+                {
+                    var cmd = new RoomCommand(room.Version, Guid.NewGuid());
+                    Refuses(() => db.AppendAsync(room.RoomId, room.Version, Identity(cmd.IdempotencyKey, "transition", cmd) with { ActorId = Message.SystemSenderId }, [write], None),
+                        ErrorCode.Denied, $"system actor cannot append {write.Reason}");
+                }
+                var resumed = Append(db, paused, "start", new StateWrite(RoomState.Running, RoomReasons.OperatorStart));
+                var pauseCmd = new RoomCommand(resumed.Version, Guid.NewGuid());
+                Refuses(() => db.AppendAsync(resumed.RoomId, resumed.Version, Identity(pauseCmd.IdempotencyKey, "transition", pauseCmd) with { ActorId = Message.SystemSenderId },
+                    [new StateWrite(RoomState.Paused, RoomReasons.OperatorPause)], None), ErrorCode.Denied, "system actor cannot append operatorPause");
+                Check(db.GetAsync(resumed.RoomId, None).Result is { State: RoomState.Running } now && now.Version == resumed.Version,
+                    "refused system-actor operator reasons leave the room unchanged; the operator's own start still works");
+                Append(db, resumed, "cancel", new StateWrite(RoomState.Cancelled, RoomReasons.OperatorCancel));
+            }
             // A genuine failure from the system actor is still recorded.
             Room failed;
             using (var db = new SqliteRoomStore(dir.FullName))
