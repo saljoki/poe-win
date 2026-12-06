@@ -563,33 +563,27 @@ internal static class Program
         try
         {
             using (new SqliteRoomStore(dir.FullName)) { }
-            var lease = Path.Combine(dir.FullName, "rooms.lock");
-            // Another handle keeps rooms.lock exclusive until the second refused open signals its release, so the first
-            // refusal and its probe always meet the held lock.
-            using (var refused = new ManualResetEventSlim())
+            // Another handle keeps the file exclusive until the helper reports its first refusal, so that refusal always
+            // meets the held file and a single attempt can never succeed.
+            foreach (var (name, prefix) in new[] { ("rooms.lock", "rooms.lock: probe IOException"), ("rooms.sqlite", "rooms.sqlite: probe IOException") })
             {
-                var holder = new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                using var refused = new ManualResetEventSlim();
+                var holder = new FileStream(Path.Combine(dir.FullName, name), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
                 var release = Task.Run(() => { refused.Wait(); holder.Dispose(); });
-                int refusals = 0;
-                SqliteRoomStore Open()
-                {
-                    try { return new SqliteRoomStore(dir.FullName); }
-                    catch (ContractException) { if (++refusals == 2) refused.Set(); throw; }
-                }
-                using (var store = ReopenAfterExit.Open(dir.FullName, ReopenBudget, TimeProvider.System, out var trace, Open))
-                    Check(trace.Attempts >= 3 && trace.FirstRefusal?.StartsWith("probe IOException", StringComparison.Ordinal) == true,
-                        "reopen waits for a released rooms.lock and records the refusal");
-                release.Wait(TimeSpan.FromSeconds(10));
+                using (var store = ReopenAfterExit.Open(dir.FullName, ReopenBudget, TimeProvider.System, out var trace, refused.Set))
+                    Check(trace.Attempts >= 2 && trace.FirstRefusal?.StartsWith(prefix, StringComparison.Ordinal) == true,
+                        $"reopen waits for a released {name} and records the refusal");
+                Check(release.Wait(TimeSpan.FromSeconds(10)), $"{name} holder released");
             }
             // A lock that is never released exhausts the elapsed-time budget and surfaces the store's last refusal.
-            using (new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            using (new FileStream(Path.Combine(dir.FullName, "rooms.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
                 var budget = TimeSpan.FromMilliseconds(300); var started = Stopwatch.GetTimestamp();
                 try { using var never = ReopenAfterExit.Open(dir.FullName, budget, TimeProvider.System, out _); throw new Exception("FAIL held rooms.lock reopened"); }
                 catch (Exception e) when (e.Message.StartsWith("FAIL reopen after child exit", StringComparison.Ordinal))
                 {
                     Check(e.InnerException is ContractException { Code: ErrorCode.Unavailable } && Stopwatch.GetElapsedTime(started) >= budget &&
-                        e.Message.Contains("probe IOException", StringComparison.Ordinal), "held rooms.lock times out with the last Unavailable and its cause");
+                        e.Message.Contains("last refusal: rooms.lock: probe IOException", StringComparison.Ordinal), "held rooms.lock times out with the last Unavailable and its cause");
                 }
             }
         }

@@ -4,48 +4,62 @@ using Microsoft.Win32.SafeHandles;
 using Poe.Collaboration.Store;
 using Poe.Contracts;
 
-// Test-only. On Windows the crash fixture's reopen can still meet a sharing violation on rooms.lock
-// after the killed child has been reaped (#78). The store's own refusal is unchanged; only the test
-// waits, bounded by elapsed time, and reports why each refused open failed.
+// Test-only. On Windows a killed child can be reported as exited while the file system still records its open
+// handles to rooms.lock and the SQLite files, so an immediate reopen meets a sharing violation (#78). The store's own
+// refusal is unchanged; only the post-exit reopen waits, bounded by elapsed time, and reports why each attempt failed.
 internal static class ReopenAfterExit
 {
     public sealed record Trace(int Attempts, TimeSpan Waited, string? FirstRefusal);
 
-    public static SqliteRoomStore Open(string directory, TimeSpan budget, TimeProvider time, out Trace trace, Func<SqliteRoomStore>? open = null)
+    // Nothing else in the test holds these when the reopen starts, so an exclusive open succeeds only once every
+    // handle the dead child had on them has been closed.
+    static readonly string[] SqliteFiles = ["rooms.sqlite", "rooms.sqlite-wal", "rooms.sqlite-shm", "rooms.sqlite-journal"];
+
+    public static SqliteRoomStore Open(string directory, TimeSpan budget, TimeProvider time, out Trace trace, Action? refused = null)
     {
-        open ??= () => new SqliteRoomStore(directory);
         var started = time.GetTimestamp();
-        string? first = null, last = null; int attempts = 0;
+        string? first = null; int attempts = 0;
         while (true)
         {
             attempts++;
-            try
+            Exception? refusal = null; string? why = null;
+            foreach (var name in SqliteFiles)
             {
-                var store = open();
-                trace = new(attempts, time.GetElapsedTime(started), first);
-                return store;
+                try { using (Exclusive(Path.Combine(directory, name))) { } }
+                catch (FileNotFoundException) { }
+                catch (IOException e) { refusal = e; why = name + ": " + Describe(Path.Combine(directory, name), e); break; }
             }
-            catch (ContractException e) when (e.Code == ErrorCode.Unavailable)
+            if (refusal == null)
             {
-                last = Describe(directory);
-                first ??= last;
-                var waited = time.GetElapsedTime(started);
-                if (waited >= budget)
-                    throw new Exception($"FAIL reopen after child exit still Unavailable after {waited.TotalMilliseconds:F0} ms and {attempts} attempts " +
-                        $"(budget {budget.TotalMilliseconds:F0} ms); first refusal: {first}; last refusal: {last}", e);
+                try
+                {
+                    var store = new SqliteRoomStore(directory);
+                    trace = new(attempts, time.GetElapsedTime(started), first);
+                    return store;
+                }
+                catch (ContractException e) when (e.Code == ErrorCode.Unavailable) { refusal = e; why = "rooms.lock: " + Describe(Path.Combine(directory, "rooms.lock")); }
             }
+            first ??= why;
+            refused?.Invoke();
+            var waited = time.GetElapsedTime(started);
+            if (waited >= budget)
+                throw new Exception($"FAIL reopen after child exit still refused after {waited.TotalMilliseconds:F0} ms and {attempts} attempts " +
+                    $"(budget {budget.TotalMilliseconds:F0} ms); first refusal: {first}; last refusal: {why}", refusal);
             Thread.Sleep(10);
         }
     }
 
-    // The constructor maps the IOException to Unavailable without its cause. Probe the lease file the same way the
-    // store opens it, and on Windows list the processes that the file system reports as holding it open.
-    public static string Describe(string directory)
+    static FileStream Exclusive(string path) => new(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+    // The store maps the lease IOException to Unavailable without its cause, so probe the file the same way, and on
+    // Windows list the processes that the file system still reports as holding it open.
+    public static string Describe(string path, IOException? seen = null)
     {
-        var path = Path.Combine(directory, "rooms.lock");
         string probe;
-        try { using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) probe = "probe opened rooms.lock"; }
-        catch (Exception e) { probe = $"probe {e.GetType().Name} 0x{e.HResult:X8}"; }
+        if (seen != null) probe = $"probe IOException 0x{seen.HResult:X8}";
+        else
+            try { using (Exclusive(path)) probe = "probe opened"; }
+            catch (Exception e) { probe = $"probe {e.GetType().Name} 0x{e.HResult:X8}"; }
         return OperatingSystem.IsWindows() ? probe + "; holders " + Holders(path) : probe;
     }
 
