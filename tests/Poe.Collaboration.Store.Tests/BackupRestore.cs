@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Poe.Collaboration.Store;
 using Poe.Contracts;
 
@@ -85,6 +86,61 @@ internal static class BackupRestore
         {
             if (Directory.Exists(source.FullName)) source.Delete(true);
             restored.Delete(true);
+        }
+        WalSidecars(freshRunning, append, text, check);
+    }
+
+    // The documented procedure copies any -wal and -shm file too. Writes can sit only in the WAL when another connection
+    // kept the store's last close from checkpointing (or after an unclean stop). A backup that includes the sidecars
+    // restores them; one that leaves the WAL out loses those acknowledged writes.
+    static void WalSidecars(Func<IRoomStore, Room> freshRunning, Func<IRoomStore, Room, string, EventWrite[], (Room Room, MutationIdentity Mutation)> append,
+        Func<string, MessageWrite> text, Action<bool, string> check)
+    {
+        var source = FixtureDirectory.Create();
+        var full = FixtureDirectory.Create();
+        var partial = FixtureDirectory.Create();
+        try
+        {
+            Guid id; (string Room, byte[] Export) before;
+            using (var db = new SqliteRoomStore(source.FullName)) { }
+            using (var held = new SqliteConnection($"Data Source={Path.Combine(source.FullName, "rooms.sqlite")};Pooling=False"))
+            {
+                held.Open();
+                using (var read = held.CreateCommand()) { read.CommandText = "SELECT count(*) FROM sqlite_master"; read.ExecuteScalar(); }
+                using (var db = new SqliteRoomStore(source.FullName))
+                {
+                    var room = freshRunning(db);
+                    room = append(db, room, "post", [text("written while another connection holds the WAL")]).Room;
+                    id = room.RoomId; before = Snapshot(db, id);
+                }
+                var files = source.GetFiles().Select(f => f.Name).ToHashSet();
+                check(files.Contains("rooms.sqlite-wal") && new FileInfo(Path.Combine(source.FullName, "rooms.sqlite-wal")).Length > 0,
+                    "a stopped store can leave acknowledged writes only in rooms.sqlite-wal");
+                foreach (var file in source.GetFiles())
+                {
+                    file.CopyTo(Path.Combine(full.FullName, file.Name));
+                    if (!file.Name.EndsWith("-wal", StringComparison.Ordinal) && !file.Name.EndsWith("-shm", StringComparison.Ordinal))
+                        file.CopyTo(Path.Combine(partial.FullName, file.Name));
+                }
+            }
+            using (var db = new SqliteRoomStore(full.FullName))
+            {
+                var now = Snapshot(db, id);
+                check(now.Room == before.Room && now.Export.AsSpan().SequenceEqual(before.Export),
+                    "a backup that includes -wal and -shm restores the writes held only in the WAL");
+            }
+            bool lost;
+            using (var db = new SqliteRoomStore(partial.FullName))
+            {
+                try { var now = Snapshot(db, id); lost = now.Room != before.Room || !now.Export.AsSpan().SequenceEqual(before.Export); }
+                catch (Exception e) when (e.GetBaseException() is ContractException { Code: ErrorCode.NotFound }) { lost = true; }
+            }
+            check(lost, "a backup that leaves out -wal loses those acknowledged writes");
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            foreach (var dir in new[] { source, full, partial }) if (Directory.Exists(dir.FullName)) dir.Delete(true);
         }
     }
 
