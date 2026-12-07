@@ -314,6 +314,9 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
                 // (turnFailed and the rest of 2.5) is a system transition, so only the system actor may write it.
                 if (item is StateWrite {Reason: not (RoomReasons.OperatorStart or RoomReasons.OperatorPause or RoomReasons.OperatorCancel)})
                     Require(mutation.ActorId==Message.SystemSenderId, ErrorCode.Denied);
+                // Amendment 4: only the operator resumes, pauses or cancels a room, never the system.
+                else if (item is StateWrite)
+                    Require(mutation.ActorId!=Message.SystemSenderId, ErrorCode.Denied);
                 if (item is MessageWrite { SenderKind: SenderKind.Operator } m) Require(m.SenderId == mutation.ActorId, ErrorCode.Denied);
                 room = item switch { StateWrite state => State(q, room, state), MessageWrite msg => Post(q, room, msg), _ => throw new ContractException(ErrorCode.InvalidInput) };
             }
