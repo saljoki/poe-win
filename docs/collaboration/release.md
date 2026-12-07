@@ -283,4 +283,6 @@ For a genuinely new store the independent operator creates a private blob with a
 {"version":1,"lineage":"<fresh-lineage-guid>","generation":0,"reservationId":null,"phase":"committed"}
 ```
 
+Stop and fence the previous host before starting a restored copy. Each recall and export makes a fresh witness read before delivering data. Losing contact with the witness closes the running service. Include these data-plane reads when estimating request charges and latency.
+
 Exercise a host-only restore and a network interruption with synthetic notes before enrolling live data. A lost PUT response is ambiguous. On restart the memory host can finalize a pending reservation only if both SQLite files carry its generation and unique reservation ID. A missing or unverifiable checkpoint keeps the service closed. Never rewind the blob during recovery. A storage-account restore, failover with possible data loss, or compromised witness credential requires independent verification before reopening. ETags serialize concurrent updates. They cannot detect an administrator restoring all three stores together or an authorized writer deliberately replacing a checkpoint. See the [memory recovery procedure](memory.md) and [Azure Blob concurrency guarantees](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage).

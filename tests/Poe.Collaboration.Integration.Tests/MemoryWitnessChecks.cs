@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using Poe.Contracts;
 using Poe.Memory.Host;
 using PoeWin;
 
@@ -58,9 +59,15 @@ internal static class MemoryWitnessChecks
         public override bool CanSeek => false;
     }
 
-    sealed class NoGrants : IMemoryAuthority
+    sealed class ExportAuthority : IMemoryAuthority
     {
-        public OperatorGrant? ResolveOperator(Guid session, OperatorAction action) => null;
+        public readonly Guid Session = Guid.NewGuid();
+        readonly OperatorGrant grant = new(Guid.NewGuid(), new(Guid.NewGuid()), new Room(Guid.NewGuid(),
+            Guid.NewGuid(), "export", RoomMode.Roundtable, RoomState.Running, 1, DateTimeOffset.UtcNow,
+            [new(Guid.NewGuid(), "author"), new(Guid.NewGuid(), "reviewer")], RoomLimits.Pilot,
+            Classification.Restricted, "fixture-v1", Visibility.Room, [Guid.NewGuid()]), Classification.Restricted);
+        public OperatorGrant? ResolveOperator(Guid session, OperatorAction action) =>
+            session == Session && action == OperatorAction.Export ? grant : null;
         public TurnGrant? ResolveTurn(Guid turn) => null;
     }
 
@@ -144,7 +151,8 @@ internal static class MemoryWitnessChecks
             (_, _) => new TaskCompletionSource<string>().Task, stalled, TimeSpan.FromMilliseconds(100));
         Refused(() => timeout.Read(), "stalled credential provider is deadline bounded");
         Check(stalled.Requests == 0, "stalled credential causes no storage request");
-        Check(WitnessedProjectMemory.Start(false, "unused", "unused", () => throw new Exception(), new NoGrants(),
+        var authority = new ExportAuthority();
+        Check(WitnessedProjectMemory.Start(false, "unused", "unused", () => throw new Exception(), authority,
             () => throw new Exception(), TimeProvider.System) == null, "feature off opens neither witness nor database");
 
         var content = Integration.PrivateDirectory();
@@ -152,14 +160,20 @@ internal static class MemoryWitnessChecks
         try
         {
             var liveFixture = new Store();
-            using (var mounted = WitnessedProjectMemory.Start(true, content, control, () => [], new NoGrants(), () => Make(liveFixture), TimeProvider.System)!)
+            using (var mounted = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(liveFixture), TimeProvider.System)!)
             {
                 Check(!mounted.Host.Completion.IsCompleted && liveFixture.Requests > 0 && liveFixture.Writes == 0,
                     "staged memory host opens SQLite after independent evidence and startup retention");
+                int beforeExport = liveFixture.Requests;
+                Check(mounted.Host.Export(authority.Session).Length == 0 && liveFixture.Requests > beforeExport && liveFixture.Writes == 0,
+                    "staged export confirms the current Azure checkpoint without writing");
+                liveFixture.GetStatus = HttpStatusCode.Forbidden;
+                Refused(() => mounted.Host.Export(authority.Session), "loss of access to the blob withholds a live export");
+                Check(mounted.Host.Completion.IsFaulted, "loss of witness access faults the mounted host");
             }
             Check(liveFixture.Disposed, "host disposal closes the witness transport");
             var later = new Store { Bytes = Initial.Replace("\"generation\":0", "\"generation\":1") };
-            try { using var unexpected = WitnessedProjectMemory.Start(true, content, control, () => [], new NoGrants(), () => Make(later), TimeProvider.System); }
+            try { using var unexpected = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(later), TimeProvider.System); }
             catch (InvalidOperationException error) when (error.Message.Contains("checkpoint", StringComparison.OrdinalIgnoreCase))
             {
                 Check(later.Disposed && later.Writes == 0, "fresh witness refuses restored control and closes the transport");
