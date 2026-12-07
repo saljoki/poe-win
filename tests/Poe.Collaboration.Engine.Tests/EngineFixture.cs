@@ -40,6 +40,7 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
     readonly ManualClock clock=new();
     readonly MemoryStore store;
     readonly AgentRegistration[] agents;
+    internal IRoomStore Store => store;
     internal RoomPrompt Prompt {get;}
     RoomService service=null!;
     readonly List<TurnRequest> calls=[];

@@ -77,6 +77,14 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
             return prior.Input==input?Task.FromResult(prior.Ack):throw new ContractException(ErrorCode.Conflict);
         var s=Get(roomId);
         if (s.Current.Version!=expectedVersion) throw new ContractException(ErrorCode.StaleVersion);
+        // SQLite rejects the whole append if any state change has the wrong writer.
+        bool operatorActor=id.ActorId!=Message.SystemSenderId;
+        foreach (var state in events.OfType<StateWrite>())
+        {
+            bool operatorReason=state.Reason is RoomReasons.OperatorStart or RoomReasons.OperatorPause or RoomReasons.OperatorCancel;
+            if (state.Reason==RoomReasons.RecoveredUnknown || operatorReason!=operatorActor)
+                throw new ContractException(ErrorCode.Denied);
+        }
         if (LoseNextTransition && events.Any(e=>e is StateWrite))
         { LoseNextTransition=false; throw new IOException("simulated post-completion owner loss"); }
         foreach (var e in events) Append(s,e);
