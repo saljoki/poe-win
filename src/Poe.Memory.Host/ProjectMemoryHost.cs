@@ -10,23 +10,30 @@ public sealed class ProjectMemoryHost : IDisposable
     readonly FileStream directoryLease, controlLease;
     readonly IMemoryAuthority authority;
     readonly TimeProvider clock;
+    readonly IMemoryFreshness freshness;
+    MemoryCheckpoint checkpoint;
     readonly Dictionary<Guid, (OperatorGrant Grant, Guid Handle)> operators = [];
-    bool stopped;
+    bool stopped, fenceAttempted;
 
-    ProjectMemoryHost(ProjectMemory store, FileStream directoryLease, FileStream controlLease, IMemoryAuthority authority, TimeProvider clock)
+    ProjectMemoryHost(ProjectMemory store, FileStream directoryLease, FileStream controlLease, IMemoryAuthority authority,
+        IMemoryFreshness freshness, MemoryCheckpoint checkpoint, TimeProvider clock)
     {
         this.store = store;
         this.directoryLease = directoryLease;
         this.controlLease = controlLease;
         this.authority = authority;
         this.clock = clock;
+        this.freshness = freshness;
+        this.checkpoint = checkpoint;
+        store.BeforeControlCommit = FenceCheckpoint;
     }
 
     public static ProjectMemoryHost? Start(bool enabled, string privateDirectory, string controlDirectory,
-        Func<IEnumerable<MemoryRevision>> currentSources, IMemoryAuthority authority, TimeProvider? clock = null)
+        Func<IEnumerable<MemoryRevision>> currentSources, IMemoryAuthority authority, IMemoryFreshness freshness, TimeProvider? clock = null)
     {
         if (!enabled) return null;
         ArgumentNullException.ThrowIfNull(authority);
+        ArgumentNullException.ThrowIfNull(freshness);
         var time = clock ?? TimeProvider.System;
         MemoryDirectory.RequireSeparateDirectories(privateDirectory, controlDirectory);
         var lease = MemoryDirectory.Claim(privateDirectory, MemoryDirectory.Database);
@@ -35,14 +42,17 @@ public sealed class ProjectMemoryHost : IDisposable
         try
         {
             controlLease = MemoryDirectory.Claim(controlDirectory, MemoryDirectory.ControlDatabase);
+            var checkpoint = freshness.Read();
+            if (checkpoint is null || checkpoint.Lineage == Guid.Empty || checkpoint.Generation < 0)
+                throw new InvalidOperationException("Independent project memory checkpoint unavailable");
             store = new ProjectMemory(Path.Combine(privateDirectory, MemoryDirectory.Database),
                 () => DateOnly.FromDateTime(time.GetUtcNow().UtcDateTime), hostControlled: true);
-            store.BindNoteControls(Path.Combine(controlDirectory, MemoryDirectory.ControlDatabase));
+            store.BindNoteControls(Path.Combine(controlDirectory, MemoryDirectory.ControlDatabase), checkpoint.Lineage, checkpoint.Generation);
             store.ReplaySources(() =>
             {
                 foreach (var revision in currentSources()) revision.Apply(store);
             });
-            return new(store, lease, controlLease, authority, time);
+            return new(store, lease, controlLease, authority, freshness, checkpoint, time);
         }
         catch
         {
@@ -123,7 +133,7 @@ public sealed class ProjectMemoryHost : IDisposable
 
     public void Promote(Guid session, Guid receipt, Candidate proposal)
     {
-        lock (gate) store.Promote(OperatorHandle(session, OperatorAction.Promote), receipt, proposal);
+        lock (gate) Mutate(() => store.Promote(OperatorHandle(session, OperatorAction.Promote), receipt, proposal));
     }
 
     public string[] Export(Guid session)
@@ -133,7 +143,7 @@ public sealed class ProjectMemoryHost : IDisposable
 
     public void Delete(Guid session, Guid note, long expectedVersion)
     {
-        lock (gate) store.Delete(OperatorHandle(session, OperatorAction.Delete), note, expectedVersion);
+        lock (gate) Mutate(() => store.Delete(OperatorHandle(session, OperatorAction.Delete), note, expectedVersion));
     }
 
     // The owner chooses when to perform physical retention cleanup. Recall/export always enforce expiry.
@@ -142,8 +152,36 @@ public sealed class ProjectMemoryHost : IDisposable
         lock (gate)
         {
             EnsureRunning();
-            store.Expire();
+            Mutate(store.Expire);
         }
+    }
+
+    // Called after the SQLite changes have succeeded, while they can still roll back. Reserving the
+    // generation first prevents two different durable histories from acquiring the same checkpoint.
+    void FenceCheckpoint(long generation, bool allowUnchanged)
+    {
+        if (allowUnchanged && generation == checkpoint.Generation) return;
+        fenceAttempted = true;
+        if (generation <= checkpoint.Generation)
+            throw new InvalidOperationException("Project memory control generation failed to advance");
+        var next = checkpoint with { Generation = generation };
+        freshness.Advance(checkpoint, next);
+        if (freshness.Read() != next)
+            throw new InvalidOperationException("Independent project memory checkpoint was not confirmed");
+        checkpoint = next;
+    }
+
+    void Mutate(Action change)
+    {
+        try { change(); }
+        catch
+        {
+            // The external store may already have advanced, including on timeout. Release the
+            // leases only after the SQLite transaction has unwound. Restart verifies both stores.
+            if (fenceAttempted) Dispose();
+            throw;
+        }
+        finally { fenceAttempted = false; }
     }
 
     public void RevokeOperator(Guid session)

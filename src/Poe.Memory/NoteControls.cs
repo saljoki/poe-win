@@ -4,8 +4,8 @@ public sealed partial class ProjectMemory
 {
     bool noteControlsBound;
     // SQLite commits the attached control DB and main content DB using the same super-journal.
-    // Controls contain only note IDs, version floors, retention days and retirement, never the excerpt or source.
-    internal void BindNoteControls(string controlPath)
+    // The control store holds note versions, retention and deletion authority. Excerpts stay in the content file.
+    internal void BindNoteControls(string controlPath, Guid lineage, long generation)
     {
         using var attach = Command("ATTACH DATABASE $path AS ctl", ("$path", controlPath));
         attach.ExecuteNonQuery();
@@ -35,32 +35,51 @@ public sealed partial class ProjectMemory
         long version = Number("PRAGMA ctl.user_version");
         var authorityPath = Path.GetFullPath(controlPath);
         cmd.Parameters.AddWithValue("$authority", authorityPath);
+        cmd.Parameters.AddWithValue("$lineage", lineage.ToByteArray());
+        cmd.Parameters.AddWithValue("$generation", generation);
         bool bound = Number("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='host_binding')") == 1;
-        if (!bound && owner == 0 && version == 0 && Number("SELECT count(*) FROM ctl.sqlite_schema") == 0 &&
+        if (!bound && generation == 0 && owner == 0 && version == 0 && Number("SELECT count(*) FROM ctl.sqlite_schema") == 0 &&
             Number("SELECT EXISTS(SELECT 1 FROM heads UNION ALL SELECT 1 FROM notes UNION ALL SELECT 1 FROM retired)") == 0)
         {
             Exec($"""
                 CREATE TABLE main.host_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1), lineage BLOB NOT NULL,
                     generation INTEGER NOT NULL, authority_path TEXT NOT NULL) STRICT;
-                INSERT INTO main.host_binding VALUES(1,randomblob(16),0,$authority);
+                INSERT INTO main.host_binding VALUES(1,$lineage,0,$authority);
                 PRAGMA ctl.application_id={controlApplicationId};
-                PRAGMA ctl.user_version=1;
+                PRAGMA ctl.user_version=2;
                 CREATE TABLE ctl.note_authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1), lineage BLOB NOT NULL, generation INTEGER NOT NULL) STRICT;
                 INSERT INTO ctl.note_authority SELECT singleton,lineage,generation FROM main.host_binding;
-                CREATE TABLE ctl.note_controls(id TEXT PRIMARY KEY, version INTEGER NOT NULL, retain INTEGER NOT NULL, retired INTEGER NOT NULL CHECK(retired IN (0,1))) STRICT;
+                CREATE TABLE ctl.note_controls(id TEXT PRIMARY KEY, version INTEGER NOT NULL, retain INTEGER NOT NULL,
+                    retired INTEGER NOT NULL CHECK(retired IN (0,1)), project TEXT, clearance INTEGER) STRICT;
                 """);
         }
-        else if (!bound || owner != controlApplicationId || version != 1 ||
+        else if (!bound || owner != controlApplicationId || version is not (1 or 2) ||
             Number("""
                 SELECT count(*) FROM main.host_binding m JOIN ctl.note_authority a ON a.singleton=m.singleton
                 WHERE m.singleton=1 AND m.lineage=a.lineage AND m.generation<=a.generation
                 """) != 1)
             throw new InvalidOperationException("Missing, unrelated or stale project memory control store");
 
+        if (Number("SELECT count(*) FROM ctl.note_authority WHERE singleton=1 AND lineage=$lineage AND generation=$generation") != 1)
+            throw new InvalidOperationException("Project memory does not match the independent host checkpoint");
+
         cmd.CommandText = "SELECT authority_path FROM main.host_binding WHERE singleton=1";
         if (!string.Equals(cmd.ExecuteScalar() as string, authorityPath,
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             throw new InvalidOperationException("Use the enrolled independent project memory control path");
+
+        // A v1 control store lacked deletion scope. Only an exactly current local revision can
+        // attest it during migration. Missing scope stays unknown until that version is recovered.
+        if (Number("PRAGMA ctl.user_version") == 1)
+            Exec("""
+                ALTER TABLE ctl.note_controls ADD COLUMN project TEXT;
+                ALTER TABLE ctl.note_controls ADD COLUMN clearance INTEGER;
+                PRAGMA ctl.user_version=2;
+                """);
+        Exec("""
+            UPDATE ctl.note_controls AS c SET (project,clearance)=(n.project,n.clearance) FROM main.notes AS n
+            WHERE c.id=n.id AND c.version=n.version AND c.retired=0 AND c.project IS NULL;
+            """);
 
         // A binding is initialized only for an empty, unclaimed pair. A missing head in a populated store
         // is corruption or the wrong copy. Never seed controls from an old backup.
@@ -91,20 +110,49 @@ public sealed partial class ProjectMemory
             """);
         Exec("""
             CREATE TEMP TRIGGER control_insert AFTER INSERT ON main.notes BEGIN
-            INSERT INTO note_controls VALUES(NEW.id,NEW.version,NEW.retain,0);
+            INSERT INTO note_controls(id,version,retain,retired,project,clearance) VALUES(NEW.id,NEW.version,NEW.retain,0,NEW.project,NEW.clearance);
             """ + advance);
         Exec("""
             CREATE TEMP TRIGGER control_update AFTER UPDATE ON main.notes BEGIN
-            UPDATE note_controls SET version=NEW.version,retain=NEW.retain WHERE id=OLD.id AND version=OLD.version AND retired=0 AND NEW.version=OLD.version+1;
+            UPDATE note_controls SET version=NEW.version,retain=NEW.retain,project=NEW.project,clearance=NEW.clearance WHERE id=OLD.id AND version=OLD.version AND retired=0 AND NEW.version=OLD.version+1;
             SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Stale note control') END;
             """ + advance);
         Exec("""
             CREATE TEMP TRIGGER control_delete AFTER DELETE ON main.notes BEGIN
-            UPDATE note_controls SET retired=1 WHERE id=OLD.id AND version=OLD.version AND retired=0;
+            UPDATE note_controls SET retired=1,project=NULL,clearance=NULL WHERE id=OLD.id AND version=OLD.version AND retired=0;
             SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Stale note control') END;
             """ + advance);
         tx.Commit();
         noteControlsBound = true;
+    }
+
+    internal Action<long, bool>? BeforeControlCommit { private get; set; }
+
+    void CommitNotes(Microsoft.Data.Sqlite.SqliteTransaction tx, bool allowUnchanged = false)
+    {
+        if (noteControlsBound)
+        {
+            var fence = BeforeControlCommit ?? throw new InvalidOperationException("Host checkpoint required");
+            using var cmd = Command("SELECT generation FROM ctl.note_authority WHERE singleton=1");
+            cmd.Transaction = tx;
+            fence((long)cmd.ExecuteScalar()!, allowUnchanged);
+        }
+        tx.Commit();
+    }
+
+    // Recovery can retire a missing excerpt only with the same project, version and clearance
+    // evidence an ordinary delete would require. A caller cannot re-create it at version one.
+    bool RetireAbsentNote(Microsoft.Data.Sqlite.SqliteTransaction tx, Guid id, long version, Session actor)
+    {
+        using var cmd = Command("""
+            UPDATE ctl.note_controls SET retired=1,project=NULL,clearance=NULL
+            WHERE id=$id AND version=$version AND retired=0 AND project=$project AND clearance<=$clearance
+              AND NOT EXISTS(SELECT 1 FROM main.notes WHERE id=$id);
+            """, ("$id", id.ToString()), ("$version", version), ("$project", actor.Project.ToString()), ("$clearance", (int)actor.Clearance));
+        cmd.Transaction = tx;
+        if (cmd.ExecuteNonQuery() != 1) return false;
+        AdvanceControlGeneration(tx);
+        return true;
     }
 
     // A backup can predate an entire note or its current version. Its approved retention day lives
@@ -113,15 +161,20 @@ public sealed partial class ProjectMemory
     {
         using var cmd = Command("""
             INSERT OR IGNORE INTO main.retired SELECT id FROM ctl.note_controls WHERE retired=0 AND retain<=$day;
-            UPDATE ctl.note_controls SET retired=1 WHERE retired=0 AND retain<=$day;
+            UPDATE ctl.note_controls SET retired=1,project=NULL,clearance=NULL WHERE retired=0 AND retain<=$day;
             """, ("$day", today));
         cmd.Transaction = tx;
         if (cmd.ExecuteNonQuery() == 0) return;
-        cmd.CommandText = """
+        AdvanceControlGeneration(tx);
+    }
+
+    void AdvanceControlGeneration(Microsoft.Data.Sqlite.SqliteTransaction tx)
+    {
+        using var cmd = Command("""
             UPDATE ctl.note_authority SET generation=generation+1 WHERE singleton=1;
             UPDATE main.host_binding SET generation=(SELECT generation FROM ctl.note_authority) WHERE singleton=1;
-            """;
-        cmd.Parameters.Clear();
+            """);
+        cmd.Transaction = tx;
         cmd.ExecuteNonQuery();
     }
 }

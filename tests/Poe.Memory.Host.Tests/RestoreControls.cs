@@ -50,10 +50,10 @@ internal static class RestoreControls
         long before = Scalar(live.ControlDirectory, controls, generation);
         var now = live.Clock.Now;
         live.Clock.Now = now.AddDays(7);
-        using (var earlyHost = ProjectMemoryHost.Start(true, early.DirectoryPath, live.ControlDirectory, () => [live.Source], live, live.Clock)!)
+        using (var earlyHost = ProjectMemoryHost.Start(true, early.DirectoryPath, live.ControlDirectory, () => [live.Source], live, live.Freshness, live.Clock)!)
         {
-            Refuses<InvalidOperationException>(() => earlyHost.Delete(live.Session, live.Candidate.Note, 2), check,
-                "operator deletion of a note absent from the content backup refuses without scope evidence");
+            Refuses<InvalidOperationException>(() => earlyHost.Delete(live.Session, live.Candidate.Note, 1), check,
+                "operator recovery deletion requires the current revision even when content is absent");
             earlyHost.ExpireRetainedNotes();
             earlyHost.ExpireRetainedNotes();
             check(live.Recall(earlyHost).Items.Single().Note == kept.Note, "expiry on an early backup preserves the retained note");
@@ -79,7 +79,7 @@ internal static class RestoreControls
         var kept = deleted with { Note = Guid.NewGuid() };
         var expired = deleted with { Note = Guid.NewGuid(), ValidUntil = deleted.ValidUntil.AddDays(-3), RetainUntil = deleted.ValidUntil.AddDays(-3) };
         ProjectMemoryHost Start(string content, string authority) =>
-            ProjectMemoryHost.Start(true, content, authority, () => [live.Source], live, live.Clock)!;
+            ProjectMemoryHost.Start(true, content, authority, () => [live.Source], live, live.Freshness, live.Clock)!;
 
         using (var h = live.Start(live.Source))
         {

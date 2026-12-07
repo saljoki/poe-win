@@ -220,6 +220,7 @@ public sealed partial class ProjectMemory : IDisposable
         var m=s.Message;
         var audience=m.Visibility==Visibility.Recipients ? m.RecipientIds.AsEnumerable() : null;
         if (audience!=null && m.SenderKind==SenderKind.Agent) audience=audience.Append(m.SenderId);
+        using var tx=db.BeginTransaction();
         using var cmd=Command("""
             INSERT INTO notes(id,project,version,kind,body,source,origin,revision,clearance,audience,provider,shared,
                 valid,retain,artifactId,artifactHash,sourceAuthor,promotedBy,promotion,sourceProvenance)
@@ -242,7 +243,9 @@ public sealed partial class ProjectMemory : IDisposable
             ("$artifact",p.Artifact?.ArtifactId.ToString()),("$hash",p.Artifact?.Sha256),("$author",m.SenderId.ToString()),
             ("$provenance",Origin(m)),("$actor",actor.Actor.ToString()),("$expected",p.ExpectedVersion),("$today",Today),("$decision",(int)NoteKind.Decision),
             ("$operatorClearance",(int)actor.Clearance));
+        cmd.Transaction=tx;
         if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
+        CommitNotes(tx);
         approvals.Remove(token);
     }
 
@@ -331,9 +334,10 @@ public sealed partial class ProjectMemory : IDisposable
         using var cmd=Command("DELETE FROM notes WHERE id=$id AND project=$p AND version=$v AND clearance<=$level",
             ("$id",id.ToString()),("$p",s.Project.ToString()),("$v",expectedVersion),("$level",(int)s.Clearance));
         cmd.Transaction=tx;
-        if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
+        if (cmd.ExecuteNonQuery()!=1 && (!noteControlsBound || !RetireAbsentNote(tx,id,expectedVersion,s)))
+            throw new InvalidOperationException("Stale memory revision");
         using var tombstone=Command("INSERT INTO retired VALUES ($id)",("$id",id.ToString())); tombstone.Transaction=tx;
-        tombstone.ExecuteNonQuery(); tx.Commit();
+        tombstone.ExecuteNonQuery(); CommitNotes(tx);
         foreach (var key in approvals.Where(g=>g.Value.Note==id).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }
     public void Expire()
@@ -344,7 +348,7 @@ public sealed partial class ProjectMemory : IDisposable
         cmd.Transaction=tx;
         cmd.ExecuteNonQuery();
         if (noteControlsBound) ExpireAbsentNotes(tx,today);
-        tx.Commit();
+        CommitNotes(tx,allowUnchanged:true);
         foreach (var key in approvals.Where(g=>g.Value.Expiry<=today).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }
     public void Dispose() => db.Dispose();

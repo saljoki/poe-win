@@ -1,21 +1,33 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
-using Microsoft.Data.Sqlite;
 using Poe.Contracts;
 using Poe.Memory;
 using Poe.Memory.Host;
 
 // Hold a real SQLite reader on the control file so the worker cannot commit its deletion.
-// Wait until the worker has the content writer lock before terminating it.
+// Synchronize at the independent writer checkpoint before killing the worker.
 internal static class InterruptedNoteChange
 {
-    sealed record Request(string Content, string Controls, string Room, string Message, Guid Note);
+    sealed record Request(string Content, string Controls, string Room, string Message, Guid Note, MemoryCheckpoint Checkpoint);
     sealed class Authority(Room room) : IMemoryAuthority
     {
         readonly OperatorGrant owner = new(Guid.NewGuid(), new(Guid.NewGuid()), room, Classification.Restricted);
         public OperatorGrant ResolveOperator(Guid session, OperatorAction action) => owner;
         public TurnGrant? ResolveTurn(Guid turn) => null;
+    }
+
+    sealed class ParentWitness(MemoryCheckpoint current) : IMemoryFreshness
+    {
+        public MemoryCheckpoint Read() => current;
+        public void Advance(MemoryCheckpoint expected, MemoryCheckpoint next)
+        {
+            if (current != expected) throw new InvalidOperationException("Unexpected checkpoint");
+            Console.WriteLine(JsonSerializer.Serialize(next));
+            if (Console.ReadLine() != "reserved") throw new IOException("Parent witness unavailable");
+            current = next;
+            Console.WriteLine("confirmed");
+        }
     }
 
     internal static void Child()
@@ -24,7 +36,7 @@ internal static class InterruptedNoteChange
         var room = Wire.Decode<Room>(Convert.FromBase64String(data.Room));
         var msg = Wire.Decode<Message>(Convert.FromBase64String(data.Message));
         using var h = ProjectMemoryHost.Start(true, data.Content, data.Controls,
-            () => [new MemoryRevision.Observed(room, msg, 1, SourceChannel.Visible, true)], new Authority(room), new ManualClock())!;
+            () => [new MemoryRevision.Observed(room, msg, 1, SourceChannel.Visible, true)], new Authority(room), new ParentWitness(data.Checkpoint), new ManualClock())!;
         Console.WriteLine("ready");
         if (Console.ReadLine() != "delete") throw new InvalidOperationException("Expected fixture delete signal");
         h.Delete(Guid.NewGuid(), data.Note, 1);
@@ -32,6 +44,12 @@ internal static class InterruptedNoteChange
     }
 
     internal static void Run(Action<bool, string> check)
+    {
+        Run(check, reserve: false);
+        Run(check, reserve: true);
+    }
+
+    static void Run(Action<bool, string> check, bool reserve)
     {
         using var live = new Fixture();
         using var backup = new Fixture();
@@ -48,7 +66,7 @@ internal static class InterruptedNoteChange
         try
         {
             child.StandardInput.WriteLine(JsonSerializer.Serialize(new Request(live.DirectoryPath, live.ControlDirectory,
-                Convert.ToBase64String(Wire.Encode(live.Origin)), Convert.ToBase64String(Wire.Encode(live.Source.Message)), live.Candidate.Note)));
+                Convert.ToBase64String(Wire.Encode(live.Origin)), Convert.ToBase64String(Wire.Encode(live.Source.Message)), live.Candidate.Note, live.Freshness.Current!)));
             if (child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult() != "ready")
                 throw new Exception("Memory worker did not start");
 
@@ -58,15 +76,16 @@ internal static class InterruptedNoteChange
             hold.Transaction = reader;
             hold.CommandText = "SELECT generation FROM note_authority";
             _ = hold.ExecuteScalar(); // an active SHARED lock on the authority
-            using var probe = RestoreControls.Open(live.DirectoryPath, "project-memory.sqlite");
             child.StandardInput.WriteLine("delete");
-            var timer = Stopwatch.StartNew();
-            while (true)
+            string ReadLine() => child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult()
+                ?? throw new IOException("Memory worker exited");
+            var next = JsonSerializer.Deserialize<MemoryCheckpoint>(ReadLine())!;
+            if (next != (live.Freshness.Current! with { Generation = 2 })) throw new Exception("Unexpected deletion checkpoint");
+            if (reserve)
             {
-                try { using var writer = probe.BeginTransaction(deferred: false); }
-                catch (SqliteException e) when (e.SqliteErrorCode is 5 or 6) { break; }
-                if (child.HasExited || timer.Elapsed > TimeSpan.FromSeconds(10)) throw new Exception("Memory worker did not acquire its write transaction");
-                Thread.Sleep(10);
+                live.Freshness.Advance(live.Freshness.Current!, next);
+                child.StandardInput.WriteLine("reserved");
+                if (ReadLine() != "confirmed") throw new IOException("Worker did not see the parent's reservation");
             }
             child.Kill();
             if (!child.WaitForExit(10000)) throw new TimeoutException("Memory worker did not stop");
@@ -75,13 +94,23 @@ internal static class InterruptedNoteChange
         {
             if (!child.HasExited) { child.Kill(); child.WaitForExit(); }
         }
+        if (reserve)
+        {
+            try { using var unexpected = live.Start(live.Source); }
+            catch (InvalidOperationException)
+            {
+                check(true, "kill after external reservation and before SQLite commit refuses startup");
+                return;
+            }
+            throw new Exception("Rolled-back deletion passed the external reservation");
+        }
         using (var recovered = live.Start(live.Source))
         {
             check(live.Recall(recovered).Items.Single().Note == live.Candidate.Note && recovered.Export(live.Session).Length == 1,
                 "an interrupted deletion rolls back both content and controls before serving");
             recovered.Delete(live.Session, live.Candidate.Note, 1);
         }
-        using var restored = ProjectMemoryHost.Start(true, backup.DirectoryPath, live.ControlDirectory, () => [live.Source], live, live.Clock)!;
+        using var restored = ProjectMemoryHost.Start(true, backup.DirectoryPath, live.ControlDirectory, () => [live.Source], live, live.Freshness, live.Clock)!;
         check(live.Recall(restored).Items.Count == 0 && restored.Export(live.Session).Length == 0,
             "retrying the interrupted deletion prevents resurrection from an earlier backup");
     }

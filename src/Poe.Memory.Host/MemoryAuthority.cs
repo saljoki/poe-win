@@ -16,6 +16,16 @@ public interface IMemoryAuthority
     TurnGrant? ResolveTurn(Guid claimedTurn);
 }
 
+// C27 provisions one checkpoint per control store outside its restore domain. Missing evidence
+// means unavailable. Advance must durably compare-and-swap before returning to the caller.
+public sealed record MemoryCheckpoint(Guid Lineage, long Generation);
+
+public interface IMemoryFreshness
+{
+    MemoryCheckpoint? Read();
+    void Advance(MemoryCheckpoint expected, MemoryCheckpoint next);
+}
+
 public abstract record MemoryRevision
 {
     private MemoryRevision() { }

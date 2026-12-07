@@ -8,6 +8,7 @@ internal sealed class Fixture : IMemoryAuthority, IDisposable
 {
     public readonly string DirectoryPath = PrivateDirectory();
     public readonly string ControlDirectory = PrivateDirectory();
+    public readonly Witness Freshness = new(new(Guid.NewGuid(), 0));
     public readonly ManualClock Clock = new();
     public readonly Guid Session = Guid.NewGuid();
     public readonly Room Origin, Destination;
@@ -56,7 +57,7 @@ internal sealed class Fixture : IMemoryAuthority, IDisposable
         session == Session && action != Forbidden ? Owner : null;
     public TurnGrant? ResolveTurn(Guid turn) => turn == Current.Turn.TurnId ? Current : null;
     public ProjectMemoryHost Start(params MemoryRevision[] sources) =>
-        ProjectMemoryHost.Start(true, DirectoryPath, ControlDirectory, () => sources, this, Clock)!;
+        ProjectMemoryHost.Start(true, DirectoryPath, ControlDirectory, () => sources, this, Freshness, Clock)!;
     public Packet Recall(ProjectMemoryHost host) => Wire.Decode<Packet>(host.Recall(Current.Turn.TurnId, "cedar")!);
     public void Publish(ProjectMemoryHost host, Candidate proposal) =>
         host.Promote(Session, host.Approve(Session, proposal), proposal);
@@ -67,4 +68,19 @@ internal sealed class ManualClock : TimeProvider
 {
     internal DateTimeOffset Now = DateTimeOffset.UnixEpoch.AddYears(60);
     public override DateTimeOffset GetUtcNow() => Now;
+}
+
+internal sealed class Witness(MemoryCheckpoint initial) : IMemoryFreshness
+{
+    public MemoryCheckpoint? Current = initial;
+    public bool UnavailableOnAdvance, DropAdvance, LoseReply;
+    public MemoryCheckpoint? Read() => Current;
+    public void Advance(MemoryCheckpoint expected, MemoryCheckpoint next)
+    {
+        if (UnavailableOnAdvance) throw new IOException("Fixture checkpoint unavailable");
+        if (Current != expected || next.Lineage != expected.Lineage || next.Generation <= expected.Generation)
+            throw new InvalidOperationException("Stale fixture checkpoint");
+        if (!DropAdvance) Current = next;
+        if (LoseReply) throw new IOException("Fixture lost acknowledgement after reserving");
+    }
 }
