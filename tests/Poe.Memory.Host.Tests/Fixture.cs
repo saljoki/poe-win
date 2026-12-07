@@ -6,7 +6,8 @@ using Poe.Memory.Host;
 
 internal sealed class Fixture : IMemoryAuthority, IDisposable
 {
-    public readonly string DirectoryPath;
+    public readonly string DirectoryPath = PrivateDirectory();
+    public readonly string ControlDirectory = PrivateDirectory();
     public readonly ManualClock Clock = new();
     public readonly Guid Session = Guid.NewGuid();
     public readonly Room Origin, Destination;
@@ -16,7 +17,7 @@ internal sealed class Fixture : IMemoryAuthority, IDisposable
     public TurnGrant Current;
     public OperatorAction? Forbidden;
 
-    public Fixture()
+    static string PrivateDirectory()
     {
         var dir = new DirectoryInfo(Path.Combine(Path.GetTempPath(), $"poe-c14-{Guid.NewGuid():N}"));
         if (OperatingSystem.IsWindows())
@@ -29,8 +30,11 @@ internal sealed class Fixture : IMemoryAuthority, IDisposable
             dir.Create(acl);
         }
         else Directory.CreateDirectory(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        DirectoryPath = dir.FullName;
+        return dir.FullName;
+    }
 
+    public Fixture()
+    {
         var agent = new AgentRegistration(Guid.NewGuid(), Guid.NewGuid(), "fixture", [], "fixture", true, Entitlement.Permitted);
         Origin = new Room(Guid.NewGuid(), Guid.NewGuid(), "source", RoomMode.Roundtable, RoomState.Running, 1, Clock.GetUtcNow(),
             [new(agent.AgentId, "author"), new(Guid.NewGuid(), "reviewer")], RoomLimits.Pilot,
@@ -52,11 +56,11 @@ internal sealed class Fixture : IMemoryAuthority, IDisposable
         session == Session && action != Forbidden ? Owner : null;
     public TurnGrant? ResolveTurn(Guid turn) => turn == Current.Turn.TurnId ? Current : null;
     public ProjectMemoryHost Start(params MemoryRevision[] sources) =>
-        ProjectMemoryHost.Start(true, DirectoryPath, () => sources, this, Clock)!;
+        ProjectMemoryHost.Start(true, DirectoryPath, ControlDirectory, () => sources, this, Clock)!;
     public Packet Recall(ProjectMemoryHost host) => Wire.Decode<Packet>(host.Recall(Current.Turn.TurnId, "cedar")!);
     public void Publish(ProjectMemoryHost host, Candidate proposal) =>
         host.Promote(Session, host.Approve(Session, proposal), proposal);
-    public void Dispose() => Directory.Delete(DirectoryPath, true);
+    public void Dispose() { Directory.Delete(DirectoryPath, true); Directory.Delete(ControlDirectory, true); }
 }
 
 internal sealed class ManualClock : TimeProvider

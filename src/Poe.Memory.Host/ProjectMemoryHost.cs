@@ -7,41 +7,46 @@ public sealed class ProjectMemoryHost : IDisposable
 {
     readonly object gate = new();
     readonly ProjectMemory store;
-    readonly FileStream directoryLease;
+    readonly FileStream directoryLease, controlLease;
     readonly IMemoryAuthority authority;
     readonly TimeProvider clock;
     readonly Dictionary<Guid, (OperatorGrant Grant, Guid Handle)> operators = [];
     bool stopped;
 
-    ProjectMemoryHost(ProjectMemory store, FileStream directoryLease, IMemoryAuthority authority, TimeProvider clock)
+    ProjectMemoryHost(ProjectMemory store, FileStream directoryLease, FileStream controlLease, IMemoryAuthority authority, TimeProvider clock)
     {
         this.store = store;
         this.directoryLease = directoryLease;
+        this.controlLease = controlLease;
         this.authority = authority;
         this.clock = clock;
     }
 
-    public static ProjectMemoryHost? Start(bool enabled, string privateDirectory,
+    public static ProjectMemoryHost? Start(bool enabled, string privateDirectory, string controlDirectory,
         Func<IEnumerable<MemoryRevision>> currentSources, IMemoryAuthority authority, TimeProvider? clock = null)
     {
         if (!enabled) return null;
         ArgumentNullException.ThrowIfNull(authority);
         var time = clock ?? TimeProvider.System;
-        var lease = MemoryDirectory.Claim(privateDirectory);
+        MemoryDirectory.RequireSeparateDirectories(privateDirectory, controlDirectory);
+        var lease = MemoryDirectory.Claim(privateDirectory, MemoryDirectory.Database);
+        FileStream? controlLease = null;
         ProjectMemory? store = null;
         try
         {
+            controlLease = MemoryDirectory.Claim(controlDirectory, MemoryDirectory.ControlDatabase);
             store = new ProjectMemory(Path.Combine(privateDirectory, MemoryDirectory.Database),
-                () => DateOnly.FromDateTime(time.GetUtcNow().UtcDateTime));
+                () => DateOnly.FromDateTime(time.GetUtcNow().UtcDateTime), hostControlled: true);
+            store.BindNoteControls(Path.Combine(controlDirectory, MemoryDirectory.ControlDatabase));
             store.ReplaySources(() =>
             {
                 foreach (var revision in currentSources()) revision.Apply(store);
             });
-            return new(store, lease, authority, time);
+            return new(store, lease, controlLease, authority, time);
         }
         catch
         {
-            try { store?.Dispose(); } finally { lease.Dispose(); }
+            try { store?.Dispose(); } finally { controlLease?.Dispose(); lease.Dispose(); }
             throw;
         }
     }
@@ -161,7 +166,7 @@ public sealed class ProjectMemoryHost : IDisposable
             if (stopped) return;
             stopped = true;
             operators.Clear();
-            try { store.Dispose(); } finally { directoryLease.Dispose(); }
+            try { store.Dispose(); } finally { controlLease.Dispose(); directoryLease.Dispose(); }
         }
     }
 }

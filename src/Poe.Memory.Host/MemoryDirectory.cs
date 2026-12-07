@@ -8,10 +8,22 @@ namespace Poe.Memory.Host;
 internal static class MemoryDirectory
 {
     internal const string Database = "project-memory.sqlite";
-    const string LockName = "project-memory.lock";
+    internal const string ControlDatabase = "project-memory-control.sqlite";
     const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
 
-    internal static FileStream Claim(string privateDirectory)
+    internal static void RequireSeparateDirectories(string content, string controls)
+    {
+        static bool Contains(string parent, string child)
+        {
+            var relative = Path.GetRelativePath(parent, child);
+            return !Path.IsPathRooted(relative) && relative != ".." &&
+                !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        }
+        if (Contains(content, controls) || Contains(controls, content))
+            throw new ArgumentException("Choose separate content and control directories that cannot include each other in a backup");
+    }
+
+    internal static FileStream Claim(string privateDirectory, string database)
     {
         if (!Path.IsPathFullyQualified(privateDirectory)) throw new ArgumentException("Absolute memory directory required");
         // A UNC/device name or mapped network drive must never trigger an SMB lookup for this local store.
@@ -29,7 +41,8 @@ internal static class MemoryDirectory
         }
         else RequirePrivate(dir.FullName);
 
-        foreach (var name in new[] { LockName, Database, Database + "-journal", Database + "-wal", Database + "-shm" })
+        var lockName = Path.ChangeExtension(database, ".lock");
+        foreach (var name in new[] { lockName, database, database + "-journal", database + "-wal", database + "-shm" })
         {
             var path = Path.Combine(dir.FullName, name);
             try
@@ -42,12 +55,12 @@ internal static class MemoryDirectory
             catch (FileNotFoundException) { }
         }
 
-        var lease = OpenPrivate(Path.Combine(dir.FullName, LockName));
+        var lease = OpenPrivate(Path.Combine(dir.FullName, lockName));
         try
         {
             if (OperatingSystem.IsWindows()) CheckAcl(lease.GetAccessControl());
             // SQLite derives journal permissions from its database. Create it under the private ACL/mode first.
-            using var dbFile = OpenPrivate(Path.Combine(dir.FullName, Database));
+            using var dbFile = OpenPrivate(Path.Combine(dir.FullName, database));
             if (OperatingSystem.IsWindows()) CheckAcl(dbFile.GetAccessControl());
             return lease;
         }

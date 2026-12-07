@@ -19,8 +19,12 @@ static void Refuses<T>(Action action, string name) where T : Exception
     throw new Exception("FAIL " + name);
 }
 
+if (args is ["--interrupted-note-change"]) { InterruptedNoteChange.Child(); return; }
+RestoreControls.Run(Check);
+RestoreControls.ExpireAbsent(Check);
+InterruptedNoteChange.Run(Check);
 using var f = new Fixture();
-var disabled = ProjectMemoryHost.Start(false, f.DirectoryPath, () => throw new Exception("opened replay"), f);
+var disabled = ProjectMemoryHost.Start(false, f.DirectoryPath, f.ControlDirectory, () => throw new Exception("opened replay"), f);
 Check(disabled == null && !Directory.EnumerateFileSystemEntries(f.DirectoryPath).Any(), "feature off opens no file or projection");
 var saved = f.Current;
 Guid receiptAtShutdown;
@@ -94,21 +98,19 @@ IEnumerable<MemoryRevision> Interrupted()
     yield return f.Source;
     throw new IOException("interrupted");
 }
-Refuses<IOException>(() => ProjectMemoryHost.Start(true, f.DirectoryPath, Interrupted, f, f.Clock)?.Dispose(),
+Refuses<IOException>(() => ProjectMemoryHost.Start(true, f.DirectoryPath, f.ControlDirectory, Interrupted, f, f.Clock)?.Dispose(),
     "interrupted replay cannot publish a service");
 
 using var backup = new Fixture();
 foreach (var entry in Directory.GetFiles(f.DirectoryPath))
     File.Copy(entry, Path.Combine(backup.DirectoryPath, Path.GetFileName(entry)));
-using (var restored = ProjectMemoryHost.Start(true, backup.DirectoryPath, () => [f.Source, secondHead], f, f.Clock)!)
+using (var restored = ProjectMemoryHost.Start(true, backup.DirectoryPath, f.ControlDirectory, () => [f.Source, secondHead], f, f.Clock)!)
 {
     Check(f.Recall(restored).Items.Single().Note == f.Candidate.Note && restored.Export(f.Session).Length == 1,
         "a stopped private directory backup restores with current replay and provenance");
     Refuses<UnauthorizedAccessException>(() => restored.Promote(f.Session, receiptAtShutdown, f.Candidate),
         "approval cannot cross restart or restore");
     Refuses<InvalidOperationException>(() => restored.Delete(f.Session, f.Candidate.Note, 2), "deletion requires its exact version");
-    restored.Delete(f.Session, f.Candidate.Note, 1);
-    Check(f.Recall(restored).Items.Count == 0 && restored.Export(f.Session).Length == 0, "explicit deletion removes recall and export");
 }
 using (var restarted = f.Start(f.Source, secondHead))
 {

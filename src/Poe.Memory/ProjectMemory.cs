@@ -9,7 +9,7 @@ namespace Poe.Memory;
 
 // Single trusted host owner serializes calls (including revocation) and provides a protected SQLite path.
 // Source excerpts and approval sessions are process-local. Only approved notes reach SQLite.
-public sealed class ProjectMemory : IDisposable
+public sealed partial class ProjectMemory : IDisposable
 {
     // SQLite application ID "PME1". Independently version the database schema below.
     const int ApplicationId=0x504d4531;
@@ -25,7 +25,9 @@ public sealed class ProjectMemory : IDisposable
     int Today => utcDay().DayNumber;
     static UnauthorizedAccessException Denied() => new("Memory operation refused");
 
-    public ProjectMemory(string dataSource,Func<DateOnly>? utcDay=null)
+    public ProjectMemory(string dataSource,Func<DateOnly>? utcDay=null) : this(dataSource, utcDay, false) { }
+
+    internal ProjectMemory(string dataSource, Func<DateOnly>? utcDay, bool hostControlled)
     {
         this.utcDay=utcDay??(()=>DateOnly.FromDateTime(DateTime.UtcNow));
         db=new(new SqliteConnectionStringBuilder { DataSource=dataSource,Pooling=false }.ToString());
@@ -40,6 +42,8 @@ public sealed class ProjectMemory : IDisposable
                 cmd.CommandText=sql;
                 return Convert.ToInt64(cmd.ExecuteScalar());
             }
+            if (!hostControlled && Number("SELECT count(*) FROM sqlite_schema WHERE name='host_binding'")!=0)
+                throw new InvalidOperationException("Open a host-controlled memory database through ProjectMemoryHost");
             var version=Number("PRAGMA user_version");
             var owner=Number("PRAGMA application_id");
             if (version==0 && owner==0 && Number("SELECT count(*) FROM sqlite_schema")==0)
@@ -335,9 +339,13 @@ public sealed class ProjectMemory : IDisposable
     public void Expire()
     {
         using var tx=db.BeginTransaction();
-        using var cmd=Command("INSERT INTO retired SELECT id FROM notes WHERE retain<=$now; DELETE FROM notes WHERE retain<=$now",("$now",Today));
-        cmd.Transaction=tx; cmd.ExecuteNonQuery(); tx.Commit();
-        foreach (var key in approvals.Where(g=>g.Value.Expiry<=Today).Select(g=>g.Key).ToArray()) approvals.Remove(key);
+        int today=Today;
+        using var cmd=Command("INSERT INTO retired SELECT id FROM notes WHERE retain<=$now; DELETE FROM notes WHERE retain<=$now",("$now",today));
+        cmd.Transaction=tx;
+        cmd.ExecuteNonQuery();
+        if (noteControlsBound) ExpireAbsentNotes(tx,today);
+        tx.Commit();
+        foreach (var key in approvals.Where(g=>g.Value.Expiry<=today).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }
     public void Dispose() => db.Dispose();
 }
