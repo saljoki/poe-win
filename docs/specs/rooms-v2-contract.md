@@ -39,7 +39,7 @@ v2 adds what the Poe 2.0 work packages need:
 
 ## Capabilities: configured, advertised, granted
 
-Capability codes are namespaced strings (`turn.text`, `turn.structured`, `turn.stream`, `tools.read`, `tools.write`, `memory.project.read`, `memory.personal.read`, `session.resume`, `artifacts.read`, `rooms.participants.n`, `rooms.limits.extended`, `rooms.strategies`), not an enum, so a reader can name and refuse one it doesn't know. `Capabilities.Defined` is the v2.0 set.
+Capability codes are namespaced strings (`turn.text`, `turn.structured`, `turn.stream`, `tools.read`, `tools.write`, `memory.project.read`, `memory.personal.read`, `session.resume`, `artifacts.read`, `artifacts.export`, `rooms.delegation`, `network.egress`, `rooms.participants.n`, `rooms.limits.extended`, `rooms.strategies`), not an enum, so a reader can name and refuse one it doesn't know. `Capabilities.Defined` is the v2.0 set.
 
 There are three separate layers, and none is ever inferred from another:
 
@@ -57,8 +57,18 @@ There are three separate layers, and none is ever inferred from another:
 - A grant never spans rooms.
 - A grant for one agent does not cover a sibling agent on the same provider.
 - An expired grant authorizes nothing.
-- Resources (`ResourceScope`: project or personal memory, tool, artifact) travel only inside a grant and need the matching capability.
-- v2.0 grants memory **read** only.
+- Resources travel only inside a grant, and each needs its own capability there. The kinds and bindings were agreed with C28 (#136):
+
+| Resource kind | Effect | Binding | Capability |
+| --- | --- | --- | --- |
+| `MemoryProject` | read | `ProjectId` | `memory.project.read` |
+| `MemoryPersonal` | read | `OwnerAgentId`, granted only to that agent and never room-wide | `memory.personal.read` |
+| `Tool` | read or write | — | `tools.read` / `tools.write` |
+| `Artifact` | read, or export out of Poe | `ProjectId` optional | `artifacts.read` / `artifacts.export` |
+| `Destination` | export (egress) to that destination only | — | `network.egress` |
+
+- `rooms.delegation` is a capability with no resource.
+- v2.0 grants memory **read** only. A read capability never implies export or egress.
 
 **Host extensions:** `HostExtension(Code, Version, Required)`. `HostConfiguration.CheckExtensions(known)` refuses startup when a required extension is unknown or newer than the host implements; optional unknown extensions are ignored. The host must call it **before** opening any store or listener (C27).
 

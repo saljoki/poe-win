@@ -17,7 +17,9 @@
       {
         "kind": "tool",
         "resourceId": "repo.read-file",
-        "effect": "read"
+        "effect": "read",
+        "projectId": null,
+        "ownerAgentId": null
       }
     ],
     "policyVersion": "pilot-v2",

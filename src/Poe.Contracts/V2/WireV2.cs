@@ -19,12 +19,15 @@ public static class Capabilities
     public const string TurnText = "turn.text", TurnStructured = "turn.structured", TurnStream = "turn.stream",
         ToolsRead = "tools.read", ToolsWrite = "tools.write", MemoryProjectRead = "memory.project.read",
         MemoryPersonalRead = "memory.personal.read", SessionResume = "session.resume", ArtifactsRead = "artifacts.read",
-        ParticipantsN = "rooms.participants.n", LimitsExtended = "rooms.limits.extended", StrategiesV2 = "rooms.strategies";
+        ParticipantsN = "rooms.participants.n", LimitsExtended = "rooms.limits.extended", StrategiesV2 = "rooms.strategies",
+        // Aligned with C28 (#136): exporting an artifact out of Poe, delegating a bounded sub-task to a peer, and network
+        // egress to a named destination. Each is its own capability; none is implied by a read capability.
+        ArtifactsExport = "artifacts.export", Delegation = "rooms.delegation", NetworkEgress = "network.egress";
     public const int MaxSet = 16;
 
     // Everything this contract version defines. A reader that implements all of v2.0 supports exactly these.
-    public static readonly ImmutableArray<string> Defined = [ArtifactsRead, MemoryPersonalRead, MemoryProjectRead, LimitsExtended,
-        ParticipantsN, StrategiesV2, SessionResume, ToolsRead, ToolsWrite, TurnStream, TurnStructured, TurnText];
+    public static readonly ImmutableArray<string> Defined = [ArtifactsExport, ArtifactsRead, MemoryPersonalRead, MemoryProjectRead, NetworkEgress,
+        Delegation, LimitsExtended, ParticipantsN, StrategiesV2, SessionResume, ToolsRead, ToolsWrite, TurnStream, TurnStructured, TurnText];
 
     static readonly Regex Shape = new(@"\A[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+\z", RegexOptions.CultureInvariant);
 

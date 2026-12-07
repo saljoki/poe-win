@@ -140,6 +140,26 @@ internal static class V2Checks
         reject(ErrorCode.InvalidInput, () => WireV2.Encode(grant with { Capabilities = [Capabilities.TurnText] }), "a tool resource needs the tool capability in its grant");
         reject(ErrorCode.InvalidInput, () => WireV2.Encode(grant with { Resources = [new(ResourceKind.MemoryProject, "project.notes", ResourceEffect.Write)], Capabilities = [Capabilities.MemoryProjectRead] }),
             "v2.0 grants memory read only");
+        // Resource bindings agreed with C28 (#136): export, egress and memory each need their own capability and binding.
+        Grant With(ResourceScope r, params string[] caps) => grant with { Resources = [r], Capabilities = Capabilities.Canonical(caps) };
+        var artifact = new ResourceScope(ResourceKind.Artifact, "artifact.report-1", ResourceEffect.Export, V2Fixtures.Project);
+        WireV2.Encode(With(artifact, Capabilities.ArtifactsExport));
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(With(artifact, Capabilities.ArtifactsRead)), "exporting an artifact needs artifacts.export, not artifacts.read");
+        var destination = new ResourceScope(ResourceKind.Destination, "provider.egress-filtered", ResourceEffect.Export);
+        WireV2.Encode(With(destination, Capabilities.NetworkEgress));
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(With(destination, Capabilities.ToolsRead)), "egress to a destination needs network.egress");
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(With(destination with { Effect = ResourceEffect.Read }, Capabilities.NetworkEgress)), "a destination is only an egress target");
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(With(new(ResourceKind.MemoryProject, "project.notes", ResourceEffect.Read), Capabilities.MemoryProjectRead)),
+            "project memory is bound to a project");
+        var personal = new ResourceScope(ResourceKind.MemoryPersonal, "personal.notes", ResourceEffect.Read, null, V2Fixtures.CodexB);
+        WireV2.Encode(With(personal, Capabilities.MemoryPersonalRead));
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(With(personal with { OwnerAgentId = V2Fixtures.CodexA }, Capabilities.MemoryPersonalRead)),
+            "personal memory is granted only to its owner");
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(With(personal, Capabilities.MemoryPersonalRead) with { Scope = new(V2Fixtures.Room, null, null) }),
+            "personal memory is never granted room-wide");
+        check(new[] { Capabilities.ArtifactsExport, Capabilities.Delegation, Capabilities.NetworkEgress }.All(Capabilities.Defined.Contains) &&
+              Capabilities.Defined.SequenceEqual(Capabilities.Canonical(Capabilities.Defined)), "v2.0 defines export, delegation and egress, as a canonical set");
+        check(true, "valid export, egress and personal-memory grants encode");
         reject(ErrorCode.UnsupportedCapability, () => hostFuture.CheckExtensions(new Dictionary<string, int> { ["host.rooms-v2"] = 1 }),
             "an unknown required host extension refuses startup");
         host.CheckExtensions(new Dictionary<string, int> { ["host.rooms-v2"] = 1 });

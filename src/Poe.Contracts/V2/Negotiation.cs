@@ -57,13 +57,35 @@ public sealed record CapabilityAdvertisement(string ComponentId, long Revision, 
     }
 }
 
-public enum ResourceKind { MemoryProject, MemoryPersonal, Tool, Artifact }
-public enum ResourceEffect { Read, Write }
+public enum ResourceKind { MemoryProject, MemoryPersonal, Tool, Artifact, Destination }
+public enum ResourceEffect { Read, Write, Export }
 
-// A resource a grant opens: project or personal memory, a tool, or an artifact. Always carried inside a Grant.
-public sealed record ResourceScope(ResourceKind Kind, string ResourceId, ResourceEffect Effect) : IContract
+// A resource a grant opens. Always carried inside a Grant, and each kind needs its own capability there:
+//   MemoryProject  read only, bound to ProjectId                     memory.project.read
+//   MemoryPersonal read only, bound to OwnerAgentId                  memory.personal.read
+//   Tool           read or write                                     tools.read / tools.write
+//   Artifact       read, or export out of Poe                        artifacts.read / artifacts.export
+//   Destination    export (egress) to that named destination only    network.egress
+public sealed record ResourceScope(ResourceKind Kind, string ResourceId, ResourceEffect Effect, Guid? ProjectId = null, Guid? OwnerAgentId = null) : IContract
 {
-    public void Validate() { Check.Require(Enum.IsDefined(Kind) && Enum.IsDefined(Effect)); Check.Code(ResourceId); }
+    public void Validate()
+    {
+        Check.Require(Enum.IsDefined(Kind) && Enum.IsDefined(Effect)); Check.Code(ResourceId);
+        if (ProjectId is { } project) Check.Id(project);
+        if (OwnerAgentId is { } owner) Check.Id(owner);
+        Check.Require(Kind switch {
+            ResourceKind.MemoryProject => Effect == ResourceEffect.Read && ProjectId != null && OwnerAgentId == null,
+            ResourceKind.MemoryPersonal => Effect == ResourceEffect.Read && OwnerAgentId != null,
+            ResourceKind.Tool => Effect is ResourceEffect.Read or ResourceEffect.Write && OwnerAgentId == null,
+            ResourceKind.Artifact => Effect is ResourceEffect.Read or ResourceEffect.Export && OwnerAgentId == null,
+            _ => Effect == ResourceEffect.Export && ProjectId == null && OwnerAgentId == null });
+    }
+
+    internal string Capability => Kind switch {
+        ResourceKind.MemoryProject => Capabilities.MemoryProjectRead, ResourceKind.MemoryPersonal => Capabilities.MemoryPersonalRead,
+        ResourceKind.Tool => Effect == ResourceEffect.Write ? Capabilities.ToolsWrite : Capabilities.ToolsRead,
+        ResourceKind.Artifact => Effect == ResourceEffect.Export ? Capabilities.ArtifactsExport : Capabilities.ArtifactsRead,
+        _ => Capabilities.NetworkEgress };
 }
 
 // Null TurnId or AgentId means every turn or agent of the room. A grant never spans rooms.
@@ -88,16 +110,13 @@ public sealed record Grant(Guid GrantId, GrantScope Scope, ImmutableArray<string
         Check.List(Resources, 32); foreach (var r in Resources) r.Validate();
         Check.Require(Resources.Distinct().Count() == Resources.Length);
         Check.Code(PolicyVersion); Check.Require(Revision is >= 1 and <= Wire.MaxExactInteger); Check.Utc(ExpiresUtc);
-        // A resource needs the capability that uses it.
+        // A resource needs the capability that uses it (see ResourceScope). Memory is read only in v2.0, and personal
+        // memory may only be granted to its owner.
         foreach (var r in Resources)
-            Check.Require(r switch {
-                { Kind: ResourceKind.Tool, Effect: ResourceEffect.Write } => Capabilities.Contains(V2.Capabilities.ToolsWrite),
-                { Kind: ResourceKind.Tool } => Capabilities.Contains(V2.Capabilities.ToolsRead),
-                { Kind: ResourceKind.MemoryProject } => Capabilities.Contains(V2.Capabilities.MemoryProjectRead),
-                { Kind: ResourceKind.MemoryPersonal } => Capabilities.Contains(V2.Capabilities.MemoryPersonalRead),
-                _ => Capabilities.Contains(V2.Capabilities.ArtifactsRead) });
-        // v2.0 grants memory read only.
-        Check.Require(Resources.All(r => r.Effect == ResourceEffect.Read || r.Kind == ResourceKind.Tool));
+        {
+            Check.Require(Capabilities.Contains(r.Capability));
+            if (r.Kind == ResourceKind.MemoryPersonal) Check.Require(Scope.AgentId == r.OwnerAgentId);
+        }
     }
     public bool Live(DateTimeOffset now) => ExpiresUtc > now;
 }
