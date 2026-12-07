@@ -1,0 +1,288 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Poe.Contracts;
+
+namespace Poe.Sessions;
+
+// Everything a native session is bound to. A session resumes only under an identical binding: same provider, same
+// provider account, same agent, same room and same execution profile. No field comes from the provider.
+public sealed record SessionBinding(Guid ProviderId, string ProviderAccountRef, Guid AgentId, Guid RoomId, string ExecutionProfile)
+{
+    internal void Validate()
+    {
+        if (ProviderId == Guid.Empty || AgentId == Guid.Empty || RoomId == Guid.Empty ||
+            ProviderAccountRef is not { Length: > 0 and <= 128 } || ExecutionProfile is not { Length: > 0 and <= 64 } ||
+            ProviderAccountRef.Any(char.IsControl) || ExecutionProfile.Any(char.IsControl))
+            throw new ContractException(ErrorCode.InvalidInput);
+    }
+    internal string Fingerprint() => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+        new[] { ProviderId.ToString("D"), ProviderAccountRef, AgentId.ToString("D"), RoomId.ToString("D"), ExecutionProfile })));
+}
+
+// The operator's authorization for one session. Resume is never implied: the host opens a session explicitly.
+public sealed record SessionPolicy(TimeSpan Ttl, int MaxTurns, bool FreshFallbackAllowed)
+{
+    internal void Validate()
+    {
+        if (Ttl <= TimeSpan.Zero || Ttl > TimeSpan.FromDays(7) || MaxTurns is < 1 or > 64) throw new ContractException(ErrorCode.InvalidInput);
+    }
+}
+
+public enum SessionState { Active = 1, InTurn = 2, Unknown = 3, Interrupted = 4, Revoked = 5, Closed = 6 }
+public enum TurnEnding { Success, Failed, Cancelled, Unknown }
+
+// How a turn starts: resuming the named native session, starting fresh (only if the policy allows), or refused.
+public enum TurnStartKind { Resume, Fresh, Refused }
+public sealed record TurnStart(TurnStartKind Kind, string? NativeHandle, string Code)
+{
+    // The native handle must never appear in logs or results.
+    public override string ToString() => $"TurnStart {{ Kind = {Kind}, Code = {Code} }}";
+}
+
+public sealed record SessionView(Guid SessionId, SessionState State, int Turns, DateTimeOffset ExpiresUtc, Guid? OpenTurn);
+
+/// <summary>
+/// C19 durable registry of provider sessions. Opaque to callers: the native handle is stored here and handed only to the
+/// launcher of a turn that the registry admitted. A turn that ends Unknown, Cancelled or with a crash makes the session
+/// non-resumable, so an interrupted native conversation is never replayed. Not routed: C27 owns composition, and the v1
+/// fresh-process path stays the default.
+/// </summary>
+public sealed class SessionRegistry : IDisposable
+{
+    const string Owner = "poe-sessions", Schema = "1";
+    static readonly string[] Objects = ["meta", "notes", "sessions"];
+    readonly SqliteConnection connection;
+    readonly TimeProvider clock;
+    readonly object gate = new();
+
+    SessionRegistry(SqliteConnection connection, TimeProvider clock) { this.connection = connection; this.clock = clock; }
+
+    public static SessionRegistry Open(string path, TimeProvider? clock = null)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) throw new ContractException(ErrorCode.InvalidInput);
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString());
+        connection.Open();
+        try
+        {
+            Owned(connection);
+            Exec(connection, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+            using (var tx = connection.BeginTransaction())
+            {
+                Exec(connection, """
+                    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, account TEXT NOT NULL,
+                        native_handle TEXT, state INTEGER NOT NULL, turns INTEGER NOT NULL, max_turns INTEGER NOT NULL,
+                        fresh_fallback INTEGER NOT NULL, created_utc TEXT NOT NULL, expires_utc TEXT NOT NULL, open_turn TEXT) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS notes(seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, room_id TEXT NOT NULL,
+                        text TEXT NOT NULL, turn_id TEXT NOT NULL, sources TEXT NOT NULL, created_utc TEXT NOT NULL);
+                    INSERT OR IGNORE INTO meta VALUES ('owner', 'poe-sessions');
+                    INSERT OR IGNORE INTO meta VALUES ('schema', '1');
+                    """, tx);
+                tx.Commit();
+            }
+            // Crash recovery: a turn open when the process stopped is Unknown; that session is never resumed.
+            Exec(connection, $"UPDATE sessions SET state = {(int)SessionState.Unknown}, open_turn = NULL WHERE state = {(int)SessionState.InTurn}");
+            return new(connection, clock ?? TimeProvider.System);
+        }
+        catch { connection.Dispose(); throw; }
+    }
+
+    static void Owned(SqliteConnection connection)
+    {
+        var names = new List<string>();
+        using (var list = Cmd(connection, "SELECT type, name FROM sqlite_master"))
+        using (var r = list.ExecuteReader())
+            while (r.Read())
+            {
+                if (r.GetString(1).StartsWith("sqlite_", StringComparison.Ordinal)) continue;
+                if (r.GetString(0) != "table") throw new InvalidDataException("Not a session registry.");
+                names.Add(r.GetString(1));
+            }
+        if (names.Count == 0) return;
+        if (!names.Order(StringComparer.Ordinal).SequenceEqual(Objects)) throw new InvalidDataException("Not a session registry.");
+        using var marker = Cmd(connection, "SELECT (SELECT value FROM meta WHERE key='owner'), (SELECT value FROM meta WHERE key='schema')");
+        using var row = marker.ExecuteReader();
+        if (!row.Read() || row.IsDBNull(0) || row.GetString(0) != Owner || row.IsDBNull(1) || row.GetString(1) != Schema)
+            throw new InvalidDataException("Not a supported session registry.");
+    }
+
+    static SqliteCommand Cmd(SqliteConnection c, string sql, SqliteTransaction? tx = null) { var x = c.CreateCommand(); x.CommandText = sql; x.Transaction = tx; return x; }
+    static void Exec(SqliteConnection c, string sql, SqliteTransaction? tx = null) { using var x = Cmd(c, sql, tx); x.ExecuteNonQuery(); }
+    static string T(DateTimeOffset t) => t.UtcDateTime.ToString("O");
+    static DateTimeOffset P(string s) => DateTimeOffset.Parse(s, null, System.Globalization.DateTimeStyles.RoundtripKind);
+
+    /// <summary>Opens a new session explicitly. The native handle arrives later, from the first admitted turn.</summary>
+    public Guid OpenSession(SessionBinding binding, SessionPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(binding); ArgumentNullException.ThrowIfNull(policy);
+        binding.Validate(); policy.Validate();
+        var id = Guid.NewGuid();
+        var now = clock.GetUtcNow();
+        lock (gate)
+        {
+            using var insert = Cmd(connection, """
+                INSERT INTO sessions(session_id, fingerprint, account, state, turns, max_turns, fresh_fallback, created_utc, expires_utc)
+                VALUES ($id, $fp, $account, 1, 0, $max, $fresh, $now, $exp)
+                """);
+            insert.Parameters.AddWithValue("$id", id.ToString("D"));
+            insert.Parameters.AddWithValue("$fp", binding.Fingerprint());
+            insert.Parameters.AddWithValue("$account", binding.ProviderAccountRef);
+            insert.Parameters.AddWithValue("$max", policy.MaxTurns);
+            insert.Parameters.AddWithValue("$fresh", policy.FreshFallbackAllowed ? 1 : 0);
+            insert.Parameters.AddWithValue("$now", T(now));
+            insert.Parameters.AddWithValue("$exp", T(now + policy.Ttl));
+            insert.ExecuteNonQuery();
+        }
+        return id;
+    }
+
+    /// <summary>
+    /// Admits one turn on a named session. Resume only when everything matches and the session is resumable; Fresh only
+    /// when the session's policy explicitly allows it; otherwise Refused. There is no lookup by "latest session".
+    /// </summary>
+    public TurnStart BeginTurn(Guid sessionId, SessionBinding binding, Guid turnId)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        binding.Validate();
+        if (turnId == Guid.Empty) throw new ContractException(ErrorCode.InvalidInput);
+        var now = clock.GetUtcNow();
+        lock (gate)
+        {
+            using var tx = connection.BeginTransaction();
+            using var q = Cmd(connection, "SELECT fingerprint, native_handle, state, turns, max_turns, fresh_fallback, expires_utc FROM sessions WHERE session_id = $id", tx);
+            q.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            using var r = q.ExecuteReader();
+            if (!r.Read()) return new(TurnStartKind.Refused, null, "session.unknown");
+            string fingerprint = r.GetString(0); string? handle = r.IsDBNull(1) ? null : r.GetString(1);
+            var state = (SessionState)r.GetInt32(2); int turns = r.GetInt32(3), max = r.GetInt32(4); bool fresh = r.GetInt32(5) == 1;
+            var expires = P(r.GetString(6));
+            r.Close();
+            // Identity first: a mismatch is refused outright, never answered with a fresh session under someone else's record.
+            if (!CryptographicOperations.FixedTimeEquals(Convert.FromHexString(fingerprint), Convert.FromHexString(binding.Fingerprint())))
+                return new(TurnStartKind.Refused, null, "session.binding-mismatch");
+            string? why = state switch {
+                SessionState.Revoked => "session.revoked", SessionState.Closed => "session.closed",
+                SessionState.Unknown => "session.unknown-outcome", SessionState.Interrupted => "session.interrupted",
+                SessionState.InTurn => "session.turn-open", _ => null }
+                ?? (now >= expires ? "session.expired" : turns >= max ? "session.turn-limit" : null);
+            if (why is not null)
+            {
+                // A session that cannot resume may still be replaced by a fresh turn, but only if its policy allows it and it
+                // was neither revoked nor in use.
+                bool fallback = fresh && why is not ("session.revoked" or "session.turn-open");
+                return new(fallback ? TurnStartKind.Fresh : TurnStartKind.Refused, null, why);
+            }
+            using var mark = Cmd(connection, "UPDATE sessions SET state = 2, open_turn = $turn WHERE session_id = $id AND state = 1", tx);
+            mark.Parameters.AddWithValue("$turn", turnId.ToString("D"));
+            mark.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            if (mark.ExecuteNonQuery() != 1) return new(TurnStartKind.Refused, null, "session.turn-open");
+            tx.Commit();
+            // The first turn of a session has no native conversation yet: it starts one and reports its handle on completion.
+            return new(handle is null ? TurnStartKind.Fresh : TurnStartKind.Resume, handle, handle is null ? "session.first-turn" : "session.resume");
+        }
+    }
+
+    /// <summary>
+    /// Settles the open turn. Success keeps the session resumable and records the native handle (opaque, at most 256
+    /// characters). Anything else ends resumption: Unknown and Cancelled may have left native state behind.
+    /// </summary>
+    public void CompleteTurn(Guid sessionId, Guid turnId, TurnEnding ending, string? nativeHandle)
+    {
+        if (nativeHandle is not null && (nativeHandle.Length is 0 or > 256 || nativeHandle.Any(char.IsControl))) throw new ContractException(ErrorCode.InvalidInput);
+        lock (gate)
+        {
+            using var update = Cmd(connection, """
+                UPDATE sessions SET state = $state, open_turn = NULL, turns = turns + 1,
+                    native_handle = CASE WHEN $state = 1 AND native_handle IS NULL THEN $handle ELSE native_handle END
+                WHERE session_id = $id AND state = 2 AND open_turn = $turn AND (native_handle IS NULL OR $state <> 1 OR $handle IS NULL OR native_handle = $handle)
+                """);
+            var state = ending switch {
+                TurnEnding.Success => SessionState.Active, TurnEnding.Failed => SessionState.Active,
+                TurnEnding.Cancelled => SessionState.Interrupted, _ => SessionState.Unknown };
+            update.Parameters.AddWithValue("$state", (int)state);
+            update.Parameters.AddWithValue("$handle", (object?)nativeHandle ?? DBNull.Value);
+            update.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
+            if (update.ExecuteNonQuery() != 1) throw new ContractException(ErrorCode.Conflict);
+        }
+    }
+
+    public void Revoke(Guid sessionId) => SetState("session_id = $v", sessionId.ToString("D"), SessionState.Revoked);
+    /// <summary>Revokes every session of one provider account, for example after sign-out or a credential change.</summary>
+    public int RevokeAccount(string providerAccountRef) => SetState("account = $v", providerAccountRef, SessionState.Revoked);
+    public void Close(Guid sessionId) => SetState("session_id = $v AND state <> 5", sessionId.ToString("D"), SessionState.Closed);
+
+    int SetState(string where, string value, SessionState state)
+    {
+        lock (gate)
+        {
+            // Revocation and closing forget the native handle at once.
+            using var update = Cmd(connection, $"UPDATE sessions SET state = {(int)state}, native_handle = NULL WHERE {where}");
+            update.Parameters.AddWithValue("$v", value);
+            return update.ExecuteNonQuery();
+        }
+    }
+
+    public SessionView? Find(Guid sessionId)
+    {
+        lock (gate)
+        {
+            using var q = Cmd(connection, "SELECT state, turns, expires_utc, open_turn FROM sessions WHERE session_id = $id");
+            q.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            using var r = q.ExecuteReader();
+            return r.Read() ? new(sessionId, (SessionState)r.GetInt32(0), r.GetInt32(1), P(r.GetString(2)), r.IsDBNull(3) ? null : Guid.Parse(r.GetString(3))) : null;
+        }
+    }
+
+    // ---- Private agent notes ----
+
+    public const int MaxNoteChars = 2048, MaxNotesPerAgentRoom = 64;
+
+    /// <summary>
+    /// Stores a private note for one agent in one room, with provenance: the turn that wrote it and the room messages it
+    /// draws on. Only the same agent in the same room can read it. A credential is refused before anything is stored.
+    /// </summary>
+    // visible is the context the agent was given for that turn: every source must be a message in it, so provenance can
+    // only name what the agent could actually read.
+    public void AddNote(Guid agentId, Guid roomId, Guid turnId, string text, IReadOnlyCollection<Guid> sourceMessageIds, ContextSnapshot visible,
+        Func<string, bool> containsCredential)
+    {
+        if (agentId == Guid.Empty || roomId == Guid.Empty || turnId == Guid.Empty || text is not { Length: > 0 and <= MaxNoteChars } ||
+            sourceMessageIds is null || sourceMessageIds.Count > 32 || sourceMessageIds.Contains(Guid.Empty) || visible is null) throw new ContractException(ErrorCode.InvalidInput);
+        if (sourceMessageIds.Any(id => !visible.Messages.Any(m => m.MessageId == id && m.RoomId == roomId))) throw new ContractException(ErrorCode.Denied);
+        if (containsCredential(text)) throw new ContractException(ErrorCode.Denied);
+        lock (gate)
+        {
+            using var tx = connection.BeginTransaction();
+            using var count = Cmd(connection, "SELECT count(*) FROM notes WHERE agent_id = $a AND room_id = $r", tx);
+            count.Parameters.AddWithValue("$a", agentId.ToString("D")); count.Parameters.AddWithValue("$r", roomId.ToString("D"));
+            if (Convert.ToInt64(count.ExecuteScalar()) >= MaxNotesPerAgentRoom) throw new ContractException(ErrorCode.TooLarge);
+            using var insert = Cmd(connection, "INSERT INTO notes(agent_id, room_id, text, turn_id, sources, created_utc) VALUES ($a, $r, $t, $turn, $s, $now)", tx);
+            insert.Parameters.AddWithValue("$a", agentId.ToString("D")); insert.Parameters.AddWithValue("$r", roomId.ToString("D"));
+            insert.Parameters.AddWithValue("$t", text); insert.Parameters.AddWithValue("$turn", turnId.ToString("D"));
+            insert.Parameters.AddWithValue("$s", JsonSerializer.Serialize(sourceMessageIds.Distinct().Order()));
+            insert.Parameters.AddWithValue("$now", T(clock.GetUtcNow()));
+            insert.ExecuteNonQuery();
+            tx.Commit();
+        }
+    }
+
+    public IReadOnlyList<AgentNote> Notes(Guid agentId, Guid roomId)
+    {
+        lock (gate)
+        {
+            using var q = Cmd(connection, "SELECT text, turn_id, sources, created_utc FROM notes WHERE agent_id = $a AND room_id = $r ORDER BY seq");
+            q.Parameters.AddWithValue("$a", agentId.ToString("D")); q.Parameters.AddWithValue("$r", roomId.ToString("D"));
+            using var r = q.ExecuteReader();
+            var notes = new List<AgentNote>();
+            while (r.Read())
+                notes.Add(new(agentId, roomId, r.GetString(0), Guid.Parse(r.GetString(1)), JsonSerializer.Deserialize<Guid[]>(r.GetString(2))!, P(r.GetString(3))));
+            return notes;
+        }
+    }
+
+    public void Dispose() { lock (gate) connection.Dispose(); }
+}
+
+public sealed record AgentNote(Guid AgentId, Guid RoomId, string Text, Guid TurnId, IReadOnlyList<Guid> SourceMessageIds, DateTimeOffset CreatedUtc);
