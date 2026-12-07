@@ -18,6 +18,7 @@ internal static class MemoryWitnessChecks
         public string Tag = "\"a\"";
         public bool Race, LosePut, Chunked, Disposed;
         public int Requests, Writes;
+        public long? DeclaredLength;
         public HttpStatusCode? GetStatus, PutStatus;
         public EntityTagHeaderValue? ServedTag = new("\"a\"");
 
@@ -35,6 +36,7 @@ internal static class MemoryWitnessChecks
                 {
                     Content = Chunked ? new StreamContent(new ForwardStream(data)) : new ByteArrayContent(data)
                 };
+                if (DeclaredLength.HasValue) response.Content.Headers.ContentLength = DeclaredLength;
                 response.Headers.ETag = ServedTag;
                 return response;
             }
@@ -229,6 +231,10 @@ internal static class MemoryWitnessChecks
             payloads.Bytes = invalid;
             Refused(() => decoder.Read(), "malformed or unsupported checkpoint refuses");
         }
+        payloads.Bytes = Initial;
+        payloads.DeclaredLength = 1025;
+        Refused(() => decoder.Read(), "oversize Content-Length refuses before accepting a short valid body");
+        payloads.DeclaredLength = null;
         payloads.Bytes = Initial.PadRight(1024);
         Check(decoder.Read() == Genesis, "exactly 1024 bytes is a valid bounded witness");
         payloads.Bytes = Initial.PadRight(1025);
