@@ -72,13 +72,14 @@ internal static class DeadlineChecks
     sealed class StopLog : ILogger<RoomsPilot.PilotPump>
     {
         internal readonly TaskCompletionSource Retried = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Retries, Unclean;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel level) => true;
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception? e, Func<TState, Exception?, string> format)
         {
             if (id.Id == 5103) { Interlocked.Increment(ref Retries); Retried.TrySetResult(); }
-            if (id.Id == 5102) Interlocked.Increment(ref Unclean);
+            if (id.Id == 5102) { Interlocked.Increment(ref Unclean); Failed.TrySetResult(); }
         }
     }
 
@@ -165,9 +166,10 @@ internal static class DeadlineChecks
         }
     }
 
-    // Codex review of #85: the real host stops with a 250 ms budget while a turn is still finishing its cancellation.
-    // base.StopAsync gives up at the budget; the host must not report that as a clean stop, and the turn's eventual
-    // Unknown must still settle and pause the room with turnUnknown.
+    // Codex review of #85: the production host stops with a 250 ms budget while a turn is still finishing its cancellation.
+    // As in ServeAsync, the host owns the store and is disposed as soon as RunMonitoredAsync returns. The stop must be
+    // reported unsuccessful at the deadline, the store must stay open until the scheduler settles the turn, and the
+    // provider's eventual Unknown, its usage and the turnUnknown pause must be durable after the host is disposed.
     static async Task StopPastTheShutdownBudget()
     {
         const string label = "host stop past the shutdown budget during a turn";
@@ -175,38 +177,54 @@ internal static class DeadlineChecks
         string data = Integration.PrivateDirectory();
         try
         {
-            using var store = new SqliteRoomStore(data);
             var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var (roomId, engine) = await BetweenTurns(store, actor, TimeProvider.System, [], a => new SlowCleanupSeat(a, entered, release.Task));
-            var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
-            builder.Services.AddSingleton<IHostLifetime, LifetimeFixture>();
-            builder.Services.AddSingleton<IRoomStore>(store);
-            builder.Services.AddSingleton(actor);
-            builder.Services.AddSingleton(engine);
-            builder.Services.AddHostedService<RoomsPilot.PilotPump>();
-            using var host = builder.Build();
-            await host.StartAsync();
+            var hosted = new TaskCompletionSource<(IHost Host, Guid Room)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var log = new StopLog();
+            async Task<int> Serve()
+            {
+                var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+                builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromMilliseconds(250));
+                builder.Services.AddSingleton<IHostLifetime, LifetimeFixture>();
+                builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data)); // owned and disposed by the host
+                builder.Services.AddSingleton(actor);
+                builder.Services.AddSingleton(sp => Engine(sp.GetRequiredService<IRoomStore>(), actor, TimeProvider.System, [],
+                    a => new SlowCleanupSeat(a, entered, release.Task)));
+                builder.Services.AddSingleton<ILogger<RoomsPilot.PilotPump>>(log);
+                builder.Services.AddSingleton<RoomsPilot.PilotPump>();
+                builder.Services.AddHostedService(sp => sp.GetRequiredService<RoomsPilot.PilotPump>());
+                using var host = builder.Build();
+                var engine = host.Services.GetRequiredService<RoomService>();
+                var agents = RoomsPilot.SyntheticIds;
+                var draft = await engine.CreateRoomAsync(actor, new(Guid.NewGuid(), null, "Shutdown budget fixture", RoomMode.Roundtable,
+                    [new(agents[0].Agent, "Author"), new(agents[1].Agent, "Reviewer")], RoomLimits.Pilot, Classification.NonSensitive), default);
+                var brief = await engine.PostMessageAsync(actor, draft.RoomId, new(draft.Version, Guid.NewGuid(), [], MessageKind.Question, null, "Wait for shutdown."), default);
+                await engine.CommandAsync(actor, draft.RoomId, RoomAction.Start, new(brief.Version, Guid.NewGuid()), default);
+                hosted.SetResult((host, draft.RoomId));
+                return await RoomsPilot.RunMonitoredAsync(host, host.Services.GetRequiredService<RoomsPilot.PilotPump>());
+            }
+            var serving = Serve();
+            var (running, roomId) = await hosted.Task.WaitAsync(Bound);
             var inFlight = await entered.Task.WaitAsync(Bound);
-            Exception? stopError = null;
-            using (var budget = new CancellationTokenSource(TimeSpan.FromMilliseconds(250)))
-                try { await host.StopAsync(budget.Token).WaitAsync(Bound); } catch (Exception e) when (e is not TimeoutException) { stopError = e; }
-            var stopped = await Events(store, roomId);
-            Check(stopError != null && stopped[^1] is { Kind: EventKind.TurnClaimed } claimed && claimed.Turn!.TurnId == inFlight.TurnId &&
-                (await store.GetAsync(roomId, default)).State == RoomState.Running,
-                $"{label}: the host reports an unsuccessful stop while the claim has no durable outcome ({stopError?.GetType().Name})");
+            running.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+            await log.Failed.Task.WaitAsync(Bound);
+            Check(!serving.IsCompleted && log.Unclean == 1,
+                $"{label}: the stop is reported unsuccessful at the deadline, and the host keeps its store while the turn settles");
             release.SetResult();
-            var pump = host.Services.GetServices<IHostedService>().OfType<RoomsPilot.PilotPump>().Single();
-            await pump.ExecuteTask!.WaitAsync(Bound);
-            var settled = await Events(store, roomId);
+            Exception? stopError = null;
+            try { await serving.WaitAsync(Bound); } catch (InvalidOperationException e) { stopError = e; }
+            Check(stopError != null, $"{label}: the service run still ends with the failed stop after the turn settles");
+            // The host and its store are disposed now. Reopen and check what survived.
+            using var reopened = new SqliteRoomStore(data);
+            var settled = await Events(reopened, roomId);
             Check(settled[^1] is { Kind: EventKind.StateChanged, State: RoomState.Paused, Reason: RoomReasons.TurnUnknown } &&
                 settled[^2].Turn is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified" } unknown &&
-                unknown.TurnId == inFlight.TurnId && unknown.Usage == new TokenUsage(3, 1) && settled.All(e => e.Message?.TurnId != inFlight.TurnId),
-                $"{label}: the eventual Unknown still settles, keeps its usage and pauses the room with turnUnknown");
+                unknown.TurnId == inFlight.TurnId && unknown.Usage == new TokenUsage(3, 1) && settled.All(e => e.Message?.TurnId != inFlight.TurnId) &&
+                (await reopened.RecoverIncompleteAsync(default)).IsEmpty,
+                $"{label}: after the host is disposed, the Unknown keeps its diagnostic and usage and the room is paused turnUnknown, with nothing left to recover");
         }
         finally { SqliteConnection.ClearAllPools(); Directory.Delete(data, true); }
     }
-
     static async Task StopBetweenTurnsThenRestart(TimeSpan downtime, TimeSpan roomTime)
     {
         string label = $"host stop between turns, restart after {downtime.TotalMinutes:F0} min";

@@ -435,9 +435,13 @@ internal static class RoomsPilot
             c.GetCertHashString(HashAlgorithmName.SHA256).Equals(pin, StringComparison.OrdinalIgnoreCase)) ??
         throw new InvalidDataException($"Rooms server certificate with SHA-256 pin {pin} and a private key was not found in CurrentUser/My.");
 
+    // Amendment 4 point 5: after an unsuccessful stop the host keeps its store until a turn still settling has a durable
+    // outcome. The engine cancels a provider call at its turn deadline (at most 720 s); the grace covers its cleanup.
+    internal static readonly TimeSpan SettleBound = TimeSpan.FromSeconds(720 + 60);
+
     // This owner is the only caller of StopAsync. A pump that completes before we stop it,
     // including one whose exception triggered StopApplication, is an unsuccessful service run.
-    internal static async Task<int> RunMonitoredAsync(IHost host, BackgroundService pump)
+    internal static async Task<int> RunMonitoredAsync(IHost host, BackgroundService pump, TimeSpan? settleBound = null)
     {
         var shutdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var registration = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping
@@ -454,7 +458,20 @@ internal static class RoomsPilot
             }
             return 0;
         }
-        finally { await host.StopAsync(); }
+        finally
+        {
+            try { await host.StopAsync(); }
+            catch when (pump.ExecuteTask is { IsCompleted: false } settling)
+            {
+                // The stop already failed and was logged at the deadline. The caller disposes the host, and with it the
+                // store, as soon as this returns: wait for the scheduler first so the provider's eventual result, its usage
+                // and its pause are recorded. Startup recovery handles a turn that outlasts the bound.
+                try { await settling.WaitAsync(settleBound ?? SettleBound); }
+                catch (TimeoutException) { Console.Error.WriteLine("Rooms scheduler did not settle its turn before exit."); }
+                catch (Exception) { /* The scheduler's own failure is secondary to the failed stop rethrown below. */ }
+                throw;
+            }
+        }
     }
 
     static int Disabled()
