@@ -38,6 +38,7 @@ if (OperatingSystem.IsWindows() && args.FirstOrDefault()=="--strict-mcp-config")
 if (args is ["--native-worker-profile"] && OperatingSystem.IsWindows()) { WorkerProfileChecks.NativeLifecycle(); return; }
 if (args is ["--lease", var leaseDir]) { WhatsApp.Lease(leaseDir); return; }
 if (args is ["--native-antigravity-roles"] && OperatingSystem.IsWindows()) { await OvernightChecks.NativeAntigravityRoles(); return; }
+if (args is ["--native-codex-policy"] && OperatingSystem.IsWindows()) { await OvernightChecks.NativeCodexPolicyRefusal(); return; }
 if (args is ["--native-overnight"] && OperatingSystem.IsWindows()) { OvernightChecks.NativeScheduledDrill(); return; }
 if (args is ["--native-setup"] && OperatingSystem.IsWindows())
 {

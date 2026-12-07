@@ -21,14 +21,15 @@ public sealed record AgentRole(string Sid, string Executable, string? Provider =
     };
 
     // The agent account supplies the reason. ProviderStop keeps only a known code and a plain entry name.
-    // Setup stops come from the Antigravity adapter and, with a "policy" reason, from the Codex author's
-    // managed-configuration check (#72); any other setup answer stays an ordinary failure.
+    // Setup stops come from the Antigravity adapter and, with a "policy" or "version" reason, from the Codex author's
+    // managed-configuration and audited-build checks (#72); any other setup answer stays an ordinary failure.
     internal static ProviderStop? RelayedStop(string role,string? configured,AgentAnswer answer)
     {
         if (answer.Ok) return null;
         string provider=AgentRole.ProviderFor(role,configured);
         bool setup=answer.Text=="setup" && (provider=="antigravity" ||
-            role=="Author" && provider=="codex" && answer.Reason is { } reason && reason.StartsWith("policy:",StringComparison.Ordinal));
+            role=="Author" && provider=="codex" && answer.Reason is { } reason &&
+            (reason.StartsWith("policy:",StringComparison.Ordinal) || reason=="version" || reason.StartsWith("version:",StringComparison.Ordinal)));
         return answer.Text is "auth" or "limit" || setup ? new ProviderStop(provider,answer.Text,answer.Reason) : null;
     }
 

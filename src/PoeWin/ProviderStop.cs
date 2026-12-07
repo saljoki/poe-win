@@ -21,6 +21,7 @@ public sealed class ProviderStop(string provider,string status,string? reason=nu
         ["init-permissions"]="the CLI did not confirm strict permissions",
         ["protocol"]="the CLI sent an event the adapter does not know",
         ["no-result"]="the CLI exited without reporting a result",
+        ["version"]="the installed Codex is not the build the author's flags were audited against (install @openai/codex 0.174.0 for the author account)",
         ["policy"]="the machine or the role account has CLI configuration its command line cannot switch off, or %ProgramData%\\OpenAI is missing or open to others (run install\\Enable-Overnight.ps1 again)",
     };
 
@@ -34,7 +35,7 @@ public sealed class ProviderStop(string provider,string status,string? reason=nu
         if (!SetupReasons.ContainsKey(code)) return "unknown";
         if (split<0) return code;
         string detail=reason[(split+1)..];
-        return code is "profile" or "workspace" or "policy" && detail.Length is > 0 and <= 120 && detail.All(c=>char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '/')
+        return code is "profile" or "workspace" or "policy" or "version" && detail.Length is > 0 and <= 120 && detail.All(c=>char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '/')
             && !detail.Split('/').Any(part=>part is "" or "." or "..") ? code+":"+detail : code;
     }
 
