@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
+    <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Poe.Providers.Grok.Tests" />
+    <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />
+  </ItemGroup>
+</Project>
