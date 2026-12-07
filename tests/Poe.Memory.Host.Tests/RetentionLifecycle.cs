@@ -62,6 +62,9 @@ internal static class RetentionLifecycle
                 check(h.Completion.IsCompletedSuccessfully && timer.Disposed, "shutdown releases the maintenance timer for " + action);
             }
             f.Clock.Now = start;
+            Refuses<InvalidOperationException>(() => f.Start(f.Source).Dispose(), check,
+                action + " restarted with an earlier clock refuses before serving");
+            f.Clock.Now = start.AddDays(8);
             using var restored = f.Start(f.Source);
             timer.FireQueued();
             check(f.Recall(restored).Items.Count == 0 && restored.Export(f.Session).Length == 0 &&

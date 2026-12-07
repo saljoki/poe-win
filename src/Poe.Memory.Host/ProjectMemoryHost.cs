@@ -162,7 +162,7 @@ public sealed class ProjectMemoryHost : IDisposable
         lock (gate) Mutate(() => store.Delete(OperatorHandle(session, OperatorAction.Delete), note, expectedVersion));
     }
 
-    // The owner chooses when to perform physical retention cleanup. Recall/export always enforce expiry.
+    // An explicit sweep uses the same trusted UTC floor as the timer and the read path.
     public void ExpireRetainedNotes()
     {
         lock (gate)
@@ -235,9 +235,14 @@ public sealed class ProjectMemoryHost : IDisposable
         {
             if (checkpoint.Phase == MemoryCheckpointPhase.Pending) ConfirmCommit();
             Maintain(force: true);
-            var untilMidnight = TimeSpan.FromDays(1) - clock.GetUtcNow().UtcDateTime.TimeOfDay;
-            maintenance = clock.CreateTimer(_ => ScheduledMaintenance(), null, untilMidnight, TimeSpan.FromDays(1));
+            maintenance = clock.CreateTimer(_ => ScheduledMaintenance(), null, UntilMidnight(), TimeSpan.FromDays(1));
         }
+    }
+
+    TimeSpan UntilMidnight()
+    {
+        var now = clock.GetUtcNow().UtcDateTime;
+        return store.HostDay < DateOnly.FromDateTime(now) ? TimeSpan.Zero : TimeSpan.FromDays(1) - now.TimeOfDay;
     }
 
     void ScheduledMaintenance()
@@ -245,7 +250,11 @@ public sealed class ProjectMemoryHost : IDisposable
         lock (gate)
         {
             if (stopped) return;
-            try { Maintain(force: false); }
+            try
+            {
+                Maintain(force: false);
+                maintenance?.Change(UntilMidnight(), TimeSpan.FromDays(1));
+            }
             catch (Exception e) { Stop(e); }
         }
     }
@@ -260,7 +269,7 @@ public sealed class ProjectMemoryHost : IDisposable
                 if (!force) return;
                 day = previous;
             }
-            Mutate(() => store.Expire(day));
+            Mutate(() => store.Expire(day, checkpoint.Generation));
             store.HostDay = day;
         }
         catch (Exception e) { Stop(e); throw; }
