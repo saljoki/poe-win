@@ -270,3 +270,17 @@ On Windows 11 Pro, run the check run and the consent run again after you have si
 4. Delete the client folders: `Remove-Item -LiteralPath 'C:\Program Files\PoeClients' -Recurse -Force`.
 5. Delete the seat accounts and their profiles: `Remove-LocalUser -Name poe-claude`, `Remove-LocalUser -Name poe-codex`, then remove their profiles in System Properties, Advanced, User Profiles, Settings.
 6. Delete your evidence folders under `%LOCALAPPDATA%\PoeRooms\evidence` when you no longer need them.
+
+## Project memory freshness witness (staged)
+
+The host integration can check one privately enrolled Azure block blob per memory control store. The current pilot does not mount this component. Keep memory off until the operator verifies the recovery boundary, clock, grant source and credentials. The memory host must complete replay and retention cleanup before serving. Its supervisor must observe `Host.Completion` and dispose it on shutdown or failure.
+
+Choose a storage account administered outside the Windows machine's backup and restore process. Disable anonymous access. Bind a store to its primary Azure public-cloud account, container and a randomly assigned slot. The object's name is the slot GUID in lowercase without dashes, followed by `.json`. Use the primary endpoint only. Conditional writes use a strong ETag with `If-Match`. The host needs a separately enrolled credential for the Azure Storage data-plane scope, with read/write access limited to the enrolled object. Reserve provisioning, delete, restore and account administration for an independent operator. A second database on a separately administered machine can implement the same full-checkpoint compare-and-swap contract.
+
+For a genuinely new store the independent operator creates a private blob with a **fresh random lineage** at generation zero. The wire shape is shown below. The host never creates a witness from SQLite. Each reservation and finalization updates the same blob. It contains only the format version, lineage, generation, reservation ID and phase.
+
+```json
+{"version":1,"lineage":"<fresh-lineage-guid>","generation":0,"reservationId":null,"phase":"committed"}
+```
+
+Exercise a host-only restore and a network interruption with synthetic notes before enrolling live data. A lost PUT response is ambiguous. On restart the memory host can finalize a pending reservation only if both SQLite files carry its generation and unique reservation ID. A missing or unverifiable checkpoint keeps the service closed. Never rewind the blob during recovery. A storage-account restore, failover with possible data loss, or compromised witness credential requires independent verification before reopening. ETags serialize concurrent updates. They cannot detect an administrator restoring all three stores together or an authorized writer deliberately replacing a checkpoint. See the [memory recovery procedure](memory.md) and [Azure Blob concurrency guarantees](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage).

@@ -319,6 +319,7 @@ internal static class Integration
         await SettlementChecks.Run();
         await DeadlineChecks.Run();
         await SeatHostChecks.Run(server,peer);
+        MemoryWitnessChecks.Run();
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();
