@@ -6,6 +6,7 @@ using Poe.Memory;
 using static MemoryScenarios.MemoryFixture;
 
 await DissentAttribution.Run(Check);
+TurnRecall.Run(Check);
 using var memory=new MemoryFixture();
 var owner=memory.Register(new("alpha","room-1","owner","",2,true));
 var otherOwner=memory.Register(new("beta","room-2","owner","",2,true));
