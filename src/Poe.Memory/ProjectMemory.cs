@@ -9,7 +9,7 @@ namespace Poe.Memory;
 
 // Single trusted host owner serializes calls (including revocation) and provides a protected SQLite path.
 // Source excerpts and approval sessions are process-local. Only approved notes reach SQLite.
-public sealed class ProjectMemory : IDisposable
+public sealed partial class ProjectMemory : IDisposable
 {
     // SQLite application ID "PME1". Independently version the database schema below.
     const int ApplicationId=0x504d4531;
@@ -21,10 +21,13 @@ public sealed class ProjectMemory : IDisposable
     readonly Dictionary<Guid,Session> sessions=[];
     readonly Dictionary<Guid,Source> sources=[];
     readonly Dictionary<Guid,(Guid Operator,Guid Note,string Digest,int Expiry)> approvals=[];
+    bool replaying;
     int Today => utcDay().DayNumber;
     static UnauthorizedAccessException Denied() => new("Memory operation refused");
 
-    public ProjectMemory(string dataSource,Func<DateOnly>? utcDay=null)
+    public ProjectMemory(string dataSource,Func<DateOnly>? utcDay=null) : this(dataSource, utcDay, false) { }
+
+    internal ProjectMemory(string dataSource, Func<DateOnly>? utcDay, bool hostControlled)
     {
         this.utcDay=utcDay??(()=>DateOnly.FromDateTime(DateTime.UtcNow));
         db=new(new SqliteConnectionStringBuilder { DataSource=dataSource,Pooling=false }.ToString());
@@ -39,6 +42,8 @@ public sealed class ProjectMemory : IDisposable
                 cmd.CommandText=sql;
                 return Convert.ToInt64(cmd.ExecuteScalar());
             }
+            if (!hostControlled && Number("SELECT count(*) FROM sqlite_schema WHERE name='host_binding'")!=0)
+                throw new InvalidOperationException("Open a host-controlled memory database through ProjectMemoryHost");
             var version=Number("PRAGMA user_version");
             var owner=Number("PRAGMA application_id");
             if (version==0 && owner==0 && Number("SELECT count(*) FROM sqlite_schema")==0)
@@ -103,7 +108,11 @@ public sealed class ProjectMemory : IDisposable
         return participant;
     }
 
-    public void Revoke(Guid handle) => sessions.Remove(handle);
+    public void Revoke(Guid handle)
+    {
+        if (sessions.Remove(handle,out var session) && session.Provider==null)
+            foreach (var key in approvals.Where(a=>a.Value.Operator==handle).Select(a=>a.Key).ToArray()) approvals.Remove(key);
+    }
     Session Resolve(Guid handle) => sessions.TryGetValue(handle,out var actor)?actor:throw Denied();
 
     // C02/C05 supply an immutable transcript row and trusted revision/policy. An ineligible
@@ -120,14 +129,54 @@ public sealed class ProjectMemory : IDisposable
         // A changed transcript or policy needs a new trusted revision, even at the same message ID.
         string fingerprint=eligible ? string.Join("/",Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(message))),
             (int)room.Classification,allowProjectSharing) : "withheld";
+        RecordHead(project,room.RoomId,message.MessageId,revision,fingerprint);
+        if (!eligible) sources.Remove(message.MessageId);
+        else sources[message.MessageId]=new(project,message,revision,room.Classification,allowProjectSharing);
+    }
+
+    // A deleted source has an authoritative revision but no message body to rehydrate.
+    internal void Withdraw(Guid project,Guid room,Guid message,long revision)
+    {
+        if (project==Guid.Empty || room==Guid.Empty || message==Guid.Empty || revision is <1 or >Wire.MaxExactInteger)
+            throw Denied();
+        RecordHead(project,room,message,revision,"withheld");
+        sources.Remove(message);
+    }
+
+    // The host publishes this instance only after every persisted head has been replayed or withdrawn.
+    // SQLite holds the pending IDs so startup does not also need an in-memory copy of the entire index.
+    internal void ReplaySources(Action replay)
+    {
+        using var begin=Command("CREATE TEMP TABLE pending_replay(id TEXT PRIMARY KEY); INSERT INTO pending_replay SELECT id FROM heads");
+        begin.ExecuteNonQuery();
+        replaying=true;
+        try
+        {
+            replay();
+            using var remaining=Command("SELECT EXISTS(SELECT 1 FROM pending_replay)");
+            if ((long)remaining.ExecuteScalar()! != 0) throw new InvalidOperationException("Incomplete project memory source replay");
+        }
+        finally
+        {
+            replaying=false;
+            using var end=Command("DROP TABLE pending_replay");
+            end.ExecuteNonQuery();
+        }
+    }
+
+    void RecordHead(Guid project,Guid room,Guid message,long revision,string fingerprint)
+    {
         using var cmd=Command("""
             INSERT INTO heads VALUES ($id,$p,$room,$v,$fingerprint) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,fingerprint=excluded.fingerprint
             WHERE heads.project=excluded.project AND heads.room=excluded.room AND
                 (heads.revision<excluded.revision OR (heads.revision=excluded.revision AND heads.fingerprint=excluded.fingerprint))
-            """,("$id",message.MessageId.ToString()),("$p",project.ToString()),("$room",room.RoomId.ToString()),("$v",revision),("$fingerprint",fingerprint));
+            """,("$id",message.ToString()),("$p",project.ToString()),("$room",room.ToString()),("$v",revision),("$fingerprint",fingerprint));
         if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Invalid source revision");
-        if (!eligible) sources.Remove(message.MessageId);
-        else sources[message.MessageId]=new(project,message,revision,room.Classification,allowProjectSharing);
+        if (replaying)
+        {
+            using var hydrated=Command("DELETE FROM pending_replay WHERE id=$id",("$id",message.ToString()));
+            hydrated.ExecuteNonQuery();
+        }
     }
 
     public Guid Approve(Guid handle,Candidate proposal)
@@ -171,6 +220,7 @@ public sealed class ProjectMemory : IDisposable
         var m=s.Message;
         var audience=m.Visibility==Visibility.Recipients ? m.RecipientIds.AsEnumerable() : null;
         if (audience!=null && m.SenderKind==SenderKind.Agent) audience=audience.Append(m.SenderId);
+        using var tx=db.BeginTransaction();
         using var cmd=Command("""
             INSERT INTO notes(id,project,version,kind,body,source,origin,revision,clearance,audience,provider,shared,
                 valid,retain,artifactId,artifactHash,sourceAuthor,promotedBy,promotion,sourceProvenance)
@@ -193,7 +243,9 @@ public sealed class ProjectMemory : IDisposable
             ("$artifact",p.Artifact?.ArtifactId.ToString()),("$hash",p.Artifact?.Sha256),("$author",m.SenderId.ToString()),
             ("$provenance",Origin(m)),("$actor",actor.Actor.ToString()),("$expected",p.ExpectedVersion),("$today",Today),("$decision",(int)NoteKind.Decision),
             ("$operatorClearance",(int)actor.Clearance));
+        cmd.Transaction=tx;
         if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
+        CommitNotes(tx);
         approvals.Remove(token);
     }
 
@@ -282,17 +334,22 @@ public sealed class ProjectMemory : IDisposable
         using var cmd=Command("DELETE FROM notes WHERE id=$id AND project=$p AND version=$v AND clearance<=$level",
             ("$id",id.ToString()),("$p",s.Project.ToString()),("$v",expectedVersion),("$level",(int)s.Clearance));
         cmd.Transaction=tx;
-        if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
+        if (cmd.ExecuteNonQuery()!=1 && (!noteControlsBound || !RetireAbsentNote(tx,id,expectedVersion,s)))
+            throw new InvalidOperationException("Stale memory revision");
         using var tombstone=Command("INSERT INTO retired VALUES ($id)",("$id",id.ToString())); tombstone.Transaction=tx;
-        tombstone.ExecuteNonQuery(); tx.Commit();
+        tombstone.ExecuteNonQuery(); CommitNotes(tx);
         foreach (var key in approvals.Where(g=>g.Value.Note==id).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }
     public void Expire()
     {
         using var tx=db.BeginTransaction();
-        using var cmd=Command("INSERT INTO retired SELECT id FROM notes WHERE retain<=$now; DELETE FROM notes WHERE retain<=$now",("$now",Today));
-        cmd.Transaction=tx; cmd.ExecuteNonQuery(); tx.Commit();
-        foreach (var key in approvals.Where(g=>g.Value.Expiry<=Today).Select(g=>g.Key).ToArray()) approvals.Remove(key);
+        int today=Today;
+        using var cmd=Command("INSERT INTO retired SELECT id FROM notes WHERE retain<=$now; DELETE FROM notes WHERE retain<=$now",("$now",today));
+        cmd.Transaction=tx;
+        cmd.ExecuteNonQuery();
+        if (noteControlsBound) ExpireAbsentNotes(tx,today);
+        CommitNotes(tx,allowUnchanged:true);
+        foreach (var key in approvals.Where(g=>g.Value.Expiry<=today).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }
     public void Dispose() => db.Dispose();
 }
