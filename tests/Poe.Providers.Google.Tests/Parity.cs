@@ -30,7 +30,8 @@ internal static class Parity
             string overnight = OvernightOutcome(run, executable, cwd, name);
             var rooms = RoomsOutcome(name, cwd);
             check(Agrees(overnight, rooms), $"parity: '{name}' overnight {overnight}, Rooms {rooms.Status}/{rooms.DiagnosticCode ?? rooms.Answer}");
-            Directory.Delete(cwd, true);
+            // No per-scenario delete: on Windows a stub the adapter has just ended can still hold its directory briefly.
+            // The run's root is removed at the end, tolerating such a holder.
         }
     }
 
