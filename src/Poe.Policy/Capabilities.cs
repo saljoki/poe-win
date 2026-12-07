@@ -4,8 +4,7 @@ using Poe.Contracts;
 
 namespace Poe.Policy;
 
-// Namespaced v2 capability codes aligned with C26 (Poe.Contracts.V2.Capabilities),
-// plus C28 policy-gated export, delegation and egress capabilities.
+// Namespaced v2 capability codes aligned 1-to-1 with C26 (Poe.Contracts.V2.Capabilities at f48ba3b).
 public static class PolicyCapabilities
 {
     public const string TurnText = "turn.text";
@@ -21,8 +20,12 @@ public static class PolicyCapabilities
     public const string ParticipantsN = "rooms.participants.n";
     public const string LimitsExtended = "rooms.limits.extended";
     public const string StrategiesV2 = "rooms.strategies";
-    public const string DelegationBounded = "rooms.delegation";
-    public const string EgressApproved = "network.egress";
+    public const string Delegation = "rooms.delegation";
+    public const string NetworkEgress = "network.egress";
+
+    // Aliases retained for caller convenience.
+    public const string DelegationBounded = Delegation;
+    public const string EgressApproved = NetworkEgress;
 
     public const int MaxCapabilitySet = 16;
     public const string CodexApplyPatchReadsRisk = "codex.apply_patch_reads";
@@ -30,13 +33,13 @@ public static class PolicyCapabilities
     static readonly Regex Shape = new(@"\A[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+\z", RegexOptions.CultureInvariant);
 
     public static readonly ImmutableArray<string> AllDefined = Canonical([
-        TurnText, TurnStructured, TurnStream,
-        ToolsRead, ToolsWrite,
-        MemoryProjectRead, MemoryPersonalRead,
+        ArtifactsExport, ArtifactsRead,
+        MemoryPersonalRead, MemoryProjectRead,
+        NetworkEgress,
+        Delegation, LimitsExtended, ParticipantsN, StrategiesV2,
         SessionResume,
-        ArtifactsRead, ArtifactsExport,
-        ParticipantsN, LimitsExtended, StrategiesV2,
-        DelegationBounded, EgressApproved
+        ToolsRead, ToolsWrite,
+        TurnStream, TurnStructured, TurnText
     ]);
 
     public static readonly ImmutableArray<string> ReadOnlyPilotAllowed = Canonical([
@@ -111,6 +114,17 @@ public enum TermsAttestation
     Denied = 2
 }
 
+public enum ClientBlindSideClassification
+{
+    // Profile has been explicitly audited to have no invisible tool-call blind side.
+    VerifiedNoBlindSide = 0,
+    // Profile has a known, documented blind side (e.g. Codex 0.173.0 apply_patch read-before-refusal)
+    // acceptable only in NonSensitive non-write turns with explicit owner risk acceptance.
+    KnownBlindSideRequiresRiskAcceptance = 1,
+    // Unknown or unattested execution profile: fails closed for tools and Private/Restricted rooms.
+    UnattestedUnknown = 2
+}
+
 public sealed record CapabilityMatrixCell(
     PolicyProfile Profile,
     Classification Classification,
@@ -124,49 +138,27 @@ public sealed record CapabilityMatrixCell(
 // Declarative, fail-closed capability matrix separating the read-only pilot from bounded v2 extensions.
 public static class CapabilityMatrix
 {
-    static readonly ImmutableArray<string> NonSensitiveV2Capabilities = PolicyCapabilities.Canonical([
-        PolicyCapabilities.TurnText,
-        PolicyCapabilities.TurnStructured,
-        PolicyCapabilities.TurnStream,
-        PolicyCapabilities.ToolsRead,
-        PolicyCapabilities.ToolsWrite,
-        PolicyCapabilities.MemoryProjectRead,
-        PolicyCapabilities.MemoryPersonalRead,
-        PolicyCapabilities.SessionResume,
-        PolicyCapabilities.ArtifactsRead,
-        PolicyCapabilities.ArtifactsExport,
-        PolicyCapabilities.ParticipantsN,
-        PolicyCapabilities.LimitsExtended,
-        PolicyCapabilities.StrategiesV2,
-        PolicyCapabilities.DelegationBounded,
-        PolicyCapabilities.EgressApproved
-    ]);
+    static readonly ImmutableHashSet<string> AuditedNoBlindSideProfiles = ImmutableHashSet.Create(
+        StringComparer.Ordinal,
+        "fixture.synthetic",
+        "native.claude");
 
-    static readonly ImmutableArray<string> PrivateV2Capabilities = PolicyCapabilities.Canonical([
-        PolicyCapabilities.TurnText,
-        PolicyCapabilities.TurnStructured,
-        PolicyCapabilities.TurnStream,
-        PolicyCapabilities.ToolsRead,
-        PolicyCapabilities.ToolsWrite,
-        PolicyCapabilities.MemoryProjectRead,
-        PolicyCapabilities.MemoryPersonalRead,
-        PolicyCapabilities.SessionResume,
-        PolicyCapabilities.ArtifactsRead,
-        PolicyCapabilities.ArtifactsExport,
-        PolicyCapabilities.ParticipantsN,
-        PolicyCapabilities.LimitsExtended,
-        PolicyCapabilities.StrategiesV2,
-        PolicyCapabilities.DelegationBounded,
-        PolicyCapabilities.EgressApproved
-    ]);
+    static readonly ImmutableHashSet<string> KnownCodexBlindSideProfiles = ImmutableHashSet.Create(
+        StringComparer.Ordinal,
+        "native.codex");
 
-    // Restricted rooms exclude automated external egress and personal-memory cross-read by default.
+    static readonly ImmutableArray<string> NonSensitiveV2Capabilities = PolicyCapabilities.AllDefined;
+    static readonly ImmutableArray<string> PrivateV2Capabilities = PolicyCapabilities.AllDefined;
+
+    // Restricted rooms exclude export, personal memory cross-read, write tools and persistent sessions.
+    // Coordinator-managed local gateways still require explicit network.egress grants.
     static readonly ImmutableArray<string> RestrictedV2Capabilities = PolicyCapabilities.Canonical([
         PolicyCapabilities.TurnText,
         PolicyCapabilities.TurnStructured,
         PolicyCapabilities.ToolsRead,
         PolicyCapabilities.MemoryProjectRead,
         PolicyCapabilities.ArtifactsRead,
+        PolicyCapabilities.NetworkEgress,
         PolicyCapabilities.ParticipantsN,
         PolicyCapabilities.StrategiesV2
     ]);
@@ -178,7 +170,7 @@ public static class CapabilityMatrix
         return (profile, classification) switch
         {
             // Read-only pilot strictly allows only NonSensitive rooms with 1 active room, 2 participants,
-            // ReadOnlyPilotSeat (or stronger) isolation, zero tools/memory/sessions/export/paid API.
+            // ReadOnlyPilotSeat (or stronger) isolation, zero tools/memory/sessions/export/egress-grants/paid API.
             (PolicyProfile.ReadOnlyPilot, Classification.NonSensitive) => new(
                 PolicyProfile.ReadOnlyPilot,
                 Classification.NonSensitive,
@@ -240,16 +232,23 @@ public static class CapabilityMatrix
         PolicyCapabilities.MemoryPersonalRead or
         PolicyCapabilities.SessionResume or
         PolicyCapabilities.ArtifactsExport or
-        PolicyCapabilities.DelegationBounded;
+        PolicyCapabilities.Delegation;
 
     // Capabilities that require an OS-enforced filesystem quota on writable scratch/profile paths.
     public static bool RequiresFilesystemQuota(string capability) => capability is
         PolicyCapabilities.ToolsWrite or
         PolicyCapabilities.SessionResume;
 
-    // Clients with known invisible tool calls (such as Codex 0.173.0 apply_patch read-before-refusal)
-    // require explicit owner risk acceptance for NonSensitive read-only pilot turns and are refused
-    // for Private/Restricted rooms or write-tool capabilities until upstream fixes are attested.
-    public static bool HasKnownInvisibleToolBlindSide(string executionProfile) =>
-        executionProfile.Equals("native.codex", StringComparison.Ordinal);
+    // Fail-closed allowlist for client blind-side classification (S6):
+    // Only explicitly audited profiles ("fixture.synthetic", "native.claude") are treated as
+    // free of invisible tool-call blind sides; "native.codex" requires explicit risk acceptance
+    // and stays NonSensitive/non-write; any unknown profile (e.g. "native.codex-cli") fails closed.
+    public static ClientBlindSideClassification ClassifyExecutionProfile(string executionProfile)
+    {
+        if (AuditedNoBlindSideProfiles.Contains(executionProfile))
+            return ClientBlindSideClassification.VerifiedNoBlindSide;
+        if (KnownCodexBlindSideProfiles.Contains(executionProfile))
+            return ClientBlindSideClassification.KnownBlindSideRequiresRiskAcceptance;
+        return ClientBlindSideClassification.UnattestedUnknown;
+    }
 }

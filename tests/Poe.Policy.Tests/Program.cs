@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using Microsoft.Data.Sqlite;
 using Poe.Contracts;
 using Poe.Policy;
 
@@ -17,14 +18,86 @@ void ExpectOutcome(PolicyEvaluation eval, PolicyOutcome expectedOutcome, string 
         $"{label} ({eval.Outcome}/{eval.ReasonCode})");
 }
 
-static BudgetSnapshot HealthyBudget(int maxTools = 0) =>
+static BudgetSnapshot HealthyBudget(int maxTools = 0, bool hasUnknownUsage = false) =>
     new(RoomCap: 1000, RoomConsumed: 100, ProviderCap: 1000, ProviderConsumed: 100,
-        RequestedCeiling: 100, MaxOutputTokens: 2048, MaxToolCalls: maxTools, MaxWallSeconds: 60, HasUnknownUsage: false);
+        RequestedCeiling: 100, MaxOutputTokens: 2048, MaxToolCalls: maxTools, MaxWallSeconds: 60,
+        HasUnknownUsage: hasUnknownUsage);
 
 static string HexDigest(char fill) => new(fill, 64);
 
 // =========================================================================
-// 1. Capability matrix separation & v1 PilotCompatibilityPolicy zero-relaxation
+// 1. C26 f48ba3b byte-for-byte digest parity & ResourceScope alignment (S1)
+// =========================================================================
+{
+    static Guid G(string tail) => Guid.Parse("00000000-0000-4000-8000-" + tail);
+    var now = DateTimeOffset.Parse("2026-12-07T09:00:00Z");
+    Guid room = G("000000000001"), turn = G("000000000003"), op = G("000000000004");
+    Guid codexB = G("0000000000a3"), openAiProvider = G("0000000000b2");
+    Guid grantId = G("0000000000c1"), requestId = G("0000000000e1");
+
+    // Pin exact C26 f48ba3b CodexB AgentDescriptor.IdentityDigest() from work-request.json
+    var codexBPin = FixturePolicyService.CreateSyntheticPin(
+        agentId: codexB,
+        providerId: openAiProvider,
+        accountRef: "owner-personal",
+        modelId: "gpt-5.4-codex",
+        executionProfile: "native.codex",
+        advertised: [PolicyCapabilities.ToolsRead, PolicyCapabilities.TurnStructured, PolicyCapabilities.TurnText],
+        enrollmentRevision: 2);
+    const string FrozenCodexBIdentityDigest = "fdf0e1cde5e6237b3acaa9f9990917201beaea96e77ec82a6045107c39b0ed3b";
+    Check(codexBPin.ComputeIdentityDigest() == FrozenCodexBIdentityDigest,
+        "c26 parity: AgentPolicyPin.ComputeIdentityDigest matches C26 f48ba3b CodexB digest byte-for-byte");
+
+    // Pin exact C26 f48ba3b Fixtures/v2/subject-digest.txt
+    var brief = new Message(G("000000000101"), room, 1, SenderKind.Operator, op, [], MessageKind.Question, null, null,
+        now.AddMinutes(-5), "Non-sensitive brief: compare LRU and LFU for the build cache.", [], "operator", Visibility.Room);
+    var workPayload = new
+    {
+        RequestId = requestId,
+        RoomId = room,
+        TurnId = turn,
+        AgentId = codexB,
+        AgentIdentityDigest = FrozenCodexBIdentityDigest,
+        Round = 2,
+        Purpose = TurnPurpose.PeerReply,
+        Role = "reviewer",
+        Context = new ContextSnapshot([brief], false, null),
+        DeadlineUtc = now.AddMinutes(10),
+        Budget = new { MaxOutputTokens = 4096, MaxToolCalls = 4, MaxWallSeconds = 600 },
+        Required = new[] { PolicyCapabilities.ToolsRead, PolicyCapabilities.TurnStructured, PolicyCapabilities.TurnText },
+        GrantIds = new[] { grantId },
+        Session = (object?)null
+    };
+    string workDigest = PolicyDigest.Of("work-request", workPayload);
+    var frozenSubject = new ApprovalSubject(room, turn, FrozenCodexBIdentityDigest, workDigest, "pilot-v2", 9, 2, 14);
+    const string FrozenSubjectDigestTxt = "7e825f5ecc9b1792b70a952e35c6d6d01046b21275d5757507dc54274651c8cc";
+    Check(frozenSubject.ComputeDigest() == FrozenSubjectDigestTxt,
+        "c26 parity: ApprovalSubject.ComputeDigest matches frozen Fixtures/v2/subject-digest.txt byte-for-byte");
+
+    // C26 ResourceScope validation rules: personal memory cannot be granted room-wide; destination requires Export
+    bool rejectedRoomWidePersonal = false;
+    try
+    {
+        new PolicyGrant(Guid.NewGuid(), new GrantScope(room, null, null), [PolicyCapabilities.MemoryPersonalRead],
+            [new ResourceScope(ResourceKind.MemoryPersonal, "personal.prefs", ResourceEffect.Read, null, codexB)],
+            "pilot-v2", 1, now.AddMinutes(5)).Validate();
+    }
+    catch (ContractException) { rejectedRoomWidePersonal = true; }
+    Check(rejectedRoomWidePersonal, "c26 parity: room-wide MemoryPersonal grant rejected");
+
+    bool rejectedDestRead = false;
+    try { new ResourceScope(ResourceKind.Destination, "provider.official", ResourceEffect.Read).Validate(); }
+    catch (ContractException) { rejectedDestRead = true; }
+    Check(rejectedDestRead, "c26 parity: Destination ResourceScope requires Export effect");
+
+    bool rejectedInvalidPolicyCode = false;
+    try { PolicyCode.Validate("bad policy version with spaces"); }
+    catch (ContractException) { rejectedInvalidPolicyCode = true; }
+    Check(rejectedInvalidPolicyCode, "c26 parity: PolicyVersion enforces Check.Code shape");
+}
+
+// =========================================================================
+// 2. Capability matrix separation & v1 PilotCompatibilityPolicy zero-relaxation
 // =========================================================================
 {
     var pilotNonSens = CapabilityMatrix.Resolve(PolicyProfile.ReadOnlyPilot, Classification.NonSensitive);
@@ -84,40 +157,54 @@ static string HexDigest(char fill) => new(fill, 64);
     Check(await v1Policy.AuthorizeToolAsync(op, toolReq, default) == PolicyDecision.Denied,
         "v1 compat: all tool calls denied");
 
-    bool rejectedPaidSeat = false;
+    bool rejectedUnapprovedProfile = false;
     try { _ = new PilotCompatibilityPolicy(op, "pilot-v1", [(agentA, provA, "paidFallback.claude")]); }
-    catch (ArgumentException) { rejectedPaidSeat = true; }
-    Check(rejectedPaidSeat, "v1 compat: paidFallback profile rejected at construction");
+    catch (ArgumentException) { rejectedUnapprovedProfile = true; }
+    Check(rejectedUnapprovedProfile, "v1 compat: unapproved/paidFallback profile rejected by allowlist at construction");
 }
 
 // =========================================================================
-// 2. Spoofed actor, identity pinning & distinct agents sharing one provider
+// 3. Spoofed actor, identity pinning, runtime advertisement & sibling agents
 // =========================================================================
 {
     var fx = new FixturePolicyService(PolicyProfile.V2BoundedExtension);
     var sharedProvider = Guid.NewGuid();
-    var pinA = FixturePolicyService.CreateSyntheticPin(providerId: sharedProvider, accountRef: "shared.acct");
-    var pinB = FixturePolicyService.CreateSyntheticPin(providerId: sharedProvider, accountRef: "shared.acct");
+    var pinA = FixturePolicyService.CreateSyntheticPin(providerId: sharedProvider, accountRef: "shared.acct",
+        advertised: [PolicyCapabilities.TurnText, PolicyCapabilities.TurnStructured]);
+    var pinB = FixturePolicyService.CreateSyntheticPin(providerId: sharedProvider, accountRef: "shared.acct",
+        advertised: [PolicyCapabilities.TurnText, PolicyCapabilities.TurnStructured]);
     Check(pinA.AgentId != pinB.AgentId && pinA.ComputeIdentityDigest() != pinB.ComputeIdentityDigest(),
         "identity: two agents sharing provider and account have distinct identity digests");
 
     var roomId = Guid.NewGuid();
     var turnId = Guid.NewGuid();
-    fx.Grants.Issue(new GrantScope(roomId, turnId, pinA.AgentId), [PolicyCapabilities.TurnStructured], [],
+    var gA = fx.Grants.Issue(new GrantScope(roomId, turnId, pinA.AgentId), [PolicyCapabilities.TurnStructured], [],
         FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
 
     TurnAuthorizationRequest BuildTurn(Caller caller, AgentPolicyPin pin, string? digest = null, long? enrollRev = null,
-        long? regRev = null, long? roomVer = null, string? policyVer = null) =>
+        long? regRev = null, long? roomVer = null, string? policyVer = null, RuntimeCapabilityAdvertisement? ad = null) =>
         new(caller, fx.ProjectId, roomId, turnId,
             ExpectedRoomVersion: roomVer ?? 1, CurrentRoomVersion: 1,
             RoomMode.Roundtable, Classification.NonSensitive, policyVer ?? FixturePolicyService.DefaultPolicyVersion,
             ParticipantCount: 2, ActiveRoomsOnHost: 1, ActiveTurnsOnSeat: 1,
             ExpectedRegistryRevision: regRev ?? 5, CurrentRegistryRevision: 5,
             pin, digest ?? pin.ComputeIdentityDigest(), enrollRev ?? pin.EnrollmentRevision,
-            [sharedProvider], [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured], HealthyBudget());
+            [sharedProvider], [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured], HealthyBudget(),
+            RuntimeAdvertisement: ad);
 
-    Check(fx.Engine.AuthorizeTurn(BuildTurn(fx.Operator, pinA)).IsPermitted,
-        "identity: authenticated operator turn with pinned agent A permitted");
+    var okTurn = fx.Engine.AuthorizeTurn(BuildTurn(fx.Operator, pinA));
+    Check(okTurn.IsPermitted && okTurn.GrantRevision == gA.Revision,
+        "identity & S5: authenticated operator turn permitted and returns atomic GrantRevision");
+
+    // S2: Runtime advertisement may narrow, never widen enrollment ceiling
+    var narrowedAd = new RuntimeCapabilityAdvertisement("provider.fixture", 1, [PolicyCapabilities.TurnStructured]);
+    Check(fx.Engine.AuthorizeTurn(BuildTurn(fx.Operator, pinA, ad: narrowedAd)).IsPermitted,
+        "S2: narrowed RuntimeCapabilityAdvertisement permitted for advertised capability");
+    var widenedAd = new RuntimeCapabilityAdvertisement("provider.fixture", 2, [PolicyCapabilities.ToolsRead, PolicyCapabilities.TurnStructured]);
+    ExpectOutcome(fx.Engine.AuthorizeTurn(BuildTurn(fx.Operator, pinA, ad: widenedAd)),
+        PolicyOutcome.Denied, "policy.advertisement_exceeds_enrollment_ceiling",
+        "S2: forged RuntimeCapabilityAdvertisement exceeding enrollment ceiling denied");
+
     ExpectOutcome(fx.Engine.AuthorizeTurn(BuildTurn(new Caller(Guid.NewGuid()), pinA)),
         PolicyOutcome.Unauthorized, "policy.caller_unknown", "spoofed actor: unknown caller rejected");
     ExpectOutcome(fx.Engine.AuthorizeTurn(BuildTurn(new Caller(Guid.Empty), pinA)),
@@ -135,19 +222,20 @@ static string HexDigest(char fill) => new(fill, 64);
     ExpectOutcome(fx.Engine.AuthorizeTurn(BuildTurn(fx.Operator, pinA, policyVer: "old-policy")),
         PolicyOutcome.StaleRevision, "policy.version_mismatch", "identity: mismatched policy version rejected");
 
-    // Sibling agent B on the SAME provider cannot ride on agent A's grant!
+    // Sibling agent B on the SAME provider cannot ride on agent A's grant
     ExpectOutcome(fx.Engine.AuthorizeTurn(BuildTurn(fx.Operator, pinB)),
         PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
         "cross-provider sibling: agent B sharing provider cannot use agent A's grant");
 }
 
 // =========================================================================
-// 3. Current per-turn grants, 3-layer negotiation & immediate revocation
+// 4. Current per-turn grants, revocation, mutant kills M6 & M8, durable SQLite restart (S4)
 // =========================================================================
 {
     var fx = new FixturePolicyService(PolicyProfile.V2BoundedExtension);
     var pin = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead]);
     var roomId = Guid.NewGuid();
+    var otherRoomId = Guid.NewGuid();
     var turn1 = Guid.NewGuid();
     var turn2 = Guid.NewGuid();
 
@@ -158,40 +246,37 @@ static string HexDigest(char fill) => new(fill, 64);
         FixturePolicyService.DefaultPolicyVersion,
         fx.Clock.UtcNow.AddMinutes(5));
 
-    TurnAuthorizationRequest TurnReq(Guid turnId, ImmutableArray<string> configured, ImmutableArray<string> required) =>
-        new(fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, RoomMode.Roundtable, Classification.NonSensitive,
-            FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
-            [pin.ProviderId], configured, required, HealthyBudget(maxTools: required.Contains(PolicyCapabilities.ToolsRead) ? 4 : 0));
+    TurnAuthorizationRequest TurnReq(Guid rId, Guid tId, AgentPolicyPin p, ImmutableArray<string> configured, ImmutableArray<string> required) =>
+        new(fx.Operator, fx.ProjectId, rId, tId, 1, 1, RoomMode.Roundtable, Classification.NonSensitive,
+            FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1, p, p.ComputeIdentityDigest(), p.EnrollmentRevision,
+            [p.ProviderId], configured, required, HealthyBudget(maxTools: required.Contains(PolicyCapabilities.ToolsRead) ? 4 : 0));
 
-    // Succeeds when all three layers (configured, advertised, granted) include turn.structured + tools.read
-    var ok = fx.Engine.AuthorizeTurn(TurnReq(turn1,
+    var ok = fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pin,
         [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead],
         [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead]));
-    Check(ok.IsPermitted && ok.GrantIds.Contains(grant1.GrantId), "grants: 3-layer intersection permits current per-turn grant");
+    Check(ok.IsPermitted && ok.GrantIds.Contains(grant1.GrantId) && ok.GrantRevision == grant1.Revision,
+        "grants: 3-layer intersection permits current per-turn grant with atomic GrantRevision");
 
-    // Missing from Configured fails even when Advertised & Granted
-    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(turn1,
+    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pin,
         [PolicyCapabilities.TurnStructured],
         [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead])),
         PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
         "grants: capability absent from host configuration is denied");
 
-    // Turn-scoped grant for turn1 does NOT authorize turn2
-    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(turn2,
+    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn2, pin,
         [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead],
         [PolicyCapabilities.TurnStructured])),
         PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
         "grants: turn1 grant does not authorize turn2");
 
-    // Expiry at exact boundary invalidates grant immediately
     fx.Clock.UtcNow = grant1.ExpiresUtc;
-    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(turn1,
+    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pin,
         [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead],
         [PolicyCapabilities.TurnStructured])),
         PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
         "grants: grant expired at exact boundary is denied");
 
-    // Reissue and test immediate RevokeGrant + room-wide RevokeScope for one sibling agent
+    // Agent-specific RevokeScope blocks prior room-wide grant for that agent without breaking sibling
     var pinSibling = FixturePolicyService.CreateSyntheticPin(providerId: pin.ProviderId, advertised: [PolicyCapabilities.TurnStructured]);
     var roomWideGrant = fx.Grants.Issue(
         new GrantScope(roomId, null, null),
@@ -199,32 +284,144 @@ static string HexDigest(char fill) => new(fill, 64);
         [],
         FixturePolicyService.DefaultPolicyVersion,
         fx.Clock.UtcNow.AddMinutes(10));
-    Check(fx.Engine.AuthorizeTurn(TurnReq(turn1, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])).IsPermitted,
+    Check(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pin, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])).IsPermitted,
         "grants: room-wide live grant covers agent");
 
     long revAfterAgentRevoke = fx.Grants.RevokeScope(roomId, pin.AgentId);
     Check(revAfterAgentRevoke > roomWideGrant.Revision, "revocation: RevokeScope monotonically bumps GrantRevision");
-    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(turn1, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])),
+    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pin, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])),
         PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
         "revocation: agent-specific RevokeScope immediately blocks prior room-wide grant for that agent");
-
-    // Sibling agent in the same room retains coverage from the room-wide grant until room-wide revocation
-    var siblingTurn = new TurnAuthorizationRequest(fx.Operator, fx.ProjectId, roomId, turn1, 1, 1, RoomMode.Roundtable,
-        Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1,
-        pinSibling, pinSibling.ComputeIdentityDigest(), pinSibling.EnrollmentRevision,
-        [pinSibling.ProviderId], [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured], HealthyBudget());
-    Check(fx.Engine.AuthorizeTurn(siblingTurn).IsPermitted,
+    Check(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pinSibling, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])).IsPermitted,
         "revocation: agent-specific RevokeScope does not revoke sibling agent");
 
-    fx.Grants.RevokeGrant(roomWideGrant.GrantId);
-    Check(fx.Grants.IsRevoked(roomWideGrant.GrantId), "revocation: RevokeGrant marks grant revoked");
-    ExpectOutcome(fx.Engine.AuthorizeTurn(siblingTurn),
+    // M6 kill: RevokeGrant explicitly bumps revision
+    long revBeforeGrantRevoke = fx.Grants.CurrentRevision(roomId, pinSibling.AgentId);
+    long revAfterGrantRevoke = fx.Grants.RevokeGrant(roomWideGrant.GrantId);
+    Check(fx.Grants.IsRevoked(roomWideGrant.GrantId) && revAfterGrantRevoke > revBeforeGrantRevoke &&
+          fx.Grants.CurrentRevision(roomId, pinSibling.AgentId) == revAfterGrantRevoke,
+        "M6: RevokeGrant marks grant revoked and strictly advances GrantRevision");
+    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pinSibling, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])),
         PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
         "revocation: RevokeGrant immediately revokes remaining active grant");
+
+    // M8 kill: Room-wide RevokeScope(roomId, null) revokes all grants in roomId while leaving otherRoomId intact
+    var gRoomA1 = fx.Grants.Issue(new GrantScope(roomId, turn1, pin.AgentId), [PolicyCapabilities.TurnStructured], [],
+        FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
+    var gRoomA2 = fx.Grants.Issue(new GrantScope(roomId, turn1, pinSibling.AgentId), [PolicyCapabilities.TurnStructured], [],
+        FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
+    var gRoomB = fx.Grants.Issue(new GrantScope(otherRoomId, turn1, pin.AgentId), [PolicyCapabilities.TurnStructured], [],
+        FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
+    long revAfterRoomRevoke = fx.Grants.RevokeScope(roomId, agentId: null);
+    Check(revAfterRoomRevoke > gRoomB.Revision && fx.Grants.IsRevoked(gRoomA1.GrantId) &&
+          fx.Grants.IsRevoked(gRoomA2.GrantId) && !fx.Grants.IsRevoked(gRoomB.GrantId),
+        "M8: room-wide RevokeScope(room, null) marks every grant in room revoked without touching other rooms");
+    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pin, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])),
+        PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
+        "M8: agent A denied after room-wide RevokeScope");
+    ExpectOutcome(fx.Engine.AuthorizeTurn(TurnReq(roomId, turn1, pinSibling, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])),
+        PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
+        "M8: agent B denied after room-wide RevokeScope");
+    Check(fx.Engine.AuthorizeTurn(TurnReq(otherRoomId, turn1, pin, [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured])).IsPermitted,
+        "M8: unaffected room B grant stays active after room A RevokeScope");
+
+    // S4: Durable SqliteGrantAuthority persists monotonic high-water revision & revocations across restart
+    var tempDir = Directory.CreateTempSubdirectory("poe-policy-s4-");
+    try
+    {
+        var dbPath = Path.Combine(tempDir.FullName, "policy.sqlite");
+        string connStr = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString();
+        var opCaller = new Caller(Guid.NewGuid());
+        var coordCaller = new Caller(Guid.NewGuid());
+        var projId = Guid.NewGuid();
+        var s4Room = Guid.NewGuid();
+        var s4Turn = Guid.NewGuid();
+        var s4Art = Guid.NewGuid();
+        var s4Pin = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.ArtifactsExport, PolicyCapabilities.TurnStructured]);
+        var s4Origin = new ExportOrigin(projId, s4Room, s4Turn, s4Art, HexDigest('7'), Classification.Private);
+        ApprovalRecord preRestartApproval;
+        Guid revokedGrantId;
+        long preRestartHighWater;
+
+        using (var db = new SqliteConnection(connStr))
+        {
+            db.Open();
+            var sqlGrants = new SqliteGrantAuthority(db);
+            var dfx = new FixturePolicyService(PolicyProfile.V2BoundedExtension, grantAuthority: sqlGrants,
+                projectId: projId, operatorCaller: opCaller, coordinatorCaller: coordCaller);
+
+            var gExp = sqlGrants.Issue(new GrantScope(s4Room, s4Turn, s4Pin.AgentId),
+                [PolicyCapabilities.ArtifactsExport],
+                [new ResourceScope(ResourceKind.Artifact, s4Art.ToString("D"), ResourceEffect.Export, projId)],
+                FixturePolicyService.DefaultPolicyVersion, dfx.Clock.UtcNow.AddMinutes(30));
+            var sub = new ApprovalSubject(s4Room, s4Turn, s4Pin.ComputeIdentityDigest(),
+                s4Origin.ComputeRequestDigest(FixturePolicyService.ApprovedExternalExportDestination),
+                FixturePolicyService.DefaultPolicyVersion, gExp.Revision, s4Pin.EnrollmentRevision, 1);
+            preRestartApproval = dfx.Approve(sub, TimeSpan.FromMinutes(20));
+
+            // Confirm works before restart, then revoke grant
+            Check(dfx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
+                opCaller, 1, 1, FixturePolicyService.DefaultPolicyVersion, s4Pin, s4Pin.ComputeIdentityDigest(), s4Pin.EnrollmentRevision,
+                [PolicyCapabilities.ArtifactsExport], s4Origin, s4Origin, FixturePolicyService.ApprovedExternalExportDestination, preRestartApproval)).IsPermitted,
+                "S4: durable export permitted before restart");
+
+            revokedGrantId = gExp.GrantId;
+            sqlGrants.RevokeGrant(revokedGrantId);
+            preRestartHighWater = sqlGrants.HighWaterRevision();
+            Check(preRestartHighWater >= 2, "S4: high-water revision recorded in SQLite");
+        }
+
+        // Reopen in fresh connection + fresh SqliteGrantAuthority + fresh CapabilityPolicyEngine (simulated host restart)
+        using (var db = new SqliteConnection(connStr))
+        {
+            db.Open();
+            var sqlGrants = new SqliteGrantAuthority(db);
+            var dfx = new FixturePolicyService(PolicyProfile.V2BoundedExtension, grantAuthority: sqlGrants,
+                projectId: projId, operatorCaller: opCaller, coordinatorCaller: coordCaller);
+
+            Check(sqlGrants.HighWaterRevision() == preRestartHighWater && sqlGrants.IsRevoked(revokedGrantId),
+                "S4: restart preserves high-water revision and revoked grant state");
+
+            ExpectOutcome(dfx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
+                opCaller, 1, 1, FixturePolicyService.DefaultPolicyVersion, s4Pin, s4Pin.ComputeIdentityDigest(), s4Pin.EnrollmentRevision,
+                [PolicyCapabilities.ArtifactsExport], s4Origin, s4Origin, FixturePolicyService.ApprovedExternalExportDestination, preRestartApproval)),
+                PolicyOutcome.Denied, "policy.export_grant_missing",
+                "S4: revoked grant stays revoked across restart");
+
+            // Reissue grant after restart: revision MUST strictly exceed preRestartHighWater (never resets to 1!)
+            var postRestartGrant = sqlGrants.Issue(new GrantScope(s4Room, s4Turn, s4Pin.AgentId),
+                [PolicyCapabilities.ArtifactsExport],
+                [new ResourceScope(ResourceKind.Artifact, s4Art.ToString("D"), ResourceEffect.Export, projId)],
+                FixturePolicyService.DefaultPolicyVersion, dfx.Clock.UtcNow.AddMinutes(30));
+            Check(postRestartGrant.Revision == preRestartHighWater + 1,
+                "S4: post-restart grant revision continues monotonically past high-water mark (never resets to 1)");
+
+            // Pre-restart approval bound to revision 1 CANNOT be resurrected after restart + reissue
+            ExpectOutcome(dfx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
+                opCaller, 1, 1, FixturePolicyService.DefaultPolicyVersion, s4Pin, s4Pin.ComputeIdentityDigest(), s4Pin.EnrollmentRevision,
+                [PolicyCapabilities.ArtifactsExport], s4Origin, s4Origin, FixturePolicyService.ApprovedExternalExportDestination, preRestartApproval)),
+                PolicyOutcome.StaleRevision, "policy.approval_stale_revision",
+                "S4: pre-restart approval cannot be resurrected after restart and grant reissue");
+        }
+
+        // Foreign and future databases refused by SqliteGrantAuthority
+        using var foreign = new SqliteConnection("Data Source=:memory:");
+        foreign.Open();
+        using (var cmd = foreign.CreateCommand())
+        {
+            cmd.CommandText = "CREATE TABLE other(x TEXT)";
+            cmd.ExecuteNonQuery();
+        }
+        bool refusedForeign = false;
+        try { _ = new SqliteGrantAuthority(foreign); }
+        catch (ContractException ex) when (ex.Code == ErrorCode.UnsupportedVersion) { refusedForeign = true; }
+        Check(refusedForeign, "S4: SqliteGrantAuthority refuses foreign non-empty SQLite database");
+    }
+    finally { tempDir.Delete(true); }
 }
 
 // =========================================================================
-// 4. Paid-fallback denial & provider terms/entitlement gates
+// 5. Paid-fallback denial, provider terms/entitlement & HasUnknownUsage (S3)
 // =========================================================================
 {
     var v2Fx = new FixturePolicyService(PolicyProfile.V2BoundedExtension);
@@ -233,21 +430,22 @@ static string HexDigest(char fill) => new(fill, 64);
     var turnId = Guid.NewGuid();
 
     TurnAuthorizationRequest BuildBillingTurn(FixturePolicyService fx, AgentPolicyPin pin, bool isFallback,
-        BudgetSnapshot? budget = null, Classification cls = Classification.NonSensitive)
+        BudgetSnapshot? budget = null, Classification cls = Classification.NonSensitive, ImmutableArray<string> required = default)
     {
-        fx.Grants.Issue(new GrantScope(roomId, turnId, pin.AgentId), [PolicyCapabilities.TurnStructured], [],
+        var req = required.IsDefault ? ImmutableArray.Create(PolicyCapabilities.TurnStructured) : required;
+        fx.Grants.Issue(new GrantScope(roomId, turnId, pin.AgentId), req, [],
             FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
         return new(fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, RoomMode.Roundtable, cls,
             FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
-            [pin.ProviderId], [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured], budget ?? HealthyBudget(),
+            [pin.ProviderId], req, req, budget ?? HealthyBudget(maxTools: req.Contains(PolicyCapabilities.ToolsWrite) ? 2 : 0),
             IsFallbackFromSubscription: isFallback);
     }
 
-    var subPin = FixturePolicyService.CreateSyntheticPin(billing: BillingMode.Subscription);
+    var subPin = FixturePolicyService.CreateSyntheticPin(billing: BillingMode.Subscription,
+        advertised: [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsWrite, PolicyCapabilities.LimitsExtended]);
     Check(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, subPin, isFallback: false)).IsPermitted,
         "billing: entitled subscription route permitted");
 
-    // Paid fallback MUST ALWAYS be denied even when explicitly opted in!
     var paidOptInPin = FixturePolicyService.CreateSyntheticPin(billing: BillingMode.ExplicitPaidApi, paidApiExplicitOptIn: true);
     ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, paidOptInPin, isFallback: true)),
         PolicyOutcome.Denied, "policy.paid_fallback_denied",
@@ -256,13 +454,11 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.paid_fallback_denied",
         "paid fallback: subscription fallback flag denied");
 
-    // Paid API without explicit opt-in is denied
     var paidNoOptInPin = FixturePolicyService.CreateSyntheticPin(billing: BillingMode.ExplicitPaidApi, paidApiExplicitOptIn: false);
     ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, paidNoOptInPin, isFallback: false)),
         PolicyOutcome.Denied, "policy.paid_route_unapproved",
         "paid route: ExplicitPaidApi without explicit operator opt-in denied");
 
-    // Explicit opt-in Paid API is permitted in V2 NonSensitive (non-fallback), denied in ReadOnlyPilot and Restricted
     Check(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, paidOptInPin, isFallback: false)).IsPermitted,
         "paid route: ExplicitPaidApi with explicit opt-in permitted in V2 NonSensitive when not fallback");
     ExpectOutcome(pilotFx.Engine.AuthorizeTurn(BuildBillingTurn(pilotFx, paidOptInPin, isFallback: false)),
@@ -272,7 +468,6 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.paid_route_unapproved",
         "paid route: ExplicitPaidApi denied in Restricted rooms");
 
-    // Provider terms / entitlement fail closed
     var unverifiedTermsPin = FixturePolicyService.CreateSyntheticPin(terms: TermsAttestation.Unverified);
     ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, unverifiedTermsPin, isFallback: false)),
         PolicyOutcome.Denied, "policy.provider_terms_unverified",
@@ -286,7 +481,6 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.entitlement_not_permitted",
         "entitlement: Unknown entitlement rejected");
 
-    // Exhausted/zero budget denied fail-closed
     var zeroCapBudget = new BudgetSnapshot(0, 0, 1000, 0, 10, 512, 0, 30, false);
     ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, subPin, isFallback: false, budget: zeroCapBudget)),
         PolicyOutcome.Denied, "policy.budget_exhausted",
@@ -295,10 +489,22 @@ static string HexDigest(char fill) => new(fill, 64);
     ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, subPin, isFallback: false, budget: exhaustedProviderBudget)),
         PolicyOutcome.Denied, "policy.budget_exhausted",
         "budget: insufficient provider cap refuses work");
+
+    // S3: HasUnknownUsage=true blocks write-tool and extended-limit escalation
+    ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, subPin, isFallback: false,
+        budget: HealthyBudget(maxTools: 2, hasUnknownUsage: true),
+        required: [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsWrite])),
+        PolicyOutcome.Denied, "policy.unknown_usage_blocks_escalation",
+        "S3: HasUnknownUsage=true blocks tools.write escalation");
+    ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, subPin, isFallback: false,
+        budget: HealthyBudget(hasUnknownUsage: true),
+        required: [PolicyCapabilities.TurnStructured, PolicyCapabilities.LimitsExtended])),
+        PolicyOutcome.Denied, "policy.unknown_usage_blocks_escalation",
+        "S3: HasUnknownUsage=true blocks rooms.limits.extended escalation");
 }
 
 // =========================================================================
-// 5. Cross-room, cross-project & cross-agent memory and session isolation
+// 6. Cross-room, cross-project & cross-agent memory and session isolation
 // =========================================================================
 {
     var fx = new FixturePolicyService(PolicyProfile.V2BoundedExtension);
@@ -323,7 +529,6 @@ static string HexDigest(char fill) => new(fill, 64);
 
     var configured = PolicyCapabilities.Canonical([PolicyCapabilities.MemoryProjectRead, PolicyCapabilities.MemoryPersonalRead, PolicyCapabilities.SessionResume]);
 
-    // Project memory: same project + roomA + pinA permitted; cross-project & cross-room denied
     Check(fx.Engine.AuthorizeMemory(new MemoryAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomA, turnA, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
         pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured,
@@ -351,7 +556,6 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.memory_write_denied",
         "memory: v2.0 denies memory write");
 
-    // Personal memory: requires consent + matching owner agent (sibling denied)
     ExpectOutcome(fx.Engine.AuthorizeMemory(new MemoryAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomA, turnA, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
         pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured,
@@ -372,7 +576,6 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.cross_agent_personal_memory_denied",
         "memory: sibling agent B denied reading agent A's personal memory");
 
-    // Session isolation: strict (RoomId, AgentId), Revision, Expiry
     var handle = new SessionBinding(Guid.NewGuid(), roomA, pinA.AgentId, Revision: 3, ExpiresUtc: fx.Clock.UtcNow.AddMinutes(10));
     Check(fx.Engine.AuthorizeSession(new SessionAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomA, turnA, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
@@ -406,121 +609,183 @@ static string HexDigest(char fill) => new(fill, 64);
 }
 
 // =========================================================================
-// 6. Confused deputy (tools + bounded delegation)
+// 7. Confused deputy (tools + S7 budget + B2 live-grant & target-pin delegation)
 // =========================================================================
 {
     var fx = new FixturePolicyService(PolicyProfile.V2BoundedExtension);
     var roomId = Guid.NewGuid();
     var turnId = Guid.NewGuid();
     var pinA = FixturePolicyService.CreateSyntheticPin(advertised: [
-        PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead, PolicyCapabilities.ToolsWrite, PolicyCapabilities.DelegationBounded
+        PolicyCapabilities.TurnText, PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead, PolicyCapabilities.ToolsWrite, PolicyCapabilities.Delegation
     ]);
-    var peerAgentId = Guid.NewGuid();
-    var outsiderAgentId = Guid.NewGuid();
+    var targetPin = FixturePolicyService.CreateSyntheticPin(advertised: [
+        PolicyCapabilities.TurnText, PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead
+    ]);
+    var outsiderPin = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.TurnStructured]);
 
     fx.Grants.Issue(new GrantScope(roomId, turnId, pinA.AgentId),
-        [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead, PolicyCapabilities.ToolsWrite, PolicyCapabilities.DelegationBounded],
+        [PolicyCapabilities.TurnText, PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead, PolicyCapabilities.ToolsWrite, PolicyCapabilities.Delegation],
         [
             new ResourceScope(ResourceKind.Tool, "repo.read", ResourceEffect.Read, fx.ProjectId),
             new ResourceScope(ResourceKind.Tool, "repo.patch", ResourceEffect.Write, fx.ProjectId)
         ],
         FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
 
-    var configured = PolicyCapabilities.Canonical([PolicyCapabilities.ToolsRead, PolicyCapabilities.ToolsWrite, PolicyCapabilities.DelegationBounded]);
+    var configured = PolicyCapabilities.Canonical([
+        PolicyCapabilities.TurnText, PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead, PolicyCapabilities.ToolsWrite, PolicyCapabilities.Delegation
+    ]);
     var readTool = new ToolRequest("repo.read", roomId, pinA.AgentId, turnId, ImmutableDictionary<string, string>.Empty, ToolEffect.Read, Guid.NewGuid());
     var writeTool = new ToolRequest("repo.patch", roomId, pinA.AgentId, turnId, ImmutableDictionary<string, string>.Empty, ToolEffect.Write, Guid.NewGuid());
 
-    // Read tool succeeds when host-mediated; denied when initiated by untrusted peer/model text
     Check(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool, 0, 5, InitiatedByUntrustedText: false)).IsPermitted,
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool, 0, 5, BudgetMaxToolCalls: 5, InitiatedByUntrustedText: false)).IsPermitted,
         "tools: granted read tool permitted");
+
+    // S7: MaxToolCallsInTurn exceeding BudgetMaxToolCalls denied
+    ExpectOutcome(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
+        fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool, 0, MaxToolCallsInTurn: 6, BudgetMaxToolCalls: 5, InitiatedByUntrustedText: false)),
+        PolicyOutcome.Denied, "policy.tool_call_budget_exceeded",
+        "S7: MaxToolCallsInTurn > BudgetMaxToolCalls denied");
 
     ExpectOutcome(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool, 0, 5, InitiatedByUntrustedText: true)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool, 0, 5, 5, InitiatedByUntrustedText: true)),
         PolicyOutcome.Denied, "policy.confused_deputy_untrusted_text",
         "confused deputy: untrusted peer/model text initiating tool call denied");
 
     ExpectOutcome(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool with { AgentId = peerAgentId }, 0, 5, false)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool with { AgentId = targetPin.AgentId }, 0, 5, 5, false)),
         PolicyOutcome.Unauthorized, "policy.spoofed_tool_agent",
         "confused deputy: tool request naming another agent denied");
 
     ExpectOutcome(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool with { ToolId = "shell.exec" }, 0, 5, false)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool with { ToolId = "shell.exec" }, 0, 5, 5, false)),
         PolicyOutcome.Denied, "policy.tool_grant_missing",
         "confused deputy: ungranted tool ID denied");
 
     ExpectOutcome(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool, ToolCallsUsedInTurn: 5, MaxToolCallsInTurn: 5, false)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, readTool, ToolCallsUsedInTurn: 5, MaxToolCallsInTurn: 5, 5, false)),
         PolicyOutcome.Denied, "policy.tool_call_budget_exceeded",
         "tools: per-turn tool call ceiling enforced");
 
-    // Write tool requires exact approval digest
+    // S3: HasUnknownUsage blocks write tool in AuthorizeTool
     ExpectOutcome(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, writeTool, 0, 5, false, WriteApproval: null)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, writeTool, 0, 5, 5, false, HasUnknownUsage: true)),
+        PolicyOutcome.Denied, "policy.unknown_usage_blocks_escalation",
+        "S3: HasUnknownUsage=true denies write tool");
+
+    ExpectOutcome(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
+        fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, writeTool, 0, 5, 5, false, WriteApproval: null)),
         PolicyOutcome.WaitingApproval, "policy.approval_required",
         "tools: write tool without approval returns WaitingApproval");
 
     var writeSubject = new ApprovalSubject(roomId, turnId, pinA.ComputeIdentityDigest(), writeTool.ComputeDigest(),
         FixturePolicyService.DefaultPolicyVersion, fx.Grants.CurrentRevision(roomId, pinA.AgentId), pinA.EnrollmentRevision, 1);
     var writeApproval = fx.Approve(writeSubject, TimeSpan.FromMinutes(5));
-    Check(fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
+    var writeOk = fx.Engine.AuthorizeTool(new ToolAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, writeTool, 0, 5, false, writeApproval)).IsPermitted,
-        "tools: write tool with exact current approval permitted");
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, configured, writeTool, 0, 5, 5, false, WriteApproval: writeApproval));
+    Check(writeOk.IsPermitted && writeOk.GrantRevision == fx.Grants.CurrentRevision(roomId, pinA.AgentId),
+        "tools: write tool with exact current approval permitted and returns atomic GrantRevision");
 
-    // Delegation bounds & anti-escalation
-    var delegatorEffective = PolicyCapabilities.Canonical([PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead]);
-    Check(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+    // B2: Delegation computes delegator effective caps from LIVE grants, validates TargetPin, returns delegated set
+    var delOk = fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, peerAgentId, [pinA.AgentId, peerAgentId],
-        configured, delegatorEffective, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)).IsPermitted,
-        "delegation: bounded same-room delegation within delegator capabilities permitted");
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        targetPin, targetPin.ComputeIdentityDigest(), targetPin.EnrollmentRevision,
+        [pinA.AgentId, targetPin.AgentId], configured, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2));
+    Check(delOk.IsPermitted && delOk.EffectiveCapabilities.SequenceEqual([PolicyCapabilities.TurnStructured]) && delOk.GrantRevision > 0,
+        "B2 delegation: permitted and returns ONLY the delegated set with atomic GrantRevision");
+
+    // B2 repro: delegator holding ONLY rooms.delegation + turn.text CANNOT delegate tools.read / memory.project.read / session.resume
+    {
+        var dfx = new FixturePolicyService();
+        var del = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.Delegation, PolicyCapabilities.TurnText]);
+        var tgt = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.ToolsRead, PolicyCapabilities.MemoryProjectRead, PolicyCapabilities.SessionResume, PolicyCapabilities.TurnText]);
+        Guid r = Guid.NewGuid(), t = Guid.NewGuid();
+        dfx.Grants.Issue(new GrantScope(r, t, del.AgentId), [PolicyCapabilities.Delegation, PolicyCapabilities.TurnText], [],
+            FixturePolicyService.DefaultPolicyVersion, dfx.Clock.UtcNow.AddMinutes(10));
+        var ev = dfx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+            dfx.Coordinator, dfx.ProjectId, r, t, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+            del, del.ComputeIdentityDigest(), 1, tgt, tgt.ComputeIdentityDigest(), 1,
+            [del.AgentId, tgt.AgentId],
+            [PolicyCapabilities.Delegation, PolicyCapabilities.ToolsRead, PolicyCapabilities.MemoryProjectRead, PolicyCapabilities.SessionResume],
+            [PolicyCapabilities.ToolsRead, PolicyCapabilities.MemoryProjectRead, PolicyCapabilities.SessionResume],
+            0, 2, 0, 2));
+        ExpectOutcome(ev, PolicyOutcome.Denied, "policy.delegation_privilege_escalation_denied",
+            "B2 repro: delegator cannot delegate capabilities it holds no live grant for");
+    }
+
+    // B2 target pin validation: disabled target, unentitled target, insufficient isolation, missing target capability, unattested profile
+    var disabledTarget = targetPin with { Enabled = false };
+    ExpectOutcome(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+        fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        disabledTarget, disabledTarget.ComputeIdentityDigest(), disabledTarget.EnrollmentRevision,
+        [pinA.AgentId, disabledTarget.AgentId], configured, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)),
+        PolicyOutcome.Denied, "policy.agent_disabled",
+        "B2: delegation to disabled target denied");
+
+    var pilotSeatTarget = targetPin with { Isolation = IsolationTier.ReadOnlyPilotSeat };
+    ExpectOutcome(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+        fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        pilotSeatTarget, pilotSeatTarget.ComputeIdentityDigest(), pilotSeatTarget.EnrollmentRevision,
+        [pinA.AgentId, pilotSeatTarget.AgentId], configured, [PolicyCapabilities.ToolsRead], 0, 2, 0, 2)),
+        PolicyOutcome.Denied, "policy.isolation_per_pair_required",
+        "B2: delegation of ToolsRead to ReadOnlyPilotSeat target denied");
+
+    var textOnlyTarget = targetPin with { AdvertisedCapabilities = [PolicyCapabilities.TurnText] };
+    ExpectOutcome(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+        fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        textOnlyTarget, textOnlyTarget.ComputeIdentityDigest(), textOnlyTarget.EnrollmentRevision,
+        [pinA.AgentId, textOnlyTarget.AgentId], configured, [PolicyCapabilities.ToolsRead], 0, 2, 0, 2)),
+        PolicyOutcome.UnsupportedCapability, "policy.delegation_target_capability_missing",
+        "B2: delegation of capability not advertised by target denied");
 
     ExpectOutcome(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, pinA.AgentId, [pinA.AgentId, peerAgentId],
-        configured, delegatorEffective, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        [pinA.AgentId, targetPin.AgentId], configured, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)),
         PolicyOutcome.Denied, "policy.delegation_self_or_system_denied",
         "delegation: self-delegation denied");
 
     ExpectOutcome(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, outsiderAgentId, [pinA.AgentId, peerAgentId],
-        configured, delegatorEffective, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        outsiderPin, outsiderPin.ComputeIdentityDigest(), outsiderPin.EnrollmentRevision,
+        [pinA.AgentId, targetPin.AgentId], configured, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)),
         PolicyOutcome.Denied, "policy.delegation_cross_room_target_denied",
         "delegation: cross-room target denied");
 
     ExpectOutcome(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, peerAgentId, [pinA.AgentId, peerAgentId],
-        configured, delegatorEffective, [PolicyCapabilities.MemoryProjectRead], 0, 2, 0, 2)),
-        PolicyOutcome.Denied, "policy.delegation_privilege_escalation_denied",
-        "confused deputy: delegation cannot escalate beyond delegator effective capabilities");
-
-    ExpectOutcome(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
-        fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, peerAgentId, [pinA.AgentId, peerAgentId],
-        configured, PolicyCapabilities.Canonical([PolicyCapabilities.ToolsWrite]), [PolicyCapabilities.ToolsWrite], 0, 2, 0, 2)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        targetPin, targetPin.ComputeIdentityDigest(), targetPin.EnrollmentRevision,
+        [pinA.AgentId, targetPin.AgentId], configured, [PolicyCapabilities.ToolsWrite], 0, 2, 0, 2)),
         PolicyOutcome.Denied, "policy.delegation_privileged_capability_forbidden",
         "confused deputy: delegation can never delegate tools.write");
 
     ExpectOutcome(fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
         fx.Operator, fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
-        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision, peerAgentId, [pinA.AgentId, peerAgentId],
-        configured, delegatorEffective, [PolicyCapabilities.TurnStructured], CurrentDepth: 2, MaxDepth: 2, 0, 2)),
+        pinA, pinA.ComputeIdentityDigest(), pinA.EnrollmentRevision,
+        targetPin, targetPin.ComputeIdentityDigest(), targetPin.EnrollmentRevision,
+        [pinA.AgentId, targetPin.AgentId], configured, [PolicyCapabilities.TurnStructured], CurrentDepth: 2, MaxDepth: 2, 0, 2)),
         PolicyOutcome.Denied, "policy.delegation_depth_exceeded",
         "delegation: depth bound enforced");
 }
 
 // =========================================================================
-// 7. Exact-digest export approvals, revocation invalidation & stale approvals
+// 8. Exact-digest export approvals, M13 SHA-256 kill, max TTL & revocation
 // =========================================================================
 {
     var fx = new FixturePolicyService(PolicyProfile.V2BoundedExtension);
@@ -532,7 +797,6 @@ static string HexDigest(char fill) => new(fill, 64);
     var pin = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.ArtifactsRead, PolicyCapabilities.ArtifactsExport]);
     var configured = PolicyCapabilities.Canonical([PolicyCapabilities.ArtifactsRead, PolicyCapabilities.ArtifactsExport]);
 
-    // First issue ONLY artifacts.read -> export must be DENIED!
     fx.Grants.Issue(new GrantScope(roomId, turnId, pin.AgentId),
         [PolicyCapabilities.ArtifactsRead],
         [new ResourceScope(ResourceKind.Artifact, artifactId.ToString("D"), ResourceEffect.Read, fx.ProjectId)],
@@ -544,13 +808,11 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.export_grant_missing",
         "export: artifacts.read grant alone never permits export");
 
-    // Issue explicit artifacts.export grant for this exact artifact
     var exportGrant = fx.Grants.Issue(new GrantScope(roomId, turnId, pin.AgentId),
         [PolicyCapabilities.ArtifactsExport],
         [new ResourceScope(ResourceKind.Artifact, artifactId.ToString("D"), ResourceEffect.Export, fx.ProjectId)],
         FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
 
-    // Missing approval -> WaitingApproval
     ExpectOutcome(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
         fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
         configured, storedOrigin, storedOrigin, FixturePolicyService.ApprovedExternalExportDestination, null)),
@@ -563,13 +825,20 @@ static string HexDigest(char fill) => new(fill, 64);
         FixturePolicyService.DefaultPolicyVersion, grantRev, pin.EnrollmentRevision, 1);
     var validApproval = fx.Approve(subject, TimeSpan.FromMinutes(5));
 
-    // Exact approved export succeeds
-    Check(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
+    var exportOk = fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
         fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
-        configured, storedOrigin, storedOrigin, FixturePolicyService.ApprovedExternalExportDestination, validApproval)).IsPermitted,
-        "export: exact artifact, digest, destination and current approval permitted");
+        configured, storedOrigin, storedOrigin, FixturePolicyService.ApprovedExternalExportDestination, validApproval));
+    Check(exportOk.IsPermitted && exportOk.GrantRevision == grantRev,
+        "export: exact artifact, digest, destination and current approval permitted with atomic GrantRevision");
 
-    // Cross-room / swapped SHA-256 / path-shaped SHA-256 refused
+    // M13 kill: approval minted for sha='9' fails StaleRevision when BOTH stored and requested origins carry sha='8'
+    var differentShaOrigin = storedOrigin with { Sha256 = HexDigest('8') };
+    ExpectOutcome(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
+        fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
+        configured, differentShaOrigin, differentShaOrigin, FixturePolicyService.ApprovedExternalExportDestination, validApproval)),
+        PolicyOutcome.StaleRevision, "policy.approval_stale_revision",
+        "M13: export approval is cryptographically bound to artifact SHA-256");
+
     ExpectOutcome(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
         fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
         configured, storedOrigin, storedOrigin with { RoomId = Guid.NewGuid() }, FixturePolicyService.ApprovedExternalExportDestination, validApproval)),
@@ -587,7 +856,6 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.artifact_reference_invalid",
         "export: path-shaped SHA-256 denied");
 
-    // Unapproved or wrong-kind destination denied
     ExpectOutcome(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
         fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
         configured, storedOrigin, storedOrigin, "export.unlisted-pastebin", validApproval)),
@@ -599,7 +867,6 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.export_destination_invalid",
         "export: provider endpoint cannot be targeted as export destination");
 
-    // Stale approval checks: moved room version, moved enrollment revision, forged digest, unauthorized approver, expired, denied
     ExpectOutcome(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
         fx.Operator, 2, 2, FixturePolicyService.DefaultPolicyVersion, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
         configured, storedOrigin, storedOrigin, FixturePolicyService.ApprovedExternalExportDestination, validApproval)),
@@ -641,7 +908,13 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.approval_expired",
         "approval: expired approval rejected");
 
-    // Revoking exportGrant immediately blocks export; even after reissuing a fresh grant, the OLD approval is StaleRevision!
+    var excessiveTtlApproval = fx.Approve(subject, TimeSpan.FromDays(30));
+    ExpectOutcome(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
+        fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
+        configured, storedOrigin, storedOrigin, FixturePolicyService.ApprovedExternalExportDestination, excessiveTtlApproval)),
+        PolicyOutcome.Denied, "policy.approval_ttl_exceeded",
+        "approval: excessive TTL beyond MaxApprovalTtl (24h) rejected");
+
     fx.Grants.RevokeGrant(exportGrant.GrantId);
     ExpectOutcome(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
         fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion, pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
@@ -661,52 +934,127 @@ static string HexDigest(char fill) => new(fill, 64);
 }
 
 // =========================================================================
-// 8. Egress boundary, unsupported isolation, seat reuse & Codex invisible calls
+// 9. B1 Egress hardening, M11 trap kill, S6 allowlist, S7 concurrency & isolation
 // =========================================================================
 {
     var fx = new FixturePolicyService(PolicyProfile.V2BoundedExtension);
-    var roomId = Guid.NewGuid();
+    var pilotFx = new FixturePolicyService(PolicyProfile.ReadOnlyPilot);
+    var roomId = fx.BoundAgentRoomId;
     var turnId = Guid.NewGuid();
+    var pin = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.NetworkEgress, PolicyCapabilities.TurnStructured]);
+    var configured = PolicyCapabilities.Canonical([PolicyCapabilities.NetworkEgress]);
 
-    // Egress boundary checks
-    ExpectOutcome(fx.Engine.AuthorizeEgress(new EgressAuthorizationRequest(
-        fx.Operator, roomId, Classification.NonSensitive, IsolationTier.PerPairEgressFiltered, "https://evil.example", true)),
+    EgressAuthorizationRequest EgressReq(
+        FixturePolicyService svc,
+        Caller caller,
+        Guid? projId,
+        Guid rId,
+        Classification cls,
+        AgentPolicyPin p,
+        string dest,
+        bool fromProvider,
+        int activeRooms = 1,
+        int activeTurns = 1) =>
+        new(caller, projId, rId, turnId, FixturePolicyService.DefaultPolicyVersion, cls,
+            p, p.ComputeIdentityDigest(), p.EnrollmentRevision, configured, dest, fromProvider, activeRooms, activeTurns);
+
+    // B1: Without a live network.egress grant naming the destination, egress is DENIED
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId, Classification.Private, pin,
+        FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.egress_grant_missing",
+        "B1 egress: approved destination without live network.egress grant denied");
+
+    // Issue live network.egress grants for valid destinations and trap destinations
+    fx.Grants.Issue(new GrantScope(roomId, turnId, pin.AgentId), [PolicyCapabilities.NetworkEgress],
+        [
+            new ResourceScope(ResourceKind.Destination, FixturePolicyService.ApprovedPrivateProviderDestination, ResourceEffect.Export),
+            new ResourceScope(ResourceKind.Destination, FixturePolicyService.ApprovedExternalExportDestination, ResourceEffect.Export),
+            new ResourceScope(ResourceKind.Destination, FixturePolicyService.ManagedOllamaGatewayDestination, ResourceEffect.Export),
+            new ResourceScope(ResourceKind.Destination, FixturePolicyService.ApprovedLoopbackHostApiTrapDestination, ResourceEffect.Export),
+            new ResourceScope(ResourceKind.Destination, FixturePolicyService.ApprovedRawOllamaTrapDestination, ResourceEffect.Export)
+        ],
+        FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
+
+    // B1 repro 1: ReadOnlyPilot NEVER permits Private egress (or any network.egress grant)
+    ExpectOutcome(pilotFx.Engine.AuthorizeEgress(EgressReq(pilotFx, pilotFx.Coordinator, pilotFx.ProjectId, pilotFx.BoundAgentRoomId,
+        Classification.Private, pin, FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.classification_denied_for_profile",
+        "B1 repro 1: ReadOnlyPilot never permits Private egress");
+
+    // B1 repro 2: FromProviderProcess=true to ExternalExport sink is ALWAYS denied even with live grant
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Coordinator, fx.ProjectId, roomId,
+        Classification.Private, pin, FixturePolicyService.ApprovedExternalExportDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.egress_provider_export_denied",
+        "B1 repro 2: provider process cannot reach ExternalExport sink directly");
+
+    // B1 repro 3: Restricted below matrix minimum isolation (ReadOnlyPilotSeat) denied on managed Ollama gateway
+    var seatPin = pin with { Isolation = IsolationTier.ReadOnlyPilotSeat };
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Coordinator, fx.ProjectId, roomId,
+        Classification.Restricted, seatPin, FixturePolicyService.ManagedOllamaGatewayDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.isolation_insufficient",
+        "B1 repro 3: Restricted egress below PerPairEgressFiltered denied");
+
+    // B1: RoomAgent caller requires concrete matching room and project
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, null, roomId,
+        Classification.Private, pin, FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true)),
+        PolicyOutcome.Unauthorized, "policy.caller_room_or_project_denied",
+        "B1: RoomAgent passing null ProjectId denied");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, fx.ProjectId, Guid.NewGuid(),
+        Classification.Private, pin, FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true)),
+        PolicyOutcome.Unauthorized, "policy.caller_room_or_project_denied",
+        "B1: RoomAgent targeting another room denied");
+    var agentEgressOk = fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, fx.ProjectId, roomId,
+        Classification.Private, pin, FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true));
+    Check(agentEgressOk.IsPermitted && agentEgressOk.GrantRevision > 0,
+        "B1: RoomAgent with bound room/project, matrix compliance and live network.egress grant permitted");
+
+    // M11 kill: Approved=true loopback and raw Ollama rules are STILL denied for provider processes
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
+        Classification.NonSensitive, pin, FixturePolicyService.ApprovedLoopbackHostApiTrapDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
+        "M11: provider process denied Approved=true loopback Rooms HTTP API");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
+        Classification.NonSensitive, pin, FixturePolicyService.ApprovedRawOllamaTrapDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
+        "M11: provider process denied Approved=true raw Ollama loopback");
+
+    // Egress unknown / classification / isolation checks
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
+        Classification.NonSensitive, pin, "evil.example", fromProvider: true)),
         PolicyOutcome.Denied, "policy.egress_destination_unknown",
         "egress: unknown external destination denied");
-    ExpectOutcome(fx.Engine.AuthorizeEgress(new EgressAuthorizationRequest(
-        fx.Operator, roomId, Classification.NonSensitive, IsolationTier.PerPairEgressFiltered, FixturePolicyService.LoopbackHostApiDestination, FromProviderProcess: true)),
-        PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
-        "egress: provider process denied access to local loopback Rooms HTTP API");
-    ExpectOutcome(fx.Engine.AuthorizeEgress(new EgressAuthorizationRequest(
-        fx.Operator, roomId, Classification.NonSensitive, IsolationTier.PerPairEgressFiltered, FixturePolicyService.RawOllamaDestination, FromProviderProcess: true)),
-        PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
-        "egress: provider process denied access to raw unauthenticated Ollama loopback");
-    ExpectOutcome(fx.Engine.AuthorizeEgress(new EgressAuthorizationRequest(
-        fx.Operator, roomId, Classification.Private, IsolationTier.PerPairEgressFiltered, FixturePolicyService.ApprovedNonSensitiveProviderDestination, true)),
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
+        Classification.Private, pin, FixturePolicyService.ApprovedNonSensitiveProviderDestination, fromProvider: true)),
         PolicyOutcome.Denied, "policy.egress_classification_exceeded",
         "egress: Private data denied on NonSensitive-only provider destination");
-    ExpectOutcome(fx.Engine.AuthorizeEgress(new EgressAuthorizationRequest(
-        fx.Operator, roomId, Classification.Private, IsolationTier.PerPairIsolated, FixturePolicyService.ApprovedPrivateProviderDestination, true)),
-        PolicyOutcome.Denied, "policy.egress_isolation_required",
+    var pairOnlyPin = pin with { Isolation = IsolationTier.PerPairIsolated };
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
+        Classification.Private, pairOnlyPin, FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.isolation_insufficient",
         "egress: Private external destination denied without PerPairEgressFiltered isolation");
-    Check(fx.Engine.AuthorizeEgress(new EgressAuthorizationRequest(
-        fx.Operator, roomId, Classification.Private, IsolationTier.PerPairEgressFiltered, FixturePolicyService.ApprovedPrivateProviderDestination, true)).IsPermitted,
-        "egress: approved Private destination permitted with PerPairEgressFiltered isolation");
-    Check(fx.Engine.AuthorizeEgress(new EgressAuthorizationRequest(
-        fx.Operator, roomId, Classification.Restricted, IsolationTier.PerPairEgressFiltered, FixturePolicyService.ManagedOllamaGatewayDestination, true)).IsPermitted,
-        "egress: coordinator-managed Ollama gateway permitted for Restricted room");
+    Check(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
+        Classification.Restricted, pin, FixturePolicyService.ManagedOllamaGatewayDestination, fromProvider: true)).IsPermitted,
+        "egress: coordinator-managed Ollama gateway permitted for Restricted room with live grant and PerPairEgressFiltered");
 
-    // Unsupported isolation, seat reuse concurrency, filesystem quota & Codex invisible-call rules
-    TurnAuthorizationRequest IsolationTurn(AgentPolicyPin pin, Classification cls, int activeRooms, int activeTurns,
+    // Unsupported isolation, S7 negative ActiveTurnsOnSeat, seat reuse, filesystem quota & S6 fail-closed profile allowlist
+    TurnAuthorizationRequest IsolationTurn(AgentPolicyPin p, Classification cls, int activeRooms, int activeTurns,
         ImmutableArray<string> required, int participants = 2)
     {
-        fx.Grants.Issue(new GrantScope(roomId, turnId, pin.AgentId), required, [],
+        fx.Grants.Issue(new GrantScope(roomId, turnId, p.AgentId), required, [],
             FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
         return new(fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, RoomMode.Roundtable, cls,
             FixturePolicyService.DefaultPolicyVersion, participants, activeRooms, activeTurns, 1, 1,
-            pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision,
-            [pin.ProviderId], required, required, HealthyBudget(maxTools: required.Any(c => c.StartsWith("tools.")) ? 2 : 0));
+            p, p.ComputeIdentityDigest(), p.EnrollmentRevision,
+            [p.ProviderId], required, required, HealthyBudget(maxTools: required.Any(c => c.StartsWith("tools.")) ? 2 : 0));
     }
+
+    // S7: ActiveTurnsOnSeat <= 0 rejected
+    ExpectOutcome(fx.Engine.AuthorizeTurn(IsolationTurn(pin, Classification.NonSensitive, 1, activeTurns: -5, [PolicyCapabilities.TurnStructured])),
+        PolicyOutcome.Denied, "policy.invalid_concurrency_count",
+        "S7: negative ActiveTurnsOnSeat rejected");
+    ExpectOutcome(fx.Engine.AuthorizeTurn(IsolationTurn(pin, Classification.NonSensitive, 1, activeTurns: 0, [PolicyCapabilities.TurnStructured])),
+        PolicyOutcome.Denied, "policy.invalid_concurrency_count",
+        "S7: zero ActiveTurnsOnSeat rejected");
 
     var unverifiedIsoPin = FixturePolicyService.CreateSyntheticPin(isolation: IsolationTier.Unverified);
     ExpectOutcome(fx.Engine.AuthorizeTurn(IsolationTurn(unverifiedIsoPin, Classification.NonSensitive, 1, 1, [PolicyCapabilities.TurnStructured])),
@@ -738,7 +1086,7 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.filesystem_quota_required",
         "filesystem quota: ToolsWrite denied without OS filesystem quota");
 
-    // Codex invisible-call blind side (native.codex)
+    // S6: Codex blind-side & fail-closed allowlist (native.codex-cli and unknown profiles fail closed!)
     var codexNoRiskPin = FixturePolicyService.CreateSyntheticPin(
         executionProfile: "native.codex", isolation: IsolationTier.ReadOnlyPilotSeat, acceptedRisks: []);
     ExpectOutcome(fx.Engine.AuthorizeTurn(IsolationTurn(codexNoRiskPin, Classification.NonSensitive, 1, 1, [PolicyCapabilities.TurnStructured])),
@@ -758,7 +1106,22 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.invisible_tool_blindside_denied",
         "codex blind side: native.codex denied ToolsWrite due to invisible tool blind side");
 
-    // >2 participants requires rooms.participants.n
+    var codexVariantPin = FixturePolicyService.CreateSyntheticPin(
+        executionProfile: "native.codex-cli", isolation: IsolationTier.PerPairEgressFiltered,
+        advertised: [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead, PolicyCapabilities.ToolsWrite]);
+    ExpectOutcome(fx.Engine.AuthorizeTurn(IsolationTurn(codexVariantPin, Classification.NonSensitive, 1, 1, [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead])),
+        PolicyOutcome.Denied, "policy.profile_blindside_unattested",
+        "S6 allowlist: unknown profile variant native.codex-cli denied for tools.read");
+    ExpectOutcome(fx.Engine.AuthorizeTurn(IsolationTurn(codexVariantPin, Classification.Private, 1, 1, [PolicyCapabilities.TurnStructured])),
+        PolicyOutcome.Denied, "policy.profile_blindside_unattested",
+        "S6 allowlist: unknown profile variant native.codex-cli denied for Private room");
+
+    var claudePin = FixturePolicyService.CreateSyntheticPin(
+        executionProfile: "native.claude", isolation: IsolationTier.PerPairEgressFiltered,
+        advertised: [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead]);
+    Check(fx.Engine.AuthorizeTurn(IsolationTurn(claudePin, Classification.Private, 1, 1, [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsRead])).IsPermitted,
+        "S6 allowlist: audited native.claude profile permitted on Private + ToolsRead under PerPairEgressFiltered");
+
     var threeSeatPin = FixturePolicyService.CreateSyntheticPin(
         advertised: [PolicyCapabilities.TurnStructured, PolicyCapabilities.ParticipantsN]);
     ExpectOutcome(fx.Engine.AuthorizeTurn(IsolationTurn(threeSeatPin, Classification.NonSensitive, 1, 1, [PolicyCapabilities.TurnStructured], participants: 3)),

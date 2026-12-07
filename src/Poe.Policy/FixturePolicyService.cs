@@ -12,24 +12,36 @@ public sealed class FixturePolicyService
     public const string ApprovedNonSensitiveProviderDestination = "provider.official-subscription";
     public const string ApprovedPrivateProviderDestination = "provider.egress-filtered-private";
     public const string LoopbackHostApiDestination = "local.rooms-http-api";
+    public const string ApprovedLoopbackHostApiTrapDestination = "local.rooms-http-api-approved-trap";
     public const string RawOllamaDestination = "local.ollama-raw-loopback";
+    public const string ApprovedRawOllamaTrapDestination = "local.ollama-raw-approved-trap";
     public const string ManagedOllamaGatewayDestination = "local.ollama-coordinator-gateway";
 
     public Caller Operator { get; }
     public Caller Coordinator { get; }
+    public Caller RoomAgentCaller { get; }
     public Guid ProjectId { get; }
-    public InMemoryGrantAuthority Grants { get; }
+    public Guid BoundAgentRoomId { get; }
+    public IGrantAuthority Grants { get; }
     public MutableClock Clock { get; }
     public CapabilityPolicyEngine Engine { get; }
 
     public FixturePolicyService(
         PolicyProfile profile = PolicyProfile.V2BoundedExtension,
-        DateTimeOffset? initialUtc = null)
+        DateTimeOffset? initialUtc = null,
+        IGrantAuthority? grantAuthority = null,
+        Guid? projectId = null,
+        Guid? boundAgentRoomId = null,
+        Caller? operatorCaller = null,
+        Caller? coordinatorCaller = null,
+        Caller? roomAgentCaller = null)
     {
-        Operator = new Caller(Guid.NewGuid());
-        Coordinator = new Caller(Guid.NewGuid());
-        ProjectId = Guid.NewGuid();
-        Grants = new InMemoryGrantAuthority();
+        Operator = operatorCaller ?? new Caller(Guid.NewGuid());
+        Coordinator = coordinatorCaller ?? new Caller(Guid.NewGuid());
+        RoomAgentCaller = roomAgentCaller ?? new Caller(Guid.NewGuid());
+        ProjectId = projectId ?? Guid.NewGuid();
+        BoundAgentRoomId = boundAgentRoomId ?? Guid.NewGuid();
+        Grants = grantAuthority ?? new InMemoryGrantAuthority();
         Clock = new MutableClock(initialUtc ?? new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero));
 
         var options = new PolicyEngineOptions(
@@ -38,14 +50,18 @@ public sealed class FixturePolicyService
             Operator.ActorId,
             [
                 new PrincipalBinding(Operator, PrincipalRole.Operator, [ProjectId], CanApproveActions: true),
-                new PrincipalBinding(Coordinator, PrincipalRole.HostCoordinator, [ProjectId], CanApproveActions: false)
+                new PrincipalBinding(Coordinator, PrincipalRole.HostCoordinator, [ProjectId], CanApproveActions: false),
+                new PrincipalBinding(RoomAgentCaller, PrincipalRole.RoomAgent, [ProjectId], CanApproveActions: false, BoundRoomId: BoundAgentRoomId)
             ],
             [
                 new DestinationRule(ApprovedNonSensitiveProviderDestination, DestinationKind.ExternalProvider, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: true),
                 new DestinationRule(ApprovedPrivateProviderDestination, DestinationKind.ExternalProvider, Classification.Private, RequiresEgressIsolation: true, Approved: true),
                 new DestinationRule(ApprovedExternalExportDestination, DestinationKind.ExternalExport, Classification.Private, RequiresEgressIsolation: true, Approved: true),
                 new DestinationRule(LoopbackHostApiDestination, DestinationKind.LocalLoopbackHostApi, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: false),
+                // Approved: true trap rules prove FromProviderProcess local-boundary denial works independently of Approved (M11).
+                new DestinationRule(ApprovedLoopbackHostApiTrapDestination, DestinationKind.LocalLoopbackHostApi, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: true),
                 new DestinationRule(RawOllamaDestination, DestinationKind.LocalRawOllama, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: false),
+                new DestinationRule(ApprovedRawOllamaTrapDestination, DestinationKind.LocalRawOllama, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: true),
                 new DestinationRule(ManagedOllamaGatewayDestination, DestinationKind.LocalManagedOllamaGateway, Classification.Restricted, RequiresEgressIsolation: false, Approved: true)
             ]);
 

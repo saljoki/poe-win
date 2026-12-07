@@ -24,8 +24,13 @@ public sealed record PolicyEngineOptions(
     ImmutableArray<DestinationRule> Destinations);
 
 // Fail-closed v2 capability policy engine (C28).
-// Never relaxes the v1 read-only pilot contract; never derives grants from host config or
-// component advertisements; never authorizes paid fallback automatically.
+// Trust boundary (S2): C27/host coordinator MUST populate AgentPolicyPin (including policy-only
+// attestations outside C26's wire IdentityDigest: Terms, Billing, PaidApiExplicitOptIn, Isolation,
+// HasFilesystemQuota, AcceptedRisks), room/registry versions, classification, allowed providers,
+// concurrency counts, budget snapshots and InitiatedByUntrustedText strictly from protected stores
+// and kernel/runtime attestations, never from HTTP DTOs or provider output.
+// Every grant-bearing evaluation reads active grants and GrantRevision atomically in a single
+// snapshot and returns that GrantRevision in PolicyEvaluation for compare-and-set at use time (S5).
 public sealed class CapabilityPolicyEngine : IPolicyEngine
 {
     readonly PolicyEngineOptions options;
@@ -46,8 +51,8 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         ArgumentNullException.ThrowIfNull(grantAuthority);
         if (!Enum.IsDefined(options.Profile))
             throw new ArgumentOutOfRangeException(nameof(options), "Invalid policy profile.");
-        if (string.IsNullOrWhiteSpace(options.ActivePolicyVersion) || options.ActivePolicyVersion.Length > 128)
-            throw new ArgumentException("Active policy version is required.", nameof(options));
+        if (!PolicyCode.IsValid(options.ActivePolicyVersion))
+            throw new ArgumentException("Active policy version must be a valid code.", nameof(options));
         if (options.ApproverActorId == Guid.Empty || options.ApproverActorId == Message.SystemSenderId)
             throw new ArgumentException("A valid approver identity is required.", nameof(options));
         if (options.Principals.IsDefault || options.Destinations.IsDefault)
@@ -67,9 +72,8 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         var destinationMap = new Dictionary<string, DestinationRule>(StringComparer.Ordinal);
         foreach (var destination in options.Destinations)
         {
-            if (destination is null || string.IsNullOrWhiteSpace(destination.DestinationId) ||
-                destination.DestinationId.Length > 128 || !Enum.IsDefined(destination.Kind) ||
-                !Enum.IsDefined(destination.MaxClassification))
+            if (destination is null || !PolicyCode.IsValid(destination.DestinationId) ||
+                !Enum.IsDefined(destination.Kind) || !Enum.IsDefined(destination.MaxClassification))
                 throw new ArgumentException("Invalid destination rule.", nameof(options));
             if (!destinationMap.TryAdd(destination.DestinationId, destination))
                 throw new ArgumentException("Duplicate destination rule.", nameof(options));
@@ -88,7 +92,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (request.RoomId == Guid.Empty || request.TurnId == Guid.Empty || request.ProjectId == Guid.Empty)
             return Deny("policy.invalid_scope");
 
-        var auth = CheckPrincipal(request.Caller, request.ProjectId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
+        var auth = CheckPrincipal(request.Caller, request.ProjectId, request.RoomId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
         if (!auth.IsPermitted) return auth;
 
         if (!string.Equals(request.PolicyVersion, options.ActivePolicyVersion, StringComparison.Ordinal))
@@ -109,8 +113,10 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             return Deny("policy.participant_limit_exceeded");
         if (request.ActiveRoomsOnHost < 1 || request.ActiveRoomsOnHost > cell.MaxActiveRoomsOnHost)
             return Deny("policy.host_concurrency_exceeded");
+        if (request.ActiveTurnsOnSeat < 1)
+            return Deny("policy.invalid_concurrency_count");
 
-        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision);
+        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision, request.RuntimeAdvertisement, out var advertised);
         if (!pinCheck.IsPermitted) return pinCheck;
 
         if (request.AllowedProviderIds.IsDefault || !request.AllowedProviderIds.Contains(request.AgentPin.ProviderId))
@@ -142,17 +148,17 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             required);
         if (!isolationCheck.IsPermitted) return isolationCheck;
 
-        // Fail-closed budget gate: missing/zero/exhausted caps deny work without paid fallback.
+        // Fail-closed budget gate: missing/zero/exhausted caps deny work without paid fallback;
+        // unknown usage blocks write/extended-limit escalation (S3).
         var budgetCheck = CheckBudget(request.Budget, required);
         if (!budgetCheck.IsPermitted) return budgetCheck;
 
-        // Check required capabilities against matrix ceiling first.
         var disallowedByMatrix = PolicyCapabilities.Canonical(required.Where(c => !cell.CeilingCapabilities.Contains(c, StringComparer.Ordinal)));
         if (!disallowedByMatrix.IsEmpty)
             return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.capability_exceeds_profile_ceiling", disallowedByMatrix);
 
         var scope = new GrantScope(request.RoomId, request.TurnId, request.AgentPin.AgentId);
-        return NegotiateThreeLayers(configured, request.AgentPin.AdvertisedCapabilities, cell.CeilingCapabilities, scope, required);
+        return NegotiateThreeLayers(configured, advertised, cell.CeilingCapabilities, scope, required);
     }
 
     public PolicyEvaluation AuthorizeTool(ToolAuthorizationRequest request)
@@ -165,7 +171,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (request.InitiatedByUntrustedText)
             return Deny("policy.confused_deputy_untrusted_text");
 
-        var auth = CheckPrincipal(request.Caller, request.ProjectId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
+        var auth = CheckPrincipal(request.Caller, request.ProjectId, request.RoomId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
         if (!auth.IsPermitted) return auth;
 
         if (options.Profile == PolicyProfile.ReadOnlyPilot)
@@ -182,14 +188,23 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (request.ToolRequest.RoomId != request.RoomId || request.ToolRequest.TurnId != request.TurnId)
             return Deny("policy.tool_scope_mismatch");
 
-        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision);
+        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision, request.RuntimeAdvertisement, out var advertised);
         if (!pinCheck.IsPermitted) return pinCheck;
 
         if (request.ToolRequest.AgentId != request.AgentPin.AgentId)
             return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.spoofed_tool_agent");
 
-        if (request.MaxToolCallsInTurn < 1 || request.ToolCallsUsedInTurn < 0 || request.ToolCallsUsedInTurn >= request.MaxToolCallsInTurn)
+        // S7: MaxToolCallsInTurn must stay within the turn's BudgetMaxToolCalls (<= 64).
+        if (request.BudgetMaxToolCalls is < 1 or > 64 ||
+            request.MaxToolCallsInTurn < 1 ||
+            request.MaxToolCallsInTurn > request.BudgetMaxToolCalls ||
+            request.ToolCallsUsedInTurn < 0 ||
+            request.ToolCallsUsedInTurn >= request.MaxToolCallsInTurn)
             return Deny("policy.tool_call_budget_exceeded");
+
+        // S3: unresolved unknown usage blocks write-tool escalation.
+        if (request.HasUnknownUsage && request.ToolRequest.RequestedEffect == ToolEffect.Write)
+            return Deny("policy.unknown_usage_blocks_escalation");
 
         var cell = CapabilityMatrix.Resolve(options.Profile, request.Classification);
         if (cell is null) return Deny("policy.classification_denied_for_profile");
@@ -212,23 +227,23 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             return Deny("policy.invalid_capabilities");
 
         var targetScope = new GrantScope(request.RoomId, request.TurnId, request.AgentPin.AgentId);
-        var activeGrants = ActivePolicyGrants(targetScope);
+        // S5: atomic snapshot of live grants and GrantRevision.
+        var snapshot = ActivePolicySnapshot(targetScope);
 
-        // Must have an active, non-revoked grant that specifically names this tool and effect.
-        var matchingGrants = activeGrants
+        var matchingGrants = snapshot.Grants
             .Where(g => g.Capabilities.Contains(requiredCap, StringComparer.Ordinal) &&
                         g.Resources.Any(r => r.Matches(ResourceKind.Tool, request.ToolRequest.ToolId, requiredEffect, request.ProjectId)))
             .ToImmutableArray();
         if (matchingGrants.IsEmpty)
-            return Deny("policy.tool_grant_missing");
+            return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.tool_grant_missing", grantRevision: snapshot.GrantRevision);
 
-        var negotiated = NegotiateWithGrants(configured, request.AgentPin.AdvertisedCapabilities, cell.CeilingCapabilities, matchingGrants, required);
+        var negotiated = NegotiateWithGrants(configured, advertised, cell.CeilingCapabilities, matchingGrants, required, snapshot.GrantRevision);
         if (!negotiated.IsPermitted) return negotiated;
 
         if (request.ToolRequest.RequestedEffect == ToolEffect.Write)
         {
-            long currentGrantRev = grantAuthority.CurrentRevision(request.RoomId, request.AgentPin.AgentId);
-            if (currentGrantRev < 1) return Deny("policy.grant_revision_missing");
+            if (snapshot.GrantRevision < 1)
+                return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.grant_revision_missing", grantRevision: snapshot.GrantRevision);
 
             var subject = new ApprovalSubject(
                 request.RoomId,
@@ -236,11 +251,11 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
                 request.AgentPin.ComputeIdentityDigest(),
                 request.ToolRequest.ComputeDigest(),
                 options.ActivePolicyVersion,
-                currentGrantRev,
+                snapshot.GrantRevision,
                 request.AgentPin.EnrollmentRevision,
                 request.CurrentRoomVersion);
 
-            var approvalCheck = PolicyApprovals.Verify(request.WriteApproval, subject, clock.GetUtcNow(), options.ApproverActorId);
+            var approvalCheck = PolicyApprovals.Verify(request.WriteApproval, subject, clock.GetUtcNow(), options.ApproverActorId, snapshot.GrantRevision);
             if (!approvalCheck.IsPermitted) return approvalCheck;
         }
 
@@ -251,10 +266,10 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
     {
         if (request is null) return Deny("policy.invalid_request");
         if (request.ProjectId == Guid.Empty || request.RoomId == Guid.Empty || request.TurnId == Guid.Empty ||
-            string.IsNullOrWhiteSpace(request.ResourceId))
+            !PolicyCode.IsValid(request.ResourceId))
             return Deny("policy.invalid_scope");
 
-        var auth = CheckPrincipal(request.Caller, request.ProjectId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
+        var auth = CheckPrincipal(request.Caller, request.ProjectId, request.RoomId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
         if (!auth.IsPermitted) return auth;
 
         if (options.Profile == PolicyProfile.ReadOnlyPilot)
@@ -270,10 +285,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (request.MemoryKind is not (ResourceKind.MemoryProject or ResourceKind.MemoryPersonal))
             return Deny("policy.invalid_memory_kind");
 
-        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision);
+        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision, request.RuntimeAdvertisement, out var advertised);
         if (!pinCheck.IsPermitted) return pinCheck;
 
-        // Enforce strict project and personal memory boundaries.
         if (request.MemoryKind == ResourceKind.MemoryProject)
         {
             if (request.ResourceProjectId is null || request.ResourceProjectId != request.ProjectId)
@@ -305,9 +319,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             return Deny("policy.invalid_capabilities");
 
         var targetScope = new GrantScope(request.RoomId, request.TurnId, request.AgentPin.AgentId);
-        var activeGrants = ActivePolicyGrants(targetScope);
+        var snapshot = ActivePolicySnapshot(targetScope);
 
-        var matchingGrants = activeGrants
+        var matchingGrants = snapshot.Grants
             .Where(g => g.Capabilities.Contains(requiredCap, StringComparer.Ordinal) &&
                         g.Resources.Any(r => r.Matches(
                             request.MemoryKind,
@@ -317,19 +331,21 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
                             request.MemoryKind == ResourceKind.MemoryPersonal ? request.AgentPin.AgentId : null)))
             .ToImmutableArray();
         if (matchingGrants.IsEmpty)
-            return Deny("policy.memory_grant_missing");
+            return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.memory_grant_missing", grantRevision: snapshot.GrantRevision);
 
-        return NegotiateWithGrants(configured, request.AgentPin.AdvertisedCapabilities, cell.CeilingCapabilities, matchingGrants, required);
+        return NegotiateWithGrants(configured, advertised, cell.CeilingCapabilities, matchingGrants, required, snapshot.GrantRevision);
     }
 
+    // B2: Computes delegator effective capabilities strictly from live grants (never caller-supplied),
+    // validates TargetPin (enablement, entitlement, terms, isolation, blind-side allowlist, advertised),
+    // enforces matrix ceiling, and returns ONLY the delegated capability set.
     public PolicyEvaluation AuthorizeDelegation(DelegationAuthorizationRequest request)
     {
         if (request is null) return Deny("policy.invalid_request");
-        if (request.RoomId == Guid.Empty || request.TurnId == Guid.Empty || request.TargetAgentId == Guid.Empty ||
-            request.ProjectId == Guid.Empty)
+        if (request.RoomId == Guid.Empty || request.TurnId == Guid.Empty || request.ProjectId == Guid.Empty)
             return Deny("policy.invalid_scope");
 
-        var auth = CheckPrincipal(request.Caller, request.ProjectId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
+        var auth = CheckPrincipal(request.Caller, request.ProjectId, request.RoomId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
         if (!auth.IsPermitted) return auth;
 
         if (options.Profile == PolicyProfile.ReadOnlyPilot)
@@ -338,15 +354,31 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (!string.Equals(request.PolicyVersion, options.ActivePolicyVersion, StringComparison.Ordinal))
             return PolicyEvaluation.Deny(PolicyOutcome.StaleRevision, "policy.version_mismatch");
 
-        var pinCheck = CheckAgentPin(request.DelegatorPin, request.ExpectedDelegatorIdentityDigest, request.ExpectedDelegatorEnrollmentRevision);
-        if (!pinCheck.IsPermitted) return pinCheck;
+        if (request.ActiveRoomsOnHost < 1 || request.ActiveTurnsOnSeat < 1)
+            return Deny("policy.invalid_concurrency_count");
 
-        if (request.TargetAgentId == request.DelegatorPin.AgentId || request.TargetAgentId == Message.SystemSenderId)
+        var delegatorCheck = CheckAgentPin(
+            request.DelegatorPin,
+            request.ExpectedDelegatorIdentityDigest,
+            request.ExpectedDelegatorEnrollmentRevision,
+            request.DelegatorAdvertisement,
+            out var delegatorAdvertised);
+        if (!delegatorCheck.IsPermitted) return delegatorCheck;
+
+        var targetCheck = CheckAgentPin(
+            request.TargetPin,
+            request.ExpectedTargetIdentityDigest,
+            request.ExpectedTargetEnrollmentRevision,
+            request.TargetAdvertisement,
+            out var targetAdvertised);
+        if (!targetCheck.IsPermitted) return targetCheck;
+
+        if (request.TargetPin.AgentId == request.DelegatorPin.AgentId || request.TargetPin.AgentId == Message.SystemSenderId)
             return Deny("policy.delegation_self_or_system_denied");
 
         if (request.RoomParticipantIds.IsDefault ||
             !request.RoomParticipantIds.Contains(request.DelegatorPin.AgentId) ||
-            !request.RoomParticipantIds.Contains(request.TargetAgentId))
+            !request.RoomParticipantIds.Contains(request.TargetPin.AgentId))
             return Deny("policy.delegation_cross_room_target_denied");
 
         if (request.MaxDepth < 1 || request.CurrentDepth < 0 || request.CurrentDepth >= request.MaxDepth)
@@ -355,29 +387,84 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             return Deny("policy.delegation_fanout_exceeded");
 
         if (!TryCanonical(request.ConfiguredFeatures, out var configured) ||
-            !TryCanonical(request.DelegatorEffectiveCapabilities, out var delegatorCaps) ||
-            !TryCanonical(request.RequestedCapabilities, out var requestedCaps))
+            !TryCanonical(request.RequestedCapabilities, out var requestedCaps) ||
+            requestedCaps.IsEmpty)
             return Deny("policy.invalid_capabilities");
 
-        // Confused-deputy guard: delegation can never escalate privileges beyond the delegator's
-        // effective turn capabilities and can never delegate write tools, export, or personal memory.
+        // Privileged capabilities can never be delegated to peers.
         foreach (var cap in requestedCaps)
         {
-            if (cap is PolicyCapabilities.ToolsWrite or PolicyCapabilities.ArtifactsExport or PolicyCapabilities.MemoryPersonalRead)
+            if (cap is PolicyCapabilities.ToolsWrite or
+                PolicyCapabilities.ArtifactsExport or
+                PolicyCapabilities.MemoryPersonalRead or
+                PolicyCapabilities.NetworkEgress or
+                PolicyCapabilities.Delegation)
                 return Deny("policy.delegation_privileged_capability_forbidden");
-            if (!delegatorCaps.Contains(cap, StringComparer.Ordinal))
-                return Deny("policy.delegation_privilege_escalation_denied");
         }
 
         var cell = CapabilityMatrix.Resolve(options.Profile, request.Classification);
         if (cell is null) return Deny("policy.classification_denied_for_profile");
 
-        ImmutableArray<string> required = [PolicyCapabilities.DelegationBounded];
-        var isolationCheck = CheckIsolationAndRisks(cell, request.Classification, request.DelegatorPin, 1, 1, required);
-        if (!isolationCheck.IsPermitted) return isolationCheck;
+        var disallowedByMatrix = PolicyCapabilities.Canonical(
+            requestedCaps.Append(PolicyCapabilities.Delegation)
+                .Where(c => !cell.CeilingCapabilities.Contains(c, StringComparer.Ordinal)));
+        if (!disallowedByMatrix.IsEmpty)
+            return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.capability_exceeds_profile_ceiling", disallowedByMatrix);
 
-        var scope = new GrantScope(request.RoomId, request.TurnId, request.DelegatorPin.AgentId);
-        return NegotiateThreeLayers(configured, request.DelegatorPin.AdvertisedCapabilities, cell.CeilingCapabilities, scope, required);
+        var delegatorNeeded = PolicyCapabilities.Canonical(requestedCaps.Append(PolicyCapabilities.Delegation));
+        var delegatorIso = CheckIsolationAndRisks(
+            cell,
+            request.Classification,
+            request.DelegatorPin,
+            request.ActiveRoomsOnHost,
+            request.ActiveTurnsOnSeat,
+            delegatorNeeded);
+        if (!delegatorIso.IsPermitted) return delegatorIso;
+
+        // Validate target pin isolation, filesystem quota and blind-side allowlist for the delegated capabilities.
+        var targetIso = CheckIsolationAndRisks(
+            cell,
+            request.Classification,
+            request.TargetPin,
+            request.ActiveRoomsOnHost,
+            request.ActiveTurnsOnSeat,
+            requestedCaps);
+        if (!targetIso.IsPermitted) return targetIso;
+
+        // Compute delegator's effective set strictly from live non-revoked grants (never caller-asserted).
+        var delegatorScope = new GrantScope(request.RoomId, request.TurnId, request.DelegatorPin.AgentId);
+        var delegatorNegotiation = NegotiateThreeLayers(
+            configured,
+            delegatorAdvertised,
+            cell.CeilingCapabilities,
+            delegatorScope,
+            delegatorNeeded);
+        if (!delegatorNegotiation.IsPermitted)
+        {
+            // Distinguish missing delegation authority from privilege escalation over requested caps.
+            bool lacksDelegation = delegatorNegotiation.MissingCapabilities.Contains(PolicyCapabilities.Delegation, StringComparer.Ordinal);
+            return lacksDelegation
+                ? delegatorNegotiation
+                : PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.delegation_privilege_escalation_denied",
+                    delegatorNegotiation.MissingCapabilities, delegatorNegotiation.GrantRevision);
+        }
+
+        // Intersect requested capabilities with the target's advertised capabilities and matrix ceiling.
+        var delegatedEffective = PolicyCapabilities.Canonical(
+            requestedCaps.Where(c =>
+                targetAdvertised.Contains(c, StringComparer.Ordinal) &&
+                cell.CeilingCapabilities.Contains(c, StringComparer.Ordinal)));
+        var missingOnTarget = PolicyCapabilities.Canonical(
+            requestedCaps.Where(c => !delegatedEffective.Contains(c, StringComparer.Ordinal)));
+        if (!missingOnTarget.IsEmpty)
+            return PolicyEvaluation.Deny(PolicyOutcome.UnsupportedCapability, "policy.delegation_target_capability_missing",
+                missingOnTarget, delegatorNegotiation.GrantRevision);
+
+        return PolicyEvaluation.Allow(
+            "policy.delegation_permitted",
+            delegatedEffective,
+            delegatorNegotiation.GrantIds,
+            delegatorNegotiation.GrantRevision);
     }
 
     public PolicyEvaluation AuthorizeSession(SessionAuthorizationRequest request)
@@ -387,7 +474,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             request.Handle.SessionId == Guid.Empty)
             return Deny("policy.invalid_scope");
 
-        var auth = CheckPrincipal(request.Caller, request.ProjectId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
+        var auth = CheckPrincipal(request.Caller, request.ProjectId, request.RoomId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
         if (!auth.IsPermitted) return auth;
 
         if (options.Profile == PolicyProfile.ReadOnlyPilot)
@@ -396,10 +483,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (!string.Equals(request.PolicyVersion, options.ActivePolicyVersion, StringComparison.Ordinal))
             return PolicyEvaluation.Deny(PolicyOutcome.StaleRevision, "policy.version_mismatch");
 
-        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision);
+        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision, request.RuntimeAdvertisement, out var advertised);
         if (!pinCheck.IsPermitted) return pinCheck;
 
-        // Strict (RoomId, AgentId) session isolation.
         if (request.Handle.RoomId != request.RoomId)
             return Deny("policy.cross_room_session_denied");
         if (request.Handle.AgentId != request.AgentPin.AgentId)
@@ -423,7 +509,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             return Deny("policy.invalid_capabilities");
 
         var scope = new GrantScope(request.RoomId, request.TurnId, request.AgentPin.AgentId);
-        return NegotiateThreeLayers(configured, request.AgentPin.AdvertisedCapabilities, cell.CeilingCapabilities, scope, required);
+        return NegotiateThreeLayers(configured, advertised, cell.CeilingCapabilities, scope, required);
     }
 
     public PolicyEvaluation AuthorizeExport(ExportAuthorizationRequest request)
@@ -431,7 +517,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (request is null || request.StoredOrigin is null || request.RequestedOrigin is null)
             return Deny("policy.invalid_request");
 
-        var auth = CheckPrincipal(request.Caller, request.StoredOrigin.ProjectId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
+        var auth = CheckPrincipal(request.Caller, request.StoredOrigin.ProjectId, request.StoredOrigin.RoomId, PrincipalRole.Operator, PrincipalRole.HostCoordinator);
         if (!auth.IsPermitted) return auth;
 
         if (options.Profile == PolicyProfile.ReadOnlyPilot)
@@ -442,7 +528,6 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (request.ExpectedRoomVersion < 1 || request.CurrentRoomVersion < 1 || request.ExpectedRoomVersion != request.CurrentRoomVersion)
             return PolicyEvaluation.Deny(PolicyOutcome.StaleRevision, "policy.room_version_stale");
 
-        // Exact persisted origin and SHA-256 must match requested export target.
         if (request.StoredOrigin != request.RequestedOrigin)
             return Deny("policy.artifact_origin_mismatch");
 
@@ -450,7 +535,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         try { exportDigest = request.StoredOrigin.ComputeRequestDigest(request.DestinationId); }
         catch (ContractException) { return Deny("policy.artifact_reference_invalid"); }
 
-        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision);
+        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision, request.RuntimeAdvertisement, out var advertised);
         if (!pinCheck.IsPermitted) return pinCheck;
 
         var cell = CapabilityMatrix.Resolve(options.Profile, request.StoredOrigin.Classification);
@@ -463,19 +548,13 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         var isolationCheck = CheckIsolationAndRisks(cell, request.StoredOrigin.Classification, request.AgentPin, 1, 1, required);
         if (!isolationCheck.IsPermitted) return isolationCheck;
 
-        // Validate destination is an explicit export destination and passes egress policy before approval.
+        // Validate destination is an explicit ExternalExport sink passing classification & isolation rules.
         if (!destinations.TryGetValue(request.DestinationId, out var destinationRule) ||
             destinationRule.Kind != DestinationKind.ExternalExport)
             return Deny("policy.export_destination_invalid");
 
-        var egressCheck = AuthorizeEgress(new EgressAuthorizationRequest(
-            request.Caller,
-            request.StoredOrigin.RoomId,
-            request.StoredOrigin.Classification,
-            request.AgentPin.Isolation,
-            request.DestinationId,
-            FromProviderProcess: false));
-        if (!egressCheck.IsPermitted) return egressCheck;
+        var destCheck = CheckDestinationRule(destinationRule, request.StoredOrigin.Classification, request.AgentPin.Isolation, fromProviderProcess: false);
+        if (!destCheck.IsPermitted) return destCheck;
 
         if (!TryCanonical(request.ConfiguredFeatures, out var configured))
             return Deny("policy.invalid_capabilities");
@@ -483,23 +562,22 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         // Export requires an active, non-revoked grant with ArtifactsExport and exact ArtifactId ResourceScope.
         // Having only ArtifactsRead never authorizes export.
         var targetScope = new GrantScope(request.StoredOrigin.RoomId, request.StoredOrigin.TurnId, request.AgentPin.AgentId);
-        var activeGrants = ActivePolicyGrants(targetScope);
+        // S5: atomic snapshot of active grants and GrantRevision.
+        var snapshot = ActivePolicySnapshot(targetScope);
         string artifactResourceId = request.StoredOrigin.ArtifactId.ToString("D");
 
-        var matchingGrants = activeGrants
+        var matchingGrants = snapshot.Grants
             .Where(g => g.Capabilities.Contains(PolicyCapabilities.ArtifactsExport, StringComparer.Ordinal) &&
                         g.Resources.Any(r => r.Matches(ResourceKind.Artifact, artifactResourceId, ResourceEffect.Export, request.StoredOrigin.ProjectId)))
             .ToImmutableArray();
         if (matchingGrants.IsEmpty)
-            return Deny("policy.export_grant_missing");
+            return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.export_grant_missing", grantRevision: snapshot.GrantRevision);
 
-        var negotiated = NegotiateWithGrants(configured, request.AgentPin.AdvertisedCapabilities, cell.CeilingCapabilities, matchingGrants, required);
+        var negotiated = NegotiateWithGrants(configured, advertised, cell.CeilingCapabilities, matchingGrants, required, snapshot.GrantRevision);
         if (!negotiated.IsPermitted) return negotiated;
 
-        // Recompute approval subject strictly from trusted stored origin, current GrantRevision,
-        // pinned EnrollmentRevision, PolicyVersion and CurrentRoomVersion.
-        long currentGrantRev = grantAuthority.CurrentRevision(request.StoredOrigin.RoomId, request.AgentPin.AgentId);
-        if (currentGrantRev < 1) return Deny("policy.grant_revision_missing");
+        if (snapshot.GrantRevision < 1)
+            return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.grant_revision_missing", grantRevision: snapshot.GrantRevision);
 
         var subject = new ApprovalSubject(
             request.StoredOrigin.RoomId,
@@ -507,54 +585,116 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             request.AgentPin.ComputeIdentityDigest(),
             exportDigest,
             options.ActivePolicyVersion,
-            currentGrantRev,
+            snapshot.GrantRevision,
             request.AgentPin.EnrollmentRevision,
             request.CurrentRoomVersion);
 
-        var approvalCheck = PolicyApprovals.Verify(request.ExportApproval, subject, clock.GetUtcNow(), options.ApproverActorId);
+        var approvalCheck = PolicyApprovals.Verify(request.ExportApproval, subject, clock.GetUtcNow(), options.ApproverActorId, snapshot.GrantRevision);
         if (!approvalCheck.IsPermitted) return approvalCheck;
 
         return negotiated;
     }
 
+    // B1: Egress bound to (ProjectId, RoomId, TurnId, AgentPin), enforces CapabilityMatrix,
+    // denies FromProviderProcess to ExternalExport and local loopback/raw-Ollama unconditionally,
+    // and requires a live network.egress grant naming DestinationId.
     public PolicyEvaluation AuthorizeEgress(EgressAuthorizationRequest request)
     {
-        if (request is null || request.RoomId == Guid.Empty || string.IsNullOrWhiteSpace(request.DestinationId) ||
-            !Enum.IsDefined(request.Classification) || !Enum.IsDefined(request.Isolation))
+        if (request is null || request.RoomId == Guid.Empty || request.ProjectId == Guid.Empty ||
+            request.TurnId == Guid.Empty || !PolicyCode.IsValid(request.DestinationId) ||
+            !Enum.IsDefined(request.Classification))
             return Deny("policy.invalid_egress_request");
 
-        var auth = CheckPrincipal(request.Caller, null, PrincipalRole.Operator, PrincipalRole.HostCoordinator, PrincipalRole.RoomAgent);
+        var auth = CheckPrincipal(request.Caller, request.ProjectId, request.RoomId,
+            PrincipalRole.Operator, PrincipalRole.HostCoordinator, PrincipalRole.RoomAgent);
         if (!auth.IsPermitted) return auth;
+
+        if (!string.Equals(request.PolicyVersion, options.ActivePolicyVersion, StringComparison.Ordinal))
+            return PolicyEvaluation.Deny(PolicyOutcome.StaleRevision, "policy.version_mismatch");
+
+        if (request.ActiveRoomsOnHost < 1 || request.ActiveTurnsOnSeat < 1)
+            return Deny("policy.invalid_concurrency_count");
+
+        var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision, request.RuntimeAdvertisement, out var advertised);
+        if (!pinCheck.IsPermitted) return pinCheck;
+
+        var cell = CapabilityMatrix.Resolve(options.Profile, request.Classification);
+        if (cell is null)
+            return Deny("policy.classification_denied_for_profile");
+
+        ImmutableArray<string> required = [PolicyCapabilities.NetworkEgress];
+        if (!cell.CeilingCapabilities.Contains(PolicyCapabilities.NetworkEgress, StringComparer.Ordinal))
+            return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.capability_exceeds_profile_ceiling", required);
+
+        var isolationCheck = CheckIsolationAndRisks(
+            cell,
+            request.Classification,
+            request.AgentPin,
+            request.ActiveRoomsOnHost,
+            request.ActiveTurnsOnSeat,
+            required);
+        if (!isolationCheck.IsPermitted) return isolationCheck;
 
         if (!destinations.TryGetValue(request.DestinationId, out var rule))
             return Deny("policy.egress_destination_unknown");
 
-        // Provider processes are unconditionally barred from local host loopback APIs and raw Ollama.
-        if (request.FromProviderProcess &&
+        var destCheck = CheckDestinationRule(rule, request.Classification, request.AgentPin.Isolation, request.FromProviderProcess);
+        if (!destCheck.IsPermitted) return destCheck;
+
+        if (!TryCanonical(request.ConfiguredFeatures, out var configured))
+            return Deny("policy.invalid_capabilities");
+
+        var targetScope = new GrantScope(request.RoomId, request.TurnId, request.AgentPin.AgentId);
+        var snapshot = ActivePolicySnapshot(targetScope);
+
+        var matchingGrants = snapshot.Grants
+            .Where(g => g.Capabilities.Contains(PolicyCapabilities.NetworkEgress, StringComparer.Ordinal) &&
+                        g.Resources.Any(r => r.Matches(ResourceKind.Destination, request.DestinationId, ResourceEffect.Export)))
+            .ToImmutableArray();
+        if (matchingGrants.IsEmpty)
+            return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.egress_grant_missing", grantRevision: snapshot.GrantRevision);
+
+        return NegotiateWithGrants(configured, advertised, cell.CeilingCapabilities, matchingGrants, required, snapshot.GrantRevision);
+    }
+
+    static PolicyEvaluation CheckDestinationRule(
+        DestinationRule rule,
+        Classification classification,
+        IsolationTier isolation,
+        bool fromProviderProcess)
+    {
+        // Unconditionally block provider processes from local loopback APIs and raw Ollama,
+        // regardless of rule.Approved (kills M11 independently of rule approval flag).
+        if (fromProviderProcess &&
             rule.Kind is DestinationKind.LocalLoopbackHostApi or DestinationKind.LocalRawOllama)
             return Deny("policy.egress_local_boundary_denied");
+
+        // B1: Provider processes may never reach an ExternalExport sink directly; exports must
+        // flow through host-mediated AuthorizeExport with artifacts.export + exact-digest approval.
+        if (fromProviderProcess && rule.Kind == DestinationKind.ExternalExport)
+            return Deny("policy.egress_provider_export_denied");
 
         if (!rule.Approved)
             return Deny("policy.egress_destination_unapproved");
 
-        if (request.Classification > rule.MaxClassification)
+        if (classification > rule.MaxClassification)
             return Deny("policy.egress_classification_exceeded");
 
-        if (request.Isolation == IsolationTier.Unverified)
+        if (isolation == IsolationTier.Unverified)
             return Deny("policy.isolation_unverified");
 
-        if (rule.RequiresEgressIsolation && request.Isolation < IsolationTier.PerPairEgressFiltered)
+        if (rule.RequiresEgressIsolation && isolation < IsolationTier.PerPairEgressFiltered)
             return Deny("policy.egress_isolation_required");
 
-        if (request.Classification != Classification.NonSensitive &&
+        if (classification != Classification.NonSensitive &&
             rule.Kind is DestinationKind.ExternalProvider or DestinationKind.ExternalExport &&
-            request.Isolation < IsolationTier.PerPairEgressFiltered)
+            isolation < IsolationTier.PerPairEgressFiltered)
             return Deny("policy.sensitive_egress_isolation_required");
 
-        return PolicyEvaluation.Allow("policy.egress_permitted", [PolicyCapabilities.EgressApproved], []);
+        return PolicyEvaluation.Allow("policy.destination_ok", [], []);
     }
 
-    PolicyEvaluation CheckPrincipal(Caller? caller, Guid? projectId, params PrincipalRole[] allowedRoles)
+    PolicyEvaluation CheckPrincipal(Caller? caller, Guid? projectId, Guid roomId, params PrincipalRole[] allowedRoles)
     {
         if (caller is null || caller.ActorId == Guid.Empty || caller.ActorId == Message.SystemSenderId)
             return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_unauthenticated");
@@ -565,14 +705,28 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (!allowedRoles.Contains(binding.Role))
             return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_role_denied");
 
-        if (!binding.CoversProject(projectId))
+        // B1: RoomAgent callers must supply a project and match their bound room & project.
+        if (binding.Role == PrincipalRole.RoomAgent)
+        {
+            if (!projectId.HasValue || !binding.CoversRoom(roomId) || !binding.CoversProject(projectId))
+                return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_room_or_project_denied");
+        }
+        else if (!binding.CoversProject(projectId))
+        {
             return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_project_denied");
+        }
 
         return PolicyEvaluation.Allow("policy.caller_authenticated", [], []);
     }
 
-    static PolicyEvaluation CheckAgentPin(AgentPolicyPin? pin, string? expectedIdentityDigest, long expectedEnrollmentRevision)
+    static PolicyEvaluation CheckAgentPin(
+        AgentPolicyPin? pin,
+        string? expectedIdentityDigest,
+        long expectedEnrollmentRevision,
+        RuntimeCapabilityAdvertisement? runtimeAdvertisement,
+        out ImmutableArray<string> effectiveAdvertised)
     {
+        effectiveAdvertised = [];
         if (pin is null) return Deny("policy.agent_pin_missing");
         try { pin.Validate(); }
         catch (ContractException) { return Deny("policy.agent_pin_invalid"); }
@@ -593,6 +747,21 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (pin.Terms != TermsAttestation.Permitted)
             return Deny("policy.provider_terms_unverified");
 
+        if (runtimeAdvertisement is not null)
+        {
+            try { runtimeAdvertisement.Validate(); }
+            catch (ContractException) { return Deny("policy.advertisement_invalid"); }
+
+            // Runtime advertisement may narrow, never widen, the enrolled capability ceiling.
+            if (!runtimeAdvertisement.Capabilities.All(c => pin.AdvertisedCapabilities.Contains(c, StringComparer.Ordinal)))
+                return Deny("policy.advertisement_exceeds_enrollment_ceiling");
+            effectiveAdvertised = runtimeAdvertisement.Capabilities;
+        }
+        else
+        {
+            effectiveAdvertised = pin.AdvertisedCapabilities;
+        }
+
         return PolicyEvaluation.Allow("policy.agent_pin_valid", [], []);
     }
 
@@ -604,6 +773,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         int activeTurnsOnSeat,
         ImmutableArray<string> requiredCapabilities)
     {
+        if (activeRoomsOnHost < 1 || activeTurnsOnSeat < 1)
+            return Deny("policy.invalid_concurrency_count");
+
         if (pin.Isolation == IsolationTier.Unverified)
             return Deny("policy.isolation_unverified");
 
@@ -623,14 +795,22 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             !pin.HasFilesystemQuota)
             return Deny("policy.filesystem_quota_required");
 
-        // Codex invisible-call blind side (e.g. refused apply_patch reads before sandbox rejection).
-        if (CapabilityMatrix.HasKnownInvisibleToolBlindSide(pin.ExecutionProfile))
+        // S6: Fail-closed allowlist for invisible tool-call blind sides.
+        var blindSide = CapabilityMatrix.ClassifyExecutionProfile(pin.ExecutionProfile);
+        if (blindSide == ClientBlindSideClassification.KnownBlindSideRequiresRiskAcceptance)
         {
             if (!pin.AcceptedRisks.Contains(PolicyCapabilities.CodexApplyPatchReadsRisk, StringComparer.Ordinal))
                 return Deny("policy.accepted_risk_missing");
             if (classification != Classification.NonSensitive ||
                 requiredCapabilities.Contains(PolicyCapabilities.ToolsWrite, StringComparer.Ordinal))
                 return Deny("policy.invisible_tool_blindside_denied");
+        }
+        else if (blindSide == ClientBlindSideClassification.UnattestedUnknown)
+        {
+            bool requestsTools = requiredCapabilities.Contains(PolicyCapabilities.ToolsRead, StringComparer.Ordinal) ||
+                                 requiredCapabilities.Contains(PolicyCapabilities.ToolsWrite, StringComparer.Ordinal);
+            if (classification != Classification.NonSensitive || requestsTools)
+                return Deny("policy.profile_blindside_unattested");
         }
 
         return PolicyEvaluation.Allow("policy.isolation_verified", [], []);
@@ -649,15 +829,25 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (budget.MaxToolCalls > 0 && !hasToolCap)
             return Deny("policy.tool_budget_without_tool_capability");
 
+        // S3: Unresolved unknown usage must never loosen limits or allow write/extended-limit escalation.
+        if (budget.HasUnknownUsage &&
+            (requiredCapabilities.Contains(PolicyCapabilities.ToolsWrite, StringComparer.Ordinal) ||
+             requiredCapabilities.Contains(PolicyCapabilities.LimitsExtended, StringComparer.Ordinal)))
+            return Deny("policy.unknown_usage_blocks_escalation");
+
         if (!budget.HasRoomCapacity || !budget.HasProviderCapacity)
             return Deny("policy.budget_exhausted");
 
         return PolicyEvaluation.Allow("policy.budget_ok", [], []);
     }
 
-    ImmutableArray<PolicyGrant> ActivePolicyGrants(GrantScope target) =>
-        [.. grantAuthority.GetActiveGrants(target, clock.GetUtcNow())
+    ActiveGrantSnapshot ActivePolicySnapshot(GrantScope target)
+    {
+        var raw = grantAuthority.GetActiveSnapshot(target, clock.GetUtcNow());
+        ImmutableArray<PolicyGrant> versionMatched = [.. raw.Grants
             .Where(g => string.Equals(g.PolicyVersion, options.ActivePolicyVersion, StringComparison.Ordinal))];
+        return new ActiveGrantSnapshot(versionMatched, raw.GrantRevision);
+    }
 
     PolicyEvaluation NegotiateThreeLayers(
         ImmutableArray<string> configured,
@@ -666,8 +856,8 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         GrantScope scope,
         ImmutableArray<string> required)
     {
-        var activeGrants = ActivePolicyGrants(scope);
-        return NegotiateWithGrants(configured, advertised, matrixCeiling, activeGrants, required);
+        var snapshot = ActivePolicySnapshot(scope);
+        return NegotiateWithGrants(configured, advertised, matrixCeiling, snapshot.Grants, required, snapshot.GrantRevision);
     }
 
     static PolicyEvaluation NegotiateWithGrants(
@@ -675,7 +865,8 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         ImmutableArray<string> advertised,
         ImmutableArray<string> matrixCeiling,
         ImmutableArray<PolicyGrant> activeGrants,
-        ImmutableArray<string> required)
+        ImmutableArray<string> required,
+        long grantRevision)
     {
         // Three-layer intersection: Configured ∩ Advertised ∩ LiveNonRevokedGrants, clamped to matrix ceiling.
         var grantedUnion = activeGrants.SelectMany(g => g.Capabilities).ToHashSet(StringComparer.Ordinal);
@@ -684,7 +875,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
 
         var missing = PolicyCapabilities.Canonical(required.Where(c => !effective.Contains(c, StringComparer.Ordinal)));
         if (!missing.IsEmpty)
-            return PolicyEvaluation.Deny(PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated", missing);
+            return PolicyEvaluation.Deny(PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated", missing, grantRevision);
 
         var usedGrantIds = activeGrants
             .Where(g => g.Capabilities.Any(c => effective.Contains(c, StringComparer.Ordinal)))
@@ -692,7 +883,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             .Distinct()
             .ToImmutableArray();
 
-        return PolicyEvaluation.Allow("policy.permitted", effective, usedGrantIds);
+        return PolicyEvaluation.Allow("policy.permitted", effective, usedGrantIds, grantRevision);
     }
 
     static bool TryCanonical(ImmutableArray<string> input, out ImmutableArray<string> canonical)

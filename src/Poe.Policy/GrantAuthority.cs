@@ -3,6 +3,10 @@ using Poe.Contracts;
 
 namespace Poe.Policy;
 
+// Atomic snapshot of live non-revoked grants together with the exact GrantRevision observed
+// under a single lock / read transaction (S5).
+public sealed record ActiveGrantSnapshot(ImmutableArray<PolicyGrant> Grants, long GrantRevision);
+
 public interface IGrantAuthority
 {
     PolicyGrant Issue(
@@ -15,13 +19,15 @@ public interface IGrantAuthority
     long RevokeGrant(Guid grantId);
     long RevokeScope(Guid roomId, Guid? agentId = null);
     bool IsRevoked(Guid grantId);
+    long HighWaterRevision();
     long CurrentRevision(Guid roomId, Guid? agentId = null);
+    ActiveGrantSnapshot GetActiveSnapshot(GrantScope target, DateTimeOffset now);
     ImmutableArray<PolicyGrant> GetActiveGrants(GrantScope target, DateTimeOffset now);
 }
 
-// Thread-safe in-process grant and revocation authority for C28 fixtures and host binding.
-// Every issuance or revocation monotonically advances the scope's GrantRevision so any cached
-// ApprovalRecord tied to an earlier GrantRevision immediately fails with StaleRevision.
+// Thread-safe in-process grant and revocation authority for fast unit fixtures.
+// For restart-durable revision high-water marks and persistent revocations (S4),
+// use SqliteGrantAuthority.
 public sealed class InMemoryGrantAuthority : IGrantAuthority
 {
     readonly object gate = new();
@@ -45,16 +51,19 @@ public sealed class InMemoryGrantAuthority : IGrantAuthority
 
         lock (gate)
         {
-            long rev = BumpRevisionLocked(scope.RoomId, scope.AgentId);
+            long nextRev = checked(globalRevision + 1);
+            if (nextRev > Wire.MaxExactInteger) throw new ContractException(ErrorCode.Conflict);
             var grant = new PolicyGrant(
                 Guid.NewGuid(),
                 scope,
                 canonicalCaps,
                 resourceList,
                 policyVersion,
-                rev,
+                nextRev,
                 expiresUtc);
+            // Validate before mutating revisions so invalid inputs never bump state.
             grant.Validate();
+            BumpRevisionLocked(scope.RoomId, scope.AgentId);
             grants.Add(grant.GrantId, grant);
             return grant;
         }
@@ -85,7 +94,7 @@ public sealed class InMemoryGrantAuthority : IGrantAuthority
             }
             if (agentId.HasValue)
             {
-                // Also block any earlier room-wide grant from covering this revoked agent.
+                // Block any earlier room-wide grant from covering this revoked agent.
                 agentRevokedBefore[(roomId, agentId.Value)] = rev;
             }
             return rev;
@@ -97,34 +106,46 @@ public sealed class InMemoryGrantAuthority : IGrantAuthority
         lock (gate) return revoked.Contains(grantId);
     }
 
+    public long HighWaterRevision()
+    {
+        lock (gate) return globalRevision;
+    }
+
     public long CurrentRevision(Guid roomId, Guid? agentId = null)
     {
         if (roomId == Guid.Empty || agentId == Guid.Empty) throw new ContractException(ErrorCode.InvalidInput);
-        lock (gate)
-        {
-            long roomRev = scopeRevisions.TryGetValue((roomId, null), out var r) ? r : 0;
-            long agentRev = agentId.HasValue && scopeRevisions.TryGetValue((roomId, agentId), out var a) ? a : 0;
-            return Math.Max(roomRev, agentRev);
-        }
+        lock (gate) return CurrentRevisionLocked(roomId, agentId);
     }
 
-    public ImmutableArray<PolicyGrant> GetActiveGrants(GrantScope target, DateTimeOffset now)
+    public ActiveGrantSnapshot GetActiveSnapshot(GrantScope target, DateTimeOffset now)
     {
         if (target is null) throw new ContractException(ErrorCode.InvalidInput);
         target.Validate();
         lock (gate)
         {
+            long rev = CurrentRevisionLocked(target.RoomId, target.AgentId);
             long revokedCutoff = target.AgentId.HasValue &&
                 agentRevokedBefore.TryGetValue((target.RoomId, target.AgentId.Value), out var cutoff)
                 ? cutoff : 0;
 
-            return [.. grants.Values
+            ImmutableArray<PolicyGrant> active = [.. grants.Values
                 .Where(g => !revoked.Contains(g.GrantId) &&
                             g.Revision > revokedCutoff &&
                             g.Scope.Covers(target) &&
                             g.IsLive(now))
                 .OrderBy(g => g.GrantId)];
+            return new ActiveGrantSnapshot(active, rev);
         }
+    }
+
+    public ImmutableArray<PolicyGrant> GetActiveGrants(GrantScope target, DateTimeOffset now) =>
+        GetActiveSnapshot(target, now).Grants;
+
+    long CurrentRevisionLocked(Guid roomId, Guid? agentId)
+    {
+        long roomRev = scopeRevisions.TryGetValue((roomId, null), out var r) ? r : 0;
+        long agentRev = agentId.HasValue && scopeRevisions.TryGetValue((roomId, agentId), out var a) ? a : 0;
+        return Math.Max(roomRev, agentRev);
     }
 
     long BumpRevisionLocked(Guid roomId, Guid? agentId)
