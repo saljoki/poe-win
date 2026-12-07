@@ -100,6 +100,7 @@ static class OvernightChecks
         RateLimitedAttempts(state,Check);
         PlanApproval(state,Check);
         ProviderEnrollment(state,Check);
+        CodexAuthorStopInPipeline(state,Check);
         AntigravityMalformedStartup(state,Check);
         Lifecycle(Check);
         var leakState=Directory.CreateDirectory(Path.Combine(state,"credential-case")).FullName;
@@ -114,12 +115,37 @@ static class OvernightChecks
         File.WriteAllText(Path.Combine(state,"PAUSE"),"operator");
         int calls=handler.Calls;
         Check(!Tick() && calls==handler.Calls,"paused scheduler makes zero provider requests");
-        foreach (string role in new[]{"Author","Reviewer"})
+        // #72: an API key, a Codex home or an endpoint set for the host never reaches the author's CLI.
+        string[] inherited=["CODEX_HOME","OPENAI_BASE_URL","CODEX_API_KEY","OPENAI_API_KEY","OPENAI_ORG_ID"];
+        foreach (string name in inherited) Environment.SetEnvironmentVariable(name,name=="CODEX_HOME" ? Path.Combine(Path.GetTempPath(),"poe-codex-home-elsewhere") : "fixture-"+name);
+        try
         {
-            using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            string output=SubscriptionCli.Invoke(role,Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult();
-            Check(output=="fixture result",role+" native CLI adapter with an offline executable");
+            foreach (string role in new[]{"Author","Reviewer"})
+            {
+                using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                string output=SubscriptionCli.Invoke(role,Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult();
+                Check(output=="fixture result",role+" native CLI adapter with an offline executable");
+            }
+            Check(true,"Codex author runs the audited 0.174.0 vector with no CODEX_ or OPENAI_ variable, CODEX_API_KEY included (the stub refuses anything else)");
+            // The installed build is checked before the turn: a different or unreadable version stops before exec starts.
+            string launches=Path.Combine(Path.GetTempPath(),"poe-stub-launches-"+Guid.NewGuid().ToString("N"));
+            Environment.SetEnvironmentVariable("POE_STUB_LAUNCHES",launches);
+            foreach (var (printed,expected) in new[]{("codex-cli 0.173.0","version:0.173.0"),("codex-cli 0.175.0-alpha.1","version:0.175.0-alpha.1"),("not a version","version"),("","version")})
+            {
+                Environment.SetEnvironmentVariable("POE_STUB_CODEX_VERSION",printed=="" ? "<exit 1>" : printed);
+                using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                try { SubscriptionCli.Invoke("Author",Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult(); throw new Exception("Unaudited Codex ran: "+printed); }
+                catch (ProviderStop refused) { Check(refused is {Provider:"codex",Status:"setup"} && refused.Reason==expected && !File.Exists(launches),
+                    $"Codex author stops before exec when the installed build reports '{printed}' ({expected})"); }
+            }
+            Environment.SetEnvironmentVariable("POE_STUB_CODEX_VERSION",null);
+            using (var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+                Check(SubscriptionCli.Invoke("Author",Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult()=="fixture result" && File.Exists(launches),
+                    "Codex author runs exec once the installed build reports 0.174.0");
+            File.Delete(launches);
         }
+        finally { foreach (string name in inherited.Append("POE_STUB_LAUNCHES").Append("POE_STUB_CODEX_VERSION")) Environment.SetEnvironmentVariable(name,null); }
+        CodexAuthorPolicyChecks(Check);
     }
 
     static void MultiTarget(string home,Action<bool,string> Check)
@@ -391,6 +417,26 @@ static class OvernightChecks
         }
     }
 
+    // #72: a Codex author refusal relayed by the coordinator defers Codex and keeps the spec's attempts.
+    static void CodexAuthorStopInPipeline(string root,Action<bool,string> check)
+    {
+        string state=Directory.CreateDirectory(Path.Combine(root,"codex-author-stop","state")).FullName;
+        var jobs=new Jobs();
+        using var handler=new RepoService();
+        using var http=new HttpClient(handler);
+        var pipe=new Pipeline(state,Target,new GitHubRepository(http,Target),jobs);
+        foreach (string reason in new[]{"policy:codex.home_env_file","version:0.173.0"})
+        {
+            jobs.AuthorStop=AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"setup",reason));
+            int authored=jobs.Authors;
+            try { pipe.Tick(); throw new Exception("Codex author refusal was lost"); } catch (ProviderStop stop) when (stop is {Provider:"codex",Status:"setup"}) { }
+            check(jobs.Authors==authored+1 && new QueueStore(state).Read().Single().Value.Attempts==0 && ProviderStop.Blocked(state,"codex")=="setup" &&
+                !pipe.Tick() && jobs.Authors==authored+1 && File.ReadAllText(Path.Combine(state,"setup-codex")).Split('\n')[1]==reason,
+                $"a relayed Codex author {reason.Split(':')[0]} refusal defers Codex, records {reason} and uses no build attempt");
+            File.Delete(Path.Combine(state,"setup-codex"));
+        }
+    }
+
     static void ProviderEnrollment(string root,Action<bool,string> check)
     {
         var home=Directory.CreateDirectory(Path.Combine(root,"provider-enrollment")).FullName;
@@ -632,6 +678,18 @@ static class OvernightChecks
             throw new InvalidDataException("Unexpected provider fixture response");
     }
 
+    // #72, on Windows: with a .env planted in the enrolled Codex author's home, the real broker refuses the turn in the
+    // author account and the coordinator receives a Codex setup stop naming the source. WindowsOvernight.ps1 checks
+    // that the CLI stub recorded no launch.
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static async Task NativeCodexPolicyRefusal()
+    {
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        try { await AgentBroker.Request("Author","Implement the ready spec (offline managed policy fixture).",timeout.Token); }
+        catch (ProviderStop stop) when (stop is {Provider:"codex",Status:"setup",Reason:"policy:codex.home_env_file"}) { return; }
+        throw new InvalidDataException("The Codex author answered despite a .env in its home");
+    }
+
     public static void DeniedCredential()
     {
         string state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"PoeWin","state");
@@ -642,15 +700,88 @@ static class OvernightChecks
         }
     }
 
+    // #72: the author refuses to start Codex while any source it reads despite --ignore-user-config exists.
+    sealed class PolicyProbe(string? present, Poe.Runtime.Windows.Collaboration.ManagedSourceState state) : Poe.Runtime.Windows.Collaboration.IManagedPolicyProbe
+    {
+        internal readonly List<string> Seen=[];
+        public Poe.Runtime.Windows.Collaboration.ManagedSourceState Observe(Poe.Runtime.Windows.Collaboration.ManagedPolicySource source)
+        {
+            Seen.Add(source.Reason);
+            return source.Reason==present ? state : Poe.Runtime.Windows.Collaboration.ManagedSourceState.Absent;
+        }
+    }
+    static void CodexAuthorPolicyChecks(Action<bool,string> check)
+    {
+        var clean=new PolicyProbe(null,default);
+        CodexAuthorPolicy.Check(clean);
+        string[] codex=["codex.system_config_parent","codex.system_config_directory","codex.machine_policy_key_64","codex.machine_policy_key_32","codex.home_env_file"];
+        check(codex.All(clean.Seen.Contains) && clean.Seen.All(r=>r.StartsWith("codex.",StringComparison.Ordinal)),
+            "Codex author inspects the system config folder and its guard, both policy keys and the home .env, and nothing of Claude's");
+        foreach (string reason in codex)
+            foreach (var state in new[]{Poe.Runtime.Windows.Collaboration.ManagedSourceState.Present,Poe.Runtime.Windows.Collaboration.ManagedSourceState.Unreadable})
+            {
+                try { CodexAuthorPolicy.Check(new PolicyProbe(reason,state)); throw new Exception("Codex author started despite "+reason); }
+                catch (ProviderStop stop)
+                {
+                    check(stop is {Provider:"codex",Status:"setup"} && stop.Reason=="policy:"+reason && stop.Message.Contains("cannot switch off"),
+                        $"Codex author defers the provider when {reason} is {state.ToString().ToLowerInvariant()}");
+                }
+            }
+        // The stop has to survive the relay from the agent account to the coordinator as a setup stop, or it costs
+        // an attempt instead of deferring the provider.
+        foreach (string? configured in new string?[]{"codex",null})
+        {
+            var relayed=AgentRole.RelayedStop("Author",configured,new AgentAnswer(false,"setup","policy:codex.home_env_file"));
+            check(relayed is {Provider:"codex",Status:"setup",Reason:"policy:codex.home_env_file"},
+                $"the coordinator turns the Codex author's policy answer into a setup stop (provider {configured ?? "default"})");
+        }
+        check(AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"setup","version:0.173.0")) is {Provider:"codex",Status:"setup",Reason:"version:0.173.0"}
+            && AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"setup","version")) is {Reason:"version"},
+            "the coordinator turns the Codex author's version answer into a setup stop");
+        check(AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"setup","profile:x"))==null
+            && AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"setup",null))==null
+            && AgentRole.RelayedStop("Reviewer","claude",new AgentAnswer(false,"setup","policy:codex.home_env_file"))==null,
+            "only the Codex author's policy reason becomes a Codex setup stop; other Codex setup answers stay failures");
+        check(AgentRole.RelayedStop("Reviewer","antigravity",new AgentAnswer(false,"setup","start")) is {Provider:"antigravity",Status:"setup"}
+            && AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"limit")) is {Status:"limit"}
+            && AgentRole.RelayedStop("Author","codex",new AgentAnswer(true,"text"))==null,
+            "Antigravity setup, usage-limit and success answers relay as before");
+        try { CodexAuthorPolicy.Check(new PolicyProbe("claude.machine_policy_key_64",Poe.Runtime.Windows.Collaboration.ManagedSourceState.Present)); check(true,"a Claude policy source does not stop the Codex author"); }
+        catch (ProviderStop) { check(false,"a Claude policy source does not stop the Codex author"); }
+    }
+
     public static bool CliStub(string[] args)
     {
+        if (args is ["--version"])
+        {
+            string? printed=Environment.GetEnvironmentVariable("POE_STUB_CODEX_VERSION");
+            if (printed=="<exit 1>") Environment.Exit(1);
+            Console.WriteLine(printed ?? "codex-cli 0.174.0");
+            return true;
+        }
         if (args.Length==0 || args[0] is not ("exec" or "-p")) return false;
         string prompt=Console.In.ReadToEnd();
         bool native=prompt!="fixture prompt";
         if (native) DeniedCredential();
         if (args[0]=="exec")
         {
-            if (!args.Contains("read-only") || !args.Contains("shell_tool") || args[^1]!="-") throw new Exception("Bad Codex flags");
+            // #72: the exact vector audited against Codex rust-v0.174.0. This list is kept here independently of the
+            // adapter, so a change to the author's flags needs a deliberate change to the fixture too.
+            string[] audited=["exec","--strict-config","--skip-git-repo-check","--sandbox","read-only","--ephemeral","--ignore-user-config","--ignore-rules",
+                "--disable","apps","--disable","plugins","--disable","multi_agent","--disable","multi_agent_v2","--disable","unified_exec",
+                "--disable","shell_tool","--disable","view_image","--disable","goals","--disable","image_generation","--disable","hooks",
+                "--disable","sleep_tool","--disable","code_mode_host","--disable","skill_mcp_dependency_install",
+                "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","tools.update_plan.enabled=false",
+                "-c","cloud.skills.enabled=false","-c","agents.enabled=false","--output-last-message","OUTPUT","-"];
+            int at=Array.IndexOf(args,"--output-last-message");
+            if (at<0 || at+1>=args.Length || !args.Select((a,i)=>i==at+1?"OUTPUT":a).SequenceEqual(audited)) throw new Exception("Bad Codex flags");
+            foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+                if (entry.Key is string name && (name.StartsWith("CODEX_",StringComparison.OrdinalIgnoreCase) || name.StartsWith("OPENAI_",StringComparison.OrdinalIgnoreCase)))
+                    throw new Exception("Codex inherited "+name);
+            string launches=Environment.GetEnvironmentVariable("POE_STUB_LAUNCHES") ??
+                (native ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"poe-stub-codex-launches.txt") : "");
+            // Best effort in the native drill: a missing record fails WindowsOvernight.ps1's refusal check, never the drill itself.
+            if (launches!="") { try { File.AppendAllText(launches,"exec\n"); } catch (IOException) when (native) { } catch (UnauthorizedAccessException) when (native) { } }
             if (native && !prompt.Contains("Replace old with new.")) throw new Exception("Missing fixture spec");
             File.WriteAllText(args[Array.IndexOf(args,"--output-last-message")+1],native?"[{\"path\":\"src/result.txt\",\"content\":\"new\"}]":"fixture result");
         }

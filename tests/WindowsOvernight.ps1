@@ -140,6 +140,42 @@ finally { [Array]::Clear($bytes,0,$bytes.Length) }
     if (-not [IO.File]::Exists("$state\target-access.json")) { throw 'Overnight did not record target diagnostics.' }
     Write-Output 'PASS native agent identities, authenticated pipes, restricted repository test, two repositories, draft and review replay, and independent verdicts'
 
+    # #72: a .env in the Codex author's home is a source its command line cannot switch off. Through the real broker
+    # the author refuses before starting the CLI, and the coordinator receives a Codex setup stop naming the source.
+    $authorProfile=(Get-CimInstance Win32_UserProfile -Filter "SID='$($users[0].SID.Value)'").LocalPath
+    if (-not $authorProfile) { throw 'The Codex author has no profile after the native run.' }
+    $launchLog=Join-Path $authorProfile 'AppData\Local\poe-stub-codex-launches.txt'
+    $launchesBefore=if (Test-Path -LiteralPath $launchLog) { @(Get-Content -LiteralPath $launchLog).Count } else { 0 }
+    if ($launchesBefore -lt 1) { throw 'The native run recorded no Codex author launch, so the refusal check would prove nothing.' }
+    $codexHome=Join-Path $authorProfile '.codex'
+    $codexHomeExisted=Test-Path -LiteralPath $codexHome
+    [IO.Directory]::CreateDirectory($codexHome)|Out-Null
+    [IO.File]::WriteAllText((Join-Path $codexHome '.env'),'FIXTURE=1')
+    try {
+        $previous=(Get-ScheduledTaskInfo 'PoeWin-OvernightDrill').LastRunTime
+        [IO.File]::WriteAllText("$state\drill.ps1",@'
+$homeDir=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
+& "$homeDir\offline-stubs\PoeWin.Tests.exe" --native-codex-policy
+exit $LASTEXITCODE
+'@)
+        $started=(Get-Date).AddSeconds(-1)
+        Start-ScheduledTask 'PoeWin-OvernightDrill'
+        $watch.Restart()
+        do {
+            Start-Sleep -Seconds 1
+            $task=Get-ScheduledTask -TaskName 'PoeWin-OvernightDrill'
+            $info=Get-ScheduledTaskInfo -InputObject $task
+            if ($watch.Elapsed.TotalMinutes -gt 3) { throw 'Codex policy refusal fixture timed out' }
+        } while ($info.LastRunTime -le $previous -or (Test-PoeDrillTaskPending $task.State $info.LastRunTime $started $info.LastTaskResult))
+        if ($info.LastTaskResult -ne 0) { throw "Codex policy refusal fixture exited $($info.LastTaskResult)" }
+        $launchesAfter=@(Get-Content -LiteralPath $launchLog).Count
+        if ($launchesAfter -ne $launchesBefore) { throw "The Codex CLI started $($launchesAfter-$launchesBefore) time(s) despite the planted .env" }
+    } finally {
+        Remove-Item -LiteralPath (Join-Path $codexHome '.env') -Force -ErrorAction SilentlyContinue
+        if (-not $codexHomeExisted) { Remove-Item -LiteralPath $codexHome -Force -Recurse -ErrorAction SilentlyContinue }
+    }
+    Write-Output "PASS through the real broker a .env in the Codex author's home is a Codex setup stop (policy:codex.home_env_file) with no CLI launch ($launchesBefore launch(es) before and after)"
+
     & "$repo\install\Enable-Overnight.ps1" -OnDemand -TargetFile "$state\drill-target.json","$state\drill-second.json" -Author $credentials[0] -Reviewer $credentials[1] -AuthorExe $exe -ReviewerExe $exe -AuthorProvider antigravity -ReviewerProvider antigravity -AllowSameProvider -GitHubToken (ConvertTo-SecureString 'offline-canary' -AsPlainText -Force)
     foreach ($role in @('Author','Reviewer')) {
         $settings=Get-Content -Raw -LiteralPath "$root\agent-$role\role.json" | ConvertFrom-Json
