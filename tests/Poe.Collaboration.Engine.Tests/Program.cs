@@ -498,4 +498,5 @@ await CredentialChecks.Run(Check);await Settlement();await PolicyGuards();await 
 await HistoryChecks.Run(Check);
 await LateSettlementChecks.RunPinned(Check);
 await LateSettlementChecks.RunUnknown(Check);
+await PeerChecks.Run(Check);
 Console.WriteLine($"{checks} engine assertions passed.");
