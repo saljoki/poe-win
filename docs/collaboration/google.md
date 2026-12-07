@@ -8,13 +8,13 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 186 checks in `tests/Poe.Providers.Google.Tests` (130 before the enrollment follow-up), revised after Codex's reviews of `df881c0` and `2d1c161` |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 197 checks in `tests/Poe.Providers.Google.Tests` (130 before the enrollment follow-up), revised after Codex's reviews of `df881c0` and `2d1c161` |
 | One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
 | Client pinning (`AntigravityClientPin`) | **Mechanism done; no pin yet.** A pin holds `agy --version`, the SHA-256 of `agy.exe` and the SHA-512 from Google's CLI auto-updater manifest. The executable is checked against it before every launch, so a background self-update fails closed until re-verified. `Pinned` stays null until an operator verifies an install and the pin is reviewed |
-| Enrollment record (`AntigravityEnrollmentRecord`) | **Done.** The operator's evidence (owner decision, plan, login method, `useG1Credits`, credit overages, client identity, C28/C27 approvals, pilot) in a strict 4 KiB operator file. `Evaluate(pin, AntigravityApprovals.Current, use, now)` yields `AntigravityEnrollment`. The decision and each approval must equal the host-owned reference for its own role (`AntigravityApprovals`, changed only by a reviewed commit; the C27 runtime approval does not exist yet, so containment stays off). `Pilot` use admits only the first operator-approved pilot, before any pilot evidence; `Routine` use needs a pilot that reported the pinned model, ran between the record and now, and spent no credits |
-| Per-launch seam for C27 (`AntigravityLaunch.Prepare`) | **Done.** Pin, then profile, then a fresh empty turn directory; returns a disposable plan or a refusal code. The plan holds the checked executable open (write and delete sharing denied, enforced on Windows) until disposed, `Confirm()` rechecks the file immediately before process creation, and `ApplyEnvironment` sets the child's profile variables to the home that passed the check |
+| Enrollment record (`AntigravityEnrollmentRecord`) | **Done.** The operator's evidence (owner decision, plan, login method, `useG1Credits`, credit overages, client identity, C28/C27 approvals, pilot) in a strict 4 KiB operator file, dated between the owner's decision and now. The decision and each approval must equal the host-owned reference for its own role (`AntigravityApprovals`, changed only by a reviewed commit; no C27 runtime approval yet, so containment stays off). Two separate results: `EvaluatePilot` gives `AntigravityPilotEligibility` (its own type) for the one operator pilot, only while no pilot evidence exists; `EvaluateRoutine` gives the `AntigravityEnrollment` that `ForWindowsSeat` takes, and needs a pilot that reported the pinned model, ran between the record and now, and spent no credits |
+| Per-launch seam for C27 (`AntigravityLaunch.Prepare`) | **Done.** Pin, then profile, then a fresh empty turn directory; returns a disposable plan or a refusal code. The plan holds the checked executable open (write and delete sharing denied, enforced on Windows) until disposed. `Confirm()` repeats every check (executable, profile, empty turn directory) immediately before process creation and never succeeds after disposal; `ApplyEnvironment` sets the child's profile variables to the checked home and refuses after disposal |
 | Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | C28 approved at `c676935` (#136); C26 in review (#135); C27 host wiring not started — requirements below |
 | Gemini Developer API | Not implemented. A separate route that needs owner approval, a credential and a budget |
 
@@ -151,7 +151,9 @@ Cancellation is observed while the transcript waits for the process to exit and 
   - a dedicated Windows account and profile with official interactive sign-in;
   - the vector and environment above;
   - `AntigravityLaunch.Prepare` immediately before each launch; keep the plan until the child process exists, apply `ApplyEnvironment` to the child, call `Confirm()` just before process creation, then dispose. Nothing is launched on a refusal;
-  - the enrollment from `AntigravityEnrollmentRecord.Load(<protected operator file>).Evaluate(AntigravityClientPin.Pinned, AntigravityApprovals.Current, use, trusted now)`, with `Pilot` use only for the operator's disposable pilot room;
+  - routine seats from `AntigravityEnrollmentRecord.Load(<protected operator file>).EvaluateRoutine(AntigravityClientPin.Pinned, AntigravityApprovals.Current, trusted now)` through `ForWindowsSeat`;
+  - the one operator pilot from `EvaluatePilot(...)` through `ForPilotSeat`, bound to the single approved pilot room. C27 must record that pilot grant durably and consume it once; after the pilot, the operator adds the pilot evidence, which closes pilot eligibility and is what routine use requires;
+  - between `Prepare` and process creation, keep the profile directory and turn directory under the seat account's protected ACLs, so `Confirm()` checks what the child will see;
   - after C27's runtime review is approved, add its review link to `AntigravityApprovals.Current` in a reviewed commit;
   - `AntigravityTranscript.CaptureAsync` on the seat's streams;
   - process-tree cleanup that returns Unknown when unverified, as for the other seats;
@@ -182,7 +184,7 @@ Cancellation is observed while the transcript waits for the process to exit and 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 186 checks:
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 197 checks:
 
 - parity with the overnight adapter on 49 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;

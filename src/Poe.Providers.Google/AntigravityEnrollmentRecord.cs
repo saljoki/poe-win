@@ -60,40 +60,61 @@ public sealed record AntigravityEnrollmentRecord(
         return Parse(buffer.AsSpan(0, total));
     }
 
-    // pin is AntigravityClientPin.Pinned and approvals AntigravityApprovals.Current in production; tests pass their own.
-    // Use.Pilot admits only the first operator-approved pilot, before any pilot evidence exists. Use.Routine requires a
-    // completed pilot that reported the pinned model, ran after this record and no later than now, and spent no credits.
-    public AntigravityEnrollment Evaluate(AntigravityClientPin? pin, AntigravityApprovals approvals, AntigravityUse use, DateTimeOffset now)
+    // Items every use needs. pin is AntigravityClientPin.Pinned and approvals AntigravityApprovals.Current in production.
+    (bool Permission, bool Subscription, bool Settings, string? Client, bool Containment) Common(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
     {
         ArgumentNullException.ThrowIfNull(approvals);
-        bool permission = approvals.OwnerDecision is { } decision && PermissionDecision == decision;
+        // The record must postdate the owner's decision and not lie in the future: a default or invented date proves nothing.
+        bool dated = approvals.DecisionUtc is { } decided && RecordedUtc >= decided && RecordedUtc <= now;
+        bool permission = dated && approvals.OwnerDecision is { } decision && PermissionDecision == decision;
         bool subscription = Plan is "google-ai-pro" or "google-ai-ultra" && LoginMethod == "google-account";
-        bool settings = subscription && !UseG1Credits && CreditOverages == "never";
-        bool pilotOk = use switch {
-            AntigravityUse.Pilot => Pilot is null,
-            AntigravityUse.Routine => Pilot is { } p && p.CreditsBefore >= 0 && p.CreditsAfter == p.CreditsBefore &&
-                AntigravityInvocation.InitModels.Contains(p.ReportedModel) && p.RunUtc.Offset == TimeSpan.Zero &&
-                p.RunUtc >= RecordedUtc && p.RunUtc <= now,
-            _ => false };
+        bool settings = dated && subscription && !UseG1Credits && CreditOverages == "never";
         bool client = pin is not null && pin.WellFormed() && ClientVersion == pin.Version &&
             string.Equals(ClientSha256, pin.Sha256, StringComparison.Ordinal) && string.Equals(ClientManifestSha512, pin.ManifestSha512, StringComparison.Ordinal);
         bool containment = approvals.PolicyReview is { } policy && approvals.RuntimeReview is { } runtime && policy != runtime &&
             PolicyReview == policy && RuntimeReview == runtime;
-        return new(permission, subscription, settings && pilotOk, client ? pin!.Version : null, containment);
+        return (permission, subscription, settings, client ? pin!.Version : null, containment);
     }
+
+    // Routine use: the only result the routine seat factory (ForWindowsSeat) accepts. It needs a completed pilot that
+    // reported the pinned model, ran between this record and now, and spent no credits; until then no-paid-route is off.
+    public AntigravityEnrollment EvaluateRoutine(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
+    {
+        var c = Common(pin, approvals, now);
+        bool pilotClean = Pilot is { } p && p.CreditsBefore >= 0 && p.CreditsAfter == p.CreditsBefore &&
+            AntigravityInvocation.InitModels.Contains(p.ReportedModel) && p.RunUtc.Offset == TimeSpan.Zero && p.RunUtc >= RecordedUtc && p.RunUtc <= now;
+        return new(c.Permission, c.Subscription, c.Settings && pilotClean, c.Client, c.Containment);
+    }
+
+    // Pilot use: eligibility for the first operator-approved pilot only, while no pilot evidence exists. It is a distinct
+    // type that the routine factory cannot take; the pilot seat factory binds it to one approved room, and C27 must record
+    // the pilot grant durably and consume it once (google.md, Integration requirements).
+    public AntigravityPilotEligibility EvaluatePilot(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
+    {
+        var c = Common(pin, approvals, now);
+        return new(new(c.Permission, c.Subscription, c.Settings && Pilot is null, c.Client, c.Containment));
+    }
+}
+
+// Eligibility to run the one-time operator pilot. Constructed only by EvaluatePilot; it is not an AntigravityEnrollment.
+public sealed class AntigravityPilotEligibility
+{
+    internal AntigravityEnrollment Items { get; }
+    internal AntigravityPilotEligibility(AntigravityEnrollment items) => Items = items;
+    public bool Eligible => Items is { PermissionEstablished: true, SubscriptionLoginVerified: true, NoPaidRouteVerified: true, ContainmentVerified: true } &&
+        Items.VerifiedClientVersion is not null;
+    public override string ToString() => $"AntigravityPilotEligibility {{ Eligible = {Eligible} }}";
 }
 
 public sealed record AntigravityPilotEvidence(DateTimeOffset RunUtc, string ReportedModel, long CreditsBefore, long CreditsAfter);
 
-public enum AntigravityUse { Pilot, Routine }
-
 // Host-owned approval references, compiled in and changed only by a reviewed commit: the owner's exact decision and the
 // approved independent review for each containment role. The operator record must repeat each one exactly.
-public sealed record AntigravityApprovals(string? OwnerDecision, string? PolicyReview, string? RuntimeReview)
+public sealed record AntigravityApprovals(string? OwnerDecision, DateTimeOffset? DecisionUtc, string? PolicyReview, string? RuntimeReview)
 {
     public static readonly AntigravityApprovals Current = new(
         // Owner decision, 2026-12-07: permitted for personal use (#115).
-        "https://github.com/saljoki/poe-win/issues/115#issuecomment-7473403159",
+        "https://github.com/saljoki/poe-win/issues/115#issuecomment-7473403159", new DateTimeOffset(2026, 12, 7, 6, 4, 6, TimeSpan.Zero),
         // C28 policy (#108), PR #136 approved at c676935.
         "https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234",
         // C27 seat runtime for Antigravity: no approved review yet, so containment cannot be established.

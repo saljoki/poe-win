@@ -59,6 +59,18 @@ public sealed class AntigravityAdapter : IProviderAdapter
         Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock) =>
         new(AntigravityRoute.NativeSubscription, NativeProfile, registration, enrollment, roomPolicy, launcher, clock);
 
+    // For C27 only: the one-time operator pilot. Takes pilot eligibility (never a routine enrollment) and serves exactly
+    // the one approved pilot room; every other room is refused. C27 records the grant durably and consumes it once.
+    internal static AntigravityAdapter ForPilotSeat(AgentRegistration registration, AntigravityPilotEligibility eligibility, Guid pilotRoom,
+        Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock)
+    {
+        ArgumentNullException.ThrowIfNull(eligibility);
+        ArgumentNullException.ThrowIfNull(roomPolicy);
+        if (pilotRoom == Guid.Empty) throw new ContractException(ErrorCode.InvalidInput);
+        return new(AntigravityRoute.NativeSubscription, NativeProfile, registration, eligibility.Items,
+            room => room == pilotRoom ? roomPolicy(room) : null, launcher, clock);
+    }
+
     AntigravityAdapter(AntigravityRoute route, string profile, AgentRegistration registration, AntigravityEnrollment enrollment,
         Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock)
     {

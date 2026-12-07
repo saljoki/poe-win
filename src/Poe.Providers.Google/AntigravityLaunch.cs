@@ -7,6 +7,7 @@ public sealed class AntigravityLaunchPlan : IDisposable
 {
     readonly FileStream held;
     readonly AntigravityClientPin pin;
+    bool disposed;
     public string Executable { get; }
     public string Home { get; }
     public string WorkingDirectory { get; }
@@ -24,6 +25,7 @@ public sealed class AntigravityLaunchPlan : IDisposable
     // set to the home that passed the profile check, so the child cannot run under a different account profile.
     public void ApplyEnvironment(IDictionary<string, string?> environment)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         AntigravityInvocation.FilterEnvironment(environment);
         environment.Remove("HOMEDRIVE"); environment.Remove("HOMEPATH");
         environment["USERPROFILE"] = Home;
@@ -32,15 +34,17 @@ public sealed class AntigravityLaunchPlan : IDisposable
         environment["LOCALAPPDATA"] = Path.Combine(Home, "AppData", "Local");
     }
 
-    // Immediately before process creation: the file at the path is still the pinned build. Portable detection of a
-    // replacement where the OS does not enforce the held handle's sharing. Returns null, or a refusal code.
+    // Immediately before process creation, everything Prepare checked still holds: the file at the path is the pinned
+    // build (portable detection where the OS does not enforce the held handle's sharing), the profile is still clean and
+    // the turn directory is still empty. A disposed plan never confirms. Returns null, or a refusal code.
     public string? Confirm()
     {
+        if (disposed) return "antigravity.plan-disposed";
         using var again = AntigravityClientPin.Hold(Executable, pin, out var refusal);
-        return refusal;
+        return refusal ?? AntigravityInvocation.CheckProfile(Home, WorkingDirectory);
     }
 
-    public void Dispose() => held.Dispose();
+    public void Dispose() { disposed = true; held.Dispose(); }
 }
 
 // The single call C27's seat runtime makes immediately before each Antigravity launch, so no check can be skipped or
