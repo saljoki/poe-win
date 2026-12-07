@@ -36,10 +36,10 @@ public sealed record AntigravityRoomPolicy(Guid RoomId, bool NonSensitive, bool 
 public sealed class AntigravityAdapter : IProviderAdapter
 {
     public const string FixtureProfile = "fixture.antigravity", NativeProfile = "native.antigravity";
-    // The client version this adapter's vector and stream rules were verified against. None yet: the overnight
-    // adapter observed 1.5.21 but pinned no version, and no Rooms run has verified one. Until an operator records a
-    // verified version that matches, the native route stays off.
-    public static readonly string? VerifiedClientVersion = null;
+    // The client version this adapter's vector and stream rules were verified against: the reviewed pin's version
+    // (AntigravityClientPin). None yet, so the native route stays off until an operator verifies an install and the pin
+    // is reviewed. The executable itself is checked against the pin before every launch (AntigravityLaunch.Prepare).
+    public static string? VerifiedClientVersion => AntigravityClientPin.Pinned?.Version;
 
     readonly AntigravityRoute route;
     readonly AgentRegistration registration;

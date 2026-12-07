@@ -8,12 +8,14 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 130 checks in `tests/Poe.Providers.Google.Tests`, revised after Codex's reviews of `df881c0` and `2d1c161` |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 173 checks in `tests/Poe.Providers.Google.Tests` (130 before the enrollment follow-up), revised after Codex's reviews of `df881c0` and `2d1c161` |
 | One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
-| Client version | **None verified.** The overnight adapter observed 1.5.21 and pins nothing |
-| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | Not started by those packages; requirements below |
+| Client pinning (`AntigravityClientPin`) | **Mechanism done; no pin yet.** A pin holds `agy --version`, the SHA-256 of `agy.exe` and the SHA-512 from Google's CLI auto-updater manifest. The executable is checked against it before every launch, so a background self-update fails closed until re-verified. `Pinned` stays null until an operator verifies an install and the pin is reviewed |
+| Enrollment record (`AntigravityEnrollmentRecord`) | **Done.** The operator's evidence (permission link, plan, login method, `useG1Credits`, credit overages, client identity, C28/C27 review links, pilot credits) in a strict 4 KiB operator file; `Evaluate` yields `AntigravityEnrollment` and leaves every unproven item off |
+| Per-launch seam for C27 (`AntigravityLaunch.Prepare`) | **Done.** Pin, then profile, then a fresh empty turn directory; returns the fixed vector, environment filter and stdin line, or a refusal code |
+| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | C28 approved at `c676935` (#136); C26 in review (#135); C27 host wiring not started — requirements below |
 | Gemini Developer API | Not implemented. A separate route that needs owner approval, a credential and a budget |
 
 ## First-party evidence (checked 2026-12-07)
@@ -148,10 +150,10 @@ Cancellation is observed while the transcript waits for the process to exit and 
   - an Antigravity seat family beside `NativeFamily { Claude, Codex }` in `SeatJob`;
   - a dedicated Windows account and profile with official interactive sign-in;
   - the vector and environment above;
-  - `CheckProfile` immediately before each launch, with a fresh empty turn directory;
+  - `AntigravityLaunch.Prepare` immediately before each launch: it checks the executable against the reviewed pin, then the profile (`CheckProfile`), then a fresh empty turn directory, and returns the vector, environment filter and stdin line. Nothing is launched on a refusal;
+  - the enrollment from `AntigravityEnrollmentRecord.Load(<protected operator file>).Evaluate(AntigravityClientPin.Pinned)`, re-read at start-up;
   - `AntigravityTranscript.CaptureAsync` on the seat's streams;
   - process-tree cleanup that returns Unknown when unverified, as for the other seats;
-  - executable recognition (hash) once a version is verified;
   - drill capture and attestation like the other seats;
   - construction through `ForWindowsSeat` with the enrollment record.
 - **C28 (policy):** the provider terms and entitlement gate covering the open permission question; non-sensitive rooms only; no paid fallback.
@@ -165,12 +167,21 @@ Cancellation is observed while the transcript waits for the process to exit and 
 1. Record the permission decision above (owner, personal use) as `PermissionEstablished`.
 2. Use a personal **Google AI Pro (paid) or Ultra** plan. [Gemini 4 Neon](https://antigravity.google/docs/models/#gemini-4-neon) is not available on Free or Plus, and Workspace has no Antigravity plan. Sign the dedicated account in through the Google account login, **not** "Use a Google Cloud project".
 3. Verify that the profile's `useG1Credits` is false or absent, and set the account's AI Credit Overages to Never.
-4. Record the installed version. Confirm that the vector is accepted (`init` reports `strict` and the pinned model), then pin it in code after review.
-5. Run a disposable non-sensitive room with Claude and Codex as peers. Record the model identity and the (empty) tool list from `init`, the reported usage, the plan's quota, and the AI credit balance (`/credits`) before and after, to show that no credits were spent.
+4. Record `agy --version`, the SHA-256 of the installed `agy.exe`, and the SHA-512 that Google's CLI auto-updater manifest (`windows_amd64.json`) publishes for that version; they must agree. Confirm that the vector is accepted (`init` reports `strict` and the pinned model), then add the pin to `AntigravityClientPin.Pinned` in a reviewed change. The CLI updates itself in the background: after any update the launch check refuses until this step is repeated.
+5. Write the enrollment record (schema below) to the protected operator directory. Only `google-account` logins on `google-ai-pro` or `google-ai-ultra` count; Cloud project, API key and ADC (`AGY_ADC_AUTH`) logins are refused, and those variables never reach the CLI.
+6. Run a disposable non-sensitive room with Claude and Codex as peers. Record the model identity and the (empty) tool list from `init`, the reported usage, the plan's quota, and the AI credit balance (`/credits`) before and after, to show that no credits were spent. Add them to the record's `pilot`; any decrease, or an unreadable balance, turns the route back off.
+
+```json
+{"schemaVersion":1,"recordedUtc":"…Z","permissionDecision":"https://github.com/saljoki/poe-win/issues/115#issuecomment-…",
+ "plan":"google-ai-pro","loginMethod":"google-account","useG1Credits":false,"creditOverages":"never",
+ "clientVersion":"…","clientSha256":"…","clientManifestSha512":"…",
+ "policyReview":"https://github.com/saljoki/poe-win/pull/…#pullrequestreview-…","runtimeReview":"https://github.com/saljoki/poe-win/pull/…#pullrequestreview-…",
+ "pilot":null}
+```
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 130 checks:
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 173 checks:
 
 - parity with the overnight adapter on 49 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;
@@ -178,6 +189,7 @@ Cancellation is observed while the transcript waits for the process to exit and 
 - profile refusals for every paid setting, MCP and hooks files, and a non-empty turn directory;
 - adapter refusals, the native enrollment gates and the Gemini API refusal;
 - single-launch stops, cancellation, the deadline and Unknown;
-- three peers over one shared context.
+- three peers over one shared context;
+- client pinning (self-update, manifest hash, links), the enrollment record (every item, pilot credits, strict parsing) and the per-launch plan's order and refusals.
 
 No account, credential, network or real CLI is used.

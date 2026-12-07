@@ -301,6 +301,7 @@ try
         "Antigravity's second-round prompt carries both peers' answers, its own first answer and its room role");
     Check(context.Count == 7 && context.Skip(1).Select(m => m.SenderId).Distinct().Count() == 3, "three distinct participants contributed to one shared context");
 
+    Enrollment.Run(root, Check);
     Console.WriteLine($"{passes} checks passed");
 }
 finally
