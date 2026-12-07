@@ -105,15 +105,17 @@ public sealed class PeerCoordinator
         {
             if (active is not null) return false;
             var state = await Load(roomId, cancellation);
-            if (state.State != PeerRoomState.Running) return false;
-            // A claim that survived a crash is never replayed: its outcome is Unknown and the room waits for the operator.
+            // A claim that survived a crash is never replayed: its outcome is Unknown. This runs in any room state, so a
+            // claim orphaned in a paused or cancelled room is settled too; only a running room is paused by it.
             if (state.OpenClaim is { } orphan)
             {
-                await log.AppendAsync(roomId, state.Version, [
-                    New(PeerEventKind.Settled) with { ItemId = orphan, ClaimToken = state.OpenToken, Status = TurnStatus.Unknown, Reason = PeerReasons.RecoveredUnknown },
-                    New(PeerEventKind.Paused) with { Reason = PeerReasons.TurnUnknown }], cancellation);
+                var recovery = ImmutableArray.CreateBuilder<PeerEvent>();
+                recovery.Add(New(PeerEventKind.Settled) with { ItemId = orphan, ClaimToken = state.OpenToken, Status = TurnStatus.Unknown, Reason = PeerReasons.RecoveredUnknown });
+                if (state.State == PeerRoomState.Running) recovery.Add(New(PeerEventKind.Paused) with { Reason = PeerReasons.TurnUnknown });
+                await log.AppendAsync(roomId, state.Version, recovery.ToImmutable(), cancellation);
                 return false;
             }
+            if (state.State != PeerRoomState.Running) return false;
             var now = clock.GetUtcNow();
             var budget = state.Room.Budget;
             string? stopReason = now >= budget.DeadlineUtc ? PeerReasons.Deadline : null;
@@ -138,9 +140,9 @@ public sealed class PeerCoordinator
 
         try
         {
-            var outcome = await Invoke(work, cancellation, stop.Token);
+            var (outcome, confirmedStop) = await Invoke(work, cancellation, stop.Token);
             await gate.WaitAsync(CancellationToken.None);
-            try { await Settle(roomId, item, token, outcome); }
+            try { await Settle(roomId, item, token, outcome, confirmedStop); }
             finally { gate.Release(); }
             return true;
         }
@@ -152,15 +154,25 @@ public sealed class PeerCoordinator
         }
     }
 
-    // A delegate runs with its own grants narrowed to what was delegated; nothing else ever widens or crosses agents.
-    ImmutableArray<string> Effective(Guid roomId, WorkItem item)
+    // Any item on a delegated path runs with its own grants narrowed to the inherited ceiling; nothing widens or crosses agents.
+    ImmutableArray<string> Effective(Guid roomId, WorkItem item) => Within(policy.Effective(roomId, item.To), item.Ceiling);
+
+    static ImmutableArray<string> Within(ImmutableArray<string> own, ImmutableArray<string>? ceiling)
     {
-        var own = policy.Effective(roomId, item.To);
-        if (own.IsDefault) own = [];
-        return item.Kind == PeerWorkKind.Delegation ? [.. own.Intersect(item.Capabilities, StringComparer.Ordinal).Order(StringComparer.Ordinal)] : [.. own.Order(StringComparer.Ordinal)];
+        var set = own.IsDefault ? [] : own;
+        return [.. (ceiling is { } bound ? set.Intersect(bound, StringComparer.Ordinal) : set.Distinct(StringComparer.Ordinal)).Order(StringComparer.Ordinal)];
     }
 
-    async Task<PeerOutcome> Invoke(PeerWork work, CancellationToken host, CancellationToken stop)
+    // An adapter diagnostic is evidence, never control: it must be a well-formed code, carry no credential and not use a
+    // coordinator-reserved prefix; otherwise it is recorded as provider.diagnostic.
+    string? Evidence(string? code) =>
+        code is null ? null
+        : PeerCheck.Diagnostic(code) && !code.StartsWith("engine.", StringComparison.Ordinal) && !code.StartsWith("peer.", StringComparison.Ordinal) && !Sensitive(code)
+            ? code : PeerReasons.ProviderDiagnostic;
+
+    // Returns the outcome and whether the coordinator itself confirmed a stop (operator pause/cancel or host stop observed
+    // as cancellation). Only that confirmed stop may requeue work; nothing the adapter reports can.
+    async Task<(PeerOutcome Outcome, bool ConfirmedStop)> Invoke(PeerWork work, CancellationToken host, CancellationToken stop)
     {
         var item = work.Item;
         var remaining = work.DeadlineUtc - clock.GetUtcNow();
@@ -169,46 +181,62 @@ public sealed class PeerCoordinator
         try
         {
             if (!agents.TryGetValue(item.To, out var agent) || !policy.AuthorizeDispatch(work.RoomId, item.To, item, work.EffectiveCapabilities))
-                return Stopped(TurnStatus.Denied, PeerReasons.PolicyDenied);
+                return (Stopped(TurnStatus.Denied, PeerReasons.PolicyDenied), false);
             var outcome = await agent.RunAsync(work, linked.Token);
-            if (outcome is null) return Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome);
-            // Unknown stays Unknown whatever else the agent reported; nothing it carries is trusted.
-            if (outcome.Status == TurnStatus.Unknown) return Stopped(TurnStatus.Unknown, "provider.diagnostic");
-            try { outcome.Validate(); } catch (ContractException) { return Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome); }
+            if (outcome is null) return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false);
+            // Unknown stays Unknown whatever else the agent reported. Only its diagnostic survives, screened (Amendment 3).
+            if (outcome.Status == TurnStatus.Unknown) return (Stopped(TurnStatus.Unknown, Evidence(outcome.Diagnostic)), false);
+            try { outcome.Validate(); } catch (ContractException) { return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false); }
             if (outcome.Status == TurnStatus.Success && (Sensitive(outcome.Answer!) || outcome.Disagreements.Any(Sensitive)))
-                return Stopped(TurnStatus.Failed, PeerReasons.Sensitive);
-            return outcome;
+                return (Stopped(TurnStatus.Failed, PeerReasons.Sensitive), false);
+            return (outcome with { Diagnostic = Evidence(outcome.Diagnostic) }, false);
         }
         // An operator pause/cancel or a host stop interrupts the turn; the adapter confirmed the stop, so the work goes
         // back to the queue (or is cancelled with the room). Running out of time is the agent's outcome.
         catch (OperationCanceledException) when (linked.IsCancellationRequested)
         {
             return stop.IsCancellationRequested || host.IsCancellationRequested
-                ? Stopped(TurnStatus.Cancelled, PeerReasons.Interrupted) : Stopped(TurnStatus.TimedOut, null);
+                ? (Stopped(TurnStatus.Cancelled, null), true) : (Stopped(TurnStatus.TimedOut, null), false);
         }
         catch (ContractException) { throw; }
-        catch (Exception e) when (e is not OutOfMemoryException) { return Stopped(TurnStatus.Failed, PeerReasons.ProviderFailure); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.ProviderFailure), false); }
     }
 
     static PeerOutcome Stopped(TurnStatus status, string? diagnostic) => new(status, null, [], [], diagnostic);
 
-    async Task Settle(Guid roomId, WorkItem item, Guid token, PeerOutcome outcome)
+    async Task Settle(Guid roomId, WorkItem item, Guid token, PeerOutcome outcome, bool confirmedStop)
     {
         var state = await Load(roomId, CancellationToken.None);
         if (state.OpenClaim != item.ItemId || state.OpenToken != token) throw new ContractException(ErrorCode.Unavailable);
         var events = ImmutableArray.CreateBuilder<PeerEvent>();
         PeerEvent Settled(TurnStatus status, string? reason) =>
             New(PeerEventKind.Settled) with { ItemId = item.ItemId, ClaimToken = token, Status = status, Reason = reason };
+        void DropIntents(string reason)
+        {
+            if (outcome.Status == TurnStatus.Success && !outcome.Intents.IsEmpty)
+                events.Add(New(PeerEventKind.Suppressed) with { ItemId = item.ItemId, Reason = reason });
+        }
+        bool late = clock.GetUtcNow() >= state.Room.Budget.DeadlineUtc;
         if (outcome.Status == TurnStatus.Unknown)
         {
-            // Unknown is never rewritten, not even by a cancel or pause that arrived meanwhile.
+            // Unknown is never rewritten, not by a cancel, a pause or the deadline.
             events.Add(Settled(TurnStatus.Unknown, outcome.Diagnostic));
             if (state.State == PeerRoomState.Running) events.Add(New(PeerEventKind.Paused) with { Reason = PeerReasons.TurnUnknown });
         }
-        else if (state.State == PeerRoomState.Cancelled) events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Operator));
-        // Paused, or stopped by the host: the item returns to the queue untouched and none of its intents survive.
-        else if (state.State == PeerRoomState.Paused || outcome.Diagnostic == PeerReasons.Interrupted)
-            events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Interrupted));
+        else if (state.State == PeerRoomState.Cancelled) { events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Operator)); DropIntents(PeerReasons.Operator); }
+        // Only a stop the coordinator itself confirmed returns the item to the queue: it committed nothing.
+        else if (confirmedStop) events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Interrupted));
+        // The authoritative deadline passed during the turn: the late answer and its intents are discarded.
+        else if (late) { events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement)); DropIntents(PeerReasons.LateSettlement); }
+        // A pause or cancel was recorded during this claim but the agent finished anyway. Its result is kept (it is not
+        // run again) but nothing it asked for is queued: those intents were issued under authority already withdrawn.
+        else if (state.OpenClaimInterrupted)
+        {
+            events.Add(Settled(outcome.Status, PeerReasons.InterruptedLate) with {
+                Answer = outcome.Status == TurnStatus.Success ? outcome.Answer : null,
+                Disagreements = outcome.Status == TurnStatus.Success ? outcome.Disagreements : [] });
+            DropIntents(PeerReasons.InterruptedLate);
+        }
         else
         {
             events.Add(Settled(outcome.Status, outcome.Diagnostic) with {
@@ -244,9 +272,11 @@ public sealed class PeerCoordinator
                 : [.. intent.Capabilities.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
             foreach (var recipient in intent.To)
             {
-                var chain = kind == PeerWorkKind.Delegation ? parent.Chain.Add(actor) : [];
+                // Every child, of any kind, carries the causal chain and the inherited ceiling; a delegation narrows it further.
+                var chain = parent.Chain.Add(actor);
+                ImmutableArray<string>? ceiling = kind == PeerWorkKind.Delegation ? Within(capabilities, parent.Ceiling) : parent.Ceiling;
                 var would = new WorkItem(Derive(parent.ItemId, "child", ordinal++), kind, actor, recipient, parent.ItemId, parent.Depth + 1,
-                    isPrivate ? PeerVisibility.Recipients : PeerVisibility.Room, isPrivate ? [actor, recipient] : [], intent.Content, capabilities, chain);
+                    isPrivate ? PeerVisibility.Recipients : PeerVisibility.Room, isPrivate ? [actor, recipient] : [], intent.Content, capabilities, chain, ceiling);
                 string key = PeerState.Key(would);
                 string? reason =
                     would.Depth > budget.MaxDepth ? PeerReasons.Depth :
@@ -256,7 +286,7 @@ public sealed class PeerCoordinator
                 if (reason is null && kind == PeerWorkKind.Delegation)
                     reason = delegations >= budget.MaxDelegations ? PeerReasons.DelegationLimit :
                         parent.Chain.Contains(recipient) || recipient == actor ? PeerReasons.DelegationCycle :
-                        !capabilities.All(Delegable(state, parent, actor).Contains) ? PeerReasons.DelegationEscalation :
+                        !capabilities.All(Within(policy.Effective(room.RoomId, actor), parent.Ceiling).Contains) ? PeerReasons.DelegationEscalation :
                         !policy.AuthorizeDelegation(room.RoomId, actor, recipient, capabilities) ? PeerReasons.DelegationDenied : null;
                 if (reason is not null) { Refuse(reason, would); continue; }
                 events.Add(New(PeerEventKind.Enqueued) with { Item = would });
@@ -264,13 +294,5 @@ public sealed class PeerCoordinator
                 if (kind == PeerWorkKind.Delegation) delegations++;
             }
         }
-    }
-
-    // What the actor may pass on: its own live grants, narrowed further if it is itself working under a delegation.
-    ImmutableHashSet<string> Delegable(PeerState state, WorkItem parent, Guid actor)
-    {
-        var own = policy.Effective(state.Room.RoomId, actor);
-        var set = (own.IsDefault ? [] : own).ToImmutableHashSet(StringComparer.Ordinal);
-        return parent.Kind == PeerWorkKind.Delegation ? set.Intersect(parent.Capabilities) : set;
     }
 }

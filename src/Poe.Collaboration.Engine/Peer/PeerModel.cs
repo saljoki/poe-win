@@ -29,14 +29,19 @@ public sealed record PeerRoom(Guid RoomId, ImmutableArray<Guid> Seats, string Br
             Seats.All(s => s != Guid.Empty) && Seats.Distinct().Count() == Seats.Length);
         PeerCheck.Text(Brief, PeerCheck.MaxContent);
         PeerCheck.Required(Budget).Validate();
+        // Every seat's first assessment must fit the work budget.
+        PeerCheck.Require(Seats.Length <= Budget.MaxWorkItems);
     }
 }
 
 // One unit of dispatchable work. From is Guid.Empty for work the engine itself schedules (first assessments).
 // Audience is empty for Room visibility; otherwise it names exactly who may read the request and its answer.
-// Chain lists the agents a delegation has already passed through, so a cycle is refused before it is queued.
+// Chain lists every agent on the causal path to this item, whatever the kinds in between, so a delegation cycle is
+// refused even through an intervening question or review. Ceiling is the capability bound inherited from any delegation
+// on that path (null when none): every descendant, of any kind, runs and delegates within it.
 public sealed record WorkItem(Guid ItemId, PeerWorkKind Kind, Guid From, Guid To, Guid? ParentId, int Depth, PeerVisibility Visibility,
-    ImmutableArray<Guid> Audience, string Content, ImmutableArray<string> Capabilities, ImmutableArray<Guid> Chain);
+    ImmutableArray<Guid> Audience, string Content, ImmutableArray<string> Capabilities, ImmutableArray<Guid> Chain,
+    ImmutableArray<string>? Ceiling = null);
 
 // What an agent may ask for. It names no sender: the sender is always the agent whose claimed work produced it.
 public sealed record PeerIntent(IntentKind Kind, ImmutableArray<Guid> To, string Content, bool Private = false, ImmutableArray<string> Capabilities = default);
@@ -93,4 +98,6 @@ internal static class PeerCheck
     internal static T Required<T>(T? value) where T : class => value ?? throw new ContractException(ErrorCode.InvalidInput);
     internal static void Text(string? value, int max) => Require(!string.IsNullOrWhiteSpace(value) && value.Length <= max);
     internal static void Capability(string? code) => Require(code is { Length: > 2 and <= 64 } && CapabilityShape.IsMatch(code));
+    static readonly Regex DiagnosticShape = new(@"\A[a-z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)+\z", RegexOptions.CultureInvariant);
+    internal static bool Diagnostic(string? code) => code is { Length: > 2 and <= 64 } && DiagnosticShape.IsMatch(code);
 }

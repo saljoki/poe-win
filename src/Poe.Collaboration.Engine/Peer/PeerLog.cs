@@ -25,7 +25,8 @@ public static class PeerReasons
         InvalidOutcome = "engine.invalidOutcome", Sensitive = "reply.sensitive", ProviderFailure = "provider.failure", Interrupted = "engine.interrupted",
         RecipientInvalid = "recipient.invalid", Depth = "depth.exceeded", FanOut = "fanout.exceeded", BudgetExhausted = "budget.exhausted",
         DelegationLimit = "delegation.limit", DelegationCycle = "delegation.cycle", DelegationEscalation = "delegation.escalation",
-        DelegationDenied = "delegation.denied", Duplicate = "duplicate", ContentSensitive = "content.sensitive";
+        DelegationDenied = "delegation.denied", Duplicate = "duplicate", ContentSensitive = "content.sensitive",
+        InterruptedLate = "peer.interruptedLate", LateSettlement = "peer.lateSettlement", ProviderDiagnostic = "provider.diagnostic";
 }
 
 public enum PeerItemState { Queued, Claimed, Settled, Cancelled }
@@ -42,6 +43,9 @@ public sealed class PeerState
     public long Version { get; private set; }
     public Guid? OpenClaim { get; private set; }
     public Guid? OpenToken { get; private set; }
+    // Set when a pause or cancel was recorded while the current claim was open. Durable: it is folded from the log, so
+    // the claim stays interrupted across a resume and across a restart.
+    public bool OpenClaimInterrupted { get; private set; }
     public int Dispatched { get; private set; }
     readonly Dictionary<Guid, PeerItemView> items = [];
     readonly List<Guid> order = [];
@@ -94,23 +98,24 @@ public sealed class PeerState
                 var claimed = Get(e.ItemId);
                 if (OpenClaim.HasValue || claimed.State != PeerItemState.Queued) throw new ContractException(ErrorCode.Unavailable);
                 items[claimed.Item.ItemId] = claimed with { State = PeerItemState.Claimed, Claims = claimed.Claims + 1 };
-                OpenClaim = claimed.Item.ItemId; OpenToken = e.ClaimToken; Dispatched++;
+                OpenClaim = claimed.Item.ItemId; OpenToken = e.ClaimToken; OpenClaimInterrupted = false; Dispatched++;
                 break;
             case PeerEventKind.Settled:
                 var settled = Get(e.ItemId);
                 if (OpenClaim != settled.Item.ItemId || OpenToken != e.ClaimToken) throw new ContractException(ErrorCode.Unavailable);
-                OpenClaim = null; OpenToken = null;
-                // An interrupted (paused) claim goes back to the queue; it never produced an answer.
+                OpenClaim = null; OpenToken = null; OpenClaimInterrupted = false;
+                // A confirmed-stopped claim goes back to the queue; it never produced an answer.
                 items[settled.Item.ItemId] = e.Reason == PeerReasons.Interrupted
                     ? settled with { State = PeerItemState.Queued }
                     : settled with { State = PeerItemState.Settled, Status = e.Status, Answer = e.Answer, Disagreements = e.Disagreements.IsDefault ? [] : e.Disagreements };
                 break;
-            case PeerEventKind.Paused: State = PeerRoomState.Paused; StateReason = e.Reason; break;
+            case PeerEventKind.Paused: State = PeerRoomState.Paused; StateReason = e.Reason; OpenClaimInterrupted |= OpenClaim.HasValue; break;
             case PeerEventKind.Resumed: State = PeerRoomState.Running; StateReason = null; break;
             case PeerEventKind.Cancelled:
             case PeerEventKind.Stopped:
                 State = e.Kind == PeerEventKind.Cancelled ? PeerRoomState.Cancelled : PeerRoomState.Completed;
                 StateReason = e.Reason;
+                OpenClaimInterrupted |= OpenClaim.HasValue;
                 foreach (var id in order)
                     if (items[id].State == PeerItemState.Queued) items[id] = items[id] with { State = PeerItemState.Cancelled };
                 break;
@@ -125,8 +130,10 @@ public sealed class PeerState
     public static bool Visible(WorkItem item, Guid viewer) =>
         item.Visibility == PeerVisibility.Room || item.Audience.Contains(viewer);
 
-    // Notes the viewer may read: settled successful work in visibility order, newest last, bounded.
-    public ImmutableArray<PeerNote> Notes(Guid viewer, int max = 64) =>
+    // Notes the viewer may read: settled successful work in visibility order, newest last, bounded. Only a seat is a viewer.
+    public ImmutableArray<PeerNote> Notes(Guid viewer, int max = 64) => Room.Seats.Contains(viewer) ? NotesFor(viewer, max) : throw new ContractException(ErrorCode.Denied);
+
+    ImmutableArray<PeerNote> NotesFor(Guid viewer, int max) =>
         [.. order.Select(id => items[id]).Where(v => v is { State: PeerItemState.Settled, Status: TurnStatus.Success } && Visible(v.Item, viewer))
             .TakeLast(max)
             .Select(v => new PeerNote(v.Item.ItemId, v.Item.Kind, v.Item.From, v.Item.To, v.Item.Visibility, v.Item.Content, v.Answer!, v.Disagreements))];

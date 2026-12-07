@@ -107,6 +107,124 @@ internal static class PeerChecks
         await Interruptions(check);
         await Guards(check);
         await Determinism(check);
+        await ReviewFindings(check);
+    }
+
+    // Codex's review of aeaacb8 on #137: each case reproduced and pinned.
+    static async Task ReviewFindings(Action<bool, string> check)
+    {
+        // 1a. An adapter diagnostic cannot act as coordinator control.
+        var d = new Harness();
+        int dCalls = 0;
+        d.Script(A, w => { dCalls++; return Answer("A", default, Ask("q", B)) with { Diagnostic = PeerReasons.Interrupted }; });
+        await d.Coordinator.OpenAsync(d.Room, default);
+        var ds = await d.Run();
+        var dItem = ds.Items.Single(i => i.Item.To == A && i.Item.Kind == PeerWorkKind.Assessment);
+        check(dCalls == 1 && dItem.State == PeerItemState.Settled && dItem.Status == TurnStatus.Success && dItem.Answer == "A" &&
+              ds.Items.Count(i => i.Item.Kind == PeerWorkKind.Question) == 1, "peer: an adapter's 'interrupted' diagnostic neither requeues nor discards completed work");
+        check((await d.Events()).Single(e => e.Kind == PeerEventKind.Settled && e.ItemId == dItem.Item.ItemId).Reason == PeerReasons.ProviderDiagnostic,
+            "peer: a coordinator-reserved diagnostic from an adapter is recorded as provider.diagnostic");
+
+        // 1b. A credential in a diagnostic never reaches the log; 1c. approved Unknown evidence survives.
+        var e = new Harness();
+        e.Script(A, w => new(TurnStatus.Failed, null, [], [], "provider." + Secret));
+        e.Agents[B].Reply = (w, _) => Task.FromResult(new PeerOutcome(TurnStatus.Failed, null, [], [], "not a code " + Secret));
+        e.Agents[C].Reply = (w, _) => Task.FromResult(new PeerOutcome(TurnStatus.Unknown, null, [], [], "runtime.cleanup_unverified"));
+        await e.Coordinator.OpenAsync(e.Room, default);
+        await e.Run();
+        var events = await e.Events();
+        var failed = events.Where(x => x.Kind == PeerEventKind.Settled && x.Status == TurnStatus.Failed).ToList();
+        check(failed.Count == 2 && failed.All(x => x.Reason == PeerReasons.ProviderDiagnostic) && !events.Any(x => (x.Reason ?? "").Contains(Secret)),
+            "peer: a credential-bearing or malformed diagnostic is replaced, never stored");
+        check(events.Where(x => x.Kind == PeerEventKind.Settled).Select(x => x.Reason).Contains("runtime.cleanup_unverified"),
+            "peer: an explicit Unknown keeps its screened diagnostic (Amendment 3)");
+
+        // 2. A question or review inside delegated work keeps the chain and the ceiling.
+        foreach (var viaReview in new[] { false, true })
+        {
+            var m = new Harness();
+            m.Script(A, w => w.Item.Kind == PeerWorkKind.Assessment ? Answer("A", default, Delegate(B, "read for me", "tools.read")) : Answer("a"));
+            m.Script(B, w => w.Item.Kind == PeerWorkKind.Delegation
+                ? Answer("B", default, viaReview ? Review("opinion?", true, C) : new PeerIntent(IntentKind.Ask, [C], "opinion?", true)) : Answer("b"));
+            m.Script(C, w => w.Item.Kind is PeerWorkKind.Question or PeerWorkKind.ReviewRequest ? Answer("C", default, Delegate(A, "write it", "tools.write")) : Answer("c"));
+            m.Policy.Grants[C] = ["tools.read", "tools.write"];
+            await m.Coordinator.OpenAsync(m.Room, default);
+            var ms = await m.Run();
+            var probe = m.Policy.Dispatches.Single(x => x.Agent == C && x.Item.Kind != PeerWorkKind.Assessment);
+            check(probe.Effective.SequenceEqual(["tools.read"]) && probe.Item.Chain.SequenceEqual([A, B]),
+                "peer: work requested inside a delegation (" + (viaReview ? "review" : "question") + ") inherits its chain and ceiling");
+            check(ms.Items.Count(i => i.Item.Kind == PeerWorkKind.Delegation) == 1 && ms.SuppressionReasons.Any(r => r is PeerReasons.DelegationEscalation or PeerReasons.DelegationCycle) &&
+                  !m.Policy.Dispatches.Any(x => x.Effective.Contains("tools.write") && x.Item.Kind == PeerWorkKind.Delegation),
+                "peer: a descendant cannot delegate write back up a read-only path (" + (viaReview ? "review" : "question") + ")");
+        }
+
+        // 3a. Pause then resume before a non-cooperative agent returns: its late success keeps its answer, queues nothing, never reruns.
+        var p = new Harness();
+        var inside = new TaskCompletionSource(); var go = new TaskCompletionSource();
+        int pCalls = 0;
+        p.Agents[A].Reply = async (w, _) => { if (pCalls++ == 0) { inside.TrySetResult(); await go.Task; } return Answer("A late", default, Ask("stale", B)); };
+        await p.Coordinator.OpenAsync(p.Room, default);
+        var step = p.Coordinator.StepAsync(p.Room.RoomId, default);
+        await inside.Task;
+        await p.Coordinator.PauseAsync(p.Room.RoomId, default);
+        await p.Coordinator.ResumeAsync(p.Room.RoomId, default);
+        go.SetResult(); await step;
+        var ps = await p.Run();
+        var pItem = ps.Items.Single(i => i.Item.To == A && i.Item.Kind == PeerWorkKind.Assessment);
+        check(pCalls == 1 && pItem.Claims == 1 && pItem.Answer == "A late" && !ps.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) &&
+              ps.SuppressionReasons.Contains(PeerReasons.InterruptedLate), "peer: a claim interrupted by pause/resume is not rerun and its stale intents are dropped");
+
+        // 3b. Still paused when the agent reports success: kept once, not rerun on resume.
+        var q = new Harness();
+        var qIn = new TaskCompletionSource(); var qGo = new TaskCompletionSource();
+        int qCalls = 0;
+        q.Agents[A].Reply = async (w, _) => { qCalls++; qIn.TrySetResult(); await qGo.Task; return Answer("A done", default, Ask("stale", B)); };
+        await q.Coordinator.OpenAsync(q.Room, default);
+        var qStep = q.Coordinator.StepAsync(q.Room.RoomId, default);
+        await qIn.Task;
+        await q.Coordinator.PauseAsync(q.Room.RoomId, default);
+        qGo.SetResult(); await qStep;
+        await q.Coordinator.ResumeAsync(q.Room.RoomId, default);
+        var qs = await q.Run();
+        check(qCalls == 1 && qs.Items.Single(i => i.Item.To == A && i.Item.Kind == PeerWorkKind.Assessment).Status == TurnStatus.Success &&
+              !qs.Items.Any(i => i.Item.Kind == PeerWorkKind.Question), "peer: a success reported while paused is kept once and never run again");
+
+        // 4. A crash after a terminal cancel (or while paused) still recovers the orphan exactly once, with no adapter call.
+        foreach (var terminal in new[] { PeerEventKind.Cancelled, PeerEventKind.Paused })
+        {
+            var r = new Harness();
+            await r.Coordinator.OpenAsync(r.Room, default);
+            var first = (await r.Events()).First(x => x.Kind == PeerEventKind.Enqueued).Item!;
+            r.Log.Raw(r.Room.RoomId, new(0, PeerEventKind.Claimed, r.Clock.GetUtcNow(), ItemId: first.ItemId, ClaimToken: Guid.NewGuid()));
+            r.Log.Raw(r.Room.RoomId, new(0, terminal, r.Clock.GetUtcNow(), Reason: PeerReasons.Operator));
+            r.Coordinator = r.NewCoordinator();
+            await r.Coordinator.StepAsync(r.Room.RoomId, default);
+            var rs = await r.Coordinator.ReadAsync(r.Room.RoomId, default);
+            check(rs.OpenClaim is null && rs[first.ItemId].Status == TurnStatus.Unknown && r.Calls.Count == 0 &&
+                  rs.State == (terminal == PeerEventKind.Cancelled ? PeerRoomState.Cancelled : PeerRoomState.Paused) && rs.StateReason == PeerReasons.Operator,
+                "peer: an orphan claim in a " + terminal.ToString().ToLowerInvariant() + " room is recovered as Unknown without changing the room state");
+            int before = (await r.Events()).Length;
+            await r.Coordinator.StepAsync(r.Room.RoomId, default);
+            check((await r.Events()).Length == before, "peer: orphan recovery happens once");
+        }
+
+        // 5. The deadline is enforced at settlement too.
+        var t = new Harness();
+        t.Agents[A].Reply = (w, _) => { t.Clock.Advance(TimeSpan.FromHours(2)); return Task.FromResult(Answer("too late", default, Ask("late q", B))); };
+        await t.Coordinator.OpenAsync(t.Room, default);
+        await t.Coordinator.StepAsync(t.Room.RoomId, default);
+        var ts = await t.Coordinator.ReadAsync(t.Room.RoomId, default);
+        var tItem = ts.Items.Single(i => i.Item.To == A);
+        check(tItem.Status == TurnStatus.TimedOut && tItem.Answer is null && !ts.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) &&
+              ts.Notes(B).IsEmpty, "peer: an answer settled after the deadline is discarded with its intents");
+        await t.Run();
+        check((await t.Coordinator.ReadAsync(t.Room.RoomId, default)).StateReason == PeerReasons.Deadline, "peer: the room then stops on its deadline");
+
+        // Boundaries: initial assessments must fit the budget; only seats are viewers.
+        await Reject(check, ErrorCode.InvalidInput, () => new Harness(new(2, 3, 4, 4, DateTimeOffset.UnixEpoch.AddHours(1))).Coordinator
+            .OpenAsync(new Harness(new(2, 3, 4, 4, DateTimeOffset.UnixEpoch.AddHours(1))).Room, default), "peer: a budget smaller than the seat count is refused at open");
+        await Reject(check, ErrorCode.Denied, () => Task.Run(() => ts.Notes(Stranger)), "peer: a non-seat cannot read a room's notes");
+        await Reject(check, ErrorCode.Denied, () => Task.Run(() => ts.Unresolved(Stranger)), "peer: a non-seat cannot read a room's dissent");
     }
 
     // Three agents assess independently, then ask, request a private review and delegate; dissent survives.
