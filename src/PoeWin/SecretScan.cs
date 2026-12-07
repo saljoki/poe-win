@@ -4,7 +4,7 @@ namespace PoeWin;
 
 public sealed class CredentialRefused(string message) : IOException(message);
 
-// Credential patterns from Linux Poe spec §8 (libexec/poe-gh-priv SECRET_RE). They catch
+// Credential patterns from Linux Poe spec §8 and the Rooms provider contract. They catch
 // accidental leaks only; deliberate exfiltration (encoded or split tokens) is out of reach.
 // Each token needs a left boundary so kebab-case text is not a match; an escape such as \n,
 // a URL escape (%3D) or \x3d before the token counts as a boundary.
@@ -16,6 +16,7 @@ public static class SecretScan
         B + @"gh[pousr]_[A-Za-z0-9]{20,}" +
         "|" + B + @"github_pat_[A-Za-z0-9_]{20,}" +
         "|" + BSk + @"sk-[A-Za-z0-9_-]{20,}" +
+        "|" + B + @"(?:xai-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35})" +
         @"|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----" +
         @"|\\?""(?:access_token|refresh_token|id_token)\\?""\s*:\s*\\?""[^""\\]{20,}",
         RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(2));

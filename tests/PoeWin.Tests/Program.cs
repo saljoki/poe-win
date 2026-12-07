@@ -199,6 +199,23 @@ try
         !SecretScan.Matches("xgh" + "p_" + new string('a', 30)) && !SecretScan.Matches("ghp_short"), "kebab-case and short tokens are not credentials");
     var parent = new Snapshot(new string('0', 40), new string('1', 40),
         new() { ["src/old.txt"] = new("100644", ProjectFiles.Utf8.GetBytes("keep " + ghp + "\nline")) });
+    foreach (var (label, key) in new[] {
+        ("xAI", "xai-" + new string('q', 18) + "_-"),
+        ("Google", "AIza" + new string('z', 33) + "-_")
+    })
+    {
+        Check(SecretScan.Matches(key) && SecretScan.Matches("key%3D" + key),
+            label + " key detected at the start of text and after an escaped delimiter");
+        Check(!SecretScan.Matches(key[..^1]) && !SecretScan.Matches("example" + key),
+            label + " short key and alphanumeric lookalike stay clean");
+        RefusesCredential(() => SecretScan.Check(parent, [new("src/new.txt", "key=" + key)]),
+            label + " key in added content refused", key);
+        RefusesCredential(() => SecretScan.Check(parent, [new("src/" + key + ".txt", "text")]),
+            label + " key in an edit path refused", key);
+        Check(SecretScan.Withhold("before \"" + key + "\" after", "block") ==
+            "Review text withheld because it contained credential-like text. Verdict: block.",
+            label + " key embedded in a review withholds the whole review");
+    }
     SecretScan.Check(parent, [new("src/old.txt", "keep " + ghp + "\nline\nnew line")]);
     RefusesCredential(() => SecretScan.Check(parent, [new("src/new.txt", "secret " + skAnt)]), "new credential-like content refused");
     RefusesCredential(() => SecretScan.Check(parent, [new("src/" + ghp + ".txt", "x")]), "credential-like path name refused");
@@ -345,10 +362,15 @@ static void Check(bool condition, string message)
     Console.WriteLine("PASS " + message);
 }
 
-static void RefusesCredential(Action action, string message)
+static void RefusesCredential(Action action, string message, string? secret = null)
 {
     try { action(); }
-    catch (CredentialRefused e) when (!e.Message.Contains("gh" + "p_") && !e.Message.Contains("sk-" + "ant")) { Console.WriteLine("PASS " + message); return; }
+    catch (CredentialRefused e)
+    {
+        Check(!e.Message.Contains("gh" + "p_") && !e.Message.Contains("sk-" + "ant") &&
+            (secret == null || !e.Message.Contains(secret)), message);
+        return;
+    }
     throw new Exception(message);
 }
 
