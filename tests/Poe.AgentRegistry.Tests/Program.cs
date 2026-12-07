@@ -239,13 +239,18 @@ static async Task Durable(Fixture f)
     var profile = sensitive with { ModelId = "x", ExecutionProfile = Fixture.Secret };
     await Reject(ErrorCode.Denied, () => f.Registry.EnrollAsync(f.Caller, f.Add(new(profile, new TestAdapter(profile))), default));
     f.CloseOriginal();
-    using var db = f.Open();
-    await Reject(ErrorCode.Unauthorized, () => Task.FromResult(new AgentInventory(db, Guid.NewGuid(), f.Resolve, Fixture.ContainsCredential)));
-    var reopened = new AgentInventory(db, f.Caller.ActorId, f.Resolve, Fixture.ContainsCredential);
-    Assert(reopened.List(f.Caller, null, 100).Contains(a) && reopened.ReadAudit(f.Caller, 0, 100).Count == 4);
-    var view = await reopened.InspectAsync(f.Caller, a.AgentId, default);
-    Assert(view.Registration.Enabled && view.Registration.ModelId == binding.Approved.ModelId);
+    using (var db = f.Open())
+    {
+        await Reject(ErrorCode.Unauthorized, () => Task.FromResult(new AgentInventory(db, Guid.NewGuid(), f.Resolve, Fixture.ContainsCredential)));
+        var reopened = new AgentInventory(db, f.Caller.ActorId, f.Resolve, Fixture.ContainsCredential);
+        Assert(reopened.List(f.Caller, null, 100).Contains(a) && reopened.ReadAudit(f.Caller, 0, 100).Count == 4);
+        var view = await reopened.InspectAsync(f.Caller, a.AgentId, default);
+        Assert(view.Registration.Enabled && view.Registration.ModelId == binding.Approved.ModelId);
+    }
+
+    // All non-pooled SQLite handles must be closed before Windows can open the database for a raw byte scan.
     var bytes = Encoding.Latin1.GetString(File.ReadAllBytes(f.Path));
+    Assert(bytes.Contains(a.AgentId.ToString("N"), StringComparison.Ordinal));
     Assert(!bytes.Contains(Fixture.Secret, StringComparison.Ordinal) && !bytes.Contains(binding.Approved.ModelId, StringComparison.Ordinal) &&
         !bytes.Contains(binding.Approved.ExecutionProfile, StringComparison.Ordinal));
 }
