@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DefineConstants Condition="'$(Predecessor)' == 'true'">$(DefineConstants);PREDECESSOR</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Poe.Collaboration.Engine/Poe.Collaboration.Engine.csproj" />
+    <ProjectReference Include="../../src/Poe.Collaboration.Store/Poe.Collaboration.Store.csproj" />
+    <ProjectReference Include="../../src/Poe.Providers/Poe.Providers.csproj" />
+  </ItemGroup>
+</Project>
