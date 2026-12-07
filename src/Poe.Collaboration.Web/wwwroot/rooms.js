@@ -1,4 +1,5 @@
 import { ApiError, Feed, inventory, request, reasonLabel, roomPath, validId } from './api.mjs';
+import { initWorkspace } from './workspace.mjs';
 
 const el = id => document.getElementById(id);
 const text = (name, value, css) => {
@@ -18,6 +19,7 @@ let rooms = [], agents = [], selected = null, pending = false, listStamp = '', b
 let autoSelect = true;
 let roomPages=1, agentPages=1;
 const attempts=new Map();
+const workspace = initWorkspace();
 const closed = state => ['completed','cancelled','failed'].includes(state);
 const agent = id => agents.find(a => a.agentId === id);
 function fresh(id) {
@@ -25,6 +27,7 @@ function fresh(id) {
 }
 function select(id) {
   if (!validId(id) || id === selected?.id) return;
+  workspace?.selectSurface('collaborate', false);
   selected = fresh(id); el('message').value = ''; el('recipient').value=''; notice('');
   el('room-content').hidden = true; el('room-title').textContent = 'Loading room…'; el('actions').replaceChildren();
   el('room-mode').textContent = ''; el('room-state').hidden = true; el('empty').hidden = true;

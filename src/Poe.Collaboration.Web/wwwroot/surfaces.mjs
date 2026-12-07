@@ -1,0 +1,321 @@
+// Pure, XSS-safe DOM rendering helpers for the five C24 unified workspace surfaces:
+// Collaborate, Engineering, Live, Memory (independent C29 mount slot), and Connect.
+// Uses createElement + textContent exclusively; never uses HTML interpreters or inline handlers.
+
+export const SURFACES = [
+  { id: 'collaborate', label: 'Collaborate', defaultEnabled: true, defaultReason: 'Local loopback Rooms surface active.' },
+  { id: 'engineering', label: 'Engineering', defaultEnabled: false, defaultReason: 'Engineering workflow surface is disabled until C23/C27 integration is enabled.' },
+  { id: 'live', label: 'Live', defaultEnabled: false, defaultReason: 'Interactive provider sessions are disabled until C25 and operator enrollment are enabled.' },
+  { id: 'memory', label: 'Memory', defaultEnabled: false, defaultReason: 'Personal and project memory UI (C29) is not mounted on this host.' },
+  { id: 'connect', label: 'Connect', defaultEnabled: false, defaultReason: 'Remote access and external connectors are disabled by default; local loopback only.' }
+];
+
+export const VALID_SURFACE_IDS = new Set(SURFACES.map(s => s.id));
+
+export function makeNode(tag, value = '', className = '') {
+  const node = document.createElement(tag);
+  if (value !== '') node.textContent = String(value);
+  if (className) node.className = className;
+  return node;
+}
+
+export function formatTokenCount(value, state) {
+  if (state === 'unknown' || !Number.isSafeInteger(value)) return 'Unknown';
+  if (state === 'partial') return `${value} reported · partial`;
+  return String(value);
+}
+
+export function formatUsageSummary(usage) {
+  if (!usage || typeof usage !== 'object') {
+    return {
+      stateLabel: 'Unknown',
+      inputLabel: 'Unknown',
+      outputLabel: 'Unknown',
+      roomsLabel: 'Unknown',
+      note: 'Usage telemetry is unavailable; unknown usage is never treated as zero.'
+    };
+  }
+  const state = usage.state === 'measured' || usage.state === 'partial' ? usage.state : 'unknown';
+  const stateLabel = state === 'measured' ? 'Measured' : state === 'partial' ? 'Partial (incomplete)' : 'Unknown';
+  const roomsLabel = Number.isSafeInteger(usage.activeRooms) && Number.isSafeInteger(usage.maxRooms)
+    ? `${usage.activeRooms} / ${usage.maxRooms}`
+    : 'Unknown';
+  return {
+    stateLabel,
+    inputLabel: formatTokenCount(usage.inputTokens, state),
+    outputLabel: formatTokenCount(usage.outputTokens, state),
+    roomsLabel,
+    note: typeof usage.note === 'string' && usage.note ? usage.note : ''
+  };
+}
+
+export function defaultOverview() {
+  return {
+    schemaVersion: 1,
+    surfaces: SURFACES.map(s => ({ id: s.id, label: s.label, enabled: s.defaultEnabled, reason: s.defaultReason, consoleLink: null })),
+    capabilities: [],
+    enabledModes: ['roundtable'],
+    agents: [],
+    rooms: [],
+    usage: {
+      state: 'unknown',
+      inputTokens: null,
+      outputTokens: null,
+      activeRooms: 0,
+      maxRooms: 1,
+      note: 'Workspace overview API not mounted; room-level telemetry stays on Collaborate.'
+    },
+    engineering: {
+      enabled: false,
+      disabledReason: SURFACES[1].defaultReason,
+      artifacts: [],
+      decisions: []
+    },
+    live: {
+      enabled: false,
+      disabledReason: SURFACES[2].defaultReason,
+      activeSessions: 0,
+      usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: 0, maxRooms: 0, note: 'Live sessions disabled.' }
+    },
+    memory: {
+      enabled: false,
+      disabledReason: SURFACES[3].defaultReason,
+      mountId: 'surface-memory-mount',
+      componentMounted: false,
+      ownerTrack: 'C29'
+    },
+    connect: {
+      enabled: false,
+      disabledReason: SURFACES[4].defaultReason,
+      loopbackOnly: true,
+      publicListenerAllowed: false,
+      remoteAccessEnabled: false,
+      boundOrigin: 'local loopback',
+      requiredGates: [
+        'Explicit operator opt-in and Windows-specific authorization design',
+        'Mutual authentication and non-public listener verification',
+        'C28 capability policy verification for external connectors'
+      ],
+      configuredConnectors: []
+    }
+  };
+}
+
+export function renderSurfaceTabs(container, overview, activeId, onSelect) {
+  const descriptors = new Map((overview?.surfaces ?? []).map(s => [s.id, s]));
+  const buttons = SURFACES.map(meta => {
+    const info = descriptors.get(meta.id);
+    const enabled = info ? Boolean(info.enabled) : meta.defaultEnabled;
+    const btn = makeNode('button', '', 'surface-tab');
+    btn.type = 'button';
+    btn.id = `tab-${meta.id}`;
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-controls', `panel-${meta.id}`);
+    const selected = activeId === meta.id;
+    btn.setAttribute('aria-selected', String(selected));
+    btn.tabIndex = selected ? 0 : -1;
+    btn.dataset.surface = meta.id;
+    btn.dataset.enabled = String(enabled);
+    btn.append(makeNode('span', meta.label));
+    if (!enabled) btn.append(makeNode('span', 'Disabled', 'tab-badge'));
+    btn.addEventListener('click', () => onSelect(meta.id));
+    btn.addEventListener('keydown', event => {
+      const idx = SURFACES.findIndex(s => s.id === meta.id);
+      let next = -1;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (idx + 1) % SURFACES.length;
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (idx - 1 + SURFACES.length) % SURFACES.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = SURFACES.length - 1;
+      if (next >= 0) {
+        event.preventDefault();
+        const nextId = SURFACES[next].id;
+        onSelect(nextId);
+        container.querySelector(`#tab-${nextId}`)?.focus();
+      }
+    });
+    return btn;
+  });
+  container.replaceChildren(...buttons);
+}
+
+function renderDisabledBanner(title, reason, extraLines = []) {
+  const box = makeNode('section', '', 'surface-card surface-disabled');
+  box.setAttribute('aria-label', `${title} disabled status`);
+  const head = makeNode('div', '', 'card-head');
+  head.append(makeNode('h2', title), makeNode('span', 'Feature disabled', 'pill pill-muted'));
+  box.append(head, makeNode('p', reason, 'placeholder'));
+  if (extraLines.length) {
+    const list = makeNode('ul', '', 'plain-list');
+    for (const line of extraLines) list.append(makeNode('li', line));
+    box.append(list);
+  }
+  return box;
+}
+
+export function renderCollaborateSummary(container, overview) {
+  if (!container) return;
+  const usage = formatUsageSummary(overview?.usage);
+  const modes = Array.isArray(overview?.enabledModes) && overview.enabledModes.length ? overview.enabledModes : ['roundtable'];
+  const agents = Array.isArray(overview?.agents) ? overview.agents : [];
+
+  const card = makeNode('section', '', 'surface-card');
+  card.setAttribute('aria-label', 'Workspace status');
+  const head = makeNode('div', '', 'card-head');
+  head.append(makeNode('h2', 'Workspace summary'), makeNode('span', usage.stateLabel, 'pill'));
+  card.append(head);
+
+  const dl = makeNode('dl', '', 'compact-dl');
+  const rows = [
+    ['Enabled modes', modes.join(', ')],
+    ['Registered agents', String(agents.length)],
+    ['Usage state', usage.stateLabel],
+    ['Input tokens', usage.inputLabel],
+    ['Output tokens', usage.outputLabel],
+    ['Active rooms', usage.roomsLabel]
+  ];
+  for (const [k, v] of rows) dl.append(makeNode('dt', k), makeNode('dd', v));
+  card.append(dl);
+  if (usage.note) card.append(makeNode('p', usage.note, 'placeholder'));
+  container.replaceChildren(card);
+}
+
+export function renderEngineeringPanel(container, overview, onDecision) {
+  const eng = overview?.engineering;
+  if (!eng?.enabled) {
+    container.replaceChildren(renderDisabledBanner(
+      'Engineering workflow',
+      eng?.disabledReason || SURFACES[1].defaultReason,
+      ['No automated build, review, or merge actions are available while this surface is disabled.']
+    ));
+    return;
+  }
+
+  const grid = makeNode('div', '', 'surface-grid');
+
+  const artCard = makeNode('section', '', 'surface-card');
+  artCard.append(makeNode('h2', 'Artifacts'));
+  const artList = makeNode('ul', '', 'plain-list');
+  const artifacts = Array.isArray(eng.artifacts) ? eng.artifacts : [];
+  if (!artifacts.length) {
+    artList.append(makeNode('li', 'No scoped artifacts recorded yet.'));
+  } else {
+    for (const a of artifacts) {
+      const li = makeNode('li', '');
+      li.append(makeNode('strong', a.title), makeNode('small', `${a.scope} · digest ${a.contentDigest} · ${a.exportApproved ? 'Export approved' : 'Local only'}`));
+      artList.append(li);
+    }
+  }
+  artCard.append(artList);
+
+  const decCard = makeNode('section', '', 'surface-card');
+  decCard.append(makeNode('h2', 'Pending decisions'));
+  const decList = makeNode('ul', '', 'plain-list');
+  const decisions = Array.isArray(eng.decisions) ? eng.decisions : [];
+  if (!decisions.length) {
+    decList.append(makeNode('li', 'No pending engineering decisions.'));
+  } else {
+    for (const d of decisions) {
+      const li = makeNode('li', '', 'decision-row');
+      const info = makeNode('div', '');
+      info.append(makeNode('strong', d.title), makeNode('small', `Digest ${d.digest} · ${d.status}`));
+      li.append(info);
+      if (d.actionAllowed && typeof onDecision === 'function') {
+        const actions = makeNode('div', '', 'actions');
+        const approve = makeNode('button', 'Approve', 'primary');
+        approve.type = 'button';
+        approve.addEventListener('click', () => onDecision(d.decisionId, 'approve'));
+        const reject = makeNode('button', 'Reject');
+        reject.type = 'button';
+        reject.addEventListener('click', () => onDecision(d.decisionId, 'reject'));
+        actions.append(approve, reject);
+        li.append(actions);
+      }
+      decList.append(li);
+    }
+  }
+  decCard.append(decList);
+
+  grid.append(artCard, decCard);
+  container.replaceChildren(grid);
+}
+
+export function renderLivePanel(container, overview) {
+  const live = overview?.live;
+  const usage = formatUsageSummary(live?.usage);
+  if (!live?.enabled) {
+    container.replaceChildren(renderDisabledBanner(
+      'Live interactive sessions',
+      live?.disabledReason || SURFACES[2].defaultReason,
+      [
+        `Session usage telemetry: ${usage.stateLabel} (input: ${usage.inputLabel}, output: ${usage.outputLabel})`,
+        'Live provider sessions remain disabled until explicit enrollment and C25 integration.'
+      ]
+    ));
+    return;
+  }
+
+  const card = makeNode('section', '', 'surface-card');
+  const head = makeNode('div', '', 'card-head');
+  head.append(makeNode('h2', 'Live interactive sessions'), makeNode('span', `${live.activeSessions} active`, 'pill'));
+  card.append(head);
+  const dl = makeNode('dl', '', 'compact-dl');
+  dl.append(
+    makeNode('dt', 'Usage state'), makeNode('dd', usage.stateLabel),
+    makeNode('dt', 'Input tokens'), makeNode('dd', usage.inputLabel),
+    makeNode('dt', 'Output tokens'), makeNode('dd', usage.outputLabel)
+  );
+  card.append(dl);
+  if (usage.note) card.append(makeNode('p', usage.note, 'placeholder'));
+  container.replaceChildren(card);
+}
+
+export function renderMemoryPanel(container, overview, mountHandler) {
+  const mem = overview?.memory;
+  const slot = makeNode('div', '', 'memory-mount-slot');
+  slot.id = mem?.mountId || 'surface-memory-mount';
+  slot.dataset.ownerTrack = mem?.ownerTrack || 'C29';
+
+  if (mem?.enabled && typeof mountHandler === 'function') {
+    container.replaceChildren(slot);
+    mountHandler(slot, mem);
+    return;
+  }
+
+  const banner = renderDisabledBanner(
+    'Personal & project memory',
+    mem?.disabledReason || SURFACES[3].defaultReason,
+    ['Reserved independent mount slot for C29 (Features/Memory/**). No memory writes are available while unmounted.']
+  );
+  container.replaceChildren(banner, slot);
+}
+
+export function renderConnectPanel(container, overview) {
+  const conn = overview?.connect;
+  const gates = Array.isArray(conn?.requiredGates) ? conn.requiredGates : defaultOverview().connect.requiredGates;
+  const connectors = Array.isArray(conn?.configuredConnectors) ? conn.configuredConnectors : [];
+
+  const card = makeNode('section', '', 'surface-card');
+  const head = makeNode('div', '', 'card-head');
+  head.append(
+    makeNode('h2', 'Remote access & connectors'),
+    makeNode('span', conn?.enabled ? 'Opt-in active' : 'Loopback only · Disabled', conn?.enabled ? 'pill' : 'pill pill-muted')
+  );
+  card.append(head);
+  card.append(makeNode('p', conn?.disabledReason || SURFACES[4].defaultReason, 'placeholder'));
+
+  const dl = makeNode('dl', '', 'compact-dl');
+  dl.append(
+    makeNode('dt', 'Listener boundary'), makeNode('dd', conn?.loopbackOnly !== false ? 'Local loopback only (no public listener)' : 'Custom'),
+    makeNode('dt', 'Remote access'), makeNode('dd', conn?.remoteAccessEnabled ? 'Opt-in enabled' : 'Disabled'),
+    makeNode('dt', 'Public listener'), makeNode('dd', conn?.publicListenerAllowed ? 'Allowed' : 'Refused'),
+    makeNode('dt', 'Configured connectors'), makeNode('dd', connectors.length ? connectors.join(', ') : 'None')
+  );
+  card.append(dl);
+
+  card.append(makeNode('h3', 'Required gates before opt-in activation'));
+  const gateList = makeNode('ul', '', 'plain-list');
+  for (const gate of gates) gateList.append(makeNode('li', gate));
+  card.append(gateList);
+
+  container.replaceChildren(card);
+}
