@@ -143,7 +143,7 @@ public sealed class PeerCoordinator
             var (outcome, confirmedStop) = await Invoke(work, cancellation, stop.Token);
             await gate.WaitAsync(CancellationToken.None);
             // Whether the host stopped this turn is decided here, at the settlement boundary, whatever the adapter returned.
-            try { await Settle(roomId, item, token, outcome, confirmedStop, cancellation.IsCancellationRequested); }
+            try { await Settle(roomId, item, token, outcome, confirmedStop, cancellation); }
             finally { gate.Release(); }
             return true;
         }
@@ -176,19 +176,26 @@ public sealed class PeerCoordinator
     async Task<(PeerOutcome Outcome, bool ConfirmedStop)> Invoke(PeerWork work, CancellationToken host, CancellationToken stop)
     {
         var item = work.Item;
-        // A timer cannot wait longer than ~24.8 days, but any UTC deadline is accepted: the wait is capped and the deadline
-        // is checked again at settlement, so a far deadline neither throws after the claim nor ends the turn early.
-        var remaining = work.DeadlineUtc - clock.GetUtcNow();
-        using var timeout = new CancellationTokenSource(remaining <= TimeSpan.Zero ? TimeSpan.Zero : remaining < MaxTimerWait ? remaining : MaxTimerWait, clock);
+        // Any UTC deadline is accepted. One timer cannot wait longer than ~24.8 days, so the deadline is re-armed in steps
+        // and the turn is cancelled only when the true deadline has passed by this clock.
+        using var timeout = new CancellationTokenSource();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(host, stop, timeout.Token);
+        using var disarm = new CancellationTokenSource();
+        var armed = Arm(work.DeadlineUtc, timeout, disarm.Token);
         try
         {
             if (!agents.TryGetValue(item.To, out var agent) || !policy.AuthorizeDispatch(work.RoomId, item.To, item, work.EffectiveCapabilities))
                 return (Stopped(TurnStatus.Denied, PeerReasons.PolicyDenied), false);
             var outcome = await agent.RunAsync(work, linked.Token);
             if (outcome is null) return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false);
-            // Unknown stays Unknown whatever else the agent reported. Only its diagnostic survives, screened (Amendment 3).
-            if (outcome.Status == TurnStatus.Unknown) return (Stopped(TurnStatus.Unknown, Evidence(outcome.Diagnostic)), false);
+            // Unknown stays Unknown whatever else the agent reported (Amendment 3, §10 point 1). Its diagnostic survives,
+            // screened, only when the result is well formed: an Unknown carrying an answer, dissent or intents keeps nothing
+            // the provider supplied and is recorded as provider.diagnostic.
+            if (outcome.Status == TurnStatus.Unknown)
+            {
+                bool wellFormed = outcome.Answer is null && outcome.Disagreements.IsDefaultOrEmpty && outcome.Intents.IsDefaultOrEmpty;
+                return (Stopped(TurnStatus.Unknown, wellFormed ? Evidence(outcome.Diagnostic) : PeerReasons.ProviderDiagnostic), false);
+            }
             try { outcome.Validate(); } catch (ContractException) { return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false); }
             if (outcome.Status == TurnStatus.Success && (Sensitive(outcome.Answer!) || outcome.Disagreements.Any(Sensitive)))
                 return (Stopped(TurnStatus.Failed, PeerReasons.Sensitive), false);
@@ -203,15 +210,30 @@ public sealed class PeerCoordinator
         }
         catch (ContractException) { throw; }
         catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.ProviderFailure), false); }
+        finally { await disarm.CancelAsync(); await armed; }
+    }
+
+    async Task Arm(DateTimeOffset deadline, CancellationTokenSource timeout, CancellationToken disarm)
+    {
+        try
+        {
+            for (var remaining = deadline - clock.GetUtcNow(); remaining > TimeSpan.Zero; remaining = deadline - clock.GetUtcNow())
+                await Task.Delay(remaining < MaxTimerWait ? remaining : MaxTimerWait, clock, disarm);
+            await timeout.CancelAsync();
+        }
+        catch (OperationCanceledException) when (disarm.IsCancellationRequested) { }
     }
 
     static PeerOutcome Stopped(TurnStatus status, string? diagnostic) => new(status, null, [], [], diagnostic);
 
     static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1);
 
-    async Task Settle(Guid roomId, WorkItem item, Guid token, PeerOutcome outcome, bool confirmedStop, bool hostStopped)
+    async Task Settle(Guid roomId, WorkItem item, Guid token, PeerOutcome outcome, bool confirmedStop, CancellationToken host)
     {
         var state = await Load(roomId, CancellationToken.None);
+        // Decided after the state read, at the commit decision: a host stop that arrives while settlement is reading the log
+        // still prevents a known result from being published.
+        bool hostStopped = host.IsCancellationRequested;
         if (state.OpenClaim != item.ItemId || state.OpenToken != token) throw new ContractException(ErrorCode.Unavailable);
         var events = ImmutableArray.CreateBuilder<PeerEvent>();
         PeerEvent Settled(TurnStatus status, string? reason) =>

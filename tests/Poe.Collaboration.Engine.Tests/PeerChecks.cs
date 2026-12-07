@@ -9,8 +9,13 @@ internal sealed class MemoryPeerLog : IPeerLog
 {
     readonly Dictionary<Guid, List<PeerEvent>> rooms = [];
     internal int Appends;
-    public Task<ImmutableArray<PeerEvent>> ReadAsync(Guid roomId, CancellationToken cancellation) =>
-        Task.FromResult(rooms.TryGetValue(roomId, out var list) ? list.ToImmutableArray() : []);
+    // Runs once, inside the next read, before the read returns (to interleave a host stop with a settlement read).
+    internal Func<Task>? DuringNextRead;
+    public async Task<ImmutableArray<PeerEvent>> ReadAsync(Guid roomId, CancellationToken cancellation)
+    {
+        if (Interlocked.Exchange(ref DuringNextRead, null) is { } hook) await hook();
+        return rooms.TryGetValue(roomId, out var list) ? list.ToImmutableArray() : [];
+    }
     public Task<long> AppendAsync(Guid roomId, long expectedVersion, ImmutableArray<PeerEvent> events, CancellationToken cancellation)
     {
         var list = rooms.TryGetValue(roomId, out var existing) ? existing : rooms[roomId] = [];
@@ -20,6 +25,43 @@ internal sealed class MemoryPeerLog : IPeerLog
         return Task.FromResult((long)list.Count);
     }
     internal void Raw(Guid roomId, PeerEvent e) { var list = rooms[roomId]; list.Add(e with { Sequence = list.Count + 1 }); }
+}
+
+// A clock whose timers fire only when the test advances it, so a 50-day deadline can be driven deterministically.
+internal sealed class SteppedClock : TimeProvider
+{
+    DateTimeOffset now = DateTimeOffset.UnixEpoch;
+    readonly List<SteppedTimer> timers = [];
+    public override DateTimeOffset GetUtcNow() { lock (timers) return now; }
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        var timer = new SteppedTimer(this, callback, state);
+        timer.Change(dueTime, period);
+        return timer;
+    }
+    internal void Advance(TimeSpan by)
+    {
+        List<SteppedTimer> due;
+        lock (timers) { now += by; due = [.. timers.Where(t => t.Due is { } d && d <= now)]; foreach (var t in due) t.Due = null; }
+        foreach (var t in due) t.Fire();
+    }
+    internal sealed class SteppedTimer(SteppedClock clock, TimerCallback callback, object? state) : ITimer
+    {
+        internal DateTimeOffset? Due;
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            lock (clock.timers)
+            {
+                clock.timers.Remove(this);
+                Due = dueTime == Timeout.InfiniteTimeSpan ? null : clock.now + dueTime;
+                if (Due is not null) clock.timers.Add(this);
+            }
+            return true;
+        }
+        internal void Fire() => callback(state);
+        public void Dispose() { lock (clock.timers) clock.timers.Remove(this); }
+        public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+    }
 }
 
 internal sealed class GrantPolicy : IPeerPolicy
@@ -59,12 +101,14 @@ internal static class PeerChecks
         internal readonly MemoryPeerLog Log = new();
         internal readonly GrantPolicy Policy = new();
         internal readonly ManualClock Clock = new();
+        TimeProvider? custom;
         internal readonly Dictionary<Guid, ScriptedAgent> Agents = [];
         internal readonly List<(Guid Agent, PeerWorkKind Kind)> Calls = [];
         internal PeerCoordinator Coordinator;
         internal readonly PeerRoom Room;
-        internal Harness(PeerBudget? budget = null, string brief = "Choose a storage engine.")
+        internal Harness(PeerBudget? budget = null, string brief = "Choose a storage engine.", TimeProvider? clock = null)
         {
+            custom = clock;
             foreach (var id in new[] { A, B, C })
                 Agents[id] = new ScriptedAgent(id, (w, _) => Task.FromResult(Answer("ack from " + id)));
             Policy.Grants[A] = ["tools.read", "tools.write"];
@@ -74,7 +118,7 @@ internal static class PeerChecks
                 budget ?? new(24, 3, 4, 4, DateTimeOffset.UnixEpoch.AddHours(1)));
             Coordinator = NewCoordinator();
         }
-        internal PeerCoordinator NewCoordinator() => new(Log, Policy, Agents.Values.Select(a => (IPeerAgent)new Recording(a, Calls)), v => v.Contains(Secret), Clock);
+        internal PeerCoordinator NewCoordinator() => new(Log, Policy, Agents.Values.Select(a => (IPeerAgent)new Recording(a, Calls)), v => v.Contains(Secret), custom ?? Clock);
         internal void Script(Guid id, Func<PeerWork, PeerOutcome> reply) => Agents[id].Reply = (w, _) => Task.FromResult(reply(w));
         internal async Task<PeerState> Run(int cap = 200)
         {
@@ -212,6 +256,64 @@ internal static class PeerChecks
             "peer: a late success after a host stop is not published and creates no work");
         await hs.Run();
         check(hsCalls == 1, "peer: the late host-stopped claim is not run again");
+
+        // Review of 86a17a9 (1): a host stop that lands during the settlement's own log read still withholds a known result.
+        var sr = new Harness();
+        using var srHost = new CancellationTokenSource();
+        sr.Agents[A].Reply = (w, _) =>
+        {
+            sr.Log.DuringNextRead = () => srHost.CancelAsync();
+            return Task.FromResult(Answer("A in the settlement window", ["A dissents"], Ask("follow-up", B)));
+        };
+        await sr.Coordinator.OpenAsync(sr.Room, default);
+        await sr.Coordinator.StepAsync(sr.Room.RoomId, srHost.Token);
+        var srs = await sr.Coordinator.ReadAsync(sr.Room.RoomId, default);
+        var srItem = srs.Items.Single(i => i.Item.To == A);
+        check(srItem.Status == TurnStatus.Cancelled && srItem.Answer is null && srItem.Disagreements.IsEmpty && srItem.Claims == 1 &&
+              !srs.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) && !srs.Notes(B).Any(n => n.Answer.Contains("settlement window")),
+            "peer: a host stop during the settlement read cancels the known result once, with no answer, dissent or child");
+
+        // Review of 86a17a9 (3): a malformed Unknown keeps no provider evidence; a well-formed one keeps its screened code.
+        var mu = new Harness();
+        mu.Agents[A].Reply = (w, _) => Task.FromResult(new PeerOutcome(TurnStatus.Unknown, null, [], [], "runtime.cleanup_unverified"));
+        mu.Agents[B].Reply = (w, _) => Task.FromResult(new PeerOutcome(TurnStatus.Unknown, "illegal answer", ["illegal dissent"], [Ask("illegal", C)], "runtime.cleanup_unverified"));
+        await mu.Coordinator.OpenAsync(mu.Room, default);
+        await mu.Coordinator.StepAsync(mu.Room.RoomId, default);
+        await mu.Coordinator.ResumeAsync(mu.Room.RoomId, default);
+        await mu.Coordinator.StepAsync(mu.Room.RoomId, default);
+        var muEvents = await mu.Events();
+        var mus = await mu.Coordinator.ReadAsync(mu.Room.RoomId, default);
+        Guid aId = mus.Items.Single(i => i.Item.To == A).Item.ItemId, bId = mus.Items.Single(i => i.Item.To == B).Item.ItemId;
+        var settledA = muEvents.Single(e => e.Kind == PeerEventKind.Settled && e.ItemId == aId);
+        var settledB = muEvents.Single(e => e.Kind == PeerEventKind.Settled && e.ItemId == bId);
+        check(settledA is { Status: TurnStatus.Unknown, Reason: "runtime.cleanup_unverified" } && settledB is { Status: TurnStatus.Unknown, Reason: PeerReasons.ProviderDiagnostic, Answer: null } &&
+              mus.State == PeerRoomState.Paused && !mus.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) && mus[settledB.ItemId!.Value].Disagreements.IsEmpty,
+            "peer: side by side, a well-formed Unknown keeps its screened diagnostic and a malformed one records provider.diagnostic; both stay Unknown and pause");
+
+        // Review of 86a17a9 (2): a deadline beyond one timer's range is re-armed, not cut short.
+        var sc = new SteppedClock();
+        var lr = new Harness(new(24, 3, 4, 4, DateTimeOffset.UnixEpoch.AddDays(50)), clock: sc);
+        var lrIn = new TaskCompletionSource();
+        bool lrCancelled = false;
+        lr.Agents[A].Reply = async (w, ct) =>
+        {
+            lrIn.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { lrCancelled = true; throw; }
+            return Answer("never");
+        };
+        await lr.Coordinator.OpenAsync(lr.Room, default);
+        var lrStep = lr.Coordinator.StepAsync(lr.Room.RoomId, default);
+        await lrIn.Task;
+        sc.Advance(TimeSpan.FromDays(24.9));
+        await Task.Delay(50);
+        check(!lrCancelled && !lrStep.IsCompleted, "peer: the first timer interval passing does not end a turn whose deadline is still ahead");
+        sc.Advance(TimeSpan.FromDays(24.9));
+        await Task.Delay(50);
+        check(!lrCancelled && !lrStep.IsCompleted, "peer: neither does the second, 0.2 days before the deadline");
+        sc.Advance(TimeSpan.FromDays(0.3));
+        await lrStep;
+        var lrs = await lr.Coordinator.ReadAsync(lr.Room.RoomId, default);
+        check(lrCancelled && lrs.Items.Single(i => i.Item.To == A).Status == TurnStatus.TimedOut, "peer: the turn times out at the true deadline");
 
         // 3. A far deadline is accepted without a false orphan.
         var far = new Harness(new(24, 3, 4, 4, DateTimeOffset.UnixEpoch.AddDays(50)));
