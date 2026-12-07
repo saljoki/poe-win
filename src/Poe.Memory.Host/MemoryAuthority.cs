@@ -17,8 +17,21 @@ public interface IMemoryAuthority
 }
 
 // C27 provisions one checkpoint per control store outside its restore domain. Missing evidence
-// means unavailable. Advance must durably compare-and-swap before returning to the caller.
-public sealed record MemoryCheckpoint(Guid Lineage, long Generation);
+// means unavailable. Advance compares the full expected value and durably installs an allowed successor.
+public enum MemoryCheckpointPhase { Committed, Pending }
+
+public sealed record MemoryCheckpoint(Guid Lineage, long Generation, Guid? ReservationId = null,
+    MemoryCheckpointPhase Phase = MemoryCheckpointPhase.Committed)
+{
+    public bool IsValid() => Lineage != Guid.Empty && Generation >= 0 && ReservationId != Guid.Empty &&
+        Enum.IsDefined(Phase) && (Generation > 0 || ReservationId is null) &&
+        (Phase == MemoryCheckpointPhase.Committed || ReservationId is not null);
+
+    public bool CanAdvanceTo(MemoryCheckpoint? next) => IsValid() && next is not null && next.IsValid() && next.Lineage == Lineage &&
+        (Phase == MemoryCheckpointPhase.Committed
+            ? next.Phase == MemoryCheckpointPhase.Pending && next.Generation > Generation && next.ReservationId != ReservationId
+            : next == this with { Phase = MemoryCheckpointPhase.Committed });
+}
 
 public interface IMemoryFreshness
 {

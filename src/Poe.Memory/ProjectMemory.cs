@@ -22,7 +22,9 @@ public sealed partial class ProjectMemory : IDisposable
     readonly Dictionary<Guid,Source> sources=[];
     readonly Dictionary<Guid,(Guid Operator,Guid Note,string Digest,int Expiry)> approvals=[];
     bool replaying;
-    int Today => utcDay().DayNumber;
+    // Host operations use the same UTC day as their serialized retention sweep.
+    internal DateOnly? HostDay { get; set; }
+    int Today => (HostDay ?? utcDay()).DayNumber;
     static UnauthorizedAccessException Denied() => new("Memory operation refused");
 
     public ProjectMemory(string dataSource,Func<DateOnly>? utcDay=null) : this(dataSource, utcDay, false) { }
@@ -340,10 +342,11 @@ public sealed partial class ProjectMemory : IDisposable
         tombstone.ExecuteNonQuery(); CommitNotes(tx);
         foreach (var key in approvals.Where(g=>g.Value.Note==id).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }
-    public void Expire()
+    public void Expire() => Expire(utcDay());
+    internal void Expire(DateOnly day)
     {
         using var tx=db.BeginTransaction();
-        int today=Today;
+        int today=day.DayNumber;
         using var cmd=Command("INSERT INTO retired SELECT id FROM notes WHERE retain<=$now; DELETE FROM notes WHERE retain<=$now",("$now",today));
         cmd.Transaction=tx;
         cmd.ExecuteNonQuery();

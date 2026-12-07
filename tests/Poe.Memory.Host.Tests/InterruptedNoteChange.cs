@@ -43,13 +43,14 @@ internal static class InterruptedNoteChange
         Console.WriteLine("committed");
     }
 
+    enum KillAt { BeforeReservation, AfterReservation, AfterSqliteCommit, AfterExternalCommit }
+
     internal static void Run(Action<bool, string> check)
     {
-        Run(check, reserve: false);
-        Run(check, reserve: true);
+        foreach (var stage in Enum.GetValues<KillAt>()) Run(check, stage);
     }
 
-    static void Run(Action<bool, string> check, bool reserve)
+    static void Run(Action<bool, string> check, KillAt stage)
     {
         using var live = new Fixture();
         using var backup = new Fixture();
@@ -80,12 +81,22 @@ internal static class InterruptedNoteChange
             string ReadLine() => child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult()
                 ?? throw new IOException("Memory worker exited");
             var next = JsonSerializer.Deserialize<MemoryCheckpoint>(ReadLine())!;
-            if (next != (live.Freshness.Current! with { Generation = 2 })) throw new Exception("Unexpected deletion checkpoint");
-            if (reserve)
+            if (next is not { Generation: 2, Phase: MemoryCheckpointPhase.Pending, ReservationId: not null } || !live.Freshness.Current!.CanAdvanceTo(next)) throw new Exception("Unexpected deletion checkpoint");
+            if (stage != KillAt.BeforeReservation)
             {
                 live.Freshness.Advance(live.Freshness.Current!, next);
                 child.StandardInput.WriteLine("reserved");
                 if (ReadLine() != "confirmed") throw new IOException("Worker did not see the parent's reservation");
+                if (stage is KillAt.AfterSqliteCommit or KillAt.AfterExternalCommit)
+                {
+                    // Releasing the reader lets SQLite commit. The child's next CAS is proof
+                    // it returned from tx.Commit(); leave its reply blocked until termination.
+                    reader.Rollback();
+                    var final = JsonSerializer.Deserialize<MemoryCheckpoint>(ReadLine())!;
+                    if (final != next with { Phase = MemoryCheckpointPhase.Committed })
+                        throw new IOException("Worker attempted to finalize a different reservation");
+                    if (stage == KillAt.AfterExternalCommit) live.Freshness.Advance(next, final);
+                }
             }
             child.Kill();
             if (!child.WaitForExit(10000)) throw new TimeoutException("Memory worker did not stop");
@@ -94,7 +105,16 @@ internal static class InterruptedNoteChange
         {
             if (!child.HasExited) { child.Kill(); child.WaitForExit(); }
         }
-        if (reserve)
+        if (stage is KillAt.AfterSqliteCommit or KillAt.AfterExternalCommit)
+        {
+            var prior = live.Freshness.Current!;
+            using var reopened = live.Start(live.Source);
+            check(live.Freshness.Current == prior with { Phase = MemoryCheckpointPhase.Committed } &&
+                reopened.Export(live.Session).Length == 0 && live.Recall(reopened).Items.Count == 0,
+                "kill at " + stage + " reopens the exact committed receipt without replay");
+            return;
+        }
+        if (stage == KillAt.AfterReservation)
         {
             try { using var unexpected = live.Start(live.Source); }
             catch (InvalidOperationException)

@@ -5,7 +5,7 @@ public sealed partial class ProjectMemory
     bool noteControlsBound;
     // SQLite commits the attached control DB and main content DB using the same super-journal.
     // The control store holds note versions, retention and deletion authority. Excerpts stay in the content file.
-    internal void BindNoteControls(string controlPath, Guid lineage, long generation)
+    internal void BindNoteControls(string controlPath, Guid lineage, long generation, Guid? reservationId, bool pending)
     {
         using var attach = Command("ATTACH DATABASE $path AS ctl", ("$path", controlPath));
         attach.ExecuteNonQuery();
@@ -37,6 +37,7 @@ public sealed partial class ProjectMemory
         cmd.Parameters.AddWithValue("$authority", authorityPath);
         cmd.Parameters.AddWithValue("$lineage", lineage.ToByteArray());
         cmd.Parameters.AddWithValue("$generation", generation);
+        cmd.Parameters.AddWithValue("$reservation", (object?)reservationId?.ToByteArray() ?? DBNull.Value);
         bool bound = Number("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='host_binding')") == 1;
         if (!bound && generation == 0 && owner == 0 && version == 0 && Number("SELECT count(*) FROM ctl.sqlite_schema") == 0 &&
             Number("SELECT EXISTS(SELECT 1 FROM heads UNION ALL SELECT 1 FROM notes UNION ALL SELECT 1 FROM retired)") == 0)
@@ -53,14 +54,22 @@ public sealed partial class ProjectMemory
                     retired INTEGER NOT NULL CHECK(retired IN (0,1)), project TEXT, clearance INTEGER) STRICT;
                 """);
         }
-        else if (!bound || owner != controlApplicationId || version is not (1 or 2) ||
+        else if (!bound || owner != controlApplicationId || version is not (1 or 2 or 3) ||
             Number("""
                 SELECT count(*) FROM main.host_binding m JOIN ctl.note_authority a ON a.singleton=m.singleton
                 WHERE m.singleton=1 AND m.lineage=a.lineage AND m.generation<=a.generation
                 """) != 1)
             throw new InvalidOperationException("Missing, unrelated or stale project memory control store");
 
-        if (Number("SELECT count(*) FROM ctl.note_authority WHERE singleton=1 AND lineage=$lineage AND generation=$generation") != 1)
+        // A committed content-only backup can predate reservation IDs. A pending write needs
+        // matching receipts in both SQLite files before the external CAS can be finalized.
+        if (Number("SELECT count(*) FROM main.pragma_table_info('host_binding') WHERE name='reservation'") == 0)
+            Exec("ALTER TABLE main.host_binding ADD COLUMN reservation BLOB");
+        if (Number("PRAGMA ctl.user_version") < 3)
+            Exec("ALTER TABLE ctl.note_authority ADD COLUMN reservation BLOB");
+        if (Number("SELECT count(*) FROM ctl.note_authority WHERE singleton=1 AND lineage=$lineage AND generation=$generation AND reservation IS $reservation") != 1 ||
+            Number("SELECT count(*) FROM main.host_binding WHERE generation=$generation AND reservation IS NOT $reservation") != 0 ||
+            (pending && Number("SELECT count(*) FROM main.host_binding WHERE generation=$generation AND reservation IS $reservation") != 1))
             throw new InvalidOperationException("Project memory does not match the independent host checkpoint");
 
         cmd.CommandText = "SELECT authority_path FROM main.host_binding WHERE singleton=1";
@@ -77,6 +86,7 @@ public sealed partial class ProjectMemory
                 PRAGMA ctl.user_version=2;
                 """);
         Exec("""
+            PRAGMA ctl.user_version=3;
             UPDATE ctl.note_controls AS c SET (project,clearance)=(n.project,n.clearance) FROM main.notes AS n
             WHERE c.id=n.id AND c.version=n.version AND c.retired=0 AND c.project IS NULL;
             """);
@@ -92,7 +102,7 @@ public sealed partial class ProjectMemory
             DELETE FROM main.notes WHERE EXISTS(SELECT 1 FROM ctl.note_controls c
                 WHERE c.id=notes.id AND (c.retired=1 OR c.version>notes.version));
             INSERT OR IGNORE INTO main.retired SELECT id FROM ctl.note_controls WHERE retired=1;
-            UPDATE main.host_binding SET generation=(SELECT generation FROM ctl.note_authority);
+            UPDATE main.host_binding SET generation=(SELECT generation FROM ctl.note_authority),reservation=(SELECT reservation FROM ctl.note_authority);
             """);
 
         // Install after reconciliation. Pruning stale local data must never retire a newer authoritative note.
@@ -126,7 +136,7 @@ public sealed partial class ProjectMemory
         noteControlsBound = true;
     }
 
-    internal Action<long, bool>? BeforeControlCommit { private get; set; }
+    internal Func<long, bool, Guid?>? BeforeControlCommit { private get; set; }
 
     void CommitNotes(Microsoft.Data.Sqlite.SqliteTransaction tx, bool allowUnchanged = false)
     {
@@ -135,7 +145,15 @@ public sealed partial class ProjectMemory
             var fence = BeforeControlCommit ?? throw new InvalidOperationException("Host checkpoint required");
             using var cmd = Command("SELECT generation FROM ctl.note_authority WHERE singleton=1");
             cmd.Transaction = tx;
-            fence((long)cmd.ExecuteScalar()!, allowUnchanged);
+            if (fence((long)cmd.ExecuteScalar()!, allowUnchanged) is Guid reservation)
+            {
+                cmd.CommandText = """
+                    UPDATE main.host_binding SET reservation=$id WHERE singleton=1;
+                    UPDATE ctl.note_authority SET reservation=$id WHERE singleton=1;
+                    """;
+                cmd.Parameters.AddWithValue("$id", reservation.ToByteArray());
+                cmd.ExecuteNonQuery();
+            }
         }
         tx.Commit();
     }
