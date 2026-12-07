@@ -46,6 +46,17 @@ try
         "usage: Google's own streaming example gives input 10,418 and output 589 (thinking and cache reads already included)");
     Check(Outcome("usage-invalid-thinking") is { Status: TurnStatus.Success, Usage: null } && Outcome("usage-negative-cache") is { Status: TurnStatus.Success, Usage: null },
         "usage: a present but invalid thinking or cache counter makes usage unknown instead of counting as zero");
+    Check(Outcome("usage-thinking-exceeds-output") is { Status: TurnStatus.Success, Usage: null },
+        "usage: thinking larger than the output it would be included in is not a reading (0/0/99/total 0 stays unknown)");
+    Check(Outcome("usage-one-reading-fits") is { Status: TurnStatus.Success, Usage: { InputTokens: 10, OutputTokens: 7 } },
+        "usage: when only one reading fits inside its parent counts, it is reported (10/2/5/5/total 17 gives 10/7)");
+    Check(Outcome("usage-cache-exceeds-input") is { Status: TurnStatus.Success, Usage: null },
+        "usage: cache reads larger than the input they would be included in are not a reading (0/10/cache 50/total 10 stays unknown)");
+    Check(Outcome("usage-cache-reading-fits") is { Status: TurnStatus.Success, Usage: { InputTokens: 7, OutputTokens: 5 } },
+        "usage: the reading whose cache reads cannot fit inside input is dropped (3/5/4/4/total 12 gives 7/5)");
+    Check(Outcome("error-usage-no-detail") is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.turn.failed", Usage: { InputTokens: 10, OutputTokens: 2 } } &&
+          Outcome("error-usage-with-detail") is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.turn.failed", Usage: { InputTokens: 10, OutputTokens: 2 } },
+        "a failed terminal result keeps its measured usage with or without an error detail");
     Check(Outcome("init-then-eof-quota-stderr") is { Status: TurnStatus.Unknown, DiagnosticCode: "antigravity.no-result" } &&
           Outcome("quota-after-init") is { Status: TurnStatus.UsageLimited } && Outcome("signin-stderr-only") is { Status: TurnStatus.AuthRequired } &&
           Outcome("malformed-before-init-quota-stderr") is { Status: TurnStatus.UsageLimited },

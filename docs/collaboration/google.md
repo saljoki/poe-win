@@ -8,8 +8,8 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 111 checks in `tests/Poe.Providers.Google.Tests`, revised after Codex's review of `df881c0` |
-| One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 43 scenarios |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 130 checks in `tests/Poe.Providers.Google.Tests`, revised after Codex's reviews of `df881c0` and `2d1c161` |
+| One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
 | Client version | **None verified.** The overnight adapter observed 1.5.21 and pins nothing |
@@ -99,7 +99,7 @@ Rules that now apply to both:
 
 The overnight suite (`tests/PoeWin.Tests`) covers both rules. Its checks fail against the earlier overnight reader.
 
-**Parity:** `tests/Poe.Providers.Google.Tests` runs the overnight adapter, through reflection, against a stub CLI that accepts only the shared vector. The Rooms transcript must agree on all 43 scenarios.
+**Parity:** `tests/Poe.Providers.Google.Tests` runs the overnight adapter, through reflection, against a stub CLI that accepts only the shared vector. The Rooms transcript must agree on all 49 scenarios.
 
 ## The turn
 
@@ -126,7 +126,7 @@ Diagnostic codes are fixed strings. Neither the CLI's error text nor its native 
 
 Cancellation is observed while the transcript waits for the process to exit and for stderr to drain. A launcher that cannot then establish that the process ended returns Unknown (`runtime.cleanup_unverified`), as the other seats do.
 
-- **Usage.** The reference does not say whether input includes cache reads or whether output includes thinking. Its own streaming example includes both: input 10,418 plus output 589 gives total 11,007, with thinking 551 and cache-read 8,113 already counted. So each way of counting is tried against `total_tokens`, and usage is reported only when every reading that reconciles gives the same result. The contract's input includes cache reads, and thinking counts as output. That example gives input 10,418 and output 589. A counter that is present but invalid makes usage unknown, and a missing optional counter is zero.
+- **Usage.** The reference does not say whether input includes cache reads or whether output includes thinking. Its own streaming example includes both: input 10,418 plus output 589 gives total 11,007, with thinking 551 and cache-read 8,113 already counted. So each way of counting is tried against `total_tokens`, and usage is reported only when every reading that reconciles gives the same result. The contract's input includes cache reads, and thinking counts as output. That example gives input 10,418 and output 589. A reading that counts thinking inside output needs thinking no larger than output, and one that counts cache reads inside input needs cache-read no larger than input. A counter that is present but invalid makes usage unknown, and a missing optional counter is zero. A failed result reports its usage whether or not it carries an error detail.
 
 ## Adapter (`AntigravityAdapter`)
 
@@ -170,9 +170,9 @@ Cancellation is observed while the transcript waits for the process to exit and 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 111 checks:
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 130 checks:
 
-- parity with the overnight adapter on 35 scenarios, plus the vector and settings;
+- parity with the overnight adapter on 49 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;
 - invocation, settings and environment;
 - profile refusals for every paid setting, MCP and hooks files, and a non-empty turn directory;
