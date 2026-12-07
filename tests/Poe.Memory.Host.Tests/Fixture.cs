@@ -88,7 +88,8 @@ internal sealed class Witness(MemoryCheckpoint initial) : IMemoryFreshness
 {
     public MemoryCheckpoint? Current = initial;
     public bool UnavailableOnAdvance, DropAdvance, LoseReply, FailFinalize;
-    public MemoryCheckpoint? Read() => Current;
+    public bool ReadUnavailable;
+    public MemoryCheckpoint? Read() => ReadUnavailable ? throw new IOException("Fixture witness read unavailable") : Current;
     public void Advance(MemoryCheckpoint expected, MemoryCheckpoint next)
     {
         if (UnavailableOnAdvance || (FailFinalize && next.Phase == MemoryCheckpointPhase.Committed)) throw new IOException("Fixture checkpoint unavailable");

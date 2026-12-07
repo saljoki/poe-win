@@ -97,13 +97,12 @@ public sealed class ProjectMemoryHost : IDisposable
             if (claimedTurn == Guid.Empty || grant == null || grant.Turn.TurnId != claimedTurn ||
                 grant.Turn.DeadlineUtc <= clock.GetUtcNow()) throw Denied();
             var handle = store.RegisterAgent(grant.Room, grant.Registration, grant.Clearance);
-            try
-            {
-                var packet = store.ContextForTurn(handle, grant.Turn, grant.Room, grant.Registration, grant.Clearance, keywords);
-                if (grant.Turn.DeadlineUtc <= clock.GetUtcNow()) throw Denied();
-                return packet;
-            }
+            byte[]? packet;
+            try { packet = store.ContextForTurn(handle, grant.Turn, grant.Room, grant.Registration, grant.Clearance, keywords); }
             finally { store.Revoke(handle); }
+            ConfirmReadableCheckpoint();
+            if (grant.Turn.DeadlineUtc <= clock.GetUtcNow()) throw Denied();
+            return packet;
         }
     }
 
@@ -150,7 +149,12 @@ public sealed class ProjectMemoryHost : IDisposable
 
     public string[] Export(Guid session)
     {
-        lock (gate) return store.Export(OperatorHandle(session, OperatorAction.Export));
+        lock (gate)
+        {
+            var rows = store.Export(OperatorHandle(session, OperatorAction.Export));
+            ConfirmReadableCheckpoint();
+            return rows;
+        }
     }
 
     public void Delete(Guid session, Guid note, long expectedVersion)
@@ -179,6 +183,22 @@ public sealed class ProjectMemoryHost : IDisposable
         var next = new MemoryCheckpoint(checkpoint.Lineage, generation, Guid.NewGuid(), MemoryCheckpointPhase.Pending);
         Transition(next);
         return next.ReservationId;
+    }
+
+    // Called under gate just before returning prepared data. Another live copy may
+    // have changed the witness while this host was gathering its local result.
+    void ConfirmReadableCheckpoint()
+    {
+        try
+        {
+            if (checkpoint.Phase != MemoryCheckpointPhase.Committed || freshness.Read() != checkpoint)
+                throw new InvalidOperationException("Independent project memory checkpoint no longer confirms this reader");
+        }
+        catch (Exception error)
+        {
+            Stop(error);
+            throw;
+        }
     }
 
     void Transition(MemoryCheckpoint next)
