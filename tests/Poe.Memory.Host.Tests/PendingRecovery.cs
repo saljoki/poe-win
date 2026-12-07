@@ -59,6 +59,10 @@ internal static class PendingRecovery
                 !pending.CanAdvanceTo(committed with { ReservationId = Guid.NewGuid() }),
                 "the witness rejects rollback, generation reuse, token reuse and unrelated finalization");
         }
+        SetReceipt(true, Guid.NewGuid());
+        RetentionLifecycle.Refuses<InvalidOperationException>(() => f.Start(f.Source), check,
+            "a committed witness with the right generation refuses a divergent content receipt");
+        SetReceipt(true, pending.ReservationId.Value);
         f.Freshness.Current = f.Freshness.Current! with { ReservationId = Guid.NewGuid() };
         RetentionLifecycle.Refuses<InvalidOperationException>(() => f.Start(f.Source), check,
             "committed stores must still match the exact independently held reservation");

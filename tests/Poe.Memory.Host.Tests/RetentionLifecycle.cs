@@ -23,6 +23,7 @@ internal static class RetentionLifecycle
             using var h = f.Start(f.Source);
             f.Clock.ReadUnavailable = true;
             f.Clock.Timer!.FireQueued();
+            check(h.Completion.IsFaulted, "timer reports loss of the trusted clock before returning");
             Refuses<IOException>(() => h.Completion.GetAwaiter().GetResult(), check, "a clock failure on the timer is observable");
             Refuses<ObjectDisposedException>(() => h.Export(f.Session), check, "loss of trusted time stops service before any checkpoint write");
             f.Clock.ReadUnavailable = false;
@@ -73,6 +74,7 @@ internal static class RetentionLifecycle
             f.Clock.Now = f.Clock.Now.AddDays(8);
             f.Freshness.UnavailableOnAdvance = true;
             f.Clock.Timer!.FireQueued();
+            check(host.Completion.IsFaulted, "failed scheduled expiry faults supervision before returning");
             Refuses<IOException>(() => host.Completion.GetAwaiter().GetResult(), check, "scheduled failure reaches host supervision");
             Refuses<ObjectDisposedException>(() => f.Recall(host), check, "failed scheduled retirement closes the service");
             Refuses<IOException>(() => f.Start(f.Source), check, "startup refuses before serving if due cleanup cannot reserve");
