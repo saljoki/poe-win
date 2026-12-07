@@ -1,0 +1,380 @@
+using System.Collections.Immutable;
+using System.Text;
+using System.Text.Json;
+using GoogleProviderChecks;
+using Poe.Contracts;
+using Poe.Providers;
+using Poe.Providers.Google;
+
+if (Scenarios.Stub(args)) return;
+
+int passes = 0;
+void Check(bool good, string name) { if (!good) throw new InvalidOperationException("FAIL " + name); passes++; Console.WriteLine("PASS " + name); }
+string root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "poe-google-" + Guid.NewGuid().ToString("N"))).FullName;
+try
+{
+    // ---- Parity with the merged overnight adapter ----
+    Parity.Run(root, Check);
+
+    // ---- Transcript: Rooms-specific decisions ----
+    string cwd = Directory.CreateDirectory(Path.Combine(root, "transcript")).FullName;
+    TurnResult Outcome(string name) => Parity.RoomsOutcome(name, cwd);
+    Check(Outcome("success") is { Status: TurnStatus.Success, Answer: Scenarios.Answer, Usage: { InputTokens: 100, OutputTokens: 25 } },
+        "usage: when total_tokens shows cached input inside input_tokens, input is input_tokens and thinking counts as output");
+    Check(Outcome("success-usage-separate").Usage is { InputTokens: 140, OutputTokens: 25 },
+        "usage: when total_tokens shows cached input counted separately, it is added to input");
+    Check(Outcome("success-usage-inconsistent") is { Status: TurnStatus.Success, Usage: null },
+        "usage: counters that total_tokens does not reconcile stay unknown and do not change the outcome");
+    Check(Outcome("init-only") is { Status: TurnStatus.Unknown, DiagnosticCode: "antigravity.no-result" } &&
+          Outcome("init-then-crash") is { Status: TurnStatus.Unknown, DiagnosticCode: "antigravity.no-result" },
+        "a session that started and reported no result is Unknown, never a clean failure");
+    foreach (string tool in new[] { "tool-step", "tool-name-field", "tool-info-field", "subagent-field" })
+        Check(Outcome(tool) is { Status: TurnStatus.Failed, DiagnosticCode: AntigravityTranscript.ToolCall }, $"tool or subagent activity fails the turn ({tool})");
+    Check(Outcome("request-review-permissions") is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.setup.init-permissions" } &&
+          Outcome("always-proceed-permissions") is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.setup.init-permissions" },
+        "a session that does not confirm strict permissions is refused before the turn");
+    Check(Outcome("answer-over-contract-limit") is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.turn.answer-too-large" },
+        "an answer over the contract's 16 KiB message limit fails the turn instead of being truncated");
+    var leaked = Outcome("credential-in-error");
+    string wire = Encoding.UTF8.GetString(Wire.Encode(leaked));
+    Check(leaked.Status == TurnStatus.AuthRequired && !wire.Contains("ya29") && !wire.Contains("AIza") && !wire.Contains("FIXTURE-SECRET"),
+        "a sign-in stop is classified, and neither the CLI's error text nor stderr reaches the result");
+    Check(!Encoding.UTF8.GetString(Wire.Encode(Outcome("success"))).Contains("conv-fixture"), "the native conversation ID never reaches the result");
+    foreach (string tools in new[] { "init-tools-advertised", "init-tools-missing", "init-tools-not-array" })
+        Check(Outcome(tools) is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.setup.init-tools" }, $"init must attest an empty tool list ({tools})");
+    Check(Outcome("usage-google-example") is { Status: TurnStatus.Success, Usage: { InputTokens: 10418, OutputTokens: 589 } },
+        "usage: Google's own streaming example gives input 10,418 and output 589 (thinking and cache reads already included)");
+    Check(Outcome("usage-invalid-thinking") is { Status: TurnStatus.Success, Usage: null } && Outcome("usage-negative-cache") is { Status: TurnStatus.Success, Usage: null },
+        "usage: a present but invalid thinking or cache counter makes usage unknown instead of counting as zero");
+    Check(Outcome("usage-thinking-exceeds-output") is { Status: TurnStatus.Success, Usage: null },
+        "usage: thinking larger than the output it would be included in is not a reading (0/0/99/total 0 stays unknown)");
+    Check(Outcome("usage-one-reading-fits") is { Status: TurnStatus.Success, Usage: { InputTokens: 10, OutputTokens: 7 } },
+        "usage: when only one reading fits inside its parent counts, it is reported (10/2/5/5/total 17 gives 10/7)");
+    Check(Outcome("usage-cache-exceeds-input") is { Status: TurnStatus.Success, Usage: null },
+        "usage: cache reads larger than the input they would be included in are not a reading (0/10/cache 50/total 10 stays unknown)");
+    Check(Outcome("usage-cache-reading-fits") is { Status: TurnStatus.Success, Usage: { InputTokens: 7, OutputTokens: 5 } },
+        "usage: the reading whose cache reads cannot fit inside input is dropped (3/5/4/4/total 12 gives 7/5)");
+    Check(Outcome("error-usage-no-detail") is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.turn.failed", Usage: { InputTokens: 10, OutputTokens: 2 } } &&
+          Outcome("error-usage-with-detail") is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.turn.failed", Usage: { InputTokens: 10, OutputTokens: 2 } },
+        "a failed terminal result keeps its measured usage with or without an error detail");
+    Check(Outcome("init-then-eof-quota-stderr") is { Status: TurnStatus.Unknown, DiagnosticCode: "antigravity.no-result" } &&
+          Outcome("quota-after-init") is { Status: TurnStatus.UsageLimited } && Outcome("signin-stderr-only") is { Status: TurnStatus.AuthRequired } &&
+          Outcome("malformed-before-init-quota-stderr") is { Status: TurnStatus.UsageLimited },
+        "a started session that ends without a result stays Unknown despite quota text on stderr; terminal and pre-session stops still classify");
+    // The public reader: neither its result nor its stops expose the CLI's error text.
+    var secretRun = Scenarios.For("credential-in-error", cwd);
+    var reading = AntigravityStream.ReadAsync(new MemoryStream(secretRun.Stdout), cwd, AntigravityInvocation.InitModels, AntigravityTranscript.MaxOutputBytes, default)
+        .GetAwaiter().GetResult();
+    Check(!reading.ToString().Contains("ya29") && !reading.ToString().Contains("AIza") && reading.Text == null && reading.Classify("") == "auth" &&
+          typeof(AntigravityReading).GetProperties().Where(p => p.GetMethod!.IsPublic).All(p => p.Name is "Text" or "Finished" or "Initialized" or "Usage"),
+        "the public reading has no member or ToString holding the CLI's error text; classification still sees it");
+    var earlyRun = Scenarios.For("credential-error-before-init-then-more", cwd);
+    AntigravityStreamException? preSession = null;
+    try { AntigravityStream.ReadAsync(new MemoryStream(earlyRun.Stdout), cwd, AntigravityInvocation.InitModels, AntigravityTranscript.MaxOutputBytes, default).GetAwaiter().GetResult(); }
+    catch (AntigravityStreamException e) { preSession = e; }
+    Check(preSession is { Stop: AntigravityStop.Auth } && !preSession.ToString().Contains("ya29") && !preSession.Code.Contains("ya29"),
+        "a stop from an error before the session carries only a fixed code");
+    using (var cancelled = new CancellationTokenSource())
+    {
+        // Complete output, both pipes closed, and an exit the launcher has not yet established.
+        var full = Scenarios.For("success", cwd);
+        var pendingExit = new TaskCompletionSource<int>();
+        var capture = AntigravityTranscript.CaptureAsync(new MemoryStream(full.Stdout), new MemoryStream(), pendingExit.Task, cwd, cancelled.Token);
+        Thread.Sleep(200);
+        cancelled.Cancel();
+        bool stopped = Task.WhenAny(capture, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult() == capture;
+        Check(stopped, "cancellation ends a capture that has read all output but is still waiting for the process to exit");
+        bool cancelledOut = false;
+        try { capture.GetAwaiter().GetResult(); } catch (OperationCanceledException) { cancelledOut = true; }
+        Check(cancelledOut, "that capture ends as cancelled, for the adapter to report");
+    }
+    using (var cancelled = new CancellationTokenSource())
+    {
+        var never = new TaskCompletionSource<int>();
+        var pipe = new BlockingStream();
+        var capture = AntigravityTranscript.CaptureAsync(pipe, new MemoryStream(), never.Task, cwd, cancelled.Token);
+        cancelled.Cancel();
+        bool threw = false;
+        try { capture.GetAwaiter().GetResult(); } catch (OperationCanceledException) { threw = true; }
+        Check(threw, "cancellation stops a capture that is still reading");
+    }
+
+    // ---- Invocation, settings and environment ----
+    var vector = AntigravityInvocation.Arguments();
+    Check(!vector.Any(a => a is "--continue" or "-c" or "--conversation" or "--dangerously-skip-permissions" or "-p" or "--print" or "--agent"),
+        "the vector never resumes a conversation, skips permissions or selects a custom agent");
+    using (var settings = JsonDocument.Parse(AntigravityInvocation.Settings))
+    {
+        var s = settings.RootElement;
+        Check(s.GetProperty("useG1Credits").ValueKind == JsonValueKind.False && s.GetProperty("toolPermission").GetString() == "strict" &&
+              s.GetProperty("agentMode").GetString() == "" && s.GetProperty("allowNonWorkspaceAccess").ValueKind == JsonValueKind.False &&
+              s.GetProperty("historySize").GetInt32() == 0 && !s.TryGetProperty("modelProvider", out _) && !s.TryGetProperty("gcp", out _) &&
+              s.GetProperty("permissions").GetProperty("deny").EnumerateArray().Select(x => x.GetString()).Order()
+                  .SequenceEqual(["command(*)", "execute_url(*)", "mcp(*)", "read_file(*)", "read_url(*)", "unsandboxed(*)", "write_file(*)"]),
+            "settings: AI credits off, strict permissions, every tool family denied, no paid model provider");
+    }
+    var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) {
+        ["PATH"] = "/bin", ["USERPROFILE"] = "C:\\Users\\agy", ["GEMINI_API_KEY"] = "AIza-fixture", ["GOOGLE_API_KEY"] = "fixture",
+        ["GOOGLE_APPLICATION_CREDENTIALS"] = "C:\\key.json", ["GOOGLE_CLOUD_PROJECT"] = "paid-project", ["GEMINI_HOME"] = "C:\\elsewhere",
+        ["HTTPS_PROXY"] = "http://127.0.0.1:9", ["ANTIGRAVITY_SETTINGS"] = "{}", ["OPENAI_API_KEY"] = "sk-fixture" };
+    AntigravityInvocation.FilterEnvironment(environment);
+    Check(environment.Keys.Order().SequenceEqual(["PATH", "USERPROFILE"]),
+        "environment: Gemini and Google API keys, Cloud credentials and projects, GEMINI_HOME, proxies and other keys never reach the CLI");
+    using (var line = JsonDocument.Parse(AntigravityInvocation.StdinLine("prompt \"quoted\"\nline")))
+        Check(line.RootElement.GetProperty("event").GetString() == "user" &&
+              line.RootElement.GetProperty("message").GetProperty("content").GetString() == "prompt \"quoted\"\nline",
+            "stdin: the rendered prompt is one user event");
+
+    // ---- Profile: the overnight rules, reused unchanged, refuse every paid route ----
+    string Home(string name, Action<string>? populate = null)
+    {
+        string home = Directory.CreateDirectory(Path.Combine(root, "home-" + name)).FullName;
+        Directory.CreateDirectory(Path.Combine(home, ".gemini", "antigravity-cli"));
+        Directory.CreateDirectory(Path.Combine(home, ".gemini", "config"));
+        populate?.Invoke(home);
+        Directory.CreateDirectory(Path.Combine(home, "tmp", "turn"));
+        return home;
+    }
+    void Settings(string home, string json) => File.WriteAllText(Path.Combine(home, ".gemini", "antigravity-cli", "settings.json"), json);
+    string? Profile(string home) => AntigravityInvocation.CheckProfile(home, Path.Combine(home, "tmp", "turn"));
+    Check(Profile(Home("clean")) == null && Profile(Home("credits-off", h => Settings(h, "{\"useG1Credits\":false,\"toolPermission\":\"strict\"}"))) == null,
+        "profile: a clean profile, or one with AI credits explicitly off, passes");
+    foreach (var (name, json) in new[] {
+        ("credits-on", "{\"useG1Credits\":true}"), ("api-key-provider", "{\"modelProvider\":\"gemini\"}"),
+        ("cloud-project", "{\"gcp\":{\"project\":\"paid\"}}"), ("custom-models", "{\"customModelsConfig\":{}}"),
+        ("auto-mode", "{\"agentMode\":\"auto\"}"), ("always-proceed", "{\"toolPermission\":\"always-proceed\"}"),
+        ("non-workspace", "{\"allowNonWorkspaceAccess\":true}") })
+        Check(Profile(Home(name, h => Settings(h, json))) is { } refusal && refusal.StartsWith("antigravity.profile"),
+            $"profile: {name} is refused before launch");
+    foreach (string file in new[] { "mcp_config.json", "hooks.json" })
+        Check(Profile(Home("config-" + file, h => File.WriteAllText(Path.Combine(h, ".gemini", "config", file), "{}"))) is { } r && r.StartsWith("antigravity.profile"),
+            $"profile: a shared {file} is refused before launch");
+    string busy = Home("busy-workspace");
+    File.WriteAllText(Path.Combine(busy, "tmp", "turn", "GEMINI.md"), "instructions");
+    Check(Profile(busy) is { } workspaceRefusal && workspaceRefusal.StartsWith("antigravity.workspace"), "profile: a turn directory that is not empty is refused");
+
+    // ---- Adapter ----
+    // Starts at the real time: the synthetic Claude and Codex adapters check deadlines against the system clock.
+    var clock = new ManualClock(DateTimeOffset.UtcNow);
+    Guid room = Guid.NewGuid();
+    var agent = new AgentRegistration(Guid.NewGuid(), Guid.NewGuid(), AntigravityInvocation.Model, [Capability.StructuredResponse],
+        AntigravityAdapter.FixtureProfile, true, Entitlement.Permitted);
+    AntigravityRoomPolicy? Approved(Guid id) => new(id, true, true);
+    var prompt = new RoomPrompt(value => value.Contains("ghp_"));
+    var launcher = new FixtureLauncher(prompt, root, "success");
+    var adapter = new AntigravityAdapter(agent, Approved, launcher, clock);
+    Message Said(Guid sender, SenderKind kind, long sequence, string content) =>
+        new(Guid.NewGuid(), room, sequence, kind, sender, [], kind == SenderKind.Operator ? MessageKind.Question : MessageKind.Proposal, null,
+            kind == SenderKind.Operator ? null : Guid.NewGuid(), clock.GetUtcNow(), content, [], kind == SenderKind.Operator ? "operator" : "agent", Visibility.Room);
+    Guid owner = Guid.NewGuid();
+    TurnRequest Turn(AgentRegistration who, string role, TurnPurpose purpose = TurnPurpose.InitialAssessment, int round = 1, ImmutableArray<Message>? messages = null,
+        RoomMode mode = RoomMode.Roundtable, ImmutableArray<Capability>? capabilities = null, Guid? roomId = null, TimeSpan? deadline = null) =>
+        new(roomId ?? room, Guid.NewGuid(), who.AgentId, round, purpose, mode, role,
+            new(messages ?? [Said(owner, SenderKind.Operator, 1, "Non-sensitive brief: compare two caching strategies.")], false, null),
+            clock.GetUtcNow().Add(deadline ?? TimeSpan.FromMinutes(5)), capabilities ?? []);
+    TurnResult Invoke(IProviderAdapter a, TurnRequest t, CancellationToken c = default) => a.InvokeAsync(t, c).GetAwaiter().GetResult();
+
+    var discovered = adapter.DiscoverAsync(default).GetAwaiter().GetResult();
+    Check(discovered.Enabled && discovered.Capabilities.SequenceEqual([Capability.StructuredResponse]) &&
+          adapter.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Ready, "fixture route: discovered enabled and ready, text only");
+    var happy = Invoke(adapter, Turn(agent, "devil's advocate"));
+    Check(happy is { Status: TurnStatus.Success, Answer: Scenarios.Answer } && launcher.Lines.Count == 1 &&
+          launcher.Lines[0].Contains("devil's advocate") && launcher.Lines[0].Contains("compare two caching strategies"),
+        "a turn carries the room-assigned role and the room context through the shared prompt renderer");
+    Check(Invoke(adapter, Turn(agent, "planner")) is { Status: TurnStatus.Success } && launcher.Lines[1].Contains("planner"),
+        "no fixed role: the same participant takes whatever role the room assigns");
+
+    var leakTurn = Turn(agent, "critic", messages: [Said(owner, SenderKind.Operator, 1, "token ghp_" + new string('x', 30))]);
+    bool denied = false;
+    try { Invoke(adapter, leakTurn); } catch (ContractException e) when (e.Code == ErrorCode.Denied) { denied = true; }
+    Check(denied && launcher.Lines.Count == 2, "a room message holding a credential is refused before anything reaches the CLI");
+
+    Check(Invoke(new AntigravityAdapter(agent with { Enabled = false }, Approved, launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "antigravity.enable-explicitly" } &&
+          Invoke(new AntigravityAdapter(agent with { PolicyStatus = Entitlement.Unknown }, Approved, launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied } &&
+          Invoke(new AntigravityAdapter(agent with { ModelId = "gemini-4-hydrogen" }, Approved, launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "antigravity.model-not-verified" } &&
+          Invoke(new AntigravityAdapter(agent with { ExecutionProfile = AntigravityAdapter.NativeProfile }, Approved, launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied },
+        "a disabled, unpermitted, other-model or native-profile registration is refused on the public route");
+    Check(Invoke(new AntigravityAdapter(agent, _ => null, launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "room.export-not-approved" } &&
+          Invoke(new AntigravityAdapter(agent, id => new(id, false, true), launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied } &&
+          Invoke(new AntigravityAdapter(agent, id => new(id, true, false), launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied } &&
+          Invoke(new AntigravityAdapter(agent, _ => new(Guid.NewGuid(), true, true), launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied },
+        "a room without non-sensitive classification and export approval for this provider is refused");
+    Check(Invoke(adapter, Turn(agent, "r", capabilities: [Capability.ReadOnlyTools])) is { Status: TurnStatus.Denied, DiagnosticCode: "turn.capability-not-supported" } &&
+          Invoke(adapter, Turn(agent, "r", capabilities: [Capability.Streaming])) is { Status: TurnStatus.Denied } &&
+          Invoke(adapter, Turn(agent, "r", mode: RoomMode.Debate)) is { Status: TurnStatus.Denied, DiagnosticCode: "turn.mode-not-supported" } &&
+          Invoke(adapter, Turn(agent with { AgentId = Guid.NewGuid() }, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "turn.wrong-agent" },
+        "tool, streaming, other-mode and other-agent turns are refused");
+    Check(launcher.Lines.Count == 2, "no refused turn reached the CLI");
+
+    // The native subscription route stays off until every enrollment item is established and a client is verified.
+    var native = agent with { ExecutionProfile = AntigravityAdapter.NativeProfile };
+    var steps = new (AntigravityEnrollment Enrollment, string Code)[] {
+        (new(false, false, false, null, false), "antigravity.permission-not-established"),
+        (new(true, false, false, null, false), "antigravity.subscription-login-not-verified"),
+        (new(true, true, false, null, false), "antigravity.paid-route-not-excluded"),
+        (new(true, true, true, null, false), "antigravity.client-not-verified"),
+        (new(true, true, true, "1.5.21", true), "antigravity.client-not-verified") };
+    foreach (var (enrollment, code) in steps)
+    {
+        var seat = AntigravityAdapter.ForWindowsSeat(native, enrollment, Approved, launcher, clock);
+        Check(Invoke(seat, Turn(native, "r")) is { Status: TurnStatus.Denied } refused && refused.DiagnosticCode == code &&
+              !seat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && seat.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
+            $"native route refused with {code}");
+    }
+    Check(AntigravityAdapter.VerifiedClientVersion == null, "no client version is verified yet, so the native route cannot be enabled by configuration alone");
+    Check(!Enum.GetNames<AntigravityRoute>().Any(n => n.Contains("Gemini", StringComparison.OrdinalIgnoreCase)) &&
+          typeof(AntigravityAdapter).GetMethod("ForWindowsSeat", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+              .GetParameters().All(p => p.ParameterType != typeof(AntigravityRoute)),
+        "the Gemini API is not a route of this adapter, and the seat factory takes no route");
+    // The only constructor that takes a route is private. Any pairing but fixture+fixture or native+native is refused.
+    var ctor = typeof(AntigravityAdapter).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Single();
+    foreach (var (route, profileName, who) in new[] { (AntigravityRoute.Fixture, AntigravityAdapter.NativeProfile, native),
+        ((AntigravityRoute)99, AntigravityAdapter.NativeProfile, native), ((AntigravityRoute)99, AntigravityAdapter.FixtureProfile, agent),
+        (AntigravityRoute.NativeSubscription, AntigravityAdapter.FixtureProfile, agent) })
+    {
+        var odd = (AntigravityAdapter)ctor.Invoke([route, profileName, who, new AntigravityEnrollment(false, false, false, null, false), (Func<Guid, AntigravityRoomPolicy?>)Approved, launcher, clock]);
+        Check(Invoke(odd, Turn(who, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "provider.unsupported" } &&
+              !odd.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && odd.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
+            $"route {(int)route} with {profileName} is refused and discovered disabled");
+    }
+    Check(launcher.Lines.Count == 2, "no native or API turn reached a launcher");
+
+    // Stops: usage limit and sign-in are returned once, without retry or another billing route.
+    foreach (var (scenario, status) in new[] { ("quota-after-init", TurnStatus.UsageLimited), ("signin-before-init", TurnStatus.AuthRequired), ("quota-before-init", TurnStatus.UsageLimited) })
+    {
+        var stops = new FixtureLauncher(prompt, root, scenario);
+        var stopped = Invoke(new AntigravityAdapter(agent, Approved, stops, clock), Turn(agent, "r"));
+        Check(stopped.Status == status && stops.Lines.Count == 1, $"{scenario}: {status} after exactly one launch, with no fallback");
+    }
+
+    // Cancellation, deadline and Unknown.
+    using (var early = new CancellationTokenSource())
+    {
+        early.Cancel();
+        Check(Invoke(adapter, Turn(agent, "r"), early.Token) is { Status: TurnStatus.Cancelled } && launcher.Lines.Count == 2, "cancelled before launch: Cancelled, nothing launched");
+    }
+    Check(Invoke(adapter, Turn(agent, "r", deadline: TimeSpan.FromSeconds(-1))) is { Status: TurnStatus.TimedOut }, "deadline already passed: TimedOut, nothing launched");
+    var hanging = new HangingLauncher();
+    using (var caller = new CancellationTokenSource())
+    {
+        var pending = new AntigravityAdapter(agent, Approved, hanging, clock).InvokeAsync(Turn(agent, "r"), caller.Token);
+        hanging.Started.Task.GetAwaiter().GetResult();
+        caller.Cancel();
+        Check(pending.GetAwaiter().GetResult() is { Status: TurnStatus.Cancelled }, "cancelled in flight: Cancelled");
+    }
+    var timed = new HangingLauncher();
+    var late = new AntigravityAdapter(agent, Approved, timed, clock).InvokeAsync(Turn(agent, "r", deadline: TimeSpan.FromSeconds(30)), default);
+    timed.Started.Task.GetAwaiter().GetResult();
+    clock.Advance(TimeSpan.FromSeconds(31));
+    Check(late.GetAwaiter().GetResult() is { Status: TurnStatus.TimedOut }, "deadline in flight: TimedOut");
+    var unknown = new HangingLauncher { OnCancel = new TurnResult(TurnStatus.Unknown, null, null, "antigravity.no-result", []) };
+    using (var caller = new CancellationTokenSource())
+    {
+        var pending = new AntigravityAdapter(agent, Approved, unknown, clock).InvokeAsync(Turn(agent, "r"), caller.Token);
+        unknown.Started.Task.GetAwaiter().GetResult();
+        caller.Cancel();
+        Check(pending.GetAwaiter().GetResult() is { Status: TurnStatus.Unknown, DiagnosticCode: "antigravity.no-result" },
+            "an Unknown outcome is kept even when cancellation fired meanwhile (Amendment 3)");
+    }
+
+    // ---- Three peers: Antigravity with synthetic Claude and Codex, sharing one room's context ----
+    // v1 rooms admit exactly two participants; the engine's 3+ participant path waits for C26/C13. This drives
+    // the adapters directly over a shared, growing context to show peer context and independent roles.
+    var peers = new FixtureLauncher(prompt, root, "success");
+    var antigravity = new AntigravityAdapter(agent, Approved, peers, clock);
+    var claude = NativeAdapter.CreateSynthetic(Guid.NewGuid(), Guid.NewGuid());
+    var codex = NativeAdapter.CreateSynthetic(Guid.NewGuid(), Guid.NewGuid());
+    var members = new (IProviderAdapter Adapter, AgentRegistration Who, string Role)[] {
+        (claude, claude.DiscoverAsync(default).GetAwaiter().GetResult(), "architect"),
+        (codex, codex.DiscoverAsync(default).GetAwaiter().GetResult(), "implementer"),
+        (antigravity, agent, "reviewer") };
+    var context = new List<Message> { Said(owner, SenderKind.Operator, 1, "Non-sensitive brief: choose a cache eviction policy.") };
+    foreach (var (round, purpose) in new[] { (1, TurnPurpose.InitialAssessment), (2, TurnPurpose.PeerReply) })
+        foreach (var (peer, who, role) in members)
+        {
+            var result = Invoke(peer, Turn(who, role, purpose, round, [.. context]));
+            Check(result.Status == TurnStatus.Success, $"round {round}: {role} answered");
+            context.Add(Said(who.AgentId, SenderKind.Agent, context.Count + 1, result.Answer!));
+        }
+    Check(peers.Lines.Count == 2 && peers.Lines[1].Contains("Synthetic initial assessment.") && peers.Lines[1].Contains("Synthetic peer reply.") &&
+          peers.Lines[1].Contains(Scenarios.Answer) && peers.Lines[1].Contains("reviewer"),
+        "Antigravity's second-round prompt carries both peers' answers, its own first answer and its room role");
+    Check(context.Count == 7 && context.Skip(1).Select(m => m.SenderId).Distinct().Count() == 3, "three distinct participants contributed to one shared context");
+
+    Console.WriteLine($"{passes} checks passed");
+}
+finally
+{
+    try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+}
+
+namespace GoogleProviderChecks
+{
+    internal sealed class ManualClock(DateTimeOffset start) : TimeProvider
+    {
+        DateTimeOffset now = start;
+        readonly List<(DateTimeOffset Due, Action Fire)> timers = [];
+        public override DateTimeOffset GetUtcNow() { lock (timers) return now; }
+        public void Advance(TimeSpan by)
+        {
+            List<Action> due;
+            lock (timers) { now += by; due = timers.Where(t => t.Due <= now).Select(t => t.Fire).ToList(); timers.RemoveAll(t => t.Due <= now); }
+            foreach (var fire in due) fire();
+        }
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            lock (timers) timers.Add((now + dueTime, () => callback(state)));
+            return new NoTimer();
+        }
+        sealed class NoTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    // Stands in for the C27 seat launcher: renders the prompt with the shared renderer, records the stdin line the CLI
+    // would receive, and feeds a scenario's output through the real transcript.
+    internal sealed class FixtureLauncher(RoomPrompt prompt, string root, string scenario) : ITurnLauncher
+    {
+        public List<string> Lines { get; } = [];
+        public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+        {
+            // What the CLI would read: the content of the single stdin event, decoded as the CLI decodes it.
+            using (var line = JsonDocument.Parse(AntigravityInvocation.StdinLine(prompt.Render(request))))
+                Lines.Add(line.RootElement.GetProperty("message").GetProperty("content").GetString()!);
+            string cwd = Directory.CreateDirectory(Path.Combine(root, "launch-" + request.TurnId.ToString("N"))).FullName;
+            var run = Scenarios.For(scenario, cwd);
+            return await AntigravityTranscript.CaptureAsync(new MemoryStream(run.Stdout), new MemoryStream(Encoding.UTF8.GetBytes(run.Stderr)),
+                Task.FromResult(run.Exit), cwd, cancellation);
+        }
+    }
+
+    internal sealed class HangingLauncher : ITurnLauncher
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TurnResult? OnCancel { get; init; }
+        public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+        {
+            Started.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, cancellation); }
+            catch (OperationCanceledException) when (OnCancel != null) { return OnCancel; }
+            throw new InvalidOperationException("unreachable");
+        }
+    }
+
+    // A pipe that never delivers data until its reader is cancelled.
+    internal sealed class BlockingStream : Stream
+    {
+        public override bool CanRead => true; public override bool CanSeek => false; public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException(); public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        { await Task.Delay(Timeout.Infinite, cancellationToken); return 0; }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}

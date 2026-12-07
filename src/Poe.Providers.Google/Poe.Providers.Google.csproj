@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
+    <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
+  </ItemGroup>
+  <!-- Reused unchanged from the merged overnight adapter (#31, #83, #87). These files are compiled in, not copied:
+       an overnight change to the profile rules applies here too. -->
+  <ItemGroup>
+    <Compile Include="../PoeWin/AntigravityProfile.cs" Link="Reused/AntigravityProfile.cs" />
+    <Compile Include="../PoeWin/OperatorFile.cs" Link="Reused/OperatorFile.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Poe.Providers.Google.Tests" />
+    <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />
+  </ItemGroup>
+</Project>
