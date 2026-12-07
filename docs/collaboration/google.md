@@ -2,7 +2,7 @@
 
 [Issue #115](https://github.com/saljoki/poe-win/issues/115) · [Master epic #32](https://github.com/saljoki/poe-win/issues/32) · builder Claude, reviewer Codex.
 
-This package makes the official Antigravity CLI a Rooms participant alongside Claude and Codex, under the owner's existing Google AI subscription. **The live route is off.** It stays off until the permission question below is settled, the owner's plan and billing settings are verified, a client version is verified, and C28 and the seat runtime (C27) have passed review. What is here runs offline against synthetic CLI output and cannot reach Google.
+This package makes the official Antigravity CLI a Rooms participant alongside Claude and Codex, under the owner's existing Google AI subscription. **The live route is off.** The owner has decided the permission question (below). The route stays off until the owner's plan and billing settings are verified, a client version is verified, and C28 and the seat runtime (C27) have passed review. What is here runs offline against synthetic CLI output and cannot reach Google.
 
 ## Status
 
@@ -10,7 +10,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 | --- | --- |
 | Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 97 checks in `tests/Poe.Providers.Google.Tests` |
 | Parity with the merged overnight adapter | 35 scenarios decided the same way; the vector and settings are byte-for-byte equal |
-| Permission for this use under the Antigravity terms | **Not established.** Owner decision needed (below) |
+| Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
 | Client version | **None verified.** The overnight adapter observed 1.5.21 and pins nothing |
 | Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | Not started by those packages; requirements below |
@@ -59,9 +59,21 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 A usage-limit stop returns `UsageLimited` once, from a single launch. Nothing retries it through another route.
 
-## Permission: an owner decision
+## Permission: owner decision
 
-A Rooms turn sends the room's context, rendered by the same `RoomPrompt` as Claude and Codex, to the unmodified CLI in headless mode with every tool denied, then returns its answer to the room. That fits "calling it as a tool or subagent from another harness". It can also be read as using the harness as "a raw model proxy for an external agent loop", because tools are off and Poe's engine drives the discussion. **The terms do not define either phrase, and Google gives no example that settles it.** The live route needs `PermissionEstablished`, which records the owner's decision. Before making it, the owner should get Google's answer in writing, through [antigravity-support@google.com](mailto:antigravity-support@google.com) or the [Antigravity forum](https://discuss.ai.google.dev/c/antigravity/64) that the terms name. The same question applies to the merged tool-free overnight author and reviewer. This package does not change that path.
+A Rooms turn sends the room's context, rendered by the same `RoomPrompt` as Claude and Codex, to the unmodified CLI in headless mode with every tool denied, then returns its answer to the room. That fits "calling it as a tool or subagent from another harness". It can also be read as using the harness as "a raw model proxy for an external agent loop", because tools are off and Poe's engine drives the discussion. The terms do not define either phrase.
+
+**Decision (owner, 2026-12-07):** the use is permitted for the owner's personal use. It is treated like the existing Claude Code and Codex subscription CLIs in Rooms and overnight: one person's own subscription, used by their own local orchestration, with the unmodified official client.
+
+**Scope of the decision:**
+- It covers the owner's personal account only. It does not cover sharing the seat, other users' rooms or a business account, which falls under an administrator's terms.
+- It also covers the merged overnight author and reviewer.
+
+**Residual risk, accepted by the owner:**
+- Google's §6 wording is specific to Antigravity and has no exact counterpart in the Anthropic or OpenAI terms.
+- Google could read the use differently. The stated consequence is suspension of Antigravity access, with an appeal path and no effect on the wider Google account.
+
+At enrollment, `PermissionEstablished` records this decision. Written word from Google ([antigravity-support@google.com](mailto:antigravity-support@google.com)) remains optional supporting evidence.
 
 ## What is reused
 
@@ -136,7 +148,7 @@ Diagnostic codes are fixed strings. Neither the CLI's error text nor its native 
 
 ## Enrollment (operator, later)
 
-1. Confirm the permission decision above.
+1. Record the permission decision above (owner, personal use) as `PermissionEstablished`.
 2. Use a personal Google AI plan, not Workspace. Sign the dedicated account in through the Google account login, **not** "Use a Google Cloud project".
 3. Verify that the profile's `useG1Credits` is false or absent, and set the account's AI Credit Overages to Never.
 4. Record the installed version. Confirm that the vector is accepted (`init` reports `strict` and the pinned model), then pin it in code after review.
