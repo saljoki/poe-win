@@ -19,6 +19,8 @@ internal sealed class WitnessedProjectMemory : IDisposable
         Func<AzureBlobMemoryWitness> openEnrolledWitness, TimeProvider trustedClock)
     {
         if (!enabled) return null;
+        ArgumentNullException.ThrowIfNull(trustedClock);
+        RoomsPilot.SelectHostSqlite();
         var witness = openEnrolledWitness();
         try
         {

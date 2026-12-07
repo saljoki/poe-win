@@ -18,12 +18,45 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
     readonly Func<string, CancellationToken, Task<string>> getAccessToken;
     readonly TimeSpan deadline;
 
+    MemoryCheckpoint? lastCheckpoint;
+    EntityTagHeaderValue? lastTag;
+    int busy;
+    bool rewound;
+
+    internal static SocketsHttpHandler PrivateTransport() => new()
+    {
+        AllowAutoRedirect = false, UseProxy = false, UseCookies = false, MaxResponseHeadersLength = 8
+    };
+
+    // Optional enrollment for an Azure VM with a system-assigned managed identity.
+    // No ambient environment, proxy or alternate authority supplies this credential.
+    internal static AzureBlobMemoryWitness ForAzureVm(string account, string container, Guid slot) =>
+        new(account, container, slot, (scope, token) => GetVmStorageToken(VmIdentity.Client, scope, token));
+
+    static class VmIdentity
+    {
+        internal static readonly HttpClient Client = new(PrivateTransport()) { Timeout = Timeout.InfiniteTimeSpan };
+    }
+
+    internal static async Task<string> GetVmStorageToken(HttpClient client, string scope, CancellationToken token)
+    {
+        if (scope != TokenScope) throw Unavailable();
+        const string resource = "https://storage.azure.com/";
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=" + Uri.EscapeDataString(resource));
+        request.Headers.Add("Metadata", "true");
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.OK) throw Unavailable();
+        await response.Content.LoadIntoBufferAsync(65536, token).ConfigureAwait(false);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
+        var root = json.RootElement;
+        if (root.GetProperty("resource").GetString() != resource || root.GetProperty("token_type").GetString() != "Bearer")
+            throw Unavailable();
+        return root.GetProperty("access_token").GetString() ?? throw Unavailable();
+    }
+
     internal AzureBlobMemoryWitness(string account, string container, Guid slot,
         Func<string, CancellationToken, Task<string>> getAccessToken)
-        : this(account, container, slot, getAccessToken, new SocketsHttpHandler
-        {
-            AllowAutoRedirect = false, UseProxy = false, UseCookies = false, MaxResponseHeadersLength = 8
-        }, TimeSpan.FromSeconds(5)) { }
+        : this(account, container, slot, getAccessToken, PrivateTransport(), TimeSpan.FromSeconds(5)) { }
 
     internal AzureBlobMemoryWitness(string account, string container, Guid slot,
         Func<string, CancellationToken, Task<string>> getAccessToken, HttpMessageHandler handler, TimeSpan deadline)
@@ -64,6 +97,7 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
     async Task<HttpRequestMessage> Request(HttpMethod method, CancellationToken ct)
     {
         var token = await getAccessToken(TokenScope, ct).WaitAsync(ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         if (string.IsNullOrEmpty(token) || token.Length > 32768 || !Regex.IsMatch(token, @"\A[A-Za-z0-9._~+/=-]+\z"))
             throw Unavailable();
         var request = new HttpRequestMessage(method, blob);
@@ -86,7 +120,19 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
         var bytes = new byte[MaxBytes + 1];
         var count = await stream.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false, ct).ConfigureAwait(false);
         if (count > MaxBytes) throw Unavailable();
-        return (Decode(bytes.AsSpan(0, count)), tag);
+        ct.ThrowIfCancellationRequested();
+        var current = Decode(bytes.AsSpan(0, count));
+        if (lastCheckpoint is { } prior && (prior.Lineage != current.Lineage || current.Generation < prior.Generation ||
+            (current.Generation == prior.Generation && (current == prior ? !tag.Equals(lastTag) : !prior.CanAdvanceTo(current)))))
+        {
+            // Honest transitions never rewrite an identical checkpoint. Keep the refusal sticky
+            // for this live adapter, even if an administrator changes the blob again.
+            rewound = true;
+            throw Unavailable();
+        }
+        lastCheckpoint = current;
+        lastTag = tag;
+        return (current, tag);
     }
 
     public MemoryCheckpoint? Read() => WithDeadline(async ct => (await ReadCurrent(ct).ConfigureAwait(false)).Checkpoint);
@@ -104,6 +150,7 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
             request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new Document(1, next.Lineage,
                 next.Generation, next.ReservationId, next.Phase == MemoryCheckpointPhase.Pending ? "pending" : "committed"), Format));
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            ct.ThrowIfCancellationRequested();
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.StatusCode != HttpStatusCode.Created) throw Unavailable();
             return true;
@@ -112,8 +159,24 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
 
     T WithDeadline<T>(Func<CancellationToken, Task<T>> operation)
     {
+        if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) throw Unavailable();
         using var timer = new CancellationTokenSource(deadline);
-        try { return operation(timer.Token).GetAwaiter().GetResult(); }
+        var cancellation = timer.Token;
+        // A misbehaving credential source or handler may block before returning a Task.
+        // Limit an adapter to one outstanding operation, including after its caller times out.
+        var work = Task.Run(async () =>
+        {
+            try
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (rewound) throw Unavailable();
+                return await operation(cancellation).ConfigureAwait(false);
+            }
+            finally { Volatile.Write(ref busy, 0); }
+        });
+        _ = work.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        try { return work.WaitAsync(cancellation).GetAwaiter().GetResult(); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             // A credential provider or storage response can contain private diagnostic text.

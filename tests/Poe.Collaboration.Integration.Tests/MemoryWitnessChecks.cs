@@ -18,7 +18,7 @@ internal static class MemoryWitnessChecks
         public string Tag = "\"a\"";
         public bool Race, LosePut, Chunked, Disposed;
         public int Requests, Writes;
-        public HttpStatusCode? GetStatus;
+        public HttpStatusCode? GetStatus, PutStatus;
         public EntityTagHeaderValue? ServedTag = new("\"a\"");
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -29,10 +29,9 @@ internal static class MemoryWitnessChecks
                 throw new InvalidOperationException("unexpected fixture target or credential");
             if (request.Method == HttpMethod.Get)
             {
-                if (GetStatus is {} status) return new(status);
                 if (Bytes is null) return new(HttpStatusCode.NotFound);
                 var data = Encoding.UTF8.GetBytes(Bytes);
-                var response = new HttpResponseMessage(HttpStatusCode.OK)
+                var response = new HttpResponseMessage(GetStatus ?? HttpStatusCode.OK)
                 {
                     Content = Chunked ? new StreamContent(new ForwardStream(data)) : new ByteArrayContent(data)
                 };
@@ -43,6 +42,7 @@ internal static class MemoryWitnessChecks
             if (Race) { Race = false; Tag = "\"raced\""; ServedTag = new(Tag); }
             if (request.Headers.IfMatch.SingleOrDefault()?.Tag != Tag || Bytes == null)
                 return new(HttpStatusCode.PreconditionFailed);
+            if (PutStatus.HasValue) return new(PutStatus.Value);
             Writes++;
             Bytes = await request.Content!.ReadAsStringAsync(ct);
             Tag = "\"" + Writes + "\"";
@@ -72,7 +72,7 @@ internal static class MemoryWitnessChecks
     }
 
     static AzureBlobMemoryWitness Make(Store store) => new("poefixture", "witness-check", Slot,
-        (scope, _) => scope == AzureBlobMemoryWitness.TokenScope ? Task.FromResult("fixture") : throw new InvalidOperationException(),
+        (scope, _) => scope == "https://storage.azure.com/.default" ? Task.FromResult("fixture") : throw new InvalidOperationException(),
         store, TimeSpan.FromSeconds(2));
 
     static void Check(bool result, string name)
@@ -89,6 +89,68 @@ internal static class MemoryWitnessChecks
         throw new InvalidOperationException("Expected witness refusal: " + name);
     }
 
+    sealed class CallbackHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request, ct);
+    }
+
+    static void VerifyTransportAndCredentials()
+    {
+        using var handler = AzureBlobMemoryWitness.PrivateTransport();
+        Check(!handler.AllowAutoRedirect && !handler.UseProxy && !handler.UseCookies, "the production handler disables redirects, proxies and cookies");
+        foreach (var (slot, wait) in new[] { (Guid.Empty, TimeSpan.FromSeconds(2)), (Slot, TimeSpan.Zero), (Slot, TimeSpan.FromSeconds(31)) })
+        {
+            try { using var invalid = new AzureBlobMemoryWitness("poefixture", "witness-check", slot, (_, _) => Task.FromResult("fixture"), new Store(), wait); }
+            catch (ArgumentException) { Check(true, "invalid slot or deadline refuses enrollment"); continue; }
+            throw new InvalidOperationException("invalid slot or deadline accepted");
+        }
+        foreach (var token in new[] { "", " ", "invalid token", "bad\nheader", new string('a', 32769), "é" })
+        {
+            var store = new Store();
+            using var witness = new AzureBlobMemoryWitness("poefixture", "witness-check", Slot, (_, _) => Task.FromResult(token), store, TimeSpan.FromSeconds(2));
+            Refused(() => witness.Read(), "malformed token refused");
+            Check(store.Requests == 0, "invalid bearer never reaches transport");
+        }
+
+        foreach (bool atCredential in new[] { true, false })
+        {
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var transport = new CallbackHandler(async (_, _) =>
+            {
+                entered.TrySetResult();
+                await release.Task; // Deliberately disregards cancellation.
+                return new(HttpStatusCode.NotFound);
+            });
+            using var witness = new AzureBlobMemoryWitness("poefixture", "witness-check", Slot, (_, _) =>
+            {
+                if (atCredential) { entered.TrySetResult(); release.Task.GetAwaiter().GetResult(); }
+                return Task.FromResult("fixture");
+            }, transport, TimeSpan.FromMilliseconds(400));
+            var call = Task.Run(() => Refused(() => witness.Read(), "a blocking source or uncancellable transport is deadline bounded"));
+            try
+            {
+                entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                call.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            }
+            finally { release.TrySetResult(); }
+        }
+
+        bool correctRequest = false;
+        string resource = "https://storage.azure.com/";
+        using var client = new HttpClient(new CallbackHandler((request, _) =>
+        {
+            correctRequest = request.Method == HttpMethod.Get && request.Headers.GetValues("Metadata").Single() == "true" &&
+                request.RequestUri!.AbsoluteUri == "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F";
+            var json = $$"""{"resource":"{{resource}}","token_type":"Bearer","access_token":"fixture"}""";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
+        }));
+        string Get() => AzureBlobMemoryWitness.GetVmStorageToken(client, "https://storage.azure.com/.default", default).GetAwaiter().GetResult();
+        Check(Get() == "fixture" && correctRequest, "VM identity requests the Storage resource only at the fixed metadata endpoint");
+        resource = "https://other.invalid/";
+        Refused(() => Get(), "VM identity refuses a token for another resource");
+    }
+
     internal static void Run()
     {
         var store = new Store();
@@ -102,44 +164,62 @@ internal static class MemoryWitnessChecks
         Check(witness.Read() == committed && store.Writes == 2, "conditional finalization preserves the exact reservation ID");
         Refused(() => witness.Advance(Genesis, pending), "stale checkpoint cannot replace the current witness");
         Refused(() => witness.Advance(committed, Genesis), "committed generation cannot rewind");
-        store.Bytes = Initial;
-        store.Race = true;
-        Refused(() => witness.Advance(Genesis, pending), "ETag conflict between read and put refuses");
-        Check(store.Bytes == Initial && store.Writes == 2, "ETag race causes no overwrite");
-        store.LosePut = true;
-        Refused(() => witness.Advance(Genesis, pending), "lost PUT response is ambiguous and sanitizes diagnostics");
-        Check(witness.Read() == pending && store.Writes == 3, "ambiguous write is recoverable by reading and was never retried");
-        store.Bytes = null;
-        Check(witness.Read() == null, "missing witness produces no checkpoint");
-        Refused(() => witness.Advance(Genesis, pending), "absent blob cannot be recreated by Advance");
-        Check(store.Writes == 3, "missing witness produced no writes");
-        foreach (var status in new[] { HttpStatusCode.Redirect, HttpStatusCode.Forbidden, HttpStatusCode.ServiceUnavailable })
+        var contention = new Store { Race = true };
+        using (var competing = Make(contention))
         {
-            store.GetStatus = status;
-            Refused(() => witness.Read(), "GET refuses " + (int)status);
+            Refused(() => competing.Advance(Genesis, pending), "ETag conflict between read and put refuses");
+            Check(contention.Bytes == Initial && contention.Writes == 0, "ETag race causes no overwrite");
         }
-        store.GetStatus = null;
-        store.Bytes = Initial;
+        var ambiguous = new Store { LosePut = true };
+        using (var recovering = Make(ambiguous))
+        {
+            Refused(() => recovering.Advance(Genesis, pending), "lost PUT response is ambiguous and sanitizes diagnostics");
+            Check(recovering.Read() == pending && ambiguous.Writes == 1, "ambiguous write is recoverable by reading and was never retried");
+        }
+        VerifyTransportAndCredentials();
+        var empty = new Store { Bytes = null };
+        using (var missing = Make(empty))
+        {
+            Check(missing.Read() == null, "missing witness produces no checkpoint");
+            Refused(() => missing.Advance(Genesis, pending), "absent blob cannot be recreated by Advance");
+            Check(empty.Writes == 0, "missing witness produced no writes");
+        }
+        var payloads = new Store();
+        using var decoder = Make(payloads);
+        foreach (var status in new[] { HttpStatusCode.PartialContent, HttpStatusCode.Redirect, HttpStatusCode.Forbidden, HttpStatusCode.ServiceUnavailable })
+        {
+            payloads.GetStatus = status;
+            Refused(() => decoder.Read(), "GET refuses " + (int)status);
+        }
+        payloads.GetStatus = null;
+        payloads.Bytes = Initial;
         foreach (var tag in new[] { null, EntityTagHeaderValue.Any, new EntityTagHeaderValue("\"weak\"", true) })
         {
-            store.ServedTag = tag;
-            Refused(() => witness.Read(), "missing, wildcard or weak ETag refuses " + (tag?.ToString() ?? "(missing)"));
+            payloads.ServedTag = tag;
+            Refused(() => decoder.Read(), "missing, wildcard or weak ETag refuses " + (tag?.ToString() ?? "(missing)"));
         }
-        store.ServedTag = new("\"a\"");
+        payloads.ServedTag = new("\"a\"");
         foreach (var invalid in new[] { Initial.Replace("\"version\":1", "\"version\":2"), Initial.Replace("\"generation\":0", "\"generation\":0,\"generation\":0"),
                      Initial.Replace("\"reservationId\":null,", ""), Initial.Replace("committed", "pending"), Initial.Replace("\"phase\"", "\"unexpected\"") })
         {
-            store.Bytes = invalid;
-            Refused(() => witness.Read(), "malformed or unsupported checkpoint refuses");
+            payloads.Bytes = invalid;
+            Refused(() => decoder.Read(), "malformed or unsupported checkpoint refuses");
         }
-        store.Bytes = Initial.PadRight(1024);
-        Check(witness.Read() == Genesis, "exactly 1024 bytes is a valid bounded witness");
-        store.Bytes = Initial.PadRight(1025);
+        payloads.Bytes = Initial.PadRight(1024);
+        Check(decoder.Read() == Genesis, "exactly 1024 bytes is a valid bounded witness");
+        payloads.Bytes = Initial.PadRight(1025);
         foreach (bool chunked in new[] { false, true })
         {
-            store.Chunked = chunked;
-            Refused(() => witness.Read(), "oversize checkpoint refuses for chunked=" + chunked);
+            payloads.Chunked = chunked;
+            Refused(() => decoder.Read(), "oversize checkpoint refuses for chunked=" + chunked);
         }
+        payloads.Bytes = Initial.Replace("committed", "unknown");
+        Refused(() => decoder.Read(), "unknown phase cannot be interpreted as committed");
+        payloads.Bytes = Initial.Insert(1, "\"extra\":null,");
+        Refused(() => decoder.Read(), "additional field in an otherwise valid checkpoint is refused");
+        payloads.Bytes = Initial;
+        payloads.PutStatus = HttpStatusCode.OK;
+        Refused(() => decoder.Advance(Genesis, pending), "a 200 PUT does not acknowledge a committed write");
         foreach (var (account, container) in new[] { ("other.example", "private"), ("store", "../secret"), ("store", "blob?sig=text"), ("store", "aa--bb") })
         {
             try { using var invalid = new AzureBlobMemoryWitness(account, container, Slot, (_, _) => Task.FromResult("fixture")); }
@@ -172,6 +252,26 @@ internal static class MemoryWitnessChecks
                 Check(mounted.Host.Completion.IsFaulted, "loss of witness access faults the mounted host");
             }
             Check(liveFixture.Disposed, "host disposal closes the witness transport");
+            var rewind = new Store();
+            using (var stale = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(rewind), TimeProvider.System)!)
+            {
+                // The mounted instance never observes the other host's writes. Azure gives a restored
+                // copy a fresh strong ETag even when its bytes match the original checkpoint exactly.
+                using var writer = Make(rewind);
+                writer.Advance(Genesis, pending);
+                writer.Advance(pending, committed);
+                rewind.Bytes = Initial;
+                rewind.ServedTag = new("\"restored\"");
+                Refused(() => stale.Host.Export(authority.Session), "restoring an old blob with a fresh ETag withholds a live export");
+                Check(stale.Host.Completion.IsFaulted && rewind.Writes == 2, "blob rewind stops the stale host without a repair write");
+            }
+            var absent = new Store { Bytes = null };
+            try { using var unexpected = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(absent), TimeProvider.System); throw new InvalidOperationException("Absent witness was accepted"); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("checkpoint", StringComparison.OrdinalIgnoreCase))
+            {
+                Check(absent.Disposed && absent.Writes == 0, "an absent enrolled blob refuses the mounted host and releases its resources");
+            }
+            if (!absent.Disposed || absent.Writes != 0 || absent.Requests != 1) throw new InvalidOperationException("absent witness mounted or repaired");
             var later = new Store { Bytes = Initial.Replace("\"generation\":0", "\"generation\":1") };
             try { using var unexpected = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(later), TimeProvider.System); }
             catch (InvalidOperationException error) when (error.Message.Contains("checkpoint", StringComparison.OrdinalIgnoreCase))

@@ -524,6 +524,11 @@ internal static class RoomsPilot
         return true;
     });
 
+    internal static void SelectHostSqlite()
+    {
+        if (OperatingSystem.IsWindows()) _ = WindowsSqlite.Value;
+    }
+
     internal static Version CheckSqliteVersion(string? value)
     {
         if (!Version.TryParse(value, out var version) || version < new Version(3, 37, 0))
@@ -543,11 +548,7 @@ internal static class RoomsPilot
             server.NotAfter.ToUniversalTime() <= DateTime.UtcNow ||
             !server.GetCertHashString(HashAlgorithmName.SHA256).Equals(options.ServerCertificate, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Rooms requires a valid pinned server-auth certificate for 127.0.0.1.");
-        if (OperatingSystem.IsWindows())
-        {
-            // Use Windows' SQLite only in the Rooms process. No sidecar or native extraction in a restricted worker.
-            _ = WindowsSqlite.Value;
-        }
+        SelectHostSqlite();
         // Read the version from the same provider as the store, before schema initialization.
         using (var probe = new SqliteConnection("Data Source=:memory:;Pooling=False"))
         {
