@@ -109,6 +109,7 @@ public static class AgentBroker
         try
         {
             if (settings.Provider=="antigravity") AntigravityCli.CheckProfile(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            if (role=="Author" && AgentRole.ProviderFor(role,settings.Provider)=="codex") CodexAuthorPolicy.Check(new Poe.Runtime.Windows.Collaboration.WindowsManagedPolicyProbe(settings.Sid));
             var disconnected=client.ReadAsync(new byte[1],limit.Token).AsTask();
             var response=SubscriptionCli.Invoke(role,settings.Executable,prompt,limit.Token,settings.Provider);
             if (await Task.WhenAny(response,disconnected)==disconnected)

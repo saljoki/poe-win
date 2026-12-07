@@ -65,6 +65,17 @@ try {
     . (Join-Path $PSScriptRoot RoleIdentity.ps1)
     Assert-PoeRoleProviders $AuthorProvider $ReviewerProvider $AllowSameProvider.IsPresent
     Assert-PoeRoles -Root $root -AuthorId $authorSid.Value -ReviewerId $reviewerSid.Value
+    # #72: a Codex author reads %ProgramData%\OpenAI\Codex even with --ignore-user-config, and refuses its turn while
+    # anyone other than an administrator could create it. Keep the parent as a folder only administrators can change.
+    if ($AuthorProvider -eq 'codex') {
+        . (Join-Path $PSScriptRoot RoomSeats.ps1)
+        $openAi = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'OpenAI'
+        $evidence = Get-PoeFolderEvidence $openAi
+        if ($evidence.Exists -and -not (Test-PoeProgramDataGuard $evidence)) {
+            throw "$openAi exists and lets an account other than Administrators, SYSTEM or TrustedInstaller create, write, delete or change permissions in it, or is not a plain folder owned by them. Correct its owner and access rules, or remove it, then run this script again."
+        }
+        if (-not $evidence.Exists) { New-PoeProgramDataGuard $openAi }
+    }
     foreach ($name in @('PoeWin-Author','PoeWin-Reviewer','PoeWin-Overnight')) { Assert-PoeTask $name $tag }
     . (Join-Path $PSScriptRoot OvernightTargets.ps1)
     $units = if ($PSBoundParameters.ContainsKey('MaxUnitsPerRun')) { $MaxUnitsPerRun } else { $null }

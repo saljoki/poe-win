@@ -16,12 +16,12 @@ public static class SubscriptionCli
                 RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardInputEncoding=new UTF8Encoding(false) };
             provider=AgentRole.ProviderFor(role,provider);
             if (provider=="antigravity") return await AntigravityCli.Run(start,prompt,cancel);
-            string[] args=role=="Author" ? ["exec","--skip-git-repo-check","--sandbox","read-only","--ephemeral",
-                "--ignore-user-config","--ignore-rules","--disable","apps","--disable","multi_agent",
-                "--disable","unified_exec","-c","web_search=\"disabled\"","--disable","shell_tool","--output-last-message",output,"-"] :
+            string[] args=role=="Author" ? CodexAuthorArguments(output) :
                 ["-p","--tools","","--setting-sources","","--settings","{\"disableAllHooks\":true}","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--disable-slash-commands","--no-session-persistence","--output-format","text"];
             foreach (var arg in args) start.ArgumentList.Add(arg);
-            foreach (string key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN"})
+            // CODEX_HOME would move Codex's home, and with it the .env that the author guard checks, out of the role
+            // account's profile; OPENAI_BASE_URL would redirect its requests (#72).
+            foreach (string key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CODEX_HOME","OPENAI_BASE_URL"})
                 start.Environment.Remove(key);
             using var proc=Process.Start(start) ?? throw new IOException("Agent did not start");
             try
@@ -45,6 +45,17 @@ public static class SubscriptionCli
         }
         finally { await RemoveTurnDirectory(cwd); }
     }
+
+    // #72: the overnight author's tool-free turn, audited against Codex rust-v0.174.0 (2d42293d1d32079068f1e4ed8aa70fdbf146ec01,
+    // npm @openai/codex@0.174.0-win32-x64). The evidence for each switch is in docs/collaboration/providers.md. It is a separate
+    // list from the Rooms seat vector in NativeInvocation, which keeps its own pin.
+    internal static string[] CodexAuthorArguments(string output) =>
+        ["exec","--strict-config","--skip-git-repo-check","--sandbox","read-only","--ephemeral","--ignore-user-config","--ignore-rules",
+            "--disable","apps","--disable","plugins","--disable","multi_agent","--disable","multi_agent_v2","--disable","unified_exec",
+            "--disable","shell_tool","--disable","view_image","--disable","goals","--disable","image_generation","--disable","hooks",
+            "--disable","sleep_tool","--disable","code_mode_host",
+            "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","tools.update_plan.enabled=false",
+            "-c","cloud.skills.enabled=false","-c","agents.enabled=false","--output-last-message",output,"-"];
 
     static async Task RemoveTurnDirectory(string path)
     {

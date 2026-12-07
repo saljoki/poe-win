@@ -114,12 +114,21 @@ static class OvernightChecks
         File.WriteAllText(Path.Combine(state,"PAUSE"),"operator");
         int calls=handler.Calls;
         Check(!Tick() && calls==handler.Calls,"paused scheduler makes zero provider requests");
-        foreach (string role in new[]{"Author","Reviewer"})
+        // #72: a Codex home or endpoint set for the host never reaches the author's CLI.
+        Environment.SetEnvironmentVariable("CODEX_HOME",Path.Combine(Path.GetTempPath(),"poe-codex-home-elsewhere"));
+        Environment.SetEnvironmentVariable("OPENAI_BASE_URL","http://127.0.0.1:9/");
+        try
         {
-            using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            string output=SubscriptionCli.Invoke(role,Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult();
-            Check(output=="fixture result",role+" native CLI adapter with an offline executable");
+            foreach (string role in new[]{"Author","Reviewer"})
+            {
+                using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                string output=SubscriptionCli.Invoke(role,Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult();
+                Check(output=="fixture result",role+" native CLI adapter with an offline executable");
+            }
+            Check(true,"Codex author runs the vector audited against 0.174.0 without CODEX_HOME or OPENAI_BASE_URL");
         }
+        finally { Environment.SetEnvironmentVariable("CODEX_HOME",null); Environment.SetEnvironmentVariable("OPENAI_BASE_URL",null); }
+        CodexAuthorPolicyChecks(Check);
     }
 
     static void MultiTarget(string home,Action<bool,string> Check)
@@ -642,6 +651,37 @@ static class OvernightChecks
         }
     }
 
+    // #72: the author refuses to start Codex while any source it reads despite --ignore-user-config exists.
+    sealed class PolicyProbe(string? present, Poe.Runtime.Windows.Collaboration.ManagedSourceState state) : Poe.Runtime.Windows.Collaboration.IManagedPolicyProbe
+    {
+        internal readonly List<string> Seen=[];
+        public Poe.Runtime.Windows.Collaboration.ManagedSourceState Observe(Poe.Runtime.Windows.Collaboration.ManagedPolicySource source)
+        {
+            Seen.Add(source.Reason);
+            return source.Reason==present ? state : Poe.Runtime.Windows.Collaboration.ManagedSourceState.Absent;
+        }
+    }
+    static void CodexAuthorPolicyChecks(Action<bool,string> check)
+    {
+        var clean=new PolicyProbe(null,default);
+        CodexAuthorPolicy.Check(clean);
+        string[] codex=["codex.system_config_parent","codex.system_config_directory","codex.machine_policy_key_64","codex.machine_policy_key_32","codex.home_env_file"];
+        check(codex.All(clean.Seen.Contains) && clean.Seen.All(r=>r.StartsWith("codex.",StringComparison.Ordinal)),
+            "Codex author inspects the system config folder and its guard, both policy keys and the home .env, and nothing of Claude's");
+        foreach (string reason in codex)
+            foreach (var state in new[]{Poe.Runtime.Windows.Collaboration.ManagedSourceState.Present,Poe.Runtime.Windows.Collaboration.ManagedSourceState.Unreadable})
+            {
+                try { CodexAuthorPolicy.Check(new PolicyProbe(reason,state)); throw new Exception("Codex author started despite "+reason); }
+                catch (ProviderStop stop)
+                {
+                    check(stop is {Provider:"codex",Status:"setup"} && stop.Reason=="policy:"+reason && stop.Message.Contains("cannot switch off"),
+                        $"Codex author defers the provider when {reason} is {state.ToString().ToLowerInvariant()}");
+                }
+            }
+        try { CodexAuthorPolicy.Check(new PolicyProbe("claude.machine_policy_key_64",Poe.Runtime.Windows.Collaboration.ManagedSourceState.Present)); check(true,"a Claude policy source does not stop the Codex author"); }
+        catch (ProviderStop) { check(false,"a Claude policy source does not stop the Codex author"); }
+    }
+
     public static bool CliStub(string[] args)
     {
         if (args.Length==0 || args[0] is not ("exec" or "-p")) return false;
@@ -650,7 +690,18 @@ static class OvernightChecks
         if (native) DeniedCredential();
         if (args[0]=="exec")
         {
-            if (!args.Contains("read-only") || !args.Contains("shell_tool") || args[^1]!="-") throw new Exception("Bad Codex flags");
+            // #72: the exact vector audited against Codex rust-v0.174.0. This list is kept here independently of the
+            // adapter, so a change to the author's flags needs a deliberate change to the fixture too.
+            string[] audited=["exec","--strict-config","--skip-git-repo-check","--sandbox","read-only","--ephemeral","--ignore-user-config","--ignore-rules",
+                "--disable","apps","--disable","plugins","--disable","multi_agent","--disable","multi_agent_v2","--disable","unified_exec",
+                "--disable","shell_tool","--disable","view_image","--disable","goals","--disable","image_generation","--disable","hooks",
+                "--disable","sleep_tool","--disable","code_mode_host",
+                "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","tools.update_plan.enabled=false",
+                "-c","cloud.skills.enabled=false","-c","agents.enabled=false","--output-last-message","OUTPUT","-"];
+            int at=Array.IndexOf(args,"--output-last-message");
+            if (at<0 || at+1>=args.Length || !args.Select((a,i)=>i==at+1?"OUTPUT":a).SequenceEqual(audited)) throw new Exception("Bad Codex flags");
+            foreach (string name in new[]{"CODEX_HOME","OPENAI_BASE_URL","OPENAI_API_KEY"})
+                if (Environment.GetEnvironmentVariable(name)!=null) throw new Exception("Codex inherited "+name);
             if (native && !prompt.Contains("Replace old with new.")) throw new Exception("Missing fixture spec");
             File.WriteAllText(args[Array.IndexOf(args,"--output-last-message")+1],native?"[{\"path\":\"src/result.txt\",\"content\":\"new\"}]":"fixture result");
         }

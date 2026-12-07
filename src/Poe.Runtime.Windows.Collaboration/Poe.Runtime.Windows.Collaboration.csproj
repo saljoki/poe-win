@@ -11,6 +11,7 @@
     <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration.Tests" />
     <!-- The rooms-seat worker entry and the enrolment record reader. -->
     <InternalsVisibleTo Include="PoeWin" />
+    <InternalsVisibleTo Include="PoeWin.Tests" />
     <InternalsVisibleTo Include="Poe.Collaboration.Integration.Tests" />
   </ItemGroup>
 </Project>
