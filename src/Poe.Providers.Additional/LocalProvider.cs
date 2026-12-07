@@ -16,6 +16,7 @@ public sealed record RoomGeneration(Guid RoomId,Guid ProviderId,int OutputTokens
 public sealed class LocalProvider : IProviderAdapter
 {
     public const string Endpoint="http://127.0.0.1:11434/api/chat";
+    public const string InventoryEndpoint="http://127.0.0.1:11434/api/tags";
     public const string Model="fixture-local:checked";
     public const int MaxReplyBytes=32*1024;
     public const int MaxRetrySeconds=3600;
@@ -99,21 +100,15 @@ public sealed class LocalProvider : IProviderAdapter
         try
         {
             using var client=new HttpClient(transport,disposeHandler:false){Timeout=Timeout.InfiniteTimeSpan};
+            bool pinned=await VerifyModelAsync(client,stop.Token);
+            stop.Token.ThrowIfCancellationRequested();
+            if (clock.GetUtcNow()>=turn.DeadlineUtc) return Stop(TurnStatus.TimedOut,"turn.timed-out");
+            if (!pinned) return Stop(TurnStatus.Denied,"local.verify-model-inventory");
             using var request=new HttpRequestMessage(HttpMethod.Post,Endpoint){Content=JsonContent.Create(new {
                 model=Model,messages=new[]{new {role="user",content=prompt}},stream=false,truncate=false,shift=false,
                 options=new {num_ctx=enrollment.ContextTokens,num_predict=room.OutputTokens}
             })};
-            var send=client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,stop.Token);
-            HttpResponseMessage headers;
-            try { headers=await send.WaitAsync(stop.Token); }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested)
-            {
-                // A fixture transport may ignore cancellation. Dispose any eventual
-                // response without delaying settlement of the operator's turn.
-                _=ReleaseLateResponse(send);
-                throw;
-            }
-            using var response=headers;
+            using var response=await SendHeadersAsync(client,request,stop.Token);
             stop.Token.ThrowIfCancellationRequested();
             if (response.StatusCode==HttpStatusCode.TooManyRequests)
             {
@@ -126,11 +121,8 @@ public sealed class LocalProvider : IProviderAdapter
             if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized) return Stop(TurnStatus.AuthRequired,"auth.verify-local-server");
             if ((int)response.StatusCode is >=300 and <400) return Stop(TurnStatus.Denied,"local.refused-redirect");
             if (response.StatusCode!=HttpStatusCode.OK) return Stop(TurnStatus.Unknown,"turn.unknown-no-retry");
-            if (response.Content.Headers.ContentLength>MaxReplyBytes) return Stop(TurnStatus.Failed,"reply.too-large");
-            await using var body=await response.Content.ReadAsStreamAsync(stop.Token).WaitAsync(stop.Token);
-            byte[] bytes=new byte[MaxReplyBytes+1];
-            int length=await body.ReadAtLeastAsync(bytes,bytes.Length,false,stop.Token).AsTask().WaitAsync(stop.Token);
-            var result=length>MaxReplyBytes?Stop(TurnStatus.Failed,"reply.too-large"):ReadReply(bytes.AsMemory(0,length),room.OutputTokens);
+            var bytes=await ReadBoundedAsync(response.Content,stop.Token);
+            var result=bytes.HasValue ? ReadReply(bytes.Value,room.OutputTokens) : Stop(TurnStatus.Failed,"reply.too-large");
             stop.Token.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.DeadlineUtc) return Stop(TurnStatus.TimedOut,"turn.timed-out");
             return result;
@@ -139,6 +131,43 @@ public sealed class LocalProvider : IProviderAdapter
         catch(OperationCanceledException) when(deadline.IsCancellationRequested) {return Stop(TurnStatus.TimedOut,"turn.timed-out");}
         catch(Exception e) when(e is IOException or HttpRequestException or OperationCanceledException)
         {return Stop(TurnStatus.Unknown,"turn.unknown-no-retry");}
+    }
+
+    async Task<bool> VerifyModelAsync(HttpClient client,CancellationToken cancellation)
+    {
+        try
+        {
+            using var request=new HttpRequestMessage(HttpMethod.Get,InventoryEndpoint);
+            using var response=await SendHeadersAsync(client,request,cancellation);
+            if (response.StatusCode!=HttpStatusCode.OK) return false;
+            var bytes=await ReadBoundedAsync(response.Content,cancellation);
+            return bytes.HasValue && OllamaInventory.Matches(bytes.Value,Model,enrollment.ApprovedDigest);
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { return false; }
+        catch (Exception e) when (e is IOException or HttpRequestException) { return false; }
+    }
+
+    static async Task<HttpResponseMessage> SendHeadersAsync(HttpClient client,HttpRequestMessage request,CancellationToken cancellation)
+    {
+        var send=client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,cancellation);
+        try { return await send.WaitAsync(cancellation); }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            // A fixture transport may ignore cancellation. Dispose any eventual
+            // response without delaying settlement of the operator's turn.
+            _=ReleaseLateResponse(send);
+            throw;
+        }
+    }
+
+    static async Task<ReadOnlyMemory<byte>?> ReadBoundedAsync(HttpContent content,CancellationToken cancellation)
+    {
+        if (content.Headers.ContentLength>MaxReplyBytes) return null;
+        await using var body=await content.ReadAsStreamAsync(cancellation).WaitAsync(cancellation);
+        byte[] bytes=new byte[MaxReplyBytes+1];
+        int length=await body.ReadAtLeastAsync(bytes,bytes.Length,false,cancellation).AsTask().WaitAsync(cancellation);
+        if (length>MaxReplyBytes) return null;
+        return bytes.AsMemory(0,length);
     }
 
     static async Task ReleaseLateResponse(Task<HttpResponseMessage> send)
