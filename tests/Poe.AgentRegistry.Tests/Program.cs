@@ -10,6 +10,9 @@ var tests = new (string Name, Func<Fixture, Task> Run)[] {
     ("three participants, room-local roles and two-seat compatibility", Rosters),
     ("only the authenticated operator manages the registry", Authorization),
     ("stale identities and forged or unentitled capabilities fail closed", Forged),
+    ("host revocation prevents all adapter probes and database writes", RevokedBeforeContact),
+    ("revocation during enrollment stops the next probe or commit", RevokedDuringEnrollment),
+    ("unknown host entitlement permits disabled staging but no active seat", UnknownEntitlement),
     ("health, revocation, safe errors and offline disable", Revocation),
     ("competing connections cannot return a stale roster or grant", Race),
     ("cancelled probes and interrupted audit writes roll back", Rollback),
@@ -124,6 +127,97 @@ static async Task Forged(Fixture f)
     adapter.Report = pin with { Capabilities = [] };
     var enabled = await f.Enable(a);
     Assert((await f.Registry.InspectAsync(f.Caller, enabled.AgentId, default)).Registration.Capabilities.IsEmpty);
+}
+
+static async Task RevokedBeforeContact(Fixture f)
+{
+    var (enabled, available, disabled) = await f.Three();
+    enabled = await f.Enable(enabled);
+    available = await f.Enable(available);
+    using var observerDb = f.Open();
+    var observer = new AgentInventory(observerDb, f.Caller.ActorId, f.Resolve, Fixture.ContainsCredential);
+    var entries = observer.List(f.Caller, null, 100);
+    var audit = observer.ReadAudit(f.Caller, 0, 100);
+    var source = f.Bindings[available.EnrollmentId].Approved;
+    var other = new TestAdapter(source);
+    f.Bindings[available.EnrollmentId] = new(source, other);
+
+    foreach (var (policy, hostEnabled) in new[] {
+        (Entitlement.Denied, true), (Entitlement.Permitted, false) })
+    {
+        TestAdapter Revoke(Guid enrollment, AgentRegistration pin)
+        {
+            // A torn-down adapter would report Unavailable if contacted. The host's denial takes precedence.
+            var adapter = new TestAdapter(pin) { OnDiscover = () => throw new InvalidOperationException("revoked adapter") };
+            f.Bindings[enrollment] = new(pin with { Enabled = hostEnabled, PolicyStatus = policy }, adapter);
+            return adapter;
+        }
+
+        var newId = Guid.NewGuid();
+        var newAdapter = Revoke(newId, source with { AgentId = Guid.NewGuid() });
+        var disabledAdapter = Revoke(disabled.EnrollmentId, f.Bindings[disabled.EnrollmentId].Approved);
+        var enabledAdapter = Revoke(enabled.EnrollmentId, f.Bindings[enabled.EnrollmentId].Approved);
+
+        await Reject(ErrorCode.Denied, () => f.Registry.EnrollAsync(f.Caller, newId, default));
+        await Reject(ErrorCode.Denied, () => f.Enable(disabled));
+        await Reject(ErrorCode.Denied, () => f.Roster(Guid.NewGuid(), [Seat(available), Seat(enabled)]));
+        var inspection = await f.Registry.InspectAsync(f.Caller, enabled.AgentId, default);
+        Assert(!inspection.Registration.Enabled && inspection.Registration.Capabilities.IsEmpty &&
+            inspection.Health == ProviderHealth.Denied);
+        Assert(new[] { newAdapter, disabledAdapter, enabledAdapter, other }.All(a => a.DiscoverCalls == 0 && a.HealthCalls == 0),
+            "Rejected enrollment, enable, inspection and roster must make zero probes across all seats");
+        Assert(observer.List(f.Caller, null, 100).SequenceEqual(entries) && observer.ReadAudit(f.Caller, 0, 100).SequenceEqual(audit),
+            "A rejected operation must preserve durable entries, revisions and audit history");
+    }
+}
+
+static async Task UnknownEntitlement(Fixture f)
+{
+    var (other, _, _) = await f.Three();
+    other = await f.Enable(other);
+    var permitted = f.Bindings[other.EnrollmentId].Approved with { AgentId = Guid.NewGuid() };
+    var pending = permitted with { PolicyStatus = Entitlement.Unknown };
+    var adapter = new TestAdapter(permitted);
+    var id = f.Add(new(pending, adapter));
+    var entry = await f.Registry.EnrollAsync(f.Caller, id, default);
+    Assert(!entry.Enabled && adapter.DiscoverCalls == 1 && adapter.HealthCalls == 1);
+    var status = await f.Registry.InspectAsync(f.Caller, entry.AgentId, default);
+    Assert(!status.Registration.Enabled && status.Registration.PolicyStatus == Entitlement.Unknown &&
+        status.Health == ProviderHealth.Ready && status.Registration.Capabilities.Contains(Capability.StructuredResponse));
+    await Reject(ErrorCode.Denied, () => f.Enable(entry));
+
+    f.Bindings[id] = new(permitted, adapter);
+    entry = await f.Enable(entry);
+    f.Bindings[id] = new(pending, adapter);
+    await Reject(ErrorCode.Denied, () => f.Roster(Guid.NewGuid(), [Seat(other), Seat(entry)]));
+    Assert(f.Registry.ReadAudit(f.Caller, 0, 100).Where(e => e.AgentId == entry.AgentId)
+        .Select(e => e.Change).SequenceEqual(new[] { RegistryChange.Enrolled, RegistryChange.Enabled }));
+}
+
+static async Task RevokedDuringEnrollment(Fixture f)
+{
+    var (existing, _, _) = await f.Three();
+    var source = f.Bindings[existing.EnrollmentId].Approved;
+    using var observerDb = f.Open();
+    var observer = new AgentInventory(observerDb, f.Caller.ActorId, f.Resolve, Fixture.ContainsCredential);
+    var entries = observer.List(f.Caller, null, 100);
+    var audit = observer.ReadAudit(f.Caller, 0, 100);
+
+    foreach (bool duringHealth in new[] { false, true })
+    {
+        var pin = source with { AgentId = Guid.NewGuid() };
+        var adapter = new TestAdapter(pin);
+        var enrollment = f.Add(new(pin, adapter));
+        void Revoke() => f.Bindings[enrollment] = new(pin with { PolicyStatus = Entitlement.Denied }, adapter);
+        if (duringHealth) adapter.Probe = () => { Revoke(); return Task.CompletedTask; };
+        else adapter.OnDiscover = Revoke;
+
+        await Reject(ErrorCode.Denied, () => f.Registry.EnrollAsync(f.Caller, enrollment, default));
+        Assert(adapter.DiscoverCalls == 1 && adapter.HealthCalls == (duringHealth ? 1 : 0),
+            "Revoking during discovery must stop the health probe");
+        Assert(observer.List(f.Caller, null, 100).SequenceEqual(entries) && observer.ReadAudit(f.Caller, 0, 100).SequenceEqual(audit),
+            "A rejected operation must preserve durable entries, revisions and audit history");
+    }
 }
 
 static async Task Revocation(Fixture f)
@@ -271,7 +365,7 @@ static async Task Foreign(Fixture f)
 }
 
 static AgentSelection Seat(InventoryEntry entry) => new(new(entry.AgentId, "builder"), entry.Revision, [Capability.StructuredResponse]);
-static void Assert(bool condition) { if (!condition) throw new Exception("Assertion failed"); }
+static void Assert(bool condition, string message = "Assertion failed") { if (!condition) throw new Exception(message); }
 static async Task Reject(ErrorCode code, Func<Task> operation)
 {
     try { await operation(); }
@@ -328,10 +422,18 @@ sealed class TestAdapter(AgentRegistration registration) : IProviderAdapter
 {
     public AgentRegistration Report = registration;
     public ProviderHealth Health = ProviderHealth.Ready;
+    public int DiscoverCalls, HealthCalls;
+    public Action? OnDiscover;
     public Func<Task>? Probe;
-    public Task<AgentRegistration> DiscoverAsync(CancellationToken cancellation) => Task.FromResult(Report);
+    public Task<AgentRegistration> DiscoverAsync(CancellationToken cancellation)
+    {
+        DiscoverCalls++;
+        OnDiscover?.Invoke();
+        return Task.FromResult(Report);
+    }
     public async Task<ProviderHealth> HealthAsync(CancellationToken cancellation)
     {
+        HealthCalls++;
         if (Probe != null) await Probe();
         return Health;
     }

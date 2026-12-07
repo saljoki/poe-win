@@ -66,7 +66,7 @@ public sealed class AgentInventory
     {
         Authorize(caller);
         var stored = store.Get(agentId);
-        var observed = await DiscoverAsync(stored.Entry.EnrollmentId, stored.Fingerprint, cancellation);
+        var observed = await DiscoverAsync(stored.Entry.EnrollmentId, stored.Fingerprint, cancellation, inspectOnly: true);
         cancellation.ThrowIfCancellationRequested();
         store.RequireCurrent([stored.Entry]);
         return new(stored.Entry, observed.Registration with
@@ -118,21 +118,30 @@ public sealed class AgentInventory
             var stored = store.Get(seat.Participant.AgentId);
             if (stored.Entry.Revision != seat.ExpectedRevision) throw new ContractException(ErrorCode.StaleVersion);
             if (!stored.Entry.Enabled) throw new ContractException(ErrorCode.Denied);
+            RequireHostApproval(stored);
+            entries.Add(stored);
+        }
+        // Catch a revoked seat anywhere in the roster before contacting even the first provider.
+        foreach (var (seat, stored) in seats.Zip(entries))
+        {
             var observed = await DiscoverAsync(stored.Entry.EnrollmentId, stored.Fingerprint, cancellation);
             if (!observed.Registration.Enabled || observed.Health != ProviderHealth.Ready ||
                 !seat.Requested.All(observed.Registration.Capabilities.Contains))
                 throw new ContractException(ErrorCode.Denied);
-            entries.Add(stored);
         }
         cancellation.ThrowIfCancellationRequested();
         // All revisions must coexist, including when the operator edits the first seat while probing the last.
-        foreach (var entry in entries)
-        {
-            var pin = Resolve(entry.Entry.EnrollmentId, entry.Fingerprint).Enrollment.Approved;
-            if (!pin.Enabled || pin.PolicyStatus != Entitlement.Permitted) throw new ContractException(ErrorCode.Denied);
-        }
+        foreach (var entry in entries) RequireHostApproval(entry);
         store.RequireCurrent(entries.Select(stored => stored.Entry));
         return new(roomId, seats);
+    }
+
+    static bool HostRevoked(AgentRegistration pin) => !pin.Enabled || pin.PolicyStatus == Entitlement.Denied;
+
+    void RequireHostApproval(RegistryStore.Stored stored)
+    {
+        var pin = Resolve(stored.Entry.EnrollmentId, stored.Fingerprint).Enrollment.Approved;
+        if (!pin.Enabled || pin.PolicyStatus != Entitlement.Permitted) throw new ContractException(ErrorCode.Denied);
     }
 
     (HostEnrollment Enrollment, string Fingerprint) Resolve(Guid enrollmentId, string? expectedFingerprint)
@@ -159,11 +168,18 @@ public sealed class AgentInventory
     }
 
     async Task<(AgentRegistration Registration, ProviderHealth Health, string Fingerprint)> DiscoverAsync(
-        Guid enrollmentId, string? expectedFingerprint, CancellationToken cancellation)
+        Guid enrollmentId, string? expectedFingerprint, CancellationToken cancellation, bool inspectOnly = false)
     {
         cancellation.ThrowIfCancellationRequested();
         var (binding, fingerprint) = Resolve(enrollmentId, expectedFingerprint);
+        (AgentRegistration, ProviderHealth, string) HostRefusal(AgentRegistration pin)
+        {
+            if (!inspectOnly) throw new ContractException(ErrorCode.Denied);
+            return (pin with { Enabled = false, Capabilities = [] }, ProviderHealth.Denied, fingerprint);
+        }
+
         var pin = binding.Approved;
+        if (HostRevoked(pin)) return HostRefusal(pin);
         var adapter = binding.Adapter ?? throw new ContractException(ErrorCode.Unavailable);
         var reported = await Probe(adapter.DiscoverAsync, cancellation);
         if (reported is null) throw new ContractException(ErrorCode.Denied);
@@ -171,17 +187,16 @@ public sealed class AgentInventory
         if (reported.AgentId != pin.AgentId || reported.ProviderId != pin.ProviderId || reported.ModelId != pin.ModelId ||
             reported.ExecutionProfile != pin.ExecutionProfile || !reported.Capabilities.All(pin.Capabilities.Contains))
             throw new ContractException(ErrorCode.Denied);
+        // A revocation during discovery stops the next probe. A revocation during health stops the pending change.
+        pin = Resolve(enrollmentId, fingerprint).Enrollment.Approved;
+        if (HostRevoked(pin)) return HostRefusal(pin);
         var health = await Probe(adapter.HealthAsync, cancellation);
         if (!Enum.IsDefined(health)) throw new ContractException(ErrorCode.Denied);
-        // Host entitlement may have changed while the adapter was answering.
         pin = Resolve(enrollmentId, fingerprint).Enrollment.Approved;
-        var entitlement = pin.PolicyStatus == Entitlement.Denied || reported.PolicyStatus == Entitlement.Denied
-            ? Entitlement.Denied : pin.PolicyStatus == reported.PolicyStatus ? pin.PolicyStatus : Entitlement.Unknown;
-        return (reported with
-        {
-            Enabled = pin.Enabled && reported.Enabled && entitlement == Entitlement.Permitted,
-            PolicyStatus = entitlement
-        }, health, fingerprint);
+        if (HostRevoked(pin)) return HostRefusal(pin);
+        var entitlement = reported.PolicyStatus == Entitlement.Denied ? Entitlement.Denied :
+            pin.PolicyStatus == reported.PolicyStatus ? pin.PolicyStatus : Entitlement.Unknown;
+        return (reported with { Enabled = reported.Enabled && entitlement == Entitlement.Permitted, PolicyStatus = entitlement }, health, fingerprint);
     }
 
     static async Task<T> Probe<T>(Func<CancellationToken, Task<T>> operation, CancellationToken cancellation)
