@@ -565,6 +565,7 @@ internal static class RoomsPilot
             var parent = dir.Parent;
             if (parent == null || !parent.Exists || dir.LinkTarget != null)
                 throw new UnauthorizedAccessException("Rooms data requires an existing private parent.");
+            if (File.Exists(path)) throw new UnauthorizedAccessException("Rooms data requires a directory.");
             CheckPrivate(parent);
             if (OperatingSystem.IsWindows())
             {

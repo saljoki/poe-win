@@ -1,4 +1,8 @@
-using System.Net.NetworkInformation;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -8,16 +12,22 @@ using Poe.Contracts;
 
 internal static class HostFeatureChecks
 {
-    internal static async Task Run(X509Certificate2 server, X509Certificate2 peer)
+    internal static async Task Run(X509Certificate2 server, X509Certificate2 peer, bool loopback)
     {
         string data = Integration.PrivateDirectory();
         string config = Path.Combine(data, "pilot.json");
         var cert = server.GetCertHashString(HashAlgorithmName.SHA256);
         var client = peer.GetCertHashString(HashAlgorithmName.SHA256);
-        static HashSet<int> ListeningPorts() =>
-            IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Select(endpoint => endpoint.Port).ToHashSet();
-        var occupied = ListeningPorts();
-        int port = Enumerable.Range(20000, 40000).First(candidate => !occupied.Contains(candidate));
+        // Hold the actual endpoint throughout the refusal. Even a bind immediately followed
+        // by close now fails with an address-in-use error before the expected refusal.
+        using var reservation = loopback ? new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) : null;
+        if (reservation is not null)
+        {
+            reservation.ExclusiveAddressUse = true;
+            reservation.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            reservation.Listen(1);
+        }
+        int port = reservation is null ? 18741 : ((IPEndPoint)reservation.LocalEndPoint!).Port;
         string basic = $"\"Enabled\":true,\"Port\":{port},\"ServerCertificate\":\"{cert}\",\"OperatorCertificate\":\"{client}\"";
         RoomsPilot.Options Read(string members)
         {
@@ -59,7 +69,8 @@ internal static class HostFeatureChecks
             }
             catch (InvalidDataException ex) when (ex.Message == unavailable)
             {
-                Check(!ListeningPorts().Contains(port) && !Directory.Exists(Path.Combine(data, "data")), "real startup refuses the extension before binding or creating the store");
+                Check(!Directory.Exists(Path.Combine(data, "data")), "real startup refuses the extension before creating the store");
+                if (reservation is not null) Check(reservation.IsBound, "real startup refuses before even a transient bind on the reserved endpoint");
             }
 
             Check(Read(",\"ConfigVersion\":2,\"Features\":{}").Features == new RoomsPilot.FeatureOptions(), "an empty v2 feature object requests no extensions");
@@ -83,9 +94,100 @@ internal static class HostFeatureChecks
             {
                 Check(!Directory.Exists(absentParent), "missing store parent refuses without creating ancestors");
             }
+            async Task DenyPath(string path, Func<UnauthorizedAccessException, bool> expected)
+            {
+                try { await using var invalid = await RoomsPilot.BuildAsync(off, server, path); }
+                catch (UnauthorizedAccessException ex) when (expected(ex)) { return; }
+                throw new InvalidOperationException("Expected a storage refusal for the unsafe fixture.");
+            }
+
+            var shared = new DirectoryInfo(Integration.PrivateDirectory());
+            try
+            {
+                string Permissions()
+                {
+                    if (OperatingSystem.IsWindows()) return shared.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                    return File.GetUnixFileMode(shared.FullName).ToString();
+                }
+                if (OperatingSystem.IsWindows())
+                {
+                    var acl = shared.GetAccessControl();
+                    acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                        FileSystemRights.Read, AccessControlType.Allow));
+                    shared.SetAccessControl(acl);
+                }
+                else File.SetUnixFileMode(shared.FullName, File.GetUnixFileMode(shared.FullName) | UnixFileMode.GroupRead);
+                var permissions = Permissions();
+                await DenyPath(Path.Combine(shared.FullName, "child"), _ => true);
+                Check(!Directory.Exists(Path.Combine(shared.FullName, "child")), "shared parent refused before creating a private child");
+                await DenyPath(shared.FullName, _ => true);
+                Check(!shared.EnumerateFileSystemInfos().Any() && permissions == Permissions(), "existing shared data directory stays untouched after refusal");
+            }
+            finally { shared.Delete(true); }
+
+            string link = Path.Combine(data, "link"), target = Path.Combine(data, "missing-target");
+            try
+            {
+                Directory.CreateSymbolicLink(link, target);
+                await DenyPath(link, ex => ex.Message is "Rooms data requires an existing private parent." or "Linked Rooms directory");
+                Check(new DirectoryInfo(link).LinkTarget != null && !Directory.Exists(target), "dangling data link and its missing target are left untouched");
+            }
+            catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows() && new DirectoryInfo(link).LinkTarget == null &&
+                Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true")
+            { Console.WriteLine("SKIP dangling directory symlink requires Windows symlink privilege"); }
+            finally
+            {
+                if (new DirectoryInfo(link).LinkTarget != null)
+                {
+                    if (OperatingSystem.IsWindows()) Directory.Delete(link); else File.Delete(link);
+                }
+            }
+
+            var occupiedPath = Path.Combine(data, "occupied-file");
+            File.WriteAllText(occupiedPath, "fixture");
+            await DenyPath(occupiedPath, ex => ex.Message == "Rooms data requires a directory.");
+            Check(File.ReadAllText(occupiedPath) == "fixture", "an existing regular file is preserved on storage refusal");
+
+            if (OperatingSystem.IsWindows())
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                {
+                    var foreign = new DirectoryInfo(Integration.PrivateDirectory());
+                    try
+                    {
+                        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "icacls.exe")) { UseShellExecute = false };
+                        info.ArgumentList.Add(foreign.FullName);
+                        info.ArgumentList.Add("/setowner");
+                        info.ArgumentList.Add("*S-1-5-19"); // Local Service, outside the Rooms trust list
+                        using var setOwner = Process.Start(info) ?? throw new InvalidOperationException("Could not start icacls.");
+                        await setOwner.WaitForExitAsync();
+                        Check(setOwner.ExitCode == 0 && foreign.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value == "S-1-5-19",
+                            "fixture data directory has a foreign Windows owner");
+                        await DenyPath(foreign.FullName, _ => true);
+                        Check(!foreign.EnumerateFileSystemInfos().Any(), "Windows refuses an existing data directory owned by another account");
+                    }
+                    finally { foreign.Delete(true); }
+                }
+                else if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+                    throw new InvalidOperationException("Windows CI requires the foreign-owner ACL case.");
+                else Console.WriteLine("SKIP changing directory owner requires an elevated Windows fixture");
+            }
             var storeDirectory = Path.Combine(data, "data");
             await using var host = await RoomsPilot.BuildAsync(off, server, storeDirectory);
             Check(File.Exists(Path.Combine(storeDirectory, "rooms.sqlite")), "first composition creates a private data directory and opens its store");
+            if (OperatingSystem.IsWindows())
+            {
+                using var current = WindowsIdentity.GetCurrent();
+                var acl = new DirectoryInfo(storeDirectory).GetAccessControl();
+                var rules = acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
+                Check(acl.AreAccessRulesProtected && rules.Length == 1 && rules[0].IdentityReference.Equals(current.User) &&
+                    rules[0].AccessControlType == AccessControlType.Allow && rules[0].FileSystemRights == FileSystemRights.FullControl &&
+                    rules[0].InheritanceFlags == (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit),
+                    "first composition protects the Windows DACL and grants only the host account full control");
+            }
+            else Check(File.GetUnixFileMode(storeDirectory) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute),
+                "first composition creates the data directory with exact mode 0700");
             var actor = host.Services.GetRequiredService<Caller>();
             var agents = (await host.Services.GetRequiredService<RoomService>().ListAgentsAsync(actor, null, 10, default)).Items;
             Check(agents.Length == 2 && agents.All(a => a.ExecutionProfile == "fixture.synthetic") &&
