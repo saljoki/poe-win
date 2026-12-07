@@ -1,55 +1,57 @@
 {
   "schemaVersion": 2,
-  "requires": [
-    "tools.read",
-    "turn.structured",
-    "turn.text"
-  ],
   "data": {
-    "requestId": "00000000-0000-4000-8000-0000000000e1",
-    "roomId": "00000000-0000-4000-8000-000000000001",
-    "turnId": "00000000-0000-4000-8000-000000000003",
-    "agentId": "00000000-0000-4000-8000-0000000000a3",
-    "agentIdentityDigest": "fdf0e1cde5e6237b3acaa9f9990917201beaea96e77ec82a6045107c39b0ed3b",
-    "round": 2,
-    "purpose": "peerReply",
-    "role": "reviewer",
-    "context": {
-      "messages": [
-        {
-          "messageId": "00000000-0000-4000-8000-000000000101",
-          "roomId": "00000000-0000-4000-8000-000000000001",
-          "sequence": 1,
-          "senderKind": "operator",
-          "senderId": "00000000-0000-4000-8000-000000000004",
-          "recipientIds": [],
-          "kind": "question",
-          "replyTo": null,
-          "turnId": null,
-          "createdUtc": "2026-12-07T08:55:00Z",
-          "content": "Non-sensitive brief: compare LRU and LFU for the build cache.",
-          "artifacts": [],
-          "provenance": "operator",
-          "visibility": "room"
-        }
-      ],
-      "truncated": false,
-      "truncationNotice": null
-    },
-    "deadlineUtc": "2026-12-07T09:10:00Z",
-    "budget": {
-      "maxOutputTokens": 4096,
-      "maxToolCalls": 4,
-      "maxWallSeconds": 600
-    },
-    "required": [
+    "requires": [
       "tools.read",
       "turn.structured",
       "turn.text"
     ],
-    "grantIds": [
-      "00000000-0000-4000-8000-0000000000c1"
-    ],
-    "session": null
+    "value": {
+      "requestId": "00000000-0000-4000-8000-0000000000e1",
+      "roomId": "00000000-0000-4000-8000-000000000001",
+      "turnId": "00000000-0000-4000-8000-000000000003",
+      "agentId": "00000000-0000-4000-8000-0000000000a3",
+      "agentIdentityDigest": "fdf0e1cde5e6237b3acaa9f9990917201beaea96e77ec82a6045107c39b0ed3b",
+      "round": 2,
+      "purpose": "peerReply",
+      "role": "reviewer",
+      "context": {
+        "messages": [
+          {
+            "messageId": "00000000-0000-4000-8000-000000000101",
+            "roomId": "00000000-0000-4000-8000-000000000001",
+            "sequence": 1,
+            "senderKind": "operator",
+            "senderId": "00000000-0000-4000-8000-000000000004",
+            "recipientIds": [],
+            "kind": "question",
+            "replyTo": null,
+            "turnId": null,
+            "createdUtc": "2026-12-07T08:55:00Z",
+            "content": "Non-sensitive brief: compare LRU and LFU for the build cache.",
+            "artifacts": [],
+            "provenance": "operator",
+            "visibility": "room"
+          }
+        ],
+        "truncated": false,
+        "truncationNotice": null
+      },
+      "deadlineUtc": "2026-12-07T09:10:00Z",
+      "budget": {
+        "maxOutputTokens": 4096,
+        "maxToolCalls": 4,
+        "maxWallSeconds": 600
+      },
+      "required": [
+        "tools.read",
+        "turn.structured",
+        "turn.text"
+      ],
+      "grantIds": [
+        "00000000-0000-4000-8000-0000000000c1"
+      ],
+      "session": null
+    }
   }
 }

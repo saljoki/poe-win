@@ -75,8 +75,19 @@ public sealed record LimitsV2(int MaxRounds, int MaxTurns, int TurnTimeoutSecond
     }
 }
 
+// The persisted v1 fields a v2 room spec has no place for. Present only on a room lifted from v1 history, so that
+// v1 → v2 → wire → v2 → v1 reproduces the stored v1 room exactly. A fresh v2 room has no origin.
+public sealed record V1Origin(RoomState State, long Version, DateTimeOffset CreatedUtc, ImmutableArray<Guid> AllowedProviderIds) : IContract
+{
+    public void Validate()
+    {
+        Check.Require(Enum.IsDefined(State) && Version is >= 1 and <= Wire.MaxExactInteger); Check.Utc(CreatedUtc);
+        Check.Ids(AllowedProviderIds, 2); Check.Require(AllowedProviderIds.Length > 0);
+    }
+}
+
 public sealed record RoomSpec(Guid RoomId, Guid? ProjectId, string Title, StrategyRef Strategy, ImmutableArray<Seat> Seats, LimitsV2 Limits,
-    Classification Classification, string PolicyVersion, long RegistryRevision, ImmutableArray<string> Capabilities) : IContractV2
+    Classification Classification, string PolicyVersion, long RegistryRevision, ImmutableArray<string> Capabilities, V1Origin? Origin = null) : IContractV2
 {
     public const int MaxSeats = 8;
     // A reader must understand rooms of more than two agents, any non-v1 strategy, and every room-level capability.
@@ -92,8 +103,18 @@ public sealed record RoomSpec(Guid RoomId, Guid? ProjectId, string Title, Strate
         foreach (var seat in Seats) seat.Validate();
         Check.Require(Seats.Select(s => s.AgentId).Distinct().Count() == Seats.Length);
         V2.Capabilities.Set(Capabilities);
-        Check.Required(Limits).Within(Seats.Length, Capabilities.Contains(V2.Capabilities.LimitsExtended));
+        Origin?.Validate();
+        // History is read under the rules it was written under: a lifted room keeps any limits v1 accepted. Fresh v2
+        // rooms (no origin) get the v2 budget, which scales turns with seats and rounds.
+        if (Origin is null || !IsV1Limits(Check.Required(Limits)))
+            Check.Required(Limits).Within(Seats.Length, Capabilities.Contains(V2.Capabilities.LimitsExtended));
         Check.Code(PolicyVersion); Check.Require(RegistryRevision is >= 0 and <= Wire.MaxExactInteger);
+    }
+
+    internal static bool IsV1Limits(LimitsV2 l)
+    {
+        try { new RoomLimits(l.MaxRounds, l.MaxTurns, l.TurnTimeoutSeconds, l.RoomTimeoutSeconds, l.ContextBytes).Validate(); return true; }
+        catch (ContractException) { return false; }
     }
 }
 

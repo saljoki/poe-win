@@ -75,7 +75,7 @@ internal static class V2Fixtures
         }
         // A frame from a future writer: valid data, but it requires a capability no v2.0 reader implements.
         var future = System.Text.Json.Nodes.JsonNode.Parse(WireV2.Encode(TwoAgentRoom))!;
-        future["requires"] = new System.Text.Json.Nodes.JsonArray("rooms.quorum-votes");
+        future["data"]!["requires"] = new System.Text.Json.Nodes.JsonArray("rooms.quorum-votes");
         File.WriteAllText(Path.Combine(directory, "unsupported-required.json"), future.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }) + "\n");
         File.WriteAllText(Path.Combine(directory, "subject-digest.txt"), Subject.ComputeDigest() + "\n");
     }

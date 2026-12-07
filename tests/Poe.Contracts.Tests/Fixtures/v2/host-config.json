@@ -1,51 +1,53 @@
 {
   "schemaVersion": 2,
-  "requires": [],
   "data": {
-    "revision": 7,
-    "features": [
-      {
-        "code": "turn.structured",
-        "version": 1,
-        "enabled": true
-      },
-      {
-        "code": "turn.text",
-        "version": 1,
-        "enabled": true
-      },
-      {
-        "code": "tools.read",
-        "version": 1,
-        "enabled": true
-      },
-      {
-        "code": "session.resume",
-        "version": 1,
-        "enabled": false
-      },
-      {
-        "code": "rooms.participants.n",
-        "version": 1,
-        "enabled": true
-      }
-    ],
-    "extensions": [
-      {
-        "code": "host.rooms-v2",
-        "version": 1,
-        "required": true
-      },
-      {
-        "code": "host.memory-project",
-        "version": 1,
-        "required": false
-      },
-      {
-        "code": "host.preview-dashboard",
-        "version": 3,
-        "required": false
-      }
-    ]
+    "requires": [],
+    "value": {
+      "revision": 7,
+      "features": [
+        {
+          "code": "turn.structured",
+          "version": 1,
+          "enabled": true
+        },
+        {
+          "code": "turn.text",
+          "version": 1,
+          "enabled": true
+        },
+        {
+          "code": "tools.read",
+          "version": 1,
+          "enabled": true
+        },
+        {
+          "code": "session.resume",
+          "version": 1,
+          "enabled": false
+        },
+        {
+          "code": "rooms.participants.n",
+          "version": 1,
+          "enabled": true
+        }
+      ],
+      "extensions": [
+        {
+          "code": "host.rooms-v2",
+          "version": 1,
+          "required": true
+        },
+        {
+          "code": "host.memory-project",
+          "version": 1,
+          "required": false
+        },
+        {
+          "code": "host.preview-dashboard",
+          "version": 3,
+          "required": false
+        }
+      ]
+    }
   }
 }

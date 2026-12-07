@@ -18,22 +18,22 @@ v2 adds what the Poe 2.0 work packages need:
 
 | | v1 | v2 |
 | --- | --- | --- |
-| Envelope | `{schemaVersion: 1, data}` | `{schemaVersion: 2, requires: [...], data}` |
+| Envelope | `{schemaVersion: 1, data}` | `{schemaVersion: 2, data: {requires: [...], value}}` |
 | Encode / decode | `Wire.Encode` / `Wire.Decode<T>` | `WireV2.Encode` / `WireV2.Decode<T>(bytes, supported)` |
 | Members, duplicate keys, enums, UTC, 1 MiB frame, exact integers | strict | identical rules, same `Wire.Options` (canonical bytes) |
 
 **`requires`:**
-- It lists the capabilities a reader must understand to interpret `data` safely, as a canonical set: sorted by ordinal, distinct, at most 16 entries.
+- It sits inside `data`, so the top level keeps exactly v1's two members. It lists the capabilities a reader must understand to interpret `value` safely, as a canonical set: sorted by ordinal, distinct, at most 16 entries.
 - Each value derives it from its own content (`IContractV2.Requires`). For example, a room with more than two seats requires `rooms.participants.n`.
 - The decoder:
   1. refuses a frame whose version isn't 2 (`UnsupportedVersion`);
-  2. refuses a frame requiring a capability the reader doesn't implement (`UnsupportedCapability`), before interpreting `data`;
+  2. refuses a frame requiring a capability the reader doesn't implement (`UnsupportedCapability`), before interpreting `value`;
   3. refuses a frame whose declared `requires` differs from what the data needs (`InvalidInput`), so a writer cannot hide a requirement.
 - Optional features need no entry. A reader can ignore what it doesn't use; it can never misread what it doesn't understand.
 
-**Mixed readers:** `WireVersion.Peek` returns the envelope version, so a reader that accepts both versions can dispatch.
+**Mixed readers:** `WireVersion.Peek` returns the envelope version, so a reader that accepts both versions can dispatch. A missing version, or one that is not a positive JSON integer (`null`, `true`, `"2"`, `{}`, `0`, `2.5`), is `InvalidInput`; a well-formed future version, however large, is `UnsupportedVersion`.
 
-**v1 readers:** a deployed v1 reader rejects any v2 frame with `InvalidInput`, because it refuses the unknown `requires` member before it reaches the version check. v1 `Wire` is deliberately left as it is, since deployed binaries behave this way. What matters, and is tested for every v2 fixture, is that a v1 reader never misreads a v2 frame.
+**v1 readers:** the unchanged v1 reader accepts the `{schemaVersion, data}` top level, reaches its version check and refuses every v2 frame with `UnsupportedVersion`, whether `requires` is empty or not. This is tested for every v2 fixture against the v1 `Wire` reader, which is unchanged from `main` apart from two appended v2-only error codes it never emits.
 
 **Digests:** `Digest.Of(kind, data)` is SHA-256 (lowercase hex) over the canonical compact encoding of `{schemaVersion: 2, kind, data}`. The `kind` separates domains: `agent-identity`, `work-request` and `approval-subject`.
 
@@ -102,14 +102,14 @@ The canonical fixtures were written once from `V2Fixtures.cs` (`--write-v2-fixtu
 | `admission-request.json`, `admission-decision.json` | Admission |
 | `unsupported-required.json` | A future frame that requires `rooms.quorum-votes` and is refused |
 
-The v1 fixtures in `Fixtures/` are unchanged. The checks confirm a v1-only reader still decodes them, and rejects every v2 fixture.
+The v1 fixtures in `Fixtures/` are unchanged. The checks confirm a v1-only reader still decodes them, and rejects every v2 fixture with `UnsupportedVersion`.
 
 ## Migration and rollback
 
 **Forward:**
 1. Stored v1 rooms, messages and events stay v1 at rest. Nothing is rewritten.
-2. A v2 reader lifts v1 rooms in memory with `RoomProjection.ToV2`: two seats with enrollment revision 0, `roundtable@1` / `debate@1` / `lead-specialists@1`, the same limits, registry revision 0, no capabilities.
-3. New rooms are written as v2 only when a feature that needs v2 is enabled (C27 gate). A v2 room that v1 can express exactly can still be served to a v1 client through `RoomProjection.TryToV1`, which is lossless: v1 → v2 → v1 gives the same room. That means two seats, a v1 strategy, no room capability and no pinned enrollment. Anything else is invisible to a v1 client.
+2. A v2 reader lifts v1 rooms in memory with `RoomProjection.ToV2`: two seats with enrollment revision 0, `roundtable@1` / `debate@1` / `lead-specialists@1`, the same limits, registry revision 0, no capabilities, and a `V1Origin` carrying the persisted fields a spec has no place for (state, version, creation time, allowed providers). A lifted room keeps any limits v1 accepted, including one round with up to seven turns; the seats × rounds + 1 budget applies only to fresh v2 rooms, which have no origin.
+3. New rooms are written as v2 only when a feature that needs v2 is enabled (C27 gate). A lifted room can still be served to a v1 client through `RoomProjection.TryToV1(spec, out Room)`, which is lossless: v1 → v2 → v2 wire → v1 gives a byte-identical v1 room, tested for every mode, state and v1-valid limit pair. It succeeds only with an origin, two seats, a v1 strategy, no room capability, registry revision 0 and no pinned enrollment; any v2-only binding makes it fail rather than be dropped. Anything else is invisible to a v1 client.
 4. A store records each value's schema version, which it can read with `WireVersion.Peek`. A component integrates v2 only with a reviewed C26 change and its own tests.
 
 **Rollback:**

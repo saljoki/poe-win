@@ -46,12 +46,14 @@ public static class Capabilities
     public static ImmutableArray<string> Canonical(IEnumerable<string> codes) => [.. codes.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
 }
 
-// The v2 boundary. The envelope is { schemaVersion: 2, requires: [...], data: {...} }. v1 Wire is unchanged and still
-// accepts only schemaVersion 1, so a v1-only reader refuses every v2 frame with UnsupportedVersion.
+// The v2 boundary. The envelope is { schemaVersion: 2, data: { requires: [...], value: {...} } }. The top level keeps
+// exactly v1's two members, so the unchanged v1 reader reaches its version check and refuses every v2 frame with
+// UnsupportedVersion rather than InvalidInput.
 public static class WireV2
 {
     public const int Version = 2;
-    sealed record Envelope<T>(int SchemaVersion, ImmutableArray<string> Requires, T Data);
+    sealed record Envelope<T>(int SchemaVersion, Body<T> Data);
+    sealed record Body<T>(ImmutableArray<string> Requires, T Value);
 
     public static byte[] Encode<T>(T value) where T : IContractV2
     {
@@ -59,7 +61,7 @@ public static class WireV2
         value.Validate();
         var requires = value.Requires;
         Capabilities.Set(requires);
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new Envelope<object>(Version, requires, value), Wire.Options);
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new Envelope<object>(Version, new Body<object>(requires, value)), Wire.Options);
         if (bytes.Length > Wire.MaxFrameBytes) throw new ContractException(ErrorCode.TooLarge);
         return bytes;
     }
@@ -76,11 +78,13 @@ public static class WireV2
         {
             var envelope = JsonSerializer.Deserialize<Envelope<JsonElement>>(bytes, Wire.Options) ?? throw new ContractException(ErrorCode.InvalidInput);
             if (envelope.SchemaVersion != Version) throw new ContractException(ErrorCode.UnsupportedVersion);
-            Capabilities.Set(envelope.Requires);
-            if (envelope.Requires.Any(code => !supported.Contains(code))) throw new ContractException(ErrorCode.UnsupportedCapability);
-            var value = envelope.Data.Deserialize<T>(Wire.Options) ?? throw new ContractException(ErrorCode.InvalidInput);
+            var body = envelope.Data ?? throw new ContractException(ErrorCode.InvalidInput);
+            Capabilities.Set(body.Requires);
+            if (body.Requires.Any(code => !supported.Contains(code))) throw new ContractException(ErrorCode.UnsupportedCapability);
+            Check.Require(body.Value.ValueKind == JsonValueKind.Object);
+            var value = body.Value.Deserialize<T>(Wire.Options) ?? throw new ContractException(ErrorCode.InvalidInput);
             value.Validate();
-            Check.Require(value.Requires.SequenceEqual(envelope.Requires, StringComparer.Ordinal));
+            Check.Require(value.Requires.SequenceEqual(body.Requires, StringComparer.Ordinal));
             return value;
         }
         catch (JsonException) { throw new ContractException(ErrorCode.InvalidInput); }
@@ -90,7 +94,8 @@ public static class WireV2
     public static readonly IReadOnlySet<string> AllDefined = Capabilities.Defined.ToHashSet(StringComparer.Ordinal);
 }
 
-// For a reader that accepts both versions: which envelope is this? Returns 1, 2 or throws InvalidInput.
+// For a reader that accepts both versions: which envelope is this? Returns the declared version (a positive integer;
+// int.MaxValue for one beyond int range), or throws InvalidInput when the version is missing or not a positive integer.
 public static class WireVersion
 {
     public static int Peek(ReadOnlySpan<byte> bytes)
@@ -100,9 +105,13 @@ public static class WireVersion
         {
             var reader = new Utf8JsonReader(bytes, new JsonReaderOptions { MaxDepth = 32 });
             using var document = JsonDocument.ParseValue(ref reader);
+            // Check the JSON kind first: TryGetInt32 throws on a string, boolean, null, object or array.
             if (document.RootElement.ValueKind == JsonValueKind.Object &&
-                document.RootElement.TryGetProperty("schemaVersion", out var version) && version.TryGetInt32(out int number))
-                return number;
+                document.RootElement.TryGetProperty("schemaVersion", out var version) && version.ValueKind == JsonValueKind.Number)
+            {
+                if (version.TryGetInt32(out int number)) { if (number >= 1) return number; }
+                else if (version.TryGetDecimal(out decimal large) && large > int.MaxValue && decimal.Truncate(large) == large) return int.MaxValue;
+            }
         }
         catch (JsonException) { }
         throw new ContractException(ErrorCode.InvalidInput);

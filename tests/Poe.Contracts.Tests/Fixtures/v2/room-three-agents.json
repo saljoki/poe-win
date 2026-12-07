@@ -1,43 +1,46 @@
 {
   "schemaVersion": 2,
-  "requires": [
-    "rooms.participants.n"
-  ],
   "data": {
-    "roomId": "00000000-0000-4000-8000-000000000001",
-    "projectId": "00000000-0000-4000-8000-000000000002",
-    "title": "Choose a cache eviction policy",
-    "strategy": {
-      "code": "roundtable",
-      "version": 1
-    },
-    "seats": [
-      {
-        "agentId": "00000000-0000-4000-8000-0000000000a1",
-        "role": "architect",
-        "expectedEnrollmentRevision": 3
-      },
-      {
-        "agentId": "00000000-0000-4000-8000-0000000000a2",
-        "role": "implementer",
-        "expectedEnrollmentRevision": 5
-      },
-      {
-        "agentId": "00000000-0000-4000-8000-0000000000a3",
-        "role": "reviewer",
-        "expectedEnrollmentRevision": 2
-      }
+    "requires": [
+      "rooms.participants.n"
     ],
-    "limits": {
-      "maxRounds": 3,
-      "maxTurns": 10,
-      "turnTimeoutSeconds": 720,
-      "roomTimeoutSeconds": 3600,
-      "contextBytes": 65536
-    },
-    "classification": "nonSensitive",
-    "policyVersion": "pilot-v2",
-    "registryRevision": 12,
-    "capabilities": []
+    "value": {
+      "roomId": "00000000-0000-4000-8000-000000000001",
+      "projectId": "00000000-0000-4000-8000-000000000002",
+      "title": "Choose a cache eviction policy",
+      "strategy": {
+        "code": "roundtable",
+        "version": 1
+      },
+      "seats": [
+        {
+          "agentId": "00000000-0000-4000-8000-0000000000a1",
+          "role": "architect",
+          "expectedEnrollmentRevision": 3
+        },
+        {
+          "agentId": "00000000-0000-4000-8000-0000000000a2",
+          "role": "implementer",
+          "expectedEnrollmentRevision": 5
+        },
+        {
+          "agentId": "00000000-0000-4000-8000-0000000000a3",
+          "role": "reviewer",
+          "expectedEnrollmentRevision": 2
+        }
+      ],
+      "limits": {
+        "maxRounds": 3,
+        "maxTurns": 10,
+        "turnTimeoutSeconds": 720,
+        "roomTimeoutSeconds": 3600,
+        "contextBytes": 65536
+      },
+      "classification": "nonSensitive",
+      "policyVersion": "pilot-v2",
+      "registryRevision": 12,
+      "capabilities": [],
+      "origin": null
+    }
   }
 }

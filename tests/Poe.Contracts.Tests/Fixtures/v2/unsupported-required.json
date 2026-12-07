@@ -1,38 +1,41 @@
 {
   "schemaVersion": 2,
-  "requires": [
-    "rooms.quorum-votes"
-  ],
   "data": {
-    "roomId": "00000000-0000-4000-8000-000000000011",
-    "projectId": null,
-    "title": "Two-seat review",
-    "strategy": {
-      "code": "roundtable",
-      "version": 1
-    },
-    "seats": [
-      {
-        "agentId": "00000000-0000-4000-8000-0000000000a1",
-        "role": "author",
-        "expectedEnrollmentRevision": 3
-      },
-      {
-        "agentId": "00000000-0000-4000-8000-0000000000a2",
-        "role": "critic",
-        "expectedEnrollmentRevision": 5
-      }
+    "requires": [
+      "rooms.quorum-votes"
     ],
-    "limits": {
-      "maxRounds": 2,
-      "maxTurns": 5,
-      "turnTimeoutSeconds": 600,
-      "roomTimeoutSeconds": 1800,
-      "contextBytes": 65536
-    },
-    "classification": "nonSensitive",
-    "policyVersion": "pilot-v2",
-    "registryRevision": 12,
-    "capabilities": []
+    "value": {
+      "roomId": "00000000-0000-4000-8000-000000000011",
+      "projectId": null,
+      "title": "Two-seat review",
+      "strategy": {
+        "code": "roundtable",
+        "version": 1
+      },
+      "seats": [
+        {
+          "agentId": "00000000-0000-4000-8000-0000000000a1",
+          "role": "author",
+          "expectedEnrollmentRevision": 3
+        },
+        {
+          "agentId": "00000000-0000-4000-8000-0000000000a2",
+          "role": "critic",
+          "expectedEnrollmentRevision": 5
+        }
+      ],
+      "limits": {
+        "maxRounds": 2,
+        "maxTurns": 5,
+        "turnTimeoutSeconds": 600,
+        "roomTimeoutSeconds": 1800,
+        "contextBytes": 65536
+      },
+      "classification": "nonSensitive",
+      "policyVersion": "pilot-v2",
+      "registryRevision": 12,
+      "capabilities": [],
+      "origin": null
+    }
   }
 }

@@ -68,17 +68,38 @@ internal static class V2Checks
         var v1Room = Wire.Decode<Room>(File.ReadAllBytes(Path.Combine(v1Root, "room.json")));
         Wire.Decode<Page<RoomEvent>>(File.ReadAllBytes(Path.Combine(v1Root, "events.json")));
         check(true, "a v1-only reader still decodes existing room and event history");
-        // Deployed v1 readers check members before the version, so the v2 envelope's "requires" member is refused as
-        // InvalidInput. v1 Wire is deliberately unchanged: what matters is that no v2 frame is ever misread as v1.
+        // The v2 envelope keeps v1's top level ({ schemaVersion, data }), so the unchanged v1 reader reaches its version
+        // check and reports UnsupportedVersion for every v2 frame, with empty and non-empty requirements alike.
         foreach (var (name, _) in V2Fixtures.All)
-            reject(ErrorCode.InvalidInput, () => Wire.Decode<Room>(File.ReadAllBytes(Path.Combine(v2, name + ".json"))),
-                "a v1-only reader refuses the v2 frame " + name + " instead of misreading it");
+            reject(ErrorCode.UnsupportedVersion, () => Wire.Decode<Room>(File.ReadAllBytes(Path.Combine(v2, name + ".json"))),
+                "a v1-only reader refuses the v2 frame " + name + " as UnsupportedVersion");
+        check(V2Fixtures.TwoAgentRoom.Requires.IsEmpty && !V2Fixtures.ThreeAgentRoom.Requires.IsEmpty, "the v1-reader cases include empty and non-empty requirements");
+        reject(ErrorCode.UnsupportedVersion, () => Wire.Decode<Room>(File.ReadAllBytes(Path.Combine(v2, "unsupported-required.json"))),
+            "a v1-only reader refuses a frame requiring an unknown capability as UnsupportedVersion");
+        foreach (var (name, _) in V2Fixtures.All)
+        {
+            var top = JsonNode.Parse(File.ReadAllBytes(Path.Combine(v2, name + ".json")))!.AsObject();
+            check(top.Select(m => m.Key).Order(StringComparer.Ordinal).SequenceEqual(["data", "schemaVersion"]), "v2 frame " + name + " has only v1's top-level members");
+        }
         reject(ErrorCode.UnsupportedVersion, () => WireV2.Decode<RoomSpec>(File.ReadAllBytes(Path.Combine(v1Root, "room.json")), all),
             "the v2 reader refuses a v1 frame (lift v1 with RoomProjection)");
         reject(ErrorCode.UnsupportedVersion, () => WireV2.Decode<RoomSpec>(Edited("room-two-agents", n => n["schemaVersion"] = 3), all),
             "an unknown future schema version is refused");
         check(WireVersion.Peek(File.ReadAllBytes(Path.Combine(v2, "room-two-agents.json"))) == 2, "a mixed reader can dispatch by version");
         reject(ErrorCode.InvalidInput, () => WireVersion.Peek("[]"u8), "a frame without a version is refused");
+        // Malformed versions stay inside the typed error boundary; well-formed future versions are UnsupportedVersion.
+        foreach (string bad in new[] { "null", "true", "\"2\"", "{}", "[]", "0", "-1", "2.5", "1e400" })
+        {
+            byte[] frame = Encoding.UTF8.GetBytes("{\"schemaVersion\":" + bad + ",\"data\":{}}");
+            reject(ErrorCode.InvalidInput, () => WireVersion.Peek(frame), "schemaVersion " + bad + " is malformed for the version peek");
+            reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(frame, all), "schemaVersion " + bad + " is malformed for the v2 reader");
+        }
+        foreach (string future in new[] { "3", "99", "2147483647", "4294967296" })
+            reject(ErrorCode.UnsupportedVersion, () => WireV2.Decode<RoomSpec>(Encoding.UTF8.GetBytes("{\"schemaVersion\":" + future + ",\"data\":{}}"), all),
+                "future schemaVersion " + future + " is UnsupportedVersion");
+        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>("{\"schemaVersion\":2,\"data\":{\"requires\":[]}}"u8, all), "a v2 frame without a value is refused");
+        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Edited("room-two-agents", n => n["requires"] = new JsonArray()), all),
+            "requires belongs inside data, not at the top level");
 
         // ---- Required capabilities ----
         check(three.Requires.SequenceEqual([Capabilities.ParticipantsN]) && two.Requires.IsEmpty, "a 3-agent room requires rooms.participants.n; a 2-agent room requires nothing");
@@ -88,12 +109,14 @@ internal static class V2Checks
         check(true, "the same reader still reads a 2-agent room");
         reject(ErrorCode.UnsupportedCapability, () => WireV2.Decode<RoomSpec>(File.ReadAllBytes(Path.Combine(v2, "unsupported-required.json")), all),
             "a frame requiring a capability no v2.0 reader implements is refused before its data is read");
-        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Edited("room-three-agents", n => n["requires"] = new JsonArray()), all),
+        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Edited("room-three-agents", n => n["data"]!["requires"] = new JsonArray()), all),
             "a writer cannot hide a requirement the data needs");
-        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Edited("room-three-agents", n => n["requires"] = new JsonArray(Capabilities.ParticipantsN, Capabilities.ParticipantsN)), all),
+        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Edited("room-three-agents", n => n["data"]!["requires"] = new JsonArray(Capabilities.ParticipantsN, Capabilities.ParticipantsN)), all),
             "requires must be a canonical set");
-        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Edited("room-two-agents", n => n["data"]!["hidden"] = 1), all),
+        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Edited("room-two-agents", n => n["data"]!["value"]!["hidden"] = 1), all),
             "unknown members are refused, as in v1");
+        reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Edited("room-two-agents", n => n["data"]!["hidden"] = 1), all),
+            "unknown members of the body are refused");
 
         // ---- Identity: two agents sharing a provider and account ----
         var a = registry.Agents[1]; var b = registry.Agents[2];
@@ -209,15 +232,45 @@ internal static class V2Checks
         reject(ErrorCode.InvalidInput, () => WireV2.Encode(new AdmissionDecision(V2Fixtures.Room, AdmissionOutcome.Refused, "capacity", 1)), "a refusal grants no slots");
         check(V2Fixtures.Admit.Requires.SequenceEqual([Capabilities.ParticipantsN]), "admitting three agents requires rooms.participants.n");
 
-        // ---- Migration: v1 → v2 → v1 ----
+        // ---- Migration: v1 → v2 → wire → v2 → v1 ----
+        // Every historical shape: each mode, each state, every v1-valid rounds/turns pair for two seats. The comparison is
+        // the complete v1 encoding of the reconstructed room against the original, after a standalone v2 wire trip.
+        bool RoundTrips(Room original)
+        {
+            var spec = RoomProjection.ToV2(original);
+            var decoded = WireV2.Decode<RoomSpec>(WireV2.Encode(spec), new HashSet<string>(StringComparer.Ordinal));
+            return decoded.Requires.IsEmpty && RoomProjection.TryToV1(decoded, out var back) && Wire.Encode(back).AsSpan().SequenceEqual(Wire.Encode(original));
+        }
+        int combinations = 0, failures = 0;
+        foreach (RoomMode m in Enum.GetValues<RoomMode>())
+            foreach (RoomState st in Enum.GetValues<RoomState>())
+                for (int rounds = 1; rounds <= 3; rounds++)
+                    for (int turns = 2; turns <= 7; turns++)
+                    {
+                        combinations++;
+                        var historical = v1Room with { Mode = m, State = st, Limits = v1Room.Limits with { MaxRounds = rounds, MaxTurns = turns } };
+                        if (!RoundTrips(historical)) failures++;
+                    }
+        check(combinations == 3 * 7 * 18 && failures == 0, "every v1-valid mode, state and limit combination round-trips losslessly through the v2 wire");
+        var altered = v1Room with { Version = v1Room.Version + 41, State = RoomState.Paused, CreatedUtc = v1Room.CreatedUtc.AddDays(-3),
+            AllowedProviderIds = [Guid.Parse("00000000-0000-4000-8000-00000000abcd")] };
+        check(RoundTrips(altered) && !WireV2.Encode(RoomProjection.ToV2(altered)).AsSpan().SequenceEqual(WireV2.Encode(RoomProjection.ToV2(v1Room))),
+            "rooms differing in revision, state, creation time or providers project to different v2 bytes");
         var lifted = RoomProjection.ToV2(v1Room);
-        check(lifted.Requires.IsEmpty && lifted.Strategy == StrategyRef.Roundtable && lifted.Seats.All(s => s.ExpectedEnrollmentRevision == 0),
-            "a v1 room lifts to v2 without requirements");
-        check(RoomProjection.TryToV1(lifted, out var mode, out var participants, out var limits) &&
-              mode == v1Room.Mode && participants.SequenceEqual(v1Room.Participants) && limits == v1Room.Limits, "v1 → v2 → v1 is lossless");
-        check(!RoomProjection.TryToV1(three, out _, out _, out _) && !RoomProjection.TryToV1(two, out _, out _, out _) &&
-              !RoomProjection.TryToV1(lifted with { Strategy = new("quorum", 1) }, out _, out _, out _),
-            "a 3-agent room, a pinned enrollment or a new strategy never projects to v1");
+        check(lifted.Requires.IsEmpty && lifted.Strategy == StrategyRef.Roundtable && lifted.Seats.All(s => s.ExpectedEnrollmentRevision == 0) && lifted.Origin is not null,
+            "a v1 room lifts to v2 without requirements and keeps its origin");
+        check(!RoomProjection.TryToV1(three, out _) && !RoomProjection.TryToV1(two, out _) &&
+              !RoomProjection.TryToV1(lifted with { Strategy = new("quorum", 1) }, out _) &&
+              !RoomProjection.TryToV1(lifted with { RegistryRevision = 42 }, out _) &&
+              !RoomProjection.TryToV1(lifted with { Seats = [lifted.Seats[0] with { ExpectedEnrollmentRevision = 3 }, lifted.Seats[1]] }, out _) &&
+              !RoomProjection.TryToV1(lifted with { Capabilities = [Capabilities.TurnStream] }, out _) &&
+              !RoomProjection.TryToV1(lifted with { Origin = null }, out _),
+            "reverse projection refuses a 3-agent room, a new strategy, a registry revision, a pinned enrollment, a room capability or a missing origin");
+        var freshTwo = two with { Limits = new(1, 4, 720, 3600, 65536) };
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(freshTwo), "a fresh v2 room keeps the seats × rounds + 1 budget");
+        WireV2.Encode(freshTwo with { Origin = lifted.Origin });
+        check(true, "the same limits are accepted on a room lifted from v1 history");
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(lifted with { Origin = lifted.Origin! with { AllowedProviderIds = [] } }), "an origin must name its providers");
         check(RoomProjection.Code(Capability.NativeSessionResume) == Capabilities.SessionResume && RoomProjection.Code(Capability.ReadOnlyTools) == Capabilities.ToolsRead,
             "v1 capabilities map to v2 codes");
 

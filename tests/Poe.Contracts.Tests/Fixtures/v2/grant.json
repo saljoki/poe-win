@@ -1,29 +1,31 @@
 {
   "schemaVersion": 2,
-  "requires": [],
   "data": {
-    "grantId": "00000000-0000-4000-8000-0000000000c1",
-    "scope": {
-      "roomId": "00000000-0000-4000-8000-000000000001",
-      "turnId": "00000000-0000-4000-8000-000000000003",
-      "agentId": "00000000-0000-4000-8000-0000000000a3"
-    },
-    "capabilities": [
-      "tools.read",
-      "turn.structured",
-      "turn.text"
-    ],
-    "resources": [
-      {
-        "kind": "tool",
-        "resourceId": "repo.read-file",
-        "effect": "read",
-        "projectId": null,
-        "ownerAgentId": null
-      }
-    ],
-    "policyVersion": "pilot-v2",
-    "revision": 9,
-    "expiresUtc": "2026-12-07T09:30:00Z"
+    "requires": [],
+    "value": {
+      "grantId": "00000000-0000-4000-8000-0000000000c1",
+      "scope": {
+        "roomId": "00000000-0000-4000-8000-000000000001",
+        "turnId": "00000000-0000-4000-8000-000000000003",
+        "agentId": "00000000-0000-4000-8000-0000000000a3"
+      },
+      "capabilities": [
+        "tools.read",
+        "turn.structured",
+        "turn.text"
+      ],
+      "resources": [
+        {
+          "kind": "tool",
+          "resourceId": "repo.read-file",
+          "effect": "read",
+          "projectId": null,
+          "ownerAgentId": null
+        }
+      ],
+      "policyVersion": "pilot-v2",
+      "revision": 9,
+      "expiresUtc": "2026-12-07T09:30:00Z"
+    }
   }
 }
