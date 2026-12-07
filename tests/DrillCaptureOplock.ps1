@@ -117,7 +117,7 @@ try {
     if ($released -eq "READ $($content.Length)") { Pass "$edition`: once the holder closes its handle the capture is read whole" } else { Fail "$edition`: after release the capture was not read: $released" }
 
     # A read-handle oplock, as an indexer or antivirus may hold, is not broken by a read and must not be refused.
-    $holder = [Activator]::CreateInstance($holderType, [object[]]@((Join-Path $folder $name), 3))
+    $holder = $holderType::new([string](Join-Path $folder $name), [int]3)
     if ($holder.RequestError -ne 997) { Fail "$edition`: the read-handle oplock was not granted (error $($holder.RequestError))" }
     $shared = $deadline::Read($read, $folder, $name, 4096, $DeadlineMs)
     if ($shared -eq "READ $($content.Length)") { Pass "$edition`: a capture under another handle's read-handle oplock is still read whole" } else { Fail "$edition`: a read-handle oplock made the read return '$shared'" }
