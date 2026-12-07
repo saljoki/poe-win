@@ -47,7 +47,7 @@ using var happy=new FakeTransport(async (req,ct)=>{
 });
 var local=Adapter(happy);
 var reply=await local.InvokeAsync(turn,default);
-Check(reply is {Status:TurnStatus.Success,Answer:"answer",Usage:null} && !Encoding.UTF8.GetString(Wire.Encode(reply)).Contains("PRIVATE") && happy.Sends==1,"terminal result discards private reasoning");
+Check(reply is {Status:TurnStatus.Success,Answer:"answer",Usage:null} && !Encoding.UTF8.GetString(Wire.Encode(reply)).Contains("PRIVATE") && happy.Sends==2,"terminal result discards private reasoning");
 using var never=new FakeTransport((_,_)=>throw new Exception("unapproved transport used"));
 foreach(var (route,code) in new[]{(Route.GrokAcp,"grok.verify-entitlement-and-permissions"),(Route.Antigravity,"antigravity.await-review-and-policy"),
     (Route.XaiApi,"paid.enroll-separately-and-set-cap"),(Route.GeminiApi,"paid.enroll-separately-and-set-cap"),(Route.Unsupported,"provider.unsupported")})
@@ -85,7 +85,7 @@ using(var handler=new FakeTransport((_,_)=>Task.FromResult(Response(HttpStatusCo
     var size=approved.ContextTokens-128-full.OutputTokens;
     Check((await Adapter(handler,roomPolicy:full,render:_=>new string('a',size)).InvokeAsync(turn,default)).Status==TurnStatus.Success &&
         (await Adapter(handler,roomPolicy:full,render:_=>new string('a',size+1)).InvokeAsync(turn,default)).DiagnosticCode=="turn.context-budget" &&
-        handler.Sends==1,"rendered bytes plus template and room output reserve fit exactly; one over is refused");
+        handler.Sends==2,"rendered bytes plus template and room output reserve fit exactly; one over is refused");
 }
 Check((await Adapter(never).InvokeAsync(turn with{DeadlineUtc=clock.GetUtcNow()},default)).Status==TurnStatus.TimedOut &&
     (await Adapter(never).InvokeAsync(turn,new CancellationToken(true))).Status==TurnStatus.Cancelled && never.Sends==0,"pre-cancelled and expired never send");
@@ -143,7 +143,7 @@ foreach (var (size,code) in new[]{(LocalProvider.MaxReplyBytes,(string?)null),(L
 foreach(var (status,expected) in new[]{(401,TurnStatus.AuthRequired),(403,TurnStatus.AuthRequired),(302,TurnStatus.Denied),(500,TurnStatus.Unknown),(404,TurnStatus.Unknown)})
 {
     using var handler=new FakeTransport((_,_)=>Task.FromResult(Response((HttpStatusCode)status,"fixture-private")));
-    Check((await Adapter(handler).InvokeAsync(turn,default)).Status==expected && handler.Sends==1,"HTTP "+status+" private body redacted and one send");
+    Check((await Adapter(handler).InvokeAsync(turn,default)).Status==expected && handler.Sends==2,"HTTP "+status+" private body redacted and one chat");
 }
 foreach(var (header,expected) in new[]{
     (new RetryConditionHeaderValue(TimeSpan.FromSeconds(17)),17),
@@ -154,7 +154,7 @@ foreach(var (header,expected) in new[]{
     using var handler=new FakeTransport((_,_)=>{var r=Response(HttpStatusCode.TooManyRequests,"sensitive");r.Headers.RetryAfter=header;return Task.FromResult(r);});
     int seconds=0;
     var stopped=await Adapter(handler,hint:(id,delay)=>{if(id==turn.TurnId) seconds=(int)delay.TotalSeconds;}).InvokeAsync(turn,default);
-    Check(stopped.Status==TurnStatus.UsageLimited && seconds==expected && handler.Sends==1,"bounded retry hint "+expected+" seconds on injected clock");
+    Check(stopped.Status==TurnStatus.UsageLimited && seconds==expected && handler.Sends==2,"bounded retry hint "+expected+" seconds on injected clock");
 }
 foreach(bool timeout in new[]{false,true})
 {
@@ -163,7 +163,7 @@ foreach(bool timeout in new[]{false,true})
     using var handler=new FakeTransport(async(_,ct)=>{entered.SetResult();await Task.Delay(Timeout.Infinite,ct);throw new Exception();});
     var waiting=Adapter(handler).InvokeAsync(turn,cancel.Token);await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
     if(timeout)clock.Expire!();else cancel.Cancel();
-    Check((await waiting.WaitAsync(TimeSpan.FromSeconds(3))).Status==(timeout?TurnStatus.TimedOut:TurnStatus.Cancelled) && handler.Sends==1,"in-flight stop timeout="+timeout);
+    Check((await waiting.WaitAsync(TimeSpan.FromSeconds(3))).Status==(timeout?TurnStatus.TimedOut:TurnStatus.Cancelled) && handler.Sends==2,"in-flight stop timeout="+timeout);
 }
 var delayed=new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
 using(var handler=new FakeTransport((_,_)=>delayed.Task))
@@ -182,7 +182,7 @@ using(var handler=new FakeTransport((_,_)=>{
 })) {
     var before=clock.GetUtcNow();
     var late=await Adapter(handler).InvokeAsync(turn,default);
-    Check(late is {Status:TurnStatus.TimedOut,Answer:null} && handler.Sends==1,"body returned at deadline is withheld even before timer fires");
+    Check(late is {Status:TurnStatus.TimedOut,Answer:null} && handler.Sends==2,"body returned at deadline is withheld even before timer fires");
     clock.Now=before;
 }
 using(var handler=new FakeTransport((_,_)=>{
@@ -192,7 +192,8 @@ using(var handler=new FakeTransport((_,_)=>{
 }))
     Check((await Adapter(handler).InvokeAsync(turn,default)).DiagnosticCode=="reply.invalid-terminal","invalid UTF-8 answer withheld");
 using(var handler=new FakeTransport((_,_)=>throw new HttpRequestException("fixture-private")))
-    Check((await Adapter(handler).InvokeAsync(turn,default)).Status==TurnStatus.Unknown && handler.Sends==1,"lost transport reply never switches or retries");
+    Check((await Adapter(handler).InvokeAsync(turn,default)).Status==TurnStatus.Unknown && handler.Sends==2,"lost transport reply never switches or retries");
+await InventoryChecks.Run(handler=>Adapter(handler),turn,clock,Check);
 await BudgetChecks.Run(Check);
 Console.WriteLine($"{passes} additional-provider assertions passed.");
 
