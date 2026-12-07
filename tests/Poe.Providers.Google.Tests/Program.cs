@@ -40,6 +40,43 @@ try
     Check(leaked.Status == TurnStatus.AuthRequired && !wire.Contains("ya29") && !wire.Contains("AIza") && !wire.Contains("FIXTURE-SECRET"),
         "a sign-in stop is classified, and neither the CLI's error text nor stderr reaches the result");
     Check(!Encoding.UTF8.GetString(Wire.Encode(Outcome("success"))).Contains("conv-fixture"), "the native conversation ID never reaches the result");
+    foreach (string tools in new[] { "init-tools-advertised", "init-tools-missing", "init-tools-not-array" })
+        Check(Outcome(tools) is { Status: TurnStatus.Failed, DiagnosticCode: "antigravity.setup.init-tools" }, $"init must attest an empty tool list ({tools})");
+    Check(Outcome("usage-google-example") is { Status: TurnStatus.Success, Usage: { InputTokens: 10418, OutputTokens: 589 } },
+        "usage: Google's own streaming example gives input 10,418 and output 589 (thinking and cache reads already included)");
+    Check(Outcome("usage-invalid-thinking") is { Status: TurnStatus.Success, Usage: null } && Outcome("usage-negative-cache") is { Status: TurnStatus.Success, Usage: null },
+        "usage: a present but invalid thinking or cache counter makes usage unknown instead of counting as zero");
+    Check(Outcome("init-then-eof-quota-stderr") is { Status: TurnStatus.Unknown, DiagnosticCode: "antigravity.no-result" } &&
+          Outcome("quota-after-init") is { Status: TurnStatus.UsageLimited } && Outcome("signin-stderr-only") is { Status: TurnStatus.AuthRequired } &&
+          Outcome("malformed-before-init-quota-stderr") is { Status: TurnStatus.UsageLimited },
+        "a started session that ends without a result stays Unknown despite quota text on stderr; terminal and pre-session stops still classify");
+    // The public reader: neither its result nor its stops expose the CLI's error text.
+    var secretRun = Scenarios.For("credential-in-error", cwd);
+    var reading = AntigravityStream.ReadAsync(new MemoryStream(secretRun.Stdout), cwd, AntigravityInvocation.InitModels, AntigravityTranscript.MaxOutputBytes, default)
+        .GetAwaiter().GetResult();
+    Check(!reading.ToString().Contains("ya29") && !reading.ToString().Contains("AIza") && reading.Text == null && reading.Classify("") == "auth" &&
+          typeof(AntigravityReading).GetProperties().Where(p => p.GetMethod!.IsPublic).All(p => p.Name is "Text" or "Finished" or "Initialized" or "Usage"),
+        "the public reading has no member or ToString holding the CLI's error text; classification still sees it");
+    var earlyRun = Scenarios.For("credential-error-before-init-then-more", cwd);
+    AntigravityStreamException? preSession = null;
+    try { AntigravityStream.ReadAsync(new MemoryStream(earlyRun.Stdout), cwd, AntigravityInvocation.InitModels, AntigravityTranscript.MaxOutputBytes, default).GetAwaiter().GetResult(); }
+    catch (AntigravityStreamException e) { preSession = e; }
+    Check(preSession is { Stop: AntigravityStop.Auth } && !preSession.ToString().Contains("ya29") && !preSession.Code.Contains("ya29"),
+        "a stop from an error before the session carries only a fixed code");
+    using (var cancelled = new CancellationTokenSource())
+    {
+        // Complete output, both pipes closed, and an exit the launcher has not yet established.
+        var full = Scenarios.For("success", cwd);
+        var pendingExit = new TaskCompletionSource<int>();
+        var capture = AntigravityTranscript.CaptureAsync(new MemoryStream(full.Stdout), new MemoryStream(), pendingExit.Task, cwd, cancelled.Token);
+        Thread.Sleep(200);
+        cancelled.Cancel();
+        bool stopped = Task.WhenAny(capture, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult() == capture;
+        Check(stopped, "cancellation ends a capture that has read all output but is still waiting for the process to exit");
+        bool cancelledOut = false;
+        try { capture.GetAwaiter().GetResult(); } catch (OperationCanceledException) { cancelledOut = true; }
+        Check(cancelledOut, "that capture ends as cancelled, for the adapter to report");
+    }
     using (var cancelled = new CancellationTokenSource())
     {
         var never = new TaskCompletionSource<int>();
@@ -106,7 +143,8 @@ try
     Check(Profile(busy) is { } workspaceRefusal && workspaceRefusal.StartsWith("antigravity.workspace"), "profile: a turn directory that is not empty is refused");
 
     // ---- Adapter ----
-    var clock = new ManualClock(DateTimeOffset.Parse("2026-12-07T05:00:00Z"));
+    // Starts at the real time: the synthetic Claude and Codex adapters check deadlines against the system clock.
+    var clock = new ManualClock(DateTimeOffset.UtcNow);
     Guid room = Guid.NewGuid();
     var agent = new AgentRegistration(Guid.NewGuid(), Guid.NewGuid(), AntigravityInvocation.Model, [Capability.StructuredResponse],
         AntigravityAdapter.FixtureProfile, true, Entitlement.Permitted);
@@ -167,15 +205,27 @@ try
         (new(true, true, true, "1.5.21", true), "antigravity.client-not-verified") };
     foreach (var (enrollment, code) in steps)
     {
-        var seat = AntigravityAdapter.ForWindowsSeat(AntigravityRoute.NativeSubscription, native, enrollment, Approved, launcher, clock);
+        var seat = AntigravityAdapter.ForWindowsSeat(native, enrollment, Approved, launcher, clock);
         Check(Invoke(seat, Turn(native, "r")) is { Status: TurnStatus.Denied } refused && refused.DiagnosticCode == code &&
               !seat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && seat.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
             $"native route refused with {code}");
     }
     Check(AntigravityAdapter.VerifiedClientVersion == null, "no client version is verified yet, so the native route cannot be enabled by configuration alone");
-    var gemini = AntigravityAdapter.ForWindowsSeat(AntigravityRoute.GeminiApi, native, new(true, true, true, null, true), Approved, launcher, clock);
-    Check(Invoke(gemini, Turn(native, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "gemini-api.separate-approval-credential-and-budget" },
-        "the Gemini API route is never reachable through this adapter");
+    Check(!Enum.GetNames<AntigravityRoute>().Any(n => n.Contains("Gemini", StringComparison.OrdinalIgnoreCase)) &&
+          typeof(AntigravityAdapter).GetMethod("ForWindowsSeat", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+              .GetParameters().All(p => p.ParameterType != typeof(AntigravityRoute)),
+        "the Gemini API is not a route of this adapter, and the seat factory takes no route");
+    // The only constructor that takes a route is private. Any pairing but fixture+fixture or native+native is refused.
+    var ctor = typeof(AntigravityAdapter).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Single();
+    foreach (var (route, profileName, who) in new[] { (AntigravityRoute.Fixture, AntigravityAdapter.NativeProfile, native),
+        ((AntigravityRoute)99, AntigravityAdapter.NativeProfile, native), ((AntigravityRoute)99, AntigravityAdapter.FixtureProfile, agent),
+        (AntigravityRoute.NativeSubscription, AntigravityAdapter.FixtureProfile, agent) })
+    {
+        var odd = (AntigravityAdapter)ctor.Invoke([route, profileName, who, new AntigravityEnrollment(false, false, false, null, false), (Func<Guid, AntigravityRoomPolicy?>)Approved, launcher, clock]);
+        Check(Invoke(odd, Turn(who, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "provider.unsupported" } &&
+              !odd.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && odd.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
+            $"route {(int)route} with {profileName} is refused and discovered disabled");
+    }
     Check(launcher.Lines.Count == 2, "no native or API turn reached a launcher");
 
     // Stops: usage limit and sign-in are returned once, without retry or another billing route.

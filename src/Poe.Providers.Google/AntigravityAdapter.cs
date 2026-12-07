@@ -3,7 +3,9 @@ using Poe.Contracts;
 
 namespace Poe.Providers.Google;
 
-public enum AntigravityRoute { Fixture, NativeSubscription, GeminiApi }
+// The Gemini Developer API is not a route of this adapter: it needs separate owner approval, an API credential and a
+// budget, and is a different package. Any other value, or a route paired with the other route's profile, is refused.
+public enum AntigravityRoute { Fixture, NativeSubscription }
 
 // What the operator has established for the native subscription route, at enrollment, with evidence recorded outside
 // this record (docs/collaboration/google.md lists what each item needs). Every item must be true; any false keeps the
@@ -51,10 +53,11 @@ public sealed class AntigravityAdapter : IProviderAdapter
     public AntigravityAdapter(AgentRegistration registration, Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock = null)
         : this(AntigravityRoute.Fixture, FixtureProfile, registration, new(true, true, true, null, true), roomPolicy, launcher, clock) { }
 
-    // For the Windows composition root (C27) only, which builds the launcher from an enrolled seat.
-    internal static AntigravityAdapter ForWindowsSeat(AntigravityRoute route, AgentRegistration registration, AntigravityEnrollment enrollment,
+    // For the Windows composition root (C27) only, which builds the launcher from an enrolled seat. Always the native
+    // subscription route, so a seat launcher is never paired with a route that skips the enrollment gates.
+    internal static AntigravityAdapter ForWindowsSeat(AgentRegistration registration, AntigravityEnrollment enrollment,
         Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock) =>
-        new(route, NativeProfile, registration, enrollment, roomPolicy, launcher, clock);
+        new(AntigravityRoute.NativeSubscription, NativeProfile, registration, enrollment, roomPolicy, launcher, clock);
 
     AntigravityAdapter(AntigravityRoute route, string profile, AgentRegistration registration, AntigravityEnrollment enrollment,
         Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock)
@@ -71,7 +74,9 @@ public sealed class AntigravityAdapter : IProviderAdapter
     // Null when the adapter may take turns; otherwise a fixed code naming what is missing.
     internal string? Refusal()
     {
-        if (route == AntigravityRoute.GeminiApi) return "gemini-api.separate-approval-credential-and-budget";
+        // Only the two defined pairings: fixture route with the fixture profile, native route with the native profile.
+        if (!(route == AntigravityRoute.Fixture && profile == FixtureProfile) && !(route == AntigravityRoute.NativeSubscription && profile == NativeProfile))
+            return "provider.unsupported";
         if (!registration.Enabled || registration.PolicyStatus != Entitlement.Permitted || registration.ExecutionProfile != profile)
             return "antigravity.enable-explicitly";
         if (registration.ModelId != AntigravityInvocation.Model) return "antigravity.model-not-verified";

@@ -25,7 +25,10 @@ public static class AntigravityTranscript
         int? code = null;
         if (stopped == null)
         {
-            await Task.WhenAll(diagnostics, exit);
+            // Cancellation is observed while waiting for exit and the stderr drain too. If the launcher cannot then
+            // establish that the process ended, it reports Unknown itself (runtime.cleanup_unverified), as for the
+            // other native seats.
+            await Task.WhenAll(diagnostics, exit).WaitAsync(cancel);
             tail = await diagnostics;
             code = await exit;
         }
@@ -59,14 +62,15 @@ public static class AntigravityTranscript
         var r = read ?? throw new ArgumentNullException(nameof(read));
         if (exitCode != 0 || r.Text == null)
         {
-            string status = AntigravityStream.ClassifyFailure(r.Error + "\n" + diagnostics);
+            // A session started and no result arrived: whether the provider completed the turn, and what it used, is
+            // not known. Unknown, never Failed or a provider stop, so the room pauses instead of treating the turn as
+            // cleanly refused or safe to repeat. Quota or sign-in text on stderr does not change that.
+            if (r.Initialized && !r.Finished) return Stop(TurnStatus.Unknown, "antigravity.no-result");
+            string status = r.Classify(diagnostics);
             if (status == "auth") return Stop(TurnStatus.AuthRequired, "antigravity.auth", r.Usage);
             if (status == "limit") return Stop(TurnStatus.UsageLimited, "antigravity.limit", r.Usage);
             // The CLI ended before it started a session: refused flags or model, or a changed protocol.
             if (!r.Initialized) return Stop(TurnStatus.Failed, r.Finished ? "antigravity.setup.protocol" : "antigravity.setup.no-result");
-            // A session started and no result arrived: whether the provider completed the turn, and what it used, is
-            // not known. Unknown, never Failed, so the room pauses instead of treating the turn as cleanly refused.
-            if (!r.Finished) return Stop(TurnStatus.Unknown, "antigravity.no-result");
             return Stop(TurnStatus.Failed, "antigravity.turn.failed", r.Usage);
         }
         if (Encoding.UTF8.GetByteCount(r.Text) > Wire.MaxTextBytes) return Stop(TurnStatus.Failed, "antigravity.turn.answer-too-large", r.Usage);

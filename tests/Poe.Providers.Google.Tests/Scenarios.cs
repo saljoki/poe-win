@@ -23,13 +23,17 @@ internal static class Scenarios
     ];
 
     // Rooms-only: outcomes the Rooms transcript deliberately decides differently from the overnight adapter.
-    internal static readonly string[] RoomsOnly = ["answer-over-contract-limit"];
+    // The overnight reader accepts an init that lists tools and treats stderr quota text after init as a quota stop;
+    // Rooms refuses the first before the turn and keeps the second Unknown.
+    internal static readonly string[] RoomsOnly = ["answer-over-contract-limit", "init-tools-advertised", "init-tools-missing",
+        "init-tools-not-array", "init-then-eof-quota-stderr", "usage-google-example", "usage-invalid-thinking", "usage-negative-cache",
+        "credential-error-before-init-then-more"];
 
     static byte[] Lines(params object[] events) =>
         Encoding.UTF8.GetBytes(string.Concat(events.Select(e => (e is string s ? s : JsonSerializer.Serialize(e)) + "\n")));
 
-    static object Init(string cwd, string model = AntigravityInvocation.Model, string mode = "strict") =>
-        new { @event = "init", conversation_id = "conv-fixture-1", init = new { cwd, tools = Array.Empty<string>(), permission_mode = mode, model } };
+    static object Init(string cwd, string model = AntigravityInvocation.Model, string mode = "strict", object? tools = null) =>
+        new { @event = "init", conversation_id = "conv-fixture-1", init = new { cwd, tools = tools ?? Array.Empty<string>(), permission_mode = mode, model } };
     static object Step(string type, string? text = null) =>
         new { @event = "step_update", step_update = new { conversation_id = "conv-fixture-1", step_index = 1, state = "DONE", step_type = type, text_delta = text ?? "" } };
     static object Success(string response, object? usage = null) =>
@@ -75,6 +79,15 @@ internal static class Scenarios
         "success-before-init" => new(Lines(Success(Answer)), "", 0),
         "signin-result-before-init-then-more" => new(Lines(Error("UNAUTHENTICATED"), Init(cwd)), "", 1),
         "credential-in-error" => new(Lines(Init(cwd), Error("UNAUTHENTICATED token ya29.FIXTURE-SECRET-TOKEN AIza" + new string('k', 35))), "ya29.FIXTURE-SECRET-STDERR", 1),
+        "init-tools-advertised" => new(Lines(Init(cwd, tools: new[] { "ask_permission", "run_command", "write_to_file" }), Success(Answer)), "", 0),
+        "init-tools-missing" => new(Lines(new { @event = "init", init = new { cwd, permission_mode = "strict", model = AntigravityInvocation.Model } }, Success(Answer)), "", 0),
+        "init-tools-not-array" => new(Lines(Init(cwd, tools: "none"), Success(Answer)), "", 0),
+        "init-then-eof-quota-stderr" => new(Lines(Init(cwd)), "Error: RESOURCE_EXHAUSTED while streaming", 1),
+        // Google's own streaming example: thinking already inside output and cache reads already inside input.
+        "usage-google-example" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 10418, output_tokens = 589, thinking_tokens = 551, cache_read_tokens = 8113, total_tokens = 11007 })), "", 0),
+        "usage-invalid-thinking" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 100, output_tokens = 20, thinking_tokens = "5", total_tokens = 120 })), "", 0),
+        "usage-negative-cache" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 100, output_tokens = 20, cache_read_tokens = -40, total_tokens = 120 })), "", 0),
+        "credential-error-before-init-then-more" => new(Lines(Error("UNAUTHENTICATED ya29.FIXTURE-SECRET-TOKEN"), Init(cwd)), "", 1),
         "answer-over-contract-limit" => new(Lines(Init(cwd), Success(new string('a', 17_000))), "", 0),
         _ => throw new ArgumentException("Unknown scenario " + name)
     };

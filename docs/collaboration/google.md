@@ -8,8 +8,8 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 97 checks in `tests/Poe.Providers.Google.Tests` |
-| Parity with the merged overnight adapter | 35 scenarios decided the same way; the vector and settings are byte-for-byte equal |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 110 checks in `tests/Poe.Providers.Google.Tests`, revised after Codex's review of `df881c0` |
+| Parity with the merged overnight adapter | 35 scenarios decided the same way; the vector and settings are byte-for-byte equal. **One protocol implementation is still required:** #115 stays open until the overnight adapter uses `AntigravityStream` too |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
 | Client version | **None verified.** The overnight adapter observed 1.5.21 and pins nothing |
@@ -85,7 +85,12 @@ The overnight adapter's protocol logic runs inside `PoeWin.AntigravityCli.Run`, 
 | `AntigravityCli` model, `--settings` document, vector, environment allow-list, stdin event | Identical values in `AntigravityInvocation`. Parity checks compare the model and settings through reflection. The stub CLI refuses any vector but this one, so the overnight adapter's real command line is compared on every scenario |
 | `AntigravityCli.ReadResponse` / `ClassifyFailure` (phase rules: setup stop before init, turn failure after; a result before init decides by its error; stderr reconsidered only before the session) | `AntigravityStream`: the same rules over a stream, with three differences. It raises `AntigravityStreamException` instead of `ProviderStop`/`InvalidDataException`; it takes the output bound as a parameter (1 MiB here); and it reads `usage`. **Parity:** the overnight adapter runs unchanged against a stub CLI on all 35 scenarios, and the Rooms transcript decides each one the same way |
 
-**One deliberate difference:** a session that started and never reported a result is `Unknown` in Rooms. The overnight adapter records a failure. A Rooms room must pause on an outcome it cannot establish (Amendment 3).
+**Deliberate differences**, which the shared reader should adopt for both callers:
+
+- **No result after the session started.** Rooms reports `Unknown`, even when stderr carries quota or sign-in text, because the turn may already have done billable work. The overnight adapter records a failure or a quota stop. A Rooms room must pause on an outcome it cannot establish (Amendment 3).
+- **Tools in `init`.** `init` must list no tools. The headless reference describes the list as all available tools, and this route is text only. The overnight adapter does not check the list; it refuses tool activity only once it happens.
+
+Whether the CLI under the settings above actually reports an empty list is not documented. Google's example lists several tools in the default mode. The enrollment run must show it; if the CLI lists denied tools anyway, the route stays refused with `antigravity.setup.init-tools` until a reviewed change says otherwise.
 
 **To have one protocol stack:** a separate, owner-approved PR should switch `PoeWin.AntigravityCli` to `AntigravityStream`, with the existing overnight checks as the regression guard. Overnight code is read-only for this package. Until that PR lands, a change to either reader must be made to both, and the parity checks fail if they diverge on the corpus.
 
@@ -105,14 +110,16 @@ The overnight adapter's protocol logic runs inside `PoeWin.AntigravityCli.Run`, 
 | --- | --- |
 | `init` confirms the pinned model, the turn directory and `strict`; text-only steps; `SUCCESS` with a non-empty answer within 16 KiB; exit 0 | Success, with usage when `total_tokens` reconciles the counters, otherwise null |
 | Sign-in or quota stop (result error or stderr; before or after init) | AuthRequired / UsageLimited |
-| Mismatch before init (model, directory, permissions, malformed, non-UTF-8, unknown event, no result) | Failed `antigravity.setup.*`. Nothing reached the model |
+| Mismatch before init (model, directory, permissions, a tool list that is missing, malformed or not empty, malformed output, non-UTF-8, unknown event, no result) | Failed `antigravity.setup.*`. Nothing reached the model |
 | Tool, subagent or tool-info activity after init | Failed `provider.tool_call` |
 | Malformed output, extra data after the result, an error result, or a non-zero exit after a result | Failed `antigravity.turn.*` |
-| Session started, no result | **Unknown** `antigravity.no-result` |
+| Session started, no result (whatever stderr says) | **Unknown** `antigravity.no-result` |
 
-Diagnostic codes are fixed strings. Neither the CLI's error text nor its native conversation ID reaches the result.
+Diagnostic codes are fixed strings. Neither the CLI's error text nor its native conversation ID reaches the result. The public `AntigravityReading` keeps the error text internal: it can be classified, but it is not a public member and is not in `ToString`. A stop carries only a fixed code.
 
-- **Usage.** The reference does not say whether `input_tokens` includes cached input, but the contract counts cached input as input. Input is therefore `input_tokens` when input, output and thinking add up to `total_tokens`, and input plus cache-read when they add up only with cache-read included. Otherwise usage is unknown. Thinking tokens count as output.
+Cancellation is observed while the transcript waits for the process to exit and for stderr to drain. A launcher that cannot then establish that the process ended returns Unknown (`runtime.cleanup_unverified`), as the other seats do.
+
+- **Usage.** The reference does not say whether input includes cache reads or whether output includes thinking. Its own streaming example includes both: input 10,418 plus output 589 gives total 11,007, with thinking 551 and cache-read 8,113 already counted. So each way of counting is tried against `total_tokens`, and usage is reported only when every reading that reconciles gives the same result. The contract's input includes cache reads, and thinking counts as output. That example gives input 10,418 and output 589. A counter that is present but invalid makes usage unknown, and a missing optional counter is zero.
 
 ## Adapter (`AntigravityAdapter`)
 
@@ -121,8 +128,8 @@ Diagnostic codes are fixed strings. Neither the CLI's error text nor its native 
 - **Room policy:** each room must be marked non-sensitive and approved for export to this provider. A room message holding a credential is refused by the shared prompt renderer before anything reaches the CLI.
 - **Routes:**
   - **Public constructor:** the fixture route only.
-  - **`ForWindowsSeat` (internal, for C27):** the native route. It requires every `AntigravityEnrollment` item: permission established, subscription login verified, no paid route, a verified client version matching the adapter's, and containment verified. Until then it reports the first missing item and is discovered disabled. `VerifiedClientVersion` is null, so no configuration alone can enable it.
-  - **Gemini API route:** always refused here.
+  - **`ForWindowsSeat` (internal, for C27):** always the native route; it takes no route argument, so a seat launcher cannot be paired with the fixture route. Any other route and profile pairing is refused as `provider.unsupported`. It requires every `AntigravityEnrollment` item: permission established, subscription login verified, no paid route, a verified client version matching the adapter's, and containment verified. Until then it reports the first missing item and is discovered disabled. `VerifiedClientVersion` is null, so no configuration alone can enable it.
+  - **Gemini API:** not a route of this adapter. It belongs to a separate package with owner approval, an API credential and a budget.
 - **Stops and deadlines:**
   - A usage-limit or sign-in stop comes back from one launch, with no retry.
   - Cancellation returns Cancelled and the deadline returns TimedOut; both apply before launch and in flight.
@@ -149,14 +156,14 @@ Diagnostic codes are fixed strings. Neither the CLI's error text nor its native 
 ## Enrollment (operator, later)
 
 1. Record the permission decision above (owner, personal use) as `PermissionEstablished`.
-2. Use a personal Google AI plan, not Workspace. Sign the dedicated account in through the Google account login, **not** "Use a Google Cloud project".
+2. Use a personal **Google AI Pro (paid) or Ultra** plan. [Gemini 4 Neon](https://antigravity.google/docs/models/#gemini-4-neon) is not available on Free or Plus, and Workspace has no Antigravity plan. Sign the dedicated account in through the Google account login, **not** "Use a Google Cloud project".
 3. Verify that the profile's `useG1Credits` is false or absent, and set the account's AI Credit Overages to Never.
 4. Record the installed version. Confirm that the vector is accepted (`init` reports `strict` and the pinned model), then pin it in code after review.
-5. Run a disposable non-sensitive room with Claude and Codex as peers. Record the model identity from `init`, the reported usage, and the plan's quota before and after, to show that no credits were spent.
+5. Run a disposable non-sensitive room with Claude and Codex as peers. Record the model identity and the (empty) tool list from `init`, the reported usage, the plan's quota, and the AI credit balance (`/credits`) before and after, to show that no credits were spent.
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 97 checks:
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 110 checks:
 
 - parity with the overnight adapter on 35 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;

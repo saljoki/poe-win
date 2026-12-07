@@ -16,16 +16,29 @@ public sealed class AntigravityStreamException(AntigravityStop stop, string code
     public string Code { get; } = code;
 }
 
-// What a complete reading found. Text is the answer of a SUCCESS result. Error is at most 4 KiB of a failed
-// result's error, only ever searched for a known stop. Usage is null unless the CLI's counters are consistent.
-public sealed record AntigravityReading(string? Text, string? Error, bool Finished, bool Initialized, TokenUsage? Usage);
+// What a complete reading found. Text is the answer of a SUCCESS result. Usage is null unless the CLI's counters
+// settle it. A failed result's error text stays inside: it is only ever searched for a known stop (Classify), and it
+// is not a public member, so neither a caller nor ToString can log it.
+public sealed class AntigravityReading
+{
+    internal AntigravityReading(string? text, string? error, bool finished, bool initialized, TokenUsage? usage)
+    { Text = text; Error = error; Finished = finished; Initialized = initialized; Usage = usage; }
+    public string? Text { get; }
+    public bool Finished { get; }
+    public bool Initialized { get; }
+    public TokenUsage? Usage { get; }
+    internal string? Error { get; }
+    // "auth", "limit" or "fail": the result's error and the given diagnostics, searched together for a known stop.
+    public string Classify(string diagnostics) => AntigravityStream.ClassifyFailure(Error + "\n" + diagnostics);
+    public override string ToString() => $"AntigravityReading {{ Initialized = {Initialized}, Finished = {Finished}, Answered = {Text != null} }}";
+}
 
 // The stream-json reader of the overnight adapter (src/PoeWin/AntigravityCli.cs, ReadResponse and ClassifyFailure,
 // as merged in #31, #83 and #87), taking a stream instead of owning the process, so a Rooms seat that owns the
 // process can use it. The phase rules are the same: before the CLI reports init, every mismatch is a setup stop; after
 // init, it fails the turn; a result that came before init decides by its error. Changes from the overnight reader:
 // stops are AntigravityStreamException rather than ProviderStop or InvalidDataException; the total output bound is a
-// parameter; and the result's usage counters are read. Until the overnight adapter is switched to this reader in a
+// parameter; the result's usage counters are read; and init must attest an empty tool list (below). Until the overnight adapter is switched to this reader in a
 // separately approved PR, the two must change together.
 public static class AntigravityStream
 {
@@ -79,7 +92,7 @@ public static class AntigravityStream
             }
         }
         if (line.Length > 0) ParseEvent();
-        return new(answer, error, finished, initialized, usage);
+        return new AntigravityReading(answer, error, finished, initialized, usage);
 
         // Output too large to be a session before init is a CLI that does not speak the protocol; after init it fails the turn.
         Exception Oversize(string what) => initialized ? Turn(what) : finished ? AfterPreSessionResult() : Setup("protocol");
@@ -126,6 +139,10 @@ public static class AntigravityStream
                         throw Setup("init-cwd");
                     if (init.GetProperty("permission_mode").GetString() != "strict")
                         throw Setup("init-permissions");
+                    // The documented init lists "all available tools". This route is text only, so the session must
+                    // attest that none is available: a missing, malformed or non-empty list refuses it before the turn.
+                    if (!init.TryGetProperty("tools", out var tools) || tools.ValueKind != JsonValueKind.Array || tools.GetArrayLength() != 0)
+                        throw Setup("init-tools");
                     initialized = true;
                     break;
                 case "step_update" when initialized:
@@ -159,19 +176,30 @@ public static class AntigravityStream
     }
 
     // The headless reference documents result.usage with input_tokens, output_tokens, thinking_tokens,
-    // cache_read_tokens and total_tokens, and says they are cumulative for the session; each Rooms turn is a fresh
-    // session. It does not say whether input_tokens includes cached input. The contract's input is total input including
-    // cache, so the counters are used only when total_tokens settles the question; otherwise usage stays unknown.
-    // Thinking tokens are reported as output. A missing or malformed usage never changes the turn's outcome.
+    // cache_read_tokens and total_tokens, cumulative for the session (each Rooms turn is a fresh session). It does not
+    // say whether input includes cache reads or output includes thinking. Its own streaming example (input 10,418,
+    // output 589, thinking 551, cache-read 8,113, total 11,007) has both already included. Each way of counting is
+    // tried against total_tokens; usage is reported only when every reading that reconciles gives the same result.
+    // The contract's input includes cached input, and thinking counts as output. A counter that is present but not a
+    // valid count makes usage unknown; a missing optional counter is zero. Usage never changes the turn's outcome.
     internal static TokenUsage? Usage(JsonElement result)
     {
         if (!result.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object) return null;
-        long? Count(string name) => usage.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number &&
-            v.TryGetInt64(out long n) && n is >= 0 and <= 1_000_000_000_000 ? n : null;
-        if (Count("input_tokens") is not { } input || Count("output_tokens") is not { } output || Count("total_tokens") is not { } total) return null;
-        long thinking = Count("thinking_tokens") ?? 0, cache = Count("cache_read_tokens") ?? 0;
-        if (input + output + thinking == total) return new(input, output + thinking);          // cache counted inside input
-        if (cache > 0 && input + cache + output + thinking == total) return new(input + cache, output + thinking);
-        return null;
+        bool valid = true;
+        long? Count(string name, bool required)
+        {
+            if (!usage.TryGetProperty(name, out var v)) { if (required) valid = false; return required ? null : 0; }
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long n) && n is >= 0 and <= 1_000_000_000_000) return n;
+            valid = false; return null;
+        }
+        long? input = Count("input_tokens", true), output = Count("output_tokens", true), total = Count("total_tokens", true),
+            thinking = Count("thinking_tokens", false), cache = Count("cache_read_tokens", false);
+        if (!valid) return null;
+        var readings = new HashSet<(long, long)>();
+        foreach (bool thinkingApart in new[] { false, true })
+            foreach (bool cacheApart in new[] { false, true })
+                if (input!.Value + output!.Value + (thinkingApart ? thinking!.Value : 0) + (cacheApart ? cache!.Value : 0) == total)
+                    readings.Add((input.Value + (cacheApart ? cache!.Value : 0), output.Value + (thinkingApart ? thinking!.Value : 0)));
+        return readings.Count == 1 ? new(readings.First().Item1, readings.First().Item2) : null;
     }
 }
