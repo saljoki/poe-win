@@ -28,6 +28,14 @@ jobs:
       - name: Run disposable Windows boundary checks
         if: runner.os == 'Windows'
         run: dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests --no-build -c Release -- --disposable-windows
+      - name: Check that the drill's capture read never waits on an oplock
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./tests/DrillCaptureOplock.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./tests/DrillCaptureOplock.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check the Rooms seat enrolment rules
         if: runner.os == 'Linux'
         shell: pwsh

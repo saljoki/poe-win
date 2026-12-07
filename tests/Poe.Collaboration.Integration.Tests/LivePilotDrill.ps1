@@ -228,21 +228,55 @@ namespace PoeLiveDrillHASH
         {
             public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
         }
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool GetFileInformationByHandle(SafeFileHandle file, out FILE_INFO info);
+        [StructLayout(LayoutKind.Sequential)] struct UnicodeName { public ushort Length, MaximumLength; public IntPtr Buffer; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ObjectAttributes { public int Length; public IntPtr Root; public IntPtr Name; public uint Attributes; public IntPtr Descriptor; public IntPtr Quality; }
+        [StructLayout(LayoutKind.Sequential)] struct IoStatus { public IntPtr Status; public IntPtr Information; }
+        [DllImport("ntdll.dll")] static extern int NtOpenFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes, out IoStatus io, uint share, uint options);
+        [DllImport("ntdll.dll")] static extern int RtlNtStatusToDosError(int status);
 
-        // Reads a capture the seat wrote without following a link: the handle is opened on the entry
-        // itself, by the folder and the name as Windows stores it, and refused if it is a link, a folder,
-        // a hard-linked file or larger than maxBytes.
+        // Opens the capture for reading without waiting on an oplock (#77). CreateFileW cannot pass
+        // FILE_COMPLETE_IF_OPLOCKED, so an open that breaks an oplock a seat process holds waits until that
+        // process acknowledges the break, which it need never do. NtOpenFile with FILE_COMPLETE_IF_OPLOCKED returns
+        // at once; STATUS_OPLOCK_BREAK_IN_PROGRESS (0x108, a success code) is a refusal and its handle is closed.
+        // Once this handle is open no other handle can be granted an oplock that a read would break, so the reads
+        // that follow do not wait either. Access: FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE. Share: read
+        // and delete. Options: FILE_OPEN_REPARSE_POINT (a link is never followed), FILE_COMPLETE_IF_OPLOCKED and
+        // FILE_SYNCHRONOUS_IO_NONALERT.
+        static SafeFileHandle OpenCaptureForRead(string path)
+        {
+            // The NT form of a DOS path (backslash, two question marks, backslash, path), spelled so that the script
+            // never holds two question marks in a row, an operator Windows PowerShell 5.1 lacks.
+            string nt = @"\" + new string('?', 2) + @"\" + path;
+            IntPtr buffer = Marshal.StringToHGlobalUni(nt), name = IntPtr.Zero;
+            try
+            {
+                UnicodeName text = new UnicodeName();
+                text.Length = checked((ushort)(nt.Length * 2)); text.MaximumLength = checked((ushort)(nt.Length * 2 + 2)); text.Buffer = buffer;
+                name = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeName)));
+                Marshal.StructureToPtr(text, name, false);
+                ObjectAttributes attributes = new ObjectAttributes();
+                attributes.Length = Marshal.SizeOf(typeof(ObjectAttributes)); attributes.Name = name; attributes.Attributes = 0x40;
+                IoStatus io;
+                SafeFileHandle handle;
+                int status = NtOpenFile(out handle, 0x1 | 0x80 | 0x100000, ref attributes, out io, 0x1 | 0x4, 0x00200000 | 0x00000100 | 0x00000020);
+                if (status == 0x108) { handle.Dispose(); throw new IOException("another process holds it open with an oplock, so it was not read"); }
+                if (status < 0) { handle.Dispose(); throw new IOException("cannot open it (error " + RtlNtStatusToDosError(status) + ")"); }
+                return handle;
+            }
+            finally { if (name != IntPtr.Zero) Marshal.FreeHGlobal(name); Marshal.FreeHGlobal(buffer); }
+        }
+
+        // Reads a capture the seat wrote without following a link and without waiting on an oplock: the
+        // handle is opened on the entry itself, by the folder and the name as Windows stores it, and refused
+        // if an oplock break is in progress, or if it is a link, a folder, a hard-linked file or larger than maxBytes.
         public static byte[] ReadNoFollow(string folder, string name, int maxBytes)
         {
             if (folder == null || folder.Length < 3 || folder[1] != ':' || name == null || name.IndexOf('\\') >= 0) throw new ArgumentException("Not a capture path.");
-            string path = @"\\?\" + folder.TrimEnd('\\') + "\\" + name;
-            using (SafeFileHandle handle = CreateFileW(path, 0x80000000, 0x1 | 0x4, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero))
+            using (SafeFileHandle handle = OpenCaptureForRead(folder.TrimEnd('\\') + "\\" + name))
             {
-                if (handle.IsInvalid) throw new IOException("cannot open it (error " + Marshal.GetLastWin32Error() + ")");
                 FILE_INFO info;
                 if (!GetFileInformationByHandle(handle, out info)) throw new IOException("cannot inspect it");
                 if ((info.Attributes & (0x400 | 0x10)) != 0) throw new IOException("it is a link or a folder");
