@@ -46,7 +46,9 @@ namespace PoeOplockCheckHASH
         readonly SafeFileHandle handle;
         public readonly int RequestError;
 
-        public OplockHolder(string path)
+        public OplockHolder(string path) : this(path, 1 | 2 | 4) { }
+
+        public OplockHolder(string path, int level)
         {
             // GENERIC_READ, share read/write/delete, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
             handle = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
@@ -54,8 +56,8 @@ namespace PoeOplockCheckHASH
             IntPtr input = Marshal.AllocHGlobal(12), output = Marshal.AllocHGlobal(24), overlapped = Marshal.AllocHGlobal(64);
             for (int i = 0; i < 64; i++) Marshal.WriteByte(overlapped, i, 0);
             for (int i = 0; i < 24; i++) Marshal.WriteByte(output, i, 0);
-            // REQUEST_OPLOCK_INPUT_BUFFER: version 1, length 12, level READ | HANDLE | WRITE, flag REQUEST.
-            Marshal.WriteInt16(input, 0, 1); Marshal.WriteInt16(input, 2, 12); Marshal.WriteInt32(input, 4, 1 | 2 | 4); Marshal.WriteInt32(input, 8, 1);
+            // REQUEST_OPLOCK_INPUT_BUFFER: version 1, length 12, the level asked for (READ 1, HANDLE 2, WRITE 4), flag REQUEST.
+            Marshal.WriteInt16(input, 0, 1); Marshal.WriteInt16(input, 2, 12); Marshal.WriteInt32(input, 4, level); Marshal.WriteInt32(input, 8, 1);
             Marshal.WriteInt16(output, 0, 1); Marshal.WriteInt16(output, 2, 24);
             // FSCTL_REQUEST_OPLOCK. A granted oplock leaves the request pending: ERROR_IO_PENDING (997).
             bool done = DeviceIoControl(handle, 0x00090240, input, 12, output, 24, IntPtr.Zero, overlapped);
@@ -113,6 +115,13 @@ try {
     $holder.Dispose(); $holder = $null
     $released = $deadline::Read($read, $folder, $name, 4096, $DeadlineMs)
     if ($released -eq "READ $($content.Length)") { Pass "$edition`: once the holder closes its handle the capture is read whole" } else { Fail "$edition`: after release the capture was not read: $released" }
+
+    # A read-handle oplock, as an indexer or antivirus may hold, is not broken by a read and must not be refused.
+    $holder = [Activator]::CreateInstance($holderType, [object[]]@((Join-Path $folder $name), 3))
+    if ($holder.RequestError -ne 997) { Fail "$edition`: the read-handle oplock was not granted (error $($holder.RequestError))" }
+    $shared = $deadline::Read($read, $folder, $name, 4096, $DeadlineMs)
+    if ($shared -eq "READ $($content.Length)") { Pass "$edition`: a capture under another handle's read-handle oplock is still read whole" } else { Fail "$edition`: a read-handle oplock made the read return '$shared'" }
+    $holder.Dispose(); $holder = $null
 }
 finally {
     if ($holder) { $holder.Dispose() }
