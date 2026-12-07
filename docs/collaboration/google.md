@@ -1,0 +1,157 @@
+# Antigravity as a Rooms participant (C17C)
+
+[Issue #115](https://github.com/saljoki/poe-win/issues/115) · [Master epic #32](https://github.com/saljoki/poe-win/issues/32) · builder Claude, reviewer Codex.
+
+This package makes the official Antigravity CLI a Rooms participant alongside Claude and Codex, under the owner's existing Google AI subscription. **The live route is off.** It stays off until the permission question below is settled, the owner's plan and billing settings are verified, a client version is verified, and C28 and the seat runtime (C27) have passed review. What is here runs offline against synthetic CLI output and cannot reach Google.
+
+## Status
+
+| Item | State |
+| --- | --- |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 97 checks in `tests/Poe.Providers.Google.Tests` |
+| Parity with the merged overnight adapter | 35 scenarios decided the same way; the vector and settings are byte-for-byte equal |
+| Permission for this use under the Antigravity terms | **Not established.** Owner decision needed (below) |
+| Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
+| Client version | **None verified.** The overnight adapter observed 1.5.21 and pins nothing |
+| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | Not started by those packages; requirements below |
+| Gemini Developer API | Not implemented. A separate route that needs owner approval, a credential and a budget |
+
+## First-party evidence (checked 2026-12-07)
+
+**Terms.** The [Antigravity terms](https://antigravity.google/terms), Section 6:
+
+- **Permitted:** running the unmodified harness through supported interfaces, explicitly including headless use of the CLI and calling it as a tool or subagent from another harness. Wrapping it in a third-party interface is also permitted.
+- **Prohibited:**
+  - using its credentials outside the official runtime;
+  - modifying or bypassing the runtime;
+  - repurposing the harness as a raw model proxy for an external agent loop or inference backend;
+  - sharing, pooling or reselling an individual entitlement.
+- **Enforcement:** suspension of Antigravity access, with an appeal path.
+- **Business accounts:** an administrator's terms apply.
+- **Interactions:**
+  - Google records them and uses them to improve its products and models.
+  - People at Google may review them.
+  - An opt-out exists, but Google still uses the data to provide the service.
+
+**Headless protocol.** The [headless reference](https://antigravity.google/docs/cli/headless/) covers:
+
+- **Authentication:** cached credentials from an earlier interactive sign-in. It describes no API-key method. Without credentials the run exits with "authentication required".
+- **Formats:** `stream-json` input and output.
+- **Resuming:** `--continue` / `--conversation`, which this adapter never passes.
+- **Events:**
+  - `init`: `cwd`, `tools`, `permission_mode`, and `model` when overridden;
+  - `step_update`: `step_type`, `tool_name`, `tool_info`, `subagent_info`, `usage`;
+  - `result`: `status`, `response`, `error`, `usage` with input, output, thinking, cache-read and total tokens, cumulative for the session.
+- **Exit codes:** 0, 1 and 2.
+- **Undocumented flags:** the page documents neither `--settings` nor `--disable-slash-commands`. The overnight vector uses both, and its `provider-check` is how an install confirms that the CLI accepts them.
+
+**Billing routes.** From [Settings](https://antigravity.google/docs/settings), [Plans](https://antigravity.google/docs/plans/), [CLI AI credits](https://antigravity.google/docs/cli/credits) and [Pay As You Go](https://antigravity.google/docs/pay-as-you-go/):
+
+| Route | What it does | How this package refuses it |
+| --- | --- | --- |
+| `useG1Credits` (CLI setting, default off) | Spends purchased AI credits after the plan quota runs out | `--settings` sets it to false. The profile check refuses the profile if it holds any other value. |
+| "AI Credit Overages" (account setting, Never/Always) | The app's overage choice. It is not the CLI's setting | Not readable offline. The operator verifies it at enrollment (`NoPaidRouteVerified`) |
+| Pay As You Go: a Google Cloud project chosen at **login** | Bills every token to a Cloud billing account | Not visible in `settings.json`. The operator verifies the login method at enrollment (`SubscriptionLoginVerified`) |
+| `modelProvider: "gemini"` with `GEMINI_API_KEY` | Gemini API key billing | The profile check refuses `modelProvider`. The environment allow-list drops `GEMINI_API_KEY` and `GOOGLE_API_KEY` |
+| `gcp`, `customModelsConfig` settings | Cloud and custom model routes | Refused by the profile check (deny by default) |
+| `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GEMINI_HOME` | Cloud credentials and project; a moved configuration and credential scope | Dropped by the environment allow-list |
+| Workspace accounts | No Antigravity plan | The operator uses a personal plan |
+
+A usage-limit stop returns `UsageLimited` once, from a single launch. Nothing retries it through another route.
+
+## Permission: an owner decision
+
+A Rooms turn sends the room's context, rendered by the same `RoomPrompt` as Claude and Codex, to the unmodified CLI in headless mode with every tool denied, then returns its answer to the room. That fits "calling it as a tool or subagent from another harness". It can also be read as using the harness as "a raw model proxy for an external agent loop", because tools are off and Poe's engine drives the discussion. **The terms do not define either phrase, and Google gives no example that settles it.** The live route needs `PermissionEstablished`, which records the owner's decision. Before making it, the owner should get Google's answer in writing, through [antigravity-support@google.com](mailto:antigravity-support@google.com) or the [Antigravity forum](https://discuss.ai.google.dev/c/antigravity/64) that the terms name. The same question applies to the merged tool-free overnight author and reviewer. This package does not change that path.
+
+## What is reused
+
+The overnight adapter's protocol logic runs inside `PoeWin.AntigravityCli.Run`, which owns its process. A Rooms seat owns the process itself and passes streams, as it does for Claude and Codex (`NativeTranscript`). So:
+
+| Overnight piece (merged #31, #83, #87) | In Rooms |
+| --- | --- |
+| `AntigravityProfile.cs`, `OperatorFile.cs` | **Compiled in unchanged** (linked files). Every profile rule, including the paid-route refusals, applies identically |
+| `AntigravityCli` model, `--settings` document, vector, environment allow-list, stdin event | Identical values in `AntigravityInvocation`. Parity checks compare the model and settings through reflection. The stub CLI refuses any vector but this one, so the overnight adapter's real command line is compared on every scenario |
+| `AntigravityCli.ReadResponse` / `ClassifyFailure` (phase rules: setup stop before init, turn failure after; a result before init decides by its error; stderr reconsidered only before the session) | `AntigravityStream`: the same rules over a stream, with three differences. It raises `AntigravityStreamException` instead of `ProviderStop`/`InvalidDataException`; it takes the output bound as a parameter (1 MiB here); and it reads `usage`. **Parity:** the overnight adapter runs unchanged against a stub CLI on all 35 scenarios, and the Rooms transcript decides each one the same way |
+
+**One deliberate difference:** a session that started and never reported a result is `Unknown` in Rooms. The overnight adapter records a failure. A Rooms room must pause on an outcome it cannot establish (Amendment 3).
+
+**To have one protocol stack:** a separate, owner-approved PR should switch `PoeWin.AntigravityCli` to `AntigravityStream`, with the existing overnight checks as the regression guard. Overnight code is read-only for this package. Until that PR lands, a change to either reader must be made to both, and the parity checks fail if they diverge on the corpus.
+
+## The turn
+
+- **Invocation (`AntigravityInvocation`):**
+  - Vector: `--input-format stream-json --output-format stream-json --disable-slash-commands --model gemini-4-neon-high --settings {…}`.
+  - Settings: `agentMode ""` (the approval-required default), `toolPermission strict`, `allowNonWorkspaceAccess false`, `useG1Credits false`, `historySize 0`.
+  - Denied: `command`, `unsandboxed`, `read_file`, `write_file`, `read_url`, `execute_url` and `mcp`.
+  - Never passed: `--continue`, `--conversation`, `--agent`, `--dangerously-skip-permissions`.
+  - Stdin: one user event, then closed.
+  - Environment: only the profile paths, OS paths and locale.
+- **Before launch:** `CheckProfile(home, workspace)` runs the overnight profile and workspace checks. It refuses with a fixed code that names the refused entry when that name is plain.
+- **Transcript (`AntigravityTranscript.CaptureAsync`):** stdout is bounded to 1 MiB. stderr is kept only as a 4 KiB tail, searched for sign-in and quota text, and never returned. Outcomes:
+
+| CLI behaviour | TurnResult |
+| --- | --- |
+| `init` confirms the pinned model, the turn directory and `strict`; text-only steps; `SUCCESS` with a non-empty answer within 16 KiB; exit 0 | Success, with usage when `total_tokens` reconciles the counters, otherwise null |
+| Sign-in or quota stop (result error or stderr; before or after init) | AuthRequired / UsageLimited |
+| Mismatch before init (model, directory, permissions, malformed, non-UTF-8, unknown event, no result) | Failed `antigravity.setup.*`. Nothing reached the model |
+| Tool, subagent or tool-info activity after init | Failed `provider.tool_call` |
+| Malformed output, extra data after the result, an error result, or a non-zero exit after a result | Failed `antigravity.turn.*` |
+| Session started, no result | **Unknown** `antigravity.no-result` |
+
+Diagnostic codes are fixed strings. Neither the CLI's error text nor its native conversation ID reaches the result.
+
+- **Usage.** The reference does not say whether `input_tokens` includes cached input, but the contract counts cached input as input. Input is therefore `input_tokens` when input, output and thinking add up to `total_tokens`, and input plus cache-read when they add up only with cache-read included. Otherwise usage is unknown. Thinking tokens count as output.
+
+## Adapter (`AntigravityAdapter`)
+
+- **No fixed role.** The room assigns a role per turn, and the prompt carries it as data. Each turn is a fresh session.
+- **Turns accepted:** v1 Roundtable turns only, text only. Requests for tools, streaming, another mode or another agent are refused.
+- **Room policy:** each room must be marked non-sensitive and approved for export to this provider. A room message holding a credential is refused by the shared prompt renderer before anything reaches the CLI.
+- **Routes:**
+  - **Public constructor:** the fixture route only.
+  - **`ForWindowsSeat` (internal, for C27):** the native route. It requires every `AntigravityEnrollment` item: permission established, subscription login verified, no paid route, a verified client version matching the adapter's, and containment verified. Until then it reports the first missing item and is discovered disabled. `VerifiedClientVersion` is null, so no configuration alone can enable it.
+  - **Gemini API route:** always refused here.
+- **Stops and deadlines:**
+  - A usage-limit or sign-in stop comes back from one launch, with no retry.
+  - Cancellation returns Cancelled and the deadline returns TimedOut; both apply before launch and in flight.
+  - An Unknown from the launcher is kept even if cancellation fired meanwhile.
+
+## Integration requirements
+
+- **C27 (host and seat runtime), behind a feature gate that is off by default:**
+  - an Antigravity seat family beside `NativeFamily { Claude, Codex }` in `SeatJob`;
+  - a dedicated Windows account and profile with official interactive sign-in;
+  - the vector and environment above;
+  - `CheckProfile` immediately before each launch, with a fresh empty turn directory;
+  - `AntigravityTranscript.CaptureAsync` on the seat's streams;
+  - process-tree cleanup that returns Unknown when unverified, as for the other seats;
+  - executable recognition (hash) once a version is verified;
+  - drill capture and attestation like the other seats;
+  - construction through `ForWindowsSeat` with the enrollment record.
+- **C28 (policy):** the provider terms and entitlement gate covering the open permission question; non-sensitive rooms only; no paid fallback.
+- **C26/C13 (contracts and registry):**
+  - v1 rooms have exactly two participants. The three-peer check here drives the adapters directly over one shared context.
+  - The engine path for 3+ participants, mode strategies and a capability/model descriptor wait for v2.
+  - Antigravity registers as its own provider identity with the pinned model and no fixed role.
+
+## Enrollment (operator, later)
+
+1. Confirm the permission decision above.
+2. Use a personal Google AI plan, not Workspace. Sign the dedicated account in through the Google account login, **not** "Use a Google Cloud project".
+3. Verify that the profile's `useG1Credits` is false or absent, and set the account's AI Credit Overages to Never.
+4. Record the installed version. Confirm that the vector is accepted (`init` reports `strict` and the pinned model), then pin it in code after review.
+5. Run a disposable non-sensitive room with Claude and Codex as peers. Record the model identity from `init`, the reported usage, and the plan's quota before and after, to show that no credits were spent.
+
+## Tests
+
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 97 checks:
+
+- parity with the overnight adapter on 35 scenarios, plus the vector and settings;
+- Rooms transcript decisions, usage and leak checks;
+- invocation, settings and environment;
+- profile refusals for every paid setting, MCP and hooks files, and a non-empty turn directory;
+- adapter refusals, the native enrollment gates and the Gemini API refusal;
+- single-launch stops, cancellation, the deadline and Unknown;
+- three peers over one shared context.
+
+No account, credential, network or real CLI is used.
