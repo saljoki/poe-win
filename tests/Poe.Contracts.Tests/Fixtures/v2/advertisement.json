@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 2,
+  "data": {
+    "requires": [],
+    "value": {
+      "componentId": "provider.codex-b",
+      "revision": 4,
+      "capabilities": [
+        "session.resume",
+        "tools.read",
+        "turn.structured",
+        "turn.text"
+      ]
+    }
+  }
+}

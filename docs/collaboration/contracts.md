@@ -1,5 +1,7 @@
 # Poe Rooms contract v1
 
+**Contract v2** (C26, [#107](https://github.com/saljoki/poe-win/issues/107)) is defined in [rooms-v2-contract.md](../specs/rooms-v2-contract.md) (`src/Poe.Contracts/V2`). Everything on this page is unchanged by it. v1 frames, fixtures and stored history stay v1, and a v1 reader refuses every v2 frame rather than misreading it. The one shared change adds the v2-only error codes `UnsupportedCapability` and `StaleRevision`, and a v1 `ApiError` cannot carry either.
+
 The C01 assembly defines the boundary between host, scheduler, store, runtime and provider. Each component references only `Poe.Contracts` and the .NET 10 platform. C11 owns host composition, CI and the main project's references. Run the contract examples with `dotnet run --project tests/Poe.Contracts.Tests -c Release`. The fixtures contain synthetic data and can be used independently of the example provider. [Epic #32](https://github.com/saljoki/poe-win/issues/32) · [Golden fixtures](../../tests/Poe.Contracts.Tests/Fixtures)
 
 ## Serialization

@@ -17,7 +17,8 @@ public static class RoomApi
 }
 public sealed record ApiError(ErrorCode Code,string Detail) : IContract
 {
-    public void Validate() { Check.Require(Enum.IsDefined(Code)); Check.Text(Detail,256); }
+    // v1 errors are the v1 code set; the v2-only codes cannot be encoded or decoded in a v1 ApiError.
+    public void Validate() { Check.Require(Enum.IsDefined(Code) && Code<=ErrorCode.HostBusy); Check.Text(Detail,256); }
 }
 public sealed record Inventory<T>(ImmutableArray<T> Items) : IContract where T : IContract
 {

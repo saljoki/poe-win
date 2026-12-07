@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Poe.Contracts;
 using Poe.Contracts.Tests;
 
+if (args is ["--write-v2-fixtures",var target]) { V2Fixtures.Write(target); return; }
 var root=Path.Combine(AppContext.BaseDirectory,"Fixtures");
 T Golden<T>(string name) where T : IContract
 {
@@ -98,6 +99,7 @@ try { await provider.InvokeAsync(request,new CancellationToken(true)); throw new
 catch (OperationCanceledException) { Console.WriteLine("PASS fixture invocation, entitlement, health and cancellation"); }
 
 StateChecks.Run(Check,(code,action,name)=>Reject(action,code,name));
+V2Checks.Run(root,Check,(code,action,name)=>Reject(action,code,name));
 WireAmendmentChecks.Run(Check,(code,action,name)=>Reject(action,code,name));
 
 Type[] Parameters(string method) => typeof(IRoomStore).GetMethods().Single(m=>m.Name==method)
