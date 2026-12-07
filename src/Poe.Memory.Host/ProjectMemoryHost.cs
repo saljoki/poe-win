@@ -1,0 +1,167 @@
+using Poe.Contracts;
+
+namespace Poe.Memory.Host;
+
+// C27 supplies a private store and trusted state. No provider, route, timer or external export is registered here.
+public sealed class ProjectMemoryHost : IDisposable
+{
+    readonly object gate = new();
+    readonly ProjectMemory store;
+    readonly FileStream directoryLease;
+    readonly IMemoryAuthority authority;
+    readonly TimeProvider clock;
+    readonly Dictionary<Guid, (OperatorGrant Grant, Guid Handle)> operators = [];
+    bool stopped;
+
+    ProjectMemoryHost(ProjectMemory store, FileStream directoryLease, IMemoryAuthority authority, TimeProvider clock)
+    {
+        this.store = store;
+        this.directoryLease = directoryLease;
+        this.authority = authority;
+        this.clock = clock;
+    }
+
+    public static ProjectMemoryHost? Start(bool enabled, string privateDirectory,
+        Func<IEnumerable<MemoryRevision>> currentSources, IMemoryAuthority authority, TimeProvider? clock = null)
+    {
+        if (!enabled) return null;
+        ArgumentNullException.ThrowIfNull(authority);
+        var time = clock ?? TimeProvider.System;
+        var lease = MemoryDirectory.Claim(privateDirectory);
+        ProjectMemory? store = null;
+        try
+        {
+            store = new ProjectMemory(Path.Combine(privateDirectory, MemoryDirectory.Database),
+                () => DateOnly.FromDateTime(time.GetUtcNow().UtcDateTime));
+            store.ReplaySources(() =>
+            {
+                foreach (var revision in currentSources()) revision.Apply(store);
+            });
+            return new(store, lease, authority, time);
+        }
+        catch
+        {
+            try { store?.Dispose(); } finally { lease.Dispose(); }
+            throw;
+        }
+    }
+
+    public void Observe(MemoryRevision revision)
+    {
+        lock (gate)
+        {
+            EnsureRunning();
+            try { revision.Apply(store); }
+            catch
+            {
+                // The projection may have missed a revocation. Only a fresh, complete replay can reopen it.
+                Dispose();
+                throw;
+            }
+        }
+    }
+
+    public byte[]? Recall(Guid claimedTurn, string keywords)
+    {
+        lock (gate)
+        {
+            EnsureRunning();
+            var grant = authority.ResolveTurn(claimedTurn);
+            if (claimedTurn == Guid.Empty || grant == null || grant.Turn.TurnId != claimedTurn ||
+                grant.Turn.DeadlineUtc <= clock.GetUtcNow()) throw Denied();
+            var handle = store.RegisterAgent(grant.Room, grant.Registration, grant.Clearance);
+            try
+            {
+                var packet = store.ContextForTurn(handle, grant.Turn, grant.Room, grant.Registration, grant.Clearance, keywords);
+                if (grant.Turn.DeadlineUtc <= clock.GetUtcNow()) throw Denied();
+                return packet;
+            }
+            finally { store.Revoke(handle); }
+        }
+    }
+
+    Guid OperatorHandle(Guid session, OperatorAction action)
+    {
+        EnsureRunning();
+        if (session == Guid.Empty) throw Denied();
+        OperatorGrant current;
+        try
+        {
+            current = authority.ResolveOperator(session, action) ?? throw Denied();
+            if (current.Generation == Guid.Empty) throw Denied();
+            current.Room.Validate();
+        }
+        catch
+        {
+            ForgetOperator(session);
+            throw;
+        }
+        if (operators.TryGetValue(session, out var existing))
+        {
+            var previous = existing.Grant;
+            if (current.Generation == previous.Generation && current.Operator == previous.Operator &&
+                current.Room.RoomId == previous.Room.RoomId && current.Room.ProjectId == previous.Room.ProjectId &&
+                current.Clearance == previous.Clearance && current.Room.Classification == previous.Room.Classification &&
+                current.Room.AllowedProviderIds.AsSpan().SequenceEqual(previous.Room.AllowedProviderIds.AsSpan()))
+                return existing.Handle;
+            ForgetOperator(session);
+        }
+        var handle = store.RegisterOperator(current.Room, current.Operator, current.Clearance);
+        operators.Add(session, (current, handle));
+        return handle;
+    }
+
+    public Guid Approve(Guid session, Candidate proposal)
+    {
+        lock (gate) return store.Approve(OperatorHandle(session, OperatorAction.Approve), proposal);
+    }
+
+    public void Promote(Guid session, Guid receipt, Candidate proposal)
+    {
+        lock (gate) store.Promote(OperatorHandle(session, OperatorAction.Promote), receipt, proposal);
+    }
+
+    public string[] Export(Guid session)
+    {
+        lock (gate) return store.Export(OperatorHandle(session, OperatorAction.Export));
+    }
+
+    public void Delete(Guid session, Guid note, long expectedVersion)
+    {
+        lock (gate) store.Delete(OperatorHandle(session, OperatorAction.Delete), note, expectedVersion);
+    }
+
+    // The owner chooses when to perform physical retention cleanup. Recall/export always enforce expiry.
+    public void ExpireRetainedNotes()
+    {
+        lock (gate)
+        {
+            EnsureRunning();
+            store.Expire();
+        }
+    }
+
+    public void RevokeOperator(Guid session)
+    {
+        lock (gate) ForgetOperator(session);
+    }
+
+    void ForgetOperator(Guid session)
+    {
+        if (operators.Remove(session, out var existing)) store.Revoke(existing.Handle);
+    }
+
+    static UnauthorizedAccessException Denied() => new("Project memory grant refused");
+    void EnsureRunning() => ObjectDisposedException.ThrowIf(stopped, this);
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (stopped) return;
+            stopped = true;
+            operators.Clear();
+            try { store.Dispose(); } finally { directoryLease.Dispose(); }
+        }
+    }
+}

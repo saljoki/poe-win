@@ -40,3 +40,20 @@ dotnet run --project tests/Poe.Memory.Tests -c Release --no-restore
 ```
 
 Tests use a temporary file-backed database, synthetic v1 messages and room/registration projections, and a manual UTC day. They exercise real FTS5, reopen and VACUUM. Production composition and the Windows protected-storage/deletion drill belong to C11 with C02/C05. [Epic #32](https://github.com/saljoki/poe-win/issues/32)
+
+## C14 host lifecycle
+
+C27 can start one `ProjectMemoryHost` per protected local memory directory. With the feature off, `Start(false, …)` returns null before opening files or reading any source. When enabled, the host checks the directory, database, SQLite sidecars and lease, then claims an exclusive writer lease. Windows requires a protected directory DACL and trusts only the current account, SYSTEM and local Administrators as owners or allowed principals. C27 provisions this directory below a trusted host-owned parent and keeps it inaccessible to providers. The offline Unix fixtures also require owner-private permissions.
+
+Before serving, `Start` enumerates C02's authoritative current source revisions. Every persisted source ID needs its current observation or an explicit withdrawal. An incomplete or interrupted replay refuses startup. A rejected update stops the service until complete replay succeeds. C27 must connect replay to ordered updates without a gap and serialize authority and source changes with dispatch. Only the trusted host calls these in-process methods.
+
+For each operator operation C27 resolves the authenticated session and the requested action against current policy. The grant generation changes on logout, reenrollment and policy changes. Revoke the session when it ends. An approval binds one candidate to that session and generation. Promotion rechecks the current source and the receipt. For recall, C27 resolves the current turn claim and its memory grant. The service checks the deadline and delegates identity, scope and encoded budget checks to `ContextForTurn`. C26/C27 own the provider framing for the separate untrusted packet.
+
+Export, version-checked deletion and retention cleanup are explicit. Recall and export apply the approved dates even before cleanup. For an owner-approved backup, stop the host and copy the complete private directory, including any SQLite sidecars, to protected storage. Restore into a clean private directory and replay the authoritative current sources before use. C27/C28 own activation, grant decisions and backup policy. [Issue #116](https://github.com/saljoki/poe-win/issues/116)
+
+The lifecycle fixture uses a real local SQLite database and synthetic host grants. It includes protected file refusal and an offline backup/restore drill.
+
+```sh
+dotnet restore tests/Poe.Memory.Host.Tests --locked-mode
+dotnet run --project tests/Poe.Memory.Host.Tests -c Release --no-restore
+```

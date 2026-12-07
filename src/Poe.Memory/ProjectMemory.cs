@@ -21,6 +21,7 @@ public sealed class ProjectMemory : IDisposable
     readonly Dictionary<Guid,Session> sessions=[];
     readonly Dictionary<Guid,Source> sources=[];
     readonly Dictionary<Guid,(Guid Operator,Guid Note,string Digest,int Expiry)> approvals=[];
+    bool replaying;
     int Today => utcDay().DayNumber;
     static UnauthorizedAccessException Denied() => new("Memory operation refused");
 
@@ -103,7 +104,11 @@ public sealed class ProjectMemory : IDisposable
         return participant;
     }
 
-    public void Revoke(Guid handle) => sessions.Remove(handle);
+    public void Revoke(Guid handle)
+    {
+        if (sessions.Remove(handle,out var session) && session.Provider==null)
+            foreach (var key in approvals.Where(a=>a.Value.Operator==handle).Select(a=>a.Key).ToArray()) approvals.Remove(key);
+    }
     Session Resolve(Guid handle) => sessions.TryGetValue(handle,out var actor)?actor:throw Denied();
 
     // C02/C05 supply an immutable transcript row and trusted revision/policy. An ineligible
@@ -120,14 +125,54 @@ public sealed class ProjectMemory : IDisposable
         // A changed transcript or policy needs a new trusted revision, even at the same message ID.
         string fingerprint=eligible ? string.Join("/",Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(message))),
             (int)room.Classification,allowProjectSharing) : "withheld";
+        RecordHead(project,room.RoomId,message.MessageId,revision,fingerprint);
+        if (!eligible) sources.Remove(message.MessageId);
+        else sources[message.MessageId]=new(project,message,revision,room.Classification,allowProjectSharing);
+    }
+
+    // A deleted source has an authoritative revision but no message body to rehydrate.
+    internal void Withdraw(Guid project,Guid room,Guid message,long revision)
+    {
+        if (project==Guid.Empty || room==Guid.Empty || message==Guid.Empty || revision is <1 or >Wire.MaxExactInteger)
+            throw Denied();
+        RecordHead(project,room,message,revision,"withheld");
+        sources.Remove(message);
+    }
+
+    // The host publishes this instance only after every persisted head has been replayed or withdrawn.
+    // SQLite holds the pending IDs so startup does not also need an in-memory copy of the entire index.
+    internal void ReplaySources(Action replay)
+    {
+        using var begin=Command("CREATE TEMP TABLE pending_replay(id TEXT PRIMARY KEY); INSERT INTO pending_replay SELECT id FROM heads");
+        begin.ExecuteNonQuery();
+        replaying=true;
+        try
+        {
+            replay();
+            using var remaining=Command("SELECT EXISTS(SELECT 1 FROM pending_replay)");
+            if ((long)remaining.ExecuteScalar()! != 0) throw new InvalidOperationException("Incomplete project memory source replay");
+        }
+        finally
+        {
+            replaying=false;
+            using var end=Command("DROP TABLE pending_replay");
+            end.ExecuteNonQuery();
+        }
+    }
+
+    void RecordHead(Guid project,Guid room,Guid message,long revision,string fingerprint)
+    {
         using var cmd=Command("""
             INSERT INTO heads VALUES ($id,$p,$room,$v,$fingerprint) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,fingerprint=excluded.fingerprint
             WHERE heads.project=excluded.project AND heads.room=excluded.room AND
                 (heads.revision<excluded.revision OR (heads.revision=excluded.revision AND heads.fingerprint=excluded.fingerprint))
-            """,("$id",message.MessageId.ToString()),("$p",project.ToString()),("$room",room.RoomId.ToString()),("$v",revision),("$fingerprint",fingerprint));
+            """,("$id",message.ToString()),("$p",project.ToString()),("$room",room.ToString()),("$v",revision),("$fingerprint",fingerprint));
         if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Invalid source revision");
-        if (!eligible) sources.Remove(message.MessageId);
-        else sources[message.MessageId]=new(project,message,revision,room.Classification,allowProjectSharing);
+        if (replaying)
+        {
+            using var hydrated=Command("DELETE FROM pending_replay WHERE id=$id",("$id",message.ToString()));
+            hydrated.ExecuteNonQuery();
+        }
     }
 
     public Guid Approve(Guid handle,Candidate proposal)
