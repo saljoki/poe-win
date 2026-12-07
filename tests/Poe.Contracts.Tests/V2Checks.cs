@@ -94,7 +94,10 @@ internal static class V2Checks
             reject(ErrorCode.InvalidInput, () => WireVersion.Peek(frame), "schemaVersion " + bad + " is malformed for the version peek");
             reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(frame, all), "schemaVersion " + bad + " is malformed for the v2 reader");
         }
-        foreach (string future in new[] { "3", "99", "2147483647", "4294967296" })
+        foreach (string fractional in new[] { "2147483648.000000000000000000000000000000001", "2.0", "2e0", "02", "3.5e1" })
+            reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Encoding.UTF8.GetBytes("{\"schemaVersion\":" + fractional + ",\"data\":{}}"), all),
+                "schemaVersion " + fractional + " is not an integer token and is malformed");
+        foreach (string future in new[] { "3", "99", "2147483647", "4294967296", "79228162514264337593543950336", "1" + new string('0', 400) })
             reject(ErrorCode.UnsupportedVersion, () => WireV2.Decode<RoomSpec>(Encoding.UTF8.GetBytes("{\"schemaVersion\":" + future + ",\"data\":{}}"), all),
                 "future schemaVersion " + future + " is UnsupportedVersion");
         reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>("{\"schemaVersion\":2,\"data\":{\"requires\":[]}}"u8, all), "a v2 frame without a value is refused");
@@ -259,17 +262,34 @@ internal static class V2Checks
         var lifted = RoomProjection.ToV2(v1Room);
         check(lifted.Requires.IsEmpty && lifted.Strategy == StrategyRef.Roundtable && lifted.Seats.All(s => s.ExpectedEnrollmentRevision == 0) && lifted.Origin is not null,
             "a v1 room lifts to v2 without requirements and keeps its origin");
-        check(!RoomProjection.TryToV1(three, out _) && !RoomProjection.TryToV1(two, out _) &&
-              !RoomProjection.TryToV1(lifted with { Strategy = new("quorum", 1) }, out _) &&
-              !RoomProjection.TryToV1(lifted with { RegistryRevision = 42 }, out _) &&
-              !RoomProjection.TryToV1(lifted with { Seats = [lifted.Seats[0] with { ExpectedEnrollmentRevision = 3 }, lifted.Seats[1]] }, out _) &&
-              !RoomProjection.TryToV1(lifted with { Capabilities = [Capabilities.TurnStream] }, out _) &&
-              !RoomProjection.TryToV1(lifted with { Origin = null }, out _),
-            "reverse projection refuses a 3-agent room, a new strategy, a registry revision, a pinned enrollment, a room capability or a missing origin");
+        check(!RoomProjection.TryToV1(three, out _) && !RoomProjection.TryToV1(two, out _) && !RoomProjection.TryToV1(lifted with { Origin = null }, out _),
+            "reverse projection refuses a fresh v2 room (no origin), whatever its shape");
+        foreach (var (name, impossible) in new (string, Func<RoomSpec>)[] {
+            ("a new strategy", () => lifted with { Strategy = new("quorum", 1) }),
+            ("a registry revision", () => lifted with { RegistryRevision = 42 }),
+            ("a pinned enrollment", () => lifted with { Seats = [lifted.Seats[0] with { ExpectedEnrollmentRevision = 3 }, lifted.Seats[1]] }),
+            ("a room capability", () => lifted with { Capabilities = [Capabilities.TurnStream] }) })
+            reject(ErrorCode.InvalidInput, () => RoomProjection.TryToV1(impossible(), out _), "a lifted room with " + name + " is impossible history and is refused, not silently dropped");
         var freshTwo = two with { Limits = new(1, 4, 720, 3600, 65536) };
         reject(ErrorCode.InvalidInput, () => WireV2.Encode(freshTwo), "a fresh v2 room keeps the seats × rounds + 1 budget");
-        WireV2.Encode(freshTwo with { Origin = lifted.Origin });
-        check(true, "the same limits are accepted on a room lifted from v1 history");
+        var historicalShort = lifted with { Limits = new(1, 7, 720, 3600, 65536) };
+        check(RoomProjection.TryToV1(historicalShort, out var shortRoom) && shortRoom.Limits == new RoomLimits(1, 7, 720, 3600, 65536),
+            "one round with seven turns is accepted on a room lifted from v1 history");
+        // An origin cannot buy a fresh or pinned room a larger budget: copying one onto a v2 shape is impossible history.
+        foreach (var (name, shape) in new[] { ("two-seat pinned", two), ("three-seat", three) })
+        {
+            reject(ErrorCode.InvalidInput, () => WireV2.Encode(shape with { Limits = shape.Limits with { MaxRounds = 1, MaxTurns = 7 }, Origin = lifted.Origin }),
+                "an origin copied onto the " + name + " fixture is refused on encode");
+            var smuggled = System.Text.Json.Nodes.JsonNode.Parse(WireV2.Encode(shape))!;
+            smuggled["data"]!["value"]!["limits"]!["maxRounds"] = 1; smuggled["data"]!["value"]!["limits"]!["maxTurns"] = 7;
+            smuggled["data"]!["value"]!["origin"] = System.Text.Json.Nodes.JsonNode.Parse(WireV2.Encode(lifted))!["data"]!["value"]!["origin"]!.DeepClone();
+            reject(ErrorCode.InvalidInput, () => WireV2.Decode<RoomSpec>(Encoding.UTF8.GetBytes(smuggled.ToJsonString()), all),
+                "an origin smuggled into the " + name + " frame is refused on decode");
+        }
+        reject(ErrorCode.InvalidInput, () => WireV2.Encode(lifted with { RegistryRevision = 42 }), "an origin with a registry revision is impossible history");
+        reject(ErrorCode.InvalidInput, () => lifted.ValidateNew(), "admission of a new room refuses any origin");
+        two.ValidateNew(); three.ValidateNew();
+        check(true, "admission accepts fresh rooms within the v2 budget");
         reject(ErrorCode.InvalidInput, () => WireV2.Encode(lifted with { Origin = lifted.Origin! with { AllowedProviderIds = [] } }), "an origin must name its providers");
         check(RoomProjection.Code(Capability.NativeSessionResume) == Capabilities.SessionResume && RoomProjection.Code(Capability.ReadOnlyTools) == Capabilities.ToolsRead,
             "v1 capabilities map to v2 codes");

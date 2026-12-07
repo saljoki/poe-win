@@ -103,12 +103,24 @@ public sealed record RoomSpec(Guid RoomId, Guid? ProjectId, string Title, Strate
         foreach (var seat in Seats) seat.Validate();
         Check.Require(Seats.Select(s => s.AgentId).Distinct().Count() == Seats.Length);
         V2.Capabilities.Set(Capabilities);
-        Origin?.Validate();
-        // History is read under the rules it was written under: a lifted room keeps any limits v1 accepted. Fresh v2
-        // rooms (no origin) get the v2 budget, which scales turns with seats and rounds.
-        if (Origin is null || !IsV1Limits(Check.Required(Limits)))
-            Check.Required(Limits).Within(Seats.Length, Capabilities.Contains(V2.Capabilities.LimitsExtended));
         Check.Code(PolicyVersion); Check.Require(RegistryRevision is >= 0 and <= Wire.MaxExactInteger);
+        if (Origin is { } origin)
+        {
+            // An origin is only ever the shape ToV2 produces: exactly a v1 room, read under the rules it was written
+            // under. Anything v2-only alongside an origin is impossible history and is refused, so an origin can never
+            // buy a fresh room a larger budget.
+            origin.Validate();
+            Check.Require(Seats.Length == 2 && Strategy.IsV1 && Capabilities.IsEmpty && RegistryRevision == 0 &&
+                Seats.All(s => s.ExpectedEnrollmentRevision == 0) && IsV1Limits(Check.Required(Limits)));
+        }
+        else Check.Required(Limits).Within(Seats.Length, Capabilities.Contains(V2.Capabilities.LimitsExtended));
+    }
+
+    // Admission of a new room: the fresh v2 budget applies and no origin is accepted.
+    public void ValidateNew()
+    {
+        Validate();
+        Check.Require(Origin is null);
     }
 
     internal static bool IsV1Limits(LimitsV2 l)

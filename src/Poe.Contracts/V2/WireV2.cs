@@ -94,8 +94,8 @@ public static class WireV2
     public static readonly IReadOnlySet<string> AllDefined = Capabilities.Defined.ToHashSet(StringComparer.Ordinal);
 }
 
-// For a reader that accepts both versions: which envelope is this? Returns the declared version (a positive integer;
-// int.MaxValue for one beyond int range), or throws InvalidInput when the version is missing or not a positive integer.
+// For a reader that accepts both versions: which envelope is this? Returns the declared version (a positive integer
+// token; int.MaxValue for one beyond int range), or throws InvalidInput when the version is missing or not such a token.
 public static class WireVersion
 {
     public static int Peek(ReadOnlySpan<byte> bytes)
@@ -106,11 +106,14 @@ public static class WireVersion
             var reader = new Utf8JsonReader(bytes, new JsonReaderOptions { MaxDepth = 32 });
             using var document = JsonDocument.ParseValue(ref reader);
             // Check the JSON kind first: TryGetInt32 throws on a string, boolean, null, object or array.
+            // Classify the raw token, never a converted value: only a plain positive integer ([1-9][0-9]*) is a version.
+            // A fraction, exponent, sign or leading zero is malformed however it would round.
             if (document.RootElement.ValueKind == JsonValueKind.Object &&
                 document.RootElement.TryGetProperty("schemaVersion", out var version) && version.ValueKind == JsonValueKind.Number)
             {
-                if (version.TryGetInt32(out int number)) { if (number >= 1) return number; }
-                else if (version.TryGetDecimal(out decimal large) && large > int.MaxValue && decimal.Truncate(large) == large) return int.MaxValue;
+                string token = version.GetRawText();
+                if (token.Length > 0 && token[0] is >= '1' and <= '9' && token.All(char.IsAsciiDigit))
+                    return int.TryParse(token, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int number) ? number : int.MaxValue;
             }
         }
         catch (JsonException) { }
