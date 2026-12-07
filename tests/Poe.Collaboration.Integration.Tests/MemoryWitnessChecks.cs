@@ -137,16 +137,26 @@ internal static class MemoryWitnessChecks
         }
 
         bool correctRequest = false;
-        string resource = "https://storage.azure.com/";
+        string resource = "https://storage.azure.com/", kind = "Bearer";
+        var status = HttpStatusCode.OK;
         using var client = new HttpClient(new CallbackHandler((request, _) =>
         {
             correctRequest = request.Method == HttpMethod.Get && request.Headers.GetValues("Metadata").Single() == "true" &&
                 request.RequestUri!.AbsoluteUri == "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F";
-            var json = $$"""{"resource":"{{resource}}","token_type":"Bearer","access_token":"fixture"}""";
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
+            var json = $$"""{"resource":"{{resource}}","token_type":"{{kind}}","access_token":"fixture"}""";
+            return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(json) });
         }));
         string Get() => AzureBlobMemoryWitness.GetVmStorageToken(client, "https://storage.azure.com/.default", default).GetAwaiter().GetResult();
         Check(Get() == "fixture" && correctRequest, "VM identity requests the Storage resource only at the fixed metadata endpoint");
+        correctRequest = false;
+        Refused(() => AzureBlobMemoryWitness.GetVmStorageToken(client, "other", default).GetAwaiter().GetResult(), "VM identity rejects an unenrolled credential scope");
+        Check(!correctRequest, "unsupported scope sends no metadata request");
+        status = HttpStatusCode.BadRequest;
+        Refused(() => Get(), "unsuccessful token status refuses even with a valid body");
+        status = HttpStatusCode.OK;
+        kind = "Other";
+        Refused(() => Get(), "VM identity requires a bearer token");
+        kind = "Bearer";
         resource = "https://other.invalid/";
         Refused(() => Get(), "VM identity refuses a token for another resource");
     }
@@ -164,6 +174,20 @@ internal static class MemoryWitnessChecks
         Check(witness.Read() == committed && store.Writes == 2, "conditional finalization preserves the exact reservation ID");
         Refused(() => witness.Advance(Genesis, pending), "stale checkpoint cannot replace the current witness");
         Refused(() => witness.Advance(committed, Genesis), "committed generation cannot rewind");
+        string trustedBytes = store.Bytes!, trustedTag = store.Tag;
+        foreach (var invalid in new[] { Initial, trustedBytes.Replace(Lineage.ToString(), Guid.NewGuid().ToString()),
+            trustedBytes.Replace(pending.ReservationId!.Value.ToString(), Guid.NewGuid().ToString()), trustedBytes.Replace("committed", "pending") })
+        {
+            var history = new Store { Bytes = trustedBytes, ServedTag = new(trustedTag) };
+            using var observer = Make(history);
+            Check(observer.Read() == committed, "reader observes the committed checkpoint");
+            history.Bytes = invalid;
+            history.ServedTag = new("\"other-version\"");
+            Refused(() => observer.Read(), "a backwards or divergent observation stops the live witness");
+            history.Bytes = trustedBytes;
+            history.ServedTag = new(trustedTag);
+            Refused(() => observer.Read(), "later observations cannot reinstate a rewound live witness");
+        }
         var contention = new Store { Race = true };
         using (var competing = Make(contention))
         {
