@@ -59,9 +59,9 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
 - **Pause, resume and cancel.**
   - A pause or cancel recorded while a claim is open marks that claim interrupted, durably (folded from the log), so a resume or restart cannot un-interrupt it.
   - Only a stop the coordinator itself confirmed (the adapter observed cancellation) returns the item to the queue, because it committed nothing. A host stop (the caller's token) is confirmed the same way.
-  - If an interrupted agent finishes anyway, its result is kept and never rerun, but none of its intents are queued (`peer.interruptedLate`).
+  - If an interrupted agent finishes anyway (after a pause, cancel or host stop), the claim settles once as Cancelled (`peer.interruptedLate`): its answer, dissent and intents are discarded, no seat can read them, and it is never run again (frozen Amendment 3, §10 points 1–2).
   - Cancel settles the running turn as Cancelled and cancels the queue.
-- **Deadline.** Checked before dispatch and again at settlement: an answer settled after the room deadline is recorded as TimedOut (`peer.lateSettlement`) without its answer or intents.
+- **Deadline.** Any UTC deadline is accepted; the turn timer waits at most ~24.8 days and the deadline is checked again at settlement, so a far deadline never fails after a claim is recorded. Checked before dispatch and again at settlement: an answer settled after the room deadline is recorded as TimedOut (`peer.lateSettlement`) without its answer or intents.
 - **Diagnostics.** An adapter diagnostic is evidence, never control. It is kept only if it is a well-formed code, carries no credential and avoids the coordinator's `engine.` and `peer.` prefixes; otherwise it becomes `provider.diagnostic`. An explicit Unknown keeps its screened diagnostic (Amendment 3).
 - **Unknown.**
   - An adapter's Unknown is kept as Unknown, carries no answer, dissent or intents, and pauses a running room.

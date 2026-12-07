@@ -171,8 +171,11 @@ internal static class PeerChecks
         go.SetResult(); await step;
         var ps = await p.Run();
         var pItem = ps.Items.Single(i => i.Item.To == A && i.Item.Kind == PeerWorkKind.Assessment);
-        check(pCalls == 1 && pItem.Claims == 1 && pItem.Answer == "A late" && !ps.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) &&
-              ps.SuppressionReasons.Contains(PeerReasons.InterruptedLate), "peer: a claim interrupted by pause/resume is not rerun and its stale intents are dropped");
+        check(pCalls == 1 && pItem.Claims == 1 && pItem.State == PeerItemState.Settled && pItem.Status == TurnStatus.Cancelled && pItem.Answer is null &&
+              !ps.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) && ps.SuppressionReasons.Contains(PeerReasons.InterruptedLate),
+            "peer: a claim interrupted by pause/resume settles once as Cancelled, is not rerun and its stale intents are dropped");
+        check(!ps.Notes(B).Any(n => n.Answer.Contains("A late")) && !ps.Notes(C).Any(n => n.Answer.Contains("A late")),
+            "peer: another seat never reads the late answer of a claim interrupted by pause/resume");
 
         // 3b. Still paused when the agent reports success: kept once, not rerun on resume.
         var q = new Harness();
@@ -186,8 +189,37 @@ internal static class PeerChecks
         qGo.SetResult(); await qStep;
         await q.Coordinator.ResumeAsync(q.Room.RoomId, default);
         var qs = await q.Run();
-        check(qCalls == 1 && qs.Items.Single(i => i.Item.To == A && i.Item.Kind == PeerWorkKind.Assessment).Status == TurnStatus.Success &&
-              !qs.Items.Any(i => i.Item.Kind == PeerWorkKind.Question), "peer: a success reported while paused is kept once and never run again");
+        var qItem = qs.Items.Single(i => i.Item.To == A && i.Item.Kind == PeerWorkKind.Assessment);
+        check(qCalls == 1 && qItem.Status == TurnStatus.Cancelled && qItem.Answer is null && qItem.Claims == 1 &&
+              !qs.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) && !qs.Notes(B).Any(n => n.Answer.Contains("A done")),
+            "peer: a success reported while paused settles once as Cancelled, is never run again and is not published");
+
+        // 2b. Host stop with a slow return: the adapter returns success after the host token fired.
+        var hs = new Harness();
+        var hsIn = new TaskCompletionSource(); var hsGo = new TaskCompletionSource();
+        int hsCalls = 0;
+        hs.Agents[A].Reply = async (w, _) => { hsCalls++; hsIn.TrySetResult(); await hsGo.Task; return Answer("A after host stop", default, Ask("more", B)); };
+        await hs.Coordinator.OpenAsync(hs.Room, default);
+        using var hostToken = new CancellationTokenSource();
+        var hsStep = hs.Coordinator.StepAsync(hs.Room.RoomId, hostToken.Token);
+        await hsIn.Task;
+        await hostToken.CancelAsync();
+        hsGo.SetResult(); await hsStep;
+        var hss = await hs.Coordinator.ReadAsync(hs.Room.RoomId, default);
+        var hsItem = hss.Items.Single(i => i.Item.To == A);
+        check(hsItem.Status == TurnStatus.Cancelled && hsItem.Answer is null && !hss.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) &&
+              !hss.Notes(B).Any(n => n.Answer.Contains("after host stop")) && hss.State == PeerRoomState.Running,
+            "peer: a late success after a host stop is not published and creates no work");
+        await hs.Run();
+        check(hsCalls == 1, "peer: the late host-stopped claim is not run again");
+
+        // 3. A far deadline is accepted without a false orphan.
+        var far = new Harness(new(24, 3, 4, 4, DateTimeOffset.UnixEpoch.AddDays(50)));
+        await far.Coordinator.OpenAsync(far.Room, default);
+        check(await far.Coordinator.StepAsync(far.Room.RoomId, default) && far.Calls.Count == 1, "peer: a deadline beyond the timer range still dispatches the turn");
+        var farState = await far.Run();
+        check(farState.Items.All(i => i.Status == TurnStatus.Success) && farState.OpenClaim is null && !farState.Items.Any(i => i.Status == TurnStatus.Unknown),
+            "peer: a far deadline never produces an orphan or an Unknown incident");
 
         // 4. A crash after a terminal cancel (or while paused) still recovers the orphan exactly once, with no adapter call.
         foreach (var terminal in new[] { PeerEventKind.Cancelled, PeerEventKind.Paused })

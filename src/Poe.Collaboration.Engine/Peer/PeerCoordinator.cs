@@ -142,7 +142,8 @@ public sealed class PeerCoordinator
         {
             var (outcome, confirmedStop) = await Invoke(work, cancellation, stop.Token);
             await gate.WaitAsync(CancellationToken.None);
-            try { await Settle(roomId, item, token, outcome, confirmedStop); }
+            // Whether the host stopped this turn is decided here, at the settlement boundary, whatever the adapter returned.
+            try { await Settle(roomId, item, token, outcome, confirmedStop, cancellation.IsCancellationRequested); }
             finally { gate.Release(); }
             return true;
         }
@@ -175,8 +176,10 @@ public sealed class PeerCoordinator
     async Task<(PeerOutcome Outcome, bool ConfirmedStop)> Invoke(PeerWork work, CancellationToken host, CancellationToken stop)
     {
         var item = work.Item;
+        // A timer cannot wait longer than ~24.8 days, but any UTC deadline is accepted: the wait is capped and the deadline
+        // is checked again at settlement, so a far deadline neither throws after the claim nor ends the turn early.
         var remaining = work.DeadlineUtc - clock.GetUtcNow();
-        using var timeout = new CancellationTokenSource(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, clock);
+        using var timeout = new CancellationTokenSource(remaining <= TimeSpan.Zero ? TimeSpan.Zero : remaining < MaxTimerWait ? remaining : MaxTimerWait, clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(host, stop, timeout.Token);
         try
         {
@@ -204,7 +207,9 @@ public sealed class PeerCoordinator
 
     static PeerOutcome Stopped(TurnStatus status, string? diagnostic) => new(status, null, [], [], diagnostic);
 
-    async Task Settle(Guid roomId, WorkItem item, Guid token, PeerOutcome outcome, bool confirmedStop)
+    static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1);
+
+    async Task Settle(Guid roomId, WorkItem item, Guid token, PeerOutcome outcome, bool confirmedStop, bool hostStopped)
     {
         var state = await Load(roomId, CancellationToken.None);
         if (state.OpenClaim != item.ItemId || state.OpenToken != token) throw new ContractException(ErrorCode.Unavailable);
@@ -228,13 +233,11 @@ public sealed class PeerCoordinator
         else if (confirmedStop) events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Interrupted));
         // The authoritative deadline passed during the turn: the late answer and its intents are discarded.
         else if (late) { events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement)); DropIntents(PeerReasons.LateSettlement); }
-        // A pause or cancel was recorded during this claim but the agent finished anyway. Its result is kept (it is not
-        // run again) but nothing it asked for is queued: those intents were issued under authority already withdrawn.
-        else if (state.OpenClaimInterrupted)
+        // A pause, cancel or host stop reached this claim but the agent finished anyway (frozen Amendment 3, §10 points 1-2):
+        // the claim settles once as Cancelled, its answer, dissent and intents are discarded, and it is never run again.
+        else if (state.OpenClaimInterrupted || hostStopped)
         {
-            events.Add(Settled(outcome.Status, PeerReasons.InterruptedLate) with {
-                Answer = outcome.Status == TurnStatus.Success ? outcome.Answer : null,
-                Disagreements = outcome.Status == TurnStatus.Success ? outcome.Disagreements : [] });
+            events.Add(Settled(TurnStatus.Cancelled, PeerReasons.InterruptedLate));
             DropIntents(PeerReasons.InterruptedLate);
         }
         else
