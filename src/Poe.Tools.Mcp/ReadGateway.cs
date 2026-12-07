@@ -9,6 +9,12 @@ public sealed record TurnBinding(Caller Caller,Guid RoomId,Guid ProjectId,Guid A
 public sealed record ReadGrant(TurnBinding Binding,Classification Classification,ImmutableHashSet<Capability> Capabilities,ImmutableHashSet<string> Tools);
 public sealed record ReadAudit(Guid ActorId,Guid RoomId,string ToolId,string Code);
 
+// Thrown by a durable reader (C16) when a receipt shows this exact read was claimed before a restart and never
+// completed: whether it ran is unknown, and it is never run again.
+public sealed class ReadOutcomeUnknownException() : Exception("The outcome of this read is unknown.");
+// Thrown by a durable reader when its stored receipt for this idempotency key has a different canonical digest.
+public sealed class ReadReceiptConflictException() : Exception("A different read holds this receipt.");
+
 public sealed class ReadGateway : IToolBroker
 {
     internal static readonly ImmutableDictionary<string,string> Parameters = new Dictionary<string,string> {
@@ -121,6 +127,8 @@ public sealed class ReadGateway : IToolBroker
             result=content==null?Result(ToolStatus.Failed,"read.unavailable"):Bound(content);
             result.Validate();
         }
+        catch (ReadOutcomeUnknownException) { result=Result(ToolStatus.Unknown,"read.unknown"); }
+        catch (ReadReceiptConflictException) { result=Result(ToolStatus.Denied,"read.conflict"); }
         catch (OperationCanceledException) { result=Result(ToolStatus.Failed,"read.timeout"); }
         catch (Exception e) when (e is not OutOfMemoryException) { result=Result(ToolStatus.Failed,"read.failed"); }
         try { Audit(request.ToolId,result.DiagnosticCode); }

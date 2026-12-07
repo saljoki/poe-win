@@ -6,4 +6,5 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="Poe.Tools.Host" /></ItemGroup>
 </Project>
