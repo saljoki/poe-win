@@ -8,7 +8,9 @@ namespace Poe.Contracts;
 
 public interface IContract { void Validate(); }
 
-public enum ErrorCode { InvalidInput, UnsupportedVersion, TooLarge, Unauthorized, Denied, NotFound, StaleVersion, Conflict, Unavailable, InvalidState, HostBusy }
+// The last two codes are v2 only (C26): a v1 ApiError never carries them, so v1 readers see exactly the v1 set.
+public enum ErrorCode { InvalidInput, UnsupportedVersion, TooLarge, Unauthorized, Denied, NotFound, StaleVersion, Conflict, Unavailable, InvalidState, HostBusy,
+    UnsupportedCapability, StaleRevision }
 public sealed class ContractException(ErrorCode code) : Exception(code.ToString())
 {
     public ErrorCode Code { get; } = code;

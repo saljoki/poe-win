@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 2,
+  "requires": [
+    "artifacts.read"
+  ],
+  "data": {
+    "status": "success",
+    "answer": "LFU wins for the build cache; LRU is simpler to bound.",
+    "usage": {
+      "inputTokens": 5120,
+      "outputTokens": 412,
+      "evidence": "reported"
+    },
+    "diagnosticCode": null,
+    "disagreements": [
+      "The architect prefers LRU for predictability."
+    ],
+    "reply": {
+      "kind": "review",
+      "recipientIds": [
+        "00000000-0000-4000-8000-0000000000a1"
+      ],
+      "replyTo": null
+    },
+    "artifacts": [
+      {
+        "artifactId": "00000000-0000-4000-8000-000000000201",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bytes": 2048,
+        "mediaType": "text/markdown"
+      }
+    ]
+  }
+}

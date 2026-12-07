@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 2,
+  "requires": [],
+  "data": {
+    "registryRevision": 12,
+    "agents": [
+      {
+        "agentId": "00000000-0000-4000-8000-0000000000a1",
+        "providerId": "00000000-0000-4000-8000-0000000000b1",
+        "providerAccountRef": "owner-personal",
+        "modelId": "claude-opus-5-5",
+        "executionProfile": "native.claude",
+        "capabilities": [
+          "turn.structured",
+          "turn.text"
+        ],
+        "enrollmentRevision": 3,
+        "enabled": true,
+        "entitlement": "permitted"
+      },
+      {
+        "agentId": "00000000-0000-4000-8000-0000000000a2",
+        "providerId": "00000000-0000-4000-8000-0000000000b2",
+        "providerAccountRef": "owner-personal",
+        "modelId": "gpt-5.4-codex",
+        "executionProfile": "native.codex",
+        "capabilities": [
+          "turn.structured",
+          "turn.text"
+        ],
+        "enrollmentRevision": 5,
+        "enabled": true,
+        "entitlement": "permitted"
+      },
+      {
+        "agentId": "00000000-0000-4000-8000-0000000000a3",
+        "providerId": "00000000-0000-4000-8000-0000000000b2",
+        "providerAccountRef": "owner-personal",
+        "modelId": "gpt-5.4-codex",
+        "executionProfile": "native.codex",
+        "capabilities": [
+          "tools.read",
+          "turn.structured",
+          "turn.text"
+        ],
+        "enrollmentRevision": 2,
+        "enabled": true,
+        "entitlement": "permitted"
+      }
+    ]
+  }
+}
