@@ -9,7 +9,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 | Item | State |
 | --- | --- |
 | Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 111 checks in `tests/Poe.Providers.Google.Tests`, revised after Codex's review of `df881c0` |
-| Parity with the merged overnight adapter | 35 scenarios decided the same way; the vector and settings are byte-for-byte equal. **One protocol implementation is still required:** #115 stays open until the overnight adapter uses `AntigravityStream` too |
+| One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 43 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
 | Client version | **None verified.** The overnight adapter observed 1.5.21 and pins nothing |
@@ -75,24 +75,31 @@ A Rooms turn sends the room's context, rendered by the same `RoomPrompt` as Clau
 
 At enrollment, `PermissionEstablished` records this decision. Written word from Google ([antigravity-support@google.com](mailto:antigravity-support@google.com)) remains optional supporting evidence.
 
-## What is reused
+## One implementation for overnight and Rooms
 
-The overnight adapter's protocol logic runs inside `PoeWin.AntigravityCli.Run`, which owns its process. A Rooms seat owns the process itself and passes streams, as it does for Claude and Codex (`NativeTranscript`). So:
+Both hosts use the same code:
 
-| Overnight piece (merged #31, #83, #87) | In Rooms |
-| --- | --- |
-| `AntigravityProfile.cs`, `OperatorFile.cs` | **Compiled in unchanged** (linked files). Every profile rule, including the paid-route refusals, applies identically |
-| `AntigravityCli` model, `--settings` document, vector, environment allow-list, stdin event | Identical values in `AntigravityInvocation`. Parity checks compare the model and settings through reflection. The stub CLI refuses any vector but this one, so the overnight adapter's real command line is compared on every scenario |
-| `AntigravityCli.ReadResponse` / `ClassifyFailure` (phase rules: setup stop before init, turn failure after; a result before init decides by its error; stderr reconsidered only before the session) | `AntigravityStream`: the same rules over a stream, with three differences. It raises `AntigravityStreamException` instead of `ProviderStop`/`InvalidDataException`; it takes the output bound as a parameter (1 MiB here); and it reads `usage`. **Parity:** the overnight adapter runs unchanged against a stub CLI on all 35 scenarios, and the Rooms transcript decides each one the same way |
+| Piece | Where it lives | Overnight (`PoeWin.AntigravityCli`) | Rooms |
+| --- | --- | --- | --- |
+| Profile and workspace checks | `src/PoeWin/AntigravityProfile.cs`, `OperatorFile.cs` | Compiled in | Compiled in through linked files |
+| Model, `--settings` document, vector, environment allow-list, stdin event | `AntigravityInvocation` | Used directly | Used directly |
+| Stream reader and stop classification | `AntigravityStream` | Wrapped: a setup stop defers the provider and keeps the spec's attempts; sign-in and quota stops defer; a turn stop fails the turn | `AntigravityTranscript` maps it to a v1 `TurnResult` |
 
-**Deliberate differences**, which the shared reader should adopt for both callers:
+Each host has only its own outcome mapping:
 
-- **No result after the session started.** Rooms reports `Unknown`, even when stderr carries quota or sign-in text, because the turn may already have done billable work. The overnight adapter records a failure or a quota stop. A Rooms room must pause on an outcome it cannot establish (Amendment 3).
-- **Tools in `init`.** `init` must list no tools. The headless reference describes the list as all available tools, and this route is text only. The overnight adapter does not check the list; it refuses tool activity only once it happens.
+| Situation | Overnight | Rooms |
+| --- | --- | --- |
+| Session started, no result | Failed turn (`InvalidDataException`) | `Unknown` |
+| Answer over 16 KiB | Allowed up to 8 MiB | Contract limit applies |
+| Output bound | 64 MiB | 1 MiB |
 
-Whether the CLI under the settings above actually reports an empty list is not documented. Google's example lists several tools in the default mode. The enrollment run must show it; if the CLI lists denied tools anyway, the route stays refused with `antigravity.setup.init-tools` until a reviewed change says otherwise.
+Rules that now apply to both:
+- `init` must list no tools.
+- A session that started and ended without a result is never a provider stop, whatever stderr says, because it may already have run.
 
-**To have one protocol stack:** a separate, owner-approved PR should switch `PoeWin.AntigravityCli` to `AntigravityStream`, with the existing overnight checks as the regression guard. Overnight code is read-only for this package. Until that PR lands, a change to either reader must be made to both, and the parity checks fail if they diverge on the corpus.
+The overnight suite (`tests/PoeWin.Tests`) covers both rules. Its checks fail against the earlier overnight reader.
+
+**Parity:** `tests/Poe.Providers.Google.Tests` runs the overnight adapter, through reflection, against a stub CLI that accepts only the shared vector. The Rooms transcript must agree on all 43 scenarios.
 
 ## The turn
 

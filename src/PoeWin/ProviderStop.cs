@@ -19,6 +19,7 @@ public sealed class ProviderStop(string provider,string status,string? reason=nu
         ["init-model"]="the CLI did not confirm the pinned model",
         ["init-cwd"]="the CLI did not confirm the isolated working directory",
         ["init-permissions"]="the CLI did not confirm strict permissions",
+        ["init-tools"]="the CLI reported tools available to the session, or no tool list",
         ["protocol"]="the CLI sent an event the adapter does not know",
         ["no-result"]="the CLI exited without reporting a result",
         ["version"]="the installed Codex is not the build the author's flags were audited against (install @openai/codex 0.174.0 for the author account)",
