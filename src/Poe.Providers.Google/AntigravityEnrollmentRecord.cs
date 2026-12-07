@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 
 namespace Poe.Providers.Google;
 
@@ -10,7 +9,8 @@ namespace Poe.Providers.Google;
 public sealed record AntigravityEnrollmentRecord(
     int SchemaVersion,
     DateTimeOffset RecordedUtc,
-    // A link to the owner's decision on issue #115 (permission for personal use under the owner's subscription).
+    // The owner's decision on issue #115 (permission for personal use under the owner's subscription): exactly
+    // AntigravityApprovals.OwnerDecision, not any other comment.
     string PermissionDecision,
     // The personal Google AI plan the dedicated account holds: "google-ai-pro" or "google-ai-ultra".
     string Plan,
@@ -25,7 +25,8 @@ public sealed record AntigravityEnrollmentRecord(
     string ClientVersion,
     string ClientSha256,
     string ClientManifestSha512,
-    // Links to the approved reviews of the C28 policy and the C27 seat runtime that contain this provider.
+    // The approved independent reviews of the C28 policy and the C27 seat runtime that contain this provider: each must
+    // equal the host-owned reference for its own role in AntigravityApprovals, so one review cannot stand in for both.
     string? PolicyReview,
     string? RuntimeReview,
     // After the operator pilot: the AI credit balance (/credits) before and after. Any decrease turns the route off.
@@ -37,8 +38,6 @@ public sealed record AntigravityEnrollmentRecord(
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true };
 
-    static readonly Regex DecisionLink = new(@"\Ahttps://github\.com/saljoki/poe-win/issues/115#issuecomment-[0-9]{1,20}\z", RegexOptions.CultureInvariant);
-    static readonly Regex ReviewLink = new(@"\Ahttps://github\.com/saljoki/poe-win/pull/[0-9]{1,9}#pullrequestreview-[0-9]{1,20}\z", RegexOptions.CultureInvariant);
 
     public static AntigravityEnrollmentRecord Parse(ReadOnlySpan<byte> bytes)
     {
@@ -61,18 +60,42 @@ public sealed record AntigravityEnrollmentRecord(
         return Parse(buffer.AsSpan(0, total));
     }
 
-    // pin is AntigravityClientPin.Pinned in production; tests pass their own.
-    public AntigravityEnrollment Evaluate(AntigravityClientPin? pin)
+    // pin is AntigravityClientPin.Pinned and approvals AntigravityApprovals.Current in production; tests pass their own.
+    // Use.Pilot admits only the first operator-approved pilot, before any pilot evidence exists. Use.Routine requires a
+    // completed pilot that reported the pinned model, ran after this record and no later than now, and spent no credits.
+    public AntigravityEnrollment Evaluate(AntigravityClientPin? pin, AntigravityApprovals approvals, AntigravityUse use, DateTimeOffset now)
     {
-        bool permission = PermissionDecision is not null && DecisionLink.IsMatch(PermissionDecision);
+        ArgumentNullException.ThrowIfNull(approvals);
+        bool permission = approvals.OwnerDecision is { } decision && PermissionDecision == decision;
         bool subscription = Plan is "google-ai-pro" or "google-ai-ultra" && LoginMethod == "google-account";
-        bool creditsSpent = Pilot is { } p && (p.CreditsAfter < p.CreditsBefore || p.CreditsBefore < 0);
-        bool noPaidRoute = subscription && !UseG1Credits && CreditOverages == "never" && !creditsSpent;
+        bool settings = subscription && !UseG1Credits && CreditOverages == "never";
+        bool pilotOk = use switch {
+            AntigravityUse.Pilot => Pilot is null,
+            AntigravityUse.Routine => Pilot is { } p && p.CreditsBefore >= 0 && p.CreditsAfter == p.CreditsBefore &&
+                AntigravityInvocation.InitModels.Contains(p.ReportedModel) && p.RunUtc.Offset == TimeSpan.Zero &&
+                p.RunUtc >= RecordedUtc && p.RunUtc <= now,
+            _ => false };
         bool client = pin is not null && pin.WellFormed() && ClientVersion == pin.Version &&
             string.Equals(ClientSha256, pin.Sha256, StringComparison.Ordinal) && string.Equals(ClientManifestSha512, pin.ManifestSha512, StringComparison.Ordinal);
-        bool containment = PolicyReview is not null && ReviewLink.IsMatch(PolicyReview) && RuntimeReview is not null && ReviewLink.IsMatch(RuntimeReview);
-        return new(permission, subscription, noPaidRoute, client ? pin!.Version : null, containment);
+        bool containment = approvals.PolicyReview is { } policy && approvals.RuntimeReview is { } runtime && policy != runtime &&
+            PolicyReview == policy && RuntimeReview == runtime;
+        return new(permission, subscription, settings && pilotOk, client ? pin!.Version : null, containment);
     }
 }
 
 public sealed record AntigravityPilotEvidence(DateTimeOffset RunUtc, string ReportedModel, long CreditsBefore, long CreditsAfter);
+
+public enum AntigravityUse { Pilot, Routine }
+
+// Host-owned approval references, compiled in and changed only by a reviewed commit: the owner's exact decision and the
+// approved independent review for each containment role. The operator record must repeat each one exactly.
+public sealed record AntigravityApprovals(string? OwnerDecision, string? PolicyReview, string? RuntimeReview)
+{
+    public static readonly AntigravityApprovals Current = new(
+        // Owner decision, 2026-12-07: permitted for personal use (#115).
+        "https://github.com/saljoki/poe-win/issues/115#issuecomment-7473403159",
+        // C28 policy (#108), PR #136 approved at c676935.
+        "https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234",
+        // C27 seat runtime for Antigravity: no approved review yet, so containment cannot be established.
+        null);
+}

@@ -22,11 +22,21 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
     // no longer matches refuses until an operator re-verifies and the pin is reviewed. Returns null, or a fixed code.
     public static string? CheckExecutable(string path, AntigravityClientPin? pin)
     {
-        if (pin is null || !pin.WellFormed()) return "antigravity.client-not-verified";
+        using var held = Hold(path, pin, out var refusal);
+        return refusal;
+    }
+
+    // Opens the executable, checks it against the pin and returns the open handle, or null with a refusal code. The handle
+    // denies write and delete sharing, which Windows enforces, so the checked file cannot be replaced while it is held.
+    internal static FileStream? Hold(string path, AntigravityClientPin? pin, out string? refusal)
+    {
+        refusal = "antigravity.client-not-verified";
+        if (pin is null || !pin.WellFormed()) return null;
+        FileStream? stream = null;
         try
         {
             // The same handle-validated open the overnight adapter uses for operator files: a regular file, no link.
-            using var stream = PoeWin.OperatorFile.OpenRead(path);
+            stream = PoeWin.OperatorFile.OpenRead(path, FileShare.Read);
             using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var sha512 = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
             var buffer = new byte[81920];
@@ -34,9 +44,15 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
             while ((read = stream.Read(buffer, 0, buffer.Length)) > 0) { sha256.AppendData(buffer, 0, read); sha512.AppendData(buffer, 0, read); }
             bool same = CryptographicOperations.FixedTimeEquals(Convert.FromHexString(pin.Sha256), sha256.GetHashAndReset()) &&
                 CryptographicOperations.FixedTimeEquals(Convert.FromHexString(pin.ManifestSha512), sha512.GetHashAndReset());
-            return same ? null : "antigravity.client-unrecognised";
+            if (!same) { refusal = "antigravity.client-unrecognised"; stream.Dispose(); return null; }
+            refusal = null;
+            return stream;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        { return "antigravity.client-unreadable"; }
+        {
+            stream?.Dispose();
+            refusal = "antigravity.client-unreadable";
+            return null;
+        }
     }
 }

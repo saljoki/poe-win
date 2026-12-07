@@ -1,10 +1,46 @@
 namespace Poe.Providers.Google;
 
-// Everything a seat launcher needs for one Antigravity turn, produced only after the per-launch checks pass.
-public sealed record AntigravityLaunchPlan(string Executable, string WorkingDirectory, IReadOnlyList<string> Arguments, string StdinLine)
+// Everything a seat launcher needs for one Antigravity turn, produced only after the per-launch checks pass. It holds the
+// checked executable open (write and delete sharing denied, which Windows enforces) until it is disposed, so the CLI's
+// background updater cannot replace the file between the check and process creation. Dispose it after the child starts.
+public sealed class AntigravityLaunchPlan : IDisposable
 {
-    // Applied to the child's environment by the launcher: only the native login profile, OS paths and locale remain.
-    public void FilterEnvironment(IDictionary<string, string?> environment) => AntigravityInvocation.FilterEnvironment(environment);
+    readonly FileStream held;
+    readonly AntigravityClientPin pin;
+    public string Executable { get; }
+    public string Home { get; }
+    public string WorkingDirectory { get; }
+    public IReadOnlyList<string> Arguments { get; }
+    public string StdinLine { get; }
+
+    internal AntigravityLaunchPlan(FileStream held, AntigravityClientPin pin, string executable, string home, string workingDirectory,
+        IReadOnlyList<string> arguments, string stdinLine)
+    {
+        this.held = held; this.pin = pin;
+        Executable = executable; Home = home; WorkingDirectory = workingDirectory; Arguments = arguments; StdinLine = stdinLine;
+    }
+
+    // The child's environment: only the native login profile, OS paths and locale remain, and the profile variables are
+    // set to the home that passed the profile check, so the child cannot run under a different account profile.
+    public void ApplyEnvironment(IDictionary<string, string?> environment)
+    {
+        AntigravityInvocation.FilterEnvironment(environment);
+        environment.Remove("HOMEDRIVE"); environment.Remove("HOMEPATH");
+        environment["USERPROFILE"] = Home;
+        environment["HOME"] = Home;
+        environment["APPDATA"] = Path.Combine(Home, "AppData", "Roaming");
+        environment["LOCALAPPDATA"] = Path.Combine(Home, "AppData", "Local");
+    }
+
+    // Immediately before process creation: the file at the path is still the pinned build. Portable detection of a
+    // replacement where the OS does not enforce the held handle's sharing. Returns null, or a refusal code.
+    public string? Confirm()
+    {
+        using var again = AntigravityClientPin.Hold(Executable, pin, out var refusal);
+        return refusal;
+    }
+
+    public void Dispose() => held.Dispose();
 }
 
 // The single call C27's seat runtime makes immediately before each Antigravity launch, so no check can be skipped or
@@ -15,9 +51,10 @@ public static class AntigravityLaunch
     public static AntigravityLaunchPlan? Prepare(string executable, string home, string turnDirectory, string prompt,
         AntigravityClientPin? pin, out string? refusal)
     {
-        refusal = AntigravityClientPin.CheckExecutable(executable, pin)
-            ?? AntigravityInvocation.CheckProfile(home, turnDirectory);
-        if (refusal is not null) return null;
-        return new(executable, turnDirectory, AntigravityInvocation.Arguments(), AntigravityInvocation.StdinLine(prompt));
+        var held = AntigravityClientPin.Hold(executable, pin, out refusal);
+        if (held is null) return null;
+        refusal = AntigravityInvocation.CheckProfile(home, turnDirectory);
+        if (refusal is not null) { held.Dispose(); return null; }
+        return new(held, pin!, executable, Path.GetFullPath(home), turnDirectory, AntigravityInvocation.Arguments(), AntigravityInvocation.StdinLine(prompt));
     }
 }

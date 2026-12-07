@@ -25,7 +25,11 @@ internal static class Enrollment
         File.WriteAllBytes(exe, bytes);
         var pin = new AntigravityClientPin("1.9.3", Convert.ToHexStringLower(SHA256.HashData(bytes)), Convert.ToHexStringLower(SHA512.HashData(bytes)));
         string Fill(string json, AntigravityClientPin p) => json.Replace("VERSION", p.Version).Replace("SHA256", p.Sha256).Replace("SHA512", p.ManifestSha512);
-        AntigravityEnrollment Eval(string json, AntigravityClientPin? against = null) => AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(json, pin))).Evaluate(against ?? pin);
+        var approvals = new AntigravityApprovals("https://github.com/saljoki/poe-win/issues/115#issuecomment-7000000001",
+            "https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234", "https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002");
+        var now = DateTimeOffset.Parse("2026-12-09T00:00:00Z");
+        AntigravityEnrollment Eval(string json, AntigravityClientPin? against = null, AntigravityUse use = AntigravityUse.Pilot, AntigravityApprovals? with = null) =>
+            AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(json, pin))).Evaluate(against ?? pin, with ?? approvals, use, now);
 
         // ---- Pin ----
         check(AntigravityClientPin.Pinned is null && AntigravityAdapter.VerifiedClientVersion is null,
@@ -55,7 +59,7 @@ internal static class Enrollment
         check(full is { PermissionEstablished: true, SubscriptionLoginVerified: true, NoPaidRouteVerified: true, ContainmentVerified: true } &&
               full.VerifiedClientVersion == "1.9.3", "enrollment: complete evidence establishes every item");
         check(Eval(Json()).VerifiedClientVersion is not null && Eval(Json(), pin with { Version = "1.9.4" }).VerifiedClientVersion is null &&
-              AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin))).Evaluate(null).VerifiedClientVersion is null,
+              AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin))).Evaluate(null, approvals, AntigravityUse.Pilot, now).VerifiedClientVersion is null,
             "enrollment: the recorded client must equal the reviewed pin; with no pin nothing is verified");
 
         void Item(string field, string value, Func<AntigravityEnrollment, bool> off, string name)
@@ -63,7 +67,7 @@ internal static class Enrollment
             string json = Fill(Json(), pin);
             int start = json.IndexOf("\"" + field + "\":", StringComparison.Ordinal) + field.Length + 3;
             int end = json.IndexOfAny([',', '}'], start);
-            var result = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(json[..start] + value + json[end..])).Evaluate(pin);
+            var result = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(json[..start] + value + json[end..])).Evaluate(pin, approvals, AntigravityUse.Pilot, now);
             check(off(result), "enrollment: " + name);
         }
         Item("permissionDecision", "\"https://github.com/saljoki/poe/issues/115#issuecomment-1\"", e => !e.PermissionEstablished, "a decision link outside poe-win #115 is not permission");
@@ -76,15 +80,37 @@ internal static class Enrollment
         Item("creditOverages", "\"ask\"", e => !e.NoPaidRouteVerified, "credit overages other than never are a paid route");
         Item("clientSha256", "\"" + new string('a', 64) + "\"", e => e.VerifiedClientVersion is null, "a recorded hash other than the pin is not a verified client");
         Item("policyReview", "null", e => !e.ContainmentVerified, "containment needs the C28 review link");
-        Item("runtimeReview", "\"https://example.com/review\"", e => !e.ContainmentVerified, "containment needs a poe-win review link for the C27 runtime");
+        Item("runtimeReview", "\"https://example.com/review\"", e => !e.ContainmentVerified, "containment needs the C27 runtime's own approved review");
+        Item("permissionDecision", "\"https://github.com/saljoki/poe-win/issues/115#issuecomment-7491039505\"", e => !e.PermissionEstablished,
+            "an ordinary comment on #115 is not the owner's decision");
+        Item("policyReview", "\"https://github.com/saljoki/poe-win/pull/135#pullrequestreview-6221553963\"", e => !e.ContainmentVerified,
+            "an unrelated review (C26 REQUEST CHANGES) is not the C28 approval");
+        Item("runtimeReview", "\"https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234\"", e => !e.ContainmentVerified,
+            "the C28 review cannot stand in for the C27 runtime approval");
+        string both = Fill(Json(), pin).Replace("https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002", approvals.PolicyReview!);
+        check(!AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(both)).Evaluate(pin, approvals with { RuntimeReview = approvals.PolicyReview }, AntigravityUse.Pilot, now).ContainmentVerified,
+            "one review is never accepted for both roles, even if the host references were misconfigured that way");
+        check(AntigravityApprovals.Current.OwnerDecision == "https://github.com/saljoki/poe-win/issues/115#issuecomment-7473403159" &&
+              AntigravityApprovals.Current.RuntimeReview is null &&
+              !AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin))).Evaluate(pin, AntigravityApprovals.Current, AntigravityUse.Pilot, now).ContainmentVerified,
+            "the host-owned approvals bind the exact owner decision; with no C27 runtime approval yet, containment stays off");
 
-        // Pilot evidence: any credit spent turns the route back off.
-        check(Eval(Json(pilot: "{\"runUtc\":\"2026-12-08T10:00:00+00:00\",\"reportedModel\":\"gemini-4-neon-high\",\"creditsBefore\":500,\"creditsAfter\":500}")).NoPaidRouteVerified,
-            "enrollment: a pilot that spent no credits keeps the route verified");
-        check(!Eval(Json(pilot: "{\"runUtc\":\"2026-12-08T10:00:00+00:00\",\"reportedModel\":\"gemini-4-neon-high\",\"creditsBefore\":500,\"creditsAfter\":499}")).NoPaidRouteVerified,
-            "enrollment: a pilot that spent one credit turns the subscription route off");
-        check(!Eval(Json(pilot: "{\"runUtc\":\"2026-12-08T10:00:00+00:00\",\"reportedModel\":\"gemini-4-neon-high\",\"creditsBefore\":-1,\"creditsAfter\":-1}")).NoPaidRouteVerified,
-            "enrollment: an unreadable (negative) credit balance is not evidence of no spend");
+        // Pilot versus routine use.
+        string P(string run, string model, long before, long after) =>
+            "{\"runUtc\":\"" + run + "\",\"reportedModel\":\"" + model + "\",\"creditsBefore\":" + before + ",\"creditsAfter\":" + after + "}";
+        string good = P("2026-12-08T10:00:00+00:00", "gemini-4-neon-high", 500, 500);
+        check(Eval(Json()).NoPaidRouteVerified && !Eval(Json(), use: AntigravityUse.Routine).NoPaidRouteVerified,
+            "enrollment: with no pilot evidence only the first pilot is admitted, never routine use");
+        check(Eval(Json(pilot: good), use: AntigravityUse.Routine).NoPaidRouteVerified && !Eval(Json(pilot: good)).NoPaidRouteVerified,
+            "enrollment: a clean pilot admits routine use and closes the one-off pilot admission");
+        foreach (var (pilotJson, name) in new[] {
+            (P("2026-12-08T10:00:00+00:00", "gemini-4-neon-high", 500, 499), "one credit spent"),
+            (P("2026-12-08T10:00:00+00:00", "gemini-4-neon-high", 500, 501), "a balance that rose (not comparable)"),
+            (P("2026-12-08T10:00:00+00:00", "gemini-4-neon-high", -1, -1), "an unreadable (negative) balance"),
+            (P("2026-12-08T10:00:00+00:00", "grok-4.3", 500, 500), "an unrelated reported model"),
+            (P("0001-01-01T00:00:00+00:00", "gemini-4-neon-high", 500, 500), "a run before the record (year 1)"),
+            (P("2027-06-01T00:00:00+00:00", "gemini-4-neon-high", 500, 500), "a run in the future") })
+            check(!Eval(Json(pilot: pilotJson), use: AntigravityUse.Routine).NoPaidRouteVerified, "enrollment: routine use refused for " + name);
 
         // Strict parsing.
         foreach (var (json, name) in new[] {
@@ -102,7 +128,7 @@ internal static class Enrollment
         }
         string recordFile = Path.Combine(dir, "antigravity-enrollment.json");
         File.WriteAllText(recordFile, Fill(Json(), pin));
-        check(AntigravityEnrollmentRecord.Load(recordFile).Evaluate(pin).VerifiedClientVersion == "1.9.3", "enrollment: the operator file loads through the protected reader");
+        check(AntigravityEnrollmentRecord.Load(recordFile).Evaluate(pin, approvals, AntigravityUse.Pilot, now).VerifiedClientVersion == "1.9.3", "enrollment: the operator file loads through the protected reader");
 
         // ---- Launch plan (the C27 seam) ----
         string home = Directory.CreateDirectory(Path.Combine(dir, "home")).FullName;
@@ -111,9 +137,28 @@ internal static class Enrollment
         check(plan is not null && why is null && plan.Arguments.SequenceEqual(AntigravityInvocation.Arguments()) &&
               plan.StdinLine == AntigravityInvocation.StdinLine("room prompt") && plan.WorkingDirectory == turn,
             "launch: a pinned build, a clean profile and an empty turn directory give the fixed vector");
-        var environment = new Dictionary<string, string?> { ["PATH"] = "p", ["GEMINI_API_KEY"] = "k", ["AGY_ADC_AUTH"] = "true", ["GOOGLE_GEMINI_BASE_URL"] = "u" };
-        plan!.FilterEnvironment(environment);
-        check(environment.Keys.SequenceEqual(["PATH"]), "launch: API-key, ADC and endpoint variables never reach the CLI");
+        string other = Directory.CreateDirectory(Path.Combine(dir, "other-profile")).FullName;
+        var environment = new Dictionary<string, string?> { ["PATH"] = "p", ["GEMINI_API_KEY"] = "k", ["AGY_ADC_AUTH"] = "true", ["GOOGLE_GEMINI_BASE_URL"] = "u",
+            ["USERPROFILE"] = other, ["HOME"] = other, ["APPDATA"] = Path.Combine(other, "AppData", "Roaming"), ["LOCALAPPDATA"] = Path.Combine(other, "x"),
+            ["HOMEDRIVE"] = "D:", ["HOMEPATH"] = "\\elsewhere" };
+        plan!.ApplyEnvironment(environment);
+        check(!environment.ContainsKey("GEMINI_API_KEY") && !environment.ContainsKey("AGY_ADC_AUTH") && !environment.ContainsKey("GOOGLE_GEMINI_BASE_URL"),
+            "launch: API-key, ADC and endpoint variables never reach the CLI");
+        check(environment["USERPROFILE"] == home && environment["HOME"] == home && environment["APPDATA"]!.StartsWith(home, StringComparison.Ordinal) &&
+              environment["LOCALAPPDATA"]!.StartsWith(home, StringComparison.Ordinal) && !environment.ContainsKey("HOMEDRIVE") && !environment.ContainsKey("HOMEPATH"),
+            "launch: the child runs under the profile that passed the check, whatever profile the inherited environment named");
+        check(plan.Confirm() is null, "launch: the held build still matches just before process creation");
+        File.WriteAllBytes(Path.Combine(dir, "replacement.tmp"), Encoding.ASCII.GetBytes("synthetic agy build 1.9.4"));
+        bool replaced;
+        try { File.Move(Path.Combine(dir, "replacement.tmp"), exe, overwrite: true); replaced = true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { replaced = false; }
+        if (OperatingSystem.IsWindows())
+            check(!replaced && plan.Confirm() is null, "launch: on Windows the held executable cannot be replaced by the updater before launch");
+        else
+            check(replaced && plan.Confirm() == "antigravity.client-unrecognised",
+                "launch: where the OS does not enforce the held handle, a replacement is caught by Confirm before process creation");
+        plan.Dispose();
+        File.WriteAllBytes(exe, bytes);
         check(AntigravityLaunch.Prepare(updated, Path.Combine(dir, "no-such-home"), turn, "p", pin, out why) is null && why == "antigravity.client-unrecognised",
             "launch: an updated client is refused before the profile is even read");
         check(AntigravityLaunch.Prepare(exe, home, turn, "p", null, out why) is null && why == "antigravity.client-not-verified",
