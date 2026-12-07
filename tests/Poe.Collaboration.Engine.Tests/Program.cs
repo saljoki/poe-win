@@ -42,6 +42,37 @@ async Task<Guid> Started(IScenarioDriver d,RoomLimits? limits=null)
 {
     var r=(await Create(d,limits)).RoomId; await Post(d,r,"Brief"); await Act(d,r,RoomAction.Start); return r;
 }
+async Task StateTransitionWriters()
+{
+    var fixture=new Fixture();
+    var room=await Create(fixture);
+    var id=room.RoomId;
+    var actor=fixture.Operator.ActorId;
+    var system=Message.SystemSenderId;
+    Task<Room> Append(Guid writer,params EventWrite[] events) => fixture.Store.AppendAsync(id,room.Version,
+        new(writer,Guid.NewGuid(),"transition",new string('0',64)),[..events],default);
+
+    await Post(fixture,id,"Brief");
+    room=await Read(fixture,id);
+    await Reject(ErrorCode.Denied,()=>Append(system,new StateWrite(RoomState.Running,RoomReasons.OperatorStart)),
+        "fixture refuses operatorStart from the system actor");
+    room=await Act(fixture,id,RoomAction.Start);
+    var before=await History(fixture,id);
+    StateWrite[] operatorStops=[new(RoomState.Paused,RoomReasons.OperatorPause),new(RoomState.Cancelled,RoomReasons.OperatorCancel)];
+    foreach (var write in operatorStops)
+        await Reject(ErrorCode.Denied,()=>Append(system,write),$"fixture refuses {write.Reason} from the system actor");
+    await Reject(ErrorCode.Denied,()=>Append(system,new StateWrite(RoomState.Paused,RoomReasons.RecoveredUnknown)),
+        "fixture reserves recoveredUnknown for recovery");
+    var message=new MessageWrite(Guid.NewGuid(),SenderKind.Operator,actor,[],MessageKind.Question,null,null,
+        "Must roll back with the rejected transition.",[],"operator",Visibility.Room);
+    await Reject(ErrorCode.Denied,()=>Append(actor,message,new StateWrite(RoomState.Paused,RoomReasons.TurnFailed)),
+        "fixture refuses an operator batch ending in turnFailed");
+    Check((await History(fixture,id)).SequenceEqual(before) && await Read(fixture,id)==room,
+        "denied state writers leave the fixture room, version and transcript unchanged");
+    Check(await fixture.HostStop(id) && (await History(fixture,id))[^1].Reason==RoomReasons.HostStopped &&
+        (await Act(fixture,id,RoomAction.Start)).State==RoomState.Running,
+        "fixture accepts a system hostStopped pause followed by an operator resume");
+}
 static TurnResult Answer(string text="answer",TokenUsage? usage=null,PeerReply? reply=null,params string[] disagreements)=>
     new(TurnStatus.Success,text,usage,null,[..disagreements],reply);
 static int Size(ContextSnapshot context)
@@ -462,6 +493,7 @@ async Task Synthesis()
         synthesis.Context.Messages.Where(m=>m.Provenance=="engine.quoted-dissent").All(m=>h.Any(e=>e.Message?.MessageId==m.MessageId)),
         "the dissent guide is a replayable stored message with a real reply target");
 }
+await StateTransitionWriters();
 await CredentialChecks.Run(Check);await Settlement();await PolicyGuards();await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
 await HistoryChecks.Run(Check);
 await LateSettlementChecks.RunPinned(Check);
