@@ -54,7 +54,7 @@ public sealed partial class ProjectMemory
                     retired INTEGER NOT NULL CHECK(retired IN (0,1)), project TEXT, clearance INTEGER) STRICT;
                 """);
         }
-        else if (!bound || owner != controlApplicationId || version is not (1 or 2 or 3) ||
+        else if (!bound || owner != controlApplicationId || version is not (1 or 2 or 3 or 4) ||
             Number("""
                 SELECT count(*) FROM main.host_binding m JOIN ctl.note_authority a ON a.singleton=m.singleton
                 WHERE m.singleton=1 AND m.lineage=a.lineage AND m.generation<=a.generation
@@ -85,8 +85,18 @@ public sealed partial class ProjectMemory
                 ALTER TABLE ctl.note_controls ADD COLUMN clearance INTEGER;
                 PRAGMA ctl.user_version=2;
                 """);
+        if (Number("PRAGMA ctl.user_version") < 4)
+            Exec("""
+                ALTER TABLE ctl.note_authority ADD COLUMN swept_day INTEGER CHECK(swept_day BETWEEN 0 AND 3652058);
+                PRAGMA ctl.user_version=4;
+                """);
+        cmd.CommandText = "SELECT swept_day FROM ctl.note_authority WHERE singleton=1";
+        if (cmd.ExecuteScalar() is long day)
+        {
+            HostDay = DateOnly.FromDayNumber(checked((int)day));
+            if (utcDay() < HostDay) throw new InvalidOperationException("Trusted clock precedes the last project memory retention sweep");
+        }
         Exec("""
-            PRAGMA ctl.user_version=3;
             UPDATE ctl.note_controls AS c SET (project,clearance)=(n.project,n.clearance) FROM main.notes AS n
             WHERE c.id=n.id AND c.version=n.version AND c.retired=0 AND c.project IS NULL;
             """);
@@ -184,6 +194,18 @@ public sealed partial class ProjectMemory
         cmd.Transaction = tx;
         if (cmd.ExecuteNonQuery() == 0) return;
         AdvanceControlGeneration(tx);
+    }
+
+    // The same external reservation protects all retirements and the UTC day that authorized them.
+    // A pristine generation-zero store contains no notes and can record its first day on enrollment.
+    void RecordSweptDay(Microsoft.Data.Sqlite.SqliteTransaction tx, int day, long verifiedGeneration)
+    {
+        using var cmd = Command("UPDATE ctl.note_authority SET swept_day=$day WHERE singleton=1 AND (swept_day IS NULL OR swept_day<$day)",
+            ("$day", day));
+        cmd.Transaction = tx;
+        if (cmd.ExecuteNonQuery() == 0 || (HostDay is null && verifiedGeneration == 0)) return;
+        cmd.CommandText = "SELECT generation FROM ctl.note_authority WHERE singleton=1";
+        if ((long)cmd.ExecuteScalar()! == verifiedGeneration) AdvanceControlGeneration(tx);
     }
 
     void AdvanceControlGeneration(Microsoft.Data.Sqlite.SqliteTransaction tx)

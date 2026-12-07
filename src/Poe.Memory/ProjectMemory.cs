@@ -343,14 +343,18 @@ public sealed partial class ProjectMemory : IDisposable
         foreach (var key in approvals.Where(g=>g.Value.Note==id).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }
     public void Expire() => Expire(utcDay());
-    internal void Expire(DateOnly day)
+    internal void Expire(DateOnly day, long? verifiedGeneration = null)
     {
         using var tx=db.BeginTransaction();
         int today=day.DayNumber;
         using var cmd=Command("INSERT INTO retired SELECT id FROM notes WHERE retain<=$now; DELETE FROM notes WHERE retain<=$now",("$now",today));
         cmd.Transaction=tx;
         cmd.ExecuteNonQuery();
-        if (noteControlsBound) ExpireAbsentNotes(tx,today);
+        if (noteControlsBound)
+        {
+            ExpireAbsentNotes(tx,today);
+            RecordSweptDay(tx,today,verifiedGeneration ?? throw new InvalidOperationException("Host checkpoint required"));
+        }
         CommitNotes(tx,allowUnchanged:true);
         foreach (var key in approvals.Where(g=>g.Value.Expiry<=today).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }

@@ -71,6 +71,10 @@ internal static class FreshnessChecks
             f.Freshness.DropAdvance = true;
             Refuses(() => f.Publish(h, f.Candidate), check, "a lost acknowledgement is detected before returning success");
             Refuses(() => f.Recall(h), check, "unconfirmed freshness stops recall on the existing handle");
+            f.Freshness.DropAdvance = false;
+            using var verified = f.Start(f.Source);
+            check(verified.Export(f.Session).Length == 0 && f.Freshness.Current!.Generation == 0,
+                "failed reservation read-back rolls SQLite back before it can get ahead of the witness");
         }
 
         foreach (bool empty in new[] { false, true })
@@ -128,6 +132,8 @@ internal static class FreshnessChecks
                 Refuses(Delete, check, "authority-only deletion enforces the note project");
                 live.Owner = owner;
                 Delete();
+                check(Sql(live.ControlDirectory,Controls,"SELECT retired=1 AND project IS NULL AND clearance IS NULL FROM note_controls") == 1,
+                    "deleting an absent note clears both scope fields in controls");
             }
             using var h2 = live.Start(live.Source);
             check(live.Recall(h2).Items.Count == 0 && h2.Export(live.Session).Length == 0,
@@ -214,6 +220,7 @@ internal static class FreshnessChecks
         using (var h = live.Start(live.Source)) live.Publish(h, live.Candidate);
         Sql(live.ControlDirectory, Controls, """
             ALTER TABLE note_authority DROP COLUMN reservation;
+            ALTER TABLE note_authority DROP COLUMN swept_day;
             ALTER TABLE note_controls DROP COLUMN project;
             ALTER TABLE note_controls DROP COLUMN clearance;
             PRAGMA user_version=1;
