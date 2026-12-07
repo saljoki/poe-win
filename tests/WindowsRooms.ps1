@@ -1253,7 +1253,8 @@ New-Item -ItemType HardLink -Path (Join-Path $folder 'linked.txt') -Value $targe
     Pass 'enrolment deletes the stale ticket the host planted, stops naming the planted file and link, and leaves the folder closed to Administrators and SYSTEM'
     # #77 follow-up: a process running as the Codex seat holds a file in its capture folder open with no sharing.
     # The first uninstall does everything else and then stops naming that file; once the process has ended, a
-    # second run completes. The planted entries in the Claude seat folder stay for both runs.
+    # second run completes. The first run already removes the seat folders with the host's planted entries; the
+    # second finds the state files gone and finishes rooms-drill.
     $hold = @'
 $ErrorActionPreference = 'Stop'
 $stream = New-Object IO.FileStream (Join-Path $env:POE_CAPTURE_FOLDER 'held.bin'),([IO.FileMode]::CreateNew),([IO.FileAccess]::Write),([IO.FileShare]::None)
@@ -1267,16 +1268,19 @@ Start-Sleep -Seconds 900
     $workerExisted = [bool](Get-LocalUser -Name 'PoeWinWorker' -ErrorAction SilentlyContinue)
     $firstRun = & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repo 'install\Uninstall.ps1') 2>&1 | Out-String
     $firstCode = $LASTEXITCODE
+    # Windows PowerShell 5.1 wraps redirected error text at a fixed width, even inside a word (run 47730180307
+    # broke "Uninstall.ps1" across two lines), so the checks compare the text with all whitespace removed.
+    $flatRun = $firstRun -replace '\s+',''
     Write-Host "First uninstall (exit $firstCode): $(($firstRun.Trim() -split "`n" | Select-Object -Last 4) -join ' ')"
     $tasksLeft = @('PoeRooms-Seat-Claude','PoeRooms-Seat-Codex','PoeWin-Overnight' | Where-Object { Get-ScheduledTask -TaskPath '\' -TaskName $_ -ErrorAction SilentlyContinue })
-    if (-not $firstCode -or -not $firstRun.Contains('Uninstall removed everything else.') -or -not $firstRun.Contains('held.bin') -or -not $firstRun.Contains('run install\Uninstall.ps1 again')) {
+    if (-not $firstCode -or -not $flatRun.Contains('Uninstallremovedeverythingelse.') -or -not $flatRun.Contains('held.bin') -or -not $flatRun.Contains('runinstall\Uninstall.ps1again')) {
         Fail "the first uninstall with a held capture did not stop naming held.bin and the next step: exit $firstCode, $firstRun"
     }
-    if ($tasksLeft.Count -or ($workerExisted -and (Get-LocalUser -Name 'PoeWinWorker' -ErrorAction SilentlyContinue)) -or (Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex")) {
+    if ($tasksLeft.Count -or (Test-Path -LiteralPath "$root\state\task-owner") -or (Test-Path -LiteralPath "$root\state\worker.sid") -or ($workerExisted -and (Get-LocalUser -Name 'PoeWinWorker' -ErrorAction SilentlyContinue)) -or (Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex")) {
         Fail "the first uninstall stopped before its other removals: tasks left $($tasksLeft -join ', '); worker existed $workerExisted"
     }
     Pass 'with a capture the seat holds open, uninstall removes everything else, then stops naming the file and saying to run it again'
-    $holder.Kill($true); [void]$holder.WaitForExit(30000)
+    if (-not $holder.HasExited) { $holder.Kill($true) }; [void]$holder.WaitForExit(30000)
     if (-not (Wait-AccountIdle $codexAccount 60)) { Fail 'the Codex seat still has processes after the holder was ended' }
     & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repo 'install\Uninstall.ps1')
     if ($LASTEXITCODE) { Fail "the second Uninstall.ps1 run, after the held file was released, exited $LASTEXITCODE" }
@@ -1284,7 +1288,7 @@ Start-Sleep -Seconds 900
     $installed = $false
     if ((Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or (Test-Path -LiteralPath (Get-PoeRoomDrillFolder $root)) -or
         [IO.File]::ReadAllText($linkTarget) -cne 'host target') { Fail 'uninstall left a seat folder or rooms-drill, or changed the link target' }
-    Pass 'uninstall completes, on its second run, with the planted file, link and drill window in the seat folders, and leaves the link target alone'
+    Pass 'after the first run removed the seat folders with the planted file and link, the second run removes rooms-drill with its window, and the link target is unchanged'
     if ($script:deferred.Count) { $script:step = 'portable drill checks'; Fail ($script:deferred -join '; ') }
 } catch {
     Write-Host "WindowsRooms failed at step '$script:step': $($_.Exception.Message)"
