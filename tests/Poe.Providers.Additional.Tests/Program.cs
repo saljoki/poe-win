@@ -194,6 +194,7 @@ using(var handler=new FakeTransport((_,_)=>{
 using(var handler=new FakeTransport((_,_)=>throw new HttpRequestException("fixture-private")))
     Check((await Adapter(handler).InvokeAsync(turn,default)).Status==TurnStatus.Unknown && handler.Sends==2,"lost transport reply never switches or retries");
 await InventoryChecks.Run(handler=>Adapter(handler),turn,clock,Check);
+await EnrolledOllamaChecks.Run(agent,turn,clock,Check);
 await BudgetChecks.Run(Check);
 Console.WriteLine($"{passes} additional-provider assertions passed.");
 
