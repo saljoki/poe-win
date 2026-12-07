@@ -45,7 +45,7 @@ static class AntigravityChecks
         }
         // A CLI, profile or protocol that does not match the adapter before the session starts defers the provider.
         // It is not a failed turn.
-        foreach (var (prompt, reason) in new[]{("wrong-policy","init-permissions"),("wrong-model","init-model"),("wrong-dir","init-cwd"),
+        foreach (var (prompt, reason) in new[]{("wrong-policy","init-permissions"),("wrong-model","init-model"),("wrong-dir","init-cwd"),("tools-listed","init-tools"),
             ("empty-stream","no-result"),("terminal-only","protocol"),("early-event","protocol"),("missing-member","protocol"),
             ("malformed-early","protocol"),("bad-utf8-early","protocol"),("oversized","protocol"),("error-then-malformed","protocol"),
             ("flag-error","protocol"),("flag-error-trailing","protocol")})
@@ -63,6 +63,10 @@ static class AntigravityChecks
             catch (Exception e) when (e is InvalidDataException or JsonException)
             { check(true,"Rejected Antigravity "+prompt); }
         }
+        // #115: a session that started and ended without a result fails the turn, even with quota text on stderr: it may
+        // already have run, so it is never deferred as if nothing had happened.
+        try { Invoke("init-eof-quota"); throw new Exception("Accepted a session with no result"); }
+        catch (Exception e) { check(e is InvalidDataException && e is not ProviderStop,"a started session with no result fails the turn despite quota text on stderr ("+e.GetType().Name+")"); }
         // The same malformed line after a valid init fails the turn as invalid data, never as a provider stop.
         try { Invoke("malformed"); throw new Exception("Accepted a malformed line after init"); }
         catch (Exception e) { check(e is InvalidDataException && e is not ProviderStop,"a malformed line after init fails the turn ("+e.GetType().Name+")"); }
@@ -182,15 +186,24 @@ static class AntigravityChecks
         if (prompt=="bad-utf8")
         {
             // init and the invalid bytes in one write, so they reach the adapter together.
-            var init=JsonSerializer.SerializeToUtf8Bytes(new { @event="init", init=new { permission_mode="strict", model="gemini-4-neon-high", cwd=Environment.CurrentDirectory } });
+            var init=JsonSerializer.SerializeToUtf8Bytes(new { @event="init", init=new { permission_mode="strict", model="gemini-4-neon-high", cwd=Environment.CurrentDirectory, tools=Array.Empty<string>() } });
             WriteRaw([..init,(byte)'\n',..InvalidUtf8Line]);
             return true;
         }
         if (prompt!="terminal-only")
-            Emit(new { @event="init", init=new { permission_mode=prompt=="wrong-policy"?"auto":"strict", model=prompt=="wrong-model"?"wrong":"gemini-4-neon-high", cwd=prompt=="wrong-dir"?".":Environment.CurrentDirectory } });
+            Emit(new { @event="init", init=new { permission_mode=prompt=="wrong-policy"?"auto":"strict", model=prompt=="wrong-model"?"wrong":"gemini-4-neon-high", cwd=prompt=="wrong-dir"?".":Environment.CurrentDirectory,
+                tools=prompt=="tools-listed" ? new[]{"run_command","write_to_file"} : Array.Empty<string>() } });
+        if (prompt=="init-eof-quota")
+        {
+            // The session started, then the CLI ended with quota text on stderr and no result.
+            Console.Out.Flush();
+            Console.Error.WriteLine("Error: RESOURCE_EXHAUSTED");
+            Environment.ExitCode=1;
+            return true;
+        }
         if (prompt=="second-init")
         {
-            Emit(new { @event="init", init=new { permission_mode="always-proceed", model="gemini-4-neon-high", cwd=Environment.CurrentDirectory } });
+            Emit(new { @event="init", init=new { permission_mode="always-proceed", model="gemini-4-neon-high", cwd=Environment.CurrentDirectory, tools=Array.Empty<string>() } });
             return true;
         }
         if (prompt=="unknown-event") { Emit(new { @event="control_request", control_request=new { tool="run_command" } }); return true; }
@@ -223,7 +236,7 @@ static class AntigravityChecks
             OvernightChecks.DeniedCredential();
             response=prompt.StartsWith("Implement",StringComparison.Ordinal) ? "[{\"path\":\"src/result.txt\",\"content\":\"new\"}]" : "{\"verdict\":\"approve\",\"reason\":\"fixture review\"}";
         }
-        else if (prompt is not (Multiline or "wrong-policy" or "wrong-model" or "wrong-dir" or "terminal-only" or "duplicate" or "tool" or "bad-exit"))
+        else if (prompt is not (Multiline or "wrong-policy" or "wrong-model" or "wrong-dir" or "tools-listed" or "terminal-only" or "duplicate" or "tool" or "bad-exit"))
             throw new Exception("Unexpected prompt");
         var result=new { @event="result",result=new { status="SUCCESS",response } };
         Emit(result);

@@ -1,20 +1,17 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using Poe.Providers.Google;
 
 namespace PoeWin;
 
 internal static class AntigravityCli
 {
-    const int MaxEvent = 16 * 1024 * 1024;
-    internal const string Model = "gemini-4-neon-high";
-    static readonly string Settings = JsonSerializer.Serialize(new {
-        // An unset mode runs as "auto" in headless use. The empty value is the documented default mode,
-        // in which nothing proceeds without an approval that a headless run cannot give.
-        agentMode = "", toolPermission = "strict", allowNonWorkspaceAccess = false, useG1Credits = false, historySize = 0,
-        permissions = new { deny = new[] { "command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)",
-            "read_url(*)", "execute_url(*)", "mcp(*)" } }
-    });
+    // One protocol implementation for overnight and Rooms (#115): the model, settings, vector, environment allow-list
+    // and stream reader all come from Poe.Providers.Google. The settings use the documented default agent mode (an unset
+    // mode runs as "auto" in headless use), in which nothing proceeds without an approval a headless run cannot give.
+    internal const string Model = AntigravityInvocation.Model;
+    static readonly string Settings = AntigravityInvocation.Settings;
 
     // The CLI, its profile or its protocol did not match what this adapter requires before the session
     // started. Nothing was authored or reviewed, so the provider is deferred and the spec keeps its
@@ -38,11 +35,7 @@ internal static class AntigravityCli
         catch (Exception e) when (Refusal(e)) { throw Setup("workspace", AntigravityProfile.RefusedEntry(e)); }
         // Keep the native login profile, OS paths and locale. In particular, never inherit
         // cloud API credentials, model endpoints, plugin paths or CLI configuration overrides.
-        string[] keep = ["APPDATA","LOCALAPPDATA","USERPROFILE","HOME","USERNAME","USERDOMAIN","HOMEDRIVE",
-            "HOMEPATH","SystemRoot","SystemDrive","WINDIR","ComSpec","TEMP","TMP","TMPDIR","PATH","PATHEXT",
-            "LANG","LC_ALL","PROGRAMDATA","ProgramFiles","ProgramFiles(x86)","CommonProgramFiles"];
-        foreach (string name in start.Environment.Keys.ToArray())
-            if (!keep.Contains(name, StringComparer.OrdinalIgnoreCase)) start.Environment.Remove(name);
+        AntigravityInvocation.FilterEnvironment(start.Environment);
         if (OperatingSystem.IsWindows())
         {
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -50,8 +43,7 @@ internal static class AntigravityCli
             start.Environment["APPDATA"] = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             start.Environment["LOCALAPPDATA"] = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         }
-        foreach (string arg in new[] {"--input-format","stream-json","--output-format","stream-json",
-            "--disable-slash-commands","--model",Model,"--settings",Settings})
+        foreach (string arg in AntigravityInvocation.Arguments())
             start.ArgumentList.Add(arg);
         start.StandardOutputEncoding = new UTF8Encoding(false, true);
         Process? started;
@@ -72,7 +64,7 @@ internal static class AntigravityCli
             // Read raw bytes so each line is decoded on its own: invalid UTF-8 is then attributed to the phase it arrived in.
             var response = ReadResponse(process.StandardOutput.BaseStream, start.WorkingDirectory, cancel);
             var input = SendPrompt();
-            (string? Text, string? Error, bool Finished, bool Initialized) result;
+            AntigravityReading result;
             try
             {
                 // A bad stream must stop the child even while a long prompt is still being written.
@@ -98,7 +90,10 @@ internal static class AntigravityCli
             cancel.ThrowIfCancellationRequested();
             if (process.ExitCode != 0 || result.Text == null)
             {
-                string status = ClassifyFailure(result.Error + "\n" + diagnostics);
+                // The session started and no result arrived: whether the turn ran, and what it used, is unknown. It
+                // fails and uses its attempt, whatever stderr says, so it is never deferred as if nothing had run.
+                if (result.Initialized && !result.Finished) throw new InvalidDataException("Antigravity started a session and reported no result");
+                string status = result.Classify(diagnostics);
                 if (status is "auth" or "limit") throw new ProviderStop("antigravity", status);
                 // The CLI ended before it started a session: refused flags or model, or a changed protocol. A terminal error it
                 // reported before init (other than sign-in or quota, above) is the same refusal, however the output ended.
@@ -122,126 +117,27 @@ internal static class AntigravityCli
 
         async Task SendPrompt()
         {
-            string message = JsonSerializer.Serialize(new { @event = "user", message = new { content = prompt } });
+            string message = AntigravityInvocation.StdinLine(prompt);
             await process.StandardInput.WriteLineAsync(message.AsMemory(), cancel);
             process.StandardInput.Close();
         }
     }
 
-    static string ClassifyFailure(string diagnostics)
+    static string ClassifyFailure(string diagnostics) => AntigravityStream.ClassifyFailure(diagnostics);
+
+    // The shared reader's stops, in this host's terms: before the session, a setup stop that defers the provider and
+    // keeps the spec's attempts; a sign-in or quota stop; after the session started, a failed turn.
+    static async Task<AntigravityReading> ReadResponse(Stream stream, string cwd, CancellationToken cancel)
     {
-        if (diagnostics.Contains("RESOURCE_EXHAUSTED", StringComparison.OrdinalIgnoreCase)) return "limit";
-        if (diagnostics.Contains("UNAUTHENTICATED", StringComparison.OrdinalIgnoreCase)
-            || diagnostics.Contains("not authenticated", StringComparison.OrdinalIgnoreCase)
-            || diagnostics.Contains("authentication required", StringComparison.OrdinalIgnoreCase)
-            || diagnostics.Contains("please sign in", StringComparison.OrdinalIgnoreCase)) return "auth";
-        return ProviderStop.Classify(diagnostics);
-    }
-
-    static readonly UTF8Encoding StrictUtf8 = new(false, true);
-
-    static async Task<(string? Text, string? Error, bool Finished, bool Initialized)> ReadResponse(Stream stream, string cwd, CancellationToken cancel)
-    {
-        var line = new MemoryStream();
-        byte[] buffer = new byte[8192];
-        bool initialized = false, finished = false, first = true;
-        string? answer = null, error = null;
-        long total = 0;
-        int count;
-        while ((count = await stream.ReadAsync(buffer, cancel)) > 0)
+        try { return await AntigravityStream.ReadAsync(stream, cwd, AntigravityInvocation.InitModels, 4L * AntigravityStream.MaxEvent, cancel); }
+        catch (AntigravityStreamException e)
         {
-            total += count;
-            if (total > 4L * MaxEvent) throw Oversize("Antigravity stream too large");
-            for (int start = 0; start < count;)
-            {
-                // Any byte after a result that came before init: the error that result reported decides at once, before
-                // any size or decoding check can replace it.
-                if (finished && !initialized) throw AfterPreSessionResult();
-                int end = Array.IndexOf(buffer, (byte)'\n', start, count - start);
-                int len = (end < 0 ? count : end) - start;
-                if (line.Length + len > MaxEvent) throw Oversize("Antigravity event too large");
-                line.Write(buffer, start, len);
-                if (end < 0) break;
-                ParseEvent();
-                start = end + 1;
-            }
-        }
-        if (line.Length > 0) ParseEvent();
-        return (answer, error, finished, initialized);
-
-        // Output too large to be a session before init is a CLI that does not speak the protocol; after init it fails the turn.
-        Exception Oversize(string what) => initialized ? new InvalidDataException(what) : finished ? AfterPreSessionResult() : Setup("protocol");
-
-        // Output after a result that came before init: the CLI never started a session. The error it reported decides,
-        // so a signed-out or over-quota CLI is still reported as such; anything else is a protocol mismatch.
-        Exception AfterPreSessionResult() =>
-            error != null && ClassifyFailure(error) is "auth" or "limit" ? new ProviderStop("antigravity", ClassifyFailure(error)) : Setup("protocol");
-
-        void ParseEvent()
-        {
-            if (finished) throw initialized ? new InvalidDataException("Unexpected data after the Antigravity result") : AfterPreSessionResult();
-            var bytes = line.GetBuffer().AsSpan(0, (int)line.Length);
-            // A UTF-8 byte order mark at the start of the stream is skipped, as the decoding reader did.
-            if (first && bytes.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF])) bytes = bytes[3..];
-            first = false;
-            string text;
-            JsonDocument record;
-            // A line that is not UTF-8 or not JSON is a protocol mismatch like any other: before init the CLI does not speak
-            // the protocol and the provider is deferred; after init the turn fails and uses its attempt.
-            try { text = StrictUtf8.GetString(bytes); }
-            catch (DecoderFallbackException) { throw Mismatch(); }
-            try { record = JsonDocument.Parse(text, new JsonDocumentOptions { AllowDuplicateProperties=false }); }
-            catch (JsonException) { throw Mismatch(); }
-            using var parsed = record;
-            line.SetLength(0);
-            var root = record.RootElement;
-            // A record without the documented members is a protocol mismatch, as is an unknown event.
-            try { Dispatch(root); }
-            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException) { throw Mismatch(); }
-        }
-
-        Exception Mismatch() => initialized ? new InvalidDataException("Unexpected Antigravity stream event") : Setup("protocol");
-
-        void Dispatch(JsonElement root)
-        {
-            switch (root.GetProperty("event").GetString())
-            {
-                case "init" when !initialized:
-                    var init = root.GetProperty("init");
-                    if (!init.TryGetProperty("model", out var model) || model.GetString() is not (Model or "Gemini 4 Neon (High)"))
-                        throw Setup("init-model");
-                    var actual = init.GetProperty("cwd").GetString();
-                    if (!string.Equals(actual, cwd, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                        throw Setup("init-cwd");
-                    if (init.GetProperty("permission_mode").GetString() != "strict")
-                        throw Setup("init-permissions");
-                    initialized = true;
-                    break;
-                case "step_update" when initialized:
-                    var step = root.GetProperty("step_update");
-                    if (step.GetProperty("step_type").GetString() is not ("user_input" or "agent_response" or "checkpoint")
-                        || step.TryGetProperty("tool_name", out _) || step.TryGetProperty("tool_info", out _) || step.TryGetProperty("subagent_info", out _))
-                        throw new InvalidDataException("Unexpected action during text-only Antigravity turn");
-                    break;
-                case "result":
-                    var result = root.GetProperty("result");
-                    finished = true;
-                    if (result.GetProperty("status").GetString() == "SUCCESS")
-                    {
-                        if (!initialized) throw Setup("protocol");
-                        answer = result.GetProperty("response").GetString();
-                        if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 8*1024*1024)
-                            throw new InvalidDataException("Invalid Antigravity response size");
-                    }
-                    else if (result.TryGetProperty("error", out var reason))
-                    {
-                        // The error may be text or a structured value. Either is only searched for a known stop.
-                        error = reason.ValueKind == JsonValueKind.String ? reason.GetString() : reason.GetRawText();
-                        if (error is { Length: > 4096 }) error = error[..4096];
-                    }
-                    break;
-                default: throw Mismatch();
-            }
+            throw e.Stop switch {
+                AntigravityStop.Setup => Setup(e.Code),
+                AntigravityStop.Auth => new ProviderStop("antigravity", "auth"),
+                AntigravityStop.Limit => new ProviderStop("antigravity", "limit"),
+                _ => new InvalidDataException("Unexpected Antigravity stream (" + e.Code + ")")
+            };
         }
     }
 }

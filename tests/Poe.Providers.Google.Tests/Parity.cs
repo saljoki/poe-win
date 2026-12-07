@@ -6,9 +6,10 @@ using Poe.Providers.Google;
 
 namespace GoogleProviderChecks;
 
-// The Rooms transcript must decide every scenario the way the merged overnight adapter does, except where Rooms
-// deliberately says more (a session with no result is Unknown rather than a failure). The overnight adapter runs
-// unchanged, through reflection, against the stub process.
+// Both the overnight adapter and the Rooms transcript read the CLI through AntigravityStream. These checks keep the
+// two hosts' decisions aligned end to end: the overnight adapter runs, through reflection, against the stub process,
+// and the Rooms transcript must decide every scenario the same way (a session with no result is Unknown in Rooms
+// and a failed turn overnight).
 internal static class Parity
 {
     static readonly Assembly Overnight = typeof(PoeWin.ProviderStop).Assembly;

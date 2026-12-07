@@ -20,16 +20,16 @@ internal static class Scenarios
         "bad-utf8-before-init", "bad-utf8-after-init", "data-after-result", "duplicate-key", "unknown-event-after-init",
         "no-output", "init-only", "init-then-crash", "error-after-init", "success-then-exit-1", "empty-response",
         "success-before-init", "signin-result-before-init-then-more", "credential-in-error",
+        "init-tools-advertised", "init-tools-missing", "init-tools-not-array", "init-then-eof-quota-stderr",
+        "usage-google-example", "usage-invalid-thinking", "usage-negative-cache", "credential-error-before-init-then-more",
         "usage-thinking-exceeds-output", "usage-one-reading-fits", "error-usage-no-detail", "error-usage-with-detail",
         "usage-cache-exceeds-input", "usage-cache-reading-fits",
     ];
 
-    // Rooms-only: outcomes the Rooms transcript deliberately decides differently from the overnight adapter.
-    // The overnight reader accepts an init that lists tools and treats stderr quota text after init as a quota stop;
-    // Rooms refuses the first before the turn and keeps the second Unknown.
-    internal static readonly string[] RoomsOnly = ["answer-over-contract-limit", "init-tools-advertised", "init-tools-missing",
-        "init-tools-not-array", "init-then-eof-quota-stderr", "usage-google-example", "usage-invalid-thinking", "usage-negative-cache",
-        "credential-error-before-init-then-more"];
+    // Both callers now use AntigravityStream, so the stricter rules (an empty init tool list; a started session with
+    // no result is never a provider stop) hold for overnight too and those scenarios run through parity. Only the
+    // contract's 16 KiB answer limit is Rooms-specific.
+    internal static readonly string[] RoomsOnly = ["answer-over-contract-limit"];
 
     static byte[] Lines(params object[] events) =>
         Encoding.UTF8.GetBytes(string.Concat(events.Select(e => (e is string s ? s : JsonSerializer.Serialize(e)) + "\n")));
