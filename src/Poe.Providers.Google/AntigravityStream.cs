@@ -162,12 +162,16 @@ public static class AntigravityStream
                             throw Turn("response_size");
                         usage = Usage(result);
                     }
-                    else if (result.TryGetProperty("error", out var reason))
+                    else
                     {
-                        // The error may be text or a structured value. Either is only searched for a known stop.
-                        error = reason.ValueKind == JsonValueKind.String ? reason.GetString() : reason.GetRawText();
-                        if (error is { Length: > MaxErrorChars }) error = error[..MaxErrorChars];
+                        // A failed result reports what it used whether or not it carries an error detail.
                         usage = Usage(result);
+                        if (result.TryGetProperty("error", out var reason))
+                        {
+                            // The error may be text or a structured value. Either is only searched for a known stop.
+                            error = reason.ValueKind == JsonValueKind.String ? reason.GetString() : reason.GetRawText();
+                            if (error is { Length: > MaxErrorChars }) error = error[..MaxErrorChars];
+                        }
                     }
                     break;
                 default: throw Mismatch();
@@ -179,7 +183,9 @@ public static class AntigravityStream
     // cache_read_tokens and total_tokens, cumulative for the session (each Rooms turn is a fresh session). It does not
     // say whether input includes cache reads or output includes thinking. Its own streaming example (input 10,418,
     // output 589, thinking 551, cache-read 8,113, total 11,007) has both already included. Each way of counting is
-    // tried against total_tokens; usage is reported only when every reading that reconciles gives the same result.
+    // tried against total_tokens; usage is reported only when every reading that reconciles gives the same result. A
+    // reading that counts thinking inside output needs thinking <= output, and one that counts cache reads inside input
+    // needs cache-read <= input: a part cannot exceed the count it is included in.
     // The contract's input includes cached input, and thinking counts as output. A counter that is present but not a
     // valid count makes usage unknown; a missing optional counter is zero. Usage never changes the turn's outcome.
     internal static TokenUsage? Usage(JsonElement result)
@@ -198,7 +204,7 @@ public static class AntigravityStream
         var readings = new HashSet<(long, long)>();
         foreach (bool thinkingApart in new[] { false, true })
             foreach (bool cacheApart in new[] { false, true })
-                if (input!.Value + output!.Value + (thinkingApart ? thinking!.Value : 0) + (cacheApart ? cache!.Value : 0) == total)
+                if ((thinkingApart || thinking <= output) && (cacheApart || cache <= input) && input!.Value + output!.Value + (thinkingApart ? thinking!.Value : 0) + (cacheApart ? cache!.Value : 0) == total)
                     readings.Add((input.Value + (cacheApart ? cache!.Value : 0), output.Value + (thinkingApart ? thinking!.Value : 0)));
         return readings.Count == 1 ? new(readings.First().Item1, readings.First().Item2) : null;
     }

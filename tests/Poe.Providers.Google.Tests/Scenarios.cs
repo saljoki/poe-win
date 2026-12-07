@@ -20,6 +20,8 @@ internal static class Scenarios
         "bad-utf8-before-init", "bad-utf8-after-init", "data-after-result", "duplicate-key", "unknown-event-after-init",
         "no-output", "init-only", "init-then-crash", "error-after-init", "success-then-exit-1", "empty-response",
         "success-before-init", "signin-result-before-init-then-more", "credential-in-error",
+        "usage-thinking-exceeds-output", "usage-one-reading-fits", "error-usage-no-detail", "error-usage-with-detail",
+        "usage-cache-exceeds-input", "usage-cache-reading-fits",
     ];
 
     // Rooms-only: outcomes the Rooms transcript deliberately decides differently from the overnight adapter.
@@ -88,6 +90,14 @@ internal static class Scenarios
         "usage-invalid-thinking" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 100, output_tokens = 20, thinking_tokens = "5", total_tokens = 120 })), "", 0),
         "usage-negative-cache" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 100, output_tokens = 20, cache_read_tokens = -40, total_tokens = 120 })), "", 0),
         "credential-error-before-init-then-more" => new(Lines(Error("UNAUTHENTICATED ya29.FIXTURE-SECRET-TOKEN"), Init(cwd)), "", 1),
+        // A part cannot exceed the count it would be included in (Codex's re-review of 2d1c161).
+        "usage-thinking-exceeds-output" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 0, output_tokens = 0, thinking_tokens = 99, total_tokens = 0 })), "", 0),
+        "usage-one-reading-fits" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 10, output_tokens = 2, thinking_tokens = 5, cache_read_tokens = 5, total_tokens = 17 })), "", 0),
+        "usage-cache-exceeds-input" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 0, output_tokens = 10, cache_read_tokens = 50, total_tokens = 10 })), "", 0),
+        "usage-cache-reading-fits" => new(Lines(Init(cwd), Success(Answer, new { input_tokens = 3, output_tokens = 5, thinking_tokens = 4, cache_read_tokens = 4, total_tokens = 12 })), "", 0),
+        // A failed terminal result reports its usage with or without an error detail.
+        "error-usage-no-detail" => new(Lines(Init(cwd), new { @event = "result", result = new { status = "ERROR", usage = new { input_tokens = 10, output_tokens = 2, total_tokens = 12 } } }), "", 1),
+        "error-usage-with-detail" => new(Lines(Init(cwd), new { @event = "result", result = new { status = "ERROR", error = "fixture", usage = new { input_tokens = 10, output_tokens = 2, total_tokens = 12 } } }), "", 1),
         "answer-over-contract-limit" => new(Lines(Init(cwd), Success(new string('a', 17_000))), "", 0),
         _ => throw new ArgumentException("Unknown scenario " + name)
     };
