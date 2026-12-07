@@ -22,7 +22,9 @@ internal static class OllamaInventory
                 string? name=item.GetProperty("name").GetString();
                 string? model=item.GetProperty("model").GetString();
                 string? digest=item.GetProperty("digest").GetString();
-                if (string.IsNullOrWhiteSpace(name) || name!=model ||
+                // /api/tags uses DisplayShortest for both fields. It never lists a URL,
+                // even though Ollama can resolve a scheme-qualified alias in a request.
+                if (string.IsNullOrWhiteSpace(name) || name!=model || name.Contains("://",StringComparison.Ordinal) ||
                     digest is not {Length:64} || !digest.All(char.IsAsciiHexDigit)) return false;
 
                 // Ollama's default registry and namespace can spell the same local tag.

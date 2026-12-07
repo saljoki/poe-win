@@ -40,7 +40,7 @@ internal static class InventoryChecks
 
         async Task Refusal(string label,Func<HttpRequestMessage,CancellationToken,Task<HttpResponseMessage>> verify)
         {
-            using var transport=new FakeTransport((_,_)=>throw new Exception("unexpected chat"),verify);
+            using var transport=new FakeTransport((_,_)=>throw new Exception(label+": unexpected chat"),verify);
             var result=await adapter(transport).InvokeAsync(turn,default);
             check(transport.Sends==1 && result is {Status:TurnStatus.Denied,Answer:null,DiagnosticCode:"local.verify-model-inventory"},label);
         }
@@ -48,6 +48,10 @@ internal static class InventoryChecks
             ("missing tag",Inventory(Entry("another:tag",Digest))),("duplicate tag",Inventory(entry,entry)),
             ("case variant",Inventory(entry,Entry(tag.ToUpperInvariant(),Digest))),
             ("default registry alias",Inventory(entry,Entry("registry.ollama.ai/library/"+tag,Digest))),
+            ("HTTPS alias with conflicting digest",Inventory(entry,Entry("https://registry.ollama.ai/library/"+tag,new string('b',64)))),
+            ("HTTP alias with conflicting digest",Inventory(entry,Entry("http://registry.ollama.ai/library/"+tag,new string('b',64)))),
+            ("URL with explicit port",Inventory(entry,Entry("https://registry.ollama.ai:443/library/"+tag,new string('b',64)))),
+            ("URL in unrelated inventory entry",Inventory(entry,Entry("https://example.invalid/library/other:tag",Digest))),
             ("model/name mismatch",Inventory(entry.Replace("\"model\":\"fixture-local:checked\"","\"model\":\"other\""))),
             ("ambiguous digest",Inventory(entry.Insert(1,"\"digest\":\""+Digest+"\","))),
             ("malformed digest",Inventory(Entry(tag,new string('z',64)))),
