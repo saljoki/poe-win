@@ -9,7 +9,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 | Item | State |
 | --- | --- |
 | Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 122 checks in `tests/Poe.Providers.Google.Tests`, revised after Codex's review of `df881c0` |
-| Parity with the merged overnight adapter | 35 scenarios decided the same way; the vector and settings are byte-for-byte equal. **One protocol implementation is still required:** #115 stays open until the overnight adapter uses `AntigravityStream` too |
+| Parity with the merged overnight adapter | 41 scenarios decided the same way; the vector and settings are byte-for-byte equal. **One protocol implementation is still required:** #115 stays open until the overnight adapter uses `AntigravityStream` too |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
 | Client version | **None verified.** The overnight adapter observed 1.5.21 and pins nothing |
@@ -83,7 +83,7 @@ The overnight adapter's protocol logic runs inside `PoeWin.AntigravityCli.Run`, 
 | --- | --- |
 | `AntigravityProfile.cs`, `OperatorFile.cs` | **Compiled in unchanged** (linked files). Every profile rule, including the paid-route refusals, applies identically |
 | `AntigravityCli` model, `--settings` document, vector, environment allow-list, stdin event | Identical values in `AntigravityInvocation`. Parity checks compare the model and settings through reflection. The stub CLI refuses any vector but this one, so the overnight adapter's real command line is compared on every scenario |
-| `AntigravityCli.ReadResponse` / `ClassifyFailure` (phase rules: setup stop before init, turn failure after; a result before init decides by its error; stderr reconsidered only before the session) | `AntigravityStream`: the same rules over a stream, with three differences. It raises `AntigravityStreamException` instead of `ProviderStop`/`InvalidDataException`; it takes the output bound as a parameter (1 MiB here); and it reads `usage`. **Parity:** the overnight adapter runs unchanged against a stub CLI on all 35 scenarios, and the Rooms transcript decides each one the same way |
+| `AntigravityCli.ReadResponse` / `ClassifyFailure` (phase rules: setup stop before init, turn failure after; a result before init decides by its error; stderr reconsidered only before the session) | `AntigravityStream`: the same rules over a stream, with three differences. It raises `AntigravityStreamException` instead of `ProviderStop`/`InvalidDataException`; it takes the output bound as a parameter (1 MiB here); and it reads `usage`. **Parity:** the overnight adapter runs unchanged against a stub CLI on all 41 scenarios, and the Rooms transcript decides each one the same way |
 
 **Deliberate differences**, which the shared reader should adopt for both callers:
 
@@ -165,7 +165,7 @@ Cancellation is observed while the transcript waits for the process to exit and 
 
 `dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 122 checks:
 
-- parity with the overnight adapter on 35 scenarios, plus the vector and settings;
+- parity with the overnight adapter on 41 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;
 - invocation, settings and environment;
 - profile refusals for every paid setting, MCP and hooks files, and a non-empty turn directory;
