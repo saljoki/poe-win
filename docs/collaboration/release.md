@@ -17,6 +17,12 @@ The live pilot, with the real Claude Code and Codex clients in their own seat ac
 
 5. Start the installed `PoeWin.exe rooms` as the configured host account. Open `https://127.0.0.1:8741/collaboration/` on that machine and select the enrolled client certificate. The exact loopback origin, request header and certificate are checked on mutations. Restart recovers an abandoned claim as unknown and paused. Inspect the transcript before restarting a paused room.
 
+### Versioned host configuration
+
+Existing `pilot.json` files use configuration version 1 by default. With `"ConfigVersion": 2`, the protected file also accepts an optional `Features` object. Its switches are `AgentRegistry`, `ProjectMemory`, `Tools`, `AdditionalProviders`, `LiveSessions`, `Engineering`, `Channels` and `Artifacts`. Each takes a JSON boolean and defaults to false. Omitting all switches preserves the current two-seat pilot. For example, add `"ConfigVersion": 2, "Features": {"ProjectMemory": false}` to an existing configuration.
+
+This build refuses every true switch before it opens the Rooms database or listener. Startup also refuses unknown versions, unknown members and duplicate keys. Future mounts require reviewed C26 contracts, C28 policy and component-specific enrollment. Configuration versioning is local to this file. The v1 HTTP API, event wire format and SQLite schema retain their existing versions. Before rolling back to an older executable, remove `ConfigVersion` and `Features` from the protected file. Older readers reject unknown members.
+
 ## Scheduler operation
 
 While idle, the synthetic pilot examines the paged room inventory once a second. A failed pass leaves the coordinator and its pending settlement available for the next pass. After consecutive failures the retry delay doubles from one second to a maximum of 16 seconds. A successful pass restores the one-second interval. Repeated scheduler warnings warrant checking the private store and other processes holding it. An unexpected scheduler exit stops the host with a nonzero status. An operator-requested shutdown exits successfully. Check startup recovery before resuming an interrupted room.
