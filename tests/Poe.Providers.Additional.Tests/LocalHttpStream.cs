@@ -5,15 +5,15 @@ namespace AdditionalProviderFixtures;
 
 // HTTP/1.1 peer on an in-memory duplex stream. It makes response bytes available only after the
 // complete request arrives, so the test can inspect which bytes crossed the connection.
-internal sealed class LocalHttpStream(Func<string,string?> reply) : Stream
+internal sealed class LocalHttpStream(Func<string,string?> reply, bool readable=true, bool writable=true) : Stream
 {
     readonly Channel<byte[]> responses = Channel.CreateUnbounded<byte[]>();
     readonly MemoryStream pending = new();
     ReadOnlyMemory<byte> current;
     public List<string> Requests { get; } = [];
     public bool Closed { get; private set; }
-    public override bool CanRead => !Closed;
-    public override bool CanWrite => !Closed;
+    public override bool CanRead => readable && !Closed;
+    public override bool CanWrite => writable && !Closed;
     public override bool CanSeek => false;
     public override long Length => throw new NotSupportedException();
     public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }

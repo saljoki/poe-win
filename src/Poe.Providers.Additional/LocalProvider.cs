@@ -77,8 +77,13 @@ public sealed class LocalProvider : IProviderAdapter
         var room=generation(turn.RoomId);
         if (room==null || room.RoomId!=turn.RoomId || room.ProviderId!=agent.ProviderId || !room.ExportApproved ||
             room.OutputTokens is <1 or >MaxOutputTokens) return Stop(TurnStatus.Denied,"turn.not-exportable");
+        if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled,"turn.cancelled");
+        if (turn.DeadlineUtc <= clock.GetUtcNow()) return Stop(TurnStatus.TimedOut,"turn.timed-out");
+        var refusal = OllamaChat.Prepare(turn, enrollment.ContextTokens, TemplateReserve, room.OutputTokens,
+            renderPrompt!, containsCredential!, out var prompt);
+        if (refusal != null) return refusal;
         var chat = new OllamaChat(transport, Model, enrollment.ApprovedDigest, enrollment.ContextTokens,
-            TemplateReserve, renderPrompt!, containsCredential!, () => true, clock, retryHint);
-        return await chat.InvokeAsync(turn, room.OutputTokens, cancellation);
+            containsCredential!, () => true, clock, retryHint);
+        return await chat.InvokeAsync(turn, room.OutputTokens, prompt, cancellation);
     }
 }

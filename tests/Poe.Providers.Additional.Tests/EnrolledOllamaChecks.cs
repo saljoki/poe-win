@@ -11,21 +11,33 @@ internal static class EnrolledOllamaChecks
     const string Tag = "local-review:licensed", Prompt = "offline private room excerpt for bound peer";
     static readonly string Model = new('a',64), License = new('b',64), Image = new('c',64), Isolation = new('d',64);
 
-    sealed class Host(AgentRegistration agent, TurnRequest turn) : IOllamaAuthority
+    internal sealed class Host(AgentRegistration agent, TurnRequest turn) : IOllamaAuthority
     {
         public OllamaInstallation? Pin = new(Guid.NewGuid(),3,agent,new(Owner,112,1234,Image),Broker,Isolation,Model,License,81920,256);
         public OllamaPermit Grant = null!;
         public Func<OllamaConnection,OllamaConnection> Observe = c => c;
         public Func<string,string?> Reply = GoodReply;
-        public int Opens, Reservations, Renders, Releases;
+        public int Opens, Inspections, Reservations, Renders, Releases;
+        public string RenderedPrompt = Prompt;
+        public Action? OnReserve, OnOpen, OnResolve, OnRender;
         public bool Spent;
         public LocalHttpStream? Wire;
         public readonly CancellationTokenSource Revocation = new();
         public TaskCompletionSource<OllamaConnection>? Opening;
-        public OllamaInstallation? Resolve(Guid id) => id == agent.AgentId ? Pin : null;
+        public OllamaInstallation? Resolve(Guid id)
+        {
+            OnResolve?.Invoke();
+            return id == agent.AgentId ? Pin : null;
+        }
+        public OllamaPermit? Inspect(Guid id,long revision,Guid turnId,string requestSha256)
+        {
+            Inspections++;
+            return turnId == turn.TurnId && requestSha256 == OllamaPermit.Digest(turn) ? Grant : null;
+        }
         public IOllamaTurnLease? TryReserve(Guid id,long revision,Guid turnId,string requestSha256)
         {
             Reservations++;
+            OnReserve?.Invoke();
             if (Spent || turnId != turn.TurnId || requestSha256 != OllamaPermit.Digest(turn)) return null;
             Spent = true;
             return new Lease(this);
@@ -34,7 +46,7 @@ internal static class EnrolledOllamaChecks
         {
             Grant = new(Pin!.EnrollmentId,Pin.Revision,turn.RoomId,turn.TurnId,turn.AgentId,agent.ProviderId,
                 OllamaPermit.Digest(turn),Classification.NonSensitive,41,turn.DeadlineUtc);
-            return new(agent,this,_ => { Renders++; return Prompt; },s => s.Contains("PRIVATE-KEY"),clock);
+            return new(agent,this,_ => { OnRender?.Invoke(); Renders++; return RenderedPrompt; },s => s.Contains("PRIVATE-KEY"),clock);
         }
         public OllamaConnection Connected()
         {
@@ -48,6 +60,7 @@ internal static class EnrolledOllamaChecks
             public Task<OllamaConnection> OpenAsync(CancellationToken token)
             {
                 host.Opens++;
+                host.OnOpen?.Invoke();
                 return host.Opening?.Task ?? Task.FromResult(host.Connected());
             }
             public void Dispose() => host.Releases++;
@@ -102,7 +115,7 @@ internal static class EnrolledOllamaChecks
             var h = new Host(agent,turn) { Observe=observe };
             var a = h.Adapter(clock);
             check((await a.InvokeAsync(turn,default)).Status==TurnStatus.Denied && h.Opens==1 &&
-                h.Wire is { Closed: true, Requests.Count: 0 } && h.Renders==0, name+" receives no request bytes");
+                h.Wire is { Closed: true, Requests.Count: 0 } && h.Renders==1, name+" receives no request bytes");
         }
         await NoChat("missing license pin",h=>h.Pin=h.Pin! with{LicenseSha256=""});
         await NoChat("host has no current enrollment",h=>h.Pin=null);
@@ -124,7 +137,7 @@ internal static class EnrolledOllamaChecks
         await NoChat("redirect to admin refused before chat",h=>h.Reply=_=>Http("","307 Temporary Redirect","Location: /api/delete\r\n"),true);
         await NoChat("quota response on inventory withholds room",h=>h.Reply=_=>Http("","429 Too Many Requests"),true);
         await NoChat("grant revoked between inventory and chat",h=>h.Reply=r=>{ h.Pin=null;return GoodReply(r); },true);
-        foreach (var tag in new[]{"../api/delete","https://example.invalid/x:y","weights:cloud","weights:8b-cloud"})
+        foreach (var tag in new[]{"../api/delete","https://example.invalid/x:y","weights:cloud","weights:8b-cloud","weights:cloud-x","cloud:local"})
         {
             var badAgent=agent with{ ModelId=tag };
             var h=new Host(badAgent,turn);
@@ -140,10 +153,12 @@ internal static class EnrolledOllamaChecks
         check((await quota.Adapter(clock).InvokeAsync(turn,default)).Status==TurnStatus.UsageLimited && quota.Wire!.Requests.Count==2,
             "chat rate limit settles once without model or paid fallback");
 
+        await EnrolledOllamaGuards.Run(agent,turn,clock,check);
+
         var waiting=new Host(agent,turn){Opening=new(TaskCreationOptions.RunContinuationsAsynchronously)};
         var run=waiting.Adapter(clock).InvokeAsync(turn,default);
         clock.Expire!();
-        check((await run.WaitAsync(TimeSpan.FromSeconds(3))).Status==TurnStatus.TimedOut && waiting.Renders==0 && waiting.Releases==1,
+        check((await run.WaitAsync(TimeSpan.FromSeconds(3))).Status==TurnStatus.TimedOut && waiting.Renders==1 && waiting.Releases==1,
             "a stalled local connection times out without private context");
         waiting.Opening.SetResult(waiting.Connected());
         for (int i=0;i<100 && !waiting.Wire!.Closed;i++) await Task.Delay(10);

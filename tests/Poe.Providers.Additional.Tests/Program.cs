@@ -202,8 +202,9 @@ internal sealed class UncountedStream(byte[] bytes):MemoryStream(bytes) {public 
 internal sealed class FixtureClock:TimeProvider
 {
     public Action? Expire;
+    public TimeSpan LastDue;
     public DateTimeOffset Now {get;set;}=new(2030,6,1,0,0,0,TimeSpan.Zero);
     public override DateTimeOffset GetUtcNow()=>Now;
     public override ITimer CreateTimer(TimerCallback callback,object? state,TimeSpan due,TimeSpan period)
-    {Expire=()=>callback(state);return System.CreateTimer(callback,state,Timeout.InfiniteTimeSpan,Timeout.InfiniteTimeSpan);}
+    {LastDue=due;Expire=()=>callback(state);return System.CreateTimer(callback,state,Timeout.InfiniteTimeSpan,Timeout.InfiniteTimeSpan);}
 }

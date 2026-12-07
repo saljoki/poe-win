@@ -21,6 +21,7 @@ public sealed record OllamaInstallation(Guid EnrollmentId, long Revision, AgentR
             Agent is not null && Agent.AgentId == expected.AgentId && Agent.ProviderId == expected.ProviderId &&
             Agent.ModelId == expected.ModelId && Agent.ExecutionProfile == expected.ExecutionProfile &&
             Agent.Enabled && Agent.PolicyStatus == Entitlement.Permitted && Agent.Capabilities is { IsDefault: false, Length: 0 } && expected.Capabilities.IsEmpty &&
+            !expected.ModelId.StartsWith("cloud:", StringComparison.Ordinal) && !expected.ModelId.Contains(":cloud-", StringComparison.Ordinal) &&
             !expected.ModelId.EndsWith(":cloud", StringComparison.Ordinal) && !expected.ModelId.EndsWith("-cloud", StringComparison.Ordinal) &&
             expected.ModelId.Length <= 128 && Regex.IsMatch(expected.ModelId,
                 @"\A[a-z0-9][a-z0-9_-]{0,62}:[a-z0-9][a-z0-9._-]{0,62}\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking) &&
@@ -68,6 +69,8 @@ public interface IOllamaAuthority
 {
     // Only current operator-approved enrolled installations may be returned. Reads / reservations are local.
     OllamaInstallation? Resolve(Guid agentId);
-    // Compare the supplied digest to the authoritative claimed request before consuming quota.
+    // Inspect the current claim and its output limit without spending quota or opening a connection.
+    OllamaPermit? Inspect(Guid enrollmentId, long revision, Guid turnId, string requestSha256);
+    // Compare the digest to the authoritative claim before consuming quota. The lease must still match the inspected permit.
     IOllamaTurnLease? TryReserve(Guid enrollmentId, long revision, Guid turnId, string requestSha256);
 }

@@ -8,25 +8,33 @@ using static Poe.Providers.Additional.LocalProvider;
 namespace Poe.Providers.Additional;
 
 internal sealed class OllamaChat(HttpMessageHandler transport, string model, string approvedDigest, int contextTokens,
-    int templateReserve, Func<TurnRequest,string> renderPrompt, Func<string,bool> containsCredential,
+    Func<string,bool> containsCredential,
     Func<bool> stillAuthorized, TimeProvider clock, Action<Guid,TimeSpan>? retryHint = null)
 {
     static TurnResult Stop(TurnStatus status,string code,TokenUsage? usage=null)=>new(status,null,usage,code,[]);
-    internal async Task<TurnResult> InvokeAsync(TurnRequest turn, int outputTokens, CancellationToken cancellation)
-    {
-        var remaining=turn.DeadlineUtc-clock.GetUtcNow();
-        if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled,"turn.cancelled");
-        if (remaining<=TimeSpan.Zero) return Stop(TurnStatus.TimedOut,"turn.timed-out");
+    // True once the client may have transmitted the excerpt, even if no reply was received.
+    internal bool MayHaveSubmitted { get; private set; }
 
-        string prompt;
-        try { prompt=renderPrompt(turn); }
+    internal static TurnResult? Prepare(TurnRequest turn, int contextTokens, int templateReserve, int outputTokens,
+        Func<TurnRequest,string> render, Func<string,bool> screen, out string prompt)
+    {
+        prompt = "";
+        try { prompt=render(turn); }
         catch (ContractException error) when (error.Code==ErrorCode.Denied) { return Stop(TurnStatus.Denied,"turn.sensitive"); }
         catch (ContractException error) when (error.Code==ErrorCode.TooLarge) { return Stop(TurnStatus.Denied,"turn.context-budget"); }
-        if (string.IsNullOrWhiteSpace(prompt) || containsCredential(prompt)) return Stop(TurnStatus.Denied,"turn.not-exportable");
+        if (string.IsNullOrWhiteSpace(prompt) || screen(prompt)) return Stop(TurnStatus.Denied,"turn.not-exportable");
         // Enroll only a tokenizer for which one token per UTF-8 byte bounds the prompt.
         // The installation supplies the separately verified template allowance.
         if ((long)Encoding.UTF8.GetByteCount(prompt)+templateReserve+outputTokens>contextTokens)
             return Stop(TurnStatus.Denied,"turn.context-budget");
+        return null;
+    }
+
+    internal async Task<TurnResult> InvokeAsync(TurnRequest turn, int outputTokens, string prompt, CancellationToken cancellation)
+    {
+        var remaining=turn.DeadlineUtc-clock.GetUtcNow();
+        if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled,"turn.cancelled");
+        if (remaining<=TimeSpan.Zero) return Stop(TurnStatus.TimedOut,"turn.timed-out");
         var maximum=TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds);
         using var deadline=new CancellationTokenSource(remaining<maximum?remaining:maximum,clock);
         using var stop=CancellationTokenSource.CreateLinkedTokenSource(cancellation,deadline.Token);
@@ -42,6 +50,7 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
                 model=model,messages=new[]{new {role="user",content=prompt}},stream=false,truncate=false,shift=false,
                 options=new {num_ctx=contextTokens,num_predict=outputTokens}
             })};
+            MayHaveSubmitted = true;
             using var response=await SendHeadersAsync(client,request,stop.Token);
             stop.Token.ThrowIfCancellationRequested();
             if (response.StatusCode==HttpStatusCode.TooManyRequests)
@@ -59,7 +68,6 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
             var result=bytes.HasValue ? ReadReply(bytes.Value,outputTokens) : Stop(TurnStatus.Failed,"reply.too-large");
             stop.Token.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.DeadlineUtc) return Stop(TurnStatus.TimedOut,"turn.timed-out");
-            if (!stillAuthorized()) return Stop(TurnStatus.Denied,"local.grant-revoked");
             return result;
         }
         catch(OperationCanceledException) when(cancellation.IsCancellationRequested) {return Stop(TurnStatus.Cancelled,"turn.cancelled");}

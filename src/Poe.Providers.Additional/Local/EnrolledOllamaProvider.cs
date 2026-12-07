@@ -1,6 +1,8 @@
 using System.Net;
 using Poe.Contracts;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Poe.Providers.Additional.Tests")]
+
 namespace Poe.Providers.Additional;
 
 // A component for trusted host composition. There is no ambient connector, URI option or live host registration.
@@ -30,7 +32,7 @@ public sealed class EnrolledOllamaProvider : IProviderAdapter
             var pin = authority?.Resolve(agent.AgentId);
             return pin?.Allows(agent) == true ? pin : null;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ContractException or InvalidOperationException)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
             return null;
         }
@@ -61,14 +63,14 @@ public sealed class EnrolledOllamaProvider : IProviderAdapter
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled, "turn.cancelled");
         var now = clock.GetUtcNow();
         if (turn.DeadlineUtc <= now) return Stop(TurnStatus.TimedOut, "turn.timed-out");
+        OllamaChat? chat = null;
+        TurnResult Withhold() => chat?.MayHaveSubmitted == true ? Stop(TurnStatus.Unknown, "turn.unknown-no-retry") : Denied();
         try
         {
             var pin = Current();
             if (pin == null) return Denied();
             var requestDigest = OllamaPermit.Digest(turn);
-            using var lease = authority!.TryReserve(pin.EnrollmentId, pin.Revision, turn.TurnId, requestDigest);
-            if (lease == null) return Denied();
-            var permit = lease.Permit;
+            var permit = authority!.Inspect(pin.EnrollmentId, pin.Revision, turn.TurnId, requestDigest);
             if (permit == null || permit.EnrollmentId != pin.EnrollmentId || permit.Revision != pin.Revision ||
                 permit.RoomId != turn.RoomId || permit.TurnId != turn.TurnId || permit.AgentId != agent.AgentId ||
                 permit.ProviderId != agent.ProviderId || permit.Classification != Classification.NonSensitive ||
@@ -78,51 +80,58 @@ public sealed class EnrolledOllamaProvider : IProviderAdapter
             var end = new[] { turn.DeadlineUtc, permit.ExpiresUtc, now.AddSeconds(RoomLimits.Pilot.TurnTimeoutSeconds) }.Min();
             var remaining = end - clock.GetUtcNow();
             if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut, "turn.timed-out");
+            var refusal = OllamaChat.Prepare(turn, pin.ContextTokens, pin.TemplateReserve, permit.OutputTokens,
+                render, screen, out var prompt);
+            if (refusal != null) return refusal;
+            if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled, "turn.cancelled");
+            if (clock.GetUtcNow() >= end) return Stop(TurnStatus.TimedOut, "turn.timed-out");
+            using var lease = authority.TryReserve(pin.EnrollmentId, pin.Revision, turn.TurnId, requestDigest);
+            // DateTimeOffset record equality compares the instant, even if the reserved value is no longer UTC.
+            if (lease?.Permit is not {} reserved || reserved != permit || reserved.ExpiresUtc.Offset != TimeSpan.Zero)
+                return Denied();
+            remaining = end - clock.GetUtcNow();
+            if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut, "turn.timed-out");
             using var deadline = new CancellationTokenSource(remaining, clock);
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token, lease.Revoked);
-            bool Authorized()
+            var revoked = lease.Revoked;
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token, revoked);
+            TurnResult? Refusal()
             {
-                // Compare the entire pin, including a changed license or listener on the same revision.
+                // Resolve before checking signals: the host may revoke the claim or advance time during the lookup.
                 var latest = Current();
-                return !stop.IsCancellationRequested && clock.GetUtcNow() < end && latest != null &&
-                    latest with { Agent = pin.Agent } == pin;
+                if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled, "turn.cancelled");
+                if (deadline.IsCancellationRequested || clock.GetUtcNow() >= end) return Stop(TurnStatus.TimedOut, "turn.timed-out");
+                if (revoked.IsCancellationRequested || latest == null || latest with { Agent = pin.Agent } != pin)
+                    return Withhold();
+                return null;
             }
-            if (!Authorized()) return Denied();
-            try
-            {
-                var opening = lease.OpenAsync(stop.Token);
-                OllamaConnection connection;
-                try { connection = await opening.WaitAsync(stop.Token); }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested)
-                {
-                    _ = DisposeLateAsync(opening);
-                    throw;
-                }
-                using (connection)
-                {
-                    if (connection == null || !connection.Matches(pin) || !Authorized()) return Denied();
-                    using var transport = SingleConnection(connection.Stream);
-                    var chat = new OllamaChat(transport, agent.ModelId, pin.ModelSha256, pin.ContextTokens,
-                        pin.TemplateReserve, render, screen, Authorized, clock);
-                    var result = await chat.InvokeAsync(turn, permit.OutputTokens, stop.Token);
-                    if (stop.IsCancellationRequested) stop.Token.ThrowIfCancellationRequested();
-                    if (clock.GetUtcNow() >= end) return Stop(TurnStatus.TimedOut, "turn.timed-out");
-                    return Authorized() ? result : Denied();
-                }
-            }
+            if (Refusal() is {} beforeOpen) return beforeOpen;
+            var opening = lease.OpenAsync(stop.Token);
+            OllamaConnection connection;
+            try { connection = await opening.WaitAsync(stop.Token); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
             {
-                if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled, "turn.cancelled");
-                return lease.Revoked.IsCancellationRequested ? Denied() : Stop(TurnStatus.TimedOut, "turn.timed-out");
+                _ = DisposeLateAsync(opening);
+                return Refusal() ?? Withhold();
+            }
+            using (connection)
+            {
+                if (connection == null || !connection.Matches(pin)) return Denied();
+                if (Refusal() is {} afterOpen) return afterOpen;
+                using var transport = SingleConnection(connection.Stream);
+                chat = new OllamaChat(transport, agent.ModelId, pin.ModelSha256, pin.ContextTokens,
+                    screen, () => Refusal() == null, clock);
+                var result = await chat.InvokeAsync(turn, permit.OutputTokens, prompt, stop.Token);
+                return Refusal() ?? result;
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or ContractException or InvalidOperationException)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
-            return Denied();
+            // Native broker, renderer and stream failures never expose diagnostics or release an unverified answer.
+            return cancellation.IsCancellationRequested ? Stop(TurnStatus.Cancelled, "turn.cancelled") : Withhold();
         }
     }
 
-    static SocketsHttpHandler SingleConnection(Stream stream)
+    internal static SocketsHttpHandler SingleConnection(Stream stream)
     {
         int handedOut = 0;
         return new SocketsHttpHandler
