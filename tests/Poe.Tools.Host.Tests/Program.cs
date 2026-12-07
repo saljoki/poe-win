@@ -227,6 +227,23 @@ try
     Check(tail.Take(28).All(r => r.Status == ToolStatus.Success) && tail.Skip(28).All(r => r.DiagnosticCode == "read.budget"),
         "the 128-delivery limit counts across a restart");
 
+    // ---- Review of 302bc1d: refused new keys never crowd out a completed replay ----
+    var crowd = Turn("1201");
+    grants[crowd.TurnId] = Grant(crowd);
+    var crowdToken = host5.OpenTurn(crowd);
+    var firstCrowd = await host5.CallAsync(crowdToken.Value, "fixture_search", "c0", default);
+    for (int i = 1; i < 32; i++) await host5.CallAsync(crowdToken.Value, "fixture_search", "c" + i, default);
+    store4.Dispose();
+    store4 = SqliteReceiptStore.Open(db);
+    host5 = new ToolHost(store4, b => grants.GetValueOrDefault(b.TurnId), reader);
+    var crowdAgain = host5.OpenTurn(crowd);
+    int crowdReads = reads;
+    var refusedNew = new List<ToolResult>();
+    for (int i = 0; i < 32; i++) refusedNew.Add(await host5.CallAsync(crowdAgain.Value, "fixture_search", "new" + i, default));
+    var replayFirst = await host5.CallAsync(crowdAgain.Value, "fixture_search", "c0", default);
+    Check(refusedNew.All(r => r.DiagnosticCode == "read.budget") && replayFirst == firstCrowd && reads == crowdReads,
+        "after 32 refused new keys the first completed read still replays, without running the reader");
+
     // ---- The receipt is bound to the full binding ----
     var bound = Turn("1101");
     grants[bound.TurnId] = Grant(bound);
@@ -250,7 +267,23 @@ try
     Check(!sameAgain.ToString().Contains(sameAgain.Value) && !$"{sameAgain}".Contains(sameAgain.Value), "a turn token never prints its value");
     store2 = store4;
 
-    // ---- An unrelated database is left untouched ----
+    // ---- Unrelated databases are left untouched ----
+    foreach (var (name, sql, objects) in new[] {
+        ("view-only.db", "CREATE VIEW report AS SELECT 42 AS answer;", "report"),
+        ("generic-meta.db", "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('schema','1');", "meta") })
+    {
+        string path = Path.Combine(root, name);
+        using (var f = new SqliteConnection("Data Source=" + path + ";Pooling=False")) { f.Open(); using var c = f.CreateCommand(); c.CommandText = sql; c.ExecuteNonQuery(); }
+        bool refusedForeign;
+        try { SqliteReceiptStore.Open(path).Dispose(); refusedForeign = false; } catch (InvalidDataException) { refusedForeign = true; }
+        using var check = new SqliteConnection("Data Source=" + path + ";Mode=ReadOnly;Pooling=False");
+        check.Open();
+        using var o = check.CreateCommand(); o.CommandText = "SELECT group_concat(name) FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_'";
+        using var j = check.CreateCommand(); j.CommandText = "PRAGMA journal_mode";
+        Check(refusedForeign && o.ExecuteScalar() as string == objects && j.ExecuteScalar() as string == "delete",
+            "a foreign SQLite file (" + name + ") is refused with its objects, data and journal mode unchanged");
+    }
+
     string foreign = Path.Combine(root, "foreign.db");
     using (var f = new SqliteConnection("Data Source=" + foreign + ";Pooling=False"))
     {

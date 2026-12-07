@@ -140,6 +140,10 @@ public sealed class ReadGateway : IToolBroker
         catch (Exception e) when (e is not OutOfMemoryException) { result=Result(ToolStatus.Failed,"read.failed"); }
         try { Audit(request.ToolId,result.DiagnosticCode); }
         catch (Exception e) when (e is not OutOfMemoryException) { result=Result(ToolStatus.Failed,"read.failed"); }
+        // A durable budget refusal reserved nothing: drop its local entry, so refused new keys can never crowd out the
+        // replay of a read that already completed (C16).
+        if (result.DiagnosticCode=="read.budget")
+            lock (gate) { if (receipts.TryGetValue(request.IdempotencyKey,out var held) && ReferenceEquals(held,entry)) receipts.Remove(request.IdempotencyKey); }
         entry.Result.TrySetResult(result);
     }
 

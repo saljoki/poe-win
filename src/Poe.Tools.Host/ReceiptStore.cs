@@ -53,6 +53,7 @@ public sealed class SqliteReceiptStore : IDisposable
                     CREATE TRIGGER IF NOT EXISTS receipt_completed_final BEFORE UPDATE ON receipts WHEN OLD.state = 2
                         BEGIN SELECT RAISE(ABORT,'a completed receipt is final'); END;
                     INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', '1');
+                    INSERT OR IGNORE INTO meta(key, value) VALUES ('owner', 'poe-tools-host');
                     """, tx);
                 using var check = Command(connection, "SELECT value FROM meta WHERE key='schema'", tx);
                 if (check.ExecuteScalar() as string != Schema) throw new InvalidDataException("Unsupported tool receipt store schema.");
@@ -63,18 +64,31 @@ public sealed class SqliteReceiptStore : IDisposable
         catch { connection.Dispose(); throw; }
     }
 
-    static readonly string[] Tables = ["audit", "meta", "receipts", "sqlite_sequence", "turns"];
+    const string Owner = "poe-tools-host";
+    // Every schema object this store creates; an existing file must hold exactly these (plus SQLite's own) to be adopted.
+    static readonly string[] Objects = ["audit", "audit_append_only_d", "audit_append_only_u", "meta", "receipt_completed_final", "receipts", "turns"];
 
+    // An empty file is new. Anything else must already be this store: exactly its objects, its owner marker and a supported
+    // schema. Checked before any write or journal change, so a foreign database is left exactly as it was.
     static void Owned(SqliteConnection connection)
     {
-        using var list = Command(connection, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
+        using var list = Command(connection, "SELECT type, name FROM sqlite_master ORDER BY name");
         using var reader = list.ExecuteReader();
         var names = new List<string>();
-        while (reader.Read()) names.Add(reader.GetString(0));
+        while (reader.Read())
+        {
+            string type = reader.GetString(0), name = reader.GetString(1);
+            if (name.StartsWith("sqlite_", StringComparison.Ordinal)) continue;   // sqlite_sequence and automatic indexes
+            if (type is not ("table" or "trigger")) throw new InvalidDataException("Not a tool receipt store.");
+            names.Add(name);
+        }
+        reader.Close();
         if (names.Count == 0) return;
-        if (!names.All(Tables.Contains) || !names.Contains("meta")) throw new InvalidDataException("Not a tool receipt store.");
-        using var schema = Command(connection, "SELECT value FROM meta WHERE key='schema'");
-        if (schema.ExecuteScalar() as string != Schema) throw new InvalidDataException("Unsupported tool receipt store schema.");
+        if (!names.Order(StringComparer.Ordinal).SequenceEqual(Objects)) throw new InvalidDataException("Not a tool receipt store.");
+        using var marker = Command(connection, "SELECT (SELECT value FROM meta WHERE key='owner'), (SELECT value FROM meta WHERE key='schema')");
+        using var row = marker.ExecuteReader();
+        if (!row.Read() || row.IsDBNull(0) || row.GetString(0) != Owner) throw new InvalidDataException("Not a tool receipt store.");
+        if (row.IsDBNull(1) || row.GetString(1) != Schema) throw new InvalidDataException("Unsupported tool receipt store schema.");
     }
 
     // The canonical fingerprint of a turn's authoritative binding: every field, so a receipt can only be replayed to the
