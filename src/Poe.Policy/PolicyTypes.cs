@@ -52,13 +52,14 @@ public enum PrincipalRole
 }
 
 // Trusted host-authenticated principal. Never constructed from untrusted HTTP DTOs or model text.
-// RoomAgent principals MUST be bound to a concrete room and at least one project (B1).
+// RoomAgent principals MUST be bound to a concrete room, agent and at least one project (B1).
 public sealed record PrincipalBinding(
     Caller Caller,
     PrincipalRole Role,
     ImmutableArray<Guid> AllowedProjectIds,
     bool CanApproveActions = false,
-    Guid? BoundRoomId = null)
+    Guid? BoundRoomId = null,
+    Guid? BoundAgentId = null)
 {
     public bool IsValid =>
         Caller is not null &&
@@ -68,13 +69,18 @@ public sealed record PrincipalBinding(
         !AllowedProjectIds.IsDefault &&
         AllowedProjectIds.All(id => id != Guid.Empty) &&
         BoundRoomId != Guid.Empty &&
-        (Role != PrincipalRole.RoomAgent || (BoundRoomId.HasValue && AllowedProjectIds.Length > 0));
+        BoundAgentId != Guid.Empty &&
+        BoundAgentId != Message.SystemSenderId &&
+        (Role != PrincipalRole.RoomAgent || (BoundRoomId.HasValue && BoundAgentId.HasValue && AllowedProjectIds.Length > 0));
 
     public bool CoversProject(Guid? projectId) =>
         !projectId.HasValue || AllowedProjectIds.Contains(projectId.Value);
 
     public bool CoversRoom(Guid roomId) =>
         Role != PrincipalRole.RoomAgent || (BoundRoomId.HasValue && BoundRoomId.Value == roomId);
+
+    public bool CoversAgent(Guid agentId) =>
+        Role != PrincipalRole.RoomAgent || (BoundAgentId.HasValue && BoundAgentId.Value == agentId);
 }
 
 // Host-resolved enrollment pin for one registered agent. C27 populates this exclusively from

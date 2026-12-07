@@ -22,6 +22,7 @@ public sealed class FixturePolicyService
     public Caller RoomAgentCaller { get; }
     public Guid ProjectId { get; }
     public Guid BoundAgentRoomId { get; }
+    public Guid BoundAgentId { get; }
     public IGrantAuthority Grants { get; }
     public MutableClock Clock { get; }
     public CapabilityPolicyEngine Engine { get; }
@@ -32,6 +33,7 @@ public sealed class FixturePolicyService
         IGrantAuthority? grantAuthority = null,
         Guid? projectId = null,
         Guid? boundAgentRoomId = null,
+        Guid? boundAgentId = null,
         Caller? operatorCaller = null,
         Caller? coordinatorCaller = null,
         Caller? roomAgentCaller = null)
@@ -41,6 +43,7 @@ public sealed class FixturePolicyService
         RoomAgentCaller = roomAgentCaller ?? new Caller(Guid.NewGuid());
         ProjectId = projectId ?? Guid.NewGuid();
         BoundAgentRoomId = boundAgentRoomId ?? Guid.NewGuid();
+        BoundAgentId = boundAgentId ?? Guid.NewGuid();
         Grants = grantAuthority ?? new InMemoryGrantAuthority();
         Clock = new MutableClock(initialUtc ?? new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero));
 
@@ -51,7 +54,7 @@ public sealed class FixturePolicyService
             [
                 new PrincipalBinding(Operator, PrincipalRole.Operator, [ProjectId], CanApproveActions: true),
                 new PrincipalBinding(Coordinator, PrincipalRole.HostCoordinator, [ProjectId], CanApproveActions: false),
-                new PrincipalBinding(RoomAgentCaller, PrincipalRole.RoomAgent, [ProjectId], CanApproveActions: false, BoundRoomId: BoundAgentRoomId)
+                new PrincipalBinding(RoomAgentCaller, PrincipalRole.RoomAgent, [ProjectId], CanApproveActions: false, BoundRoomId: BoundAgentRoomId, BoundAgentId: BoundAgentId)
             ],
             [
                 new DestinationRule(ApprovedNonSensitiveProviderDestination, DestinationKind.ExternalProvider, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: true),

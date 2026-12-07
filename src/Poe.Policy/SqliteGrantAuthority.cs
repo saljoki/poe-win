@@ -79,6 +79,21 @@ public sealed class SqliteGrantAuthority : IGrantAuthority
             {
                 throw new ContractException(ErrorCode.UnsupportedVersion);
             }
+            else
+            {
+                long highWater = ScalarInt64(tx, "SELECT high_water_revision FROM policy_meta WHERE singleton = 1");
+                long maxStored = ScalarInt64(tx, """
+                    SELECT MAX(v) FROM (
+                        SELECT COALESCE(MAX(revision), 0) AS v FROM grants
+                        UNION ALL
+                        SELECT COALESCE(MAX(revision), 0) AS v FROM scope_revisions
+                        UNION ALL
+                        SELECT COALESCE(MAX(revoked_before), 0) AS v FROM agent_revocations
+                    )
+                    """);
+                if (highWater < maxStored)
+                    throw new ContractException(ErrorCode.InvalidState);
+            }
             tx.Commit();
         }
     }

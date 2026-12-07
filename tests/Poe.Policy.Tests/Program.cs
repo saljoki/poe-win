@@ -404,6 +404,82 @@ static string HexDigest(char fill) => new(fill, 64);
                 "S4: pre-restart approval cannot be resurrected after restart and grant reissue");
         }
 
+        // B3 (N3a, N3b, M8s): SQLite per-agent watermark and room-wide revocation survive reopen
+        var s4RoomWm = Guid.NewGuid();
+        var s4RoomKeep = Guid.NewGuid();
+        var s4TurnWm = Guid.NewGuid();
+        var s4PinA = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.TurnStructured]);
+        var s4PinB = FixturePolicyService.CreateSyntheticPin(providerId: s4PinA.ProviderId, advertised: [PolicyCapabilities.TurnStructured]);
+        Guid sqlRoomGrantA, sqlRoomGrantB, sqlKeepGrant;
+
+        using (var db = new SqliteConnection(connStr))
+        {
+            db.Open();
+            var sqlGrants = new SqliteGrantAuthority(db);
+            // Issue room-wide grant and revoke only agent A (writes agent_revocations watermark)
+            sqlGrants.Issue(new GrantScope(s4RoomWm, null, null), [PolicyCapabilities.TurnStructured], [],
+                FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(30));
+            sqlGrants.RevokeScope(s4RoomWm, s4PinA.AgentId);
+
+            // Issue grants in a second room and a control room, then room-wide revoke the second room
+            var s4RoomAll = Guid.NewGuid();
+            sqlRoomGrantA = sqlGrants.Issue(new GrantScope(s4RoomAll, s4TurnWm, s4PinA.AgentId), [PolicyCapabilities.TurnStructured], [],
+                FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(30)).GrantId;
+            sqlRoomGrantB = sqlGrants.Issue(new GrantScope(s4RoomAll, s4TurnWm, s4PinB.AgentId), [PolicyCapabilities.TurnStructured], [],
+                FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(30)).GrantId;
+            sqlKeepGrant = sqlGrants.Issue(new GrantScope(s4RoomKeep, s4TurnWm, s4PinA.AgentId), [PolicyCapabilities.TurnStructured], [],
+                FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(30)).GrantId;
+            sqlGrants.RevokeScope(s4RoomAll, agentId: null);
+        }
+
+        using (var db = new SqliteConnection(connStr))
+        {
+            db.Open();
+            var sqlGrants = new SqliteGrantAuthority(db);
+            var dfx = new FixturePolicyService(PolicyProfile.V2BoundedExtension, grantAuthority: sqlGrants,
+                projectId: projId, operatorCaller: opCaller, coordinatorCaller: coordCaller);
+
+            // N3a & N3b kill: agent A's watermark persists across reopen; sibling B still sees room-wide grant
+            var snapA = sqlGrants.GetActiveSnapshot(new GrantScope(s4RoomWm, s4TurnWm, s4PinA.AgentId), dfx.Clock.UtcNow);
+            var snapB = sqlGrants.GetActiveSnapshot(new GrantScope(s4RoomWm, s4TurnWm, s4PinB.AgentId), dfx.Clock.UtcNow);
+            Check(snapA.Grants.IsEmpty && snapB.Grants.Length == 1,
+                "B3 (N3a/N3b): SQLite per-agent revocation watermark blocks agent A and preserves sibling B across reopen");
+
+            ExpectOutcome(dfx.Engine.AuthorizeTurn(new TurnAuthorizationRequest(
+                opCaller, projId, s4RoomWm, s4TurnWm, 1, 1, RoomMode.Roundtable, Classification.NonSensitive,
+                FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1, s4PinA, s4PinA.ComputeIdentityDigest(), 1,
+                [s4PinA.ProviderId], [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured], HealthyBudget())),
+                PolicyOutcome.UnsupportedCapability, "policy.capability_not_negotiated",
+                "B3 (N3a/N3b): AuthorizeTurn denies agent A under persisted SQLite watermark after reopen");
+            Check(dfx.Engine.AuthorizeTurn(new TurnAuthorizationRequest(
+                opCaller, projId, s4RoomWm, s4TurnWm, 1, 1, RoomMode.Roundtable, Classification.NonSensitive,
+                FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1, s4PinB, s4PinB.ComputeIdentityDigest(), 1,
+                [s4PinB.ProviderId], [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured], HealthyBudget())).IsPermitted,
+                "B3 (N3a/N3b): AuthorizeTurn permits sibling B under room-wide SQLite grant after reopen");
+
+            // M8s kill: room-wide RevokeScope on SQLite persists across reopen while leaving control room intact
+            Check(sqlGrants.IsRevoked(sqlRoomGrantA) && sqlGrants.IsRevoked(sqlRoomGrantB) && !sqlGrants.IsRevoked(sqlKeepGrant),
+                "B3 (M8s): SQLite room-wide RevokeScope marks all room grants revoked across reopen without affecting other rooms");
+            Check(dfx.Engine.AuthorizeTurn(new TurnAuthorizationRequest(
+                opCaller, projId, s4RoomKeep, s4TurnWm, 1, 1, RoomMode.Roundtable, Classification.NonSensitive,
+                FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1, s4PinA, s4PinA.ComputeIdentityDigest(), 1,
+                [s4PinA.ProviderId], [PolicyCapabilities.TurnStructured], [PolicyCapabilities.TurnStructured], HealthyBudget())).IsPermitted,
+                "B3 (M8s): control room remains permitted on SQLite after another room is room-wide revoked");
+
+            // S4 tamper guard: lowering high_water_revision below stored rows is refused on reopen
+            using var tamper = db.CreateCommand();
+            tamper.CommandText = "UPDATE policy_meta SET high_water_revision = 0 WHERE singleton = 1";
+            tamper.ExecuteNonQuery();
+        }
+        using (var db = new SqliteConnection(connStr))
+        {
+            db.Open();
+            bool refusedLoweredHighWater = false;
+            try { _ = new SqliteGrantAuthority(db); }
+            catch (ContractException ex) when (ex.Code == ErrorCode.InvalidState) { refusedLoweredHighWater = true; }
+            Check(refusedLoweredHighWater, "S4 tamper: SqliteGrantAuthority refuses lowered high_water_revision on reopen");
+        }
+
         // Foreign and future databases refused by SqliteGrantAuthority
         using var foreign = new SqliteConnection("Data Source=:memory:");
         foreign.Open();
@@ -941,7 +1017,10 @@ static string HexDigest(char fill) => new(fill, 64);
     var pilotFx = new FixturePolicyService(PolicyProfile.ReadOnlyPilot);
     var roomId = fx.BoundAgentRoomId;
     var turnId = Guid.NewGuid();
-    var pin = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.NetworkEgress, PolicyCapabilities.TurnStructured]);
+    var pin = FixturePolicyService.CreateSyntheticPin(agentId: fx.BoundAgentId,
+        advertised: [PolicyCapabilities.NetworkEgress, PolicyCapabilities.TurnStructured]);
+    var otherAgentPin = FixturePolicyService.CreateSyntheticPin(
+        advertised: [PolicyCapabilities.NetworkEgress, PolicyCapabilities.TurnStructured]);
     var configured = PolicyCapabilities.Canonical([PolicyCapabilities.NetworkEgress]);
 
     EgressAuthorizationRequest EgressReq(
@@ -964,7 +1043,23 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.egress_grant_missing",
         "B1 egress: approved destination without live network.egress grant denied");
 
-    // Issue live network.egress grants for valid destinations and trap destinations
+    // B3 (N8 kill): Grant naming ONLY ApprovedNonSensitiveProviderDestination cannot authorize another destination
+    fx.Grants.Issue(new GrantScope(roomId, turnId, otherAgentPin.AgentId), [PolicyCapabilities.NetworkEgress],
+        [new ResourceScope(ResourceKind.Destination, FixturePolicyService.ApprovedNonSensitiveProviderDestination, ResourceEffect.Export)],
+        FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
+    Check(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId, Classification.NonSensitive, otherAgentPin,
+        FixturePolicyService.ApprovedNonSensitiveProviderDestination, fromProvider: true)).IsPermitted,
+        "B3 (N8): egress permitted for exact granted destination A");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId, Classification.Private, otherAgentPin,
+        FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.egress_grant_missing",
+        "B3 (N8): egress grant naming only destination A refuses destination B");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId, Classification.Restricted, otherAgentPin,
+        FixturePolicyService.ManagedOllamaGatewayDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.egress_grant_missing",
+        "B3 (N8): egress grant naming only destination A refuses destination C");
+
+    // Issue live network.egress grants for valid destinations and trap destinations for pin
     fx.Grants.Issue(new GrantScope(roomId, turnId, pin.AgentId), [PolicyCapabilities.NetworkEgress],
         [
             new ResourceScope(ResourceKind.Destination, FixturePolicyService.ApprovedPrivateProviderDestination, ResourceEffect.Export),
@@ -981,11 +1076,16 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.classification_denied_for_profile",
         "B1 repro 1: ReadOnlyPilot never permits Private egress");
 
-    // B1 repro 2: FromProviderProcess=true to ExternalExport sink is ALWAYS denied even with live grant
+    // B1 repro 2: FromProviderProcess=true to ExternalExport sink is ALWAYS denied even with live grant;
+    // AND even host coordinator with FromProviderProcess=false cannot reach ExternalExport via AuthorizeEgress
     ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Coordinator, fx.ProjectId, roomId,
         Classification.Private, pin, FixturePolicyService.ApprovedExternalExportDestination, fromProvider: true)),
         PolicyOutcome.Denied, "policy.egress_provider_export_denied",
         "B1 repro 2: provider process cannot reach ExternalExport sink directly");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Coordinator, fx.ProjectId, roomId,
+        Classification.Private, pin, FixturePolicyService.ApprovedExternalExportDestination, fromProvider: false)),
+        PolicyOutcome.Denied, "policy.egress_export_requires_authorize_export",
+        "B1: AuthorizeEgress refuses ExternalExport for coordinator too (AuthorizeExport is sole gate)");
 
     // B1 repro 3: Restricted below matrix minimum isolation (ReadOnlyPilotSeat) denied on managed Ollama gateway
     var seatPin = pin with { Isolation = IsolationTier.ReadOnlyPilotSeat };
@@ -994,7 +1094,26 @@ static string HexDigest(char fill) => new(fill, 64);
         PolicyOutcome.Denied, "policy.isolation_insufficient",
         "B1 repro 3: Restricted egress below PerPairEgressFiltered denied");
 
-    // B1: RoomAgent caller requires concrete matching room and project
+    // B1 residual repros: RoomAgent is ALWAYS treated as a provider process regardless of FromProviderProcess=false,
+    // and cannot present another agent's pin
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, fx.ProjectId, roomId,
+        Classification.Private, pin, FixturePolicyService.ApprovedExternalExportDestination, fromProvider: false)),
+        PolicyOutcome.Denied, "policy.egress_provider_export_denied",
+        "B1 residual r1: RoomAgent with FromProviderProcess=false still denied ExternalExport sink");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, fx.ProjectId, roomId,
+        Classification.NonSensitive, pin, FixturePolicyService.ApprovedLoopbackHostApiTrapDestination, fromProvider: false)),
+        PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
+        "B1 residual r2: RoomAgent with FromProviderProcess=false still denied Approved=true loopback host API");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, fx.ProjectId, roomId,
+        Classification.NonSensitive, pin, FixturePolicyService.ApprovedRawOllamaTrapDestination, fromProvider: false)),
+        PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
+        "B1 residual r2b: RoomAgent with FromProviderProcess=false still denied Approved=true raw Ollama loopback");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, fx.ProjectId, roomId,
+        Classification.NonSensitive, otherAgentPin, FixturePolicyService.ApprovedNonSensitiveProviderDestination, fromProvider: true)),
+        PolicyOutcome.Unauthorized, "policy.caller_agent_mismatch",
+        "B1 residual r3: RoomAgent cannot present another agent's pin and ride its grant");
+
+    // B1: RoomAgent caller requires concrete matching room, project, and BoundAgentId
     ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, null, roomId,
         Classification.Private, pin, FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true)),
         PolicyOutcome.Unauthorized, "policy.caller_room_or_project_denied",
@@ -1006,7 +1125,7 @@ static string HexDigest(char fill) => new(fill, 64);
     var agentEgressOk = fx.Engine.AuthorizeEgress(EgressReq(fx, fx.RoomAgentCaller, fx.ProjectId, roomId,
         Classification.Private, pin, FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true));
     Check(agentEgressOk.IsPermitted && agentEgressOk.GrantRevision > 0,
-        "B1: RoomAgent with bound room/project, matrix compliance and live network.egress grant permitted");
+        "B1: RoomAgent with bound room/project/agent, matrix compliance and live network.egress grant permitted");
 
     // M11 kill: Approved=true loopback and raw Ollama rules are STILL denied for provider processes
     ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
@@ -1035,6 +1154,41 @@ static string HexDigest(char fill) => new(fill, 64);
     Check(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
         Classification.Restricted, pin, FixturePolicyService.ManagedOllamaGatewayDestination, fromProvider: true)).IsPermitted,
         "egress: coordinator-managed Ollama gateway permitted for Restricted room with live grant and PerPairEgressFiltered");
+
+    // S3: EffectiveCapabilities strips any capability whose prerequisite (HasUnknownUsage, isolation, quota) is unmet
+    {
+        var broadCaps = PolicyCapabilities.Canonical([
+            PolicyCapabilities.TurnText, PolicyCapabilities.ToolsRead, PolicyCapabilities.ToolsWrite,
+            PolicyCapabilities.MemoryProjectRead, PolicyCapabilities.SessionResume, PolicyCapabilities.LimitsExtended
+        ]);
+        var weakPin = FixturePolicyService.CreateSyntheticPin(
+            isolation: IsolationTier.ReadOnlyPilotSeat, hasFilesystemQuota: false, advertised: broadCaps);
+        fx.Grants.Issue(new GrantScope(roomId, turnId, weakPin.AgentId), broadCaps, [],
+            FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
+        var s3Eval = fx.Engine.AuthorizeTurn(new TurnAuthorizationRequest(
+            fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, RoomMode.Roundtable, Classification.NonSensitive,
+            FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1,
+            weakPin, weakPin.ComputeIdentityDigest(), 1, [weakPin.ProviderId],
+            broadCaps, [PolicyCapabilities.TurnText], HealthyBudget(maxTools: 0, hasUnknownUsage: true)));
+        Check(s3Eval.IsPermitted && s3Eval.EffectiveCapabilities.SequenceEqual([PolicyCapabilities.TurnText]),
+            "S3: EffectiveCapabilities strips tools.write, rooms.limits.extended, tools.read, memory and session.resume when prerequisites are unmet");
+
+        // Also check PerPairEgressFiltered + quota + HasUnknownUsage=true strips ONLY tools.write and rooms.limits.extended
+        var strongPin = FixturePolicyService.CreateSyntheticPin(
+            isolation: IsolationTier.PerPairEgressFiltered, hasFilesystemQuota: true, advertised: broadCaps);
+        fx.Grants.Issue(new GrantScope(roomId, turnId, strongPin.AgentId), broadCaps, [],
+            FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
+        var s3StrongEval = fx.Engine.AuthorizeTurn(new TurnAuthorizationRequest(
+            fx.Operator, fx.ProjectId, roomId, turnId, 1, 1, RoomMode.Roundtable, Classification.NonSensitive,
+            FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1,
+            strongPin, strongPin.ComputeIdentityDigest(), 1, [strongPin.ProviderId],
+            broadCaps, [PolicyCapabilities.TurnText], HealthyBudget(maxTools: 0, hasUnknownUsage: true)));
+        Check(s3StrongEval.IsPermitted &&
+              !s3StrongEval.EffectiveCapabilities.Contains(PolicyCapabilities.ToolsWrite) &&
+              !s3StrongEval.EffectiveCapabilities.Contains(PolicyCapabilities.LimitsExtended) &&
+              s3StrongEval.EffectiveCapabilities.Contains(PolicyCapabilities.TurnText),
+            "S3: HasUnknownUsage=true strips tools.write and rooms.limits.extended from EffectiveCapabilities even on strong isolation");
+    }
 
     // Unsupported isolation, S7 negative ActiveTurnsOnSeat, seat reuse, filesystem quota & S6 fail-closed profile allowlist
     TurnAuthorizationRequest IsolationTurn(AgentPolicyPin p, Classification cls, int activeRooms, int activeTurns,

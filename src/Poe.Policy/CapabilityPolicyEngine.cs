@@ -158,7 +158,10 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.capability_exceeds_profile_ceiling", disallowedByMatrix);
 
         var scope = new GrantScope(request.RoomId, request.TurnId, request.AgentPin.AgentId);
-        return NegotiateThreeLayers(configured, advertised, cell.CeilingCapabilities, scope, required);
+        // S3: Strip from EffectiveCapabilities any capability whose own prerequisite
+        // (isolation tier, filesystem quota, blind-side allowlist, tool budget, or unknown usage) is unmet.
+        var eligibleCeiling = FilterEligibleCapabilities(cell, request.Classification, request.AgentPin, request.Budget);
+        return NegotiateThreeLayers(configured, advertised, eligibleCeiling, scope, required);
     }
 
     public PolicyEvaluation AuthorizeTool(ToolAuthorizationRequest request)
@@ -553,7 +556,8 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             destinationRule.Kind != DestinationKind.ExternalExport)
             return Deny("policy.export_destination_invalid");
 
-        var destCheck = CheckDestinationRule(destinationRule, request.StoredOrigin.Classification, request.AgentPin.Isolation, fromProviderProcess: false);
+        var destCheck = CheckDestinationRule(destinationRule, request.StoredOrigin.Classification, request.AgentPin.Isolation,
+            fromProviderProcess: false, allowExportSink: true);
         if (!destCheck.IsPermitted) return destCheck;
 
         if (!TryCanonical(request.ConfiguredFeatures, out var configured))
@@ -596,8 +600,10 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
     }
 
     // B1: Egress bound to (ProjectId, RoomId, TurnId, AgentPin), enforces CapabilityMatrix,
-    // denies FromProviderProcess to ExternalExport and local loopback/raw-Ollama unconditionally,
-    // and requires a live network.egress grant naming DestinationId.
+    // derives provider-process status from PrincipalRole.RoomAgent (a RoomAgent is always a provider
+    // process regardless of request.FromProviderProcess and must match its BoundAgentId), denies
+    // ExternalExport through AuthorizeEgress for all callers, denies local loopback/raw-Ollama
+    // for provider processes unconditionally, and requires a live network.egress grant naming DestinationId.
     public PolicyEvaluation AuthorizeEgress(EgressAuthorizationRequest request)
     {
         if (request is null || request.RoomId == Guid.Empty || request.ProjectId == Guid.Empty ||
@@ -605,9 +611,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             !Enum.IsDefined(request.Classification))
             return Deny("policy.invalid_egress_request");
 
-        var auth = CheckPrincipal(request.Caller, request.ProjectId, request.RoomId,
+        var auth = CheckPrincipal(request.Caller, request.ProjectId, request.RoomId, out var binding,
             PrincipalRole.Operator, PrincipalRole.HostCoordinator, PrincipalRole.RoomAgent);
-        if (!auth.IsPermitted) return auth;
+        if (!auth.IsPermitted || binding is null) return auth;
 
         if (!string.Equals(request.PolicyVersion, options.ActivePolicyVersion, StringComparison.Ordinal))
             return PolicyEvaluation.Deny(PolicyOutcome.StaleRevision, "policy.version_mismatch");
@@ -617,6 +623,10 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
 
         var pinCheck = CheckAgentPin(request.AgentPin, request.ExpectedAgentIdentityDigest, request.ExpectedEnrollmentRevision, request.RuntimeAdvertisement, out var advertised);
         if (!pinCheck.IsPermitted) return pinCheck;
+
+        // B1 residual: RoomAgent principals are bound to a single AgentId and cannot present another agent's pin.
+        if (!binding.CoversAgent(request.AgentPin.AgentId))
+            return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_agent_mismatch");
 
         var cell = CapabilityMatrix.Resolve(options.Profile, request.Classification);
         if (cell is null)
@@ -638,7 +648,10 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (!destinations.TryGetValue(request.DestinationId, out var rule))
             return Deny("policy.egress_destination_unknown");
 
-        var destCheck = CheckDestinationRule(rule, request.Classification, request.AgentPin.Isolation, request.FromProviderProcess);
+        // B1 residual: derive FromProviderProcess from the principal — a RoomAgent is ALWAYS a provider process.
+        bool effectiveFromProviderProcess = request.FromProviderProcess || binding.Role == PrincipalRole.RoomAgent;
+        var destCheck = CheckDestinationRule(rule, request.Classification, request.AgentPin.Isolation,
+            effectiveFromProviderProcess, allowExportSink: false);
         if (!destCheck.IsPermitted) return destCheck;
 
         if (!TryCanonical(request.ConfiguredFeatures, out var configured))
@@ -661,7 +674,8 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         DestinationRule rule,
         Classification classification,
         IsolationTier isolation,
-        bool fromProviderProcess)
+        bool fromProviderProcess,
+        bool allowExportSink)
     {
         // Unconditionally block provider processes from local loopback APIs and raw Ollama,
         // regardless of rule.Approved (kills M11 independently of rule approval flag).
@@ -669,10 +683,13 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
             rule.Kind is DestinationKind.LocalLoopbackHostApi or DestinationKind.LocalRawOllama)
             return Deny("policy.egress_local_boundary_denied");
 
-        // B1: Provider processes may never reach an ExternalExport sink directly; exports must
-        // flow through host-mediated AuthorizeExport with artifacts.export + exact-digest approval.
-        if (fromProviderProcess && rule.Kind == DestinationKind.ExternalExport)
-            return Deny("policy.egress_provider_export_denied");
+        // B1: Provider processes may never reach an ExternalExport sink directly, and AuthorizeEgress
+        // never opens an ExternalExport sink for any caller — AuthorizeExport is the sole gate.
+        if (rule.Kind == DestinationKind.ExternalExport)
+        {
+            if (fromProviderProcess) return Deny("policy.egress_provider_export_denied");
+            if (!allowExportSink) return Deny("policy.egress_export_requires_authorize_export");
+        }
 
         if (!rule.Approved)
             return Deny("policy.egress_destination_unapproved");
@@ -694,28 +711,60 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         return PolicyEvaluation.Allow("policy.destination_ok", [], []);
     }
 
-    PolicyEvaluation CheckPrincipal(Caller? caller, Guid? projectId, Guid roomId, params PrincipalRole[] allowedRoles)
+    static ImmutableArray<string> FilterEligibleCapabilities(
+        CapabilityMatrixCell cell,
+        Classification classification,
+        AgentPolicyPin pin,
+        BudgetSnapshot budget)
     {
+        var blindSide = CapabilityMatrix.ClassifyExecutionProfile(pin.ExecutionProfile);
+        return PolicyCapabilities.Canonical(cell.CeilingCapabilities.Where(cap =>
+        {
+            if (CapabilityMatrix.RequiresPerPairIsolation(cap) && pin.Isolation < IsolationTier.PerPairIsolated)
+                return false;
+            if (cell.RequiresFilesystemQuotaForWrite && CapabilityMatrix.RequiresFilesystemQuota(cap) && !pin.HasFilesystemQuota)
+                return false;
+            if (budget.HasUnknownUsage && (cap is PolicyCapabilities.ToolsWrite or PolicyCapabilities.LimitsExtended))
+                return false;
+            if (budget.MaxToolCalls == 0 && (cap is PolicyCapabilities.ToolsRead or PolicyCapabilities.ToolsWrite))
+                return false;
+            if (blindSide == ClientBlindSideClassification.KnownBlindSideRequiresRiskAcceptance &&
+                cap == PolicyCapabilities.ToolsWrite)
+                return false;
+            if (blindSide == ClientBlindSideClassification.UnattestedUnknown &&
+                (cap is PolicyCapabilities.ToolsRead or PolicyCapabilities.ToolsWrite))
+                return false;
+            return true;
+        }));
+    }
+
+    PolicyEvaluation CheckPrincipal(Caller? caller, Guid? projectId, Guid roomId, params PrincipalRole[] allowedRoles) =>
+        CheckPrincipal(caller, projectId, roomId, out _, allowedRoles);
+
+    PolicyEvaluation CheckPrincipal(Caller? caller, Guid? projectId, Guid roomId, out PrincipalBinding? binding, params PrincipalRole[] allowedRoles)
+    {
+        binding = null;
         if (caller is null || caller.ActorId == Guid.Empty || caller.ActorId == Message.SystemSenderId)
             return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_unauthenticated");
 
-        if (!principals.TryGetValue(caller.ActorId, out var binding))
+        if (!principals.TryGetValue(caller.ActorId, out var found))
             return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_unknown");
 
-        if (!allowedRoles.Contains(binding.Role))
+        if (!allowedRoles.Contains(found.Role))
             return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_role_denied");
 
         // B1: RoomAgent callers must supply a project and match their bound room & project.
-        if (binding.Role == PrincipalRole.RoomAgent)
+        if (found.Role == PrincipalRole.RoomAgent)
         {
-            if (!projectId.HasValue || !binding.CoversRoom(roomId) || !binding.CoversProject(projectId))
+            if (!projectId.HasValue || !found.CoversRoom(roomId) || !found.CoversProject(projectId))
                 return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_room_or_project_denied");
         }
-        else if (!binding.CoversProject(projectId))
+        else if (!found.CoversProject(projectId))
         {
             return PolicyEvaluation.Deny(PolicyOutcome.Unauthorized, "policy.caller_project_denied");
         }
 
+        binding = found;
         return PolicyEvaluation.Allow("policy.caller_authenticated", [], []);
     }
 
