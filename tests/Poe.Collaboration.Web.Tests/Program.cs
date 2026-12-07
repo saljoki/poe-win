@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
@@ -37,13 +38,14 @@ builder.Logging.ClearProviders();
 await using var app=builder.Build();
 var pipeline=new ApplicationBuilder(app.Services);
 pipeline.UseRouting();
-pipeline.UseEndpoints(routes=>routes.MapRooms(origin,service,
+ICollection<EndpointDataSource>? sources=null;
+pipeline.UseEndpoints(routes=>{ sources=routes.DataSources; routes.MapRooms(origin,service,
     h=>ValueTask.FromResult<Caller?>(h.Request.Headers["Test-Operator"].ToString() switch
     {
         "synthetic-operator"=>actor,
         "reserved-system"=>new Caller(Message.SystemSenderId),
         _=>null
-    })));
+    })); });
 var dispatch=pipeline.Build();
 const string api=RoomApi.Prefix;
 var roomPath=api+"/rooms/"+service.Room.RoomId;
@@ -118,6 +120,15 @@ service.Failure=new ContractException(ErrorCode.HostBusy);
 Check(Wire.Decode<ApiError>(await Send(roomPath,409)).Code==ErrorCode.HostBusy,"domain conflict changed");
 service.Failure=new InvalidOperationException("private failure detail");
 Check(Wire.Decode<ApiError>(await Send(roomPath,503)).Detail=="Unavailable","private error leaked");
+// Pilot retention defaults (#75): the Rooms HTTP surface reads and appends, and offers no way to delete history or to
+// export it. Deletion and external export stay disabled until the owner decides otherwise.
+var routes=sources!.SelectMany(d=>d.Endpoints).OfType<RouteEndpoint>()
+    .Select(e=>(Pattern:e.RoutePattern.RawText??"",Methods:e.Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods??[]))
+    .Where(r=>r.Pattern.StartsWith(api,StringComparison.Ordinal)).ToArray();
+Check(routes.Length>0 && routes.All(r=>r.Methods.Count>0 && r.Methods.All(m=>m is "GET" or "POST")),"Rooms API routes use only GET and POST");
+Check(routes.All(r=>!r.Pattern.Contains("export",StringComparison.OrdinalIgnoreCase) && !r.Pattern.Contains("delete",StringComparison.OrdinalIgnoreCase) &&
+    !r.Pattern.Contains("purge",StringComparison.OrdinalIgnoreCase) && !r.Pattern.Contains("backup",StringComparison.OrdinalIgnoreCase)),
+    "Rooms API offers no export, delete, purge or backup route: "+string.Join(", ",routes.Select(r=>r.Pattern)));
 Console.WriteLine($"PASS {checks} Rooms HTTP and frozen-wire assertions");
 
 // A chunked sender may never terminate. The component must refuse as soon as the frame limit is crossed.

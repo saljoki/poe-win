@@ -27,7 +27,7 @@ A host stopping with a turn in flight records the turn as Cancelled and pauses t
 
 ## Rollback
 
-Stop the Rooms process, disable the flag, and keep the private data directory and its ACLs. A missing configuration does not create any state. The existing installer and scheduled tasks keep their original entry points. Re-enable only with a version supporting the saved SQLite schema. Back up the entire private data directory with the host stopped before changing versions. The v1 wire version is unchanged. Rolling back past Amendment 2 requires a database containing no `hostStopped` or `turnUnknown` state event; older binaries reject these reasons. Retain a protected pre-amendment backup if such a rollback may be needed. A binary rollback alone cannot undo a schema migration.
+Stop the Rooms process, disable the flag, and keep the private data directory and its ACLs. A missing configuration does not create any state. The existing installer and scheduled tasks keep their original entry points. Re-enable only with a version supporting the saved SQLite schema. Back up the entire private data directory with the host stopped before changing versions. The pilot keeps Rooms history until you delete it, never deletes or exports it automatically, and leaves backups to you; see "Pilot retention and export defaults" in `storage.md`. The v1 wire version is unchanged. Rolling back past Amendment 2 requires a database containing no `hostStopped` or `turnUnknown` state event; older binaries reject these reasons. Retain a protected pre-amendment backup if such a rollback may be needed. A binary rollback alone cannot undo a schema migration.
 
 ## Verification and release gates
 
