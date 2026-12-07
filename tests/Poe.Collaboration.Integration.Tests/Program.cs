@@ -314,12 +314,12 @@ internal static class Integration
         try { RoomsPilot.FindServerCertificate(new X509Certificate2Collection(server), missingPin); throw new Exception("Absent certificate accepted"); }
         catch (InvalidDataException ex) { Check(ex.Message.Contains(missingPin, StringComparison.Ordinal), "absent pinned server certificate identifies the requested SHA-256"); }
         await CheckStoreRecovery(server,peer);
+        MemoryWitnessChecks.Run();
         await CheckHostShutdown(server,peer,false);
         await CheckHostShutdown(server,peer,true);
         await SettlementChecks.Run();
         await DeadlineChecks.Run();
         await SeatHostChecks.Run(server,peer);
-        MemoryWitnessChecks.Run();
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();
