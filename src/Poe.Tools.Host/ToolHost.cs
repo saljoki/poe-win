@@ -8,7 +8,11 @@ namespace Poe.Tools.Host;
 
 // The credential a provider receives for exactly one turn: an unguessable token for the turn's MCP endpoint. The host
 // keeps only its SHA-256, so neither a log nor the session table holds a usable token.
-public sealed record TurnToken(string Value);
+public sealed record TurnToken(string Value)
+{
+    // Never printed: a log line or exception message must not carry a usable token.
+    public override string ToString() => "TurnToken { Value = <redacted> }";
+}
 
 /// <summary>
 /// C16 shared tool broker. The authenticated host opens a session per turn with an immutable TurnBinding; the provider's
@@ -19,7 +23,15 @@ public sealed record TurnToken(string Value);
 /// </summary>
 public sealed class ToolHost
 {
-    sealed record Session(TurnBinding Binding, ReadGateway Gateway, McpPeer Peer);
+    // Closing is revocation for the whole life of the gateway: its grant callback reads this flag, so an outstanding read,
+    // an earlier McpPeer reference or a callback still finishing after a reopen all withhold their result.
+    sealed class Session(TurnBinding binding)
+    {
+        public TurnBinding Binding { get; } = binding;
+        public volatile bool Closed;
+        public ReadGateway Gateway = null!;
+        public McpPeer Peer = null!;
+    }
 
     readonly SqliteReceiptStore store;
     readonly Func<TurnBinding, ReadGrant?> grants;
@@ -45,12 +57,18 @@ public sealed class ToolHost
     /// <summary>Opens the single session for this turn. Called by the host only, with a binding it has authenticated.</summary>
     public TurnToken OpenTurn(TurnBinding binding)
     {
-        var gateway = new ReadGateway(binding, () => grants(binding), Durable,
-            audit => store.Audit(audit.ActorId, audit.RoomId, binding.TurnId, audit.ToolId, audit.Code, clock.GetUtcNow()), clock);
+        if (binding is null) throw new ContractException(ErrorCode.InvalidInput);
+        var session = new Session(binding);
+        session.Gateway = new ReadGateway(binding, () => session.Closed ? null : grants(binding), Durable,
+            audit => store.Audit(audit.ActorId, audit.RoomId, binding.TurnId, audit.ToolId, audit.Code, clock.GetUtcNow()), clock,
+            () => store.Deliver(binding.TurnId, ReadGateway.MaxDeliveriesPerTurn));
+        session.Peer = new McpPeer(session.Gateway);
+        // A turn resumes only under the identical authoritative binding that first opened it.
+        if (!store.BindTurn(binding)) { Audit(binding, "session", "session.binding-mismatch"); throw new ContractException(ErrorCode.Conflict); }
         string token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         string hash = Hash(token);
         if (!turns.TryAdd(binding.TurnId, hash)) throw new ContractException(ErrorCode.Conflict);
-        sessions[hash] = new(binding, gateway, new McpPeer(gateway));
+        sessions[hash] = session;
         Audit(binding, "session", "session.opened");
         return new(token);
     }
@@ -59,7 +77,10 @@ public sealed class ToolHost
     public void CloseTurn(TurnBinding binding)
     {
         if (turns.TryRemove(binding.TurnId, out var hash) && sessions.TryRemove(hash, out var session))
+        {
+            session.Closed = true;
             Audit(session.Binding, "session", "session.closed");
+        }
     }
 
     Session? Authenticate(string? token)
@@ -90,7 +111,9 @@ public sealed class ToolHost
     async Task<string?> Durable(TurnBinding binding, ToolRequest request, CancellationToken cancellation)
     {
         string digest = request.ComputeDigest();
-        if (store.Claim(binding, request, digest, clock.GetUtcNow()) is { } prior)
+        var (prior, budgetSpent) = store.Claim(binding, request, digest, clock.GetUtcNow());
+        if (budgetSpent) throw new ReadBudgetException();
+        if (prior is not null)
         {
             if (!string.Equals(prior.Digest, digest, StringComparison.Ordinal)) throw new ReadReceiptConflictException();
             if (prior.State == ReceiptState.Claimed) throw new ReadOutcomeUnknownException();

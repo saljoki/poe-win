@@ -9,7 +9,7 @@ public enum ReceiptState { Claimed = 1, Completed = 2 }
 // How a completed read ended, so a replay reproduces it exactly without running the reader again.
 public enum ReadEnding { Content = 1, Unavailable = 2, Failed = 3, TimedOut = 4 }
 
-public sealed record StoredReceipt(Guid TurnId, Guid Key, string Digest, ReceiptState State, ReadEnding? Ending, string? Content);
+public sealed record StoredReceipt(Guid TurnId, Guid Key, string Digest, string Fingerprint, ReceiptState State, ReadEnding? Ending, string? Content);
 public sealed record AuditRecord(long Sequence, DateTimeOffset AtUtc, Guid? ActorId, Guid? RoomId, Guid? TurnId, string Tool, string Code);
 
 // Durable read receipts and an append-only audit log. A read is claimed here before it runs and completed after, each
@@ -33,12 +33,16 @@ public sealed class SqliteReceiptStore : IDisposable
         connection.Open();
         try
         {
+            // Ownership first, before any write or journal change: an empty file, or one holding exactly this store.
+            Owned(connection);
             Execute(connection, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
             using (var tx = connection.BeginTransaction())
             {
                 Execute(connection, """
                     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-                    CREATE TABLE IF NOT EXISTS receipts(turn_id TEXT NOT NULL, idem_key TEXT NOT NULL, digest TEXT NOT NULL,
+                    CREATE TABLE IF NOT EXISTS turns(turn_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                        deliveries INTEGER NOT NULL DEFAULT 0 CHECK(deliveries >= 0)) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS receipts(turn_id TEXT NOT NULL, idem_key TEXT NOT NULL, digest TEXT NOT NULL, fingerprint TEXT NOT NULL,
                         room_id TEXT NOT NULL, agent_id TEXT NOT NULL, tool TEXT NOT NULL, state INTEGER NOT NULL CHECK(state IN (1,2)),
                         ending INTEGER CHECK(ending IS NULL OR ending IN (1,2,3,4)), content TEXT,
                         claimed_utc TEXT NOT NULL, completed_utc TEXT, PRIMARY KEY(turn_id, idem_key)) WITHOUT ROWID;
@@ -59,6 +63,57 @@ public sealed class SqliteReceiptStore : IDisposable
         catch { connection.Dispose(); throw; }
     }
 
+    static readonly string[] Tables = ["audit", "meta", "receipts", "sqlite_sequence", "turns"];
+
+    static void Owned(SqliteConnection connection)
+    {
+        using var list = Command(connection, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
+        using var reader = list.ExecuteReader();
+        var names = new List<string>();
+        while (reader.Read()) names.Add(reader.GetString(0));
+        if (names.Count == 0) return;
+        if (!names.All(Tables.Contains) || !names.Contains("meta")) throw new InvalidDataException("Not a tool receipt store.");
+        using var schema = Command(connection, "SELECT value FROM meta WHERE key='schema'");
+        if (schema.ExecuteScalar() as string != Schema) throw new InvalidDataException("Unsupported tool receipt store schema.");
+    }
+
+    // The canonical fingerprint of a turn's authoritative binding: every field, so a receipt can only be replayed to the
+    // exact binding that created it.
+    public static string Fingerprint(TurnBinding b) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new[] { b.Caller.ActorId.ToString("D"), b.RoomId.ToString("D"), b.ProjectId.ToString("D"),
+            b.AgentId.ToString("D"), b.ProviderId.ToString("D"), b.TurnId.ToString("D"), b.PolicyVersion })));
+
+    // Records the turn's binding on first open; afterwards only the identical binding may resume the turn.
+    internal bool BindTurn(TurnBinding binding)
+    {
+        string fingerprint = Fingerprint(binding);
+        lock (gate)
+        {
+            using var tx = connection.BeginTransaction();
+            using var find = Command(connection, "SELECT fingerprint FROM turns WHERE turn_id = $turn", tx);
+            find.Parameters.AddWithValue("$turn", binding.TurnId.ToString("D"));
+            if (find.ExecuteScalar() is string stored) { tx.Commit(); return stored == fingerprint; }
+            using var insert = Command(connection, "INSERT INTO turns(turn_id, fingerprint) VALUES ($turn, $fp)", tx);
+            insert.Parameters.AddWithValue("$turn", binding.TurnId.ToString("D"));
+            insert.Parameters.AddWithValue("$fp", fingerprint);
+            insert.ExecuteNonQuery();
+            tx.Commit();
+            return true;
+        }
+    }
+
+    // One delivery attempt for the turn, counted durably; false once the turn's limit is reached.
+    internal bool Deliver(Guid turnId, int limit)
+    {
+        lock (gate)
+        {
+            using var update = Command(connection, "UPDATE turns SET deliveries = deliveries + 1 WHERE turn_id = $turn AND deliveries < $limit");
+            update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
+            update.Parameters.AddWithValue("$limit", limit);
+            return update.ExecuteNonQuery() == 1;
+        }
+    }
+
     static SqliteCommand Command(SqliteConnection connection, string sql, SqliteTransaction? tx = null)
     {
         var command = connection.CreateCommand();
@@ -72,27 +127,38 @@ public sealed class SqliteReceiptStore : IDisposable
         command.ExecuteNonQuery();
     }
 
-    // Records the claim if there is none and returns null; otherwise returns the existing receipt untouched.
-    internal StoredReceipt? Claim(TurnBinding binding, ToolRequest request, string digest, DateTimeOffset now)
+    // Records the claim if there is none and returns (null, false); returns the existing receipt untouched; or reports
+    // (null, true) when the turn already holds its limit of distinct reads (counted durably, so across restarts).
+    internal (StoredReceipt? Existing, bool BudgetSpent) Claim(TurnBinding binding, ToolRequest request, string digest, DateTimeOffset now,
+        int limit = ReadGateway.MaxCallsPerTurn)
     {
+        string fingerprint = Fingerprint(binding);
         lock (gate)
         {
             using var tx = connection.BeginTransaction();
-            if (Find(binding.TurnId, request.IdempotencyKey, tx) is { } existing) { tx.Commit(); return existing; }
+            if (Find(binding.TurnId, request.IdempotencyKey, tx) is { } existing)
+            {
+                tx.Commit();
+                return (existing with { Digest = existing.Fingerprint == fingerprint ? existing.Digest : "" }, false);
+            }
+            using var count = Command(connection, "SELECT count(*) FROM receipts WHERE turn_id = $turn", tx);
+            count.Parameters.AddWithValue("$turn", binding.TurnId.ToString("D"));
+            if (Convert.ToInt64(count.ExecuteScalar()) >= limit) { tx.Commit(); return (null, true); }
             using var insert = Command(connection, """
-                INSERT INTO receipts(turn_id, idem_key, digest, room_id, agent_id, tool, state, claimed_utc)
-                VALUES ($turn, $key, $digest, $room, $agent, $tool, 1, $now)
+                INSERT INTO receipts(turn_id, idem_key, digest, fingerprint, room_id, agent_id, tool, state, claimed_utc)
+                VALUES ($turn, $key, $digest, $fp, $room, $agent, $tool, 1, $now)
                 """, tx);
             insert.Parameters.AddWithValue("$turn", binding.TurnId.ToString("D"));
             insert.Parameters.AddWithValue("$key", request.IdempotencyKey.ToString("D"));
             insert.Parameters.AddWithValue("$digest", digest);
+            insert.Parameters.AddWithValue("$fp", fingerprint);
             insert.Parameters.AddWithValue("$room", binding.RoomId.ToString("D"));
             insert.Parameters.AddWithValue("$agent", binding.AgentId.ToString("D"));
             insert.Parameters.AddWithValue("$tool", request.ToolId);
             insert.Parameters.AddWithValue("$now", now.UtcDateTime.ToString("O"));
             insert.ExecuteNonQuery();
             tx.Commit();
-            return null;
+            return (null, false);
         }
     }
 
@@ -122,13 +188,13 @@ public sealed class SqliteReceiptStore : IDisposable
 
     StoredReceipt? Find(Guid turnId, Guid key, SqliteTransaction? tx)
     {
-        using var query = Command(connection, "SELECT digest, state, ending, content FROM receipts WHERE turn_id = $turn AND idem_key = $key", tx);
+        using var query = Command(connection, "SELECT digest, fingerprint, state, ending, content FROM receipts WHERE turn_id = $turn AND idem_key = $key", tx);
         query.Parameters.AddWithValue("$turn", turnId.ToString("D"));
         query.Parameters.AddWithValue("$key", key.ToString("D"));
         using var reader = query.ExecuteReader();
         if (!reader.Read()) return null;
-        return new(turnId, key, reader.GetString(0), (ReceiptState)reader.GetInt32(1),
-            reader.IsDBNull(2) ? null : (ReadEnding)reader.GetInt32(2), reader.IsDBNull(3) ? null : reader.GetString(3));
+        return new(turnId, key, reader.GetString(0), reader.GetString(1), (ReceiptState)reader.GetInt32(2),
+            reader.IsDBNull(3) ? null : (ReadEnding)reader.GetInt32(3), reader.IsDBNull(4) ? null : reader.GetString(4));
     }
 
     internal void Audit(Guid? actor, Guid? room, Guid? turn, string tool, string code, DateTimeOffset now)

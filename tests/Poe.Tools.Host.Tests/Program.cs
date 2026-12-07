@@ -128,11 +128,13 @@ try
     grants[crashedTurn.TurnId] = Grant(crashedTurn);
     var probe = new ReadGateway(crashedTurn, () => null, (_, _, _) => Task.FromResult<string?>(null), _ => { });
     var orphan = probe.Bind("fixture_read", "path", "docs/plan.md");
+    store.BindTurn(crashedTurn);
     store.Claim(crashedTurn, orphan, orphan.ComputeDigest(), DateTimeOffset.UtcNow);
     // A receipt under this key holding a different canonical request (store tampering or a key collision).
     var conflictedTurn = Turn("0d01");
     grants[conflictedTurn.TurnId] = Grant(conflictedTurn);
     var conflictedRequest = new ReadGateway(conflictedTurn, () => null, (_, _, _) => Task.FromResult<string?>(null), _ => { }).Bind("fixture_read", "path", "docs/plan.md");
+    store.BindTurn(conflictedTurn);
     store.Claim(conflictedTurn, conflictedRequest, new string('0', 64), DateTimeOffset.UtcNow);
     store.Dispose();
 
@@ -166,6 +168,106 @@ try
           audit.Any(a => a.Code == "read.unknown") && audit.Any(a => a.Code == "session.closed") && audit.Select(a => a.Sequence).SequenceEqual(audit.Select(a => a.Sequence).Order()),
         "the audit survives the restart, in order, with sessions, denials, claims and outcomes");
     Check(!audit.Any(a => a.Tool.Contains("secrets") || a.Code.Contains("plan")), "the audit records tool names and codes only, never arguments or output");
+    // ---- Review of 313e550: closing is revocation for the gateway's whole life ----
+    var gateOpen = new TaskCompletionSource();
+    var gateRelease = new TaskCompletionSource();
+    files["held.md"] = "held content";
+    Func<TurnBinding, ToolRequest, CancellationToken, Task<string?>> heldReader = async (b, r, ct) =>
+    {
+        if (r.Arguments.First().Value == "held.md") { gateOpen.TrySetResult(); await gateRelease.Task; }
+        return await reader(b, r, ct);
+    };
+    var host3 = new ToolHost(store2, b => grants.GetValueOrDefault(b.TurnId), heldReader);
+    var closeTurn = Turn("0e01");
+    grants[closeTurn.TurnId] = Grant(closeTurn);
+    var closeToken = host3.OpenTurn(closeTurn);
+    var heldPeer = host3.Peer(closeToken.Value)!;
+    var outstanding = host3.CallAsync(closeToken.Value, "fixture_read", "held.md", default);
+    await gateOpen.Task;
+    host3.CloseTurn(closeTurn);
+    var reopenedClose = host3.OpenTurn(closeTurn);
+    gateRelease.SetResult();
+    var heldResult = await outstanding;
+    Check(heldResult is { Status: ToolStatus.Denied, UntrustedOutput: null }, "an outstanding read is withheld once its turn is closed, even after the turn is reopened");
+    await heldPeer.ExchangeAsync(JsonSerializer.SerializeToUtf8Bytes(new { jsonrpc = "2.0", id = 1, method = "initialize",
+        @params = new { protocolVersion = McpPeer.Protocol, capabilities = new { }, clientInfo = new { name = "offline", version = "1" } } }));
+    await heldPeer.ExchangeAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""u8.ToArray());
+    var stalePeerList = await heldPeer.ExchangeAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"""u8.ToArray());
+    Check(stalePeerList?.GetProperty("result").GetProperty("tools").GetArrayLength() == 0, "an MCP endpoint obtained before close lists nothing afterwards");
+    Check((await host3.CallAsync(reopenedClose.Value, "fixture_read", "held.md", default)) is { Status: ToolStatus.Success, UntrustedOutput: "held content" },
+        "the reopened session gets the completed receipt; only the closed one withholds it");
+
+    // ---- Durable budgets across restart ----
+    var budgetTurn = Turn("0f01");
+    grants[budgetTurn.TurnId] = Grant(budgetTurn);
+    var budgetToken = host3.OpenTurn(budgetTurn);
+    var concurrent = await Task.WhenAll(Enumerable.Range(0, 40).Select(i => host3.CallAsync(budgetToken.Value, "fixture_search", "q" + i, default)));
+    Check(concurrent.Count(r => r.DiagnosticCode != "read.budget") == ReadGateway.MaxCallsPerTurn && concurrent.Count(r => r.DiagnosticCode == "read.budget") == 8,
+        "concurrent distinct reads stop at exactly 32");
+    var spentAt = concurrent.Select((r, i) => (r, i)).First(x => x.r.DiagnosticCode != "read.budget").i;
+    store2.Dispose();
+    var store3 = SqliteReceiptStore.Open(db);
+    var host4 = new ToolHost(store3, b => grants.GetValueOrDefault(b.TurnId), reader);
+    var budgetAgain = host4.OpenTurn(budgetTurn);
+    int budgetReads = reads;
+    Check((await host4.CallAsync(budgetAgain.Value, "fixture_search", "fresh-after-restart", default)).DiagnosticCode == "read.budget" && reads == budgetReads,
+        "after a restart the same turn cannot exceed 32 distinct reads");
+    Check((await host4.CallAsync(budgetAgain.Value, "fixture_search", "q" + spentAt, default)).DiagnosticCode != "read.budget",
+        "an identical replay at the boundary is still delivered");
+    var deliveryTurn = Turn("1001");
+    grants[deliveryTurn.TurnId] = Grant(deliveryTurn);
+    var deliveryToken = host4.OpenTurn(deliveryTurn);
+    for (int i = 0; i < 100; i++) await host4.CallAsync(deliveryToken.Value, "fixture_read", "docs/plan.md", default);
+    store3.Dispose();
+    var store4 = SqliteReceiptStore.Open(db);
+    var host5 = new ToolHost(store4, b => grants.GetValueOrDefault(b.TurnId), reader);
+    var deliveryAgain = host5.OpenTurn(deliveryTurn);
+    var tail = new List<ToolResult>();
+    for (int i = 0; i < 30; i++) tail.Add(await host5.CallAsync(deliveryAgain.Value, "fixture_read", "docs/plan.md", default));
+    Check(tail.Take(28).All(r => r.Status == ToolStatus.Success) && tail.Skip(28).All(r => r.DiagnosticCode == "read.budget"),
+        "the 128-delivery limit counts across a restart");
+
+    // ---- The receipt is bound to the full binding ----
+    var bound = Turn("1101");
+    grants[bound.TurnId] = Grant(bound);
+    host5.OpenTurn(bound); host5.CloseTurn(bound);
+    foreach (var (name, changed) in new (string, TurnBinding)[] {
+        ("caller", bound with { Caller = new Caller(G("000000000009")) }), ("room", bound with { RoomId = G("000000000109") }),
+        ("project", bound with { ProjectId = G("000000000209") }), ("agent", bound with { AgentId = G("0000000000a9") }),
+        ("provider", bound with { ProviderId = G("0000000000b9") }), ("policy", bound with { PolicyVersion = "policy-9" }) })
+    {
+        bool mismatch;
+        try { host5.OpenTurn(changed); mismatch = false; } catch (ContractException e) when (e.Code == ErrorCode.Conflict) { mismatch = true; }
+        Check(mismatch, "a turn cannot resume under a different " + name);
+    }
+    var direct = new ReadGateway(bound, () => null, (_, _, _) => Task.FromResult<string?>(null), _ => { }).Bind("fixture_read", "path", "docs/plan.md");
+    store4.Claim(bound, direct, direct.ComputeDigest(), DateTimeOffset.UtcNow);
+    Check(store4.Claim(bound with { PolicyVersion = "policy-9" }, direct, direct.ComputeDigest(), DateTimeOffset.UtcNow).Existing?.Digest == "" &&
+          store4.Claim(bound, direct, direct.ComputeDigest(), DateTimeOffset.UtcNow).Existing?.Digest == direct.ComputeDigest(),
+        "each receipt also carries the binding fingerprint: another binding never matches it, even below the session check");
+    var sameAgain = host5.OpenTurn(bound);
+    Check(host5.ListTools(sameAgain.Value).Length == 4, "the identical binding resumes its turn");
+    Check(!sameAgain.ToString().Contains(sameAgain.Value) && !$"{sameAgain}".Contains(sameAgain.Value), "a turn token never prints its value");
+    store2 = store4;
+
+    // ---- An unrelated database is left untouched ----
+    string foreign = Path.Combine(root, "foreign.db");
+    using (var f = new SqliteConnection("Data Source=" + foreign + ";Pooling=False"))
+    {
+        f.Open();
+        using var c = f.CreateCommand(); c.CommandText = "CREATE TABLE notes(text TEXT); INSERT INTO notes VALUES ('keep');"; c.ExecuteNonQuery();
+    }
+    bool foreignRefused;
+    try { SqliteReceiptStore.Open(foreign).Dispose(); foreignRefused = false; } catch (InvalidDataException) { foreignRefused = true; }
+    using (var f = new SqliteConnection("Data Source=" + foreign + ";Mode=ReadOnly;Pooling=False"))
+    {
+        f.Open();
+        using var c = f.CreateCommand(); c.CommandText = "SELECT group_concat(name) FROM sqlite_master WHERE type='table'";
+        using var j = f.CreateCommand(); j.CommandText = "PRAGMA journal_mode";
+        Check(foreignRefused && c.ExecuteScalar() as string == "notes" && j.ExecuteScalar() as string == "delete",
+            "an unrelated SQLite file is refused before any table or journal change");
+    }
+
     store2.Dispose();
     using (var raw = new SqliteConnection("Data Source=" + db + ";Pooling=False"))
     {
