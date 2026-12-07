@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
@@ -12,6 +13,7 @@ public sealed class ProjectMemory : IDisposable
 {
     // SQLite application ID "PME1". Independently version the database schema below.
     const int ApplicationId=0x504d4531;
+    static readonly int EmptyPacketBytes=Wire.Encode(new Packet([],false)).Length;
     readonly SqliteConnection db;
     readonly Func<DateOnly> utcDay;
     sealed record Session(Guid Project,Guid Room,Guid Actor,Guid? Provider,Classification Clearance,Guid[] Allowed);
@@ -88,12 +90,19 @@ public sealed class ProjectMemory : IDisposable
 
     public Guid RegisterAgent(Room room,AgentRegistration registration,Classification clearance)
     {
-        room.Validate(); registration.Validate();
-        if (!registration.Enabled || registration.PolicyStatus!=Entitlement.Permitted ||
-            !room.Participants.Any(p=>p.AgentId==registration.AgentId) || !room.AllowedProviderIds.Contains(registration.ProviderId))
-            throw Denied();
+        RequirePermittedParticipant(room,registration);
         return Register(room,registration.AgentId,registration.ProviderId,clearance);
     }
+
+    static Participant RequirePermittedParticipant(Room room,AgentRegistration registration)
+    {
+        room.Validate(); registration.Validate();
+        var participant=room.Participants.FirstOrDefault(p=>p.AgentId==registration.AgentId);
+        if (participant==null || !registration.Enabled || registration.PolicyStatus!=Entitlement.Permitted ||
+            !room.AllowedProviderIds.Contains(registration.ProviderId)) throw Denied();
+        return participant;
+    }
+
     public void Revoke(Guid handle) => sessions.Remove(handle);
     Session Resolve(Guid handle) => sessions.TryGetValue(handle,out var actor)?actor:throw Denied();
 
@@ -188,10 +197,38 @@ public sealed class ProjectMemory : IDisposable
         approvals.Remove(token);
     }
 
+    // The host supplies the live room, registration and clearance from its authority, and the engine's current turn.
+    // Returning null omits the optional packet when even its empty envelope cannot fit.
+    public byte[]? ContextForTurn(Guid handle,TurnRequest turn,Room currentRoom,AgentRegistration registration,
+        Classification clearance,string keywords)
+    {
+        var session=Resolve(handle);
+        var participant=RequirePermittedParticipant(currentRoom,registration);
+        turn.Validate();
+        if (!Enum.IsDefined(clearance) || currentRoom.State!=RoomState.Running || session.Project!=currentRoom.ProjectId ||
+            session.Room!=currentRoom.RoomId || turn.RoomId!=currentRoom.RoomId || session.Actor!=turn.AgentId ||
+            registration.AgentId!=turn.AgentId || session.Provider!=registration.ProviderId ||
+            turn.Mode!=currentRoom.Mode || turn.Role!=participant.Role) throw Denied();
+        if (clearance>session.Clearance) clearance=session.Clearance;
+        if (clearance>currentRoom.Classification) clearance=currentRoom.Classification;
+
+        // The engine measures the canonical ContextSnapshot data, independent of the v1 wire envelope.
+        using var transcript=JsonDocument.Parse(Wire.Encode(turn.Context));
+        int remaining=currentRoom.Limits.ContextBytes-Encoding.UTF8.GetByteCount(transcript.RootElement.GetProperty("data").GetRawText());
+        if (remaining<0) throw new ContractException(ErrorCode.TooLarge);
+        if (remaining<EmptyPacketBytes) return null;
+        return ReadContext(session with { Clearance=clearance },keywords,remaining);
+    }
+
     public byte[] Context(Guid handle,string keywords,int budget)
     {
         var s=Resolve(handle);
         if (s.Provider==null) throw Denied();
+        return ReadContext(s,keywords,budget);
+    }
+
+    byte[] ReadContext(Session s,string keywords,int budget)
+    {
         if (budget<1 || budget>RoomLimits.Pilot.ContextBytes || keywords.Length is <1 or >128) throw new ArgumentOutOfRangeException();
         var words=Regex.Matches(keywords,@"[\p{L}\p{N}]+").Select(m=>"\""+m.Value+"\"").ToArray();
         if (words.Length is <1 or >12) throw new ArgumentException("Invalid search");
@@ -206,7 +243,7 @@ public sealed class ProjectMemory : IDisposable
         using var rows=cmd.ExecuteReader();
         var items=new List<Snippet>();
         byte[] Encode(bool truncated) => Wire.Encode(new Packet([..items],truncated));
-        if (Encode(false).Length>budget) throw new ArgumentOutOfRangeException(nameof(budget));
+        if (EmptyPacketBytes>budget) throw new ArgumentOutOfRangeException(nameof(budget));
         while (rows.Read())
         {
             if (items.Count==32) return Encode(true);
