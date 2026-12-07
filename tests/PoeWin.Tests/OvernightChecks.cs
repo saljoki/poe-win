@@ -125,7 +125,7 @@ static class OvernightChecks
                 string output=SubscriptionCli.Invoke(role,Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult();
                 Check(output=="fixture result",role+" native CLI adapter with an offline executable");
             }
-            Check(true,"Codex author runs the vector audited against 0.174.0 without CODEX_HOME or OPENAI_BASE_URL");
+            Check(true,"Codex author runs the vector audited against 0.174.0 without CODEX_HOME or OPENAI_BASE_URL (the stub refuses anything else)");
         }
         finally { Environment.SetEnvironmentVariable("CODEX_HOME",null); Environment.SetEnvironmentVariable("OPENAI_BASE_URL",null); }
         CodexAuthorPolicyChecks(Check);
@@ -678,6 +678,22 @@ static class OvernightChecks
                         $"Codex author defers the provider when {reason} is {state.ToString().ToLowerInvariant()}");
                 }
             }
+        // The stop has to survive the relay from the agent account to the coordinator as a setup stop, or it costs
+        // an attempt instead of deferring the provider.
+        foreach (string? configured in new string?[]{"codex",null})
+        {
+            var relayed=AgentRole.RelayedStop("Author",configured,new AgentAnswer(false,"setup","policy:codex.home_env_file"));
+            check(relayed is {Provider:"codex",Status:"setup",Reason:"policy:codex.home_env_file"},
+                $"the coordinator turns the Codex author's policy answer into a setup stop (provider {configured ?? "default"})");
+        }
+        check(AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"setup","profile:x"))==null
+            && AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"setup",null))==null
+            && AgentRole.RelayedStop("Reviewer","claude",new AgentAnswer(false,"setup","policy:codex.home_env_file"))==null,
+            "only the Codex author's policy reason becomes a Codex setup stop; other Codex setup answers stay failures");
+        check(AgentRole.RelayedStop("Reviewer","antigravity",new AgentAnswer(false,"setup","start")) is {Provider:"antigravity",Status:"setup"}
+            && AgentRole.RelayedStop("Author","codex",new AgentAnswer(false,"limit")) is {Status:"limit"}
+            && AgentRole.RelayedStop("Author","codex",new AgentAnswer(true,"text"))==null,
+            "Antigravity setup, usage-limit and success answers relay as before");
         try { CodexAuthorPolicy.Check(new PolicyProbe("claude.machine_policy_key_64",Poe.Runtime.Windows.Collaboration.ManagedSourceState.Present)); check(true,"a Claude policy source does not stop the Codex author"); }
         catch (ProviderStop) { check(false,"a Claude policy source does not stop the Codex author"); }
     }
@@ -695,7 +711,7 @@ static class OvernightChecks
             string[] audited=["exec","--strict-config","--skip-git-repo-check","--sandbox","read-only","--ephemeral","--ignore-user-config","--ignore-rules",
                 "--disable","apps","--disable","plugins","--disable","multi_agent","--disable","multi_agent_v2","--disable","unified_exec",
                 "--disable","shell_tool","--disable","view_image","--disable","goals","--disable","image_generation","--disable","hooks",
-                "--disable","sleep_tool","--disable","code_mode_host",
+                "--disable","sleep_tool","--disable","code_mode_host","--disable","skill_mcp_dependency_install",
                 "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","tools.update_plan.enabled=false",
                 "-c","cloud.skills.enabled=false","-c","agents.enabled=false","--output-last-message","OUTPUT","-"];
             int at=Array.IndexOf(args,"--output-last-message");

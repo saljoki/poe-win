@@ -21,7 +21,7 @@ public sealed class ProviderStop(string provider,string status,string? reason=nu
         ["init-permissions"]="the CLI did not confirm strict permissions",
         ["protocol"]="the CLI sent an event the adapter does not know",
         ["no-result"]="the CLI exited without reporting a result",
-        ["policy"]="the machine or the role account has CLI configuration its command line cannot switch off",
+        ["policy"]="the machine or the role account has CLI configuration its command line cannot switch off, or %ProgramData%\\OpenAI is missing or open to others (run install\\Enable-Overnight.ps1 again)",
     };
 
     // The reason crosses from the agent account to the coordinator and on into alerts,

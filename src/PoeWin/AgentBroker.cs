@@ -20,6 +20,18 @@ public sealed record AgentRole(string Sid, string Executable, string? Provider =
         _ => throw new InvalidDataException("Unknown subscription provider for the agent role")
     };
 
+    // The agent account supplies the reason. ProviderStop keeps only a known code and a plain entry name.
+    // Setup stops come from the Antigravity adapter and, with a "policy" reason, from the Codex author's
+    // managed-configuration check (#72); any other setup answer stays an ordinary failure.
+    internal static ProviderStop? RelayedStop(string role,string? configured,AgentAnswer answer)
+    {
+        if (answer.Ok) return null;
+        string provider=AgentRole.ProviderFor(role,configured);
+        bool setup=answer.Text=="setup" && (provider=="antigravity" ||
+            role=="Author" && provider=="codex" && answer.Reason is { } reason && reason.StartsWith("policy:",StringComparison.Ordinal));
+        return answer.Text is "auth" or "limit" || setup ? new ProviderStop(provider,answer.Text,answer.Reason) : null;
+    }
+
     internal static AgentRole Read(string home,string role)
     {
         _ = ProviderFor(role,null);
@@ -79,10 +91,7 @@ public static class AgentBroker
             await server.WaitForConnectionAsync(cancel);
             await Send(server,prompt,cancel);
             var result=await Receive<AgentAnswer>(server,cancel);
-            // The agent account supplies the reason. ProviderStop keeps only a known code and a plain entry name.
-            // Only the Antigravity adapter reports a setup stop.
-            if (!result.Ok && (result.Text is "auth" or "limit" || result.Text=="setup" && settings.Provider=="antigravity"))
-                throw new ProviderStop(settings.Provider!,result.Text,result.Reason);
+            if (AgentRole.RelayedStop(role,settings.Provider,result) is { } stop) throw stop;
             if (!result.Ok) throw new InvalidOperationException(role+" CLI did not complete; check that account's login");
             return result.Text;
         }

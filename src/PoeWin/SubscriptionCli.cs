@@ -53,7 +53,7 @@ public static class SubscriptionCli
         ["exec","--strict-config","--skip-git-repo-check","--sandbox","read-only","--ephemeral","--ignore-user-config","--ignore-rules",
             "--disable","apps","--disable","plugins","--disable","multi_agent","--disable","multi_agent_v2","--disable","unified_exec",
             "--disable","shell_tool","--disable","view_image","--disable","goals","--disable","image_generation","--disable","hooks",
-            "--disable","sleep_tool","--disable","code_mode_host",
+            "--disable","sleep_tool","--disable","code_mode_host","--disable","skill_mcp_dependency_install",
             "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","tools.update_plan.enabled=false",
             "-c","cloud.skills.enabled=false","-c","agents.enabled=false","--output-last-message",output,"-"];
 
