@@ -6,6 +6,11 @@ on:
         description: Optional full commit SHA to check (defaults to the selected ref)
         required: false
         type: string
+      test_setup_failure:
+        description: Also verify that a deliberately failed guest setup reports diagnostics and powers off promptly
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -67,6 +72,9 @@ jobs:
           sudo apt-get -qq update
           sudo apt-get -qq install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage ubuntu-cloudimage-keyring acl
           if [[ -c /dev/kvm && ! -w /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+      - name: Verify deliberate guest setup failure terminates promptly
+        if: matrix.drill == 'two-boot' && inputs.test_setup_failure
+        run: bash tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh --test-setup-failure
       - name: Run both offline guest boots
         if: matrix.drill == 'two-boot'
         run: bash tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh
