@@ -185,7 +185,7 @@ s_worker_platform() {
     mount --bind "$W/osrelease" /proc/sys/kernel/osrelease
     refuses 'WSL is outside the verified fixture boundary' 'install.sh refuses a WSL kernel' worker "$pay/worker-a"
     umount /proc/sys/kernel/osrelease
-    rmdir /run/systemd/system
+    rm -rf /run/systemd/system
     refuses 'systemd, unified cgroups and bubblewrap required' 'install.sh refuses a machine without systemd' worker "$pay/worker-a"
     mkdir /run/systemd/system
     rm /usr/bin/bwrap
@@ -293,6 +293,9 @@ s_worker_fresh_refusals() {
     rm "$dest/.owned-v1"
     ln -s /dev/null "$dest/.owned-v1"
     refuses 'Unowned installation directory' 'install.sh refuses a linked ownership marker' worker "$pay/worker-a"
+    rm "$dest/.owned-v1"
+    ln -s "$pay/worker-a" "$dest/.owned-v1"
+    refuses 'Unowned installation directory' 'install.sh refuses an ownership marker linked to a regular file' worker "$pay/worker-a"
     rm -r "$dest"
     : > "$dest"
     refuses 'Unowned installation directory' 'install.sh refuses a file in place of the installation directory' worker "$pay/worker-a"
@@ -420,7 +423,7 @@ s_host_platform() {
     mkdir /run/WSL
     refuses 'WSL is outside the verified boundary' 'install-host.sh refuses WSL' host "$pay/host-a"
     rmdir /run/WSL
-    rmdir /run/systemd/system
+    rm -rf /run/systemd/system
     refuses 'systemd required' 'install-host.sh refuses a machine without systemd' host "$pay/host-a"
 }
 
