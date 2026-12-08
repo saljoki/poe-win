@@ -8,6 +8,10 @@ internal static partial class Program
 {
     static void FixtureConcurrencyRecovery()
     {
+        foreach (bool effect in new[] { false, true })
+            foreach (bool recovered in new[] { false, true })
+                RefuseLegacyUnknown(effect, recovered);
+
         // A real format-2 room, including an operator brief, survives both the explicit upgrade and rollback.
         InFixture(source => InFixture(backup =>
         {
@@ -133,4 +137,50 @@ internal static partial class Program
                 "the compatible backup still replays its effect receipt and starts through the default single-room path");
         }));
     }
+
+    static void RefuseLegacyUnknown(bool effect, bool recovered) => InFixture(dir =>
+    {
+        Room room;
+        TurnRequest turn;
+        using (var legacy = new SqliteRoomStore(dir.FullName))
+        {
+            room = FreshRunning(legacy);
+            turn = Request(room);
+            room = legacy.ClaimAsync(turn, room.Version, None).Result.Room;
+            if (effect)
+            {
+                var action = new ToolRequest("fixture.read", room.RoomId, Author.AgentId, turn.TurnId,
+                    ImmutableDictionary<string, string>.Empty, ToolEffect.Read, Guid.NewGuid());
+                var approval = new ActionDecision(Guid.NewGuid(), room.RoomId, turn.TurnId, action.IdempotencyKey,
+                    action.ComputeDigest(), room.PolicyVersion, room.Version, Operator.ActorId,
+                    DateTimeOffset.UtcNow.AddHours(1), PolicyDecision.Permitted);
+                legacy.RecordDecisionAsync(approval, None).GetAwaiter().GetResult();
+                var token = legacy.ClaimApprovedActionAsync(new(Author.AgentId), action, None).Result.ClaimToken!.Value;
+                room = legacy.CompleteAsync(room.RoomId, turn.TurnId, Success("done"), Answer(turn, "done"), None).Result;
+                if (!recovered)
+                    legacy.CompleteActionAsync(room.RoomId, action.IdempotencyKey, token,
+                        new ToolResult(ToolStatus.Unknown, null, "fixtureUnverified"), None).GetAwaiter().GetResult();
+            }
+            else if (!recovered)
+                room = legacy.CompleteAsync(room.RoomId, turn.TurnId,
+                    new TurnResult(TurnStatus.Unknown, null, null, "fixtureUnverified", []), null, None).Result;
+            if (!recovered)
+                Append(legacy, room, "pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause));
+        }
+        if (recovered)
+        {
+            using var restarted = new SqliteRoomStore(dir.FullName);
+            Check(restarted.RecoverIncompleteAsync(None).Result.SequenceEqual([room.RoomId]),
+                "legacy recovery settles the original active claim");
+        }
+        var kind = $"{(recovered ? "recovered" : "completed")} Unknown {(effect ? "effect" : "turn")}";
+        var provider = room.AllowedProviderIds.Single();
+        var limits = new FixtureConcurrencyLimits(2, 2, 2, 2,
+            [new(Author.AgentId, provider, Guid.NewGuid()), new(Critic.AgentId, provider, Guid.NewGuid())]);
+        Refuses(() => { using var upgraded = SqliteRoomStore.OpenForFixtureConcurrency(dir.FullName, limits); },
+            ErrorCode.HostBusy, $"format-2 upgrade refuses a {kind} without cleanup evidence");
+        using var unchanged = new SqliteRoomStore(dir.FullName);
+        Check(unchanged.GetAsync(room.RoomId, None).Result.State == RoomState.Paused,
+            $"refusing the {kind} preserves the paused format-2 room");
+    });
 }
