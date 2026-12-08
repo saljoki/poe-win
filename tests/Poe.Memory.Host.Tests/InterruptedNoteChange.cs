@@ -50,7 +50,26 @@ internal static class InterruptedNoteChange
         foreach (var stage in Enum.GetValues<KillAt>()) Run(check, stage);
     }
 
-    static void Run(Action<bool, string> check, KillAt stage)
+    internal static void Stress(Action<bool, string> check)
+    {
+        var random = new Random(0xC14);
+        int abandoned = 0, committed = 0;
+        void Require(bool ok, string detail) { if (!ok) throw new Exception(detail); }
+        for (int round = 0; round < 150; round++)
+        {
+            // Allow real process termination to race SQLite's super-journal commit. Also sample
+            // the four synchronized sides of the external CAS and commit, including published deletions.
+            int sample = random.Next(5);
+            bool deletionSurvived = sample == 4
+                ? Run(Require, KillAt.AfterReservation, random.Next(5))
+                : Run(Require, (KillAt)sample);
+            if (deletionSurvived) committed++; else abandoned++;
+        }
+        check(abandoned > 0 && committed > 0 && abandoned + committed == 150,
+            $"150 process kills: {abandoned} rolled-back deletions, {committed} committed deletions, 0 permanent refusals");
+    }
+
+    static bool Run(Action<bool, string> check, KillAt stage, int? raceDelay = null)
     {
         using var live = new Fixture();
         using var backup = new Fixture();
@@ -63,6 +82,8 @@ internal static class InterruptedNoteChange
         if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
         start.ArgumentList.Add("--interrupted-note-change");
+        var predecessor = live.Freshness.Current!;
+        MemoryCheckpoint next;
         using var child = Process.Start(start)!;
         try
         {
@@ -80,20 +101,25 @@ internal static class InterruptedNoteChange
             child.StandardInput.WriteLine("delete");
             string ReadLine() => child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult()
                 ?? throw new IOException("Memory worker exited");
-            var next = JsonSerializer.Deserialize<MemoryCheckpoint>(ReadLine())!;
+            next = JsonSerializer.Deserialize<MemoryCheckpoint>(ReadLine())!;
             if (next is not { Generation: 2, Phase: MemoryCheckpointPhase.Pending, ReservationId: not null } || !live.Freshness.Current!.CanAdvanceTo(next)) throw new Exception("Unexpected deletion checkpoint");
             if (stage != KillAt.BeforeReservation)
             {
                 live.Freshness.Advance(live.Freshness.Current!, next);
                 child.StandardInput.WriteLine("reserved");
                 if (ReadLine() != "confirmed") throw new IOException("Worker did not see the parent's reservation");
-                if (stage is KillAt.AfterSqliteCommit or KillAt.AfterExternalCommit)
+                if (raceDelay is int milliseconds)
+                {
+                    reader.Rollback();
+                    Thread.Sleep(milliseconds);
+                }
+                else if (stage is KillAt.AfterSqliteCommit or KillAt.AfterExternalCommit)
                 {
                     // Releasing the reader lets SQLite commit. The child's next CAS is proof
                     // it returned from tx.Commit(); leave its reply blocked until termination.
                     reader.Rollback();
                     var final = JsonSerializer.Deserialize<MemoryCheckpoint>(ReadLine())!;
-                    if (final != next with { Phase = MemoryCheckpointPhase.Committed })
+                    if (final != next.Committed())
                         throw new IOException("Worker attempted to finalize a different reservation");
                     if (stage == KillAt.AfterExternalCommit) live.Freshness.Advance(next, final);
                 }
@@ -105,33 +131,26 @@ internal static class InterruptedNoteChange
         {
             if (!child.HasExited) { child.Kill(); child.WaitForExit(); }
         }
-        if (stage is KillAt.AfterSqliteCommit or KillAt.AfterExternalCommit)
-        {
-            var prior = live.Freshness.Current!;
-            using var reopened = live.Start(live.Source);
-            check(live.Freshness.Current == prior with { Phase = MemoryCheckpointPhase.Committed } &&
-                reopened.Export(live.Session).Length == 0 && live.Recall(reopened).Items.Count == 0,
-                "kill at " + stage + " reopens the exact committed receipt without replay");
-            return;
-        }
-        if (stage == KillAt.AfterReservation)
-        {
-            try { using var unexpected = live.Start(live.Source); }
-            catch (InvalidOperationException)
-            {
-                check(true, "kill after external reservation and before SQLite commit refuses startup");
-                return;
-            }
-            throw new Exception("Rolled-back deletion passed the external reservation");
-        }
         using (var recovered = live.Start(live.Source))
         {
-            check(live.Recall(recovered).Items.Single().Note == live.Candidate.Note && recovered.Export(live.Session).Length == 1,
-                "an interrupted deletion rolls back both content and controls before serving");
+            bool deleted = recovered.Export(live.Session).Length == 0;
+            if (raceDelay is null)
+                check(deleted == (stage is KillAt.AfterSqliteCommit or KillAt.AfterExternalCommit),
+                    "restart at " + stage + " honors the durable SQLite outcome");
+            if (deleted)
+            {
+                check(live.Freshness.Current == next.Committed() && live.Recall(recovered).Items.Count == 0,
+                    "committed deletion is finalized without replay at " + stage);
+                return true;
+            }
+            var expected = stage == KillAt.BeforeReservation ? predecessor : next.Abandoned();
+            check(live.Freshness.Current == expected && live.Recall(recovered).Items.Single().Note == live.Candidate.Note &&
+                recovered.Export(live.Session).Length == 1, "rolled-back deletion retains the note under its exact receipt at " + stage);
             recovered.Delete(live.Session, live.Candidate.Note, 1);
         }
         using var restored = ProjectMemoryHost.Start(true, backup.DirectoryPath, live.ControlDirectory, () => [live.Source], live, live.Freshness, live.Clock)!;
         check(live.Recall(restored).Items.Count == 0 && restored.Export(live.Session).Length == 0,
             "retrying the interrupted deletion prevents resurrection from an earlier backup");
+        return false;
     }
 }

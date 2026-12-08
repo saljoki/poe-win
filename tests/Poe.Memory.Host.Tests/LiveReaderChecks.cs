@@ -25,17 +25,7 @@ internal static class LiveReaderChecks
             using var original = new Fixture();
             using var clone = new Fixture();
             using (var seed = original.Start(original.Source)) original.Publish(seed, original.Candidate);
-            RestoreControls.CopyClosed(original.DirectoryPath, clone.DirectoryPath);
-            RestoreControls.CopyClosed(original.ControlDirectory, clone.ControlDirectory);
-            // A clone on another machine can retain the identical absolute path. Here the two
-            // private fixture roots share a machine, so translate just the machine-local path.
-            using (var db = RestoreControls.Open(clone.DirectoryPath, "project-memory.sqlite"))
-            using (var bind = db.CreateCommand())
-            {
-                bind.CommandText = "UPDATE host_binding SET authority_path=$path WHERE singleton=1";
-                bind.Parameters.AddWithValue("$path", Path.Combine(clone.ControlDirectory, "project-memory-control.sqlite"));
-                if (bind.ExecuteNonQuery() != 1) throw new Exception("Missing fixture binding");
-            }
+            RestoreControls.CloneEnrolled(original, clone);
             var authority = new ReadAuthority(original);
             using var reader = ProjectMemoryHost.Start(true, clone.DirectoryPath, clone.ControlDirectory,
                 () => [original.Source], authority, original.Freshness, clone.Clock)!;

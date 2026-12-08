@@ -5,7 +5,9 @@ public sealed partial class ProjectMemory
     bool noteControlsBound;
     // SQLite commits the attached control DB and main content DB using the same super-journal.
     // The control store holds note versions, retention and deletion authority. Excerpts stay in the content file.
-    internal void BindNoteControls(string controlPath, Guid lineage, long generation, Guid? reservationId, bool pending)
+    // Returns true when both local files carry the abandonment receipt for this pending reservation.
+    internal bool BindNoteControls(string controlPath, Guid lineage, long generation, Guid? reservationId, bool pending,
+        long? predecessorGeneration, Guid? predecessorReservationId, Guid? abandonmentId)
     {
         using var attach = Command("ATTACH DATABASE $path AS ctl", ("$path", controlPath));
         attach.ExecuteNonQuery();
@@ -67,6 +69,29 @@ public sealed partial class ProjectMemory
             Exec("ALTER TABLE main.host_binding ADD COLUMN reservation BLOB");
         if (Number("PRAGMA ctl.user_version") < 3)
             Exec("ALTER TABLE ctl.note_authority ADD COLUMN reservation BLOB");
+        bool abandoning = false;
+        if (pending && predecessorGeneration is long predecessor && abandonmentId is Guid abandoned)
+        {
+            // The attached files are locked together by this transaction. A foreign clone with the
+            // proposed write and a clone with the predecessor must never reach the same terminal receipt.
+            cmd.Parameters.AddWithValue("$previous", predecessor);
+            cmd.Parameters.AddWithValue("$previousId", (object?)predecessorReservationId?.ToByteArray() ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$abandoned", abandoned.ToByteArray());
+            if (Number("""
+                SELECT count(*) FROM main.host_binding m JOIN ctl.note_authority a ON a.singleton=m.singleton
+                WHERE m.singleton=1 AND m.generation=$previous AND a.generation=$previous
+                  AND m.reservation IS $previousId AND a.reservation IS $previousId
+                """) == 1)
+            {
+                Exec("""
+                    UPDATE main.host_binding SET generation=$generation,reservation=$abandoned WHERE singleton=1;
+                    UPDATE ctl.note_authority SET generation=$generation,reservation=$abandoned WHERE singleton=1;
+                    """);
+            }
+            // Also handles a crash after committing these metadata changes but before the external CAS.
+            abandoning = Number("SELECT count(*) FROM ctl.note_authority WHERE singleton=1 AND reservation IS $abandoned") == 1;
+            if (abandoning) cmd.Parameters["$reservation"].Value = abandoned.ToByteArray();
+        }
         if (Number("SELECT count(*) FROM ctl.note_authority WHERE singleton=1 AND lineage=$lineage AND generation=$generation AND reservation IS $reservation") != 1 ||
             Number("SELECT count(*) FROM main.host_binding WHERE generation=$generation AND reservation IS NOT $reservation") != 0 ||
             (pending && Number("SELECT count(*) FROM main.host_binding WHERE generation=$generation AND reservation IS $reservation") != 1))
@@ -144,6 +169,7 @@ public sealed partial class ProjectMemory
             """ + advance);
         tx.Commit();
         noteControlsBound = true;
+        return abandoning;
     }
 
     internal Func<long, bool, Guid?>? BeforeControlCommit { private get; set; }

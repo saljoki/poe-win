@@ -26,7 +26,8 @@ internal static class ControlGuardChecks
     {
         var zero = new MemoryCheckpoint(Guid.NewGuid(), 0);
         var committed = zero with { Generation = 2, ReservationId = Guid.NewGuid() };
-        var pending = committed with { Generation = 3, ReservationId = Guid.NewGuid(), Phase = MemoryCheckpointPhase.Pending };
+        var pending = new MemoryCheckpoint(committed.Lineage, 3, Guid.NewGuid(), MemoryCheckpointPhase.Pending,
+            committed.Generation, committed.ReservationId, Guid.NewGuid());
         foreach (var (name, value) in new (string,MemoryCheckpoint)[] {
             ("empty lineage", zero with { Lineage = Guid.Empty }), ("negative generation", committed with { Generation = -1, ReservationId = null }),
             ("empty reservation", committed with { ReservationId = Guid.Empty }), ("unknown phase", committed with { Phase = (MemoryCheckpointPhase)19 }),
@@ -38,6 +39,28 @@ internal static class ControlGuardChecks
             ("same generation", pending with { Generation = committed.Generation }), ("lower generation", pending with { Generation = 1 }),
             ("reused reservation", pending with { ReservationId = committed.ReservationId }), ("invalid successor", pending with { ReservationId = Guid.Empty }) })
             check(!committed.CanAdvanceTo(next), "committed checkpoint refuses " + name);
+        var legacy = new MemoryCheckpoint(committed.Lineage, 3, pending.ReservationId, MemoryCheckpointPhase.Pending);
+        check(legacy.IsValid() && !committed.CanAdvanceTo(legacy) && legacy.CanAdvanceTo(legacy.Committed()) &&
+            !legacy.CanAdvanceTo(pending.Abandoned()), "legacy pending can finish its recorded write only");
+        foreach (var (name, invalid) in new (string,MemoryCheckpoint)[] {
+            ("missing predecessor", pending with { PredecessorGeneration = null }), ("negative predecessor", pending with { PredecessorGeneration = -1 }),
+            ("predecessor at target", pending with { PredecessorGeneration = pending.Generation }),
+            ("empty predecessor receipt", pending with { PredecessorReservationId = Guid.Empty }),
+            ("genesis with predecessor receipt", pending with { PredecessorGeneration = 0 }),
+            ("missing abandonment", pending with { AbandonmentId = null }), ("empty abandonment", pending with { AbandonmentId = Guid.Empty }),
+            ("shared terminal receipt", pending with { AbandonmentId = pending.ReservationId }),
+            ("abandon reuses predecessor", pending with { AbandonmentId = committed.ReservationId }),
+            ("commit reuses predecessor", pending with { ReservationId = committed.ReservationId }),
+            ("committed with predecessor proof", pending with { Phase = MemoryCheckpointPhase.Committed }) })
+            check(!invalid.IsValid(), "checkpoint refuses " + name);
+        check(!committed.CanAdvanceTo(pending with { PredecessorGeneration = 1 }) &&
+            !committed.CanAdvanceTo(pending with { PredecessorReservationId = Guid.NewGuid() }),
+            "reservation must name the actual predecessor generation and receipt");
+        check(pending.Committed().ReservationId == pending.ReservationId && pending.Abandoned().ReservationId == pending.AbandonmentId &&
+            pending.Committed() != pending.Abandoned(), "the two terminal receipts keep distinct operation identities");
+        check(committed.CanAdvanceTo(pending) && pending.CanAdvanceTo(pending.Committed()) && pending.CanAdvanceTo(pending.Abandoned()) &&
+            !pending.CanAdvanceTo(committed) && !pending.Abandoned().CanAdvanceTo(pending.Committed()),
+            "both allowed terminal checkpoints advance the generation and fence the losing outcome");
         check(!pending.CanAdvanceTo(pending) && !pending.CanAdvanceTo(pending with { Generation = 4, ReservationId = Guid.NewGuid() }),
             "pending cannot advance to another pending checkpoint");
         check(!committed.CanAdvanceTo(null) && !(committed with { Lineage = Guid.Empty }).CanAdvanceTo(pending with { Lineage = Guid.Empty }),
@@ -232,10 +255,12 @@ internal static class ControlGuardChecks
                 BEGIN SELECT RAISE(IGNORE); END;
                 """);
             var before = f.Freshness.Current;
+            int attempts = 0;
+            f.Freshness.BeforeAdvance = (_, _) => attempts++;
             try { f.Publish(h,f.Candidate); }
-            catch (InvalidOperationException error) when (error.Message == "Project memory control generation failed to advance")
+            catch (InvalidOperationException error) when (error.Message == "Invalid project memory checkpoint transition")
             {
-                check(h.Completion.IsFaulted && f.Freshness.Current == before &&
+                check(attempts == 0 && h.Completion.IsFaulted && f.Freshness.Current == before &&
                     Sql(f.DirectoryPath,Content,"SELECT count(*) FROM notes") is 0L,
                     "a non-advancing promotion refuses at the generation fence and rolls back the note");
                 return;

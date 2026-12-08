@@ -52,14 +52,15 @@ public sealed class ProjectMemoryHost : IDisposable
                 throw new InvalidOperationException("Independent project memory checkpoint unavailable");
             store = new ProjectMemory(Path.Combine(privateDirectory, MemoryDirectory.Database),
                 () => DateOnly.FromDateTime(time.GetUtcNow().UtcDateTime), hostControlled: true);
-            store.BindNoteControls(Path.Combine(controlDirectory, MemoryDirectory.ControlDatabase), checkpoint.Lineage,
-                checkpoint.Generation, checkpoint.ReservationId, checkpoint.Phase == MemoryCheckpointPhase.Pending);
+            bool abandoning = store.BindNoteControls(Path.Combine(controlDirectory, MemoryDirectory.ControlDatabase), checkpoint.Lineage,
+                checkpoint.Generation, checkpoint.ReservationId, checkpoint.Phase == MemoryCheckpointPhase.Pending,
+                checkpoint.PredecessorGeneration, checkpoint.PredecessorReservationId, checkpoint.AbandonmentId);
             store.ReplaySources(() =>
             {
                 foreach (var revision in currentSources()) revision.Apply(store);
             });
             host = new ProjectMemoryHost(store, lease, controlLease, authority, freshness, checkpoint, time);
-            host.StartMaintenance();
+            host.StartMaintenance(abandoning);
             return host;
         }
         catch
@@ -178,9 +179,8 @@ public sealed class ProjectMemoryHost : IDisposable
     {
         if (allowUnchanged && generation == checkpoint.Generation) return null;
         fenceAttempted = true;
-        if (generation <= checkpoint.Generation)
-            throw new InvalidOperationException("Project memory control generation failed to advance");
-        var next = new MemoryCheckpoint(checkpoint.Lineage, generation, Guid.NewGuid(), MemoryCheckpointPhase.Pending);
+        var next = new MemoryCheckpoint(checkpoint.Lineage, generation, Guid.NewGuid(), MemoryCheckpointPhase.Pending,
+            checkpoint.Generation, checkpoint.ReservationId, Guid.NewGuid());
         Transition(next);
         return next.ReservationId;
     }
@@ -227,13 +227,14 @@ public sealed class ProjectMemoryHost : IDisposable
         finally { fenceAttempted = false; }
     }
 
-    void ConfirmCommit() => Transition(checkpoint with { Phase = MemoryCheckpointPhase.Committed });
+    void ConfirmCommit() => Transition(checkpoint.Committed());
 
-    void StartMaintenance()
+    void StartMaintenance(bool abandoning)
     {
         lock (gate)
         {
-            if (checkpoint.Phase == MemoryCheckpointPhase.Pending) ConfirmCommit();
+            if (checkpoint.Phase == MemoryCheckpointPhase.Pending)
+                Transition(abandoning ? checkpoint.Abandoned() : checkpoint.Committed());
             Maintain(force: true);
             maintenance = clock.CreateTimer(_ => ScheduledMaintenance(), null, UntilMidnight(), TimeSpan.FromDays(1));
         }
