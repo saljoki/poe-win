@@ -207,6 +207,13 @@ public sealed class ModeSessionDriver
                 break;
             }
 
+            // Recheck operator cancellation and absolute deadline after authorization/context prep, before dispatch.
+            if (cancellation.IsCancellationRequested)
+            {
+                operatorCancelled = true;
+                break;
+            }
+
             var turnEnd = now.AddSeconds(room.Limits.TurnTimeoutSeconds);
             var effectiveDeadline = turnEnd < roomDeadline ? turnEnd : roomDeadline;
             var remaining = effectiveDeadline - clock.GetUtcNow();
@@ -217,12 +224,11 @@ public sealed class ModeSessionDriver
                 break;
             }
 
-            dispatchedCaps.Add(effectiveCaps);
-
             var turnCts = new CancellationTokenSource();
             var cancelFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int turnCancelState = 0; // 0 = idle, 1 = async cancel claimed, 2 = disposed synchronously
             int turnTimedOutFlag = 0;
+            int participantInvoked = 0;
 
             void TriggerTurnCancel()
             {
@@ -276,9 +282,17 @@ public sealed class ModeSessionDriver
                 TaskScheduler.Default);
 
             var participant = participants[seat.AgentId];
-            var executionTask = Task.Run(
-                () => participant.ExecuteAsync(room, slot, phase, context, effectiveCaps, turnCts.Token),
-                CancellationToken.None);
+            var executionTask = Task.Run(() =>
+            {
+                // Recheck the original operator token and absolute deadline after any ThreadPool queue wait,
+                // before invoking the participant.
+                if (cancellation.IsCancellationRequested)
+                    return Task.FromException<ModeTurnOutcome>(new OperationCanceledException(cancellation));
+                if (Volatile.Read(ref turnTimedOutFlag) != 0 || clock.GetUtcNow() >= effectiveDeadline)
+                    return Task.FromException<ModeTurnOutcome>(new OperationCanceledException());
+                Volatile.Write(ref participantInvoked, 1);
+                return participant.ExecuteAsync(room, slot, phase, context, effectiveCaps, turnCts.Token);
+            }, CancellationToken.None);
 
             // Wake immediately on either operator cancellation or turn/room deadline without waiting on participant callbacks.
             var completed = await Task.WhenAny(executionTask, stopTrigger);
@@ -294,6 +308,8 @@ public sealed class ModeSessionDriver
                 {
                     opCancelRegistration.Unregister();
                     ScheduleTurnCtsCleanup(executionTask);
+                    if (Volatile.Read(ref participantInvoked) != 0)
+                        dispatchedCaps.Add(effectiveCaps);
                     // Unresponsive participant whose cleanup could not be verified: settle Unknown immediately without blocking on callbacks.
                     settledRecords.Add(new(new(slot, TurnStatus.Unknown), phase, ModeLifecycle.CleanupUnverifiedDiagnostic));
                     break;
@@ -307,6 +323,8 @@ public sealed class ModeSessionDriver
 
             opCancelRegistration.Unregister();
             ScheduleTurnCtsCleanup(executionTask);
+            if (Volatile.Read(ref participantInvoked) != 0)
+                dispatchedCaps.Add(effectiveCaps);
             bool turnTimedOut = Volatile.Read(ref turnTimedOutFlag) != 0;
 
             ModeTurnOutcome rawOutcome;
@@ -393,6 +411,21 @@ public sealed class ModeSessionDriver
                     evaluated.DiagnosticCode ?? finalOutcome.DiagnosticCode,
                     allowNull: true,
                     containsCredential);
+                if (finalOutcome.Status != TurnStatus.Unknown)
+                {
+                    if (cancellation.IsCancellationRequested)
+                    {
+                        settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
+                        operatorCancelled = true;
+                        break;
+                    }
+                    if (Volatile.Read(ref turnTimedOutFlag) != 0 || turnTimedOut || clock.GetUtcNow() >= effectiveDeadline)
+                    {
+                        settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                        if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
+                        break;
+                    }
+                }
                 settledRecords.Add(new(new(slot, finalOutcome.Status), phase, screenedFailureDiag));
                 break;
             }
@@ -415,6 +448,22 @@ public sealed class ModeSessionDriver
                 evaluated.DiagnosticCode ?? finalOutcome.DiagnosticCode,
                 allowNull: true,
                 containsCredential);
+
+            // Recheck operator cancellation and absolute turn/room deadline AFTER screening, immediately before
+            // publishing the message and committing the Success receipt.
+            if (cancellation.IsCancellationRequested)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
+                operatorCancelled = true;
+                break;
+            }
+
+            if (Volatile.Read(ref turnTimedOutFlag) != 0 || turnTimedOut || clock.GetUtcNow() >= effectiveDeadline)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
+                break;
+            }
 
             var kind = slot.Purpose == TurnPurpose.Synthesis ? MessageKind.Synthesis : MessageKind.Proposal;
             var recipients = finalOutcome.RecipientIds.IsDefault ? ImmutableArray<Guid>.Empty : finalOutcome.RecipientIds;

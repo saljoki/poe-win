@@ -1130,6 +1130,185 @@ public static class ModeChecks
             }
         }
 
+        // 13. Codex review 6240791085 regressions:
+        //     (1) operator cancel or deadline completing during AuthorizeTurn yields zero participant calls & zero dispatches,
+        //     (2) operator cancel or deadline occurring during reply screening publishes zero replies & runs no later seat,
+        //     (3) explicit Unknown preserves Unknown / turnUnknown even when operator cancels during screening.
+        {
+            var okPolicy = new FakePolicy(_ => new(true, [], "ok"));
+            var validBrief = BriefMsg(1, "Review 6240791085 brief");
+
+            // 13a. Operator cancel completes while AuthorizeTurn is held -> 0 participant calls, 0 dispatches, Cancelled
+            {
+                var room = NewRoom(
+                    "Cancel during AuthorizeTurn", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 4, 8, 32768));
+                var authEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var authRelease = new ManualResetEventSlim(false);
+                int participantCalls = 0;
+                var gatedPolicy = new FakePolicy(_ =>
+                {
+                    authEntered.TrySetResult();
+                    authRelease.Wait();
+                    return new(true, [], "ok");
+                });
+                var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref participantCalls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must not run", []));
+                });
+                var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref participantCalls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must not run", []));
+                });
+                using var opCts = new CancellationTokenSource();
+                var runTask = Task.Run(() => new ModeSessionDriver(gatedPolicy, [pA, pB])
+                    .RunAsync(room, [validBrief], cancellation: opCts.Token));
+                try
+                {
+                    await authEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    opCts.Cancel();
+                    Check(Volatile.Read(ref participantCalls) == 0, "zero participant calls while AuthorizeTurn is held");
+                    authRelease.Set();
+                    var tr = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                    Check(Volatile.Read(ref participantCalls) == 0 &&
+                          tr.DispatchedCapabilities.Length == 0 &&
+                          tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                          tr.Termination.Status == ModeRoomStatus.Cancelled &&
+                          tr.Termination.Reason == RoomReasons.OperatorCancel,
+                        "cancellation completing during AuthorizeTurn yields zero participant calls, zero dispatches, and Cancelled");
+                }
+                finally { authRelease.Set(); }
+            }
+
+            // 13b. Operator cancel occurs while benign answer is in gated reply screening -> 0 published replies, 0 later dispatches, Cancelled
+            {
+                var room = NewRoom(
+                    "Cancel during reply screening", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 4, 8, 32768));
+                var screenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var screenRelease = new ManualResetEventSlim(false);
+                int seatBCalls = 0;
+                var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                    Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Benign answer A", [])));
+                var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref seatBCalls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Benign answer B", []));
+                });
+                bool GatedScreen(string _)
+                {
+                    screenEntered.TrySetResult();
+                    screenRelease.Wait();
+                    return false;
+                }
+                using var opCts = new CancellationTokenSource();
+                var runTask = Task.Run(() => new ModeSessionDriver(okPolicy, [pA, pB], containsCredential: GatedScreen)
+                    .RunAsync(room, [validBrief], cancellation: opCts.Token));
+                try
+                {
+                    await screenEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    opCts.Cancel();
+                    screenRelease.Set();
+                    var tr = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                    Check(Volatile.Read(ref seatBCalls) == 0 &&
+                          tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                          tr.SettledRecords.Length == 1 &&
+                          tr.SettledRecords[0].Settled.Status == TurnStatus.Cancelled &&
+                          tr.Termination.Status == ModeRoomStatus.Cancelled &&
+                          tr.Termination.Reason == RoomReasons.OperatorCancel,
+                        "operator cancel during reply screening publishes zero replies, dispatches no later seat, and settles Cancelled");
+                }
+                finally { screenRelease.Set(); }
+            }
+
+            // 13c. 1s turn deadline passes while benign answer is in gated reply screening -> 0 published replies, 0 later dispatches, TimedOut
+            {
+                var room = NewRoom(
+                    "Deadline during reply screening", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 1, 5, 32768));
+                var screenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var screenRelease = new ManualResetEventSlim(false);
+                int seatBCalls = 0;
+                var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                    Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Benign answer A", [])));
+                var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref seatBCalls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Benign answer B", []));
+                });
+                bool GatedScreen(string _)
+                {
+                    screenEntered.TrySetResult();
+                    screenRelease.Wait();
+                    return false;
+                }
+                var runTask = Task.Run(() => new ModeSessionDriver(okPolicy, [pA, pB], containsCredential: GatedScreen)
+                    .RunAsync(room, [validBrief]));
+                try
+                {
+                    await screenEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    await Task.Delay(1100);
+                    screenRelease.Set();
+                    var tr = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                    Check(Volatile.Read(ref seatBCalls) == 0 &&
+                          tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                          tr.SettledRecords.Length == 1 &&
+                          tr.SettledRecords[0].Settled.Status == TurnStatus.TimedOut &&
+                          tr.Termination.Status == ModeRoomStatus.Paused &&
+                          tr.Termination.Reason == RoomReasons.TimedOut,
+                        "1s deadline passing during reply screening publishes zero replies, dispatches no later seat, and settles TimedOut");
+                }
+                finally { screenRelease.Set(); }
+            }
+
+            // 13d. Explicit Unknown preserves Unknown / turnUnknown even when operator cancels during screening
+            {
+                var room = NewRoom(
+                    "Unknown during screening with cancel", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 4, 8, 32768));
+                var screenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var screenRelease = new ManualResetEventSlim(false);
+                int seatBCalls = 0;
+                var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                    Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "fixtureStopped")));
+                var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref seatBCalls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must not run", []));
+                });
+                bool GatedScreen(string _)
+                {
+                    screenEntered.TrySetResult();
+                    screenRelease.Wait();
+                    return false;
+                }
+                using var opCts = new CancellationTokenSource();
+                var runTask = Task.Run(() => new ModeSessionDriver(okPolicy, [pA, pB], containsCredential: GatedScreen)
+                    .RunAsync(room, [validBrief], cancellation: opCts.Token));
+                try
+                {
+                    await screenEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    opCts.Cancel();
+                    screenRelease.Set();
+                    var tr = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                    Check(Volatile.Read(ref seatBCalls) == 0 &&
+                          tr.SettledRecords.Length == 1 &&
+                          tr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                          tr.SettledRecords[0].DiagnosticCode == "fixtureStopped" &&
+                          tr.Termination.Status == ModeRoomStatus.Paused &&
+                          tr.Termination.Reason == RoomReasons.TurnUnknown,
+                        "explicit Unknown preserves Unknown / fixtureStopped and Paused / turnUnknown when operator cancels during screening");
+                }
+                finally { screenRelease.Set(); }
+            }
+        }
+
         Console.WriteLine($"ALL {checks} C18 mode checks passed.");
         return checks;
     }
