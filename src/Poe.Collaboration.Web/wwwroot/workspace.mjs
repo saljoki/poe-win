@@ -125,11 +125,10 @@ export class DecisionAttemptTracker {
         this.settled.set(d.decisionId, { decisionId: d.decisionId, status: d.status, reason: 'overviewReconciled' });
       }
     }
-    const activePendingIds = new Set(
-      decisions.filter(d => d && d.status === 'pending' && d.actionAllowed && !this.settled.has(d.decisionId)).map(d => d.decisionId)
-    );
+    // Only drop unresolved attempts after positively observing settlement; temporary omission or read-only status
+    // does not prove settlement and must retain the original idempotencyKey for retry.
     for (const [sig, entry] of this.attempts) {
-      if (!activePendingIds.has(entry.decisionId)) this.attempts.delete(sig);
+      if (this.settled.has(entry.decisionId)) this.attempts.delete(sig);
     }
   }
 

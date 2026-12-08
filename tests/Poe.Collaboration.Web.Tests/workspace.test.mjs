@@ -313,6 +313,56 @@ test('DecisionAttemptTracker rejects mismatched-ID and nonterminal HTTP 200 rece
   assert.equal(pendingKeys[0], pendingKeys[1], 'retry after nonterminal HTTP 200 must reuse original idempotencyKey');
 });
 
+test('DecisionAttemptTracker preserves original retry key across temporary read-only and temporarily omitted overviews', async () => {
+  for (const [label, intermediateOverview] of [
+    ['pending with actionAllowed: false', {
+      engineering: { enabled: true, decisions: [{ decisionId: '77000000-0000-4000-8000-000000000008', status: 'pending', actionAllowed: false }] }
+    }],
+    ['temporarily omitted from overview', {
+      engineering: { enabled: true, decisions: [] }
+    }]
+  ]) {
+    const decisionId = '77000000-0000-4000-8000-000000000008';
+    const seenKeys = [];
+    const receipts = new Map();
+    let applied = 0;
+    let dropFirst = true;
+    const tracker = new DecisionAttemptTracker(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const key = body.data.idempotencyKey;
+      seenKeys.push(key);
+      if (!receipts.has(key)) {
+        applied++;
+        receipts.set(key, { decisionId, status: 'approved', reason: 'operatorDecision' });
+      }
+      if (dropFirst) {
+        dropFirst = false;
+        throw new TypeError('lost response after commit');
+      }
+      return Response.json({ schemaVersion: 1, data: receipts.get(key) });
+    });
+
+    await assert.rejects(tracker.submit(decisionId, 'approve'), TypeError);
+    assert.equal(applied, 1);
+    assert.equal(seenKeys.length, 1);
+
+    tracker.reconcile(intermediateOverview);
+    assert.equal(tracker.attempts.size, 1, `key must survive ${label}`);
+    assert.equal(tracker.settled.has(decisionId), false, `${label} must not mark decision settled`);
+
+    const actionableAgain = {
+      engineering: { enabled: true, decisions: [{ decisionId, status: 'pending', actionAllowed: true }] }
+    };
+    tracker.reconcile(actionableAgain);
+    const retry = await tracker.submit(decisionId, 'approve');
+    assert.equal(retry.skipped, false);
+    assert.equal(retry.result.status, 'approved');
+    assert.equal(seenKeys.length, 2, `${label}: retry must send 2 POSTs total`);
+    assert.equal(seenKeys[0], seenKeys[1], `${label}: retry must preserve exact original idempotencyKey`);
+    assert.equal(applied, 1, `${label}: server must apply decision exactly once`);
+  }
+});
+
 test('syncMemoryPanel mounts C29 once, preserves persistent slot across refreshes, updates in place, and unmounts cleanly when disabled', () => {
   function fakeNode(tag) {
     return {

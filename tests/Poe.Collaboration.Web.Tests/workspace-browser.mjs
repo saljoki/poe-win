@@ -577,6 +577,86 @@ try {
     assert.equal(pendingApplied, 1);
     decisionLog.customHandler = null;
 
+    // 2c-temp-readonly & 2c-temp-omitted. Lost approval response followed by temporary read-only
+    // (pending + actionAllowed: false) OR temporary omission from overview must hide controls during the
+    // intermediate state, then reuse the exact original idempotencyKey on retry (2 POSTs, 1 key, 1 application).
+    for (const [label, tempId, makeIntermediate] of [
+      [
+        'temporary read-only overview',
+        '77000000-0000-4000-8000-000000000008',
+        id => [{ decisionId: id, surface: 'engineering', title: 'Temp read-only decision', digest: '8'.repeat(64), status: 'pending', actionAllowed: false }]
+      ],
+      [
+        'temporarily omitted overview',
+        '77000000-0000-4000-8000-000000000009',
+        () => []
+      ]
+    ]) {
+      const pendingItem = { decisionId: tempId, surface: 'engineering', title: `Retry across ${label}`, digest: '9'.repeat(64), status: 'pending', actionAllowed: true };
+      currentOverview = {
+        ...currentOverview,
+        engineering: { ...currentOverview.engineering, decisions: [pendingItem] }
+      };
+      await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+      await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 2`, `timeout waiting for ${label} decision`);
+
+      const keysStart = decisionLog.keys.length;
+      let calls = 0;
+      let applied = 0;
+      decisionLog.customHandler = ({ decisionId, key, res }) => {
+        calls++;
+        if (!decisionLog.receipts.has(key)) {
+          applied++;
+          decisionLog.receipts.set(key, { decisionId, status: 'approved', reason: 'operatorDecision' });
+        }
+        if (calls === 1) {
+          // Next catch-path refreshOverview receives the intermediate (read-only or omitted) overview.
+          currentOverview = {
+            ...currentOverview,
+            engineering: { ...currentOverview.engineering, decisions: makeIntermediate(tempId) }
+          };
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end('{"schemaVersion":1,"data":');
+          return null;
+        }
+        currentOverview = {
+          ...currentOverview,
+          engineering: {
+            ...currentOverview.engineering,
+            decisions: [{ ...pendingItem, status: 'approved', actionAllowed: false }]
+          }
+        };
+        return { status: 200, payload: { schemaVersion: 1, data: decisionLog.receipts.get(key) } };
+      };
+
+      await browser.evalJs(`(() => { const n = document.getElementById('notice'); n.textContent = ''; n.hidden = true; })()`);
+      await browser.evalJs(`document.querySelector('#panel-engineering button[data-decision-id="${tempId}"][data-action="approve"]').click()`);
+      // Controls must disappear during the intermediate read-only / omitted overview.
+      await waitFor(
+        browser,
+        `document.getElementById('notice')?.hidden === false && document.querySelectorAll('#panel-engineering button').length === 0`,
+        `timeout waiting for controls to disappear during ${label}`
+      );
+      assert.equal(applied, 1, `${label}: first POST must commit once`);
+
+      // Next overview brings the pending decision back as actionable; retry must reuse original idempotencyKey.
+      currentOverview = {
+        ...currentOverview,
+        engineering: { ...currentOverview.engineering, decisions: [pendingItem] }
+      };
+      await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+      await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 2`, `timeout waiting for controls to return after ${label}`);
+
+      await browser.evalJs(`document.querySelector('#panel-engineering button[data-decision-id="${tempId}"][data-action="approve"]').click()`);
+      await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 0`, `timeout waiting for retry settlement after ${label}`);
+
+      const sentKeys = decisionLog.keys.slice(keysStart);
+      assert.equal(sentKeys.length, 2, `${label}: retry sequence must produce exactly 2 POSTs`);
+      assert.equal(sentKeys[0], sentKeys[1], `${label}: retry must reuse the exact original idempotencyKey`);
+      assert.equal(applied, 1, `${label}: idempotent retry must apply decision exactly once`);
+      decisionLog.customHandler = null;
+    }
+
     // 2d. Double-click prevention in live DOM + external overview refresh settlement.
     const doubleClickDecisionId = '77000000-0000-4000-8000-000000000003';
     currentOverview = {
