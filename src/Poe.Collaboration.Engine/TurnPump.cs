@@ -17,9 +17,18 @@ public sealed partial class RoomService
     }
 
     sealed record Completion(Guid RoomId, Guid TurnId, TurnResult Result, MessageWrite? Message);
-    // At most one dispatch per host. Keep its exact result (including the generated message ID)
-    // until storage acknowledges; an I/O error may arrive on either side of the commit.
-    Completion? pendingCompletion;
+    // Keep the exact result (including the generated message ID) until storage acknowledges.
+    // An I/O error may arrive on either side of the commit.
+    readonly Dictionary<Guid,Completion> pendingCompletions = [];
+
+    async Task RetryPending(Guid roomId)
+    {
+        if (pendingCompletions.TryGetValue(roomId,out var pending))
+            await PersistCompletion(pending);
+        else if (!fixtureOnly && pendingCompletions.Count!=0)
+            // Preserve the serial host's retry on the next pump call, including a call for another room.
+            await PersistCompletion(pendingCompletions.Values.Single());
+    }
 
     async Task<Room> PersistCompletion(Completion completion)
     {
@@ -29,7 +38,7 @@ public sealed partial class RoomService
         try { ack=await Write(); }
         catch (Exception error) when (error is IOException or ContractException {Code:ErrorCode.Unavailable})
         { ack=await Write(); }
-        pendingCompletion=null;
+        pendingCompletions.Remove(completion.RoomId);
         return ack;
     }
 
@@ -117,8 +126,12 @@ public sealed partial class RoomService
 
     async Task<ActiveTurn?> Prepare(Guid roomId,CancellationToken ct,bool mayAppendGuide=true)
     {
-        if (active!=null) return null;
-        if (pendingCompletion is {} pending) await PersistCompletion(pending);
+        if (activeTurns.Count>=maxConcurrentRooms || activeTurns.ContainsKey(roomId)) return null;
+        await RetryPending(roomId);
+        // A completion that still needs an acknowledgement also reserves a slot. This bounds retained
+        // results when storage remains unavailable while other rooms stop or new rooms are admitted.
+        if (activeTurns.Count + pendingCompletions.Keys.Count(id=>!activeTurns.ContainsKey(id))>=maxConcurrentRooms)
+            return null;
         var room=await store.GetAsync(roomId,ct);
         if (room.State!=RoomState.Running) return null;
         if (room.Mode!=RoomMode.Roundtable || room.Classification!=Classification.NonSensitive || room.PolicyVersion!=policyVersion)
@@ -156,7 +169,9 @@ public sealed partial class RoomService
         request.Validate();
         var claim=await store.ClaimAsync(request,room.Version,ct);
         if (claim.Disposition!=ClaimDisposition.Acquired) return null;
-        return active=new(room,request,deadline,slot+1==slots,schedule.BroadcastHistory,new CancellationTokenSource());
+        var turn=new ActiveTurn(room,request,deadline,slot+1==slots,schedule.BroadcastHistory,new CancellationTokenSource());
+        activeTurns.Add(roomId,turn);
+        return turn;
     }
 
     bool SensitiveResult(TurnResult result) =>
@@ -196,7 +211,8 @@ public sealed partial class RoomService
             agent.Validate();
             if (!agent.Enabled || agent.PolicyStatus!=Entitlement.Permitted || agent.AgentId!=entry.Registration.AgentId ||
                 agent.ProviderId!=entry.Registration.ProviderId || agent.ModelId!=entry.Registration.ModelId ||
-                agent.ExecutionProfile!=entry.Registration.ExecutionProfile || !turn.Room.AllowedProviderIds.Contains(agent.ProviderId) ||
+                agent.ExecutionProfile!=entry.Registration.ExecutionProfile || (fixtureOnly && !IsConcurrentFixture(agent)) ||
+                !turn.Room.AllowedProviderIds.Contains(agent.ProviderId) ||
                 await policy.AuthorizeTurnAsync(caller,turn.Room,agent,turn.Request,cancellation)!=PolicyDecision.Permitted)
                 return (Stopped(TurnStatus.Denied,code:"engine.policyDenied"),null);
 
@@ -249,8 +265,8 @@ public sealed partial class RoomService
         try
         {
             // A turn in flight settles through its own host-stop path (Amendment 2).
-            if (active?.Room.RoomId==roomId) return false;
-            if (pendingCompletion is {} pending) await PersistCompletion(pending);
+            if (activeTurns.ContainsKey(roomId)) return false;
+            await RetryPending(roomId);
             var room=await store.GetAsync(roomId,cancellation);
             if (room.State!=RoomState.Running) return false;
             var schedule=new Schedule(room);
@@ -300,8 +316,9 @@ public sealed partial class RoomService
                     else if (finished>=turn.Request.DeadlineUtc || timeout.IsCancellationRequested)
                     { result=Stopped(TurnStatus.TimedOut,result.Usage); message=null; }
                 }
-                pendingCompletion=new(roomId,turn.Request.TurnId,result,message);
-                var room=await PersistCompletion(pendingCompletion);
+                var completion=new Completion(roomId,turn.Request.TurnId,result,message);
+                pendingCompletions.Add(roomId,completion);
+                var room=await PersistCompletion(completion);
                 // An Unknown pauses a Running room even after the operator paused and started again.
                 if (room.State==RoomState.Running && (turn.InterruptCallbacks==null || unknown))
                 {
@@ -319,7 +336,7 @@ public sealed partial class RoomService
         {
             await gate.WaitAsync();
             Task? callbacks;
-            try { callbacks=turn.InterruptCallbacks; active=null; }
+            try { callbacks=turn.InterruptCallbacks; activeTurns.Remove(roomId); }
             finally { gate.Release(); }
             try { if (callbacks!=null) await callbacks; }
             finally { turn.Stop.Dispose(); }
