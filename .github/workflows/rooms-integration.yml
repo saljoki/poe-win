@@ -26,6 +26,8 @@ jobs:
             dotnet run --project $project.FullName -c Release
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Recover project memory across 150 interrupted writes
+        run: dotnet run --project tests/Poe.Memory.Host.Tests --no-build -c Release -- --crash-stress
       - name: Reopen the Rooms store across a rollback and forward upgrade
         shell: pwsh
         run: ./tests/RoomStoreRollback/Run.ps1
