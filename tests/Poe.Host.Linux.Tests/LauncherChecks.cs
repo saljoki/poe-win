@@ -210,9 +210,33 @@ internal static partial class HostChecks
         fixture.Peer = new(1, 0, 0);
         int dispatched = fixture.Dispatched;
         var refused = await client.LaunchAsync(LauncherProtocol.Registration, request, default);
-        Check(refused.Status is TurnStatus.Denied or TurnStatus.Unknown && refused.Answer == null && fixture.Dispatched == dispatched,
-            "launcher refusing the peer gives the host no answer and no dispatch");
+        Check(refused is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.launcher_lost", Answer: null } && fixture.Dispatched == dispatched,
+            "launcher refusing the peer after the request is written gives Unknown/runtime.launcher_lost and no dispatch");
         fixture.Peer = new(4242, HostUid, HostUid);
+        // A request write that fails after part or all of the frame has left is Unknown, never a denial.
+        foreach (bool whole in new[] { false, true })
+        {
+            int before = fixture.Dispatched;
+            var failing = new LauncherClient(fixture.Path, writeRequest: async (stream, r, ct) =>
+            {
+                using var frame = new MemoryStream();
+                await TurnFrame.WriteAsync(frame, r, ct);
+                var bytes = frame.ToArray();
+                await stream.WriteAsync(whole ? bytes : bytes[..(bytes.Length / 2)], ct);
+                await stream.FlushAsync(ct);
+                throw new IOException("write failed after " + (whole ? "the whole frame" : "part of the frame"));
+            });
+            var written = await failing.LaunchAsync(LauncherProtocol.Registration, request, default);
+            Check(written is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.launcher_lost", Answer: null },
+                "failed request write after " + (whole ? "the whole frame" : "part of the frame") + " is Unknown/runtime.launcher_lost, never Denied");
+            if (whole)
+            {
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                while (fixture.Dispatched == before && timer.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
+                Check(fixture.Dispatched == before + 1, "the launcher did dispatch the whole frame the host saw fail");
+            }
+            else Check(fixture.Dispatched == before, "a partial frame is never dispatched");
+        }
         fixture.Run = (_, _) => throw new IOException("unit lost");
         var lost = await client.LaunchAsync(LauncherProtocol.Registration, request, default);
         Check(lost.Status == TurnStatus.Unknown && lost.DiagnosticCode == "runtime.launcher_lost", "launcher that drops a dispatched turn yields Unknown");

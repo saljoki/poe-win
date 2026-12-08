@@ -8,9 +8,12 @@ namespace Poe.Host.Linux;
 // Once a request has been sent, cancellation never abandons it: the client half-closes, which makes the
 // launcher cancel the turn and kill its unit, then waits a bounded time for the launcher's settled outcome.
 // Unknown (for example runtime.cleanup_unverified) is returned as is; no outcome at all is Unknown too.
-internal sealed class LauncherClient(string socketPath = LauncherProtocol.SocketPath, TimeSpan? settleBound = null) : ITurnLauncher
+internal sealed class LauncherClient(string socketPath = LauncherProtocol.SocketPath, TimeSpan? settleBound = null,
+    Func<Stream, TurnRequest, CancellationToken, Task>? writeRequest = null) : ITurnLauncher
 {
     readonly TimeSpan settle = settleBound ?? LauncherProtocol.CancelSettleBound;
+    // Test seam only: production always writes the frame with TurnFrame.WriteAsync.
+    readonly Func<Stream, TurnRequest, CancellationToken, Task> write = writeRequest ?? TurnFrame.WriteAsync;
 
     public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
     {
@@ -27,8 +30,8 @@ internal sealed class LauncherClient(string socketPath = LauncherProtocol.Socket
         // whole frame, so the launcher may have dispatched it: that is Unknown, never a denial.
         try
         {
-            using var write = new CancellationTokenSource(LauncherProtocol.RequestReadTimeout);
-            await TurnFrame.WriteAsync(stream, request, write.Token);
+            using var bound = new CancellationTokenSource(LauncherProtocol.RequestReadTimeout);
+            await write(stream, request, bound.Token);
         }
         catch (Exception e) when (e is IOException or SocketException or OperationCanceledException)
         { return Stop(TurnStatus.Unknown, "runtime.launcher_lost"); }
