@@ -104,19 +104,21 @@ public sealed class SqliteReceiptStore : IDisposable
         return Convert.ToInt64(command.ExecuteScalar());
     }
 
-    // True for a genuinely unclaimed file: no schema objects and no application id or user version set by anyone. Otherwise
-    // the file must already be this store: its application id and user version, exactly its schema objects, its owner
-    // marker and a supported schema. Checked before any write or journal change, so a foreign or altered database is left
-    // exactly as it was.
+    // True for a genuinely unclaimed file: no schema objects at all (not even SQLite's own, such as the sqlite_sequence or
+    // sqlite_stat1 another application's dropped tables leave behind) and no application id or user version set by anyone.
+    // Otherwise the file must already be this store: its application id and user version, exactly its schema objects (here
+    // SQLite's own are ignored, since the store's AUTOINCREMENT creates sqlite_sequence), its owner marker and a supported
+    // schema. Checked before any write or journal change, so a foreign or altered database is left exactly as it was.
     static bool Owned(SqliteConnection connection)
     {
         long applicationId = Pragma(connection, "application_id"), userVersion = Pragma(connection, "user_version");
+        using (var raw = Command(connection, "SELECT count(*) FROM sqlite_master"))
+            if (Convert.ToInt64(raw.ExecuteScalar()) == 0)
+            {
+                if (applicationId != 0 || userVersion != 0) throw new InvalidDataException("Not a tool receipt store.");
+                return true;
+            }
         var objects = SchemaObjects(connection);
-        if (objects.Length == 0)
-        {
-            if (applicationId != 0 || userVersion != 0) throw new InvalidDataException("Not a tool receipt store.");
-            return true;
-        }
         if (applicationId != ApplicationId) throw new InvalidDataException("Not a tool receipt store.");
         if (userVersion != long.Parse(Schema, System.Globalization.CultureInfo.InvariantCulture)) throw new InvalidDataException("Unsupported tool receipt store schema.");
         if (!objects.SequenceEqual(Expected.Value)) throw new InvalidDataException("Not a tool receipt store.");

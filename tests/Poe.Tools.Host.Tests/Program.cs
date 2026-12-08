@@ -299,6 +299,23 @@ try
             "an empty file claimed by another application (" + name + ") is refused with its header, objects and journal mode unchanged");
     }
 
+    // ---- Review of 4563b30: a file whose only objects are SQLite's own is not unclaimed ----
+    foreach (var (name, sql, left) in new[] {
+        ("dropped-autoincrement.db", "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO t(v) VALUES ('x'); DROP TABLE t;", "table:sqlite_sequence"),
+        ("dropped-analyze.db", "CREATE TABLE t(v TEXT); CREATE INDEX t_v ON t(v); INSERT INTO t VALUES ('x'); ANALYZE; DROP TABLE t;", "table:sqlite_stat1") })
+    {
+        string path = Path.Combine(root, name);
+        using (var f = new SqliteConnection("Data Source=" + path + ";Pooling=False"))
+        {
+            f.Open(); using var c = f.CreateCommand(); c.CommandText = sql; c.ExecuteNonQuery();
+        }
+        var original = RawFile(path);
+        bool refusedLeftover;
+        try { SqliteReceiptStore.Open(path).Dispose(); refusedLeftover = false; } catch (InvalidDataException) { refusedLeftover = true; }
+        Check(refusedLeftover && original.Objects == left && original.AppId == 0 && original.Version == 0 && original.Journal == "delete" && RawFile(path) == original,
+            "a file left with only SQLite's own " + left[6..] + " (" + name + ") is refused with its objects, header, journal and bytes unchanged");
+    }
+
     // ---- Review of 9ad3eb4: a marked store must have exactly the schema the broker uses ----
     foreach (var (name, tamper) in new[] {
         ("renamed-column.db", "ALTER TABLE receipts RENAME COLUMN digest TO old_digest;"),
@@ -408,6 +425,23 @@ static (long AppId, long Version, string Journal, string State) Header(string pa
         state += "#" + meta.ExecuteScalar();
     }
     return (r.GetInt64(0), r.GetInt64(1), r.GetString(2), state);
+}
+
+// The file's header ids, journal mode and every schema object including SQLite's own, plus a hash of its bytes.
+static (long AppId, long Version, string Journal, string Objects, string Bytes) RawFile(string path)
+{
+    string bytes = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+    using var raw = new SqliteConnection("Data Source=" + path + ";Mode=ReadOnly;Pooling=False");
+    raw.Open();
+    using var cmd = raw.CreateCommand();
+    cmd.CommandText = """
+        SELECT (SELECT application_id FROM pragma_application_id), (SELECT user_version FROM pragma_user_version),
+               (SELECT journal_mode FROM pragma_journal_mode),
+               coalesce((SELECT group_concat(type || ':' || name, '|') FROM (SELECT * FROM sqlite_master ORDER BY name)), '')
+        """;
+    using var r = cmd.ExecuteReader();
+    r.Read();
+    return (r.GetInt64(0), r.GetInt64(1), r.GetString(2), r.GetString(3), bytes);
 }
 
 static Guid host2Key(TurnBinding binding, string path) =>
