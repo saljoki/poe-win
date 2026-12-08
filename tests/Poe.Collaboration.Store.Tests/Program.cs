@@ -6,7 +6,7 @@ using Microsoft.Data.Sqlite;
 using Poe.Collaboration.Store;
 using Poe.Contracts;
 
-internal static class Program
+internal static partial class Program
 {
     static readonly CancellationToken None = default;
     static readonly Caller Operator = new(Guid.NewGuid());
@@ -71,6 +71,7 @@ internal static class Program
         if (args is ["--crash-fixture", var path, var stage]) return CrashChild(path, stage);
         if (args is ["--crash-repeat", var n]) return int.TryParse(n, out var count) && count > 0 ? CrashRepeat(count) : 2;
         if (args.Length != 0) return 2;
+        VerifyActiveTurnLookup();
         var dir = FixtureDirectory.Create();
         try
         {

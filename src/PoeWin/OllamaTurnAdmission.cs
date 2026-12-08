@@ -1,0 +1,118 @@
+using System.Collections.Immutable;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Poe.Collaboration.Store;
+using Poe.Contracts;
+using Poe.Policy;
+using Poe.Providers.Additional;
+using Poe.Usage;
+
+namespace PoeWin;
+
+// Independent protected C27 inputs. Only the host reads these records; they are never HTTP DTOs.
+internal sealed record OllamaEnrollmentRecord(int Version, OllamaInstallation Installation, AgentPolicyPin PolicyPin);
+internal sealed record OllamaTurnConsent(int Version, long RoomVersion, int OutputTokens, ApprovalRecord Decision);
+internal sealed record OllamaAdmission(OllamaInstallation Installation, OllamaPermit Permit, UsageScope Scope,
+    long GrantRevision, int Ceiling);
+
+// One instance per dispatch. The canonical engine request is checked against the stored C02 claim.
+internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolicyEngine policy, UsageLedger usage,
+    string recordsDirectory, Caller coordinator, Guid approver, TurnRequest engineTurn,
+    RuntimeCapabilityAdvertisement runtime, ImmutableArray<string> configuredCapabilities, bool enableSyntheticExercise, TimeProvider clock)
+{
+    internal const string Destination = "local.ollama-coordinator-gateway";
+    internal static readonly JsonSerializerOptions RecordFormat = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true, MaxDepth = 16
+    };
+
+    // The host supplies a private root below a protected parent. File names are derived solely from validated IDs.
+    T Read<T>(string name)
+    {
+        if (!Path.IsPathFullyQualified(recordsDirectory) || (OperatingSystem.IsWindows() &&
+            (!char.IsAsciiLetter(recordsDirectory[0]) || recordsDirectory[1] != ':' || recordsDirectory.AsSpan(2).Contains(':') ||
+             new DriveInfo(recordsDirectory[..2]).DriveType != DriveType.Fixed)))
+            throw new InvalidDataException("Local Ollama control directory required.");
+        var root = new DirectoryInfo(recordsDirectory);
+        RoomsPilot.CheckPrivate(root);
+        var path = Path.Combine(root.FullName, name);
+        RoomsPilot.CheckPrivate(new FileInfo(path));
+        using var file = OperatorFile.OpenRead(path);
+        long length = file.Length;
+        if (length is < 2 or > 32768) throw new InvalidDataException("Invalid Ollama control record length.");
+        byte[] bytes = new byte[(int)length];
+        file.ReadExactly(bytes);
+        if (file.ReadByte() != -1) throw new InvalidDataException("Ollama control record changed.");
+        return JsonSerializer.Deserialize<T>(bytes, RecordFormat) ?? throw new InvalidDataException("Missing Ollama control record.");
+    }
+
+    internal static ApprovalSubject Subject(OllamaEnrollmentRecord enrollment, Room room, string turnSha256,
+        Guid turn, int outputTokens, long grantRevision) => new(room.RoomId, turn, enrollment.PolicyPin.ComputeIdentityDigest(),
+            PolicyDigest.Of("ollama-turn-export", new { Destination, room.ProjectId, turnSha256, outputTokens, enrollment.Installation }),
+            room.PolicyVersion, grantRevision, enrollment.Installation.Revision, room.Version);
+
+    internal OllamaAdmission? Inspect(Guid agentId, Guid turnId, string requestSha256)
+    {
+        if (!enableSyntheticExercise || runtime is null) return null;
+        try
+        {
+            engineTurn.Validate();
+            if (agentId != engineTurn.AgentId || turnId != engineTurn.TurnId || engineTurn.Mode != RoomMode.Roundtable ||
+                !engineTurn.AllowedCapabilities.IsEmpty ||
+                engineTurn.Context.Messages.Any(m => m.Visibility != Visibility.Room || !m.RecipientIds.IsEmpty || SecretScan.Matches(m.Content)) ||
+                OllamaPermit.Digest(engineTurn) != requestSha256) return null;
+            var enrollment = Read<OllamaEnrollmentRecord>(agentId.ToString("N") + ".enrollment.json");
+            var pin = enrollment.Installation;
+            var policyPin = enrollment.PolicyPin;
+            pin.Agent.Validate();
+            if (enrollment.Version != 1 || !pin.Allows(pin.Agent) || agentId != pin.Agent.AgentId ||
+                policyPin.AgentId != agentId || policyPin.ProviderId != pin.Agent.ProviderId || policyPin.ModelId != pin.Agent.ModelId ||
+                policyPin.ExecutionProfile != pin.Agent.ExecutionProfile || policyPin.EnrollmentRevision != pin.Revision ||
+                policyPin.Isolation != IsolationTier.PerPairEgressFiltered || policyPin.PaidApiExplicitOptIn) return null;
+            // C28 currently has no billing classification for a real local deployment. Only the published
+            // synthetic model can exercise this enrollment. No subscription or paid route is substituted.
+            if (policyPin.Billing != BillingMode.Fixture || pin.Agent.ModelId != LocalProvider.Model) return null;
+            var consent = Read<OllamaTurnConsent>(turnId.ToString("N") + ".approval.json");
+            if (consent.Version != 1 || consent.OutputTokens is < 1 or > LocalProvider.MaxOutputTokens) return null;
+            var room = rooms.FindActiveTurnAsync(engineTurn.RoomId, consent.RoomVersion, turnId, agentId, requestSha256, default).GetAwaiter().GetResult();
+            if (room?.ProjectId is not Guid project || room.Classification != Classification.NonSensitive ||
+                room.Mode != RoomMode.Roundtable || !room.AllowedProviderIds.Contains(pin.Agent.ProviderId)) return null;
+            var egress = policy.AuthorizeEgress(new(coordinator, project, room.RoomId, turnId, room.PolicyVersion, room.Classification,
+                policyPin, policyPin.ComputeIdentityDigest(), pin.Revision, configuredCapabilities, Destination,
+                FromProviderProcess: false, RuntimeAdvertisement: runtime));
+            // C02's one_host_slot and one_live_turn indexes bound this scheduler to one running room/turn.
+            if (!egress.IsPermitted || egress.GrantIds.IsEmpty) return null;
+            var now = clock.GetUtcNow();
+            var subject = Subject(enrollment, room, requestSha256, turnId, consent.OutputTokens, egress.GrantRevision);
+            if (!PolicyApprovals.Verify(consent.Decision, subject, now, approver, egress.GrantRevision).IsPermitted) return null;
+            var expiry = engineTurn.DeadlineUtc < consent.Decision.ExpiresUtc ? engineTurn.DeadlineUtc : consent.Decision.ExpiresUtc;
+            if (expiry <= now) return null;
+            var permit = new OllamaPermit(pin.EnrollmentId, pin.Revision, room.RoomId, turnId, agentId, pin.Agent.ProviderId,
+                requestSha256, room.Classification, consent.OutputTokens, expiry);
+            // C30 counts input and output. The adapter enforces the pin's whole-context upper bound before reservation.
+            return new(pin, permit, new(project, room.RoomId, pin.Agent.ProviderId), egress.GrantRevision, pin.ContextTokens);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    internal bool IsCurrent(OllamaAdmission expected)
+    {
+        var permit = expected.Permit;
+        var current = Inspect(permit.AgentId, permit.TurnId, permit.RequestSha256);
+        return current != null && current.Permit == permit && current.Scope == expected.Scope &&
+            current.GrantRevision == expected.GrantRevision && current.Ceiling == expected.Ceiling &&
+            PolicyDigest.Of("ollama-installation", current.Installation) == PolicyDigest.Of("ollama-installation", expected.Installation);
+    }
+
+    // Admission alone never opens a transport. All uncertain outcomes retain the durable charge.
+    internal bool ReserveFixtureDispatch(OllamaAdmission expected)
+    {
+        if (!IsCurrent(expected)) return false;
+        try
+        {
+            return usage.Reserve(expected.Permit.TurnId, expected.Scope, expected.Ceiling) == Admission.Granted && IsCurrent(expected);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
+}

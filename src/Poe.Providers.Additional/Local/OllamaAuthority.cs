@@ -11,7 +11,7 @@ public sealed record OllamaInstallation(Guid EnrollmentId, long Revision, AgentR
     string BrokerSid, string IsolationPolicySha256, string ModelSha256, string LicenseSha256, int ContextTokens,
     int TemplateReserve)
 {
-    internal bool Allows(AgentRegistration expected)
+    public bool Allows(AgentRegistration expected)
     {
         static bool Digest(string? value) => value is { Length: 64 } && value.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
         static bool Account(string? value) => value is { Length: <= 128 } && Regex.IsMatch(value,
