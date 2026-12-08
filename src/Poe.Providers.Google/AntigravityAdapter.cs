@@ -54,10 +54,14 @@ public sealed class AntigravityAdapter : IProviderAdapter
         : this(AntigravityRoute.Fixture, FixtureProfile, registration, new(true, true, true, null, true), roomPolicy, launcher, clock) { }
 
     // For the Windows composition root (C27) only, which builds the launcher from an enrolled seat. Always the native
-    // subscription route, so a seat launcher is never paired with a route that skips the enrollment gates.
-    internal static AntigravityAdapter ForWindowsSeat(AgentRegistration registration, AntigravityEnrollment enrollment,
-        Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock) =>
-        new(AntigravityRoute.NativeSubscription, NativeProfile, registration, enrollment, roomPolicy, launcher, clock);
+    // subscription route, so a seat launcher is never paired with a route that skips the enrollment gates. It takes only a
+    // routine grant (EvaluateRoutine), never pilot eligibility or an AntigravityEnrollment the caller holds or builds.
+    internal static AntigravityAdapter ForWindowsSeat(AgentRegistration registration, AntigravityRoutineEnrollment enrollment,
+        Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock)
+    {
+        ArgumentNullException.ThrowIfNull(enrollment);
+        return new(AntigravityRoute.NativeSubscription, NativeProfile, registration, enrollment.Items, roomPolicy, launcher, clock);
+    }
 
     // For C27 only: the one-time operator pilot. Takes pilot eligibility (never a routine enrollment) and serves exactly
     // the one approved pilot room; every other room is refused. C27 records the grant durably and consumes it once.

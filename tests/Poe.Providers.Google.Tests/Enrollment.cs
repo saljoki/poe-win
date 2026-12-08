@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Reflection;
 using System.Text;
 using Poe.Providers.Google;
 
@@ -17,6 +18,20 @@ internal static class Enrollment
         "\"runtimeReview\":\"https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002\"," +
         "\"pilot\":" + (pilot ?? "null") + (overrides ?? "") + "}";
 
+    // In-memory evidence for the adapter-level handoff checks: a record with no pilot, the same record after a clean pilot,
+    // and the synthetic pin and approval references both are checked against. No file or executable is involved.
+    internal static (AntigravityEnrollmentRecord PilotOnly, AntigravityEnrollmentRecord Piloted, AntigravityClientPin Pin, AntigravityApprovals Approvals, DateTimeOffset Now) Evidence()
+    {
+        byte[] bytes = Encoding.ASCII.GetBytes("synthetic agy build 1.9.3");
+        var pin = new AntigravityClientPin("1.9.3", Convert.ToHexStringLower(SHA256.HashData(bytes)), Convert.ToHexStringLower(SHA512.HashData(bytes)));
+        string Fill(string json) => json.Replace("VERSION", pin.Version).Replace("SHA256", pin.Sha256).Replace("SHA512", pin.ManifestSha512);
+        var approvals = new AntigravityApprovals("https://github.com/saljoki/poe-win/issues/115#issuecomment-7000000001", DateTimeOffset.Parse("2026-12-07T06:04:06Z"),
+            "https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234", "https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002");
+        string pilot = "{\"runUtc\":\"2026-12-08T10:00:00+00:00\",\"reportedModel\":\"gemini-4-neon-high\",\"creditsBefore\":500,\"creditsAfter\":500}";
+        return (AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json()))), AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(pilot: pilot)))),
+            pin, approvals, DateTimeOffset.Parse("2026-12-09T00:00:00Z"));
+    }
+
     internal static void Run(string root, Action<bool, string> check)
     {
         string dir = Directory.CreateDirectory(Path.Combine(root, "enrollment")).FullName;
@@ -31,7 +46,7 @@ internal static class Enrollment
         AntigravityEnrollment Eval(string json, AntigravityClientPin? against = null, bool routine = false, AntigravityApprovals? with = null)
         {
             var record = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(json, pin)));
-            return routine ? record.EvaluateRoutine(against ?? pin, with ?? approvals, now) : record.EvaluatePilot(against ?? pin, with ?? approvals, now).Items;
+            return routine ? record.EvaluateRoutine(against ?? pin, with ?? approvals, now).Items : record.EvaluatePilot(against ?? pin, with ?? approvals, now).Items;
         }
 
         // ---- Pin ----
@@ -108,13 +123,15 @@ internal static class Enrollment
             "enrollment: a clean pilot admits routine use and closes the one-off pilot admission");
         var pilotRecord = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin)));
         var eligibility = pilotRecord.EvaluatePilot(pin, approvals, now);
-        check(eligibility.Eligible && !typeof(AntigravityEnrollment).IsAssignableFrom(typeof(AntigravityPilotEligibility)) &&
-              typeof(AntigravityAdapter).GetMethod("ForWindowsSeat", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
-                  .GetParameters().Single(p => p.Name == "enrollment").ParameterType == typeof(AntigravityEnrollment),
-            "enrollment: pilot eligibility is its own type; the routine seat factory takes only a routine enrollment");
-        check(!pilotRecord.EvaluateRoutine(pin, approvals, now).NoPaidRouteVerified, "enrollment: the same record without pilot evidence never yields a routine enrollment");
+        check(eligibility.Eligible && !typeof(AntigravityRoutineEnrollment).IsAssignableFrom(typeof(AntigravityPilotEligibility)) &&
+              typeof(AntigravityAdapter).GetMethod("ForWindowsSeat", BindingFlags.NonPublic | BindingFlags.Static)!
+                  .GetParameters().Single(p => p.Name == "enrollment").ParameterType == typeof(AntigravityRoutineEnrollment),
+            "enrollment: pilot eligibility is its own type; the routine seat factory takes only a routine grant");
+        check(!pilotRecord.EvaluateRoutine(pin, approvals, now).Permitted && !pilotRecord.EvaluateRoutine(pin, approvals, now).Items.NoPaidRouteVerified,
+            "enrollment: the same record without pilot evidence never yields a routine enrollment");
         check(!AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(pilot: good), pin))).EvaluatePilot(pin, approvals, now).Eligible,
             "enrollment: once pilot evidence exists no second pilot is authorised");
+        Handoff(check);
         string yearOne = Json(pilot: P("0001-01-01T00:00:00+00:00", "gemini-4-neon-high", 500, 500)).Replace("2026-12-07T18:00:00+00:00", "0001-01-01T00:00:00+00:00");
         check(!Eval(yearOne, routine: true).NoPaidRouteVerified && !Eval(yearOne, routine: true).PermissionEstablished,
             "enrollment: a record and pilot both dated year 1 are refused");
@@ -216,5 +233,40 @@ internal static class Enrollment
         string fresh = Directory.CreateDirectory(Path.Combine(dir, "turn2")).FullName;
         check(AntigravityLaunch.Prepare(exe, Path.Combine(dir, "paid"), fresh, "p", pin, out why) is null && why!.StartsWith("antigravity.profile", StringComparison.Ordinal),
             "launch: a profile that turns credits on is refused");
+    }
+
+    // The C27 handoff, seen as the composition root sees it: Poe.Runtime.Windows.Collaboration is a friend assembly, as this
+    // test assembly is, so it reaches every internal member. Nothing it can take from pilot eligibility, or build itself,
+    // may be accepted by the routine seat factory. This is structural, so it holds whatever the client-pin gate later says.
+    static void Handoff(Action<bool, string> check)
+    {
+        const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        static bool Friend(MemberInfo m) => m switch {
+            MethodBase b => b.IsPublic || b.IsAssembly || b.IsFamilyOrAssembly,
+            FieldInfo f => f.IsPublic || f.IsAssembly || f.IsFamilyOrAssembly,
+            PropertyInfo p => p.GetMethod is { } g && Friend(g),
+            _ => false };
+        static Type? Yields(MemberInfo m) => m switch {
+            MethodInfo x => x.ReturnType, PropertyInfo p => p.PropertyType, FieldInfo f => f.FieldType, _ => null };
+        var assembly = typeof(AntigravityAdapter).Assembly;
+        var members = assembly.GetTypes().SelectMany(t => t.GetMembers(All)).Where(Friend).ToList();
+        var routineFactory = typeof(AntigravityAdapter).GetMethod("ForWindowsSeat", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var grant = routineFactory.GetParameters().Single(p => p.Name == "enrollment").ParameterType;
+
+        check(typeof(AntigravityPilotEligibility).GetMembers(All).Where(Friend).All(m => Yields(m) is not { } y || !grant.IsAssignableFrom(y)),
+            "handoff: nothing a friend can read from pilot eligibility is accepted by the routine seat factory");
+        check(grant.GetConstructors(All).All(c => !Friend(c)), "handoff: a friend cannot construct the routine grant");
+        check(typeof(AntigravityPilotEligibility).GetConstructors(All).All(c => !Friend(c)) &&
+              members.Where(m => Yields(m) == typeof(AntigravityPilotEligibility)).All(m => m is MethodInfo x &&
+                  (x.DeclaringType == typeof(AntigravityEnrollmentRecord) || x.GetParameters().FirstOrDefault()?.ParameterType == typeof(AntigravityEnrollmentRecord))),
+            "handoff: a friend cannot forge pilot eligibility; it comes only from pilot evaluation of an enrollment record");
+        check(members.Where(m => Yields(m) is { } y && grant.IsAssignableFrom(y)).All(m =>
+                m is MethodInfo x && (x.DeclaringType == typeof(AntigravityEnrollmentRecord) || x.GetParameters().Any(p => p.ParameterType == typeof(AntigravityEnrollmentRecord))) &&
+                x.Name.Contains("Routine", StringComparison.Ordinal) || m is MethodInfo e && e.DeclaringType == grant && e.Name == "Evaluate" &&
+                e.GetParameters().FirstOrDefault()?.ParameterType == typeof(AntigravityEnrollmentRecord)),
+            "handoff: the only friend-visible source of a routine grant is routine evaluation of an enrollment record");
+        check(members.OfType<MethodBase>().Where(m => m is ConstructorInfo { DeclaringType: var d } && d == typeof(AntigravityAdapter) || m is MethodInfo { ReturnType: var r } && r == typeof(AntigravityAdapter))
+                .All(m => m.GetParameters().All(p => p.ParameterType != typeof(AntigravityEnrollment))),
+            "handoff: no friend-visible seat factory accepts a bare enrollment view, from pilot eligibility or built by hand");
     }
 }

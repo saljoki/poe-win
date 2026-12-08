@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 namespace Poe.Providers.Google;
 
 // The operator's enrollment evidence for the native subscription route, written once by the operator at enrollment and
-// kept in a protected operator file. Nothing in it is a credential. Evaluate turns it into AntigravityEnrollment; every
+// kept in a protected operator file. Nothing in it is a credential. EvaluateRoutine and EvaluatePilot turn it into a grant; every
 // item it cannot establish stays false, so the adapter keeps the route off and names the first thing missing.
 public sealed record AntigravityEnrollmentRecord(
     int SchemaVersion,
@@ -76,9 +76,18 @@ public sealed record AntigravityEnrollmentRecord(
         return (permission, subscription, settings, client ? pin!.Version : null, containment);
     }
 
-    // Routine use: the only result the routine seat factory (ForWindowsSeat) accepts. It needs a completed pilot that
-    // reported the pinned model, ran between this record and now, and spent no credits; until then no-paid-route is off.
-    public AntigravityEnrollment EvaluateRoutine(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
+    // Routine use: needs a completed pilot that reported the pinned model, ran between this record and now, and spent no
+    // credits; until then no-paid-route is off. The result is the only thing the routine seat factory (ForWindowsSeat) takes.
+    public AntigravityRoutineEnrollment EvaluateRoutine(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now) =>
+        AntigravityRoutineEnrollment.Evaluate(this, pin, approvals, now);
+
+    // Pilot use: eligibility for the first operator-approved pilot only, while no pilot evidence exists. It is a distinct
+    // type that the routine factory cannot take; the pilot seat factory binds it to one approved room, and C27 must record
+    // the pilot grant durably and consume it once (google.md, Integration requirements).
+    public AntigravityPilotEligibility EvaluatePilot(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now) =>
+        AntigravityPilotEligibility.Evaluate(this, pin, approvals, now);
+
+    internal AntigravityEnrollment RoutineItems(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
     {
         var c = Common(pin, approvals, now);
         bool pilotClean = Pilot is { } p && p.CreditsBefore >= 0 && p.CreditsAfter == p.CreditsBefore &&
@@ -86,23 +95,46 @@ public sealed record AntigravityEnrollmentRecord(
         return new(c.Permission, c.Subscription, c.Settings && pilotClean, c.Client, c.Containment);
     }
 
-    // Pilot use: eligibility for the first operator-approved pilot only, while no pilot evidence exists. It is a distinct
-    // type that the routine factory cannot take; the pilot seat factory binds it to one approved room, and C27 must record
-    // the pilot grant durably and consume it once (google.md, Integration requirements).
-    public AntigravityPilotEligibility EvaluatePilot(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
+    internal AntigravityEnrollment PilotItems(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
     {
         var c = Common(pin, approvals, now);
-        return new(new(c.Permission, c.Subscription, c.Settings && Pilot is null, c.Client, c.Containment));
+        return new(c.Permission, c.Subscription, c.Settings && Pilot is null, c.Client, c.Containment);
     }
 }
 
-// Eligibility to run the one-time operator pilot. Constructed only by EvaluatePilot; it is not an AntigravityEnrollment.
+// The two grants C27 receives. The composition root (Poe.Runtime.Windows.Collaboration) is a friend assembly and reaches
+// every internal member, so each grant's constructor is private and its only source is the matching evaluation of an
+// enrollment record. Items is a read-only view for the seat factories and checks: no seat factory accepts an
+// AntigravityEnrollment, so reading one, or building one by hand, grants nothing.
+
+// Routine use: the only thing the routine seat factory (ForWindowsSeat) accepts. Pilot eligibility is never one.
+public sealed class AntigravityRoutineEnrollment
+{
+    internal AntigravityEnrollment Items { get; }
+    AntigravityRoutineEnrollment(AntigravityEnrollment items) => Items = items;
+    internal static AntigravityRoutineEnrollment Evaluate(AntigravityEnrollmentRecord record, AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        return new(record.RoutineItems(pin, approvals, now));
+    }
+    public bool Permitted => Complete(Items);
+    internal static bool Complete(AntigravityEnrollment items) =>
+        items is { PermissionEstablished: true, SubscriptionLoginVerified: true, NoPaidRouteVerified: true, ContainmentVerified: true, VerifiedClientVersion: not null };
+    public override string ToString() => $"AntigravityRoutineEnrollment {{ Permitted = {Permitted} }}";
+}
+
+// Eligibility to run the one-time operator pilot: taken only by the pilot seat factory (ForPilotSeat), which binds it to
+// one approved room. It is not, and cannot be turned into, a routine grant.
 public sealed class AntigravityPilotEligibility
 {
     internal AntigravityEnrollment Items { get; }
-    internal AntigravityPilotEligibility(AntigravityEnrollment items) => Items = items;
-    public bool Eligible => Items is { PermissionEstablished: true, SubscriptionLoginVerified: true, NoPaidRouteVerified: true, ContainmentVerified: true } &&
-        Items.VerifiedClientVersion is not null;
+    AntigravityPilotEligibility(AntigravityEnrollment items) => Items = items;
+    internal static AntigravityPilotEligibility Evaluate(AntigravityEnrollmentRecord record, AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        return new(record.PilotItems(pin, approvals, now));
+    }
+    public bool Eligible => AntigravityRoutineEnrollment.Complete(Items);
     public override string ToString() => $"AntigravityPilotEligibility {{ Eligible = {Eligible} }}";
 }
 
