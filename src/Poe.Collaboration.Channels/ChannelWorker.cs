@@ -52,6 +52,24 @@ public sealed record ChannelRoute(Destination Destination, Caller Operator, stri
 
 public sealed record WorkerHealth(ChatChannel Channel, bool Running, long Handled, long Refused, long Faults, DateTimeOffset? LastFaultUtc);
 
+// Plug-in and host results are enumerated with their bound enforced during enumeration. Count is never trusted, and
+// nothing larger than the bound is ever materialised.
+internal static class Bounded
+{
+    // At most max items, or null when the source is missing or yields more than max.
+    internal static T[]? Take<T>(IEnumerable<T>? source, int max)
+    {
+        if (source is null) return null;
+        var items = new List<T>();
+        foreach (var item in source)
+        {
+            if (items.Count == max) return null;
+            items.Add(item);
+        }
+        return [.. items];
+    }
+}
+
 // Credential screening before anything enters a room from a channel or leaves through one. The host screen is
 // authoritative; these patterns add the transport credentials this package itself is near. A screen that throws or
 // cannot finish counts as a match.
@@ -79,7 +97,7 @@ internal static class SecretScreen
 /// </summary>
 public sealed class ChannelWorker : IDisposable
 {
-    public const int MaxBatch = 64;
+    public const int MaxBatch = 64, MaxGrants = 64;
     readonly ChannelRoute route;
     readonly IChannelTransport transport;
     readonly ChannelPolicy policy;
@@ -132,10 +150,15 @@ public sealed class ChannelWorker : IDisposable
         Interlocked.Read(ref faults),
         Interlocked.Read(ref lastFaultTicks) is var ticks and > 0 ? new DateTimeOffset(ticks, TimeSpan.Zero) : null);
 
+    // Whenever a disabled enrollment is observed (here or inside the bridge), the selection pin is dropped, as C12 drops
+    // its selection: a re-enabled enrollment needs a fresh /room select.
     bool Enabled()
     {
-        try { return policy.Enabled(); }
-        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+        bool on;
+        try { on = policy.Enabled(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { on = false; }
+        if (!on) selectedPin = null;
+        return on;
     }
 
     void Audit(Guid? room, string code)
@@ -221,8 +244,9 @@ public sealed class ChannelWorker : IDisposable
         var target = new GrantScope(room, null, null);
         var wanted = new ResourceScope(ResourceKind.Destination, destinationId, ResourceEffect.Export);
         Grant? chosen = null;
-        foreach (var grant in policy.EgressGrants(room) ?? [])
+        foreach (var grant in Bounded.Take(policy.EgressGrants(room), MaxGrants) ?? [])
         {
+            if (grant is null) continue;
             try { grant.Validate(); } catch (ContractException) { continue; }
             // A valid grant carries network.egress whenever it names a Destination resource (C26 Grant.Validate).
             if (grant.Scope.Covers(target) && grant.Live(now) && grant.Resources.Contains(wanted) &&
@@ -274,14 +298,17 @@ public sealed class ChannelWorker : IDisposable
         {
             while (!cancellation.IsCancellationRequested)
             {
-                IReadOnlyList<InboundEvent>? batch = null;
+                InboundEvent[]? batch = null;
                 try
                 {
                     using var poll = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                     // A poll that outlives its timeout is abandoned, so a hung transport cannot hold the worker forever.
                     poll.CancelAfter(pollTimeout);
-                    batch = await transport.ReceiveAsync(poll.Token).WaitAsync(poll.Token);
-                    if (batch is null || batch.Count > MaxBatch) { batch = null; Audit(null, "transport.batch-refused"); }
+                    var received = await transport.ReceiveAsync(poll.Token).WaitAsync(poll.Token);
+                    // The batch is enumerated once, bounded while enumerating and off this worker's path, under the same
+                    // timeout: a lying Count, a throwing enumerator or a hanging one is refused here and never dispatched.
+                    batch = await Task.Run(() => Bounded.Take(received, MaxBatch), CancellationToken.None).WaitAsync(poll.Token);
+                    if (batch is null) Audit(null, "transport.batch-refused");
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { break; }
                 catch (Exception e) when (e is not OutOfMemoryException) { Fault(); Audit(null, "transport.receive-failed"); }

@@ -12,7 +12,9 @@ internal sealed class FakeTransport(ChatChannel channel, string account, bool li
     public ChatChannel Channel => channel;
     public string Account => account;
     public bool Live => live;
-    public volatile bool FailSend, FailReceive, HangReceive, NullBatch, OversizeBatch;
+    public volatile bool FailSend, FailReceive, HangReceive, NullBatch, OversizeBatch, LyingBatch, ThrowingBatch, HangingBatch;
+    // Valid-looking events a lying batch yields beyond its reported Count.
+    public Func<int, byte[]>? LyingEvent;
     public TaskCompletionSource? HangSend;
     public int Receives;
 
@@ -27,6 +29,9 @@ internal sealed class FakeTransport(ChatChannel channel, string account, bool li
         if (HangReceive) await new TaskCompletionSource().Task;
         if (NullBatch) return null!;
         if (OversizeBatch) return Enumerable.Repeat(new InboundEvent(new byte[] { 1 }, true), ChannelWorker.MaxBatch + 1).ToList();
+        if (LyingBatch) return new Rogue<InboundEvent>(1, () => Enumerable.Range(0, ChannelWorker.MaxBatch + 6).Select(i => new InboundEvent(LyingEvent!(i), true)));
+        if (ThrowingBatch) return new Rogue<InboundEvent>(1, Rogue<InboundEvent>.Throwing);
+        if (HangingBatch) return new Rogue<InboundEvent>(1, Rogue<InboundEvent>.Hanging);
         var batch = new List<InboundEvent>();
         lock (gate) while (batch.Count < ChannelWorker.MaxBatch && inbox.TryDequeue(out var next)) batch.Add(next);
         if (batch.Count == 0) await Task.Delay(5, cancellation);
@@ -40,6 +45,27 @@ internal sealed class FakeTransport(ChatChannel channel, string account, bool li
         if (HangSend is { } hang) return hang.Task;
         lock (gate) sent.Add((creator, text));
         return Task.CompletedTask;
+    }
+}
+
+// A plug-in result that lies: it reports one Count and enumerates something else, or throws, or never finishes.
+internal sealed class Rogue<T>(int count, Func<IEnumerable<T>> items) : IReadOnlyList<T>
+{
+    // Released at the end of the run so no hung enumerator thread outlives the suite.
+    internal static readonly SemaphoreSlim Gate = new(0);
+    public int Count => count;
+    public T this[int index] => throw new NotSupportedException("indexer not offered");
+    public IEnumerator<T> GetEnumerator() => items().GetEnumerator();
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    internal static IEnumerable<T> Throwing()
+    {
+        yield return default!;
+        throw new InvalidOperationException("synthetic enumerator fault");
+    }
+    internal static IEnumerable<T> Hanging()
+    {
+        Gate.Wait();
+        yield break;
     }
 }
 

@@ -16,13 +16,13 @@ C12 provides an optional creator-only bridge into `IRoomService` v1. C22 mounts 
 
 **Owner gate for a live pilot.** Nothing in this PR is live. A real Telegram or WhatsApp delivery needs all of: a reviewed C27 transport implementing `IChannelTransport` with `Live = true`; a separately enrolled bot or agent account for Rooms (never the alert bot token or the chat agent key); the owner enabling the channel feature **and** `channels.live`; a protected receipt directory and store path; an active enrollment (`ChannelPolicy.Enabled`); channel grants and, for anything outbound, an egress grant. The live feature never enables a channel by itself. Disable by turning off either feature, revoking the grants or disabling the enrollment; the next command is refused.
 
-Each worker runs `RunAsync` on its own task. A failed poll, a malformed or oversized batch (more than 64 events), a hung transport (abandoned at the poll timeout, 60 seconds by default), a send outage, a store fault or a room-service fault is recorded as a fixed audit code and contained in that worker. It never blocks another channel or the room service, and no exception escapes `HandleAsync` or `RunAsync` except the caller's own cancellation. Stop `RunAsync`, then dispose; a worker with an outstanding delivery keeps its lease until the delivery settles.
+Each worker runs `RunAsync` on its own task. A batch is enumerated once, with its 64-event bound enforced while enumerating (its `Count` is never trusted), off the worker's own path and under the poll timeout (60 seconds by default). A failed poll, a missing or oversized batch, a batch enumerator that throws or never finishes, a hung transport, a send outage, a store fault or a room-service fault is recorded as a fixed audit code and contained in that worker. It never blocks another channel or the room service, and no exception escapes `HandleAsync` or `RunAsync` except the caller's own cancellation. Stop `RunAsync`, then dispose; a worker with an outstanding delivery keeps its lease until the delivery settles.
 
 ### Events
 
 The transport returns `InboundEvent(bytes, verified)`. `verified` is the transport's own authentication of the account, sender and direct conversation, never a field of the event. The worker:
 
-1. refuses everything while the enrollment is disabled, before parsing;
+1. refuses everything while the enrollment is disabled, before parsing. Whenever a disabled enrollment is observed, the selection is dropped, as in C12: after re-enabling, the creator must send a fresh `/room select`;
 2. refuses an unverified event and a foreign sender **before** any durable step, so a forged copy cannot use up a real event's ID;
 3. leaves ordinary text alone: only the exact `/room ` prefix is for Rooms. It is not claimed, answered, forwarded or audited;
 4. refuses a command containing credential-like text (the host's `SecretScan.Matches` plus built-in Telegram bot token, GitHub, OpenAI-style, xAI, Google, Meta access-token, bearer and private-key patterns). A screen that throws counts as a match;
@@ -38,7 +38,7 @@ A refused or duplicate event gets no acknowledgement from the worker. Delivery s
 - **Per command.** Every check within one command must see the same grant ID and revision. A grant revised between the bridge's checks refuses the command.
 - **Per selection.** After `select`, other operations need the exact grant the selection was made under. A revised, reissued or replaced grant needs a fresh `/room select`.
 
-Anything outbound with room data (`status`, `show`) also needs a live, room-wide C26 `Grant` from `ChannelPolicy.EgressGrants(room)` carrying `network.egress` and `ResourceScope(Destination, destinationId, Export)`. A grant for another destination, room, a single agent or turn, an expired grant or one that fails `Validate` is ignored. The egress grant is pinned per command too. `destinationId` is `ChannelWorker.DestinationId(destination)`: `chan-` and 40 hex characters of SHA-256 over the channel, account and creator, so grants and logs never carry a phone number or Telegram ID.
+Anything outbound with room data (`status`, `show`) also needs a live, room-wide C26 `Grant` from `ChannelPolicy.EgressGrants(room)` carrying `network.egress` and `ResourceScope(Destination, destinationId, Export)`. A grant for another destination, room, a single agent or turn, an expired grant, a null entry or one that fails `Validate` is ignored. A grant list longer than 64 entries is refused whole. The egress grant is pinned per command too. `destinationId` is `ChannelWorker.DestinationId(destination)`: `chan-` and 40 hex characters of SHA-256 over the channel, account and creator, so grants and logs never carry a phone number or Telegram ID.
 
 ### Consent and screening before anything leaves
 
@@ -66,7 +66,7 @@ The store holds no message text, creator address, account name, provider ID or c
 - `ConnectorDescriptor(ConnectorId, Kind, Version, Sources, MaxItems, MaxItemBytes)` names 1–8 exact sources. Broad names (`all`, `any`, `everything`, `account`, `inbox`, `me`, `default`, `global`), path-like names and repeats are refused. At most 20 items of at most 4,096 UTF-8 bytes per read.
 - `Register` needs a `ConnectorApproval` naming the connector, the descriptor's `Digest()`, one room, a non-empty approver and a future UTC expiry. A registration is never silently replaced. `Revoke` removes it.
 - Each `ReadAsync(room, connector, source)` needs the approval's room, an unexpired approval, an unchanged descriptor, an approved source, and a live room-wide C26 grant carrying `tools.read` and `ResourceScope(Tool, connectorId, Read)`. The checks run again after the read; a revocation during the read releases nothing.
-- Output must come from the requested source, within the item count and size, with non-empty IDs and UTC times, or the whole read is `Denied`. Credential-like items are withheld and counted. A slow (10 seconds by default) or failing connector is `Unavailable`.
+- Output is enumerated once, with the item bound enforced while enumerating (its `Count` is never trusted), off the caller's path and under the read deadline. More items than approved, or items from another source, oversized, without an ID or with a local time, make the whole read `Denied`. A throwing or hanging enumerator is `Unavailable`. Null grant entries are skipped, and a grant list longer than 64 entries is refused. Credential-like items are withheld and counted. A slow (10 seconds by default) or failing connector is `Unavailable`.
 
 Items are untrusted content. The registry never interprets them, and the host may post them only as room evidence by an operator action. Choosing and enrolling a real connector is C32 (#128) and needs owner approval.
 

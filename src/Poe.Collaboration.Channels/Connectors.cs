@@ -56,6 +56,7 @@ public sealed class ConnectorRegistry
 {
     sealed record Entry(IReadConnector Connector, ConnectorDescriptor Descriptor, ConnectorApproval Approval);
     readonly Dictionary<string, Entry> entries = new(StringComparer.Ordinal);
+    public const int MaxGrants = 64;
     readonly object gate = new();
     readonly Func<Guid, IReadOnlyList<Grant>> grants;
     readonly Func<string, bool> containsSecret;
@@ -98,8 +99,9 @@ public sealed class ConnectorRegistry
             sourceId is null || !entry.Descriptor.Sources.Contains(sourceId, StringComparer.Ordinal)) return null;
         var target = new GrantScope(room, null, null);
         var wanted = new ResourceScope(ResourceKind.Tool, entry.Descriptor.ConnectorId, ResourceEffect.Read);
-        foreach (var grant in grants(room) ?? [])
+        foreach (var grant in Bounded.Take(grants(room), MaxGrants) ?? [])
         {
+            if (grant is null) continue;
             try { grant.Validate(); } catch (Poe.Contracts.ContractException) { continue; }
             // A valid grant carries tools.read whenever it names a Tool read resource (C26 Grant.Validate).
             if (grant.Scope.Covers(target) && grant.Live(now) && grant.Resources.Contains(wanted))
@@ -114,15 +116,18 @@ public sealed class ConnectorRegistry
     {
         try
         {
+            // A caller that has already gone never reaches the connector. Later cancellation ends the waits below.
+            cancellation.ThrowIfCancellationRequested();
             if (Authorized(roomId, connectorId, sourceId) is not { } entry) return ConnectorRead.Denied;
             var limits = entry.Descriptor;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             deadline.CancelAfter(readTimeout);
-            var items = await entry.Connector.ReadAsync(sourceId, limits.MaxItems, deadline.Token).WaitAsync(deadline.Token);
-            // A caller that has gone, or a read past its deadline, receives nothing even if the connector answered.
-            deadline.Token.ThrowIfCancellationRequested();
-            if (items is null) return ConnectorRead.Unavailable;
-            if (items.Count > limits.MaxItems) return ConnectorRead.Denied;
+            var result = await entry.Connector.ReadAsync(sourceId, limits.MaxItems, deadline.Token).WaitAsync(deadline.Token);
+            if (result is null) return ConnectorRead.Unavailable;
+            // Enumerated once, bounded while enumerating and off the caller's path, under the same deadline: a lying Count,
+            // a throwing enumerator or a hanging one cannot exceed the bound, escape or hold the caller.
+            var items = await Task.Run(() => Bounded.Take(result, limits.MaxItems), CancellationToken.None).WaitAsync(deadline.Token);
+            if (items is null) return ConnectorRead.Denied;
             var kept = ImmutableArray.CreateBuilder<ConnectorItem>();
             int withheld = 0;
             foreach (var item in items)

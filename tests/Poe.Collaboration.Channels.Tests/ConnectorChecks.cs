@@ -35,7 +35,7 @@ internal static class ConnectorChecks
         Grant ReadGrant(Guid r, string connector = "fixture-feed", long ttl = 3600, Guid? agent = null) =>
             new(Guid.NewGuid(), new GrantScope(r, null, agent), [Capabilities.ToolsRead], [new ResourceScope(ResourceKind.Tool, connector, ResourceEffect.Read)],
                 "policy-1", 1, DateTimeOffset.FromUnixTimeSeconds(clock.Now + ttl));
-        var registry = new ConnectorRegistry(r => grants.Where(g => g.Scope.RoomId == r).ToList(), text => text.Contains(WorkerChecks.HostSecret), clock,
+        var registry = new ConnectorRegistry(r => grants.Where(g => g is null || g.Scope.RoomId == r).ToList(), text => text.Contains(WorkerChecks.HostSecret), clock,
             TimeSpan.FromMilliseconds(200));
         var connector = new FakeConnector(descriptor);
 
@@ -121,6 +121,28 @@ internal static class ConnectorChecks
         connector.Fail = true;
         await Expect(ConnectorStatus.Unavailable, "connector outage contained");
         connector.Fail = false;
+        // Review B2: the item bound holds while enumerating, whatever Count reports; enumeration faults and hangs are contained.
+        connector.Items = (s, _) => new Rogue<ConnectorItem>(1, () => Enumerable.Range(0, 10).Select(i => new ConnectorItem(s, "i" + i, DateTimeOffset.UnixEpoch, "x")));
+        await Expect(ConnectorStatus.Denied, "items beyond the bound refused even when Count understates them");
+        connector.Items = (_, _) => new Rogue<ConnectorItem>(1, Rogue<ConnectorItem>.Throwing);
+        await Expect(ConnectorStatus.Unavailable, "throwing item enumerator contained");
+        connector.Items = (_, _) => new Rogue<ConnectorItem>(1, Rogue<ConnectorItem>.Hanging);
+        // Started off this thread, so even an enumerator that blocks its caller cannot hang the suite.
+        var stuck = Task.Run(() => registry.ReadAsync(room, "fixture-feed", "release-notes"));
+        bool returned = await Task.WhenAny(stuck, Task.Delay(TimeSpan.FromSeconds(5))) == stuck;
+        check(returned && stuck.Result.Status == ConnectorStatus.Unavailable, L + ": hanging item enumerator abandoned at the deadline");
+        Rogue<ConnectorItem>.Gate.Release(1000);
+        connector.Items = (s, _) => [new(s, "i1", DateTimeOffset.UnixEpoch, "ok")];
+
+        // Review S1: null grant entries are skipped; the grant list is bounded.
+        grants.Clear(); grants.Add(null!); grants.Add(ReadGrant(room));
+        await Expect(ConnectorStatus.Read, "null grant entry skipped beside a valid grant");
+        grants.Clear(); grants.Add(null!);
+        await Expect(ConnectorStatus.Denied, "only a null grant entry refused");
+        grants.Clear(); grants.AddRange(Enumerable.Range(0, 64).Select(_ => ReadGrant(room, "other-feed"))); grants.Add(ReadGrant(room));
+        await Expect(ConnectorStatus.Denied, "grant list beyond its bound refused");
+        grants.Clear(); grants.Add(ReadGrant(room));
+
         connector.Hang = true;
         var hung = registry.ReadAsync(room, "fixture-feed", "release-notes");
         bool settled = await Task.WhenAny(hung, Task.Delay(TimeSpan.FromSeconds(5))) == hung;
@@ -144,8 +166,10 @@ internal static class ConnectorChecks
         using var cancel = new CancellationTokenSource();
         cancel.Cancel();
         check(registry.Register(connector, Approve(descriptor)), L + ": re-registration needs a fresh approval");
+        int readsBefore = connector.Reads;
         try { await registry.ReadAsync(room, "fixture-feed", "release-notes", cancel.Token); check(false, L + ": caller cancellation propagates"); }
         catch (OperationCanceledException) { check(true, L + ": caller cancellation propagates"); }
+        check(connector.Reads == readsBefore, L + ": a cancelled caller never reaches the connector");
         check(typeof(IReadConnector).GetMethods().Select(m => m.Name).Order(StringComparer.Ordinal).SequenceEqual(["ReadAsync", "get_Descriptor"]),
             L + ": the plug-in surface is describe and read only");
     }

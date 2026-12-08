@@ -59,6 +59,7 @@ internal static class WorkerChecks
     {
         foreach (var kind in Enum.GetValues<ChatChannel>()) await Worker(kind, check);
         await Host(check);
+        await HostEnumerators(check);
         Regression(check);
         await ConnectorChecks.Run(check);
     }
@@ -135,6 +136,15 @@ internal static class WorkerChecks
                 await Expect(worker, Ev(Cmd(Room2, "reply wrong room")), ChannelResult.Denied, "wrong room refused");
                 check(service.Posts.Count == 1, lane + ": replay and wrong room never post");
 
+                // Review B1: a disabled enrollment clears the selection; re-enabling needs a fresh selection.
+                policy.Enabled = false;
+                await Expect(worker, Ev(Cmd(Room1, "reply while disabled")), ChannelResult.Denied, "reply while the enrollment is disabled refused");
+                policy.Enabled = true;
+                await Expect(worker, Ev(Cmd(Room1, "reply after re-enable")), ChannelResult.Denied, "re-enabled enrollment refuses a reply until reselected");
+                check(service.Posts.Count == 1, lane + ": nothing posts across a disable and re-enable");
+                await Expect(worker, Ev(Cmd(Room1, "select")), ChannelResult.Selected, "fresh selection after re-enable");
+                await Expect(worker, Ev(Cmd(Room1, "status")), ChannelResult.Denied, "status after reselection still needs egress");
+
                 // No remote start, tool invocation, export or credential forwarding.
                 foreach (var verb in new[] { "start", "resume", "cancel", "tool fixture_read docs/plan.md", "export 4", "publish", "approve", "run whoami" })
                     await Expect(worker, Ev(Cmd(Room1, verb)), ChannelResult.Denied, "remote '" + verb.Split(' ')[0] + "' has no route");
@@ -163,13 +173,21 @@ internal static class WorkerChecks
                 await Expect(worker, status.Bytes, ChannelResult.Delivered, "status leaves under an exact egress grant");
                 check(transport.Sent.Single() == (frames.Creator, Status(Room1)), lane + ": status goes only to the enrolled creator");
                 check(worker.Store.FindDelivery(status.Key) == DeliveryState.Sent, lane + ": delivery receipt records the single attempt");
+                // Review S1: a null grant entry is skipped cleanly; it neither hides a valid grant nor throws.
+                policy.Egress[Room1] = [null!, policy.EgressGrant(Room1)];
+                await Expect(worker, Ev(Cmd(Room1, "status")), ChannelResult.Delivered, "null egress grant entry skipped beside a valid grant");
+                policy.Egress[Room1] = [null!];
+                await Expect(worker, Ev(Cmd(Room1, "status")), ChannelResult.Denied, "only a null egress grant entry refused");
+                policy.Egress[Room1] = [.. Enumerable.Range(0, 64).Select(_ => policy.EgressGrant(Room2)), policy.EgressGrant(Room1)];
+                await Expect(worker, Ev(Cmd(Room1, "status")), ChannelResult.Denied, "egress grant list beyond its bound refused");
+                policy.Egress[Room1] = [policy.EgressGrant(Room1)];
                 policy.BumpEgress = true;
                 await Expect(worker, Ev(Cmd(Room1, "status")), ChannelResult.Denied, "egress grant revised during a command refused");
                 policy.BumpEgress = false;
                 policy.ScreenExtra = "Running";
                 var screened = frames.Make(Cmd(Room1, "status"));
                 await Expect(worker, screened.Bytes, ChannelResult.Unavailable, "final screen withholds any outbound text the host flags");
-                check(transport.Sent.Count == 1 && worker.Store.FindDelivery(screened.Key) == null &&
+                check(transport.Sent.Count == 2 && worker.Store.FindDelivery(screened.Key) == null &&
                     worker.Store.ReadAudit().Any(a => a.Code == "delivery.secret-withheld"), lane + ": withheld status never reaches the transport or a receipt");
                 policy.ScreenExtra = null;
 
@@ -187,7 +205,7 @@ internal static class WorkerChecks
                 policy.Consent = false;
                 await Expect(worker, Ev(Cmd(Room1, "show 4")), ChannelResult.Denied, "withdrawn consent refuses content");
                 policy.Consent = true;
-                check(transport.Sent.Count == 2, lane + ": withheld content never reaches the transport");
+                check(transport.Sent.Count == 3, lane + ": withheld content never reaches the transport");
 
                 // Delivery outage stays local to this channel; the room keeps working.
                 transport.FailSend = true;
@@ -510,6 +528,77 @@ internal static class WorkerChecks
             check(strange.Routes.Single().Reason == "feature-off", "Host/C22: an unknown channel has no feature and never starts");
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    // Review B2/C3/C4: a transport batch is bounded while it is enumerated, off the worker's own path, so a lying,
+    // throwing or hanging enumerator is refused and recorded, and never stops this worker or another.
+    static async Task HostEnumerators(Action<bool, string> check)
+    {
+        string root = Directory.CreateTempSubdirectory("poe-c22-enum-").FullName;
+        try
+        {
+            var clock = new ManualClock();
+            var service = new ServiceDouble();
+            var actor = new Caller(Guid.NewGuid());
+            string Dir(string name) => Directory.CreateDirectory(Path.Combine(root, name)).FullName;
+            (ChannelMount Mount, FakeTransport Transport, Frames Frames) Mount(ChatChannel kind, string account)
+            {
+                var frames = new Frames(kind, clock, account);
+                var policy = new Policy(clock, ChannelWorker.DestinationId(frames.Destination));
+                policy.Allow(Room1); policy.Egress[Room1] = [policy.EgressGrant(Room1)];
+                var transport = new FakeTransport(kind, account);
+                return (new(new(frames.Destination, actor, Dir("r-" + account), Path.Combine(Dir("s-" + account), "channel.db")), transport, policy.Build()),
+                    transport, frames);
+            }
+            var tg = Mount(ChatChannel.Telegram, "rooms-tg");
+            var wa = Mount(ChatChannel.WhatsApp, "rooms-wa");
+            tg.Transport.LyingEvent = i => tg.Frames.Make($"/room {Room1:D} select", id: 9000 + i).Bytes;
+            var config = new HostConfiguration(1, [new(ChannelHost.TelegramFeature, 1, true), new(ChannelHost.WhatsAppFeature, 1, true)], []);
+            var host = ChannelHost.Create(config, [tg.Mount, wa.Mount], service, [], clock, TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(150));
+            async Task<bool> Until(Func<bool> condition)
+            {
+                for (int i = 0; i < 500 && !condition(); i++) await Task.Delay(10);
+                return condition();
+            }
+            var telegram = host.Workers[0];
+            int Refusals() => telegram.Store.ReadAudit().Count(a => a.Code == "transport.batch-refused");
+            using var stop = new CancellationTokenSource();
+            var running = host.RunAsync(stop.Token);
+            try
+            {
+                tg.Transport.LyingBatch = true;
+                check(await Until(() => Refusals() > 0), "Host/C22: a batch that enumerates more than MaxBatch events is refused");
+                check(telegram.Health.Handled + telegram.Health.Refused == 0 && service.Reads == 0,
+                    "Host/C22: a lying batch dispatches nothing, whatever its Count says");
+                tg.Transport.LyingBatch = false;
+                long faults = telegram.Health.Faults;
+                tg.Transport.ThrowingBatch = true;
+                check(await Until(() => telegram.Health.Faults > faults + 1), "Host/C22: a throwing batch enumerator is recorded as a fault");
+                wa.Transport.Enqueue(wa.Frames.Make($"/room {Room1:D} select").Bytes);
+                wa.Transport.Enqueue(wa.Frames.Make($"/room {Room1:D} status").Bytes);
+                check(await Until(() => wa.Transport.Sent.Count == 1) && telegram.Health.Running && !running.IsCompleted,
+                    "Host/C22: a throwing enumerator neither escapes nor stops either worker");
+                tg.Transport.ThrowingBatch = false;
+                tg.Transport.HangingBatch = true;
+                int polls = tg.Transport.Receives;
+                check(await Until(() => tg.Transport.Receives >= polls + 3), "Host/C22: a hanging batch enumerator is abandoned at the poll timeout");
+                wa.Transport.Enqueue(wa.Frames.Make($"/room {Room1:D} status").Bytes);
+                check(await Until(() => wa.Transport.Sent.Count == 2) && telegram.Health.Running,
+                    "Host/C22: a hanging enumerator never blocks the other channel");
+                tg.Transport.HangingBatch = false;
+                stop.Cancel();
+                check(await Until(() => running.IsCompleted) && running.Status == TaskStatus.RanToCompletion,
+                    "Host/C22: the host stops cleanly after enumerator faults");
+            }
+            finally
+            {
+                stop.Cancel();
+                Rogue<InboundEvent>.Gate.Release(1000);
+                await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(5)));
+                if (running.IsCompleted) host.Dispose();
+            }
+        }
+        finally { try { Directory.Delete(root, true); } catch (IOException) { } }
     }
 
     // The worker assembly has no network client and no dependency on the existing alert or Claude chat host.
