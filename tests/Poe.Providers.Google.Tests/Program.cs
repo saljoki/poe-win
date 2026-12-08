@@ -208,6 +208,9 @@ try
 
     // The native subscription route stays off until every enrollment item is established and a client is verified.
     var native = agent with { ExecutionProfile = AntigravityAdapter.NativeProfile };
+    // A friend cannot construct a routine grant; these refusal steps wrap synthetic items through its private constructor.
+    static AntigravityRoutineEnrollment Grant(AntigravityEnrollment items) => (AntigravityRoutineEnrollment)typeof(AntigravityRoutineEnrollment)
+        .GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Single().Invoke([items]);
     var steps = new (AntigravityEnrollment Enrollment, string Code)[] {
         (new(false, false, false, null, false), "antigravity.permission-not-established"),
         (new(true, false, false, null, false), "antigravity.subscription-login-not-verified"),
@@ -216,11 +219,24 @@ try
         (new(true, true, true, "1.5.21", true), "antigravity.client-not-verified") };
     foreach (var (enrollment, code) in steps)
     {
-        var seat = AntigravityAdapter.ForWindowsSeat(native, enrollment, Approved, launcher, clock);
+        var seat = AntigravityAdapter.ForWindowsSeat(native, Grant(enrollment), Approved, launcher, clock);
         Check(Invoke(seat, Turn(native, "r")) is { Status: TurnStatus.Denied } refused && refused.DiagnosticCode == code &&
               !seat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && seat.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
             $"native route refused with {code}");
     }
+    // The C27 handoff with genuine evidence: pilot-only evidence carries the same items as a proven routine enrollment of
+    // another record (the reviewed case), but the only routine grant it yields refuses before the client-pin gate, so it
+    // stays refused when a pin is reviewed. The structural half (nothing else reaches the routine factory) is in Enrollment.
+    var evidence = Enrollment.Evidence();
+    var pilotOnly = evidence.PilotOnly.EvaluatePilot(evidence.Pin, evidence.Approvals, evidence.Now);
+    var proven = evidence.Piloted.EvaluateRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
+    Check(pilotOnly.Eligible && proven.Permitted && pilotOnly.Items == proven.Items,
+        "handoff: pilot-only eligibility and a proven routine enrollment hold equal items (only the grant type tells them apart)");
+    var fromPilotEvidence = evidence.PilotOnly.EvaluateRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
+    var pilotSeat = AntigravityAdapter.ForWindowsSeat(native, fromPilotEvidence, Approved, launcher, clock);
+    Check(!fromPilotEvidence.Permitted && Invoke(pilotSeat, Turn(native, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "antigravity.paid-route-not-excluded" } &&
+          !pilotSeat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled,
+        "handoff: pilot-only evidence gives no routine seat, refused ahead of the client-pin gate so a future pin cannot open it");
     Check(AntigravityAdapter.VerifiedClientVersion == null, "no client version is verified yet, so the native route cannot be enabled by configuration alone");
     Check(!Enum.GetNames<AntigravityRoute>().Any(n => n.Contains("Gemini", StringComparison.OrdinalIgnoreCase)) &&
           typeof(AntigravityAdapter).GetMethod("ForWindowsSeat", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
@@ -301,6 +317,7 @@ try
         "Antigravity's second-round prompt carries both peers' answers, its own first answer and its room role");
     Check(context.Count == 7 && context.Skip(1).Select(m => m.SenderId).Distinct().Count() == 3, "three distinct participants contributed to one shared context");
 
+    Enrollment.Run(root, Check);
     Console.WriteLine($"{passes} checks passed");
 }
 finally
