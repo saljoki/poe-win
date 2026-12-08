@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "This Rooms host has no Phase 2 extensions installed. Set all Features to false.";
+        const string unavailable = "Unsupported Rooms feature combination. Only project memory maintenance may be enabled.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -57,7 +57,17 @@ internal static class HostFeatureChecks
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"unknown\":false}", e => e.Path == "$.Features.unknown", "unknown feature name refused even when false");
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"Tools\":true,\"Tools\":false}", e => e.Message.Contains("duplicate", StringComparison.OrdinalIgnoreCase) && e.Message.Contains("Tools", StringComparison.Ordinal), "duplicate feature switch refused");
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"Tools\":\"true\"}", e => e.Path == "$.Features.Tools" && e.InnerException is InvalidOperationException, "string in place of boolean switch refused");
-            foreach (var feature in new[] { "AgentRegistry", "ProjectMemory", "Tools", "AdditionalProviders",
+            // Also applies when the separately developed synthetic-room exercise becomes a recognized option.
+            try
+            {
+                Read(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true,\"SyntheticRoom\":true}");
+                throw new InvalidOperationException("ProjectMemory and SyntheticRoom were admitted together.");
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException)
+            {
+                Check(true, "project memory and the synthetic exercise cannot be enabled together");
+            }
+            foreach (var feature in new[] { "AgentRegistry", "Tools", "AdditionalProviders",
                          "LiveSessions", "Engineering", "Channels", "Artifacts" })
                 Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"" + feature + "\":true}", e => e.Message == unavailable, "unmounted " + feature + " refused");
 
@@ -80,7 +90,7 @@ internal static class HostFeatureChecks
                 await using var invalid = await RoomsPilot.BuildAsync(off with { Features = new(Tools: true) }, server, data);
                 throw new InvalidOperationException("Direct composition accepted an unmounted feature.");
             }
-            catch (InvalidDataException ex) when (ex.Message.Contains("extensions installed", StringComparison.Ordinal))
+            catch (InvalidDataException ex) when (ex.Message.Contains("Unsupported Rooms feature", StringComparison.Ordinal))
             {
                 Check(Directory.GetFiles(data).Length == 1, "direct composition refuses a feature before creating the store");
             }
