@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Json.Nodes;
 using Poe.Contracts;
 using Poe.Memory.Host;
 using PoeWin;
@@ -17,7 +18,9 @@ internal static class MemoryWitnessChecks
         public string? Bytes = Initial;
         public string Tag = "\"a\"";
         public bool Race, LosePut, Chunked, Disposed;
-        public int Requests, Writes;
+        public int Requests;
+        public readonly List<string> PutBodies = [];
+        public int Writes => PutBodies.Count;
         public long? DeclaredLength;
         public HttpStatusCode? GetStatus, PutStatus;
         public EntityTagHeaderValue? ServedTag = new("\"a\"");
@@ -45,8 +48,8 @@ internal static class MemoryWitnessChecks
             if (request.Headers.IfMatch.SingleOrDefault()?.Tag != Tag || Bytes == null)
                 return new(HttpStatusCode.PreconditionFailed);
             if (PutStatus.HasValue) return new(PutStatus.Value);
-            Writes++;
             Bytes = await request.Content!.ReadAsStringAsync(ct);
+            PutBodies.Add(Bytes);
             Tag = "\"" + Writes + "\"";
             ServedTag = new(Tag);
             if (LosePut) throw new HttpRequestException("private diagnostic fixture");
@@ -163,22 +166,136 @@ internal static class MemoryWitnessChecks
         Refused(() => Get(), "VM identity refuses a token for another resource");
     }
 
+    static void VerifyRecoveryDocuments()
+    {
+        var committed = new MemoryCheckpoint(Lineage, 4, Guid.NewGuid());
+        var pending = new MemoryCheckpoint(Lineage, committed.Generation + 1, Guid.NewGuid(), MemoryCheckpointPhase.Pending,
+            committed.Generation, committed.ReservationId, Guid.NewGuid());
+        var store = new Store();
+        store.Bytes = Initial.Replace("\"generation\":0", $"\"generation\":{committed.Generation}")
+            .Replace("\"reservationId\":null", $"\"reservationId\":\"{committed.ReservationId}\"");
+        using var writer = Make(store);
+        writer.Advance(committed, pending);
+        string bytes = store.Bytes!;
+        var persisted = JsonNode.Parse(bytes)!.AsObject();
+        Check((int)persisted["version"]! == 2 && (long)persisted["predecessorGeneration"]! == committed.Generation &&
+            (Guid)persisted["predecessorReservationId"]! == committed.ReservationId &&
+            (Guid)persisted["abandonmentId"]! == pending.AbandonmentId, "v2 blob stores the full predecessor and the distinct abandonment receipt");
+        using var restarted = Make(store);
+        Check(restarted.Read() == pending, "a fresh witness reads back every reservation field from the blob");
+        foreach (var expected in new[] { pending with { PredecessorGeneration = committed.Generation - 1 },
+            pending with { PredecessorReservationId = Guid.NewGuid() }, pending with { AbandonmentId = Guid.NewGuid() } })
+        {
+            Refused(() => restarted.Advance(expected, expected.Committed()), "mismatched recovery evidence cannot finalize a reservation");
+        }
+        Check(store.Writes == 1, "mismatched recovery evidence produced no writes");
+        store.LosePut = true;
+        Refused(() => restarted.Advance(pending, pending.Abandoned()), "abandonment with a lost PUT reply is ambiguous");
+        Check(restarted.Read() == pending.Abandoned() && store.Writes == 2,
+            "readback after a lost reply identifies the distinct committed abandonment receipt");
+        Refused(() => writer.Advance(pending, pending.Committed()), "the superseded writer cannot publish its original outcome");
+        Check(store.Writes == 2, "the superseded writer never submits a PUT");
+
+        foreach (var field in new[] { "predecessorGeneration", "predecessorReservationId", "abandonmentId" })
+        {
+            var damaged = JsonNode.Parse(bytes)!.AsObject();
+            damaged.Remove(field);
+            using var missingField = Make(new Store { Bytes = damaged.ToJsonString() });
+            Refused(() => missingField.Read(), "v2 pending refuses missing " + field);
+        }
+        var incomplete = JsonNode.Parse(bytes)!.AsObject();
+        incomplete["predecessorGeneration"] = incomplete["predecessorReservationId"] = incomplete["abandonmentId"] = null;
+        using var missingProof = Make(new Store { Bytes = incomplete.ToJsonString() });
+        Refused(() => missingProof.Read(), "v2 pending cannot downgrade to legacy pending by nulling all recovery fields");
+        foreach (var (invalidBytes, reason) in new[]
+        {
+            (bytes.Replace("\"version\":2", "\"version\":3"), "unknown version"),
+            (bytes.Replace("\"version\":2", "\"version\":1,\"version\":2"), "ambiguous version"),
+            (bytes.Replace("\"predecessorGeneration\":4", "\"predecessorGeneration\":\"4\""), "noninteger predecessor")
+        })
+        {
+            using var invalid = Make(new Store { Bytes = invalidBytes });
+            Refused(() => invalid.Read(), "an otherwise valid v2 reservation refuses " + reason);
+        }
+        var extra = JsonNode.Parse(bytes)!.AsObject();
+        extra["version"] = 1;
+        using var legacyWithExtras = Make(new Store { Bytes = extra.ToJsonString() });
+        Refused(() => legacyWithExtras.Read(), "v1 cannot silently discard added recovery fields");
+
+        var legacy = new Store { Bytes = Initial.Replace("\"generation\":0", $"\"generation\":{pending.Generation}")
+            .Replace("\"reservationId\":null", $"\"reservationId\":\"{pending.ReservationId}\"").Replace("committed", "pending") };
+        using var legacyReader = Make(legacy);
+        var old = new MemoryCheckpoint(Lineage, pending.Generation, pending.ReservationId, MemoryCheckpointPhase.Pending);
+        Check(legacyReader.Read() == old, "v1 pending remains readable without invented recovery evidence");
+        Refused(() => legacyReader.Advance(old, pending.Abandoned()), "a legacy reservation cannot abandon without predecessor evidence");
+        legacyReader.Advance(old, old.Committed());
+        Check(legacyReader.Read() == old.Committed() && legacy.Writes == 1,
+            "v1 pending can finalize its matching original receipt into v2");
+    }
+
+    sealed class SweepClock : TimeProvider
+    {
+        public DateTimeOffset Now = new(2026, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    static void VerifyLostReservationAtStartup()
+    {
+        var content = Integration.PrivateDirectory();
+        var control = Integration.PrivateDirectory();
+        var clock = new SweepClock();
+        var authority = new ExportAuthority();
+        var blob = new Store();
+        WitnessedProjectMemory Start() => WitnessedProjectMemory.Start(true, content, control,
+            () => [], authority, () => Make(blob), clock)!;
+        try
+        {
+            using (var mounted = Start())
+            {
+                clock.Now = clock.Now.AddDays(1);
+                blob.LosePut = true;
+                Refused(() => mounted.Host.ExpireRetainedNotes(), "a lost Azure reservation reply stops the live host");
+                Check(mounted.Host.Completion.IsFaulted && blob.Writes == 1,
+                    "the first host stops before acknowledging the interrupted sweep");
+            }
+            using var inspector = Make(blob);
+            var reservation = inspector.Read()!;
+            Check(reservation.Phase == MemoryCheckpointPhase.Pending && reservation.PredecessorGeneration == 0 &&
+                reservation.AbandonmentId.HasValue, "the independent witness retained the lost reservation");
+            blob.LosePut = false;
+            using (var recovered = Start())
+            {
+                using var firstTransition = Make(new Store { Bytes = blob.PutBodies[1] });
+                Check(firstTransition.Read() == reservation.Abandoned(),
+                    "restart publishes the separate abandonment receipt before another retention sweep");
+                Check(recovered.Host.Export(authority.Session).Length == 0 && !recovered.Host.Completion.IsCompleted,
+                    "the recovered host completes current retention and serves an authorized export");
+            }
+            int writes = blob.Writes;
+            using var again = Start();
+            Check(again.Host.Export(authority.Session).Length == 0 && blob.Writes == writes,
+                "a second restart on the same day serves without replaying recovery");
+        }
+        finally { Directory.Delete(content, true); Directory.Delete(control, true); }
+    }
+
     internal static void Run()
     {
         var store = new Store();
         using var witness = Make(store);
-        var pending = new MemoryCheckpoint(Lineage, 1, Guid.NewGuid(), MemoryCheckpointPhase.Pending);
-        var committed = pending with { Phase = MemoryCheckpointPhase.Committed };
+        var pending = new MemoryCheckpoint(Lineage, 1, Guid.NewGuid(), MemoryCheckpointPhase.Pending, 0, null, Guid.NewGuid());
+        var committed = pending.Committed();
         Check(witness.Read() == Genesis, "enrolled private blob contains the committed genesis");
         witness.Advance(Genesis, pending);
         Check(witness.Read() == pending && store.Writes == 1, "reservation persists generation, unique ID and pending phase");
+        string pendingBytes = store.Bytes!;
         witness.Advance(pending, committed);
         Check(witness.Read() == committed && store.Writes == 2, "conditional finalization preserves the exact reservation ID");
         Refused(() => witness.Advance(Genesis, pending), "stale checkpoint cannot replace the current witness");
         Refused(() => witness.Advance(committed, Genesis), "committed generation cannot rewind");
         string trustedBytes = store.Bytes!, trustedTag = store.Tag;
         foreach (var invalid in new[] { Initial, trustedBytes.Replace(Lineage.ToString(), Guid.NewGuid().ToString()),
-            trustedBytes.Replace(pending.ReservationId!.Value.ToString(), Guid.NewGuid().ToString()), trustedBytes.Replace("committed", "pending") })
+            trustedBytes.Replace(pending.ReservationId!.Value.ToString(), Guid.NewGuid().ToString()), pendingBytes })
         {
             var history = new Store { Bytes = trustedBytes, ServedTag = new(trustedTag) };
             using var observer = Make(history);
@@ -202,6 +319,8 @@ internal static class MemoryWitnessChecks
             Refused(() => recovering.Advance(Genesis, pending), "lost PUT response is ambiguous and sanitizes diagnostics");
             Check(recovering.Read() == pending && ambiguous.Writes == 1, "ambiguous write is recoverable by reading and was never retried");
         }
+        VerifyRecoveryDocuments();
+        VerifyLostReservationAtStartup();
         VerifyTransportAndCredentials();
         var empty = new Store { Bytes = null };
         using (var missing = Make(empty))

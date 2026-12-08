@@ -71,24 +71,42 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
         client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
-    sealed record Document(int Version, Guid Lineage, long Generation, Guid? ReservationId, string Phase);
+    sealed record LegacyDocument(int Version, Guid Lineage, long Generation, Guid? ReservationId, string Phase);
+    sealed record Document(int Version, Guid Lineage, long Generation, Guid? ReservationId, string Phase,
+        long? PredecessorGeneration, Guid? PredecessorReservationId, Guid? AbandonmentId);
     static readonly JsonSerializerOptions Format = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         RespectRequiredConstructorParameters = true, AllowDuplicateProperties = false, MaxDepth = 2
     };
 
+    static MemoryCheckpointPhase DecodePhase(string phase) => phase switch
+    {
+        "pending" => MemoryCheckpointPhase.Pending,
+        "committed" => MemoryCheckpointPhase.Committed,
+        _ => throw Unavailable()
+    };
+
     static MemoryCheckpoint Decode(ReadOnlySpan<byte> bytes)
     {
-        var doc = JsonSerializer.Deserialize<Document>(bytes, Format);
-        if (doc is null || doc.Version != 1) throw Unavailable();
-        var phase = doc.Phase switch
+        var root = JsonSerializer.Deserialize<JsonElement>(bytes, Format);
+        MemoryCheckpoint checkpoint;
+        switch (root.GetProperty("version").GetInt32())
         {
-            "pending" => MemoryCheckpointPhase.Pending,
-            "committed" => MemoryCheckpointPhase.Committed,
-            _ => throw Unavailable()
-        };
-        var checkpoint = new MemoryCheckpoint(doc.Lineage, doc.Generation, doc.ReservationId, phase);
+            case 1:
+                var legacy = root.Deserialize<LegacyDocument>(Format) ?? throw Unavailable();
+                checkpoint = new(legacy.Lineage, legacy.Generation, legacy.ReservationId, DecodePhase(legacy.Phase));
+                break;
+            case 2:
+                var doc = root.Deserialize<Document>(Format) ?? throw Unavailable();
+                var phase = DecodePhase(doc.Phase);
+                if (phase == MemoryCheckpointPhase.Pending && doc.PredecessorGeneration is null) throw Unavailable();
+                checkpoint = new(doc.Lineage, doc.Generation, doc.ReservationId, phase,
+                    doc.PredecessorGeneration, doc.PredecessorReservationId, doc.AbandonmentId);
+                break;
+            default:
+                throw Unavailable();
+        }
         return checkpoint.IsValid() ? checkpoint : throw Unavailable();
     }
 
@@ -147,8 +165,9 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
             using var request = await Request(HttpMethod.Put, ct).ConfigureAwait(false);
             request.Headers.IfMatch.Add(tag);
             request.Headers.Add("x-ms-blob-type", "BlockBlob");
-            request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new Document(1, next.Lineage,
-                next.Generation, next.ReservationId, next.Phase == MemoryCheckpointPhase.Pending ? "pending" : "committed"), Format));
+            request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new Document(2, next.Lineage,
+                next.Generation, next.ReservationId, next.Phase == MemoryCheckpointPhase.Pending ? "pending" : "committed",
+                next.PredecessorGeneration, next.PredecessorReservationId, next.AbandonmentId), Format));
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
             ct.ThrowIfCancellationRequested();
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
