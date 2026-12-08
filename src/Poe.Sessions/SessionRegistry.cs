@@ -32,8 +32,11 @@ public sealed record SessionPolicy(TimeSpan Ttl, int MaxTurns, bool FreshFallbac
 public enum SessionState { Active = 1, InTurn = 2, Unknown = 3, Interrupted = 4, Revoked = 5, Closed = 6 }
 public enum TurnEnding { Success, Failed, Cancelled, Unknown }
 
-// How a turn starts: resuming the named native session, starting fresh (only if the policy allows), or refused.
-public enum TurnStartKind { Resume, Fresh, Refused }
+// How a turn starts. Resume and Fresh are admitted turns of this session: the session is InTurn and the turn must be
+// settled with CompleteTurn (Fresh is the session's first native conversation). FreshFallback is not admitted: the
+// session cannot resume, its policy allows an unrelated fresh turn instead, nothing is recorded and there is nothing to
+// settle here. Refused means no turn at all.
+public enum TurnStartKind { Resume, Fresh, Refused, FreshFallback }
 public sealed record TurnStart(TurnStartKind Kind, string? NativeHandle, string Code)
 {
     // The native handle must never appear in logs or results.
@@ -82,7 +85,7 @@ public sealed class SessionRegistry : IDisposable
                 tx.Commit();
             }
             // Crash recovery: a turn open when the process stopped is Unknown; that session is never resumed.
-            Exec(connection, $"UPDATE sessions SET state = {(int)SessionState.Unknown}, open_turn = NULL WHERE state = {(int)SessionState.InTurn}");
+            Exec(connection, $"UPDATE sessions SET state = {(int)SessionState.Unknown}, open_turn = NULL, native_handle = NULL WHERE state = {(int)SessionState.InTurn}");
             return new(connection, clock ?? TimeProvider.System);
         }
         catch { connection.Dispose(); throw; }
@@ -168,10 +171,10 @@ public sealed class SessionRegistry : IDisposable
                 ?? (now >= expires ? "session.expired" : turns >= max ? "session.turn-limit" : null);
             if (why is not null)
             {
-                // A session that cannot resume may still be replaced by a fresh turn, but only if its policy allows it and it
-                // was neither revoked nor in use.
-                bool fallback = fresh && why is not ("session.revoked" or "session.turn-open");
-                return new(fallback ? TurnStartKind.Fresh : TurnStartKind.Refused, null, why);
+                // A session that cannot resume may be replaced by an unrelated fresh turn, but only if its policy allows it and
+                // it was not ended on purpose (revoked or closed) or in use. That turn is not admitted to this session.
+                bool fallback = fresh && why is not ("session.revoked" or "session.closed" or "session.turn-open");
+                return new(fallback ? TurnStartKind.FreshFallback : TurnStartKind.Refused, null, why);
             }
             using var mark = Cmd(connection, "UPDATE sessions SET state = 2, open_turn = $turn WHERE session_id = $id AND state = 1", tx);
             mark.Parameters.AddWithValue("$turn", turnId.ToString("D"));
@@ -184,8 +187,10 @@ public sealed class SessionRegistry : IDisposable
     }
 
     /// <summary>
-    /// Settles the open turn. Success keeps the session resumable and records the native handle (opaque, at most 256
-    /// characters). Anything else ends resumption: Unknown and Cancelled may have left native state behind.
+    /// Settles the open turn. Success keeps the session resumable and, on the session's first success, records the native
+    /// handle (opaque, at most 256 characters). Failed keeps the session resumable but never records a handle. Unknown and
+    /// Cancelled end resumption and forget the handle: they may have left native state behind. A turn whose session was
+    /// revoked or closed meanwhile cannot be settled (Conflict).
     /// </summary>
     public void CompleteTurn(Guid sessionId, Guid turnId, TurnEnding ending, string? nativeHandle)
     {
@@ -194,13 +199,14 @@ public sealed class SessionRegistry : IDisposable
         {
             using var update = Cmd(connection, """
                 UPDATE sessions SET state = $state, open_turn = NULL, turns = turns + 1,
-                    native_handle = CASE WHEN $state = 1 AND native_handle IS NULL THEN $handle ELSE native_handle END
+                    native_handle = CASE WHEN $state <> 1 THEN NULL WHEN $success = 1 AND native_handle IS NULL THEN $handle ELSE native_handle END
                 WHERE session_id = $id AND state = 2 AND open_turn = $turn AND (native_handle IS NULL OR $state <> 1 OR $handle IS NULL OR native_handle = $handle)
                 """);
             var state = ending switch {
                 TurnEnding.Success => SessionState.Active, TurnEnding.Failed => SessionState.Active,
                 TurnEnding.Cancelled => SessionState.Interrupted, _ => SessionState.Unknown };
             update.Parameters.AddWithValue("$state", (int)state);
+            update.Parameters.AddWithValue("$success", ending == TurnEnding.Success ? 1 : 0);
             update.Parameters.AddWithValue("$handle", (object?)nativeHandle ?? DBNull.Value);
             update.Parameters.AddWithValue("$id", sessionId.ToString("D"));
             update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
@@ -217,8 +223,8 @@ public sealed class SessionRegistry : IDisposable
     {
         lock (gate)
         {
-            // Revocation and closing forget the native handle at once.
-            using var update = Cmd(connection, $"UPDATE sessions SET state = {(int)state}, native_handle = NULL WHERE {where}");
+            // Revocation and closing forget the native handle and end any open turn at once.
+            using var update = Cmd(connection, $"UPDATE sessions SET state = {(int)state}, native_handle = NULL, open_turn = NULL WHERE {where}");
             update.Parameters.AddWithValue("$v", value);
             return update.ExecuteNonQuery();
         }
@@ -249,8 +255,12 @@ public sealed class SessionRegistry : IDisposable
         Func<string, bool> containsCredential)
     {
         if (agentId == Guid.Empty || roomId == Guid.Empty || turnId == Guid.Empty || text is not { Length: > 0 and <= MaxNoteChars } ||
-            sourceMessageIds is null || sourceMessageIds.Count > 32 || sourceMessageIds.Contains(Guid.Empty) || visible is null) throw new ContractException(ErrorCode.InvalidInput);
-        if (sourceMessageIds.Any(id => !visible.Messages.Any(m => m.MessageId == id && m.RoomId == roomId))) throw new ContractException(ErrorCode.Denied);
+            sourceMessageIds is null || sourceMessageIds.Count > 32 || sourceMessageIds.Contains(Guid.Empty) || visible is null || visible.Messages.IsDefault ||
+            visible.Messages.Contains(null!) || containsCredential is null) throw new ContractException(ErrorCode.InvalidInput);
+        // A source must be in the agent's context, from this room, and visible to this agent: a context that carries someone
+        // else's private message does not let the agent cite it.
+        if (sourceMessageIds.Any(id => !visible.Messages.Any(m => m.MessageId == id && m.RoomId == roomId && TranscriptCompactor.Visible(m, agentId))))
+            throw new ContractException(ErrorCode.Denied);
         if (containsCredential(text)) throw new ContractException(ErrorCode.Denied);
         lock (gate)
         {
