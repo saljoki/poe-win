@@ -1309,6 +1309,175 @@ public static class ModeChecks
             }
         }
 
+        // 14. Codex review 6242312387 regressions (Amendment 3 rule 2):
+        //     If the reply screen rejects or throws after operator stop or turn deadline, settle Cancelled or TimedOut
+        //     respectively with zero published replies and zero later dispatches; keep uninterrupted refusal as
+        //     Failed / reply.sensitive and preserve explicit Unknown.
+        {
+            var okPolicy = new FakePolicy(_ => new(true, [], "ok"));
+            var validBrief = BriefMsg(1, "Review 6242312387 brief");
+
+            foreach (bool throwOnScreen in new[] { false, true })
+            {
+                string mode = throwOnScreen ? "throwing screen" : "rejecting screen";
+
+                // 14a. Operator cancel while screen is held -> Cancelled / operatorCancel, 0 published, 0 later dispatches
+                {
+                    var room = NewRoom(
+                        $"Cancel with {mode}", StrategyRef.Roundtable,
+                        [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                        new LimitsV2(1, 2, 4, 8, 32768));
+                    var screenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using var screenRelease = new ManualResetEventSlim(false);
+                    int seatBCalls = 0;
+                    var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                        Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Reply A under screening", [])));
+                    var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                    {
+                        Interlocked.Increment(ref seatBCalls);
+                        return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must not run", []));
+                    });
+                    bool GatedScreen(string _)
+                    {
+                        screenEntered.TrySetResult();
+                        screenRelease.Wait();
+                        if (throwOnScreen) throw new InvalidOperationException("synthetic screen fault");
+                        return true;
+                    }
+                    using var opCts = new CancellationTokenSource();
+                    var runTask = Task.Run(() => new ModeSessionDriver(okPolicy, [pA, pB], containsCredential: GatedScreen)
+                        .RunAsync(room, [validBrief], cancellation: opCts.Token));
+                    try
+                    {
+                        await screenEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                        opCts.Cancel();
+                        screenRelease.Set();
+                        var tr = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                        Check(Volatile.Read(ref seatBCalls) == 0 &&
+                              tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                              tr.SettledRecords.Length == 1 &&
+                              tr.SettledRecords[0].Settled.Status == TurnStatus.Cancelled &&
+                              tr.Termination.Status == ModeRoomStatus.Cancelled &&
+                              tr.Termination.Reason == RoomReasons.OperatorCancel,
+                            $"operator cancel during {mode} settles Cancelled / operatorCancel with zero published replies");
+                    }
+                    finally { screenRelease.Set(); }
+                }
+
+                // 14b. 1s turn deadline passes while screen is held -> TimedOut / timedOut, 0 published, 0 later dispatches
+                {
+                    var room = NewRoom(
+                        $"Deadline with {mode}", StrategyRef.Roundtable,
+                        [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                        new LimitsV2(1, 2, 1, 5, 32768));
+                    var screenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using var screenRelease = new ManualResetEventSlim(false);
+                    int seatBCalls = 0;
+                    var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                        Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Reply A under screening", [])));
+                    var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                    {
+                        Interlocked.Increment(ref seatBCalls);
+                        return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must not run", []));
+                    });
+                    bool GatedScreen(string _)
+                    {
+                        screenEntered.TrySetResult();
+                        screenRelease.Wait();
+                        if (throwOnScreen) throw new InvalidOperationException("synthetic screen fault");
+                        return true;
+                    }
+                    var runTask = Task.Run(() => new ModeSessionDriver(okPolicy, [pA, pB], containsCredential: GatedScreen)
+                        .RunAsync(room, [validBrief]));
+                    try
+                    {
+                        await screenEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                        await Task.Delay(1100);
+                        screenRelease.Set();
+                        var tr = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                        Check(Volatile.Read(ref seatBCalls) == 0 &&
+                              tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                              tr.SettledRecords.Length == 1 &&
+                              tr.SettledRecords[0].Settled.Status == TurnStatus.TimedOut &&
+                              tr.Termination.Status == ModeRoomStatus.Paused &&
+                              tr.Termination.Reason == RoomReasons.TimedOut,
+                            $"1s deadline during {mode} settles TimedOut / timedOut with zero published replies");
+                    }
+                    finally { screenRelease.Set(); }
+                }
+
+                // 14c. Uninterrupted refusal/fault -> Failed / reply.sensitive, Paused / turnFailed, 0 published
+                {
+                    var room = NewRoom(
+                        $"Uninterrupted {mode}", StrategyRef.Roundtable,
+                        [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                        new LimitsV2(1, 2, 4, 8, 32768));
+                    int seatBCalls = 0;
+                    var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                        Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Reply A rejected", [])));
+                    var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                    {
+                        Interlocked.Increment(ref seatBCalls);
+                        return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must not run", []));
+                    });
+                    bool Screen(string _) => throwOnScreen ? throw new InvalidOperationException("synthetic screen fault") : true;
+                    var tr = await new ModeSessionDriver(okPolicy, [pA, pB], containsCredential: Screen)
+                        .RunAsync(room, [validBrief]);
+                    Check(Volatile.Read(ref seatBCalls) == 0 &&
+                          tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                          tr.SettledRecords.Length == 1 &&
+                          tr.SettledRecords[0].Settled.Status == TurnStatus.Failed &&
+                          tr.SettledRecords[0].DiagnosticCode == "reply.sensitive" &&
+                          tr.Termination.Status == ModeRoomStatus.Paused &&
+                          tr.Termination.Reason == RoomReasons.TurnFailed,
+                        $"uninterrupted {mode} settles Failed / reply.sensitive with zero published replies");
+                }
+
+                // 14d. Explicit Unknown under operator cancel with rejecting/throwing screen -> Unknown / provider.diagnostic, Paused / turnUnknown
+                {
+                    var room = NewRoom(
+                        $"Unknown cancel with {mode}", StrategyRef.Roundtable,
+                        [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                        new LimitsV2(1, 2, 4, 8, 32768));
+                    var screenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using var screenRelease = new ManualResetEventSlim(false);
+                    int seatBCalls = 0;
+                    var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                        Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "fixtureStopped")));
+                    var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                    {
+                        Interlocked.Increment(ref seatBCalls);
+                        return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must not run", []));
+                    });
+                    bool GatedScreen(string _)
+                    {
+                        screenEntered.TrySetResult();
+                        screenRelease.Wait();
+                        if (throwOnScreen) throw new InvalidOperationException("synthetic screen fault");
+                        return true;
+                    }
+                    using var opCts = new CancellationTokenSource();
+                    var runTask = Task.Run(() => new ModeSessionDriver(okPolicy, [pA, pB], containsCredential: GatedScreen)
+                        .RunAsync(room, [validBrief], cancellation: opCts.Token));
+                    try
+                    {
+                        await screenEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                        opCts.Cancel();
+                        screenRelease.Set();
+                        var tr = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                        Check(Volatile.Read(ref seatBCalls) == 0 &&
+                              tr.SettledRecords.Length == 1 &&
+                              tr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                              tr.SettledRecords[0].DiagnosticCode == ModeLifecycle.ProviderDiagnosticFallback &&
+                              tr.Termination.Status == ModeRoomStatus.Paused &&
+                              tr.Termination.Reason == RoomReasons.TurnUnknown,
+                            $"explicit Unknown preserves Unknown / provider.diagnostic and Paused / turnUnknown under operator cancel with {mode}");
+                    }
+                    finally { screenRelease.Set(); }
+                }
+            }
+        }
+
         Console.WriteLine($"ALL {checks} C18 mode checks passed.");
         return checks;
     }

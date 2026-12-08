@@ -400,7 +400,20 @@ public sealed class ModeSessionDriver
             }
             catch (ContractException)
             {
-                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.invalidOutcome"));
+                if (cancellation.IsCancellationRequested)
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
+                    operatorCancelled = true;
+                }
+                else if (Volatile.Read(ref turnTimedOutFlag) != 0 || turnTimedOut || clock.GetUtcNow() >= effectiveDeadline)
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                    if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
+                }
+                else
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.invalidOutcome"));
+                }
                 break;
             }
 
@@ -438,19 +451,16 @@ public sealed class ModeSessionDriver
                 string.Equals(evaluated.DiagnosticCode, "reply.sensitive", StringComparison.Ordinal) ||
                 ModeLifecycle.IsSensitiveReplyContent(rawOutcome, containsCredential) ||
                 ModeLifecycle.IsSensitiveReplyContent(finalOutcome, containsCredential);
-            if (replySensitive)
-            {
-                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "reply.sensitive"));
-                break;
-            }
 
-            string? screenedDiagnostic = ModeLifecycle.SanitizeProviderDiagnostic(
-                evaluated.DiagnosticCode ?? finalOutcome.DiagnosticCode,
-                allowNull: true,
-                containsCredential);
+            string? screenedDiagnostic = replySensitive
+                ? "reply.sensitive"
+                : ModeLifecycle.SanitizeProviderDiagnostic(
+                    evaluated.DiagnosticCode ?? finalOutcome.DiagnosticCode,
+                    allowNull: true,
+                    containsCredential);
 
-            // Recheck operator cancellation and absolute turn/room deadline AFTER screening, immediately before
-            // publishing the message and committing the Success receipt.
+            // Amendment 3 rule 2: apply identical stop/deadline settlement precedence after screening for both
+            // accepted and rejected/throwing-screen replies, before committing any failure or publishing a message.
             if (cancellation.IsCancellationRequested)
             {
                 settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
@@ -462,6 +472,12 @@ public sealed class ModeSessionDriver
             {
                 settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
                 if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
+                break;
+            }
+
+            if (replySensitive)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "reply.sensitive"));
                 break;
             }
 
