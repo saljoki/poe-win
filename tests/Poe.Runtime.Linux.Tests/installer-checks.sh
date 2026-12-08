@@ -56,7 +56,10 @@ setup() {
     stub /usr/sbin/apparmor_parser 'printf "apparmor_parser %s\n" "$*" >> /run/poe-check/calls; [[ ! -e /run/poe-check/parser-fails ]]'
     stub /usr/bin/bwrap 'exit 0'
     : > "$ctl/calls"
-    install -d -o root -g root -m 0755 "$pay"
+    install -d -o root -g root -m 0755 "$pay" /opt/poe-check-installers
+    # Readable by every account, so the non-root refusals are the installers' own (a checkout may be private).
+    install -m 0644 "$installers/install.sh" "$installers/install-host.sh" /opt/poe-check-installers
+    installers=/opt/poe-check-installers
     printf '#!/bin/sh\necho worker A\n' > "$pay/worker-a"
     printf '#!/bin/sh\necho worker B\n' > "$pay/worker-b"
     # The self-check payload proves how the installer runs it: as poe-rooms only, no supplementary groups,

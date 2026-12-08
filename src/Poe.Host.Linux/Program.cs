@@ -36,7 +36,8 @@ internal static class Program
 
     // The owner runs this as root to ask whether a seat could be signed in. It reads only the owner's record, the
     // client's bytes and account and directory metadata; it never runs a client or reads a login. Refusal: exit 3.
-    internal static int SeatLogin(string provider, SeatMachine? machine = null, uint? euid = null)
+    internal static int SeatLogin(string provider, SeatMachine? machine = null, uint? euid = null,
+        IReadOnlyDictionary<SeatProvider, string>? decisions = null, IReadOnlyDictionary<SeatProvider, string>? pins = null)
     {
         if ((euid ?? Posix.geteuid()) != 0) { Console.Error.WriteLine("Seat login checks run as root."); return 2; }
         var spec = SeatCatalog.Find(provider);
@@ -54,8 +55,9 @@ internal static class Program
                 machine = SeatMachine.Real(uint.Parse(host[2], System.Globalization.CultureInfo.InvariantCulture),
                     uint.Parse(host[3], System.Globalization.CultureInfo.InvariantCulture));
             }
-            decision = SeatLoginGate.Evaluate(spec, machine, DateTimeOffset.UtcNow, SeatApprovals.OwnerDecisions, SeatApprovals.ClientPins,
-                SeatApprovals.LoginRouteEnabled);
+            // Tests may supply references to reach the route switch; the switch itself is always the compiled one.
+            decision = SeatLoginGate.Evaluate(spec, machine, DateTimeOffset.UtcNow, decisions ?? SeatApprovals.OwnerDecisions,
+                pins ?? SeatApprovals.ClientPins, SeatApprovals.LoginRouteEnabled);
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or FormatException or OverflowException)
         {

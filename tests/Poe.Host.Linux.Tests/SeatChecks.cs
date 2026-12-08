@@ -85,6 +85,10 @@ internal static partial class HostChecks
         Check(Program.SeatLogin("claude-code", new SeatFixture().Machine(), euid: 1000) == 2, "seat login: refuses a non-root caller");
         Check(Program.SeatLogin("other", new SeatFixture().Machine(), euid: 0) == 2, "seat login: refuses an unknown provider");
         Check(Program.SeatLogin("claude-code", new SeatFixture().Machine(), euid: 0) == 3, "seat login: shipped entry point refuses with exit 3");
+        Check(Program.SeatLogin("claude-code", new SeatFixture().Machine(), euid: 0,
+            ImmutableDictionary<SeatProvider, string>.Empty.Add(SeatProvider.ClaudeCode, Decision),
+            ImmutableDictionary<SeatProvider, string>.Empty.Add(SeatProvider.ClaudeCode, GoodPin)) == 3,
+            "seat login: entry point refuses through the compiled route switch even when every prerequisite holds");
 
         // A machine where every prerequisite holds: only the route switch decides.
         var good = Seat(new SeatFixture());
@@ -98,8 +102,10 @@ internal static partial class HostChecks
         Check(Seat(unsigned).Permitted, "seat login: a seat without its profile directory passes");
 
         // Host-owned references and the store kind.
-        Check(!Seat(new SeatFixture(), decision: false).Permitted, "seat login: refuses without the owner decision");
-        Check(!Seat(new SeatFixture(), pin: false).Permitted, "seat login: refuses without a reviewed client pin");
+        var undecided = Seat(new SeatFixture(), decision: false);
+        Check(!undecided.Permitted && undecided.Reason.StartsWith("No owner decision", StringComparison.Ordinal), "seat login: refuses without the owner decision");
+        var unpinned = Seat(new SeatFixture(), pin: false);
+        Check(!unpinned.Permitted && unpinned.Reason.StartsWith("No reviewed client pin", StringComparison.Ordinal), "seat login: refuses without a reviewed client pin");
         var agy = Seat(new SeatFixture(), SeatCatalog.Find("antigravity-cli"));
         Check(!agy.Permitted && agy.Reason.Contains("Secret Service", StringComparison.Ordinal), "seat login: refuses a Secret Service login store");
 
