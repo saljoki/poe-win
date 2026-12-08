@@ -290,6 +290,27 @@ internal static class PeerChecks
               mus.State == PeerRoomState.Paused && !mus.Items.Any(i => i.Item.Kind == PeerWorkKind.Question) && mus[settledB.ItemId!.Value].Disagreements.IsEmpty,
             "peer: side by side, a well-formed Unknown keeps its screened diagnostic and a malformed one records provider.diagnostic; both stay Unknown and pause");
 
+        // Review of 6113cc6: an Unknown envelope is held to the common outcome rule before its diagnostic is kept, so an
+        // uninitialised dissent or intent array is malformed, not merely empty.
+        foreach (var (row, dissent, intents, expected) in new (string, ImmutableArray<string>, ImmutableArray<PeerIntent>, string)[]
+        {
+            ("initialised dissent and intents", [], [], "runtime.cleanup_unverified"),
+            ("uninitialised dissent", default, [], PeerReasons.ProviderDiagnostic),
+            ("uninitialised intents", [], default, PeerReasons.ProviderDiagnostic),
+        })
+        {
+            var ur = new Harness();
+            foreach (var seat in ur.Agents.Values)
+                seat.Reply = (w, _) => Task.FromResult(new PeerOutcome(TurnStatus.Unknown, null, dissent, intents, "runtime.cleanup_unverified"));
+            await ur.Coordinator.OpenAsync(ur.Room, default);
+            await ur.Coordinator.StepAsync(ur.Room.RoomId, default);
+            var urSettled = (await ur.Events()).Where(e => e.Kind == PeerEventKind.Settled).ToList();
+            var urs = await ur.Coordinator.ReadAsync(ur.Room.RoomId, default);
+            check(urSettled.Count == 1 && urSettled[0] is { Status: TurnStatus.Unknown, Answer: null } && urSettled[0].Reason == expected &&
+                  urs.State == PeerRoomState.Paused && urs.StateReason == PeerReasons.TurnUnknown && urs.Items.Count(i => i.Item.Kind == PeerWorkKind.Question) == 0,
+                "peer: an Unknown with " + row + " stays Unknown, pauses and records " + expected);
+        }
+
         // Review of 86a17a9 (2): a deadline beyond one timer's range is re-armed, not cut short.
         var sc = new SteppedClock();
         var lr = new Harness(new(24, 3, 4, 4, DateTimeOffset.UnixEpoch.AddDays(50)), clock: sc);

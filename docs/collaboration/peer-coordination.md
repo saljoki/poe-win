@@ -64,7 +64,7 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
 - **Deadline.** Any UTC deadline is accepted. One timer waits at most ~24.8 days, so the deadline is re-armed in steps and the turn is cancelled only once the true deadline has passed; it is checked again at settlement. Checked before dispatch and again at settlement: an answer settled after the room deadline is recorded as TimedOut (`peer.lateSettlement`) without its answer or intents.
 - **Diagnostics.** An adapter diagnostic is evidence, never control. It is kept only if it is a well-formed code, carries no credential and avoids the coordinator's `engine.` and `peer.` prefixes; otherwise it becomes `provider.diagnostic`. An explicit Unknown keeps its screened diagnostic (Amendment 3).
 - **Unknown.**
-  - An adapter's Unknown is kept as Unknown, carries no answer, dissent or intents, and pauses a running room. Its screened diagnostic is kept only when the result is well formed; an Unknown that also carried an answer, dissent or intents is recorded as `provider.diagnostic` (Amendment 3, §10 point 1).
+  - An adapter's Unknown is kept as Unknown, carries no answer, dissent or intents, and pauses a running room. Its screened diagnostic is kept only when the envelope passes the same validation rule as every other outcome: an Unknown that also carried an answer, dissent or intents, or whose dissent or intent array is uninitialised rather than empty, is recorded as `provider.diagnostic` (Amendment 3, §10 point 1).
   - It is never rewritten by a cancel or pause that arrived first, and never redispatched.
 - **Crash recovery.**
   - A claim, and a settlement together with the work it creates, are each one atomic append.

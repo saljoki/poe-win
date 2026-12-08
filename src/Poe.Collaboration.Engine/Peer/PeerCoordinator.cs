@@ -189,13 +189,11 @@ public sealed class PeerCoordinator
             var outcome = await agent.RunAsync(work, linked.Token);
             if (outcome is null) return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false);
             // Unknown stays Unknown whatever else the agent reported (Amendment 3, §10 point 1). Its diagnostic survives,
-            // screened, only when the result is well formed: an Unknown carrying an answer, dissent or intents keeps nothing
-            // the provider supplied and is recorded as provider.diagnostic.
+            // screened, only when the envelope passes the same rule as every other outcome: an Unknown carrying an answer,
+            // dissent or intents, or an uninitialised dissent or intent array, keeps nothing the provider supplied and is
+            // recorded as provider.diagnostic.
             if (outcome.Status == TurnStatus.Unknown)
-            {
-                bool wellFormed = outcome.Answer is null && outcome.Disagreements.IsDefaultOrEmpty && outcome.Intents.IsDefaultOrEmpty;
-                return (Stopped(TurnStatus.Unknown, wellFormed ? Evidence(outcome.Diagnostic) : PeerReasons.ProviderDiagnostic), false);
-            }
+                return (Stopped(TurnStatus.Unknown, WellFormed(outcome) ? Evidence(outcome.Diagnostic) : PeerReasons.ProviderDiagnostic), false);
             try { outcome.Validate(); } catch (ContractException) { return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false); }
             if (outcome.Status == TurnStatus.Success && (Sensitive(outcome.Answer!) || outcome.Disagreements.Any(Sensitive)))
                 return (Stopped(TurnStatus.Failed, PeerReasons.Sensitive), false);
@@ -225,6 +223,11 @@ public sealed class PeerCoordinator
     }
 
     static PeerOutcome Stopped(TurnStatus status, string? diagnostic) => new(status, null, [], [], diagnostic);
+
+    static bool WellFormed(PeerOutcome outcome)
+    {
+        try { outcome.Validate(); return true; } catch (ContractException) { return false; }
+    }
 
     static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1);
 
