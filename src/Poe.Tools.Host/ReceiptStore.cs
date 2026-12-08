@@ -33,30 +33,20 @@ public sealed class SqliteReceiptStore : IDisposable
         connection.Open();
         try
         {
-            // Ownership first, before any write or journal change: an empty file, or one holding exactly this store.
-            Owned(connection);
+            // Ownership and the exact schema first, before any write or journal change: a genuinely unclaimed file, or one
+            // holding exactly this store.
+            bool unclaimed = Owned(connection);
             Execute(connection, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
-            using (var tx = connection.BeginTransaction())
+            if (unclaimed)
             {
-                Execute(connection, """
-                    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-                    CREATE TABLE IF NOT EXISTS turns(turn_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
-                        deliveries INTEGER NOT NULL DEFAULT 0 CHECK(deliveries >= 0)) WITHOUT ROWID;
-                    CREATE TABLE IF NOT EXISTS receipts(turn_id TEXT NOT NULL, idem_key TEXT NOT NULL, digest TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                        room_id TEXT NOT NULL, agent_id TEXT NOT NULL, tool TEXT NOT NULL, state INTEGER NOT NULL CHECK(state IN (1,2)),
-                        ending INTEGER CHECK(ending IS NULL OR ending IN (1,2,3,4)), content TEXT,
-                        claimed_utc TEXT NOT NULL, completed_utc TEXT, PRIMARY KEY(turn_id, idem_key)) WITHOUT ROWID;
-                    CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, at_utc TEXT NOT NULL, actor_id TEXT,
-                        room_id TEXT, turn_id TEXT, tool TEXT NOT NULL, code TEXT NOT NULL);
-                    CREATE TRIGGER IF NOT EXISTS audit_append_only_u BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit is append-only'); END;
-                    CREATE TRIGGER IF NOT EXISTS audit_append_only_d BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit is append-only'); END;
-                    CREATE TRIGGER IF NOT EXISTS receipt_completed_final BEFORE UPDATE ON receipts WHEN OLD.state = 2
-                        BEGIN SELECT RAISE(ABORT,'a completed receipt is final'); END;
-                    INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', '1');
-                    INSERT OR IGNORE INTO meta(key, value) VALUES ('owner', 'poe-tools-host');
+                // The schema, owner marker and header ids are created in one transaction, so a crash leaves the file unclaimed.
+                using var tx = connection.BeginTransaction();
+                Execute(connection, Ddl + $"""
+                    INSERT INTO meta(key, value) VALUES ('schema', '{Schema}');
+                    INSERT INTO meta(key, value) VALUES ('owner', '{Owner}');
+                    PRAGMA application_id={ApplicationId};
+                    PRAGMA user_version={Schema};
                     """, tx);
-                using var check = Command(connection, "SELECT value FROM meta WHERE key='schema'", tx);
-                if (check.ExecuteScalar() as string != Schema) throw new InvalidDataException("Unsupported tool receipt store schema.");
                 tx.Commit();
             }
             return new(connection);
@@ -65,30 +55,76 @@ public sealed class SqliteReceiptStore : IDisposable
     }
 
     const string Owner = "poe-tools-host";
-    // Every schema object this store creates; an existing file must hold exactly these (plus SQLite's own) to be adopted.
-    static readonly string[] Objects = ["audit", "audit_append_only_d", "audit_append_only_u", "meta", "receipt_completed_final", "receipts", "turns"];
+    // The header ids this store stamps on its file: 'PoeT' as the SQLite application id, and the schema as user_version.
+    internal const int ApplicationId = 0x506F6554;
+    const string Ddl = """
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE turns(turn_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+            deliveries INTEGER NOT NULL DEFAULT 0 CHECK(deliveries >= 0)) WITHOUT ROWID;
+        CREATE TABLE receipts(turn_id TEXT NOT NULL, idem_key TEXT NOT NULL, digest TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            room_id TEXT NOT NULL, agent_id TEXT NOT NULL, tool TEXT NOT NULL, state INTEGER NOT NULL CHECK(state IN (1,2)),
+            ending INTEGER CHECK(ending IS NULL OR ending IN (1,2,3,4)), content TEXT,
+            claimed_utc TEXT NOT NULL, completed_utc TEXT, PRIMARY KEY(turn_id, idem_key)) WITHOUT ROWID;
+        CREATE TABLE audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, at_utc TEXT NOT NULL, actor_id TEXT,
+            room_id TEXT, turn_id TEXT, tool TEXT NOT NULL, code TEXT NOT NULL);
+        CREATE TRIGGER audit_append_only_u BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit is append-only'); END;
+        CREATE TRIGGER audit_append_only_d BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit is append-only'); END;
+        CREATE TRIGGER receipt_completed_final BEFORE UPDATE ON receipts WHEN OLD.state = 2
+            BEGIN SELECT RAISE(ABORT,'a completed receipt is final'); END;
 
-    // An empty file is new. Anything else must already be this store: exactly its objects, its owner marker and a supported
-    // schema. Checked before any write or journal change, so a foreign database is left exactly as it was.
-    static void Owned(SqliteConnection connection)
+        """;
+
+    // Every schema object this store creates, as SQLite records it (type, name, table and normalised SQL), taken from a
+    // private in-memory database built with the same statements. An existing file must hold exactly these, plus SQLite's own.
+    static readonly Lazy<string[]> Expected = new(() =>
     {
-        using var list = Command(connection, "SELECT type, name FROM sqlite_master ORDER BY name");
+        using var memory = new SqliteConnection("Data Source=:memory:");
+        memory.Open();
+        Execute(memory, Ddl);
+        return SchemaObjects(memory);
+    });
+
+    static string[] SchemaObjects(SqliteConnection connection)
+    {
+        using var list = Command(connection, "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name");
         using var reader = list.ExecuteReader();
-        var names = new List<string>();
+        var objects = new List<string>();
         while (reader.Read())
         {
-            string type = reader.GetString(0), name = reader.GetString(1);
+            string name = reader.GetString(1);
             if (name.StartsWith("sqlite_", StringComparison.Ordinal)) continue;   // sqlite_sequence and automatic indexes
-            if (type is not ("table" or "trigger")) throw new InvalidDataException("Not a tool receipt store.");
-            names.Add(name);
+            objects.Add(string.Join('\0', reader.GetString(0), name, reader.GetString(2), reader.IsDBNull(3) ? "" : reader.GetString(3)));
         }
-        reader.Close();
-        if (names.Count == 0) return;
-        if (!names.Order(StringComparer.Ordinal).SequenceEqual(Objects)) throw new InvalidDataException("Not a tool receipt store.");
+        return [.. objects];
+    }
+
+    static long Pragma(SqliteConnection connection, string name)
+    {
+        using var command = Command(connection, "PRAGMA " + name);
+        return Convert.ToInt64(command.ExecuteScalar());
+    }
+
+    // True for a genuinely unclaimed file: no schema objects and no application id or user version set by anyone. Otherwise
+    // the file must already be this store: its application id and user version, exactly its schema objects, its owner
+    // marker and a supported schema. Checked before any write or journal change, so a foreign or altered database is left
+    // exactly as it was.
+    static bool Owned(SqliteConnection connection)
+    {
+        long applicationId = Pragma(connection, "application_id"), userVersion = Pragma(connection, "user_version");
+        var objects = SchemaObjects(connection);
+        if (objects.Length == 0)
+        {
+            if (applicationId != 0 || userVersion != 0) throw new InvalidDataException("Not a tool receipt store.");
+            return true;
+        }
+        if (applicationId != ApplicationId) throw new InvalidDataException("Not a tool receipt store.");
+        if (userVersion != long.Parse(Schema, System.Globalization.CultureInfo.InvariantCulture)) throw new InvalidDataException("Unsupported tool receipt store schema.");
+        if (!objects.SequenceEqual(Expected.Value)) throw new InvalidDataException("Not a tool receipt store.");
         using var marker = Command(connection, "SELECT (SELECT value FROM meta WHERE key='owner'), (SELECT value FROM meta WHERE key='schema')");
         using var row = marker.ExecuteReader();
         if (!row.Read() || row.IsDBNull(0) || row.GetString(0) != Owner) throw new InvalidDataException("Not a tool receipt store.");
         if (row.IsDBNull(1) || row.GetString(1) != Schema) throw new InvalidDataException("Unsupported tool receipt store schema.");
+        return false;
     }
 
     // The canonical fingerprint of a turn's authoritative binding: every field, so a receipt can only be replayed to the

@@ -284,6 +284,56 @@ try
             "a foreign SQLite file (" + name + ") is refused with its objects, data and journal mode unchanged");
     }
 
+    // ---- Review of 9ad3eb4: only a genuinely unclaimed file is initialised ----
+    foreach (var (name, appId, version) in new[] { ("claimed-both.db", 1431655765L, 7L), ("claimed-app.db", 1431655765L, 0L), ("claimed-version.db", 0L, 7L) })
+    {
+        string path = Path.Combine(root, name);
+        using (var f = new SqliteConnection("Data Source=" + path + ";Pooling=False"))
+        {
+            f.Open(); using var c = f.CreateCommand(); c.CommandText = $"PRAGMA application_id={appId}; PRAGMA user_version={version};"; c.ExecuteNonQuery();
+        }
+        bool refusedClaimed;
+        try { SqliteReceiptStore.Open(path).Dispose(); refusedClaimed = false; } catch (InvalidDataException) { refusedClaimed = true; }
+        var after = Header(path);
+        Check(refusedClaimed && after == (appId, version, "delete", ""),
+            "an empty file claimed by another application (" + name + ") is refused with its header, objects and journal mode unchanged");
+    }
+
+    // ---- Review of 9ad3eb4: a marked store must have exactly the schema the broker uses ----
+    foreach (var (name, tamper) in new[] {
+        ("renamed-column.db", "ALTER TABLE receipts RENAME COLUMN digest TO old_digest;"),
+        ("weakened-trigger.db", "DROP TRIGGER audit_append_only_u; CREATE TRIGGER audit_append_only_u BEFORE UPDATE ON audit WHEN 0 BEGIN SELECT RAISE(ABORT,'audit is append-only'); END;"),
+        ("other-owner.db", "UPDATE meta SET value='someone-else' WHERE key='owner';"),
+        ("other-app.db", "PRAGMA application_id=1431655765;"),
+        ("other-version.db", "PRAGMA user_version=7;") })
+    {
+        string path = Path.Combine(root, name);
+        SqliteReceiptStore.Open(path).Dispose();
+        using (var f = new SqliteConnection("Data Source=" + path + ";Pooling=False"))
+        {
+            f.Open(); using var c = f.CreateCommand(); c.CommandText = tamper + " PRAGMA journal_mode=DELETE;"; c.ExecuteNonQuery();
+        }
+        var marked = Header(path);
+        bool refusedTampered;
+        try { SqliteReceiptStore.Open(path).Dispose(); refusedTampered = false; } catch (InvalidDataException) { refusedTampered = true; }
+        Check(refusedTampered && marked.Journal == "delete" && Header(path) == marked,
+            "a marked store with a changed schema or marker (" + name + ") is refused with its header, schema, metadata and journal mode unchanged");
+    }
+
+    string fresh = Path.Combine(root, "fresh.db");
+    SqliteReceiptStore.Open(fresh).Dispose();
+    var stamped = Header(fresh);
+    SqliteReceiptStore.Open(fresh).Dispose();
+    Check(stamped.AppId == SqliteReceiptStore.ApplicationId && stamped.Version == 1 && stamped.Journal == "wal" && Header(fresh) == stamped,
+        "a new store stamps its application id and schema version, and reopens unchanged");
+    string interrupted = Path.Combine(root, "interrupted.db");
+    using (var f = new SqliteConnection("Data Source=" + interrupted + ";Pooling=False"))
+    {
+        f.Open(); using var c = f.CreateCommand(); c.CommandText = "PRAGMA journal_mode=WAL;"; c.ExecuteNonQuery();
+    }
+    SqliteReceiptStore.Open(interrupted).Dispose();
+    Check(Header(interrupted).AppId == SqliteReceiptStore.ApplicationId, "a file left with only the journal switched (a crash before creation) is still unclaimed and opens");
+
     string foreign = Path.Combine(root, "foreign.db");
     using (var f = new SqliteConnection("Data Source=" + foreign + ";Pooling=False"))
     {
@@ -334,6 +384,30 @@ static int CountReceipts(string db, Guid turn)
     cmd.CommandText = "SELECT count(*) FROM receipts WHERE turn_id = $t";
     cmd.Parameters.AddWithValue("$t", turn.ToString("D"));
     return Convert.ToInt32(cmd.ExecuteScalar());
+}
+
+// The file's header ids, journal mode, and every schema object and metadata row, read without changing anything.
+static (long AppId, long Version, string Journal, string State) Header(string path)
+{
+    using var raw = new SqliteConnection("Data Source=" + path + ";Mode=ReadOnly;Pooling=False");
+    raw.Open();
+    using var cmd = raw.CreateCommand();
+    cmd.CommandText = """
+        SELECT (SELECT application_id FROM pragma_application_id), (SELECT user_version FROM pragma_user_version),
+               (SELECT journal_mode FROM pragma_journal_mode),
+               coalesce((SELECT group_concat(type || ':' || name || ':' || coalesce(sql, ''), '|') FROM
+                   (SELECT * FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_' ORDER BY name)), '')
+        """;
+    using var r = cmd.ExecuteReader();
+    r.Read();
+    string state = r.GetString(3);
+    if (state.Contains("table:meta:"))
+    {
+        using var meta = raw.CreateCommand();
+        meta.CommandText = "SELECT group_concat(key || '=' || value, ',') FROM (SELECT * FROM meta ORDER BY key)";
+        state += "#" + meta.ExecuteScalar();
+    }
+    return (r.GetInt64(0), r.GetInt64(1), r.GetString(2), state);
 }
 
 static Guid host2Key(TurnBinding binding, string path) =>
