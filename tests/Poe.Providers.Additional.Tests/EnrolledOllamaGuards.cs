@@ -18,8 +18,8 @@ internal static class EnrolledOllamaGuards
 
     static async Task Transport(Action<bool,string> check)
     {
-        const string ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-        using var wire = new LocalHttpStream(_ => ok);
+        var largeHeader = new string('a', 17 * 1024);
+        using var wire = new LocalHttpStream(_ => $"HTTP/1.1 200 OK\r\nX-Fixture: {largeHeader}\r\nContent-Length: 0\r\n\r\n");
         using var handler = EnrolledOllamaProvider.SingleConnection(wire);
         check(!handler.UseCookies && !handler.UseProxy && handler.ActivityHeadersPropagator == null &&
             handler.Credentials == null && !handler.AllowAutoRedirect, "default private handler has no cookies, proxy, credentials, trace or redirects");
@@ -32,6 +32,12 @@ internal static class EnrolledOllamaGuards
             catch (HttpRequestException) { refused = true; }
             check(refused && wire.Requests.Count == 0, "wrong private origin receives zero bytes: " + origin);
         }
+
+        bool headerLimitReached = false;
+        try { using var response = await client.GetAsync("http://127.0.0.1:11434/api/tags"); }
+        catch (HttpRequestException e) when (e.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded)
+        { headerLimitReached = true; }
+        check(headerLimitReached && wire.Requests.Count == 1, "private handler refuses a 17 KiB response header");
     }
 
     static async Task Enrollment(AgentRegistration agent, TurnRequest turn, FixtureClock clock, Action<bool,string> check)
@@ -200,23 +206,33 @@ internal static class EnrolledOllamaGuards
             redirect.Reply=q=>q.StartsWith("GET /api/tags ") ? "HTTP/1.1 307 Temporary Redirect\r\nLocation: /api/delete\r\nContent-Length: 0\r\n\r\n" : good(q);
             check((await redirect.Adapter(clock).InvokeAsync(turn,default)).Status==TurnStatus.Denied &&
                 redirect.Wire!.Requests is [var only] && only.StartsWith("GET /api/tags "), "same-origin redirect never reaches a second path");
-            foreach(bool pilot in new[]{false,true})
+            var later = TimeSpan.FromDays(1);
+            var shortLimit = TimeSpan.FromSeconds(25);
+            var pilotLimit = TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds);
+            foreach (var (name, turnLimit, permitLimit, expected) in new[]
             {
-                var longTurn=turn with{DeadlineUtc=baseTime.AddDays(1)};
-                var h=new Host(agent,longTurn){Opening=new(TaskCreationOptions.RunContinuationsAsynchronously)};
-                var adapter=h.Adapter(clock);
-                var limit=pilot?TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds):TimeSpan.FromSeconds(25);
-                h.Grant=h.Grant with{ExpiresUtc=pilot?longTurn.DeadlineUtc:baseTime+limit};
-                var run=adapter.InvokeAsync(longTurn,default);
-                check(clock.LastDue==limit,(pilot?"pilot":"permit")+" deadline bounds the stalled-open timer exactly");
+                ("permit", later, shortLimit, shortLimit),
+                ("pilot", later, later, pilotLimit),
+                ("turn", shortLimit, later, shortLimit)
+            })
+            {
+                var timedTurn = turn with { DeadlineUtc = baseTime + turnLimit };
+                var h = new Host(agent, timedTurn) { Opening = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+                var adapter = h.Adapter(clock);
+                h.Grant = h.Grant with { ExpiresUtc = baseTime + permitLimit };
+                var run = adapter.InvokeAsync(timedTurn, default);
+                check(clock.LastDue == expected, name + " deadline bounds the stalled-open timer exactly");
                 clock.Expire!();
-                check((await run).Status==TurnStatus.TimedOut && h.Releases==1, "opening deadline timer settles once");
+                var result = await run.WaitAsync(TimeSpan.FromSeconds(3));
+                check(result is { Status: TurnStatus.TimedOut, DiagnosticCode: "turn.timed-out", Answer: null } &&
+                    h.Opens == 1 && h.Releases == 1, "opening deadline timer settles once");
                 h.Opening.SetResult(h.Connected());
             }
             foreach(bool rendering in new[]{true,false})
             {
                 var h=new Host(agent,turn);
                 var adapter=h.Adapter(clock);
+                h.Grant = h.Grant with { ExpiresUtc = turn.DeadlineUtc.AddMinutes(1) };
                 Action advance=()=>clock.Now=turn.DeadlineUtc.AddSeconds(1);
                 if(rendering) h.OnRender=advance; else h.OnReserve=advance;
                 check((await adapter.InvokeAsync(turn,default)).Status==TurnStatus.TimedOut && h.Opens==0 &&
@@ -239,6 +255,13 @@ internal static class EnrolledOllamaGuards
             var cancelled=new Host(agent,turn);
             check((await cancelled.Adapter(clock).InvokeAsync(turn,new CancellationToken(true))).Status==TurnStatus.Cancelled && cancelled.Inspections==0,
                 "cancelled turn never inspects a permit");
+            using var callerStop = new CancellationTokenSource();
+            var failedOpen = new Host(agent, turn);
+            failedOpen.OnOpen = () => { callerStop.Cancel(); throw new Win32Exception(); };
+            var stopped = await failedOpen.Adapter(clock).InvokeAsync(turn, callerStop.Token);
+            check(stopped is { Status: TurnStatus.Cancelled, DiagnosticCode: "turn.cancelled", Answer: null } &&
+                failedOpen.Wire == null && failedOpen.Reservations == 1 && failedOpen.Opens == 1 && failedOpen.Releases == 1,
+                "caller cancellation during a broker fault settles Cancelled and releases the reserved lease once");
             foreach(Exception fault in new Exception[]{new SocketException(),new Win32Exception(),new TimeoutException(),new TaskCanceledException()})
             foreach(bool opening in new[]{true,false})
             {
