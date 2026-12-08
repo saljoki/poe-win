@@ -103,39 +103,50 @@ export function defaultOverview() {
 
 export function renderSurfaceTabs(container, overview, activeId, onSelect) {
   const descriptors = new Map((overview?.surfaces ?? []).map(s => [s.id, s]));
-  const buttons = SURFACES.map(meta => {
+  const existing = SURFACES.map(meta => container.querySelector?.(`#tab-${meta.id}`) ?? null);
+  const reuse = existing.every(Boolean) && container.children?.length === SURFACES.length;
+
+  const buttons = SURFACES.map((meta, idx) => {
     const info = descriptors.get(meta.id);
     const enabled = info ? Boolean(info.enabled) : meta.defaultEnabled;
-    const btn = makeNode('button', '', 'surface-tab');
-    btn.type = 'button';
-    btn.id = `tab-${meta.id}`;
-    btn.setAttribute('role', 'tab');
-    btn.setAttribute('aria-controls', `panel-${meta.id}`);
     const selected = activeId === meta.id;
-    btn.setAttribute('aria-selected', String(selected));
-    btn.tabIndex = selected ? 0 : -1;
-    btn.dataset.surface = meta.id;
-    btn.dataset.enabled = String(enabled);
-    btn.append(makeNode('span', meta.label));
-    if (!enabled) btn.append(makeNode('span', 'Disabled', 'tab-badge'));
-    btn.addEventListener('click', () => onSelect(meta.id));
-    btn.addEventListener('keydown', event => {
-      const idx = SURFACES.findIndex(s => s.id === meta.id);
-      let next = -1;
-      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (idx + 1) % SURFACES.length;
-      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (idx - 1 + SURFACES.length) % SURFACES.length;
-      else if (event.key === 'Home') next = 0;
-      else if (event.key === 'End') next = SURFACES.length - 1;
-      if (next >= 0) {
-        event.preventDefault();
-        const nextId = SURFACES[next].id;
-        onSelect(nextId);
-        container.querySelector(`#tab-${nextId}`)?.focus();
-      }
-    });
+    let btn = reuse ? existing[idx] : null;
+    if (!btn) {
+      btn = makeNode('button', '', 'surface-tab');
+      btn.type = 'button';
+      btn.id = `tab-${meta.id}`;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-controls', `panel-${meta.id}`);
+      btn.dataset.surface = meta.id;
+      btn.append(makeNode('span', meta.label));
+      btn.addEventListener('click', () => onSelect(meta.id));
+      btn.addEventListener('keydown', event => {
+        const currentIdx = SURFACES.findIndex(s => s.id === meta.id);
+        let next = -1;
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (currentIdx + 1) % SURFACES.length;
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (currentIdx - 1 + SURFACES.length) % SURFACES.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = SURFACES.length - 1;
+        if (next >= 0) {
+          event.preventDefault();
+          const nextId = SURFACES[next].id;
+          onSelect(nextId);
+          container.querySelector(`#tab-${nextId}`)?.focus();
+        }
+      });
+    }
+    const selStr = String(selected);
+    if (btn.getAttribute?.('aria-selected') !== selStr) btn.setAttribute('aria-selected', selStr);
+    const desiredTabIndex = selected ? 0 : -1;
+    if (btn.tabIndex !== desiredTabIndex) btn.tabIndex = desiredTabIndex;
+    const enStr = String(enabled);
+    if (btn.dataset.enabled !== enStr) btn.dataset.enabled = enStr;
+    const badge = btn.querySelector?.('.tab-badge') ?? null;
+    if (!enabled && !badge) btn.append(makeNode('span', 'Disabled', 'tab-badge'));
+    else if (enabled && badge) badge.remove();
     return btn;
   });
-  container.replaceChildren(...buttons);
+  if (!reuse) container.replaceChildren(...buttons);
 }
 
 function renderDisabledBanner(title, reason, extraLines = []) {
@@ -157,6 +168,8 @@ export function renderCollaborateSummary(container, overview) {
   const usage = formatUsageSummary(overview?.usage);
   const modes = Array.isArray(overview?.enabledModes) && overview.enabledModes.length ? overview.enabledModes : ['roundtable'];
   const agents = Array.isArray(overview?.agents) ? overview.agents : [];
+  const stamp = JSON.stringify([usage, modes, agents.length]);
+  if (container.dataset?.renderStamp === stamp) return;
 
   const card = makeNode('section', '', 'surface-card');
   card.setAttribute('aria-label', 'Workspace status');
@@ -178,16 +191,26 @@ export function renderCollaborateSummary(container, overview) {
   card.append(dl);
   if (usage.note) card.append(makeNode('p', usage.note, 'placeholder'));
   container.replaceChildren(card);
+  if (container.dataset) container.dataset.renderStamp = stamp;
 }
 
 export function renderEngineeringPanel(container, overview, onDecision, decisionPending = false) {
   const eng = overview?.engineering;
+  const stamp = JSON.stringify([eng ?? null, Boolean(decisionPending)]);
+  if (container.dataset?.renderStamp === stamp) return;
+
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const focusedDecision = active && container.contains?.(active) && active.dataset?.decisionId && active.dataset?.action
+    ? { decisionId: active.dataset.decisionId, action: active.dataset.action }
+    : null;
+
   if (!eng?.enabled) {
     container.replaceChildren(renderDisabledBanner(
       'Engineering workflow',
       eng?.disabledReason || SURFACES[1].defaultReason,
       ['No automated build, review, or merge actions are available while this surface is disabled.']
     ));
+    if (container.dataset) container.dataset.renderStamp = stamp;
     return;
   }
 
@@ -212,6 +235,7 @@ export function renderEngineeringPanel(container, overview, onDecision, decision
   decCard.append(makeNode('h2', 'Pending decisions'));
   const decList = makeNode('ul', '', 'plain-list');
   const decisions = Array.isArray(eng.decisions) ? eng.decisions : [];
+  let refocusTarget = null;
   if (!decisions.length) {
     decList.append(makeNode('li', 'No pending engineering decisions.'));
   } else {
@@ -228,12 +252,14 @@ export function renderEngineeringPanel(container, overview, onDecision, decision
         approve.dataset.decisionId = d.decisionId;
         approve.dataset.action = 'approve';
         approve.addEventListener('click', () => onDecision(d.decisionId, 'approve'));
+        if (focusedDecision && focusedDecision.decisionId === d.decisionId && focusedDecision.action === 'approve') refocusTarget = approve;
         const reject = makeNode('button', 'Reject');
         reject.type = 'button';
         reject.disabled = Boolean(decisionPending);
         reject.dataset.decisionId = d.decisionId;
         reject.dataset.action = 'reject';
         reject.addEventListener('click', () => onDecision(d.decisionId, 'reject'));
+        if (focusedDecision && focusedDecision.decisionId === d.decisionId && focusedDecision.action === 'reject') refocusTarget = reject;
         actions.append(approve, reject);
         li.append(actions);
       }
@@ -244,6 +270,8 @@ export function renderEngineeringPanel(container, overview, onDecision, decision
 
   grid.append(artCard, decCard);
   container.replaceChildren(grid);
+  if (container.dataset) container.dataset.renderStamp = stamp;
+  if (refocusTarget && !refocusTarget.disabled) refocusTarget.focus({ preventScroll: true });
 }
 
 export function renderLivePanel(container, overview) {

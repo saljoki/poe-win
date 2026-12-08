@@ -19,7 +19,7 @@ let rooms = [], agents = [], selected = null, pending = false, listStamp = '', b
 let autoSelect = true;
 let roomPages=1, agentPages=1;
 const attempts=new Map();
-const workspace = initWorkspace();
+const workspace = initWorkspace({ getSelectedRoomId: () => selected?.id ?? null });
 const closed = state => ['completed','cancelled','failed'].includes(state);
 const agent = id => agents.find(a => a.agentId === id);
 function fresh(id) {

@@ -194,6 +194,23 @@ test('DecisionAttemptTracker reuses exact idempotencyKey after dropped response,
   assert.equal(dropTracker.attempts.size, 1);
   dropTracker.reconcile({ engineering: { decisions: [{ decisionId, status: 'approved', actionAllowed: false }] } });
   assert.equal(dropTracker.attempts.size, 0, 'reconcile must drop attempts for externally settled decisions');
+
+  // Settled receipt survives stale pending overview reads and blocks duplicate submissions.
+  let staleCalls = 0;
+  const staleTracker = new DecisionAttemptTracker(async () => {
+    staleCalls++;
+    return Response.json({ schemaVersion: 1, data: { decisionId, status: 'approved', reason: 'operatorDecision' } });
+  });
+  const approved = await staleTracker.submit(decisionId, 'approve');
+  assert.equal(approved.skipped, false);
+  assert.equal(approved.result.status, 'approved');
+  const staleOverview = { engineering: { enabled: true, decisions: [{ decisionId, status: 'pending', actionAllowed: true }] } };
+  const projected = staleTracker.applyToOverview(staleOverview);
+  assert.equal(projected.engineering.decisions[0].status, 'approved');
+  assert.equal(projected.engineering.decisions[0].actionAllowed, false);
+  const secondAfterStale = await staleTracker.submit(decisionId, 'approve');
+  assert.equal(secondAfterStale.skipped, true, 'settled decision must never issue a second POST after stale overview');
+  assert.equal(staleCalls, 1);
 });
 
 test('syncMemoryPanel mounts C29 once, preserves persistent slot across refreshes, updates in place, and unmounts cleanly when disabled', () => {

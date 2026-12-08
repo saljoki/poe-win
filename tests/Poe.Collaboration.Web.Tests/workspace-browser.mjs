@@ -220,7 +220,7 @@ try {
         }
       }
 
-      // Keyboard navigation (Home returns to Collaborate cleanly)
+      // Keyboard navigation (Home returns to Collaborate and restores selected room deep-link)
       const back = await browser.evalJs(`(() => {
         const tab = document.getElementById('tab-connect');
         tab.focus();
@@ -233,7 +233,7 @@ try {
       })()`);
       assert.equal(back.selected, 'true');
       assert.equal(back.collabHidden, false);
-      assert.equal(back.hash, '');
+      assert.equal(back.hash, '#12000000-0000-4000-8000-000000000001');
 
       // Real room creation using the advertised #mode option succeeds end-to-end.
       if (width === 1280) {
@@ -264,13 +264,14 @@ try {
     }
   }
 
-  // 2. Direct surface deep-link (#surface=engineering) + reload persistence + v1 room deep-link + C29 independent module lifecycle + idempotent decision retries & external reconciliation.
+  // 2. Direct surface deep-link (#surface=engineering) + reload persistence + room-2 hash restore + real 3s focus preservation + C29 lifecycle + stale-overview idempotency.
   let currentOverview = makeFixtureOverview({
     memory: { enabled: true, disabledReason: '', mountId: 'surface-memory-mount', componentMounted: true, ownerTrack: 'C29' }
   });
-  const decisionLog = { keys: [], applied: 0, receipts: new Map(), dropNext: true, delayMs: 0 };
+  let overviewFetchCount = 0;
+  const decisionLog = { keys: [], applied: 0, receipts: new Map(), dropNext: true, delayMs: 0, keepStaleOverview: false };
   const instance = await demo({
-    workspaceOverview: () => currentOverview,
+    workspaceOverview: () => { overviewFetchCount++; return currentOverview; },
     extraAssets: new Map([['/collaboration/test-c29-memory.mjs', [c29FixtureModule, 'text/javascript']]]),
     onDecision: async ({ decisionId, body, res }) => {
       const key = body?.data?.idempotencyKey;
@@ -286,15 +287,17 @@ try {
         res.end('{"schemaVersion":1,"data":');
         return null;
       }
-      // Mark settled on overview after successful response.
-      currentOverview = {
-        ...currentOverview,
-        engineering: {
-          ...currentOverview.engineering,
-          decisions: currentOverview.engineering.decisions.map(d =>
-            d.decisionId === decisionId ? { ...d, status: 'approved', actionAllowed: false } : d)
-        }
-      };
+      // Optionally keep server overview stale (still pending) to verify client retains settled receipt.
+      if (!decisionLog.keepStaleOverview) {
+        currentOverview = {
+          ...currentOverview,
+          engineering: {
+            ...currentOverview.engineering,
+            decisions: currentOverview.engineering.decisions.map(d =>
+              d.decisionId === decisionId ? { ...d, status: 'approved', actionAllowed: false } : d)
+          }
+        };
+      }
       return { status: 200, payload: { schemaVersion: 1, data: decisionLog.receipts.get(key) } };
     }
   });
@@ -312,7 +315,6 @@ try {
       `!window.__beforeNav && document.querySelectorAll('#room-list button').length >= 2 && document.getElementById('tab-engineering')?.getAttribute('aria-selected') === 'true'`,
       'timeout waiting for direct #surface=engineering load with preexisting rooms'
     );
-    // Wait briefly beyond initial refresh to ensure inventory completion did not clobber #surface=engineering.
     await new Promise(r => setTimeout(r, 250));
     const directState = await browser.evalJs(`({
       hash: location.hash,
@@ -344,6 +346,33 @@ try {
     assert.equal(afterReload.engSelected, 'true');
     assert.equal(afterReload.engHidden, false);
 
+    // 2b-focus. Real 3-second periodic timer tick preserves focus on active Engineering tab AND on still-present Approve button.
+    await browser.evalJs(`document.getElementById('tab-engineering').focus()`);
+    const fetchesBeforeTabTick = overviewFetchCount;
+    await new Promise(r => setTimeout(r, 3400));
+    assert.ok(overviewFetchCount > fetchesBeforeTabTick, '3-second periodic timer must trigger GET /workspace');
+    const focusedAfterTabTick = await browser.evalJs(`document.activeElement?.id ?? null`);
+    assert.equal(focusedAfterTabTick, 'tab-engineering', 'real 3-second refresh must preserve keyboard focus on active Engineering tab');
+
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-action="approve"]').focus()`);
+    // Also add an unrelated artifact so Engineering panel re-renders while the focused decision stays pending.
+    currentOverview = {
+      ...currentOverview,
+      engineering: {
+        ...currentOverview.engineering,
+        artifacts: [...currentOverview.engineering.artifacts, { artifactId: 'art-2', title: 'Updated artifact', scope: 'room', contentDigest: 'e'.repeat(64), exportApproved: false }]
+      }
+    };
+    const fetchesBeforeBtnTick = overviewFetchCount;
+    await new Promise(r => setTimeout(r, 3400));
+    assert.ok(overviewFetchCount > fetchesBeforeBtnTick, '3-second periodic timer must refresh Engineering panel');
+    const focusedBtnAfterTick = await browser.evalJs(`({
+      decisionId: document.activeElement?.dataset?.decisionId ?? null,
+      action: document.activeElement?.dataset?.action ?? null
+    })`);
+    assert.equal(focusedBtnAfterTick.decisionId, '77000000-0000-4000-8000-000000000001', 'focused decision button must retain focus across refresh');
+    assert.equal(focusedBtnAfterTick.action, 'approve');
+
     // 2c. Decision dropped-response retry sends the EXACT same idempotencyKey and applies once!
     await browser.evalJs(`document.querySelector('#panel-engineering button[data-action="approve"]').click()`);
     await waitFor(browser, `document.getElementById('notice')?.hidden === false`, 'timeout waiting for dropped-response notice');
@@ -360,6 +389,34 @@ try {
     assert.equal(decisionLog.keys.length, 2);
     assert.equal(decisionLog.keys[0], decisionLog.keys[1], 'browser retry after dropped response must reuse exact idempotencyKey');
     assert.equal(decisionLog.applied, 1, 'server must apply decision only once across dropped-response retry');
+
+    // 2c-stale. Approved POST followed by STALE overview still reporting pending must keep Approve disabled/removed and never apply twice!
+    const staleDecisionId = '77000000-0000-4000-8000-000000000004';
+    currentOverview = {
+      ...currentOverview,
+      engineering: {
+        ...currentOverview.engineering,
+        decisions: [{ decisionId: staleDecisionId, surface: 'engineering', title: 'Stale overview check', digest: 'f'.repeat(64), status: 'pending', actionAllowed: true }]
+      }
+    };
+    const appliedBeforeStale = decisionLog.applied;
+    const keysBeforeStale = decisionLog.keys.length;
+    decisionLog.keepStaleOverview = true;
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 2`, 'timeout waiting for stale-overview decision');
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-action="approve"]').click()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 0`, 'timeout waiting for settled receipt to hide buttons despite stale overview');
+    // Force another stale overview refresh and verify Approve stays gone and status shows approved.
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    const afterStaleRefresh = await browser.evalJs(`({
+      buttons: document.querySelectorAll('#panel-engineering button').length,
+      text: document.getElementById('panel-engineering').textContent
+    })`);
+    assert.equal(afterStaleRefresh.buttons, 0, 'stale pending overview must NOT re-enable Approve/Reject after valid approved receipt');
+    assert.match(afterStaleRefresh.text, /approved/);
+    assert.equal(decisionLog.applied - appliedBeforeStale, 1, 'approved decision with stale overview must apply exactly once');
+    assert.equal(decisionLog.keys.length - keysBeforeStale, 1, 'no second POST may be sent after approved receipt');
+    decisionLog.keepStaleOverview = false;
 
     // 2d. Double-click prevention in live DOM + external overview refresh settlement.
     const doubleClickDecisionId = '77000000-0000-4000-8000-000000000003';
@@ -448,16 +505,31 @@ try {
     assert.equal(c29Unmounted.draftPresent, false);
     assert.match(c29Unmounted.panelText, /Memory disabled by operator policy/);
 
-    // 2f. Direct v1 room deep-link still opens Collaborate on that room.
+    // 2f. Select room 2 ("Release checklist"), switch to Engineering and back to Collaborate -> hash restores room 2 and survives reload!
     await browser.send('Page.navigate', { url: instance.origin + '/collaboration/#12000000-0000-4000-8000-000000000002' });
     await waitFor(
       browser,
       `document.getElementById('tab-collaborate')?.getAttribute('aria-selected') === 'true' && document.getElementById('room-title')?.textContent === 'Release checklist'`,
       'timeout waiting for direct v1 room deep-link'
     );
+    const roundTripHash = await browser.evalJs(`(() => {
+      document.getElementById('tab-engineering').click();
+      const engHash = location.hash;
+      document.getElementById('tab-collaborate').click();
+      return { engHash, backHash: location.hash };
+    })()`);
+    assert.equal(roundTripHash.engHash, '#surface=engineering');
+    assert.equal(roundTripHash.backHash, '#12000000-0000-4000-8000-000000000002', 'returning to Collaborate must restore selected room deep-link');
+    await browser.evalJs(`window.__beforeRoomReload = 1`);
+    await browser.send('Page.reload');
+    await waitFor(
+      browser,
+      `!window.__beforeRoomReload && document.getElementById('room-title')?.textContent === 'Release checklist'`,
+      'timeout waiting for Release checklist to survive reload after Collaborate return'
+    );
 
-    assert.deepEqual(browser.exceptions, [], 'uncaught page exceptions during deep-link/C29/decision browser tests');
-    console.log('PASS C24 browser deep-link, reload, C29 independent module lifecycle, and idempotent decision retry tests');
+    assert.deepEqual(browser.exceptions, [], 'uncaught page exceptions during deep-link/C29/decision/focus browser tests');
+    console.log('PASS C24 browser deep-link, room-hash restore, real 3s focus preservation, C29 lifecycle, and stale-overview idempotency tests');
   } finally {
     await instance.close();
   }

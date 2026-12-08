@@ -96,30 +96,47 @@ export async function submitWorkspaceDecision(decisionId, action, fetcher = fetc
 }
 
 /**
- * Retains one idempotency key per unresolved (decisionId, action) attempt, blocks concurrent
- * duplicate submissions, and reconciles settled/removed decisions against refreshed overviews.
+ * Retains one idempotency key per unresolved (decisionId, action) attempt, preserves settled
+ * decision receipts across stale overview reads, blocks concurrent duplicate submissions, and
+ * reconciles settled/removed decisions against refreshed overviews.
  */
 export class DecisionAttemptTracker {
   constructor(fetcher = fetch) {
     this.fetcher = fetcher;
     this.attempts = new Map();
+    this.settled = new Map();
     this.pending = false;
   }
 
   reconcile(overview) {
     const decisions = Array.isArray(overview?.engineering?.decisions) ? overview.engineering.decisions : [];
     const activePendingIds = new Set(
-      decisions.filter(d => d && d.status === 'pending' && d.actionAllowed).map(d => d.decisionId)
+      decisions.filter(d => d && d.status === 'pending' && d.actionAllowed && !this.settled.has(d.decisionId)).map(d => d.decisionId)
     );
     for (const [sig, entry] of this.attempts) {
       if (!activePendingIds.has(entry.decisionId)) this.attempts.delete(sig);
     }
   }
 
+  applyToOverview(overview) {
+    const decisions = overview?.engineering?.decisions;
+    if (!Array.isArray(decisions) || !decisions.length || !this.settled.size) return overview;
+    let changed = false;
+    const merged = decisions.map(d => {
+      const receipt = d && this.settled.get(d.decisionId);
+      if (!receipt || (d.status !== 'pending' && !d.actionAllowed)) return d;
+      changed = true;
+      return { ...d, status: receipt.status, actionAllowed: false };
+    });
+    if (!changed) return overview;
+    return { ...overview, engineering: { ...overview.engineering, decisions: merged } };
+  }
+
   async submit(decisionId, action, onStateChange = null) {
     if (this.pending) return { skipped: true };
     if (!validId(decisionId) || (action !== 'approve' && action !== 'reject'))
       throw new ApiError('invalidInput');
+    if (this.settled.has(decisionId)) return { skipped: true, result: this.settled.get(decisionId) };
     const sig = `${decisionId}:${action}`;
     let entry = this.attempts.get(sig);
     if (!entry) {
@@ -130,7 +147,12 @@ export class DecisionAttemptTracker {
     onStateChange?.();
     try {
       const result = await submitWorkspaceDecision(decisionId, action, this.fetcher, entry.idempotencyKey);
-      this.attempts.delete(sig);
+      for (const [k, v] of this.attempts) {
+        if (v.decisionId === decisionId) this.attempts.delete(k);
+      }
+      if (result && typeof result.status === 'string' && result.status !== 'pending') {
+        this.settled.set(decisionId, result);
+      }
       return { skipped: false, result };
     } catch (error) {
       // Retain the exact idempotency key on ambiguous/transport failures so retry does not create a second operation.
@@ -154,6 +176,7 @@ export function initWorkspace(options = {}) {
   const collabSummary = document.getElementById('workspace-summary');
   const modeSelect = document.getElementById('mode');
   const noticeEl = document.getElementById('notice');
+  const getSelectedRoomId = typeof options.getSelectedRoomId === 'function' ? options.getSelectedRoomId : () => null;
 
   let overview = defaultOverview();
   let activeSurface = parseSurfaceFromHash(location.hash);
@@ -182,7 +205,7 @@ export function initWorkspace(options = {}) {
 
   function renderEngineering() {
     if (panels.get('engineering'))
-      renderEngineeringPanel(panels.get('engineering'), overview, handleDecision, decisionTracker.pending);
+      renderEngineeringPanel(panels.get('engineering'), decisionTracker.applyToOverview(overview), handleDecision, decisionTracker.pending);
   }
 
   async function handleDecision(decisionId, action) {
@@ -219,8 +242,12 @@ export function initWorkspace(options = {}) {
     activeSurface = surfaceId;
     if (updateHash) {
       if (surfaceId === 'collaborate') {
-        if (location.hash.startsWith('#surface='))
+        const roomId = getSelectedRoomId();
+        if (validId(roomId)) {
+          history.replaceState(null, '', location.pathname + location.search + `#${roomId}`);
+        } else if (location.hash.startsWith('#surface=')) {
           history.replaceState(null, '', location.pathname + location.search);
+        }
       } else {
         history.replaceState(null, '', location.pathname + location.search + `#surface=${surfaceId}`);
       }
@@ -233,7 +260,7 @@ export function initWorkspace(options = {}) {
     refreshing = true;
     try {
       const loaded = await fetchWorkspaceOverview();
-      overview = loaded ?? defaultOverview();
+      overview = decisionTracker.applyToOverview(loaded ?? defaultOverview());
       decisionTracker.reconcile(overview);
     } catch {
       // Keep last known overview on transient network errors rather than wiping active state.
