@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "Unsupported Rooms feature combination. Only SyntheticRoom can be enabled.";
+        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom by itself or with Artifacts.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");

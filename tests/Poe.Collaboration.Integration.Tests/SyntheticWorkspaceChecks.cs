@@ -2,7 +2,9 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
@@ -29,6 +31,7 @@ internal static class SyntheticWorkspaceChecks
             }
             var config = new RoomsPilot.Options(true, port, server.GetCertHashString(HashAlgorithmName.SHA256),
                 peer.GetCertHashString(HashAlgorithmName.SHA256), ConfigVersion: 2, Features: new(SyntheticRoom: true));
+            await CheckReport(config, server);
             await using var host = await RoomsPilot.BuildAsync(config, server, path);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
             var actor = host.Services.GetRequiredService<Caller>();
@@ -59,6 +62,7 @@ internal static class SyntheticWorkspaceChecks
                 throw new InvalidOperationException("workspace accepted an unsupported approval");
             }
             catch (ContractException error) when (error.Code == ErrorCode.Denied) { }
+            Check(!File.Exists(Path.Combine(path, "synthetic-reports.sqlite")), "artifact opt-out never creates a report database");
             if (!loopback) return;
             var origin = new Uri($"https://127.0.0.1:{port}/");
             await host.StartAsync();
@@ -82,4 +86,73 @@ internal static class SyntheticWorkspaceChecks
         }
         finally { Directory.Delete(path, true); }
     }
+
+    static async Task CheckReport(RoomsPilot.Options config, X509Certificate2 server)
+    {
+        var path = Integration.PrivateDirectory();
+        try
+        {
+            var dbPath = Path.Combine(path, "synthetic-reports.sqlite");
+            await using var host = await RoomsPilot.BuildAsync(config with { Features = new(SyntheticRoom: true, Artifacts: true) }, server, path);
+            var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
+            var actor = host.Services.GetRequiredService<Caller>();
+            var snapshot = await workspace.GetOverviewAsync(actor, default);
+            var room = snapshot.Rooms.Single();
+            var report = snapshot.Engineering.Artifacts.Single();
+            if (report.Title != ((PoeWin.SyntheticWorkspace)workspace).ReadSynthesis(actor) || report.ExportApproved || room.ArtifactCount != 1 ||
+                report.Scope != "Room " + room.RoomId.ToString("D") ||
+                report.ContentDigest != Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(report.Title))))
+                throw new InvalidOperationException("The workspace did not show the scoped, verified synthesis.");
+            Console.WriteLine("PASS scoped artifact contains the actual digest-verified synthetic synthesis");
+            try
+            {
+                await workspace.GetOverviewAsync(new(Guid.NewGuid()), default);
+                throw new InvalidOperationException("Foreign caller read the report.");
+            }
+            catch (ContractException e) when (e.Code == ErrorCode.Unauthorized) { }
+
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
+            db.Open();
+            using var change = db.CreateCommand();
+            change.CommandText = "UPDATE artifacts SET content=X'41'";
+            if (change.ExecuteNonQuery() != 1) throw new InvalidOperationException("Missing persisted report.");
+            try
+            {
+                await workspace.GetOverviewAsync(actor, default);
+                throw new InvalidOperationException("A stale artifact summary survived corrupt content.");
+            }
+            catch (InvalidDataException e) when (e.Message.Contains("SHA-256", StringComparison.Ordinal))
+            { Console.WriteLine("PASS overview re-hashes persisted bytes after a successful first read"); }
+            change.CommandText = "UPDATE artifacts SET content=NULL";
+            change.ExecuteNonQuery();
+            var retired = await workspace.GetOverviewAsync(actor, default);
+            if (!retired.Engineering.Artifacts.IsEmpty || retired.Rooms.Single().ArtifactCount != 0)
+                throw new InvalidOperationException("A retired report remained visible.");
+            Console.WriteLine("PASS retirement withholds previously visible report bytes and counts");
+            db.Close();
+            File.Delete(dbPath);
+            try
+            {
+                await workspace.GetOverviewAsync(actor, default);
+                throw new InvalidOperationException("Missing report database silently became readable.");
+            }
+            catch (SqliteException) when (!File.Exists(dbPath))
+            { Console.WriteLine("PASS reads never recreate a missing report database"); }
+            if (!OperatingSystem.IsWindows())
+            {
+                var outside = Path.Combine(path, "foreign-report");
+                File.WriteAllText(outside, "sentinel");
+                File.CreateSymbolicLink(dbPath, outside);
+                try
+                {
+                    await workspace.GetOverviewAsync(actor, default);
+                    throw new InvalidOperationException("Linked report database was followed.");
+                }
+                catch (UnauthorizedAccessException) when (File.ReadAllText(outside) == "sentinel")
+                { Console.WriteLine("PASS a linked report database is refused before SQLite opens it"); }
+            }
+        }
+        finally { Directory.Delete(path, true); }
+    }
+
 }

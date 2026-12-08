@@ -498,8 +498,10 @@ internal static class RoomsPilot
             throw new InvalidDataException("Rooms Features requires ConfigVersion 2.");
         if (options.Features.SyntheticRoom && options.Seats is { Length: > 0 })
             throw new InvalidDataException("The synthetic room requires a configuration without live seats.");
-        if (options.Features with { SyntheticRoom = false } != new FeatureOptions())
-            throw new InvalidDataException("Unsupported Rooms feature combination. Only SyntheticRoom can be enabled.");
+        var supported = new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
+            Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts);
+        if (options.Features != supported)
+            throw new InvalidDataException("Unsupported Rooms feature combination. Enable SyntheticRoom by itself or with Artifacts.");
     }
 
     static void Validate(Options options)
@@ -511,7 +513,7 @@ internal static class RoomsPilot
             throw new InvalidDataException("Rooms requires a loopback port and two distinct SHA-256 certificate pins.");
     }
 
-    static void CheckPrivate(FileSystemInfo item)
+    internal static void CheckPrivate(FileSystemInfo item)
     {
         for (var dir = item as DirectoryInfo ?? ((FileInfo)item).Directory; dir != null; dir = dir.Parent)
             if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
@@ -650,7 +652,7 @@ internal static class RoomsPilot
         builder.Services.AddSingleton<PilotPump>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
         if (options.Features?.SyntheticRoom == true)
-            builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, CancellationToken.None));
+            builder.Services.AddSingleton<IWorkspaceProvider>(_ => new SyntheticWorkspace(actor));
         var app = builder.Build();
         try
         {
@@ -660,6 +662,7 @@ internal static class RoomsPilot
             app.MapRooms(origin, engine, Authenticate);
             if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
             {
+                await workspace.StartAsync(origin, options.Features!.Artifacts ? data : null, CancellationToken.None);
                 app.MapWorkspace(origin, workspace, Authenticate);
                 Console.WriteLine(workspace.ReadSynthesis(actor));
             }
