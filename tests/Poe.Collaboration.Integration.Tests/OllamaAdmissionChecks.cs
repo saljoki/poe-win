@@ -129,13 +129,19 @@ internal static class OllamaAdmissionChecks
         if (OperatingSystem.IsWindows())
         {
             var file = new FileInfo(approvalPath);
-            var original = file.GetAccessControl();
-            var widened = file.GetAccessControl();
+            var widened = file.GetAccessControl(AccessControlSections.Access);
+            var originalDacl = widened.GetSecurityDescriptorBinaryForm();
             widened.AddAccessRule(new(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
                 FileSystemRights.Read, AccessControlType.Allow));
             file.SetAccessControl(widened);
             try { Check(Inspect() == null, "shared Ollama approval file refuses before admission"); }
-            finally { file.SetAccessControl(original); }
+            finally
+            {
+                // SetAccessControl persists modified sections; a fresh, unmodified FileSecurity does not restore the DACL.
+                var restore = file.GetAccessControl(AccessControlSections.Access);
+                restore.SetSecurityDescriptorBinaryForm(originalDacl, AccessControlSections.Access);
+                file.SetAccessControl(restore);
+            }
         }
         else
         {
@@ -144,6 +150,7 @@ internal static class OllamaAdmissionChecks
             try { Check(Inspect() == null, "shared Ollama approval file refuses before admission"); }
             finally { File.SetUnixFileMode(approvalPath, original); }
         }
+        Check(Inspect() is not null, "restoring the private approval permissions restores eligibility before the later checks");
         Check(admitted.Permit.OutputTokens == 17 && admitted.Permit.ExpiresUtc == consent.Decision.ExpiresUtc &&
             admitted.Ceiling == installation.ContextTokens, "protected claim, C28 approval and exact quota ceiling produce eligible synthetic admission");
         Check(gate.Inspect(agent.AgentId, turn.TurnId, new string('0', 64)) == null &&
