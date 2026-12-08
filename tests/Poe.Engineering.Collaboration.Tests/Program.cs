@@ -1,0 +1,592 @@
+using System.Collections.Immutable;
+using Poe.Contracts;
+using Poe.Engineering.Collaboration;
+
+var tests = new (string Name, Func<Task> Run)[]
+{
+    ("DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouched", DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouchedAsync),
+    ("FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPr", FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPrAsync),
+    ("RejectedStaleTamperedExpiredFutureAndReplayedApprovalsBlocked", RejectedStaleTamperedExpiredFutureAndReplayedApprovalsBlockedAsync),
+    ("ConflictIsolationBranchesSpecsPathsAndMaxConcurrentPlans", ConflictIsolationBranchesSpecsPathsAndMaxConcurrentPlansAsync),
+    ("PathHardeningBlocksDotDotSlashWhitespaceNtfsDotsGitGlobsLegacyAndMyAko", PathHardeningBlocksDotDotSlashWhitespaceNtfsDotsGitGlobsLegacyAndMyAkoAsync),
+    ("CredentialPatternsBranchRefsMarkdownInjectionAndSpecCap", CredentialPatternsBranchRefsMarkdownInjectionAndSpecCapAsync),
+    ("IndependentReviewerThirdPartyRequiredCommandsAndFailingTestsGatePublish", IndependentReviewerThirdPartyRequiredCommandsAndFailingTestsGatePublishAsync),
+    ("InFlightConcurrencyGuardsPreventMidFlightRejectReviseDoubleQueueAndRollbackRaces", InFlightConcurrencyGuardsPreventMidFlightRejectReviseDoubleQueueAndRollbackRacesAsync),
+    ("QueueReceiptMismatchWithdrawsSpecAndUnverifiedWorktreeRetainsLock", QueueReceiptMismatchWithdrawsSpecAndUnverifiedWorktreeRetainsLockAsync),
+    ("BadPrUrlNonDraftReceiptAutoCloseRollbackRetryAndCrossOperatorDenied", BadPrUrlNonDraftReceiptAutoCloseRollbackRetryAndCrossOperatorDeniedAsync),
+};
+
+int passed = 0;
+foreach (var (name, run) in tests)
+{
+    try
+    {
+        await run();
+        Console.WriteLine($"PASS {name}");
+        passed++;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"FAIL {name}: {ex}");
+        return 1;
+    }
+}
+
+Console.WriteLine($"ALL {passed}/{tests.Length} Poe.Engineering.Collaboration.Tests PASSED");
+return 0;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("Assertion failed: " + msg);
+}
+
+static void AssertContractError(ErrorCode expected, Action action, string context)
+{
+    try { action(); }
+    catch (ContractException ex) when (ex.Code == expected) { return; }
+    catch (Exception ex) { throw new Exception($"{context}: expected ContractException({expected}), got {ex.GetType().Name}: {ex.Message}"); }
+    throw new Exception($"{context}: expected ContractException({expected}), but succeeded.");
+}
+
+static async Task AssertContractErrorAsync(ErrorCode expected, Func<Task> action, string context)
+{
+    try { await action(); }
+    catch (ContractException ex) when (ex.Code == expected) { return; }
+    catch (Exception ex) { throw new Exception($"{context}: expected ContractException({expected}), got {ex.GetType().Name}: {ex.Message}"); }
+    throw new Exception($"{context}: expected ContractException({expected}), but succeeded.");
+}
+
+static DateTimeOffset FixedNow() => new(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+static string Sha(char c) => new(c, 64);
+static string GitSha(char c) => new(c, 40);
+
+static (RoomDecisionInput Decision, ImmutableArray<EngineeringTaskSpec> Tasks) MakeFixtureDecision(
+    Guid builderId,
+    Guid reviewerId,
+    string branch = "feature/c23-fixture",
+    string specPath = "specs/c23/task-a.md",
+    string pathPrefix = "src/Poe.FeatureA",
+    string testPathPrefix = "tests/Poe.FeatureA.Tests",
+    string owner = "saljoki",
+    string repo = "poe-win",
+    string title = "Bounded Feature A",
+    string summary = "Implement bounded feature A with offline tests.")
+{
+    var decision = new RoomDecisionInput(
+        ProjectId: Guid.NewGuid(),
+        RoomId: Guid.NewGuid(),
+        RoomVersion: 3,
+        TurnId: Guid.NewGuid(),
+        DecisionMessageId: Guid.NewGuid(),
+        Title: title,
+        Summary: summary,
+        Target: new RepositoryTarget(owner, repo),
+        BranchScope: new BranchScope(branch, [pathPrefix, testPathPrefix]),
+        SpecRelativePath: specPath,
+        Classification: Classification.Private,
+        BuilderActorId: builderId,
+        IndependentReviewerId: reviewerId,
+        ArtifactRefs: [new ArtifactRef(Guid.NewGuid(), Sha('a'))]);
+
+    var tasks = ImmutableArray.Create(
+        new EngineeringTaskSpec(Guid.NewGuid(), "Implement core", "Add pure logic", [pathPrefix], ["dotnet build -c Release"], 30),
+        new EngineeringTaskSpec(Guid.NewGuid(), "Add unit tests", "Add negative tests", [testPathPrefix], ["dotnet test -c Release"], 20));
+
+    return (decision, tasks);
+}
+
+static ImmutableArray<TestEvidenceRecord> PassingEvidence(DateTimeOffset now) =>
+[
+    new TestEvidenceRecord("dotnet build -c Release", Passed: true, ExitCode: 0, OutputDigest: Sha('8'), RecordedUtc: now),
+    new TestEvidenceRecord("dotnet test -c Release", Passed: true, ExitCode: 0, OutputDigest: Sha('9'), RecordedUtc: now)
+];
+
+static async Task DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouchedAsync()
+{
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var q = new InMemoryOvernightQueueGateway();
+    var wt = new InMemoryWorktreeCoordinator();
+    var pr = new InMemoryDraftPrAuthority();
+
+    AssertContractError(ErrorCode.InvalidInput,
+        () => new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: false, AllowDraftPrPublication: true)),
+        "Contradictory disabled+publish options rejected");
+    AssertContractError(ErrorCode.InvalidInput,
+        () => new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxTasksPerPlan: 0)),
+        "MaxTasksPerPlan=0 rejected");
+    AssertContractError(ErrorCode.InvalidInput,
+        () => new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 99)),
+        "MaxConcurrentPlans=99 rejected");
+
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, options: null, clock: new MutableTimeProvider(now));
+    Assert(!coord.IsEnabled, "C23 must be disabled by default");
+
+    var (dec, tasks) = MakeFixtureDecision(Guid.NewGuid(), Guid.NewGuid());
+    AssertContractError(ErrorCode.Denied, () => coord.TranslateRoomDecisionToPlan(op, dec, tasks), "Translate disabled");
+    AssertContractError(ErrorCode.Denied, () => coord.RevisePlan(op, Guid.NewGuid(), 1, dec, tasks), "Revise disabled");
+    AssertContractError(ErrorCode.Denied, () => coord.ApprovePlan(op, new PlanApprovalRecord(Guid.NewGuid(), Guid.NewGuid(), 1, Sha('1'), Sha('2'), [], op.ActorId, now, now.AddMinutes(5))), "Approve disabled");
+    AssertContractError(ErrorCode.Denied, () => coord.RejectPlan(op, Guid.NewGuid(), 1, "no"), "Reject disabled");
+    AssertContractError(ErrorCode.Denied, () => coord.InspectPlan(op, Guid.NewGuid()), "Inspect disabled");
+    AssertContractError(ErrorCode.Denied, () => coord.RecordVerificationAndReview(op, Guid.NewGuid(), 1, PassingEvidence(now), new ReviewHandoffRecord(Guid.NewGuid(), GitSha('1'), true, "ok", now)), "Record disabled");
+    await AssertContractErrorAsync(ErrorCode.Denied, () => coord.QueueApprovedPlanAsync(op, Guid.NewGuid(), 1, Guid.NewGuid()), "Queue disabled");
+    await AssertContractErrorAsync(ErrorCode.Denied, () => coord.PublishDraftPrAsync(op, Guid.NewGuid(), 1, GitSha('1'), Guid.NewGuid()), "Publish disabled");
+    await AssertContractErrorAsync(ErrorCode.Denied, () => coord.RollbackPlanAsync(op, Guid.NewGuid(), 1, "rb"), "Rollback disabled");
+    Assert(q.ActiveCount == 0 && wt.ActiveLeaseCount == 0 && pr.OpenPullCount == 0, "Zero seam calls when disabled");
+}
+
+static async Task FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPrAsync()
+{
+    var now = FixedNow();
+    var clock = new MutableTimeProvider(now);
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var q = new InMemoryOvernightQueueGateway();
+    var wt = new InMemoryWorktreeCoordinator();
+    var pr = new InMemoryDraftPrAuthority();
+
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
+        new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), clock);
+
+    var (dec, tasks) = MakeFixtureDecision(builderId, reviewerId);
+    var draft = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
+    Assert(draft.State == EngineeringPlanState.Draft && draft.Revision == 1 && draft.ArtifactDigests.Length == 1,
+        "Room decision translated to Draft plan");
+
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.QueueApprovedPlanAsync(op, draft.PlanId, draft.Revision, Guid.NewGuid()), "Queue unapproved plan denied");
+
+    var approval = PlanApprovalRecord.Create(op, draft, now, TimeSpan.FromMinutes(30));
+    var approved = coord.ApprovePlan(op, approval);
+    var queued = await coord.QueueApprovedPlanAsync(op, approved.PlanId, approved.Revision, Guid.NewGuid());
+    Assert(queued.State == EngineeringPlanState.Queued && q.ActiveCount == 1 && wt.ActiveLeaseCount == 1, "Queued with worktree");
+
+    string headSha = GitSha('c');
+    var ready = coord.RecordVerificationAndReview(op, queued.PlanId, queued.Revision,
+        PassingEvidence(now.AddMinutes(5)),
+        new ReviewHandoffRecord(reviewerId, headSha, Approved: true, Summary: "Verified negative cases.", RecordedUtc: now.AddMinutes(6)));
+    Assert(ready.State == EngineeringPlanState.ReadyForDraftPr && ready.ReviewedHeadSha == headSha, "Plan ready for draft PR");
+
+    await AssertContractErrorAsync(ErrorCode.StaleRevision, () => coord.PublishDraftPrAsync(op, ready.PlanId, ready.Revision, GitSha('d'), Guid.NewGuid()),
+        "Unreviewed head SHA cannot publish");
+
+    var published = await coord.PublishDraftPrAsync(op, ready.PlanId, ready.Revision, headSha, Guid.NewGuid());
+    Assert(published.State == EngineeringPlanState.PublishedDraftPr && published.DraftPrNumber is > 0 && pr.OpenPullCount == 1,
+        "Verified plan publishes Draft PR cleanly");
+}
+
+static async Task RejectedStaleTamperedExpiredFutureAndReplayedApprovalsBlockedAsync()
+{
+    var now = FixedNow();
+    var clock = new MutableTimeProvider(now);
+    var op = new Caller(Guid.NewGuid());
+    var otherOp = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var q = new InMemoryOvernightQueueGateway();
+    var wt = new InMemoryWorktreeCoordinator();
+    var pr = new InMemoryDraftPrAuthority();
+
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: false), clock);
+    var (dec, tasks) = MakeFixtureDecision(builderId, reviewerId);
+    var draft = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
+
+    // Overlong TTL (>1h), future-dated, already-expired, wrong approver, and tampered digests all fail!
+    var goodApproval = PlanApprovalRecord.Create(op, draft, now, TimeSpan.FromMinutes(15));
+    AssertContractError(ErrorCode.InvalidInput, () => coord.ApprovePlan(op, goodApproval with { ExpiresUtc = now.AddHours(2) }), "TTL > 1h rejected");
+    AssertContractError(ErrorCode.Denied, () => coord.ApprovePlan(op, goodApproval with { ApprovedUtc = now.AddMinutes(1), ExpiresUtc = now.AddMinutes(20) }), "Future-dated approval denied");
+    AssertContractError(ErrorCode.Denied, () => coord.ApprovePlan(op, goodApproval with { ApprovedUtc = now.AddMinutes(-20), ExpiresUtc = now.AddMinutes(-1) }), "Expired approval at ApprovePlan denied");
+    AssertContractError(ErrorCode.Denied, () => coord.ApprovePlan(op, goodApproval with { ApproverActorId = otherOp.ActorId }), "Mismatched approver denied");
+    AssertContractError(ErrorCode.Denied, () => coord.ApprovePlan(op, goodApproval with { ExactPlanDigest = Sha('f') }), "Tampered PlanDigest denied");
+    AssertContractError(ErrorCode.Denied, () => coord.ApprovePlan(op, goodApproval with { ExactSpecSha256 = Sha('f') }), "Tampered SpecSha256 denied");
+    AssertContractError(ErrorCode.Denied, () => coord.ApprovePlan(op, goodApproval with { ExactArtifactDigests = [Sha('f')] }), "Tampered ArtifactDigests denied");
+
+    // Approve plan, then test single-use ApprovalId replay on a fresh plan!
+    var approved = coord.ApprovePlan(op, goodApproval);
+    var draftB = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
+    var replayedIdApproval = PlanApprovalRecord.Create(op, draftB, now, TimeSpan.FromMinutes(10)) with { ApprovalId = goodApproval.ApprovalId };
+    AssertContractError(ErrorCode.Conflict, () => coord.ApprovePlan(op, replayedIdApproval), "Single-use ApprovalId replay must fail with Conflict");
+
+    // Revising invalidates approval and changes digest (including Classification change -> digest changes!)
+    var revised = coord.RevisePlan(op, approved.PlanId, approved.Revision, dec with { Classification = Classification.NonSensitive }, tasks);
+    Assert(revised.State == EngineeringPlanState.Draft && revised.PlanDigest != draft.PlanDigest, "Classification change must alter PlanDigest and invalidate approval");
+
+    // Expired approval cannot queue even if previously approved
+    var approval2 = PlanApprovalRecord.Create(op, revised, now, TimeSpan.FromMinutes(5));
+    var approved2 = coord.ApprovePlan(op, approval2);
+    clock.Advance(TimeSpan.FromMinutes(6));
+    await AssertContractErrorAsync(ErrorCode.Denied, () => coord.QueueApprovedPlanAsync(op, approved2.PlanId, approved2.Revision, Guid.NewGuid()), "Expired approval cannot queue");
+
+    // Rejected plan cannot be queued or rolled back
+    var rejected = coord.RejectPlan(op, approved2.PlanId, approved2.Revision, "Scope too wide");
+    Assert(rejected.State == EngineeringPlanState.Rejected, "Plan rejected");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.RollbackPlanAsync(op, rejected.PlanId, rejected.Revision, "nope"), "Rejected plan cannot be clobbered by rollback");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.QueueApprovedPlanAsync(op, rejected.PlanId, rejected.Revision, Guid.NewGuid()), "Rejected plan cannot queue");
+
+    // Default AllowDraftPrPublication=false blocks publishing even when ReadyForDraftPr
+    var fresh = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
+    var appFresh = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, fresh, clock.GetUtcNow(), TimeSpan.FromMinutes(20)));
+    var qFresh = await coord.QueueApprovedPlanAsync(op, appFresh.PlanId, appFresh.Revision, Guid.NewGuid());
+    var rFresh = coord.RecordVerificationAndReview(op, qFresh.PlanId, qFresh.Revision, PassingEvidence(clock.GetUtcNow()),
+        new ReviewHandoffRecord(reviewerId, GitSha('a'), true, "ok", clock.GetUtcNow()));
+    await AssertContractErrorAsync(ErrorCode.Denied, () => coord.PublishDraftPrAsync(op, rFresh.PlanId, rFresh.Revision, GitSha('a'), Guid.NewGuid()), "Default AllowDraftPrPublication=false denies publish");
+}
+
+static async Task ConflictIsolationBranchesSpecsPathsAndMaxConcurrentPlansAsync()
+{
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var q = new InMemoryOvernightQueueGateway();
+    var wt = new InMemoryWorktreeCoordinator();
+    var pr = new InMemoryDraftPrAuthority();
+    // Cap at 2 concurrent plans to explicitly verify MaxConcurrentPlans HostBusy!
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now));
+
+    // Queue Plan 1
+    var (dec1, tasks1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/p1", specPath: "specs/c23/p1.md", pathPrefix: "src/Poe.One", testPathPrefix: "tests/Poe.One.Tests");
+    var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec1, tasks1), now, TimeSpan.FromMinutes(20)));
+    p1 = await coord.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid());
+
+    // Duplicate branch ONLY (completely disjoint spec & paths!) -> kills mutant deleting branch conflict check!
+    var (decBranchDup, tasksBranchDup) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/p1", specPath: "specs/c23/p2.md", pathPrefix: "src/Poe.Two", testPathPrefix: "tests/Poe.Two.Tests");
+    var pBranchDup = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, decBranchDup, tasksBranchDup), now, TimeSpan.FromMinutes(20)));
+    await AssertContractErrorAsync(ErrorCode.Conflict, () => coord.QueueApprovedPlanAsync(op, pBranchDup.PlanId, pBranchDup.Revision, Guid.NewGuid()), "Duplicate branch with disjoint paths blocked");
+
+    // Duplicate SpecRelativePath ONLY (disjoint branch & paths!) -> kills mutant deleting spec conflict check!
+    var (decSpecDup, tasksSpecDup) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/p3", specPath: "specs/c23/p1.md", pathPrefix: "src/Poe.Three", testPathPrefix: "tests/Poe.Three.Tests");
+    var pSpecDup = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, decSpecDup, tasksSpecDup), now, TimeSpan.FromMinutes(20)));
+    await AssertContractErrorAsync(ErrorCode.Conflict, () => coord.QueueApprovedPlanAsync(op, pSpecDup.PlanId, pSpecDup.Revision, Guid.NewGuid()), "Duplicate spec path with disjoint branch/paths blocked");
+
+    // Overlapping child path ONLY (disjoint branch & spec!) -> blocked
+    var (decPathDup, tasksPathDup) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/p4", specPath: "specs/c23/p4.md", pathPrefix: "src/Poe.One/Sub", testPathPrefix: "tests/Poe.Four.Tests");
+    var pPathDup = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, decPathDup, tasksPathDup), now, TimeSpan.FromMinutes(20)));
+    await AssertContractErrorAsync(ErrorCode.Conflict, () => coord.QueueApprovedPlanAsync(op, pPathDup.PlanId, pPathDup.Revision, Guid.NewGuid()), "Overlapping child path blocked");
+
+    // Disjoint Plan 2 succeeds (reaches MaxConcurrentPlans=2)
+    var (dec2, tasks2) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/p2", specPath: "specs/c23/p2.md", pathPrefix: "src/Poe.Two", testPathPrefix: "tests/Poe.Two.Tests");
+    var p2 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec2, tasks2), now, TimeSpan.FromMinutes(20)));
+    p2 = await coord.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid());
+
+    // Disjoint Plan 3 hits MaxConcurrentPlans -> HostBusy!
+    var (dec3, tasks3) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/p5", specPath: "specs/c23/p5.md", pathPrefix: "src/Poe.Five", testPathPrefix: "tests/Poe.Five.Tests");
+    var p3 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec3, tasks3), now, TimeSpan.FromMinutes(20)));
+    await AssertContractErrorAsync(ErrorCode.HostBusy, () => coord.QueueApprovedPlanAsync(op, p3.PlanId, p3.Revision, Guid.NewGuid()), "MaxConcurrentPlans cap returns HostBusy");
+
+    // Same Repo name under different Owner does NOT collide in InMemoryOvernightQueueGateway (Audit H3)!
+    await coord.RollbackPlanAsync(op, p2.PlanId, p2.Revision, "free slot");
+    var (decOtherOrg, tasksOtherOrg) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/p1", specPath: "specs/c23/p1.md", pathPrefix: "src/Poe.One", testPathPrefix: "tests/Poe.One.Tests", owner: "otherorg", repo: "poe-win");
+    var pOrg = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, decOtherOrg, tasksOtherOrg), now, TimeSpan.FromMinutes(20)));
+    var qOrg = await coord.QueueApprovedPlanAsync(op, pOrg.PlanId, pOrg.Revision, Guid.NewGuid());
+    Assert(qOrg.State == EngineeringPlanState.Queued, "Different repo owner must not collide in queue");
+}
+
+static Task PathHardeningBlocksDotDotSlashWhitespaceNtfsDotsGitGlobsLegacyAndMyAkoAsync()
+{
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var coord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
+        new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(now));
+
+    // Audit C1: every single path bypass attempt must be rejected!
+    string[] invalidPaths =
+    [
+        ".",
+        "./src/PoeWin/Pipeline.cs",
+        "src/./PoeWin/Pipeline.cs",
+        " /etc/passwd",
+        "src/PoeWin/Pipeline.cs.",
+        "src/PoeWin./Pipeline.cs",
+        "src/PoeWin /Pipeline.cs",
+        "src/*",
+        ".git",
+        ".git/hooks",
+        "../outside",
+        "src/../PoeWin",
+        "/abs/path",
+        "C:/win/path"
+    ];
+    foreach (var bad in invalidPaths)
+    {
+        var (d, t) = MakeFixtureDecision(builderId, reviewerId, pathPrefix: bad);
+        AssertContractError(ErrorCode.InvalidInput, () => coord.TranslateRoomDecisionToPlan(op, d, t), $"Bad path rejected: '{bad}'");
+    }
+
+    // Legacy files, enclosing PoeWin, myAko paths, saljoki/poe, and myAko repos -> Denied!
+    foreach (var deniedPath in new[] { "src/PoeWin/Pipeline.cs", "src/PoeWin/QueueStore.cs", "src/PoeWin", "src/myAko/secret" })
+    {
+        var (d, t) = MakeFixtureDecision(builderId, reviewerId, pathPrefix: deniedPath);
+        AssertContractError(ErrorCode.Denied, () => coord.TranslateRoomDecisionToPlan(op, d, t), $"Denied path: '{deniedPath}'");
+    }
+    var (poeD, poeT) = MakeFixtureDecision(builderId, reviewerId, owner: "saljoki", repo: "poe");
+    AssertContractError(ErrorCode.Denied, () => coord.TranslateRoomDecisionToPlan(op, poeD, poeT), "saljoki/poe denied");
+    var (akoD, akoT) = MakeFixtureDecision(builderId, reviewerId, owner: "saljoki", repo: "myAko-core");
+    AssertContractError(ErrorCode.Denied, () => coord.TranslateRoomDecisionToPlan(op, akoD, akoT), "myAko repo denied");
+
+    // Duplicate TaskId & duplicate ArtifactId rejected
+    var dupTaskId = Guid.NewGuid();
+    var (baseD, _) = MakeFixtureDecision(builderId, reviewerId);
+    AssertContractError(ErrorCode.InvalidInput, () => coord.TranslateRoomDecisionToPlan(op, baseD, [
+        new EngineeringTaskSpec(dupTaskId, "T1", "O1", ["src/Poe.FeatureA"], ["dotnet test"]),
+        new EngineeringTaskSpec(dupTaskId, "T2", "O2", ["tests/Poe.FeatureA.Tests"], ["dotnet test"])
+    ]), "Duplicate TaskId rejected");
+
+    var dupArtId = Guid.NewGuid();
+    var (dArt, tArt) = MakeFixtureDecision(builderId, reviewerId);
+    AssertContractError(ErrorCode.InvalidInput, () => coord.TranslateRoomDecisionToPlan(op, dArt with { ArtifactRefs = [new ArtifactRef(dupArtId, Sha('1')), new ArtifactRef(dupArtId, Sha('2'))] }, tArt),
+        "Duplicate ArtifactId rejected");
+
+    return Task.CompletedTask;
+}
+
+static Task CredentialPatternsBranchRefsMarkdownInjectionAndSpecCapAsync()
+{
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var coord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
+        new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(now));
+
+    // Audit H4: prefixed env-var secrets, standalone Bearer, and URL-embedded credentials all denied!
+    string[] secrets =
+    [
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "OPENAI_API_KEY=sk1234567890abcdef",
+        "DB_PASSWORD=hunter2secret",
+        "GITHUB_ACCESS_TOKEN=xyzsecret123",
+        "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+        "Clone from https://user:supersecret@github.com/org/repo.git"
+    ];
+    foreach (var s in secrets)
+    {
+        var (d, t) = MakeFixtureDecision(builderId, reviewerId, summary: s);
+        AssertContractError(ErrorCode.Denied, () => coord.TranslateRoomDecisionToPlan(op, d, t), $"Secret denied: {s[..12]}");
+    }
+
+    // Audit M1: bad git branch refs & bad spec paths rejected
+    foreach (var badBranch in new[] { "main", "feature/foo.", "feature/.hidden", "feature/foo.lock/bar", "feature/a..b" })
+    {
+        var (d, t) = MakeFixtureDecision(builderId, reviewerId, branch: badBranch);
+        AssertContractError(ErrorCode.InvalidInput, () => coord.TranslateRoomDecisionToPlan(op, d, t), $"Bad branch rejected: {badBranch}");
+    }
+    var (badSpecD, badSpecT) = MakeFixtureDecision(builderId, reviewerId, specPath: "outside/spec.md");
+    AssertContractError(ErrorCode.InvalidInput, () => coord.TranslateRoomDecisionToPlan(op, badSpecD, badSpecT), "Non-specs/ path rejected");
+
+    // Audit M2: multiline title / backtick injection rejected, and >32 KiB spec rejected with TooLarge
+    var (nlTitleD, nlTitleT) = MakeFixtureDecision(builderId, reviewerId, title: "Title\n# Injected");
+    AssertContractError(ErrorCode.InvalidInput, () => coord.TranslateRoomDecisionToPlan(op, nlTitleD, nlTitleT), "Multiline title rejected");
+    var (btTitleD, btTitleT) = MakeFixtureDecision(builderId, reviewerId, title: "Title `injected`");
+    AssertContractError(ErrorCode.InvalidInput, () => coord.TranslateRoomDecisionToPlan(op, btTitleD, btTitleT), "Backtick title rejected");
+
+    var bigTasks = Enumerable.Range(0, 16).Select(i =>
+        new EngineeringTaskSpec(Guid.NewGuid(), $"Task {i}", new string('x', 2000), [$"src/Poe.Big{i}"], ["dotnet test"], 30)).ToArray();
+    var bigScope = new BranchScope("feature/big-spec", [.. Enumerable.Range(0, 16).Select(i => $"src/Poe.Big{i}")]);
+    var (bigD, _) = MakeFixtureDecision(builderId, reviewerId);
+    var bigCoord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
+        new EngineeringFeatureOptions(Enabled: true, MaxTasksPerPlan: 16), new MutableTimeProvider(now));
+    AssertContractError(ErrorCode.TooLarge, () => bigCoord.TranslateRoomDecisionToPlan(op, bigD with { BranchScope = bigScope, Summary = new string('s', 3000) }, bigTasks),
+        "Oversized spec markdown >32 KiB rejected with TooLarge");
+
+    return Task.CompletedTask;
+}
+
+static async Task IndependentReviewerThirdPartyRequiredCommandsAndFailingTestsGatePublishAsync()
+{
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var randomThirdParty = Guid.NewGuid();
+    var coord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
+        new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), new MutableTimeProvider(now));
+
+    var (dec, tasks) = MakeFixtureDecision(builderId, reviewerId);
+    var p = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
+    p = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, p, now, TimeSpan.FromMinutes(20)));
+    p = await coord.QueueApprovedPlanAsync(op, p.PlanId, p.Revision, Guid.NewGuid());
+
+    // Builder self-review AND undesignated third-party reviewer both denied!
+    AssertContractError(ErrorCode.Denied, () => coord.RecordVerificationAndReview(op, p.PlanId, p.Revision, PassingEvidence(now),
+        new ReviewHandoffRecord(builderId, GitSha('1'), true, "self", now)), "Self-review denied");
+    AssertContractError(ErrorCode.Denied, () => coord.RecordVerificationAndReview(op, p.PlanId, p.Revision, PassingEvidence(now),
+        new ReviewHandoffRecord(randomThirdParty, GitSha('1'), true, "random reviewer", now)), "Undesignated third-party reviewer denied");
+
+    // Missing required task verification command (Audit M3: passing "echo ok" alone is NOT sufficient!)
+    var missingCmd = coord.RecordVerificationAndReview(op, p.PlanId, p.Revision,
+        [new TestEvidenceRecord("echo ok", true, 0, Sha('1'), now)],
+        new ReviewHandoffRecord(reviewerId, GitSha('1'), true, "approved", now));
+    Assert(missingCmd.State == EngineeringPlanState.Queued && missingCmd.StatusNote == "verification.required_commands_missing",
+        "Missing required task verification commands must block ReadyForDraftPr");
+
+    // Failing test blocks ReadyForDraftPr
+    var failing = coord.RecordVerificationAndReview(op, missingCmd.PlanId, missingCmd.Revision,
+        [new TestEvidenceRecord("dotnet build -c Release", true, 0, Sha('1'), now), new TestEvidenceRecord("dotnet test -c Release", false, 1, Sha('2'), now)],
+        new ReviewHandoffRecord(reviewerId, GitSha('1'), true, "approved", now));
+    Assert(failing.State == EngineeringPlanState.Queued, "Failing test blocks ReadyForDraftPr");
+}
+
+static async Task InFlightConcurrencyGuardsPreventMidFlightRejectReviseDoubleQueueAndRollbackRacesAsync()
+{
+    // Regression test for Audit Findings C2 & H1!
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var q = new InMemoryOvernightQueueGateway();
+    var wt = new InMemoryWorktreeCoordinator();
+    var pr = new InMemoryDraftPrAuthority();
+
+    var enteredWt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseWt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    wt.OnAcquire = async (req, ct) =>
+    {
+        enteredWt.TrySetResult();
+        await releaseWt.Task;
+        wt.OnAcquire = null;
+        return await wt.AcquireWorktreeAsync(req, ct);
+    };
+
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), new MutableTimeProvider(now));
+    var (dec, tasks) = MakeFixtureDecision(builderId, reviewerId);
+    var p = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec, tasks), now, TimeSpan.FromMinutes(20)));
+
+    var queueTask = coord.QueueApprovedPlanAsync(op, p.PlanId, p.Revision, Guid.NewGuid());
+    await enteredWt.Task;
+    var inFlightSnap = coord.InspectPlan(op, p.PlanId)!;
+
+    // Mid-flight RejectPlan, RevisePlan, double QueueApprovedPlanAsync, and RollbackPlanAsync MUST ALL fail with InvalidState!
+    AssertContractError(ErrorCode.InvalidState, () => coord.RejectPlan(op, p.PlanId, inFlightSnap.Revision, "midflight"), "C2: Mid-flight RejectPlan blocked");
+    AssertContractError(ErrorCode.InvalidState, () => coord.RevisePlan(op, p.PlanId, inFlightSnap.Revision, dec, tasks), "C2: Mid-flight RevisePlan blocked");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.QueueApprovedPlanAsync(op, p.PlanId, inFlightSnap.Revision, Guid.NewGuid()), "C2: Double concurrent Queue blocked");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.RollbackPlanAsync(op, p.PlanId, inFlightSnap.Revision, "midflight"), "Mid-flight Rollback blocked");
+
+    releaseWt.TrySetResult();
+    var queued = await queueTask;
+    Assert(queued.State == EngineeringPlanState.Queued, "Queue completes cleanly");
+
+    // Now test H1: RollbackInFlight blocks concurrent PublishDraftPrAsync!
+    var ready = coord.RecordVerificationAndReview(op, queued.PlanId, queued.Revision, PassingEvidence(now),
+        new ReviewHandoffRecord(reviewerId, GitSha('7'), true, "ok", now));
+    var enteredWithdraw = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseWithdraw = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    q.OnWithdraw = async (id, reason, ct) =>
+    {
+        enteredWithdraw.TrySetResult();
+        await releaseWithdraw.Task;
+        q.OnWithdraw = null;
+        return await q.WithdrawSpecAsync(id, reason, ct);
+    };
+
+    var rbTask = coord.RollbackPlanAsync(op, ready.PlanId, ready.Revision, "cancel");
+    await enteredWithdraw.Task;
+    var rbSnap = coord.InspectPlan(op, ready.PlanId)!;
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.PublishDraftPrAsync(op, ready.PlanId, rbSnap.Revision, GitSha('7'), Guid.NewGuid()),
+        "H1: Concurrent PublishDraftPrAsync during RollbackInFlight blocked");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.RollbackPlanAsync(op, ready.PlanId, rbSnap.Revision, "dup"),
+        "H1: Concurrent double Rollback blocked");
+
+    releaseWithdraw.TrySetResult();
+    var rolled = await rbTask;
+    Assert(rolled.State == EngineeringPlanState.RolledBack && !rolled.RollbackUnverified && pr.OpenPullCount == 0, "Rollback completed cleanly without orphaned PR");
+}
+
+static async Task QueueReceiptMismatchWithdrawsSpecAndUnverifiedWorktreeRetainsLockAsync()
+{
+    // Regression tests for Audit Findings C3 & C4!
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var q = new InMemoryOvernightQueueGateway();
+    var wt = new InMemoryWorktreeCoordinator();
+    var pr = new InMemoryDraftPrAuthority();
+
+    // C4: EnqueueSpecAsync enqueues an entry then returns a mismatched digest receipt -> coordinator MUST withdraw it!
+    q.OnEnqueue = async (req, ct) =>
+    {
+        q.OnEnqueue = null;
+        var real = await q.EnqueueSpecAsync(req, ct);
+        return real with { PlanDigest = Sha('0') }; // tampered digest!
+    };
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(now));
+    var (dec1, tasks1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/c4", specPath: "specs/c23/c4.md", pathPrefix: "src/Poe.C4", testPathPrefix: "tests/Poe.C4.Tests");
+    var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec1, tasks1), now, TimeSpan.FromMinutes(20)));
+    await AssertContractErrorAsync(ErrorCode.Unavailable, () => coord.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid()), "C4: Tampered queue receipt fails");
+    Assert(q.ActiveCount == 0 && wt.ActiveLeaseCount == 0, "C4: Mismatched receipt must withdraw enqueued spec AND release worktree");
+
+    // C3: Enqueue fails AND worktree release fails -> plan is Approved+RollbackUnverified -> MUST hold conflict lock AND refuse re-queue until RollbackPlanAsync clears it!
+    q.OnEnqueue = (_, _) => throw new IOException("queue offline");
+    wt.OnRelease = (_, _, _) => Task.FromResult(false);
+    var p1Snap = coord.InspectPlan(op, p1.PlanId)!;
+    await AssertContractErrorAsync(ErrorCode.Unavailable, () => coord.QueueApprovedPlanAsync(op, p1Snap.PlanId, p1Snap.Revision, Guid.NewGuid()), "Enqueue failure");
+    var stuck = coord.InspectPlan(op, p1.PlanId)!;
+    Assert(stuck.RollbackUnverified && stuck.WorktreeLeaseId is not null, "Stuck worktree marked RollbackUnverified");
+
+    // Re-queueing same stuck plan MUST fail with InvalidState!
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.QueueApprovedPlanAsync(op, stuck.PlanId, stuck.Revision, Guid.NewGuid()), "C3: Re-queueing plan with RollbackUnverified blocked");
+
+    // Competing plan on same path MUST fail with Conflict (conflict lock held even while State==Approved)!
+    var (dec2, tasks2) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/c3-other", specPath: "specs/c23/c3b.md", pathPrefix: "src/Poe.C4", testPathPrefix: "tests/Poe.C4Other.Tests");
+    var p2 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec2, tasks2), now, TimeSpan.FromMinutes(20)));
+    await AssertContractErrorAsync(ErrorCode.Conflict, () => coord.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid()), "C3: RollbackUnverified Approved plan MUST hold conflict lock");
+
+    // Once worktree recovers, RollbackPlanAsync cleans up and releases the lock!
+    wt.OnRelease = null;
+    q.OnEnqueue = null;
+    var recovered = await coord.RollbackPlanAsync(op, stuck.PlanId, stuck.Revision, "retry release");
+    Assert(recovered.State == EngineeringPlanState.RolledBack && !recovered.RollbackUnverified && wt.ActiveLeaseCount == 0, "Rollback retry clears stuck worktree");
+    var p2Queued = await coord.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid());
+    Assert(p2Queued.State == EngineeringPlanState.Queued, "After verified rollback, competing plan can now queue cleanly");
+}
+
+static async Task BadPrUrlNonDraftReceiptAutoCloseRollbackRetryAndCrossOperatorDeniedAsync()
+{
+    // Regression tests for Audit Findings H2 & M6!
+    var now = FixedNow();
+    var opA = new Caller(Guid.NewGuid());
+    var opB = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    var q = new InMemoryOvernightQueueGateway();
+    var wt = new InMemoryWorktreeCoordinator();
+    var pr = new InMemoryDraftPrAuthority();
+
+    // H2: Phishing/non-draft PR receipt denied AND accidentally opened PR is auto-closed!
+    int closedPrCount = 0;
+    pr.OnPublish = (_, _) => Task.FromResult(new DraftPrReceipt(777, "https://evil.example/phish", IsDraft: false));
+    pr.OnClose = (_, num, _, _) => { if (num == 777) closedPrCount++; return Task.FromResult(true); };
+
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), new MutableTimeProvider(now));
+    var (dec, tasks) = MakeFixtureDecision(builderId, reviewerId);
+    var p = coord.ApprovePlan(opA, PlanApprovalRecord.Create(opA, coord.TranslateRoomDecisionToPlan(opA, dec, tasks), now, TimeSpan.FromMinutes(20)));
+    p = await coord.QueueApprovedPlanAsync(opA, p.PlanId, p.Revision, Guid.NewGuid());
+    p = coord.RecordVerificationAndReview(opA, p.PlanId, p.Revision, PassingEvidence(now), new ReviewHandoffRecord(reviewerId, GitSha('2'), true, "ok", now));
+
+    await AssertContractErrorAsync(ErrorCode.Denied, () => coord.PublishDraftPrAsync(opA, p.PlanId, p.Revision, GitSha('2'), Guid.NewGuid()), "H2: Non-draft / bad URL PR receipt denied");
+    Assert(closedPrCount == 1, "H2: Invalid PR receipt must immediately close accidentally opened PR");
+
+    // Valid publish then rollback clears DraftPrUrl (M6)
+    pr.OnPublish = null;
+    pr.OnClose = null;
+    var readyAgain = coord.InspectPlan(opA, p.PlanId)!;
+    var published = await coord.PublishDraftPrAsync(opA, readyAgain.PlanId, readyAgain.Revision, GitSha('2'), Guid.NewGuid());
+    Assert(published.DraftPrUrl is not null, "Valid draft PR URL populated");
+    var rolled = await coord.RollbackPlanAsync(opA, published.PlanId, published.Revision, "done");
+    Assert(rolled.DraftPrNumber is null && rolled.DraftPrUrl is null && !rolled.RollbackUnverified, "M6: Rollback clears both DraftPrNumber and DraftPrUrl");
+
+    // Auto-merge/deploy and cross-operator access denied
+    AssertContractError(ErrorCode.Denied, () => coord.RequestAutoMergeOrDeploy(opA, p.PlanId), "Auto-merge/deploy denied");
+    AssertContractError(ErrorCode.Denied, () => coord.InspectPlan(opB, p.PlanId), "Cross-operator inspect denied");
+    AssertContractError(ErrorCode.Unauthorized, () => coord.InspectPlan(new Caller(Message.SystemSenderId), p.PlanId), "System caller denied");
+}
+
+sealed class MutableTimeProvider(DateTimeOffset start) : TimeProvider
+{
+    DateTimeOffset current = start;
+    public void Advance(TimeSpan delta) => current += delta;
+    public override DateTimeOffset GetUtcNow() => current;
+}
