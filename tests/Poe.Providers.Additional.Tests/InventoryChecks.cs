@@ -66,7 +66,7 @@ internal static class InventoryChecks
             response.Headers.Location=new Uri("https://example.invalid/");
             return Task.FromResult(response);
         });
-        await Refusal("inventory HTTP failure denies before chat",(_,_)=>Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+        await Refusal("inventory HTTP failure denies before chat",(_,_)=>Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable){Content=new StringContent(Inventory(entry))}));
         await Refusal("inventory transport failure denies before chat",(_,_)=>throw new HttpRequestException("private inventory failure"));
         await Refusal("invalid UTF-8 in unused inventory metadata denies before chat",(_,_)=>{
             var invalid=Encoding.UTF8.GetBytes(Inventory(entry).Insert(1,"\"metadata\":\"?\","));
