@@ -220,62 +220,72 @@ public sealed class ModeSessionDriver
             dispatchedCaps.Add(effectiveCaps);
 
             var turnCts = new CancellationTokenSource();
-            int turnCancelState = 0; // 0 = idle, 1 = async cancel+dispose claimed, 2 = disposed synchronously
+            var cancelFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int turnCancelState = 0; // 0 = idle, 1 = async cancel claimed, 2 = disposed synchronously
+            int turnTimedOutFlag = 0;
+
             void TriggerTurnCancel()
             {
                 if (Interlocked.CompareExchange(ref turnCancelState, 1, 0) != 0) return;
+                // Cancel asynchronously without disposing turnCts yet, so ongoing participant cleanup can still
+                // inspect turnCts.Token (including WaitHandle) without hitting ObjectDisposedException.
                 _ = Task.Run(() =>
                 {
                     try { turnCts.Cancel(); }
                     catch (Exception ex) when (ex is not OutOfMemoryException) { }
-                    finally
-                    {
-                        try { turnCts.Dispose(); }
-                        catch (Exception ex) when (ex is not OutOfMemoryException) { }
-                    }
+                    finally { cancelFinished.TrySetResult(); }
                 });
             }
 
-            void DisposeTurnCtsNonBlocking()
+            void ScheduleTurnCtsCleanup(Task execution)
             {
                 if (Interlocked.CompareExchange(ref turnCancelState, 2, 0) == 0)
+                {
                     turnCts.Dispose();
+                    return;
+                }
+                _ = Task.WhenAll(cancelFinished.Task, execution).ContinueWith(
+                    static (t, state) =>
+                    {
+                        _ = t.Exception;
+                        try { ((CancellationTokenSource)state!).Dispose(); }
+                        catch (Exception ex) when (ex is not OutOfMemoryException) { }
+                    },
+                    turnCts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
 
-            // Forward operator cancellation asynchronously so a participant's synchronously blocked token callback
-            // can never stall the caller's CancellationTokenSource or prevent cleanupGrace from expiring on time.
+            // Start both cancellation forwarding and the deadline timer BEFORE invoking the participant so
+            // synchronous startup work cannot extend the turn deadline or block the driver's stop/grace path.
             var opCancelRegistration = cancellation.Register(static state => ((Action)state!)(), (Action)TriggerTurnCancel);
             using var stopDelayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-            bool turnTimedOut = false;
+            var stopTrigger = Task.Delay(remaining, clock, stopDelayCts.Token);
+            _ = stopTrigger.ContinueWith(
+                t =>
+                {
+                    if (t.Status == TaskStatus.RanToCompletion && !cancellation.IsCancellationRequested)
+                    {
+                        Volatile.Write(ref turnTimedOutFlag, 1);
+                        TriggerTurnCancel();
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
 
-            Task<ModeTurnOutcome> executionTask;
-            try
-            {
-                executionTask = participants[seat.AgentId].ExecuteAsync(room, slot, phase, context, effectiveCaps, turnCts.Token);
-            }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-            {
-                opCancelRegistration.Unregister();
-                DisposeTurnCtsNonBlocking();
-                settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
-                operatorCancelled = true;
-                break;
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                opCancelRegistration.Unregister();
-                DisposeTurnCtsNonBlocking();
-                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.failure"));
-                break;
-            }
+            var participant = participants[seat.AgentId];
+            var executionTask = Task.Run(
+                () => participant.ExecuteAsync(room, slot, phase, context, effectiveCaps, turnCts.Token),
+                CancellationToken.None);
 
             // Wake immediately on either operator cancellation or turn/room deadline without waiting on participant callbacks.
-            var stopTrigger = Task.Delay(remaining, clock, stopDelayCts.Token);
             var completed = await Task.WhenAny(executionTask, stopTrigger);
             if (completed != executionTask)
             {
                 if (!cancellation.IsCancellationRequested)
-                    turnTimedOut = true;
+                    Volatile.Write(ref turnTimedOutFlag, 1);
                 TriggerTurnCancel();
 
                 var graceDelay = Task.Delay(cleanupGrace, clock);
@@ -283,9 +293,7 @@ public sealed class ModeSessionDriver
                 if (afterGrace != executionTask)
                 {
                     opCancelRegistration.Unregister();
-                    // Observe any late fault on the abandoned task so it cannot trigger UnobservedTaskException.
-                    _ = executionTask.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    ScheduleTurnCtsCleanup(executionTask);
                     // Unresponsive participant whose cleanup could not be verified: settle Unknown immediately without blocking on callbacks.
                     settledRecords.Add(new(new(slot, TurnStatus.Unknown), phase, ModeLifecycle.CleanupUnverifiedDiagnostic));
                     break;
@@ -298,34 +306,50 @@ public sealed class ModeSessionDriver
             }
 
             opCancelRegistration.Unregister();
-            DisposeTurnCtsNonBlocking();
+            ScheduleTurnCtsCleanup(executionTask);
+            bool turnTimedOut = Volatile.Read(ref turnTimedOutFlag) != 0;
 
             ModeTurnOutcome rawOutcome;
             try
             {
                 rawOutcome = await executionTask;
             }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-            {
-                settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
-                operatorCancelled = true;
-                break;
-            }
-            catch (OperationCanceledException) when (turnTimedOut || clock.GetUtcNow() >= effectiveDeadline)
-            {
-                settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
-                if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
-                break;
-            }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.failure"));
+                // Preserve TurnPump stop precedence even when participant cleanup faults with a non-OCE exception.
+                if (cancellation.IsCancellationRequested)
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
+                    operatorCancelled = true;
+                }
+                else if (turnTimedOut || clock.GetUtcNow() >= effectiveDeadline)
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                    if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
+                }
+                else
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.failure"));
+                }
                 break;
             }
 
             if (rawOutcome is null)
             {
-                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.invalidOutcome"));
+                if (cancellation.IsCancellationRequested)
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
+                    operatorCancelled = true;
+                }
+                else if (turnTimedOut || clock.GetUtcNow() >= effectiveDeadline)
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                    if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
+                }
+                else
+                {
+                    settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.invalidOutcome"));
+                }
                 break;
             }
 
@@ -363,16 +387,34 @@ public sealed class ModeSessionDriver
             }
 
             var finalOutcome = evaluated.EffectiveOutcome;
+            if (!evaluated.Accepted || finalOutcome.Status != TurnStatus.Success)
+            {
+                string? screenedFailureDiag = ModeLifecycle.SanitizeProviderDiagnostic(
+                    evaluated.DiagnosticCode ?? finalOutcome.DiagnosticCode,
+                    allowNull: true,
+                    containsCredential);
+                settledRecords.Add(new(new(slot, finalOutcome.Status), phase, screenedFailureDiag));
+                break;
+            }
+
+            // Rooms reply screening: never publish a successful reply whose answer, disagreements, citations,
+            // or explicit reply.sensitive marker fail screening.
+            bool replySensitive =
+                string.Equals(rawOutcome.DiagnosticCode, "reply.sensitive", StringComparison.Ordinal) ||
+                string.Equals(finalOutcome.DiagnosticCode, "reply.sensitive", StringComparison.Ordinal) ||
+                string.Equals(evaluated.DiagnosticCode, "reply.sensitive", StringComparison.Ordinal) ||
+                ModeLifecycle.IsSensitiveReplyContent(rawOutcome, containsCredential) ||
+                ModeLifecycle.IsSensitiveReplyContent(finalOutcome, containsCredential);
+            if (replySensitive)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "reply.sensitive"));
+                break;
+            }
+
             string? screenedDiagnostic = ModeLifecycle.SanitizeProviderDiagnostic(
                 evaluated.DiagnosticCode ?? finalOutcome.DiagnosticCode,
                 allowNull: true,
                 containsCredential);
-
-            if (!evaluated.Accepted || finalOutcome.Status != TurnStatus.Success)
-            {
-                settledRecords.Add(new(new(slot, finalOutcome.Status), phase, screenedDiagnostic));
-                break;
-            }
 
             var kind = slot.Purpose == TurnPurpose.Synthesis ? MessageKind.Synthesis : MessageKind.Proposal;
             var recipients = finalOutcome.RecipientIds.IsDefault ? ImmutableArray<Guid>.Empty : finalOutcome.RecipientIds;

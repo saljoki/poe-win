@@ -158,6 +158,29 @@ public static class ModeLifecycle
     }
 
     /// <summary>
+    /// Screens publishable reply fields (<see cref="ModeTurnOutcome.Answer"/>, <see cref="ModeTurnOutcome.Disagreements"/>,
+    /// and <see cref="ModeTurnOutcome.Citations"/>) with the configured credential screen, failing closed if the screen throws.
+    /// </summary>
+    public static bool IsSensitiveReplyContent(ModeTurnOutcome outcome, Func<string, bool>? containsCredential)
+    {
+        if (outcome is null || containsCredential is null) return false;
+        bool matched = false;
+        bool ok = Valid(() =>
+        {
+            if (outcome.Answer is { } answer && containsCredential(answer)) { matched = true; return; }
+            if (!outcome.Disagreements.IsDefault && outcome.Disagreements.Any(d => d is not null && containsCredential(d))) { matched = true; return; }
+            if (!outcome.Citations.IsDefault && outcome.Citations.Any(c => c is not null &&
+                ((c.SourceId is not null && containsCredential(c.SourceId)) ||
+                 (c.Locator is not null && containsCredential(c.Locator)) ||
+                 (c.Claim is not null && containsCredential(c.Claim)))))
+            {
+                matched = true;
+            }
+        });
+        return !ok || matched;
+    }
+
+    /// <summary>
     /// Rooms Amendment 3 / <c>TurnPump.Unverified</c>: validates a provider diagnostic with the wire contract
     /// (<see cref="TurnResult.Validate"/>) and reply screen, preserves absent (<c>null</c>) and valid
     /// non-reserved codes (such as <c>fixtureStopped</c>), and rewrites <c>reply.sensitive</c>,

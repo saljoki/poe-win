@@ -928,6 +928,208 @@ public static class ModeChecks
             }
         }
 
+        // 12. Codex review 6240119733 regressions:
+        //     (1) synchronous startup cannot extend turn deadline or block stop/grace,
+        //     (2) issued CancellationToken (including WaitHandle) remains usable during cleanup grace,
+        //     (3) non-OCE fault during cleanup grace preserves Cancelled/TimedOut/Unknown precedence,
+        //     (4) reply screening blocks sensitive Answer, Disagreements, and explicit reply.sensitive from publication.
+        {
+            var okPolicy = new FakePolicy(_ => new(true, [], "ok"));
+            var quickB = new FakeParticipant(AgentB, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "B reply", [])));
+            var validBrief = BriefMsg(1, "Review 6240119733 brief");
+
+            // 12a. 600 ms synchronous startup + await cancellation under 1s deadline fires near 1000 ms (not ~1600 ms)
+            {
+                var room = NewRoom(
+                    "Sync startup deadline", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 1, 5, 32768));
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                long cancelObservedMs = -1;
+                var slowSyncA = new FakeParticipant(AgentA, (_, _, _, _, _, ct) =>
+                {
+                    Thread.Sleep(600);
+                    return Task.Run(async () =>
+                    {
+                        try { await Task.Delay(TimeSpan.FromSeconds(5), ct); }
+                        catch (OperationCanceledException)
+                        {
+                            cancelObservedMs = sw.ElapsedMilliseconds;
+                            throw;
+                        }
+                        return new ModeTurnOutcome(TurnStatus.Success, "too late", []);
+                    });
+                });
+                var tr = await new ModeSessionDriver(okPolicy, [slowSyncA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(200))
+                    .RunAsync(room, [validBrief]);
+                Check(cancelObservedMs is >= 850 and < 1350 &&
+                      tr.SettledRecords.Length == 1 &&
+                      tr.SettledRecords[0].Settled.Status == TurnStatus.TimedOut &&
+                      tr.Termination.Status == ModeRoomStatus.Paused &&
+                      tr.Termination.Reason == RoomReasons.TimedOut,
+                    $"600ms synchronous startup still hits 1s deadline promptly ({cancelObservedMs}ms) and settles TimedOut");
+            }
+
+            // 12b. Participant synchronously waiting on ct.WaitHandle BEFORE returning Task receives deadline cancellation on time
+            {
+                var room = NewRoom(
+                    "Sync wait on token before Task return", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 1, 5, 32768));
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                bool tokenSignaled = false;
+                var syncWaitA = new FakeParticipant(AgentA, (_, _, _, _, _, ct) =>
+                {
+                    tokenSignaled = ct.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(1400));
+                    ct.ThrowIfCancellationRequested();
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "too late", []));
+                });
+                var tr = await new ModeSessionDriver(okPolicy, [syncWaitA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(200))
+                    .RunAsync(room, [validBrief]);
+                sw.Stop();
+                Check(tokenSignaled &&
+                      sw.ElapsedMilliseconds < 1350 &&
+                      tr.SettledRecords.Length == 1 &&
+                      tr.SettledRecords[0].Settled.Status == TurnStatus.TimedOut &&
+                      tr.Termination.Status == ModeRoomStatus.Paused &&
+                      tr.Termination.Reason == RoomReasons.TimedOut,
+                    $"participant synchronously waiting on ct.WaitHandle before returning Task is cancelled on 1s deadline ({sw.ElapsedMilliseconds}ms)");
+            }
+
+            // 12c. Issued token WaitHandle remains usable 90 ms into 400 ms cleanup grace for both operator cancel and 1s deadline
+            {
+                var room = NewRoom(
+                    "Token WaitHandle usable during grace", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 1, 5, 32768));
+
+                // Operator cancel path
+                var opStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                bool opWaitHandleOk = false;
+                var opGraceA = new FakeParticipant(AgentA, async (_, _, _, _, _, ct) =>
+                {
+                    opStarted.TrySetResult();
+                    try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { }
+                    await Task.Delay(90);
+                    opWaitHandleOk = ct.WaitHandle.WaitOne(0);
+                    return new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "fixtureStopped");
+                });
+                using var opCts = new CancellationTokenSource();
+                var opRun = new ModeSessionDriver(okPolicy, [opGraceA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(400))
+                    .RunAsync(room, [validBrief], cancellation: opCts.Token);
+                await opStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                opCts.Cancel();
+                var opGraceTr = await opRun;
+                Check(opWaitHandleOk &&
+                      opGraceTr.SettledRecords.Length == 1 &&
+                      opGraceTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                      opGraceTr.SettledRecords[0].DiagnosticCode == "fixtureStopped" &&
+                      opGraceTr.Termination.Status == ModeRoomStatus.Paused &&
+                      opGraceTr.Termination.Reason == RoomReasons.TurnUnknown,
+                    "operator cancel keeps issued token WaitHandle usable 90ms into 400ms cleanup grace and preserves Unknown / fixtureStopped");
+
+                // Deadline path
+                bool dlWaitHandleOk = false;
+                var dlGraceA = new FakeParticipant(AgentA, async (_, _, _, _, _, ct) =>
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { }
+                    await Task.Delay(90);
+                    dlWaitHandleOk = ct.WaitHandle.WaitOne(0);
+                    return new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "fixtureStopped");
+                });
+                var dlGraceTr = await new ModeSessionDriver(okPolicy, [dlGraceA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(400))
+                    .RunAsync(room, [validBrief]);
+                Check(dlWaitHandleOk &&
+                      dlGraceTr.SettledRecords.Length == 1 &&
+                      dlGraceTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                      dlGraceTr.SettledRecords[0].DiagnosticCode == "fixtureStopped" &&
+                      dlGraceTr.Termination.Status == ModeRoomStatus.Paused &&
+                      dlGraceTr.Termination.Reason == RoomReasons.TurnUnknown,
+                    "1s turn deadline keeps issued token WaitHandle usable 90ms into 400ms cleanup grace and preserves Unknown / fixtureStopped");
+            }
+
+            // 12d. Non-OCE fault (InvalidOperationException) during cleanup grace preserves TurnPump stop precedence
+            {
+                var room = NewRoom(
+                    "Fault during cleanup grace", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 1, 5, 32768));
+
+                // Operator cancel + InvalidOperationException -> Cancelled / operatorCancel (NOT Failed / Paused)
+                var opStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var opFaultA = new FakeParticipant(AgentA, async (_, _, _, _, _, ct) =>
+                {
+                    opStarted.TrySetResult();
+                    try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { }
+                    throw new InvalidOperationException("cleanup transport tear-down error");
+                });
+                using var opCts = new CancellationTokenSource();
+                var opRun = new ModeSessionDriver(okPolicy, [opFaultA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(200))
+                    .RunAsync(room, [validBrief], cancellation: opCts.Token);
+                await opStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                opCts.Cancel();
+                var opFaultTr = await opRun;
+                Check(opFaultTr.SettledRecords.Length == 1 &&
+                      opFaultTr.SettledRecords[0].Settled.Status == TurnStatus.Cancelled &&
+                      opFaultTr.Termination.Status == ModeRoomStatus.Cancelled &&
+                      opFaultTr.Termination.Reason == RoomReasons.OperatorCancel,
+                    "InvalidOperationException during operator-cancel cleanup settles Cancelled / operatorCancel");
+
+                // Turn deadline + InvalidOperationException -> TimedOut / timedOut (NOT Failed)
+                var dlFaultA = new FakeParticipant(AgentA, async (_, _, _, _, _, ct) =>
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { }
+                    throw new InvalidOperationException("cleanup transport tear-down error");
+                });
+                var dlFaultTr = await new ModeSessionDriver(okPolicy, [dlFaultA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(200))
+                    .RunAsync(room, [validBrief]);
+                Check(dlFaultTr.SettledRecords.Length == 1 &&
+                      dlFaultTr.SettledRecords[0].Settled.Status == TurnStatus.TimedOut &&
+                      dlFaultTr.Termination.Status == ModeRoomStatus.Paused &&
+                      dlFaultTr.Termination.Reason == RoomReasons.TimedOut,
+                    "InvalidOperationException during deadline cleanup settles TimedOut / timedOut");
+            }
+
+            // 12e. Reply screening rejects sensitive Answer, sensitive Disagreements, and explicit reply.sensitive before publication
+            {
+                var room = NewRoom(
+                    "Reply screening before publication", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 4, 8, 32768));
+
+                foreach (var (label, outcome) in new (string, ModeTurnOutcome)[]
+                {
+                    ("sensitive marker in Answer",
+                        new ModeTurnOutcome(TurnStatus.Success, "Leaked SYNTHETIC_SECRET_MARKER in answer", [])),
+                    ("sensitive marker in Disagreements",
+                        new ModeTurnOutcome(TurnStatus.Success, "Clean answer body", ["Dissent with SYNTHETIC_SECRET_MARKER"])),
+                    ("explicit reply.sensitive diagnostic on Success",
+                        new ModeTurnOutcome(TurnStatus.Success, "Must not be published", [], DiagnosticCode: "reply.sensitive"))
+                })
+                {
+                    int screenCalls = 0;
+                    bool Screen(string text)
+                    {
+                        Interlocked.Increment(ref screenCalls);
+                        return text.Contains("SYNTHETIC_SECRET_MARKER", StringComparison.Ordinal);
+                    }
+                    var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => Task.FromResult(outcome));
+                    var tr = await new ModeSessionDriver(okPolicy, [pA, quickB], containsCredential: Screen)
+                        .RunAsync(room, [validBrief]);
+                    bool noAgentMsgPublished = tr.Messages.All(m => m.SenderKind != SenderKind.Agent);
+                    bool expectsScreenCall = !string.Equals(outcome.DiagnosticCode, "reply.sensitive", StringComparison.Ordinal);
+                    Check(noAgentMsgPublished &&
+                          (!expectsScreenCall || screenCalls >= 1) &&
+                          tr.SettledRecords.Length == 1 &&
+                          tr.SettledRecords[0].Settled.Status == TurnStatus.Failed &&
+                          tr.SettledRecords[0].DiagnosticCode == "reply.sensitive" &&
+                          tr.Termination.Status == ModeRoomStatus.Paused &&
+                          tr.Termination.Reason == RoomReasons.TurnFailed,
+                        $"RunAsync blocks publication ({label}) with Failed / reply.sensitive and zero published agent messages");
+                }
+            }
+        }
+
         Console.WriteLine($"ALL {checks} C18 mode checks passed.");
         return checks;
     }
