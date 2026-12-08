@@ -49,11 +49,11 @@ internal static partial class HostChecks
                 await host.StartAsync();
                 var addresses = host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses;
                 Check(addresses.SequenceEqual([origin.GetLeftPart(UriPartial.Authority)]), "Kestrel binds only 127.0.0.1 on the configured port");
-                foreach (var peer in new[] { null, stranger })
+                foreach (var (peer, label) in new[] { ((System.Security.Cryptography.X509Certificates.X509Certificate2?)null, "without a certificate"), (stranger, "with an unpinned certificate") })
                 {
                     using var anonymous = Client(origin, server, peer);
-                    try { using var res = await anonymous.GetAsync(rooms); Check(!res.IsSuccessStatusCode, "unauthenticated client refused"); }
-                    catch (HttpRequestException) { Check(true, "unauthenticated client refused during the TLS handshake"); }
+                    try { using var res = await anonymous.GetAsync(rooms); Check(false, "client " + label + " reached HTTP (" + res.StatusCode + ")"); }
+                    catch (HttpRequestException) { Check(true, "client " + label + " refused during the TLS handshake"); }
                 }
                 using var http = Client(origin, server, operatorCert);
                 using (var renamed = Client(origin, server, operatorCert, anyName: true))
@@ -103,5 +103,45 @@ internal static partial class HostChecks
             }
         }
         finally { Directory.Delete(root, true); }
+        await ExpiringOperator(server, launcher.Path);
+    }
+
+    // The request layer re-checks the operator certificate on every request, independently of the handshake:
+    // a certificate that expires on an open connection loses access on its next request.
+    static async Task ExpiringOperator(System.Security.Cryptography.X509Certificates.X509Certificate2 server, string launcherPath)
+    {
+        using var brief = BriefCertificate(TimeSpan.FromSeconds(4));
+        var options = new HostOptions(1, true, FreeLoopbackPort(), Pin(server), Pin(brief));
+        var origin = new Uri($"https://127.0.0.1:{options.Port}/");
+        string root = TempDirectory();
+        try
+        {
+            string data = new ProtectedStore(root, Posix.geteuid()).PrepareData();
+            await using var host = await LinuxRoomsHost.BuildAsync(options, server, data, new LauncherClient(launcherPath));
+            await host.StartAsync();
+            using var http = Client(origin, server, brief);
+            using (var first = await http.GetAsync(RoomApi.Prefix + "/agents"))
+                Check(first.IsSuccessStatusCode, "operator certificate works while it is current");
+            var wait = brief.NotAfter.ToUniversalTime() - DateTime.UtcNow + TimeSpan.FromMilliseconds(500);
+            if (wait > TimeSpan.Zero) await Task.Delay(wait);
+            using (var second = await http.GetAsync(RoomApi.Prefix + "/agents"))
+                Check(second.StatusCode == HttpStatusCode.Unauthorized, "expired operator certificate is refused on the same connection");
+            await host.StopAsync();
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    static System.Security.Cryptography.X509Certificates.X509Certificate2 BriefCertificate(TimeSpan lifetime)
+    {
+        using var key = System.Security.Cryptography.RSA.Create(2048);
+        var request = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Poe brief operator", key,
+            System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension(
+            new System.Security.Cryptography.OidCollection { new(ClientAuth) }, true));
+        var now = DateTimeOffset.UtcNow;
+        using var made = request.CreateSelfSigned(now.AddMinutes(-5), now + lifetime);
+        return System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12(
+            made.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx), null,
+            System.Security.Cryptography.X509Certificates.X509KeyStorageFlags.EphemeralKeySet);
     }
 }

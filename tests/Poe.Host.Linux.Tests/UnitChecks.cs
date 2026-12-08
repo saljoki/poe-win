@@ -213,6 +213,7 @@ internal static partial class HostChecks
             File.CreateSymbolicLink(store.ServerKey, elsewhere);
             Refuses<UnauthorizedAccessException>(() => store.CheckConfigured(), "real symbolic-link server key refused");
             Refuses<UnauthorizedAccessException>(() => store.ReadPrivate(store.ServerKey, 100), "reading a linked key refuses");
+            Refuses<UnauthorizedAccessException>(() => Posix.OpenNoFollow(store.ServerKey).Dispose(), "opening state never follows a link that appears after the checks");
             File.Delete(store.ServerKey);
             Check(link(elsewhere, store.ServerKey) == 0, "fixture hard link created");
             Refuses<UnauthorizedAccessException>(() => store.CheckConfigured(), "real hard-linked server key refused");

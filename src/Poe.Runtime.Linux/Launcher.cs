@@ -44,7 +44,8 @@ internal sealed class LauncherServer
     internal static Task<TurnResult> RunInstalledFixture(TurnRequest request, CancellationToken ct) =>
         new LinuxTurnLauncher(request.RoomId, LauncherProtocol.Registration).LaunchAsync(LauncherProtocol.Registration, request, ct);
 
-    internal bool Authorized(PeerCredentials who) => who.Pid > 0 && who.Uid != 0 && who.Uid == hostUid;
+    // hostUid is never 0 (constructor), so a root peer never matches.
+    internal bool Authorized(PeerCredentials who) => who.Pid > 0 && who.Uid == hostUid;
 
     internal static PeerCredentials ReadPeer(Socket socket)
     {
