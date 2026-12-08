@@ -1,0 +1,326 @@
+using System.Collections.Immutable;
+using System.Security.Cryptography;
+using System.Text;
+using Poe.Contracts;
+
+namespace Poe.Collaboration.Engine.Peer;
+
+/// <summary>
+/// C15: one serial coordinator per leased host for peer rooms of two to eight agents. Agents never call each other or a
+/// provider: an agent only answers its claimed work, and asks for more through intents the coordinator verifies, bounds
+/// and queues. Every decision is appended to the room's log first; state is always folded back from the log.
+/// Not routed: no host endpoint reaches this class until C26/C28 merge and C27 enables the feature.
+/// </summary>
+public sealed class PeerCoordinator
+{
+    readonly IPeerLog log;
+    readonly IPeerPolicy policy;
+    readonly ImmutableDictionary<Guid, IPeerAgent> agents;
+    readonly Func<string, bool> sensitive;
+    readonly TimeProvider clock;
+    readonly SemaphoreSlim gate = new(1, 1);
+    (Guid Room, Guid Item, CancellationTokenSource Stop)? active;
+
+    public PeerCoordinator(IPeerLog log, IPeerPolicy policy, IEnumerable<IPeerAgent> agents, Func<string, bool> containsCredential, TimeProvider? clock = null)
+    {
+        this.log = log ?? throw new ArgumentNullException(nameof(log));
+        this.policy = policy ?? throw new ArgumentNullException(nameof(policy));
+        sensitive = containsCredential ?? throw new ArgumentNullException(nameof(containsCredential));
+        this.agents = agents.ToImmutableDictionary(a => a.AgentId);
+        this.clock = clock ?? TimeProvider.System;
+    }
+
+    static Guid Derive(params object[] parts) =>
+        new(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('|', parts)))[..16]);
+
+    PeerEvent New(PeerEventKind kind) => new(0, kind, clock.GetUtcNow());
+
+    async Task<PeerState> Load(Guid roomId, CancellationToken ct) => PeerState.Fold(await log.ReadAsync(roomId, ct));
+
+    bool Sensitive(string value)
+    {
+        try { return sensitive(value); }
+        catch (Exception e) when (e is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
+    }
+
+    /// <summary>Open a room: every seat gets an independent first assessment. Idempotent for the same room.</summary>
+    public async Task<PeerState> OpenAsync(PeerRoom room, CancellationToken cancellation)
+    {
+        PeerCheck.Required(room).Validate();
+        if (room.Seats.Any(s => !agents.ContainsKey(s)) || Sensitive(room.Brief)) throw new ContractException(ErrorCode.Denied);
+        await gate.WaitAsync(cancellation);
+        try
+        {
+            var existing = await log.ReadAsync(room.RoomId, cancellation);
+            if (!existing.IsDefaultOrEmpty)
+            {
+                var state = PeerState.Fold(existing);
+                if (!Same(state.Room, room)) throw new ContractException(ErrorCode.Conflict);
+                return state;
+            }
+            var events = ImmutableArray.CreateBuilder<PeerEvent>();
+            events.Add(New(PeerEventKind.Opened) with { Room = room });
+            foreach (var seat in room.Seats)
+                events.Add(New(PeerEventKind.Enqueued) with { Item = new(Derive(room.RoomId, "assessment", seat), PeerWorkKind.Assessment, Guid.Empty, seat,
+                    null, 0, PeerVisibility.Room, [], room.Brief, [], []) });
+            await log.AppendAsync(room.RoomId, 0, events.ToImmutable(), cancellation);
+            return await Load(room.RoomId, cancellation);
+        }
+        finally { gate.Release(); }
+    }
+
+    static bool Same(PeerRoom a, PeerRoom b) => a.RoomId == b.RoomId && a.Seats.SequenceEqual(b.Seats) && a.Brief == b.Brief && a.Budget == b.Budget;
+
+    public Task<PeerState> ReadAsync(Guid roomId, CancellationToken cancellation) => Load(roomId, cancellation);
+
+    public Task<PeerState> PauseAsync(Guid roomId, CancellationToken cancellation) => Operator(roomId, PeerEventKind.Paused, cancellation);
+    public Task<PeerState> ResumeAsync(Guid roomId, CancellationToken cancellation) => Operator(roomId, PeerEventKind.Resumed, cancellation);
+    public Task<PeerState> CancelAsync(Guid roomId, CancellationToken cancellation) => Operator(roomId, PeerEventKind.Cancelled, cancellation);
+
+    async Task<PeerState> Operator(Guid roomId, PeerEventKind kind, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            var state = await Load(roomId, ct);
+            bool allowed = kind switch {
+                PeerEventKind.Paused => state.State == PeerRoomState.Running,
+                PeerEventKind.Resumed => state.State == PeerRoomState.Paused,
+                _ => state.State is PeerRoomState.Running or PeerRoomState.Paused };
+            if (!allowed) throw new ContractException(ErrorCode.InvalidState);
+            await log.AppendAsync(roomId, state.Version, [New(kind) with { Reason = PeerReasons.Operator }], ct);
+            // The in-flight turn settles through its own path; it sees the new state when it does.
+            if (active is { } turn && turn.Room == roomId) await turn.Stop.CancelAsync();
+            return await Load(roomId, ct);
+        }
+        finally { gate.Release(); }
+    }
+
+    /// <summary>Dispatch at most one work item. Returns false when nothing was dispatched.</summary>
+    public async Task<bool> StepAsync(Guid roomId, CancellationToken cancellation)
+    {
+        WorkItem item; Guid token; PeerWork work; CancellationTokenSource stop;
+        await gate.WaitAsync(cancellation);
+        try
+        {
+            if (active is not null) return false;
+            var state = await Load(roomId, cancellation);
+            // A claim that survived a crash is never replayed: its outcome is Unknown. This runs in any room state, so a
+            // claim orphaned in a paused or cancelled room is settled too; only a running room is paused by it.
+            if (state.OpenClaim is { } orphan)
+            {
+                var recovery = ImmutableArray.CreateBuilder<PeerEvent>();
+                recovery.Add(New(PeerEventKind.Settled) with { ItemId = orphan, ClaimToken = state.OpenToken, Status = TurnStatus.Unknown, Reason = PeerReasons.RecoveredUnknown });
+                if (state.State == PeerRoomState.Running) recovery.Add(New(PeerEventKind.Paused) with { Reason = PeerReasons.TurnUnknown });
+                await log.AppendAsync(roomId, state.Version, recovery.ToImmutable(), cancellation);
+                return false;
+            }
+            if (state.State != PeerRoomState.Running) return false;
+            var now = clock.GetUtcNow();
+            var budget = state.Room.Budget;
+            string? stopReason = now >= budget.DeadlineUtc ? PeerReasons.Deadline : null;
+            // Strict FIFO by enqueue order. Opening enqueues every first assessment before any peer work can exist, so all
+            // assessments are dispatched first; their context stays empty until the last one settles.
+            var next = state.Items.Where(v => v.State == PeerItemState.Queued).OrderBy(v => v.EnqueuedAt).FirstOrDefault();
+            stopReason ??= next is null ? PeerReasons.Quiescent : state.Dispatched >= budget.MaxWorkItems ? PeerReasons.Budget : null;
+            if (stopReason is not null)
+            {
+                await log.AppendAsync(roomId, state.Version, [New(PeerEventKind.Stopped) with { Reason = stopReason }], cancellation);
+                return false;
+            }
+            item = next!.Item;
+            token = Derive(item.ItemId, "claim", next.Claims + 1);
+            var effective = Effective(roomId, item);
+            await log.AppendAsync(roomId, state.Version, [New(PeerEventKind.Claimed) with { ItemId = item.ItemId, ClaimToken = token }], cancellation);
+            work = new(roomId, item, state.Room.Brief, state.AssessmentPhase ? [] : state.Notes(item.To), budget.DeadlineUtc, effective);
+            stop = new CancellationTokenSource();
+            active = (roomId, item.ItemId, stop);
+        }
+        finally { gate.Release(); }
+
+        try
+        {
+            var (outcome, confirmedStop) = await Invoke(work, cancellation, stop.Token);
+            await gate.WaitAsync(CancellationToken.None);
+            // Whether the host stopped this turn is decided here, at the settlement boundary, whatever the adapter returned.
+            try { await Settle(roomId, item, token, outcome, confirmedStop, cancellation); }
+            finally { gate.Release(); }
+            return true;
+        }
+        finally
+        {
+            await gate.WaitAsync(CancellationToken.None);
+            try { active = null; } finally { gate.Release(); }
+            stop.Dispose();
+        }
+    }
+
+    // Any item on a delegated path runs with its own grants narrowed to the inherited ceiling; nothing widens or crosses agents.
+    ImmutableArray<string> Effective(Guid roomId, WorkItem item) => Within(policy.Effective(roomId, item.To), item.Ceiling);
+
+    static ImmutableArray<string> Within(ImmutableArray<string> own, ImmutableArray<string>? ceiling)
+    {
+        var set = own.IsDefault ? [] : own;
+        return [.. (ceiling is { } bound ? set.Intersect(bound, StringComparer.Ordinal) : set.Distinct(StringComparer.Ordinal)).Order(StringComparer.Ordinal)];
+    }
+
+    // An adapter diagnostic is evidence, never control: it must be a well-formed code, carry no credential and not use a
+    // coordinator-reserved prefix; otherwise it is recorded as provider.diagnostic.
+    string? Evidence(string? code) =>
+        code is null ? null
+        : PeerCheck.Diagnostic(code) && !code.StartsWith("engine.", StringComparison.Ordinal) && !code.StartsWith("peer.", StringComparison.Ordinal) && !Sensitive(code)
+            ? code : PeerReasons.ProviderDiagnostic;
+
+    // Returns the outcome and whether the coordinator itself confirmed a stop (operator pause/cancel or host stop observed
+    // as cancellation). Only that confirmed stop may requeue work; nothing the adapter reports can.
+    async Task<(PeerOutcome Outcome, bool ConfirmedStop)> Invoke(PeerWork work, CancellationToken host, CancellationToken stop)
+    {
+        var item = work.Item;
+        // Any UTC deadline is accepted. One timer cannot wait longer than ~24.8 days, so the deadline is re-armed in steps
+        // and the turn is cancelled only when the true deadline has passed by this clock.
+        using var timeout = new CancellationTokenSource();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(host, stop, timeout.Token);
+        using var disarm = new CancellationTokenSource();
+        var armed = Arm(work.DeadlineUtc, timeout, disarm.Token);
+        try
+        {
+            if (!agents.TryGetValue(item.To, out var agent) || !policy.AuthorizeDispatch(work.RoomId, item.To, item, work.EffectiveCapabilities))
+                return (Stopped(TurnStatus.Denied, PeerReasons.PolicyDenied), false);
+            var outcome = await agent.RunAsync(work, linked.Token);
+            if (outcome is null) return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false);
+            // Unknown stays Unknown whatever else the agent reported (Amendment 3, §10 point 1). Its diagnostic survives,
+            // screened, only when the envelope passes the same rule as every other outcome: an Unknown carrying an answer,
+            // dissent or intents, or an uninitialised dissent or intent array, keeps nothing the provider supplied and is
+            // recorded as provider.diagnostic.
+            if (outcome.Status == TurnStatus.Unknown)
+                return (Stopped(TurnStatus.Unknown, WellFormed(outcome) ? Evidence(outcome.Diagnostic) : PeerReasons.ProviderDiagnostic), false);
+            try { outcome.Validate(); } catch (ContractException) { return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false); }
+            if (outcome.Status == TurnStatus.Success && (Sensitive(outcome.Answer!) || outcome.Disagreements.Any(Sensitive)))
+                return (Stopped(TurnStatus.Failed, PeerReasons.Sensitive), false);
+            return (outcome with { Diagnostic = Evidence(outcome.Diagnostic) }, false);
+        }
+        // An operator pause/cancel or a host stop interrupts the turn; the adapter confirmed the stop, so the work goes
+        // back to the queue (or is cancelled with the room). Running out of time is the agent's outcome.
+        catch (OperationCanceledException) when (linked.IsCancellationRequested)
+        {
+            return stop.IsCancellationRequested || host.IsCancellationRequested
+                ? (Stopped(TurnStatus.Cancelled, null), true) : (Stopped(TurnStatus.TimedOut, null), false);
+        }
+        catch (ContractException) { throw; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.ProviderFailure), false); }
+        finally { await disarm.CancelAsync(); await armed; }
+    }
+
+    async Task Arm(DateTimeOffset deadline, CancellationTokenSource timeout, CancellationToken disarm)
+    {
+        try
+        {
+            for (var remaining = deadline - clock.GetUtcNow(); remaining > TimeSpan.Zero; remaining = deadline - clock.GetUtcNow())
+                await Task.Delay(remaining < MaxTimerWait ? remaining : MaxTimerWait, clock, disarm);
+            await timeout.CancelAsync();
+        }
+        catch (OperationCanceledException) when (disarm.IsCancellationRequested) { }
+    }
+
+    static PeerOutcome Stopped(TurnStatus status, string? diagnostic) => new(status, null, [], [], diagnostic);
+
+    static bool WellFormed(PeerOutcome outcome)
+    {
+        try { outcome.Validate(); return true; } catch (ContractException) { return false; }
+    }
+
+    static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1);
+
+    async Task Settle(Guid roomId, WorkItem item, Guid token, PeerOutcome outcome, bool confirmedStop, CancellationToken host)
+    {
+        var state = await Load(roomId, CancellationToken.None);
+        // Decided after the state read, at the commit decision: a host stop that arrives while settlement is reading the log
+        // still prevents a known result from being published.
+        bool hostStopped = host.IsCancellationRequested;
+        if (state.OpenClaim != item.ItemId || state.OpenToken != token) throw new ContractException(ErrorCode.Unavailable);
+        var events = ImmutableArray.CreateBuilder<PeerEvent>();
+        PeerEvent Settled(TurnStatus status, string? reason) =>
+            New(PeerEventKind.Settled) with { ItemId = item.ItemId, ClaimToken = token, Status = status, Reason = reason };
+        void DropIntents(string reason)
+        {
+            if (outcome.Status == TurnStatus.Success && !outcome.Intents.IsEmpty)
+                events.Add(New(PeerEventKind.Suppressed) with { ItemId = item.ItemId, Reason = reason });
+        }
+        bool late = clock.GetUtcNow() >= state.Room.Budget.DeadlineUtc;
+        if (outcome.Status == TurnStatus.Unknown)
+        {
+            // Unknown is never rewritten, not by a cancel, a pause or the deadline.
+            events.Add(Settled(TurnStatus.Unknown, outcome.Diagnostic));
+            if (state.State == PeerRoomState.Running) events.Add(New(PeerEventKind.Paused) with { Reason = PeerReasons.TurnUnknown });
+        }
+        else if (state.State == PeerRoomState.Cancelled) { events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Operator)); DropIntents(PeerReasons.Operator); }
+        // Only a stop the coordinator itself confirmed returns the item to the queue: it committed nothing.
+        else if (confirmedStop) events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Interrupted));
+        // The authoritative deadline passed during the turn: the late answer and its intents are discarded.
+        else if (late) { events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement)); DropIntents(PeerReasons.LateSettlement); }
+        // A pause, cancel or host stop reached this claim but the agent finished anyway (frozen Amendment 3, §10 points 1-2):
+        // the claim settles once as Cancelled, its answer, dissent and intents are discarded, and it is never run again.
+        else if (state.OpenClaimInterrupted || hostStopped)
+        {
+            events.Add(Settled(TurnStatus.Cancelled, PeerReasons.InterruptedLate));
+            DropIntents(PeerReasons.InterruptedLate);
+        }
+        else
+        {
+            events.Add(Settled(outcome.Status, outcome.Diagnostic) with {
+                Answer = outcome.Status == TurnStatus.Success ? outcome.Answer : null,
+                Disagreements = outcome.Status == TurnStatus.Success ? outcome.Disagreements : [] });
+            if (outcome.Status == TurnStatus.Success) Plan(state, item, outcome.Intents, events);
+        }
+        await log.AppendAsync(roomId, state.Version, events.ToImmutable(), CancellationToken.None);
+    }
+
+    // Turn verified intents into queued work, or record exactly why each was refused. Deterministic: the same settlement
+    // always produces the same item IDs in the same order, so a retried append cannot duplicate work.
+    void Plan(PeerState state, WorkItem parent, ImmutableArray<PeerIntent> intents, ImmutableArray<PeerEvent>.Builder events)
+    {
+        var room = state.Room;
+        var actor = parent.To;   // The sender is the claimed agent, never a field the agent supplied.
+        var budget = room.Budget;
+        int queued = state.Enqueued, delegations = state.Delegations, children = 0, ordinal = 0;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        void Refuse(string reason, WorkItem? would = null) =>
+            events.Add(New(PeerEventKind.Suppressed) with { ItemId = parent.ItemId, Item = would, Reason = reason });
+
+        foreach (var intent in intents)
+        {
+            // Every recipient must be a distinct seat other than the actor. One bad recipient refuses the whole intent, so
+            // a private message is never widened or partly delivered.
+            if (intent.To.Any(r => r == actor || !room.Seats.Contains(r)) || intent.To.Distinct().Count() != intent.To.Length)
+            { Refuse(PeerReasons.RecipientInvalid); ordinal += intent.To.Length; continue; }
+            if (Sensitive(intent.Content)) { Refuse(PeerReasons.ContentSensitive); ordinal += intent.To.Length; continue; }
+            var kind = intent.Kind switch { IntentKind.Ask => PeerWorkKind.Question, IntentKind.RequestReview => PeerWorkKind.ReviewRequest, _ => PeerWorkKind.Delegation };
+            bool isPrivate = intent.Private || kind == PeerWorkKind.Delegation;
+            var capabilities = intent.Capabilities.IsDefault ? ImmutableArray<string>.Empty
+                : [.. intent.Capabilities.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+            foreach (var recipient in intent.To)
+            {
+                // Every child, of any kind, carries the causal chain and the inherited ceiling; a delegation narrows it further.
+                var chain = parent.Chain.Add(actor);
+                ImmutableArray<string>? ceiling = kind == PeerWorkKind.Delegation ? Within(capabilities, parent.Ceiling) : parent.Ceiling;
+                var would = new WorkItem(Derive(parent.ItemId, "child", ordinal++), kind, actor, recipient, parent.ItemId, parent.Depth + 1,
+                    isPrivate ? PeerVisibility.Recipients : PeerVisibility.Room, isPrivate ? [actor, recipient] : [], intent.Content, capabilities, chain, ceiling);
+                string key = PeerState.Key(would);
+                string? reason =
+                    would.Depth > budget.MaxDepth ? PeerReasons.Depth :
+                    state.HasKey(key) || !seen.Add(key) ? PeerReasons.Duplicate :
+                    ++children > budget.MaxFanOut ? PeerReasons.FanOut :
+                    queued >= budget.MaxWorkItems ? PeerReasons.BudgetExhausted : null;
+                if (reason is null && kind == PeerWorkKind.Delegation)
+                    reason = delegations >= budget.MaxDelegations ? PeerReasons.DelegationLimit :
+                        parent.Chain.Contains(recipient) || recipient == actor ? PeerReasons.DelegationCycle :
+                        !capabilities.All(Within(policy.Effective(room.RoomId, actor), parent.Ceiling).Contains) ? PeerReasons.DelegationEscalation :
+                        !policy.AuthorizeDelegation(room.RoomId, actor, recipient, capabilities) ? PeerReasons.DelegationDenied : null;
+                if (reason is not null) { Refuse(reason, would); continue; }
+                events.Add(New(PeerEventKind.Enqueued) with { Item = would });
+                queued++;
+                if (kind == PeerWorkKind.Delegation) delegations++;
+            }
+        }
+    }
+}
