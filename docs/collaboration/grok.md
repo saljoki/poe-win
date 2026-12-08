@@ -8,11 +8,13 @@ This package makes xAI's Grok Build CLI a Rooms participant through its Agent Cl
 
 | Item | State |
 | --- | --- |
-| ACP client for one turn (`GrokAcp`) | Done offline; 33 checks |
-| Rooms adapter (`GrokAdapter`) | Done; public route is fixture-only, native seat via `ForWindowsSeat` behind `GrokEnrollment` |
-| Owner permission for Rooms use of Grok Build under the subscription | **Not established.** Blocker: no owner decision yet |
+| ACP client for one turn (`GrokAcp`) | Done offline |
+| Rooms adapter (`GrokAdapter`) | Done; public route is fixture-only; native seats via `ForWindowsSeat` (routine) and `ForPilotSeat` (one pilot room) |
+| Owner permission for Rooms use of Grok Build under the subscription | **Decided:** permitted ([#114 comment](https://github.com/saljoki/poe-win/issues/114#issuecomment-7508029456), 2026-12-08T06:17:32Z), bound in `GrokApprovals.Current` |
+| Enrollment evidence (`GrokEnrollmentRecord`) | Done offline; strict 4 KiB operator record, evaluated against host-owned references |
 | Plan, sign-in and billing settings | Not verified; needs the operator at enrollment |
-| Client version | **None verified.** The fixtures follow the published protocol, not a recorded install |
+| Client version | **None verified.** `GrokClientPin.Pinned` is null; the fixtures follow the published protocol, not a recorded install |
+| Containment (C28 policy, C27 runtime) | C28 approval bound; **no C27 Grok seat review yet**, so `GrokApprovals.Current.RuntimeReview` is null and containment stays off |
 | xAI API route | Not implemented. A separate route needing owner approval, an API key in protected custody and a budget |
 
 ## First-party evidence (checked 2026-12-07)
@@ -22,9 +24,21 @@ This package makes xAI's Grok Build CLI a Rooms participant through its Agent Cl
 - **Plans and usage.** Grok Build is offered to SuperGrok and X Premium+ subscribers. Paid usage is one shared weekly pool across Grok products; when it runs out, paid features pause until the reset unless the account buys Extra Usage Credits or enables Auto Top Up. [Usage limits](https://docs.x.ai/x-subscription/usage-limits) · [Consumer terms](https://x.ai/legal/terms-of-service)
 - **Permissions persist.** Answering a permission prompt with "allow always" lets later sessions in the same folder use that tool without asking, so a client must never choose it. [Permissions and safety](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/22-permissions-and-safety.md)
 
-## Permission: open
+## Permission: decided by the owner
 
-The launch material describes ACP orchestration, but nothing establishes that unattended Rooms use under the owner's particular consumer agreement is permitted, and the owner has not decided it (unlike Antigravity, #115). Until the owner records a decision, `GrokEnrollment.PermissionEstablished` is false and the native route stays off. There is no bypass: no credential extraction, browser automation or unofficial auth.
+The owner decided on 2026-12-08 ([#114 comment 7508029456](https://github.com/saljoki/poe-win/issues/114#issuecomment-7508029456), created 2026-12-08T06:17:32Z) that Poe may run Grok Build in Rooms through `grok agent stdio` on the owner's own SuperGrok or X Premium+ subscription, with Extra Usage Credits and Auto Top Up off.
+
+Permission is not a flag anyone can set. `GrokEnrollment` has no public constructor; outside this package it comes only from `GrokEnrollmentRecord.EvaluateRoutine`, and `PermissionEstablished` holds only when the operator record repeats the exact decision link in `GrokApprovals.Current` and is dated between the decision and now. Another comment, another repository or a record dated before the decision establishes nothing.
+
+The host-owned references (`GrokApprovals.Current`, changed only by a reviewed commit):
+
+| Role | Reference |
+| --- | --- |
+| Owner decision | `https://github.com/saljoki/poe-win/issues/114#issuecomment-7508029456`, 2026-12-08T06:17:32Z |
+| C28 policy | `https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234` (approved at `c676935`) |
+| C27 seat runtime | none yet |
+
+Each review must match its own role exactly; one review never satisfies both roles. With no C27 review, containment stays off. With no reviewed client pin, `VerifiedClientVersion` stays null. **So the native route stays off** until both exist. The decision still allows no bypass: no credential extraction, browser automation or unofficial auth.
 
 ## The turn (`GrokAcp`)
 
@@ -49,23 +63,49 @@ Launch: `grok --no-auto-update agent stdio`, never `--always-approve`. The envir
 
 ## Adapter (`GrokAdapter`)
 
-No fixed role (the room assigns it per turn); v1 Roundtable turns, text only; each room must be marked non-sensitive and approved for export to this provider; an Unknown from the launcher is kept even if cancellation fired meanwhile. The public constructor is the fixture route only. `ForWindowsSeat` (internal, for C27) is always the native route and requires every `GrokEnrollment` item: permission, a subscription login, no paid route, a verified client version and containment. `VerifiedClientVersion` is null, so configuration alone cannot enable it.
+No fixed role (the room assigns it per turn); v1 Roundtable turns, text only; each room must be marked non-sensitive and approved for export to this provider; an Unknown from the launcher is kept even if cancellation fired meanwhile. The public constructor is the fixture route only. `ForWindowsSeat` (internal, for C27) is always the native route and requires every `GrokEnrollment` item: permission, a subscription login, no paid route, a verified client version and containment. `ForPilotSeat` (internal, for C27) takes `GrokPilotEligibility`, a separate type that `ForWindowsSeat` cannot take, and serves exactly one named pilot room. `VerifiedClientVersion` is `GrokClientPin.Pinned?.Version`, which is null, so configuration alone cannot enable either seat.
+
+## Enrollment record (`GrokEnrollmentRecord`)
+
+A protected operator file, loaded through the overnight adapter's regular-file-only reader (no links). The parse is strict: `schemaVersion` 1, UTC timestamps, at most 4096 bytes, and unknown, duplicate, missing or null members are refused (so a missing billing setting can never default to off). Nothing in it is a credential.
+
+| Member | Accepted |
+| --- | --- |
+| `recordedUtc` | Between the owner's decision and now |
+| `permissionDecision` | Exactly `GrokApprovals.Current.OwnerDecision` |
+| `plan` | `supergrok` or `x-premium-plus` |
+| `loginMethod` | `grok-login` only; an API key or any other method is refused |
+| `extraUsageCredits`, `autoTopUp` | Both `false` |
+| `apiKeyConfigured` | `false` (no `XAI_API_KEY` or key in the CLI settings) |
+| `clientVersion`, `clientSha256` | Equal to the reviewed `GrokClientPin` |
+| `policyReview`, `runtimeReview` | Each equal to its own role's host reference |
+| `pilot` | `null` before the pilot; afterwards `runUtc`, `reportedModel`, `weeklyPoolBefore`, `weeklyPoolAfter` |
+
+Evaluation is split. `EvaluatePilot` returns `GrokPilotEligibility`, which holds only while no pilot evidence exists, so there is one pilot. `EvaluateRoutine` returns the `GrokEnrollment` that `ForWindowsSeat` takes, and needs a clean pilot:
+- it ran between the record and now;
+- it reported the pinned model;
+- the weekly pool (percent remaining) did not rise, which would mean a top-up or reset;
+- the pool did not reach zero, so the pilot stayed inside the included pool.
 
 ## Integration requirements
 
-- **Owner:** decide whether Rooms use of Grok Build under the subscription is permitted.
-- **C27:** a Grok seat family; a dedicated account and profile signed in with `grok login`; the vector and environment above; a fresh empty turn directory; `GrokAcp.RunAsync` on the child's stdin/stdout; process-tree cleanup that returns Unknown when unverified; executable pinning once a version is verified; a feature gate off by default.
+- **Owner:** decided (above).
+- **C27:** load the enrollment record from a protected operator path and evaluate it against `GrokClientPin.Pinned` and `GrokApprovals.Current`; record each pilot grant durably and consume it once; a Grok seat family; a dedicated account and profile signed in with `grok login`; the vector and environment above; a fresh empty turn directory; `GrokAcp.RunAsync` on the child's stdin/stdout; process-tree cleanup that returns Unknown when unverified; executable pinning once a version is verified; a feature gate off by default. Its approved review becomes `GrokApprovals.Current.RuntimeReview` in a reviewed commit.
 - **C28:** the terms/entitlement gate; non-sensitive rooms only; no paid fallback.
 - **C26/C13:** register Grok as its own provider identity, no fixed role.
 
-## Enrollment (operator, only after the owner's decision)
+## Enrollment (operator)
 
-1. Record the owner's decision.
-2. Use a SuperGrok or X Premium+ account in a dedicated profile, signed in with `grok login` (no API key in the environment or settings).
-3. Turn off Extra Usage Credits and Auto Top Up; record the weekly pool state.
-4. Record the installed version and executable hash; confirm the ACP handshake; pin the version in a reviewed change.
-5. Run a disposable non-sensitive room with Claude and Codex as peers; record usage before and after to show nothing beyond the included pool was bought.
+The owner's decision is recorded and bound. The remaining steps, in order:
+
+1. Use a SuperGrok or X Premium+ account in a dedicated profile, signed in with `grok login`. Configure no API key in the environment or settings.
+2. Turn off Extra Usage Credits and Auto Top Up on the account's usage page.
+3. Record the installed version (`grok --version`) and the executable's SHA-256, and confirm the ACP handshake. Pin version, hash and reported model in `GrokClientPin.Pinned` in a reviewed change.
+4. After C27's Grok seat review is approved, bind it as `GrokApprovals.Current.RuntimeReview` in a reviewed change.
+5. Write the enrollment record with `pilot: null`, dated after the decision, and repeat each reference exactly. `EvaluatePilot` must report `Eligible`.
+6. Run one disposable non-sensitive room through `ForPilotSeat`, with Claude and Codex as peers. Note the weekly pool percentage before and after, and the model the client reported.
+7. Add the pilot evidence to the record. `EvaluateRoutine` admits routine use only for a clean pilot. Any other result keeps the route off.
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 33 checks covering the launch vector and environment, the handshake, setup refusals, usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt, cancellation and the adapter gates. No CLI, account, key or network is used.
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 127 checks (126 on Windows, where the symlink check is skipped). They cover the launch vector and environment, the handshake, setup refusals, usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt, cancellation and the adapter gates. They also cover the enrollment record, the host references, pilot versus routine evaluation and the seat factories. No CLI, account, key or network is used.

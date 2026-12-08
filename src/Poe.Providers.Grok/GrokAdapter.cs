@@ -4,19 +4,32 @@ using Poe.Contracts;
 namespace Poe.Providers.Grok;
 
 // What the operator has established for the native Grok Build subscription route. Every item must hold; the first
-// missing one is named and the route stays off. None is established today (docs/collaboration/grok.md).
-public sealed record GrokEnrollment(
-    // The owner's decision that Rooms orchestration of Grok Build under the owner's subscription is permitted.
-    bool PermissionEstablished,
+// missing one is named and the route stays off. There is no public constructor: outside this package an enrollment
+// comes only from GrokEnrollmentRecord.EvaluateRoutine, which binds each item to evidence and to the host-owned
+// references in GrokApprovals and GrokClientPin (docs/collaboration/grok.md).
+public sealed class GrokEnrollment
+{
+    // The operator record repeats the owner's exact decision (GrokApprovals.OwnerDecision) and is dated between it and now.
+    public bool PermissionEstablished { get; }
     // A SuperGrok or X Premium+ account signed in with `grok login` in the dedicated profile; no API key.
-    bool SubscriptionLoginVerified,
+    public bool SubscriptionLoginVerified { get; }
     // Extra Usage Credits and Auto Top Up are off, and no XAI_API_KEY or other paid route is configured: once the weekly
-    // pool is spent, turns stop as UsageLimited instead of buying more usage.
-    bool NoPaidRouteVerified,
-    // The installed client the ACP fixtures were verified against (see GrokAdapter.VerifiedClientVersion).
-    string? VerifiedClientVersion,
-    // C28 policy and the C27 seat runtime's isolation for this provider have passed review.
-    bool ContainmentVerified);
+    // pool is spent, turns stop as UsageLimited instead of buying more usage. Routine use also needs a clean pilot.
+    public bool NoPaidRouteVerified { get; }
+    // The installed client matches the reviewed pin (see GrokAdapter.VerifiedClientVersion).
+    public string? VerifiedClientVersion { get; }
+    // C28 policy and the C27 seat runtime's isolation for this provider have each passed their own approved review.
+    public bool ContainmentVerified { get; }
+
+    internal GrokEnrollment(bool permissionEstablished, bool subscriptionLoginVerified, bool noPaidRouteVerified, string? verifiedClientVersion, bool containmentVerified)
+    {
+        PermissionEstablished = permissionEstablished; SubscriptionLoginVerified = subscriptionLoginVerified;
+        NoPaidRouteVerified = noPaidRouteVerified; VerifiedClientVersion = verifiedClientVersion; ContainmentVerified = containmentVerified;
+    }
+
+    public override string ToString() => $"GrokEnrollment {{ PermissionEstablished = {PermissionEstablished}, SubscriptionLoginVerified = {SubscriptionLoginVerified}, " +
+        $"NoPaidRouteVerified = {NoPaidRouteVerified}, VerifiedClientVersion = {VerifiedClientVersion}, ContainmentVerified = {ContainmentVerified} }}";
+}
 
 public sealed record GrokRoomPolicy(Guid RoomId, bool NonSensitive, bool ExportApproved);
 
@@ -24,8 +37,9 @@ public sealed record GrokRoomPolicy(Guid RoomId, bool NonSensitive, bool ExportA
 public sealed class GrokAdapter : IProviderAdapter
 {
     public const string FixtureProfile = "fixture.grok", NativeProfile = "native.grok";
-    // No client is verified: the ACP fixtures are built from the published protocol, not a recorded install.
-    public static readonly string? VerifiedClientVersion = null;
+    // The reviewed pin's version (GrokClientPin). None yet: the ACP fixtures are built from the published protocol, not a
+    // recorded install, so the native route stays off until an operator verifies an install and the pin is reviewed.
+    public static string? VerifiedClientVersion => GrokClientPin.Pinned?.Version;
 
     readonly bool native;
     readonly AgentRegistration registration;
@@ -41,6 +55,17 @@ public sealed class GrokAdapter : IProviderAdapter
     // For the Windows composition root (C27) only: always the native route, gated on every enrollment item.
     internal static GrokAdapter ForWindowsSeat(AgentRegistration registration, GrokEnrollment enrollment, Func<Guid, GrokRoomPolicy?> roomPolicy,
         ITurnLauncher launcher, TimeProvider? clock) => new(true, registration, enrollment, roomPolicy, launcher, clock);
+
+    // For C27 only: the one-time operator pilot. Takes pilot eligibility (never a routine enrollment) and serves exactly
+    // the one approved pilot room; every other room is refused. C27 records the grant durably and consumes it once.
+    internal static GrokAdapter ForPilotSeat(AgentRegistration registration, GrokPilotEligibility eligibility, Guid pilotRoom,
+        Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock)
+    {
+        ArgumentNullException.ThrowIfNull(eligibility);
+        ArgumentNullException.ThrowIfNull(roomPolicy);
+        if (pilotRoom == Guid.Empty) throw new ContractException(ErrorCode.InvalidInput);
+        return new(true, registration, eligibility.Items, room => room == pilotRoom ? roomPolicy(room) : null, launcher, clock);
+    }
 
     GrokAdapter(bool native, AgentRegistration registration, GrokEnrollment enrollment, Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock)
     {

@@ -178,6 +178,9 @@ foreach (var (e, code) in new (GrokEnrollment, string)[] {
 }
 Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no client is verified, so no native turn can reach a launcher");
 
+// ---- Enrollment evidence (Enrollment.cs) ----
+await Enrollment.Run(Check);
+
 Console.WriteLine($"{passes} Grok checks passed");
 
 // An in-memory one-way byte pipe.
