@@ -18,8 +18,15 @@ internal static class EnrolledOllamaGuards
 
     static async Task Transport(Action<bool,string> check)
     {
-        var largeHeader = new string('a', 17 * 1024);
-        using var wire = new LocalHttpStream(_ => $"HTTP/1.1 200 OK\r\nX-Fixture: {largeHeader}\r\nContent-Length: 0\r\n\r\n");
+        const int limit = 16 * 1024;
+        static string Response(int bytes)
+        {
+            const string prefix = "HTTP/1.1 200 OK\r\nX-Fixture: ";
+            const string suffix = "\r\nContent-Length: 0\r\n\r\n";
+            return prefix + new string('a', bytes - prefix.Length - suffix.Length) + suffix;
+        }
+
+        using var wire = new LocalHttpStream(_ => Response(limit + 1));
         using var handler = EnrolledOllamaProvider.SingleConnection(wire);
         check(!handler.UseCookies && !handler.UseProxy && handler.ActivityHeadersPropagator == null &&
             handler.Credentials == null && !handler.AllowAutoRedirect, "default private handler has no cookies, proxy, credentials, trace or redirects");
@@ -37,7 +44,13 @@ internal static class EnrolledOllamaGuards
         try { using var response = await client.GetAsync("http://127.0.0.1:11434/api/tags"); }
         catch (HttpRequestException e) when (e.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded)
         { headerLimitReached = true; }
-        check(headerLimitReached && wire.Requests.Count == 1, "private handler refuses a 17 KiB response header");
+        check(headerLimitReached && wire.Requests.Count == 1, "private handler refuses a response header block one byte above 16 KiB");
+
+        using var allowedWire = new LocalHttpStream(_ => Response(limit));
+        using var allowedClient = new HttpClient(EnrolledOllamaProvider.SingleConnection(allowedWire));
+        using var allowed = await allowedClient.GetAsync("http://127.0.0.1:11434/api/tags");
+        check(allowed.IsSuccessStatusCode && allowedWire.Requests.Count == 1,
+            "private handler accepts a 16 KiB response header block");
     }
 
     static async Task Enrollment(AgentRegistration agent, TurnRequest turn, FixtureClock clock, Action<bool,string> check)
@@ -160,6 +173,20 @@ internal static class EnrolledOllamaGuards
                     : result.Status==TurnStatus.Unknown && h.Wire!.Requests.Count==2),
                     "same-revision license change " + (before?"during open withholds inventory":"after POST marks delivery uncertain"));
             }
+            var screenFault = new Host(agent, turn);
+            bool threwOnAnswer = false;
+            var faultingAdapter = screenFault.Adapter(clock, text =>
+            {
+                if (text != "synthetic answer") return false;
+                threwOnAnswer = true;
+                throw new ArgumentException("Fixture answer screen unavailable");
+            });
+            var withheld = await faultingAdapter.InvokeAsync(turn, default);
+            check(threwOnAnswer && withheld is { Status: TurnStatus.Unknown, DiagnosticCode: "turn.unknown-no-retry", Answer: null } &&
+                screenFault.Wire?.Requests is [var inventory, var chat] &&
+                inventory.StartsWith("GET /api/tags ", StringComparison.Ordinal) && chat.StartsWith("POST /api/chat ", StringComparison.Ordinal) &&
+                screenFault.Releases == 1, "answer-screen fault after the POST withholds the answer without retry and releases the lease once");
+
             foreach (var source in new[]{"caller","lease","deadline"})
             {
                 using var caller=new CancellationTokenSource();

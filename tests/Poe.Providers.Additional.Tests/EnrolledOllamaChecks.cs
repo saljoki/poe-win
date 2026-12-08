@@ -42,11 +42,11 @@ internal static class EnrolledOllamaChecks
             Spent = true;
             return new Lease(this);
         }
-        public EnrolledOllamaProvider Adapter(TimeProvider clock)
+        public EnrolledOllamaProvider Adapter(TimeProvider clock, Func<string,bool>? screen = null)
         {
             Grant = new(Pin!.EnrollmentId,Pin.Revision,turn.RoomId,turn.TurnId,turn.AgentId,agent.ProviderId,
                 OllamaPermit.Digest(turn),Classification.NonSensitive,41,turn.DeadlineUtc);
-            return new(agent,this,_ => { OnRender?.Invoke(); Renders++; return RenderedPrompt; },s => s.Contains("PRIVATE-KEY"),clock);
+            return new(agent,this,_ => { OnRender?.Invoke(); Renders++; return RenderedPrompt; },screen ?? (s => s.Contains("PRIVATE-KEY")),clock);
         }
         public OllamaConnection Connected()
         {
