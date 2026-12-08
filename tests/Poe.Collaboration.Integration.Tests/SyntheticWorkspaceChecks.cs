@@ -31,7 +31,7 @@ internal static class SyntheticWorkspaceChecks
             }
             var config = new RoomsPilot.Options(true, port, server.GetCertHashString(HashAlgorithmName.SHA256),
                 peer.GetCertHashString(HashAlgorithmName.SHA256), ConfigVersion: 2, Features: new(SyntheticRoom: true));
-            await CheckReport(config, server);
+            await CheckReport(config, server, peer, loopback);
             await using var host = await RoomsPilot.BuildAsync(config, server, path);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
             var actor = host.Services.GetRequiredService<Caller>();
@@ -87,7 +87,7 @@ internal static class SyntheticWorkspaceChecks
         finally { Directory.Delete(path, true); }
     }
 
-    static async Task CheckReport(RoomsPilot.Options config, X509Certificate2 server)
+    static async Task CheckReport(RoomsPilot.Options config, X509Certificate2 server, X509Certificate2 peer, bool loopback)
     {
         var path = Integration.PrivateDirectory();
         try
@@ -96,7 +96,23 @@ internal static class SyntheticWorkspaceChecks
             await using var host = await RoomsPilot.BuildAsync(config with { Features = new(SyntheticRoom: true, Artifacts: true) }, server, path);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
             var actor = host.Services.GetRequiredService<Caller>();
-            var snapshot = await workspace.GetOverviewAsync(actor, default);
+            using var client = loopback ? Integration.Client(new Uri($"https://127.0.0.1:{config.Port}/"), server, peer) : null;
+            if (loopback) await host.StartAsync();
+            async Task<WorkspaceOverview> Read()
+            {
+                if (client == null) return await workspace.GetOverviewAsync(actor, default);
+                var bytes = await client.GetByteArrayAsync(WorkspaceEndpoints.WorkspacePath);
+                return JsonSerializer.Deserialize<WorkspaceEnvelope<WorkspaceOverview>>(bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web))!.Data;
+            }
+            async Task Withheld(string description)
+            {
+                var next = await Read();
+                if (next.Engineering.Enabled || !next.Engineering.Artifacts.IsEmpty || next.Rooms.Single().ArtifactCount != 0 ||
+                    !next.Engineering.DisabledReason.Contains("could not be verified", StringComparison.Ordinal))
+                    throw new InvalidOperationException("The workspace retained unverified report data.");
+                Console.WriteLine("PASS " + description);
+            }
+            var snapshot = await Read();
             var room = snapshot.Rooms.Single();
             var report = snapshot.Engineering.Artifacts.Single();
             if (report.Title != ((PoeWin.SyntheticWorkspace)workspace).ReadSynthesis(actor) || report.ExportApproved || room.ArtifactCount != 1 ||
@@ -116,41 +132,23 @@ internal static class SyntheticWorkspaceChecks
             using var change = db.CreateCommand();
             change.CommandText = "UPDATE artifacts SET content=X'41'";
             if (change.ExecuteNonQuery() != 1) throw new InvalidOperationException("Missing persisted report.");
-            try
-            {
-                await workspace.GetOverviewAsync(actor, default);
-                throw new InvalidOperationException("A stale artifact summary survived corrupt content.");
-            }
-            catch (InvalidDataException e) when (e.Message.Contains("SHA-256", StringComparison.Ordinal))
-            { Console.WriteLine("PASS overview re-hashes persisted bytes after a successful first read"); }
+            await Withheld("the next successful overview clears a report with corrupt bytes");
             change.CommandText = "UPDATE artifacts SET content=NULL";
             change.ExecuteNonQuery();
-            var retired = await workspace.GetOverviewAsync(actor, default);
-            if (!retired.Engineering.Artifacts.IsEmpty || retired.Rooms.Single().ArtifactCount != 0)
-                throw new InvalidOperationException("A retired report remained visible.");
-            Console.WriteLine("PASS retirement withholds previously visible report bytes and counts");
+            await Withheld("retirement clears previously visible report bytes and counts");
             db.Close();
             File.Delete(dbPath);
-            try
-            {
-                await workspace.GetOverviewAsync(actor, default);
-                throw new InvalidOperationException("Missing report database silently became readable.");
-            }
-            catch (SqliteException) when (!File.Exists(dbPath))
-            { Console.WriteLine("PASS reads never recreate a missing report database"); }
+            await Withheld("a missing report database produces a withheld overview");
+            if (File.Exists(dbPath)) throw new InvalidOperationException("Reading a missing report created an empty database.");
             if (!OperatingSystem.IsWindows())
             {
                 var outside = Path.Combine(path, "foreign-report");
                 File.WriteAllText(outside, "sentinel");
                 File.CreateSymbolicLink(dbPath, outside);
-                try
-                {
-                    await workspace.GetOverviewAsync(actor, default);
-                    throw new InvalidOperationException("Linked report database was followed.");
-                }
-                catch (UnauthorizedAccessException) when (File.ReadAllText(outside) == "sentinel")
-                { Console.WriteLine("PASS a linked report database is refused before SQLite opens it"); }
+                await Withheld("a linked report database produces a withheld overview");
+                if (File.ReadAllText(outside) != "sentinel") throw new InvalidOperationException("Linked report target changed.");
             }
+            if (loopback) await host.StopAsync();
         }
         finally { Directory.Delete(path, true); }
     }
