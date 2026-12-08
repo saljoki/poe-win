@@ -61,6 +61,15 @@ internal static class ControlGuardChecks
         check(committed.CanAdvanceTo(pending) && pending.CanAdvanceTo(pending.Committed()) && pending.CanAdvanceTo(pending.Abandoned()) &&
             !pending.CanAdvanceTo(committed) && !pending.Abandoned().CanAdvanceTo(pending.Committed()),
             "both allowed terminal checkpoints advance the generation and fence the losing outcome");
+        foreach (var terminal in new[] { pending.Committed(), pending.Abandoned() })
+        {
+            check(!pending.CanAdvanceTo(terminal with { Generation = terminal.Generation + 1 }),
+                "a correct terminal receipt cannot publish a different generation");
+            check(!pending.CanAdvanceTo(terminal with { Lineage = Guid.NewGuid() }),
+                "a correct terminal receipt cannot publish in another lineage");
+            check(!pending.CanAdvanceTo(terminal with { Phase = MemoryCheckpointPhase.Pending }),
+                "a terminal transition cannot publish another pending phase with the same receipt");
+        }
         check(!pending.CanAdvanceTo(pending) && !pending.CanAdvanceTo(pending with { Generation = 4, ReservationId = Guid.NewGuid() }),
             "pending cannot advance to another pending checkpoint");
         check(!committed.CanAdvanceTo(null) && !(committed with { Lineage = Guid.Empty }).CanAdvanceTo(pending with { Lineage = Guid.Empty }),
