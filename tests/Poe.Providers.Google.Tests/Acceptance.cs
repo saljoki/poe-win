@@ -130,11 +130,24 @@ internal static class Acceptance
                 "signature: outside Windows nothing is claimed, so no candidate is ready for review");
             return;
         }
-        // The runtime's own CoreLib carries Microsoft's embedded Authenticode signature.
-        string signedPath = typeof(object).Assembly.Location;
-        var signed = Verify(signedPath);
-        check(signed.Status == "valid" && signed.Publisher is { } publisher && publisher.Contains("Microsoft", StringComparison.Ordinal) && signed.Thumbprint is { Length: 40 },
-            "signature: a Microsoft-signed runtime file verifies offline on Windows, with its signer");
+        // Microsoft-signed files with embedded Authenticode on the runner: the runtime's CoreLib, the dotnet host and PowerShell 7.
+        // At least one must verify offline as valid with its signer; each one's raw result is printed for diagnosis.
+        string runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        var candidates = new[] { typeof(object).Assembly.Location, Path.GetFullPath(Path.Combine(runtime, "..", "..", "..", "dotnet.exe")),
+            Path.Combine(Environment.GetEnvironmentVariable("ProgramFiles") ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe") }.Where(File.Exists).ToArray();
+        string? signedPath = null;
+        AuthenticodeResult? signed = null;
+        foreach (string path in candidates)
+        {
+            int raw;
+            using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) raw = Authenticode.WinVerify(held, path);
+            var result = Verify(path);
+            Console.WriteLine($"NOTE signature probe {Path.GetFileName(path)}: WinVerifyTrust 0x{raw:X8}, {result.Status}, {result.Publisher}");
+            if (signedPath is null && result.Status == "valid") { signedPath = path; signed = result; }
+        }
+        check(signed is { Status: "valid" } && signed.Publisher is { } publisher && publisher.Contains("Microsoft", StringComparison.Ordinal) && signed.Thumbprint is { Length: 40 },
+            "signature: a Microsoft-signed file on the runner verifies offline on Windows, with its signer");
+        signedPath ??= candidates[0];
         check(Verify(unsigned).Status == "unsigned", "signature: an unsigned file is reported unsigned");
         string tampered = Path.Combine(dir, "tampered.dll");
         byte[] bytes = File.ReadAllBytes(signedPath);
@@ -237,6 +250,7 @@ internal static class Acceptance
             "attestation: a record that differs from the reviewed one by any byte is not reviewed");
         check(!(record with { CreditOverages = "always" }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
               !(record with { UseG1Credits = true }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
+              !(record with { Plan = "google-ai-ultra" }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
               !(record with { Pilot = new(now.AddHours(-1), AntigravityInvocation.Model, 5, 5) }).EvaluateRoutine(Pin, bound, now).Permitted &&
               (record with { }).EvaluatePilot(Pin, bound, now).Eligible,
             "attestation: a reviewed record changed in code after parsing is no longer the reviewed attestation; an unchanged copy still is");

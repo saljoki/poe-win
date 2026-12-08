@@ -52,7 +52,8 @@ internal static class Authenticode
     [DllImport("wintrust.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref TrustData data);
 
-    static int WinVerify(FileStream held, string path)
+    // The raw WinVerifyTrust result, for diagnostics in the offline checks.
+    internal static int WinVerify(FileStream held, string path)
     {
         IntPtr pathText = Marshal.StringToCoTaskMemUni(path), fileInfo = IntPtr.Zero;
         bool added = false;
