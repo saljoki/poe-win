@@ -45,6 +45,20 @@ internal sealed class FakeHttp : HttpMessageHandler
         return response;
     }
 
+    // A streamed body with no Content-Length, so only the reader's own cap can stop it.
+    internal static HttpResponseMessage Streamed(int status, string body)
+    {
+        var response = new HttpResponseMessage((HttpStatusCode)status) { Content = new StreamContent(new Unseekable(Encoding.UTF8.GetBytes(body))) };
+        response.Content.Headers.ContentLength = null;
+        return response;
+    }
+
+    sealed class Unseekable(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+    }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         string body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);

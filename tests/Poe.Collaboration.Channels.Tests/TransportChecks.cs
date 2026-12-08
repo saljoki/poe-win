@@ -252,8 +252,9 @@ internal static class TransportChecks
             await t.ReceiveAsync(default);
             check(t.Offset == 117, lane + ": asking for the next batch confirms the previous one");
             http.On("getUpdates", 200, Tg.Ok(tg.Update(117, Creator, "/room select work", type: "supergroup", chat: Creator),
-                tg.Update(118, Creator, "/room select work", type: "channel", chat: Creator)));
-            check((await t.ReceiveAsync(default)).Count == 0, lane + ": a non-private chat is refused even when its ID equals the creator's");
+                tg.Update(118, Creator, "/room select work", type: "channel", chat: Creator),
+                tg.Update(119, Creator, "/room select work", extra: ",\"link_preview_options\":{\"url\":\"" + new string('u', RoomsTransport.MaxEventBytes) + "\"}")));
+            check((await t.ReceiveAsync(default)).Count == 0, lane + ": a non-private chat, or an update over 32 KiB, is refused even when its ID equals the creator's");
             http.On("getUpdates", 200, Tg.Ok());
             await t.ReceiveAsync(default);
             foreach (var (reply, fault, title) in new (Func<CancellationToken, Task<HttpResponseMessage>>, TransportFault, string)[] {
@@ -267,6 +268,7 @@ internal static class TransportChecks
                          (_ => Task.FromResult(FakeHttp.Response(200, "{\"ok\":true,\"result\":[{\"message\":{}}]}")), TransportFault.Malformed, "an update without an ID"),
                          (_ => Task.FromResult(FakeHttp.Response(200, "{\"ok\":true,\"result\":[" + new string(' ', TelegramRoomsTransport.MaxPollBytes) + "]}")), TransportFault.Oversized, "a response over 1 MiB"),
                          (_ => Task.FromResult(FakeHttp.Response(200, Tg.Ok(), r => r.Content!.Headers.ContentLength = TelegramRoomsTransport.MaxPollBytes + 1)), TransportFault.Oversized, "a declared length over 1 MiB"),
+                         (_ => Task.FromResult(FakeHttp.Streamed(200, "{\"ok\":true,\"result\":[" + new string(' ', TelegramRoomsTransport.MaxPollBytes) + "]}")), TransportFault.Oversized, "a streamed response over 1 MiB without a length"),
                          (_ => Task.FromResult(FakeHttp.Response(200, Tg.Ok(), r => r.Content!.Headers.ContentEncoding.Add("gzip"))), TransportFault.Malformed, "a compressed response"),
                          (_ => Task.FromResult(FakeHttp.Response(302, "", r => r.Headers.Location = new Uri("https://elsewhere.invalid/"))), TransportFault.Refused, "a redirect"),
                          (_ => Task.FromResult(FakeHttp.Response(500, Tg.Error(500))), TransportFault.ProviderUnavailable, "a 500"),
@@ -371,6 +373,12 @@ internal static class TransportChecks
             for (int i = 0; i < 25; i++) if (await Fault(() => t.SendAsync("123456789", "n" + i, default)) is null) accepted++;
             check(accepted < 25 && accepted <= TelegramRoomsTransport.SendsPerMinute && http.Count("sendMessage") == accepted, lane + ": the local send budget is enforced without requests");
             clock.Now += 61;
+            http.Clear();
+            for (int i = 0; i < 30; i++) http.On("getUpdates", 200, Tg.Ok());
+            int polled = 0;
+            for (int i = 0; i < 25; i++) if (await Fault(() => t.ReceiveAsync(default)) is null) polled++;
+            check(polled == TelegramRoomsTransport.PollsPerMinute && http.Count("getUpdates") == polled, lane + ": the local poll budget is enforced without requests");
+            clock.Now += 61;
             using (var cancelled = new CancellationTokenSource())
             {
                 cancelled.Cancel();
@@ -393,7 +401,7 @@ internal static class TransportChecks
                 lane + ": deleting the credential revokes polling and sending at once");
             t.Dispose();
             check(await Fault(() => t.ReceiveAsync(default)) == TransportFault.Closed, lane + ": a disposed transport fails closed");
-            using (var reopened = Open()) check(reopened.Offset == 119, lane + ": a restart resumes from the committed position");
+            using (var reopened = Open()) check(reopened.Offset == 120, lane + ": a restart resumes from the committed position");
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -468,6 +476,7 @@ internal static class TransportChecks
                 wa.Message("agent:" + Agent, "/room select work", "wamid.A11"),
                 wa.Message("user:" + WaCreator, new string('x', RoomsTransport.MaxText + 1), "wamid.A12"),
                 wa.Message("user:" + WaCreator + "0", "/room select work", "wamid.A13"),
+                wa.Message("user:" + WaCreator, "/room select work", "wamid.A16", extra: ",\"pad\":\"" + new string('p', RoomsTransport.MaxEventBytes) + "\""),
                 "{\"from\":\"user:" + WaCreator + "\",\"id\":\"wamid.A14\",\"timestamp\":\"" + clock.Now + "\",\"type\":\"reaction\",\"reaction\":{\"message_id\":\"wamid.A1\",\"emoji\":\"x\"}}",
                 "{\"from\":\"user:" + WaCreator + "\",\"id\":\"wamid.A15\",\"timestamp\":\"1.5e9\",\"type\":\"text\",\"text\":{\"body\":\"/room status\"}}"));
             var batch = await t.ReceiveAsync(default);
@@ -475,7 +484,7 @@ internal static class TransportChecks
             var parsed = JsonNode.Parse(batch[0].Bytes.Span)!.AsObject();
             check(parsed["from"]!.GetValue<string>() == WaCreator && parsed["id"]!.GetValue<string>() == "wamid.A1" && parsed.Count == 5 &&
                   parsed["text"]!["body"]!.GetValue<string>() == "/room select work", lane + ": the event is rebuilt from verified fields in the bridge's shape");
-            check(t.Health.Foreign == 4 && t.Health.Skipped == 10, lane + ": foreign senders and ineligible messages are counted, not delivered");
+            check(t.Health.Foreign == 4 && t.Health.Skipped == 11, lane + ": foreign senders and ineligible messages are counted, not delivered");
             check(t.Offset is null, lane + ": next_offset is not committed while the worker holds the batch");
             http.On("updates", 204, "");
             await t.ReceiveAsync(default);
@@ -505,6 +514,8 @@ internal static class TransportChecks
             check(await Fault(() => t.ReceiveAsync(default)) == TransportFault.Timeout && t.Offset == 20, lane + ": a hung poll times out");
             http.On("updates", 200, new string(' ', WhatsAppRoomsTransport.MaxPollBytes + 1));
             check(await Fault(() => t.ReceiveAsync(default)) == TransportFault.Oversized, lane + ": a response over 1 MiB is refused");
+            http.On("updates", _ => Task.FromResult(FakeHttp.Streamed(200, Wa.Ok(25, Agent) + new string(' ', WhatsAppRoomsTransport.MaxPollBytes))));
+            check(await Fault(() => t.ReceiveAsync(default)) == TransportFault.Oversized, lane + ": a streamed response over 1 MiB without a length is refused");
             http.On("updates", 409, Wa.Error(1752041));
             check(await Fault(() => t.ReceiveAsync(default)) == TransportFault.PollConflict, lane + ": 409 is a poll conflict with the chat lane or a second worker");
             clock.Now += 61;
