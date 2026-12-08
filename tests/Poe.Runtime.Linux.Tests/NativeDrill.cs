@@ -7,13 +7,15 @@ using static Checks;
 
 internal static class NativeDrill
 {
-    sealed record Observed(int Pid, ulong Started, string State);
+    internal sealed record Observed(int Pid, ulong Started, string State);
     const string State = "/var/lib/poe-rooms-linux-drill";
     static string Group(Guid nonce) => Sandbox.Cgroup(nonce);
     static string Boot => File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim();
 
     internal static async Task<int> Run(string[] args)
     {
+        // The host side of the launcher drill runs as poe-rooms, which cannot see the drill's private state.
+        if (args is ["--host-client", var mode] && OperatingSystem.IsLinux()) return await HeldTurn.HostClient(mode);
         if (args is not (["--native"] or ["--diagnose-unit"] or ["--before-reboot"] or ["--after-reboot"] or
             ["--provision-host"] or ["--host-first-boot"] or ["--host-second-boot"]) || !OperatingSystem.IsLinux() ||
             !Sandbox.Supported() || !File.Exists(State + "/disposable-only")) return 2;
@@ -104,7 +106,7 @@ internal static class NativeDrill
             .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[1];
     }
 
-    static string Command(int pid)
+    internal static string Command(int pid)
     {
         try { return File.ReadAllText("/proc/" + pid + "/cmdline"); }
         catch (IOException) { return ""; }
@@ -116,7 +118,7 @@ internal static class NativeDrill
         return (ulong.Parse(fields[19], System.Globalization.CultureInfo.InvariantCulture), fields[0]);
     }
 
-    static Observed? ReadProcess(int pid)
+    internal static Observed? ReadProcess(int pid)
     {
         try
         {
@@ -126,13 +128,28 @@ internal static class NativeDrill
         catch (IOException) when (!Directory.Exists($"/proc/{pid}")) { return null; }
     }
 
+    // Every live process of a turn cgroup, with its kernel start time for identity.
+    internal static Observed[] Members(Guid nonce) =>
+        File.ReadAllLines(Path.Combine(Group(nonce), "cgroup.procs")).Select(int.Parse).Select(ReadProcess).OfType<Observed>()
+            .Where(p => InGroup(p.Pid, nonce)).ToArray();
+
+    internal static int Uid(int pid)
+    {
+        try
+        {
+            return int.Parse(File.ReadLines("/proc/" + pid + "/status").Single(s => s.StartsWith("Uid:", StringComparison.Ordinal))
+                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[1], System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch (IOException) { return -1; }
+    }
+
     static bool InGroup(int pid, Guid nonce)
     {
         try { return File.ReadLines($"/proc/{pid}/cgroup").Contains("0::/system.slice/" + Path.GetFileName(Group(nonce))); }
         catch (IOException) when (!Directory.Exists($"/proc/{pid}")) { return false; }
     }
 
-    static async Task WaitGone(Guid nonce, Observed[] members)
+    internal static async Task WaitGone(Guid nonce, Observed[] members)
     {
         var timer = Stopwatch.StartNew();
         while (true)
