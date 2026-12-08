@@ -186,7 +186,15 @@ public sealed class PeerCoordinator
         {
             if (!agents.TryGetValue(item.To, out var agent) || !policy.AuthorizeDispatch(work.RoomId, item.To, item, work.EffectiveCapabilities))
                 return (Stopped(TurnStatus.Denied, PeerReasons.PolicyDenied), false);
-            var outcome = await agent.RunAsync(work, linked.Token);
+            PeerOutcome? outcome;
+            try { outcome = await agent.RunAsync(work, linked.Token); }
+            // Once the agent has been invoked, anything it throws other than the coordinator's own confirmed stop has an
+            // unknown effect: a ContractException from its own validation (for example a seat refusing a malformed
+            // Unknown), a crash, or a cancellation no stop of ours caused. It settles once as Unknown / provider.diagnostic
+            // (Amendment 3, §10 point 1), so the claim closes and a running room pauses; it is never rethrown with the claim
+            // left open. The exception's type and message are evidence nobody screened, so only the fixed code is kept.
+            catch (Exception e) when (e is not OutOfMemoryException && !(e is OperationCanceledException && linked.IsCancellationRequested))
+            { return (Stopped(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic), false); }
             if (outcome is null) return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false);
             // Unknown stays Unknown whatever else the agent reported (Amendment 3, §10 point 1). Its diagnostic survives,
             // screened, only when the envelope passes the same rule as every other outcome: an Unknown carrying an answer,
@@ -206,6 +214,9 @@ public sealed class PeerCoordinator
             return stop.IsCancellationRequested || host.IsCancellationRequested
                 ? (Stopped(TurnStatus.Cancelled, null), true) : (Stopped(TurnStatus.TimedOut, null), false);
         }
+        // What remains is the coordinator's own work before or after the agent ran: the dispatch policy and the credential
+        // screen. A ContractException there (an unavailable screen) is the coordinator's fault, not the agent's, and is
+        // rethrown; the claim it leaves is recovered as Unknown on the next step. Any other policy fault fails the turn.
         catch (ContractException) { throw; }
         catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.ProviderFailure), false); }
         finally { await disarm.CancelAsync(); await armed; }

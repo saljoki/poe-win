@@ -66,12 +66,18 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
 - **Unknown.**
   - An adapter's Unknown is kept as Unknown, carries no answer, dissent or intents, and pauses a running room. Its screened diagnostic is kept only when the envelope passes the same validation rule as every other outcome: an Unknown that also carried an answer, dissent or intents, or whose dissent or intent array is uninitialised rather than empty, is recorded as `provider.diagnostic` (Amendment 3, §10 point 1).
   - It is never rewritten by a cancel or pause that arrived first, and never redispatched.
+- **Agent faults.** The `IPeerAgent` contract: once `RunAsync` has been called, any exception other than the coordinator's own confirmed stop has an unknown effect.
+  - This covers a `ContractException` from the agent's own validation (for example a seat whose v1 `Validate()` refuses a malformed Unknown), any other exception, an `OperationCanceledException` that no stop of the coordinator's caused, and an exception thrown after a pause, cancel, host stop or the deadline was requested.
+  - The claim settles once as Unknown with the fixed diagnostic `provider.diagnostic`, the code Amendment 3 (§10 point 1) gives a malformed Unknown. Nothing is published, the claim closes, a running room pauses (`peer.turnUnknown`), a room the operator paused or cancelled keeps the operator's state and reason, and the item is never dispatched again.
+  - The exception is not rethrown and no claim is left open. Its type and message are never stored or published: only fixed codes are.
+  - Precedence is unchanged. A confirmed stop (the agent lets the `OperationCanceledException` from its token escape after a pause, cancel or host stop) still requeues the item, and cancellation by the deadline is still TimedOut. An `OutOfMemoryException` propagates, and the claim it leaves is recovered as `engine.recoveredUnknown`.
+  - A `ContractException` raised by the coordinator itself (an unavailable credential screen) is still rethrown; its claim is recovered as Unknown on the next step.
 - **Crash recovery.**
   - A claim, and a settlement together with the work it creates, are each one atomic append.
   - A claim left open by a crash is settled once as Unknown (`engine.recoveredUnknown`), in any room state, with no adapter call. A running room is paused by it; a paused or cancelled room keeps its state. It is never replayed.
 - **Dissent.** Disagreements stay on each settled answer. `PeerState.Unresolved(viewer)` returns them as that viewer may see them, so private dissent stays with its audience. Only a seat is a viewer.
 - **Budget at open.** The room's work budget must cover every seat's first assessment.
-- **Screening.** A credential in an answer, a disagreement or a request fails the turn or refuses the intent before anything is stored. Malformed outcomes and adapter crashes fail closed.
+- **Screening.** A credential in an answer, a disagreement or a request fails the turn or refuses the intent before anything is stored. Malformed outcomes fail closed as Failed; adapter crashes fail closed as Unknown (see Agent faults).
 - **Determinism.**
   - Item IDs and claim tokens are derived from the room, the parent item and the ordinal, so the same inputs give the same queue.
   - State is always folded from the log (`PeerState.Fold`).
