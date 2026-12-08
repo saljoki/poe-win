@@ -12,7 +12,8 @@ import {
   renderEngineeringPanel,
   renderLivePanel,
   renderSurfaceTabs,
-  syncMemoryPanel
+  syncMemoryPanel,
+  unavailableOverview
 } from './surfaces.mjs';
 
 let activeInstance = null;
@@ -79,10 +80,15 @@ export async function fetchWorkspaceOverview(fetcher = fetch) {
     headers: { Accept: 'application/json' }
   });
   if (response.status === 404) return null;
+  if (response.status === 401) throw new ApiError('unauthorized');
+  if (response.status === 403) throw new ApiError('denied');
+  if (response.status === 503) throw new ApiError('unavailable');
   let envelope;
   try { envelope = await response.json(); } catch { throw new ApiError('invalidResponse'); }
-  if (envelope?.schemaVersion !== 1 || !envelope.data) throw new ApiError('invalidResponse');
-  if (!response.ok) throw new ApiError(envelope.data.code);
+  if (envelope?.schemaVersion !== 1 || !envelope.data || typeof envelope.data !== 'object' || Array.isArray(envelope.data)) {
+    throw new ApiError('invalidResponse');
+  }
+  if (!response.ok) throw new ApiError(envelope.data.code || 'unavailable');
   return envelope.data;
 }
 
@@ -195,8 +201,10 @@ export function initWorkspace(options = {}) {
 
   let overview = defaultOverview();
   let activeSurface = parseSurfaceFromHash(location.hash);
-  let refreshing = false;
-  const decisionTracker = new DecisionAttemptTracker();
+  let activeRefresh = null;
+  let queuedRefresh = null;
+  const overviewFetcher = typeof options.fetcher === 'function' ? options.fetcher : fetch;
+  const decisionTracker = new DecisionAttemptTracker(overviewFetcher);
   const memoryLifecycle = {
     get component() { return registeredMemoryComponent; },
     mounted: false,
@@ -270,20 +278,47 @@ export function initWorkspace(options = {}) {
     render();
   }
 
-  async function refreshOverview() {
-    if (refreshing) return;
-    refreshing = true;
+  function unavailableReasonForError(error) {
+    if (error instanceof ApiError && (error.code === 'unauthorized' || error.code === 'denied')) {
+      return 'Workspace authentication or authorization failed; cached artifacts, decisions, and rooms are withheld until a fresh authenticated response arrives.';
+    }
+    if (error instanceof ApiError && error.code === 'unavailable') {
+      return 'Workspace overview is temporarily unavailable; cached artifacts, decisions, and rooms are withheld until a fresh authenticated response arrives.';
+    }
+    return 'Workspace overview refresh failed; cached artifacts, decisions, and rooms are withheld until a fresh authenticated response arrives.';
+  }
+
+  async function runSingleRefresh() {
     try {
-      const loaded = await fetchWorkspaceOverview();
+      const loaded = await fetchWorkspaceOverview(overviewFetcher);
       const nextOverview = loaded ?? defaultOverview();
       decisionTracker.reconcile(nextOverview);
       overview = decisionTracker.applyToOverview(nextOverview);
-    } catch {
-      // Keep last known overview on transient network errors rather than wiping active state.
-    } finally {
-      refreshing = false;
+    } catch (error) {
+      // Withhold cached artifact titles, digests, decisions, and rooms on 503, 401/403,
+      // or transport loss until a fresh authenticated overview arrives. Do not clear
+      // decisionTracker so unresolved approval retry keys remain intact across outages.
+      overview = unavailableOverview(unavailableReasonForError(error));
     }
     render();
+  }
+
+  function refreshOverview() {
+    if (!activeRefresh) {
+      const run = runSingleRefresh().finally(() => {
+        if (activeRefresh === run) activeRefresh = null;
+      });
+      activeRefresh = run;
+      return run;
+    }
+    if (!queuedRefresh) {
+      const followUp = activeRefresh.then(() => {
+        queuedRefresh = null;
+        return refreshOverview();
+      });
+      queuedRefresh = followUp;
+    }
+    return queuedRefresh;
   }
 
   window.addEventListener('hashchange', () => {

@@ -30,8 +30,16 @@ export async function demo(options={}) {
         if (!auth) {res.writeHead(401,headers).end();return;}
         res.writeHead(200,{...headers,'Content-Type':extra[1]+'; charset=utf-8'}).end(extra[0]);return;
       }
-      if (options.workspaceOverview && url.pathname==='/api/v1/collaboration/workspace' && req.method==='GET') {
+      if ((options.onWorkspaceOverview || options.workspaceOverview) && url.pathname==='/api/v1/collaboration/workspace' && req.method==='GET') {
         if (!auth) {res.writeHead(401,headers).end();return;}
+        if (options.onWorkspaceOverview) {
+          const custom=await options.onWorkspaceOverview({req,res,headers});
+          if (custom===null || res.destroyed || res.headersSent) return;
+          if (custom && typeof custom.status==='number') {
+            res.writeHead(custom.status,{...headers,'Content-Type':'application/json'}).end(typeof custom.body==='string'?custom.body:JSON.stringify(custom.body));return;
+          }
+          res.writeHead(200,{...headers,'Content-Type':'application/json'}).end(JSON.stringify({schemaVersion:1,data:custom}));return;
+        }
         const overview=typeof options.workspaceOverview==='function' ? options.workspaceOverview() : options.workspaceOverview;
         res.writeHead(200,{...headers,'Content-Type':'application/json'}).end(JSON.stringify({schemaVersion:1,data:overview}));return;
       }

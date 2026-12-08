@@ -772,6 +772,185 @@ try {
   } finally {
     await instance.close();
   }
+
+  // 3. Collaborate WorkspaceOverview.Rooms updates at constant agent count + Engineering/Collaborate withholding on 503 / 401 / transport loss -> recovery.
+  {
+    const room1Id = '41000000-0000-4000-8000-000000000001';
+    const room2Id = '41000000-0000-4000-8000-000000000002';
+    const decId = '42000000-0000-4000-8000-000000000001';
+    const threeAgents = [
+      { agentId: 'a1', displayName: 'Claude' },
+      { agentId: 'a2', displayName: 'Codex' },
+      { agentId: 'a3', displayName: 'Antigravity' }
+    ];
+    let overviewMode = 'empty';
+    let activeRooms = [];
+    const verifiedEngineering = {
+      enabled: true,
+      disabledReason: null,
+      artifacts: [
+        { artifactId: '43000000-0000-4000-8000-000000000001', title: 'Verified 3-Agent Synthesis', scope: 'room', contentDigest: 'sha256:verified999', exportApproved: false }
+      ],
+      decisions: [
+        { decisionId: decId, title: 'Approve synthesis handoff', digest: 'sha256:dec888', status: 'pending', actionAllowed: true }
+      ]
+    };
+
+    const instance = await demo({
+      onWorkspaceOverview: ({ res, headers }) => {
+        if (overviewMode === '503') return { status: 503, body: { schemaVersion: 1, data: { code: 'unavailable' } } };
+        if (overviewMode === '503_empty') return { status: 503, body: '' };
+        if (overviewMode === '401') return { status: 401, body: { schemaVersion: 1, data: { code: 'unauthorized' } } };
+        if (overviewMode === '403') return { status: 403, body: { schemaVersion: 1, data: { code: 'denied' } } };
+        if (overviewMode === 'network_drop') {
+          res.destroy();
+          return null;
+        }
+        if (overviewMode === 'transport_loss') {
+          res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+          res.end('{"schemaVersion":1,"data":');
+          return null;
+        }
+        return makeFixtureOverview({
+          agents: threeAgents,
+          rooms: activeRooms,
+          usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: activeRooms.length, maxRooms: 1, note: 'C27 synthetic room telemetry.' },
+          engineering: verifiedEngineering
+        });
+      }
+    });
+
+    try {
+      await browser.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 850, deviceScaleFactor: 1, mobile: false });
+      await browser.send('Page.navigate', { url: instance.url });
+      await waitFor(
+        browser,
+        `document.querySelectorAll('#workspace-tabs [role=tab]').length === 5 && document.getElementById('workspace-summary')?.textContent?.includes('C27 synthetic room telemetry')`,
+        'timeout waiting for section 3 initial overview'
+      );
+
+      // 3a. Empty/default-off rooms case renders zero workspace room rows.
+      const emptyRooms = await browser.evalJs(`document.querySelectorAll('#workspace-summary .workspace-room-row').length`);
+      assert.equal(emptyRooms, 0, 'empty Rooms array must render zero workspace room rows');
+
+      // 3b. Populate room1 and refresh -> Collaborate renders room1 title, ID, state, rounds/turns limits.
+      overviewMode = 'ok';
+      activeRooms = [{
+        roomId: room1Id,
+        title: 'C27 Synthetic Roundtable',
+        mode: 'roundtable',
+        state: 'Running',
+        completedRounds: 1,
+        maxRounds: 3,
+        completedTurns: 3,
+        maxTurns: 7,
+        artifactCount: 1,
+        unresolvedDisagreements: 0
+      }];
+      await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+      const room1View = await browser.evalJs(`({
+        count: document.querySelectorAll('#workspace-summary .workspace-room-row').length,
+        roomId: document.querySelector('#workspace-summary .workspace-room-row')?.dataset?.roomId ?? null,
+        text: document.getElementById('workspace-summary')?.textContent ?? ''
+      })`);
+      assert.equal(room1View.count, 1);
+      assert.equal(room1View.roomId, room1Id);
+      assert.match(room1View.text, /C27 Synthetic Roundtable/);
+      assert.match(room1View.text, new RegExp(room1Id));
+      assert.match(room1View.text, /Running/);
+      assert.match(room1View.text, /Rounds 1\/3/);
+      assert.match(room1View.text, /Turns 3\/7/);
+
+      // 3c-1. Update counts and state on the SAME room1Id while agents.length stays 3 -> Collaborate MUST re-render!
+      activeRooms = [{
+        ...activeRooms[0],
+        state: 'Synthesizing',
+        completedRounds: 2,
+        completedTurns: 5
+      }];
+      await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+      const room1UpdatedView = await browser.evalJs(`document.getElementById('workspace-summary')?.textContent ?? ''`);
+      assert.match(room1UpdatedView, /Synthesizing/);
+      assert.match(room1UpdatedView, /Rounds 2\/3/);
+      assert.match(room1UpdatedView, /Turns 5\/7/);
+
+      // 3c-2. Change room ID while agent count stays constant (3) -> Collaborate MUST re-render!
+      activeRooms = [{
+        roomId: room2Id,
+        title: 'C27 Completed Synthesis',
+        mode: 'roundtable',
+        state: 'Completed',
+        completedRounds: 2,
+        maxRounds: 3,
+        completedTurns: 6,
+        maxTurns: 7,
+        artifactCount: 1,
+        unresolvedDisagreements: 0
+      }];
+      await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+      const room2View = await browser.evalJs(`({
+        count: document.querySelectorAll('#workspace-summary .workspace-room-row').length,
+        roomId: document.querySelector('#workspace-summary .workspace-room-row')?.dataset?.roomId ?? null,
+        text: document.getElementById('workspace-summary')?.textContent ?? ''
+      })`);
+      assert.equal(room2View.count, 1);
+      assert.equal(room2View.roomId, room2Id, 'room ID update must render even when agent count is unchanged');
+      assert.match(room2View.text, /C27 Completed Synthesis/);
+      assert.match(room2View.text, /Completed/);
+      assert.match(room2View.text, /Rounds 2\/3/);
+      assert.match(room2View.text, /Turns 6\/7/);
+
+      // 3d. Switch to Engineering -> verified artifact title, digest, and decision are visible.
+      await browser.evalJs(`document.getElementById('tab-engineering').click()`);
+      const engBefore = await browser.evalJs(`document.getElementById('panel-engineering').textContent`);
+      assert.match(engBefore, /Verified 3-Agent Synthesis/);
+      assert.match(engBefore, /sha256:verified999/);
+      assert.match(engBefore, /Approve synthesis handoff/);
+
+      // 3e. Exercise success -> 503 / empty-503 / 401 / 403 / socket network_drop / truncated transport_loss -> recovery.
+      for (const [mode, expectedNotice] of [
+        ['503', /temporarily unavailable/i],
+        ['503_empty', /temporarily unavailable/i],
+        ['401', /authentication or authorization failed/i],
+        ['403', /authentication or authorization failed/i],
+        ['network_drop', /refresh failed/i],
+        ['transport_loss', /refresh failed/i]
+      ]) {
+        overviewMode = mode;
+        await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+        const withheld = await browser.evalJs(`({
+          engText: document.getElementById('panel-engineering')?.textContent ?? '',
+          engButtons: document.querySelectorAll('#panel-engineering button').length,
+          collabRooms: document.querySelectorAll('#workspace-summary .workspace-room-row').length
+        })`);
+        assert.doesNotMatch(withheld.engText, /Verified 3-Agent Synthesis/, `${mode}: cached artifact title must be withheld`);
+        assert.doesNotMatch(withheld.engText, /sha256:verified999/, `${mode}: cached artifact digest must be withheld`);
+        assert.doesNotMatch(withheld.engText, /Approve synthesis handoff/, `${mode}: cached decision must be withheld`);
+        assert.equal(withheld.engButtons, 0, `${mode}: decision buttons must be withheld`);
+        assert.equal(withheld.collabRooms, 0, `${mode}: stale Collaborate room rows must be withheld`);
+        assert.match(withheld.engText, expectedNotice, `${mode}: explicit unavailable reason must be displayed`);
+
+        // Recovery on next authenticated response restores verified artifact, decision, and room row!
+        overviewMode = 'ok';
+        await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+        const recovered = await browser.evalJs(`({
+          engText: document.getElementById('panel-engineering')?.textContent ?? '',
+          engButtons: document.querySelectorAll('#panel-engineering button').length,
+          collabRooms: document.querySelectorAll('#workspace-summary .workspace-room-row').length
+        })`);
+        assert.match(recovered.engText, /Verified 3-Agent Synthesis/, `${mode} recovery: artifact must return`);
+        assert.match(recovered.engText, /sha256:verified999/, `${mode} recovery: digest must return`);
+        assert.equal(recovered.engButtons, 2, `${mode} recovery: decision controls must return`);
+        assert.equal(recovered.collabRooms, 1, `${mode} recovery: room row must return`);
+      }
+
+      assert.deepEqual(browser.exceptions, [], 'uncaught page exceptions during section 3 room-row and 503/401/403/network-drop recovery tests');
+      console.log('PASS C24 browser WorkspaceOverview.Rooms updates and 503/401/403/network-drop/transport-loss artifact withholding + recovery tests');
+    } finally {
+      await instance.close();
+    }
+  }
 } finally {
   await browser.close();
 }
+

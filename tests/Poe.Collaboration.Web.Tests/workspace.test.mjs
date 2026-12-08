@@ -445,3 +445,254 @@ test('syncMemoryPanel mounts C29 once, preserves persistent slot across refreshe
   }
 });
 
+function createFakeDocument() {
+  function makeEl(tag) {
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      id: '',
+      dataset: {},
+      children: [],
+      attributes: new Map(),
+      _text: '',
+      get textContent() {
+        return this._text + this.children.map(c => c.textContent).join('');
+      },
+      set textContent(v) {
+        this._text = String(v);
+        this.children = [];
+      },
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      addEventListener() {},
+      contains() { return false; },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this._text = ''; this.children = [...nodes]; },
+      querySelectorAll(sel) {
+        const out = [];
+        const match = node => sel.startsWith('.') ? node.className.split(/\s+/).includes(sel.slice(1)) : node.tagName.toLowerCase() === sel.toLowerCase();
+        const walk = node => {
+          for (const c of node.children) {
+            if (match(c)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+    };
+    return el;
+  }
+  return { createElement: makeEl, activeElement: null };
+}
+
+test('renderCollaborateSummary surfaces WorkspaceOverview.Rooms rows, updates when counts/IDs change at constant agent count, and handles empty default-off', async () => {
+  const { renderCollaborateSummary, defaultOverview } = await import('../../src/Poe.Collaboration.Web/wwwroot/surfaces.mjs');
+  const origDocument = globalThis.document;
+  globalThis.document = createFakeDocument();
+  try {
+    const container = document.createElement('div');
+    // 1) Empty / default-off case renders no workspace-rooms list.
+    renderCollaborateSummary(container, defaultOverview());
+    assert.equal(container.querySelector('.workspace-rooms'), null, 'empty default-off overview must not render room rows');
+
+    // 2) Populated room row renders title, roomId, state, mode, completed rounds/turns and limits.
+    const roomA = '31000000-0000-4000-8000-000000000001';
+    const roomB = '31000000-0000-4000-8000-000000000002';
+    const baseOverview = {
+      ...defaultOverview(),
+      agents: [{ agentId: 'a1' }, { agentId: 'a2' }, { agentId: 'a3' }],
+      usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: 1, maxRooms: 1, note: 'Synthetic room' },
+      rooms: [{
+        roomId: roomA,
+        title: 'Synthetic <Three-Agent> Room',
+        mode: 'roundtable',
+        state: 'Running',
+        completedRounds: 1,
+        maxRounds: 3,
+        completedTurns: 3,
+        maxTurns: 7,
+        artifactCount: 0,
+        unresolvedDisagreements: 1
+      }]
+    };
+    renderCollaborateSummary(container, baseOverview);
+    const firstStamp = container.dataset.renderStamp;
+    const rows1 = container.querySelectorAll('.workspace-room-row');
+    assert.equal(rows1.length, 1);
+    assert.equal(rows1[0].dataset.roomId, roomA);
+    assert.match(rows1[0].textContent, /Synthetic <Three-Agent> Room/);
+    assert.match(rows1[0].textContent, new RegExp(roomA));
+    assert.match(rows1[0].textContent, /Running/);
+    assert.match(rows1[0].textContent, /Rounds 1\/3/);
+    assert.match(rows1[0].textContent, /Turns 3\/7/);
+
+    // 3) Same rooms/agents/usage keeps exact renderStamp (no unnecessary DOM churn).
+    renderCollaborateSummary(container, baseOverview);
+    assert.equal(container.dataset.renderStamp, firstStamp);
+
+    // 4a) Updating counts and state on the SAME roomId while agents.length stays 3 MUST update renderStamp and DOM!
+    const sameIdCountUpdate = {
+      ...baseOverview,
+      rooms: [{
+        ...baseOverview.rooms[0],
+        state: 'Synthesizing',
+        completedRounds: 2,
+        completedTurns: 5,
+        artifactCount: 1,
+        unresolvedDisagreements: 0
+      }]
+    };
+    renderCollaborateSummary(container, sameIdCountUpdate);
+    const secondStamp = container.dataset.renderStamp;
+    assert.notEqual(secondStamp, firstStamp, 'renderStamp must change when room counts/state change on the same roomId');
+    assert.match(container.querySelectorAll('.workspace-room-row')[0].textContent, /Synthesizing/);
+    assert.match(container.querySelectorAll('.workspace-room-row')[0].textContent, /Rounds 2\/3/);
+    assert.match(container.querySelectorAll('.workspace-room-row')[0].textContent, /Turns 5\/7/);
+
+    // 4b) Changing roomId while agents.length stays 3 MUST also update renderStamp and DOM!
+    const updatedOverview = {
+      ...baseOverview,
+      rooms: [{
+        roomId: roomB,
+        title: 'Updated Synthesis Room',
+        mode: 'roundtable',
+        state: 'Completed',
+        completedRounds: 2,
+        maxRounds: 3,
+        completedTurns: 6,
+        maxTurns: 7,
+        artifactCount: 1,
+        unresolvedDisagreements: 0
+      }]
+    };
+    renderCollaborateSummary(container, updatedOverview);
+    assert.notEqual(container.dataset.renderStamp, secondStamp, 'renderStamp must change when roomId changes at constant agent count');
+    const rows2 = container.querySelectorAll('.workspace-room-row');
+    assert.equal(rows2.length, 1);
+    assert.equal(rows2[0].dataset.roomId, roomB);
+    assert.match(rows2[0].textContent, /Updated Synthesis Room/);
+    assert.match(rows2[0].textContent, new RegExp(roomB));
+    assert.match(rows2[0].textContent, /Completed/);
+    assert.match(rows2[0].textContent, /Rounds 2\/3/);
+    assert.match(rows2[0].textContent, /Turns 6\/7/);
+    assert.match(rows2[0].textContent, /Artifacts 1/);
+
+    // 5) Returning back to empty rooms clears the list cleanly.
+    renderCollaborateSummary(container, { ...baseOverview, rooms: [] });
+    assert.equal(container.querySelector('.workspace-rooms'), null, 'clearing rooms must remove workspace-rooms list');
+  } finally {
+    globalThis.document = origDocument;
+  }
+});
+
+test('initWorkspace refreshOverview withholds cached artifacts, decisions, and rooms on 503, 401, 403, network drop, and corrupt data until recovery', async () => {
+  const { ApiError } = await import('../../src/Poe.Collaboration.Web/wwwroot/api.mjs');
+  const { initWorkspace } = await import('../../src/Poe.Collaboration.Web/wwwroot/workspace.mjs');
+
+  await assert.rejects(
+    () => fetchWorkspaceOverview(async () => ({ status: 503, ok: false, json: async () => { throw new Error('empty'); } })),
+    err => err instanceof ApiError && err.code === 'unavailable'
+  );
+  await assert.rejects(
+    () => fetchWorkspaceOverview(async () => ({ status: 401, ok: false, json: async () => { throw new Error('empty'); } })),
+    err => err instanceof ApiError && err.code === 'unauthorized'
+  );
+  await assert.rejects(
+    () => fetchWorkspaceOverview(async () => ({ status: 403, ok: false, json: async () => { throw new Error('empty'); } })),
+    err => err instanceof ApiError && err.code === 'denied'
+  );
+  await assert.rejects(
+    () => fetchWorkspaceOverview(async () => ({ status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: 'corrupt' }) })),
+    err => err instanceof ApiError && err.code === 'invalidResponse'
+  );
+
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+  const origLocation = globalThis.location;
+  const origHistory = globalThis.history;
+  const fakeDoc = createFakeDocument();
+  const byId = new Map();
+  for (const id of ['workspace-tabs', 'panel-collaborate', 'panel-engineering', 'panel-live', 'panel-memory', 'panel-connect', 'surface-crumb', 'workspace-summary', 'notice']) {
+    const el = fakeDoc.createElement('div');
+    el.id = id;
+    byId.set(id, el);
+  }
+  fakeDoc.getElementById = id => byId.get(id) ?? null;
+  globalThis.document = fakeDoc;
+  globalThis.window = { addEventListener() {} };
+  globalThis.location = { hash: '#surface=engineering', pathname: '/collaboration/', search: '' };
+  globalThis.history = { replaceState() {} };
+
+  let mode = 'ok';
+  const okOverview = {
+    ...defaultOverview(),
+    surfaces: SURFACES.map(s => ({ id: s.id, label: s.label, enabled: s.id === 'collaborate' || s.id === 'engineering', reason: '', consoleLink: null })),
+    rooms: [{
+      roomId: '51000000-0000-4000-8000-000000000001',
+      title: 'Live Synthesis Room',
+      mode: 'roundtable',
+      state: 'Completed',
+      completedRounds: 1,
+      maxRounds: 3,
+      completedTurns: 4,
+      maxTurns: 7,
+      artifactCount: 1,
+      unresolvedDisagreements: 0
+    }],
+    engineering: {
+      enabled: true,
+      disabledReason: null,
+      artifacts: [{ artifactId: 'a1', title: 'Verified Synthesis Report', scope: 'room', contentDigest: 'sha256:abc123', exportApproved: false }],
+      decisions: [{ decisionId: '52000000-0000-4000-8000-000000000001', title: 'Approve handoff', digest: 'sha256:def456', status: 'pending', actionAllowed: true }]
+    }
+  };
+
+  try {
+    const ws = initWorkspace({
+      fetcher: async () => {
+        if (mode === '503') return { status: 503, ok: false, json: async () => { throw new Error('empty'); } };
+        if (mode === '401') return { status: 401, ok: false, json: async () => { throw new Error('empty'); } };
+        if (mode === '403') return { status: 403, ok: false, json: async () => { throw new Error('empty'); } };
+        if (mode === 'network_drop') throw new TypeError('Failed to fetch');
+        if (mode === 'corrupt') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: [] }) };
+        return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: okOverview }) };
+      }
+    });
+    await ws.refreshOverview();
+    const engPanel = byId.get('panel-engineering');
+    const summary = byId.get('workspace-summary');
+    assert.match(engPanel.textContent, /Verified Synthesis Report/);
+    assert.match(engPanel.textContent, /sha256:abc123/);
+    assert.match(summary.textContent, /Live Synthesis Room/);
+
+    for (const [failMode, expected] of [
+      ['503', /temporarily unavailable/i],
+      ['401', /authentication or authorization failed/i],
+      ['403', /authentication or authorization failed/i],
+      ['network_drop', /refresh failed/i],
+      ['corrupt', /refresh failed/i]
+    ]) {
+      mode = failMode;
+      await ws.refreshOverview();
+      assert.doesNotMatch(engPanel.textContent, /Verified Synthesis Report/, `${failMode}: cached artifact title must be withheld`);
+      assert.doesNotMatch(engPanel.textContent, /sha256:abc123/, `${failMode}: cached digest must be withheld`);
+      assert.doesNotMatch(engPanel.textContent, /Approve handoff/, `${failMode}: cached decision must be withheld`);
+      assert.equal(summary.querySelectorAll('.workspace-room-row').length, 0, `${failMode}: stale rooms must be withheld`);
+      assert.match(engPanel.textContent, expected);
+
+      mode = 'ok';
+      await ws.refreshOverview();
+      assert.match(engPanel.textContent, /Verified Synthesis Report/, `${failMode}: artifact must recover`);
+      assert.equal(summary.querySelectorAll('.workspace-room-row').length, 1, `${failMode}: room row must recover`);
+    }
+  } finally {
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+    globalThis.location = origLocation;
+    globalThis.history = origHistory;
+  }
+});
+
+
