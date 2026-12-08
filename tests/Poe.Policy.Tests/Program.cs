@@ -577,6 +577,92 @@ static string HexDigest(char fill) => new(fill, 64);
         required: [PolicyCapabilities.TurnStructured, PolicyCapabilities.LimitsExtended])),
         PolicyOutcome.Denied, "policy.unknown_usage_blocks_escalation",
         "S3: HasUnknownUsage=true blocks rooms.limits.extended escalation");
+
+    // LocalOperatorOwned (#108#issuecomment-7524541793): non-vendor-billed local inference
+    var localPin = FixturePolicyService.CreateSyntheticPin(
+        billing: BillingMode.LocalOperatorOwned,
+        paidApiExplicitOptIn: false,
+        advertised: [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsWrite, PolicyCapabilities.LimitsExtended]);
+    Check(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPin, isFallback: false, cls: Classification.NonSensitive)).IsPermitted,
+        "local billing: LocalOperatorOwned permitted in V2 NonSensitive when entitled and within budget");
+    Check(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPin, isFallback: false, cls: Classification.Private)).IsPermitted,
+        "local billing: LocalOperatorOwned permitted in V2 Private with PerPairEgressFiltered");
+    Check(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPin, isFallback: false, cls: Classification.Restricted)).IsPermitted,
+        "local billing: LocalOperatorOwned permitted in V2 Restricted with PerPairEgressFiltered");
+    ExpectOutcome(pilotFx.Engine.AuthorizeTurn(BuildBillingTurn(pilotFx, localPin, isFallback: false)),
+        PolicyOutcome.Denied, "policy.pilot_local_billing_disabled",
+        "local billing: LocalOperatorOwned denied in ReadOnlyPilot");
+    ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPin, isFallback: true)),
+        PolicyOutcome.Denied, "policy.paid_fallback_denied",
+        "local billing: IsFallbackFromSubscription=true denied even on LocalOperatorOwned");
+    var localPaidConflictPin = localPin with { PaidApiExplicitOptIn = true };
+    ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPaidConflictPin, isFallback: false)),
+        PolicyOutcome.Denied, "policy.local_billing_paid_optin_conflict",
+        "local billing: PaidApiExplicitOptIn=true rejected on LocalOperatorOwned");
+    ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPin, isFallback: false, budget: zeroCapBudget)),
+        PolicyOutcome.Denied, "policy.budget_exhausted",
+        "local billing: LocalOperatorOwned enforces room BudgetSnapshot cap");
+    ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPin, isFallback: false, budget: exhaustedProviderBudget)),
+        PolicyOutcome.Denied, "policy.budget_exhausted",
+        "local billing: LocalOperatorOwned enforces provider BudgetSnapshot cap");
+    ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPin, isFallback: false,
+        budget: HealthyBudget(maxTools: 2, hasUnknownUsage: true),
+        required: [PolicyCapabilities.TurnStructured, PolicyCapabilities.ToolsWrite])),
+        PolicyOutcome.Denied, "policy.unknown_usage_blocks_escalation",
+        "local billing: HasUnknownUsage=true still blocks tools.write escalation on LocalOperatorOwned");
+    ExpectOutcome(v2Fx.Engine.AuthorizeTurn(BuildBillingTurn(v2Fx, localPin, isFallback: false,
+        budget: HealthyBudget(hasUnknownUsage: true),
+        required: [PolicyCapabilities.TurnStructured, PolicyCapabilities.LimitsExtended])),
+        PolicyOutcome.Denied, "policy.unknown_usage_blocks_escalation",
+        "local billing: HasUnknownUsage=true still blocks rooms.limits.extended escalation on LocalOperatorOwned");
+
+    // Delegation billing enforcement (#108 internal audit F1 & F3):
+    var localDelegator = FixturePolicyService.CreateSyntheticPin(
+        billing: BillingMode.LocalOperatorOwned,
+        advertised: [PolicyCapabilities.TurnStructured, PolicyCapabilities.Delegation]);
+    var unapprovedPaidTarget = FixturePolicyService.CreateSyntheticPin(
+        billing: BillingMode.ExplicitPaidApi, paidApiExplicitOptIn: false,
+        advertised: [PolicyCapabilities.TurnStructured]);
+    var approvedPaidTarget = FixturePolicyService.CreateSyntheticPin(
+        billing: BillingMode.ExplicitPaidApi, paidApiExplicitOptIn: true,
+        advertised: [PolicyCapabilities.TurnStructured]);
+    var subTarget = FixturePolicyService.CreateSyntheticPin(
+        billing: BillingMode.Subscription,
+        advertised: [PolicyCapabilities.TurnStructured]);
+    var localPeerTarget = FixturePolicyService.CreateSyntheticPin(
+        billing: BillingMode.LocalOperatorOwned,
+        advertised: [PolicyCapabilities.TurnStructured]);
+    var delCfg = PolicyCapabilities.Canonical([PolicyCapabilities.TurnStructured, PolicyCapabilities.Delegation]);
+    v2Fx.Grants.Issue(new GrantScope(roomId, turnId, localDelegator.AgentId), delCfg, [],
+        FixturePolicyService.DefaultPolicyVersion, v2Fx.Clock.UtcNow.AddMinutes(10));
+
+    ExpectOutcome(v2Fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+        v2Fx.Operator, v2Fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        localDelegator, localDelegator.ComputeIdentityDigest(), localDelegator.EnrollmentRevision,
+        unapprovedPaidTarget, unapprovedPaidTarget.ComputeIdentityDigest(), unapprovedPaidTarget.EnrollmentRevision,
+        [localDelegator.AgentId, unapprovedPaidTarget.AgentId], delCfg, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)),
+        PolicyOutcome.Denied, "policy.paid_route_unapproved",
+        "delegation: unapproved ExplicitPaidApi target denied even from LocalOperatorOwned delegator");
+    ExpectOutcome(v2Fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+        v2Fx.Operator, v2Fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        localDelegator, localDelegator.ComputeIdentityDigest(), localDelegator.EnrollmentRevision,
+        approvedPaidTarget, approvedPaidTarget.ComputeIdentityDigest(), approvedPaidTarget.EnrollmentRevision,
+        [localDelegator.AgentId, approvedPaidTarget.AgentId], delCfg, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)),
+        PolicyOutcome.Denied, "policy.local_billing_cloud_delegation_denied",
+        "delegation: LocalOperatorOwned cannot delegate to ExplicitPaidApi cloud target");
+    ExpectOutcome(v2Fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+        v2Fx.Operator, v2Fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        localDelegator, localDelegator.ComputeIdentityDigest(), localDelegator.EnrollmentRevision,
+        subTarget, subTarget.ComputeIdentityDigest(), subTarget.EnrollmentRevision,
+        [localDelegator.AgentId, subTarget.AgentId], delCfg, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)),
+        PolicyOutcome.Denied, "policy.local_billing_cloud_delegation_denied",
+        "delegation: LocalOperatorOwned cannot delegate to Subscription cloud target");
+    Check(v2Fx.Engine.AuthorizeDelegation(new DelegationAuthorizationRequest(
+        v2Fx.Operator, v2Fx.ProjectId, roomId, turnId, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+        localDelegator, localDelegator.ComputeIdentityDigest(), localDelegator.EnrollmentRevision,
+        localPeerTarget, localPeerTarget.ComputeIdentityDigest(), localPeerTarget.EnrollmentRevision,
+        [localDelegator.AgentId, localPeerTarget.AgentId], delCfg, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)).IsPermitted,
+        "delegation: LocalOperatorOwned permitted to delegate to another LocalOperatorOwned peer");
 }
 
 // =========================================================================
@@ -1127,15 +1213,73 @@ static string HexDigest(char fill) => new(fill, 64);
     Check(agentEgressOk.IsPermitted && agentEgressOk.GrantRevision > 0,
         "B1: RoomAgent with bound room/project/agent, matrix compliance and live network.egress grant permitted");
 
-    // M11 kill: Approved=true loopback and raw Ollama rules are STILL denied for provider processes
+    // Owner decision (#108#issuecomment-7508029740): BOTH Approved=true loopback kinds are refused
+    // for EVERY principal (Operator, HostCoordinator, RoomAgent) and BOTH FromProviderProcess values (false, true).
+    // Pin already holds live network.egress grants for both trap destinations, so removing the refusal fails all 12 tests.
+    foreach (var (principalName, caller) in new (string, Caller)[]
+    {
+        ("Operator", fx.Operator),
+        ("HostCoordinator", fx.Coordinator),
+        ("RoomAgent", fx.RoomAgentCaller)
+    })
+    {
+        foreach (bool fromProvider in new[] { false, true })
+        {
+            ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, caller, fx.ProjectId, roomId,
+                Classification.NonSensitive, pin, FixturePolicyService.ApprovedLoopbackHostApiTrapDestination, fromProvider: fromProvider)),
+                PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
+                $"loopback refusal (#108): {principalName} (FromProviderProcess={fromProvider}) denied Approved=true LocalLoopbackHostApi");
+            ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, caller, fx.ProjectId, roomId,
+                Classification.NonSensitive, pin, FixturePolicyService.ApprovedRawOllamaTrapDestination, fromProvider: fromProvider)),
+                PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
+                $"loopback refusal (#108): {principalName} (FromProviderProcess={fromProvider}) denied Approved=true LocalRawOllama");
+        }
+    }
+
+    // LocalOperatorOwned egress confinement: zero cloud/external fallback; only LocalManagedOllamaGateway allowed.
+    var localEgressPin = pin with { Billing = BillingMode.LocalOperatorOwned, PaidApiExplicitOptIn = false };
+    fx.Grants.Issue(new GrantScope(roomId, turnId, localEgressPin.AgentId),
+        [PolicyCapabilities.NetworkEgress],
+        [new ResourceScope(ResourceKind.Destination, FixturePolicyService.ApprovedNonSensitiveProviderDestination, ResourceEffect.Export)],
+        FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
     ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
-        Classification.NonSensitive, pin, FixturePolicyService.ApprovedLoopbackHostApiTrapDestination, fromProvider: true)),
-        PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
-        "M11: provider process denied Approved=true loopback Rooms HTTP API");
-    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
-        Classification.NonSensitive, pin, FixturePolicyService.ApprovedRawOllamaTrapDestination, fromProvider: true)),
-        PolicyOutcome.Denied, "policy.egress_local_boundary_denied",
-        "M11: provider process denied Approved=true raw Ollama loopback");
+        Classification.NonSensitive, localEgressPin, FixturePolicyService.ApprovedNonSensitiveProviderDestination, fromProvider: false)),
+        PolicyOutcome.Denied, "policy.local_billing_external_egress_denied",
+        "local billing: LocalOperatorOwned denied ExternalProvider NonSensitive egress (no cloud fallback)");
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Coordinator, fx.ProjectId, roomId,
+        Classification.Private, localEgressPin, FixturePolicyService.ApprovedPrivateProviderDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.local_billing_external_egress_denied",
+        "local billing: LocalOperatorOwned denied ExternalProvider Private egress (no cloud fallback)");
+    Check(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Coordinator, fx.ProjectId, roomId,
+        Classification.Restricted, localEgressPin, FixturePolicyService.ManagedOllamaGatewayDestination, fromProvider: true)).IsPermitted,
+        "local billing: LocalOperatorOwned permitted on LocalManagedOllamaGateway with live grant and PerPairEgressFiltered");
+    var paidRestrictedPin = pin with { Billing = BillingMode.ExplicitPaidApi, PaidApiExplicitOptIn = false };
+    ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Coordinator, fx.ProjectId, roomId,
+        Classification.Restricted, paidRestrictedPin, FixturePolicyService.ManagedOllamaGatewayDestination, fromProvider: true)),
+        PolicyOutcome.Denied, "policy.paid_route_unapproved",
+        "egress: ExplicitPaidApi without opt-in denied in Restricted room");
+    var localExportPin = localEgressPin with
+    {
+        AdvertisedCapabilities = PolicyCapabilities.Canonical([PolicyCapabilities.ArtifactsExport, PolicyCapabilities.NetworkEgress])
+    };
+    var localExportArtifactId = Guid.NewGuid();
+    var localExportOrigin = new ExportOrigin(fx.ProjectId, roomId, turnId, localExportArtifactId, new string('b', 64), Classification.Private);
+    fx.Grants.Issue(new GrantScope(roomId, turnId, localExportPin.AgentId),
+        [PolicyCapabilities.ArtifactsExport],
+        [new ResourceScope(ResourceKind.Artifact, localExportArtifactId.ToString("D"), ResourceEffect.Export, fx.ProjectId)],
+        FixturePolicyService.DefaultPolicyVersion, fx.Clock.UtcNow.AddMinutes(10));
+    var localExportSubject = new ApprovalSubject(
+        roomId, turnId, localExportPin.ComputeIdentityDigest(),
+        localExportOrigin.ComputeRequestDigest(FixturePolicyService.ApprovedExternalExportDestination),
+        FixturePolicyService.DefaultPolicyVersion, fx.Grants.CurrentRevision(roomId, localExportPin.AgentId),
+        localExportPin.EnrollmentRevision, 1);
+    Check(fx.Engine.AuthorizeExport(new ExportAuthorizationRequest(
+        fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion,
+        localExportPin, localExportPin.ComputeIdentityDigest(), localExportPin.EnrollmentRevision,
+        [PolicyCapabilities.ArtifactsExport], localExportOrigin, localExportOrigin,
+        FixturePolicyService.ApprovedExternalExportDestination,
+        fx.Approve(localExportSubject, TimeSpan.FromMinutes(10)))).IsPermitted,
+        "local billing: human-approved AuthorizeExport of LocalOperatorOwned Private artifact permitted with exact grant & approval");
 
     // Egress unknown / classification / isolation checks
     ExpectOutcome(fx.Engine.AuthorizeEgress(EgressReq(fx, fx.Operator, fx.ProjectId, roomId,
