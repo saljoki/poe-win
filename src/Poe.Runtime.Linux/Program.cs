@@ -7,6 +7,7 @@ internal static class Program
 {
     internal static async Task<int> Main(string[] args)
     {
+        if (OperatingSystem.IsLinux() && args is [ "--launcher" ]) return await LauncherService.RunAsync();
         if (!OperatingSystem.IsLinux() || args is not ([ "--fixture" ] or [ "--hold-fixture" ] or [ "--child-fixture" ])) return 2;
         try
         {

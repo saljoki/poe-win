@@ -14,9 +14,13 @@ internal static class NativeDrill
 
     internal static async Task<int> Run(string[] args)
     {
-        if (args is not (["--native"] or ["--diagnose-unit"] or ["--before-reboot"] or ["--after-reboot"]) || !OperatingSystem.IsLinux() ||
+        if (args is not (["--native"] or ["--diagnose-unit"] or ["--before-reboot"] or ["--after-reboot"] or
+            ["--provision-host"] or ["--host-first-boot"] or ["--host-second-boot"]) || !OperatingSystem.IsLinux() ||
             !Sandbox.Supported() || !File.Exists(State + "/disposable-only")) return 2;
         if (args[0] == "--after-reboot") { await Recover(); return 0; }
+        if (args[0] == "--provision-host") { HostDrill.Provision(); return 0; }
+        if (args[0] == "--host-first-boot") { await HostDrill.FirstBoot(); return 0; }
+        if (args[0] == "--host-second-boot") { await HostDrill.SecondBoot(); return 0; }
         var request = Request(Guid.NewGuid());
         if (args[0] == "--diagnose-unit")
         {
@@ -63,6 +67,7 @@ internal static class NativeDrill
             Check(result.Status == (timeout ? TurnStatus.TimedOut : TurnStatus.Cancelled), "native " + (timeout ? "deadline" : "cancel") + " produces the required stop");
             await WaitGone(nonce, pids);
         }
+        await LauncherDrill.Verify();
         return 0;
     }
 
