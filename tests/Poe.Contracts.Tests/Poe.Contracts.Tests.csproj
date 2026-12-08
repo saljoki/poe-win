@@ -9,5 +9,6 @@
   <ItemGroup>
     <ProjectReference Include="../../src/Poe.Contracts/Poe.Contracts.csproj" />
     <None Update="Fixtures/*.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures/v2/*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

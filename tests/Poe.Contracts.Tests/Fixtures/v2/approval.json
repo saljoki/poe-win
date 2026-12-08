@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "data": {
+    "requires": [],
+    "value": {
+      "decisionId": "00000000-0000-4000-8000-0000000000f1",
+      "subjectDigest": "7e825f5ecc9b1792b70a952e35c6d6d01046b21275d5757507dc54274651c8cc",
+      "decidedBy": "00000000-0000-4000-8000-000000000004",
+      "expiresUtc": "2026-12-07T09:15:00Z",
+      "decision": "permitted"
+    }
+  }
+}

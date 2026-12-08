@@ -287,7 +287,14 @@ internal static class RoomsPilot
     internal sealed record SeatOptions(string Family, Guid AgentId, Guid ProviderId, string ModelId, string AccountSid,
         string Executable, string ExecutableSha256, string? ScriptSha256 = null, DateTimeOffset? OperatorConsentUtc = null,
         string[]? AcceptedRisks = null);
-    internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate, SeatOptions[]? Seats = null);
+    // These are requests in the local host configuration. Admission and per-turn grants
+    // remain the responsibility of the reviewed component and policy implementation.
+    internal sealed record FeatureOptions(bool AgentRegistry = false, bool ProjectMemory = false,
+        bool Tools = false, bool AdditionalProviders = false, bool LiveSessions = false,
+        bool Engineering = false, bool Channels = false, bool Artifacts = false);
+
+    internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate,
+        SeatOptions[]? Seats = null, int ConfigVersion = 1, FeatureOptions? Features = null);
     internal const string PolicyVersion = "pilot.readonly.v1";
     internal const int MaxConfigurationBytes = 8192;
     private static readonly (Guid Agent, Guid Provider)[] Ids = [
@@ -334,7 +341,9 @@ internal static class RoomsPilot
         CheckConsentForm(bytes);
         var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions {
             UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false });
-        return options ?? throw new InvalidDataException("Invalid Rooms configuration.");
+        if (options == null) throw new InvalidDataException("Invalid Rooms configuration.");
+        ValidateFeatures(options);
+        return options;
     }
 
     // A consent time without Z would be read with this machine's offset, so the same file would be
@@ -480,8 +489,22 @@ internal static class RoomsPilot
         return 0;
     }
 
+    static void ValidateFeatures(Options options)
+    {
+        if (options.ConfigVersion is not (1 or 2))
+            throw new InvalidDataException("Unsupported Rooms ConfigVersion. This host supports 1 and 2.");
+        if (options.Features is null) return;
+        if (options.ConfigVersion == 1)
+            throw new InvalidDataException("Rooms Features requires ConfigVersion 2.");
+        // No Phase 2 component is mounted yet. Checking the entire record keeps a newly
+        // added switch off until its startup and authorization checks are implemented.
+        if (options.Features != new FeatureOptions())
+            throw new InvalidDataException("This Rooms host has no Phase 2 extensions installed. Set all Features to false.");
+    }
+
     static void Validate(Options options)
     {
+        ValidateFeatures(options);
         static bool Pin(string? value) => value is not null && Regex.IsMatch(value, @"\A[0-9a-fA-F]{64}\z");
         if (!options.Enabled || options.Port is < 1024 or > 65535 || !Pin(options.ServerCertificate) ||
             !Pin(options.OperatorCertificate) || string.Equals(options.ServerCertificate, options.OperatorCertificate, StringComparison.OrdinalIgnoreCase))
