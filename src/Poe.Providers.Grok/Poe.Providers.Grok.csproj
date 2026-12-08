@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
+    <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
+  </ItemGroup>
+  <!-- Reused unchanged from the merged overnight adapter: the protected operator-file reader (regular file, no link). -->
+  <ItemGroup>
+    <Compile Include="../PoeWin/OperatorFile.cs" Link="Reused/OperatorFile.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Poe.Providers.Grok.Tests" />
+    <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />
+  </ItemGroup>
+</Project>

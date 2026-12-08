@@ -1,0 +1,358 @@
+using System.Collections.Immutable;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
+using Poe.Contracts;
+using Poe.Providers.Grok;
+
+// C17B offline checks: a scripted ACP agent over in-memory pipes. No CLI, account, key or network.
+int passes = 0;
+void Check(bool good, string name) { if (!good) throw new InvalidOperationException("FAIL " + name); passes++; Console.WriteLine("PASS " + name); }
+
+const string Sid = "sess-SECRET-ID-123";
+JsonObject Ok(JsonNode id, JsonNode result) => new() { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result };
+JsonObject Err(JsonNode id, string message) => new() { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["error"] = new JsonObject { ["code"] = -32000, ["message"] = message } };
+JsonObject Chunk(string text, string sid = Sid) => new() { ["jsonrpc"] = "2.0", ["method"] = "session/update", ["params"] = new JsonObject {
+    ["sessionId"] = sid, ["update"] = new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = text } } } };
+JsonObject Init(JsonNode id, int version = 1) => Ok(id, new JsonObject { ["protocolVersion"] = version, ["agentCapabilities"] = new JsonObject(), ["authMethods"] = new JsonArray() });
+JsonObject New(JsonNode id) => Ok(id, new JsonObject { ["sessionId"] = Sid });
+JsonObject End(JsonNode id, string reason = "end_turn") => Ok(id, new JsonObject { ["stopReason"] = reason });
+
+// A scripted agent: for each client message, the script returns the raw lines to send back (or null to stop the stream).
+async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> script, CancellationToken cancel = default)
+{
+    var toAgent = new PipeStream(); var fromAgent = new PipeStream();
+    var sent = new List<JsonObject>();
+    var agent = Task.Run(async () =>
+    {
+        using var reader = new StreamReader(toAgent);
+        while (await reader.ReadLineAsync() is { } line)
+        {
+            var message = JsonNode.Parse(line)!.AsObject();
+            lock (sent) sent.Add(message);
+            var replies = await script(message, sent);
+            if (replies is null) { fromAgent.Complete(); return; }
+            foreach (var r in replies) fromAgent.Feed(Encoding.UTF8.GetBytes(r + "\n"));
+        }
+    });
+    // A hung exchange fails its check instead of stalling the suite.
+    using var guard = cancel.CanBeCanceled ? null : new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    var result = await GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", guard?.Token ?? cancel);
+    toAgent.Complete(); fromAgent.Complete();
+    await Task.WhenAny(agent, Task.Delay(2000));
+    return (result, sent);
+}
+IEnumerable<string> L(params JsonObject[] lines) => lines.Select(l => l.ToJsonString());
+string M(JsonObject m) => m["method"]?.ToString() ?? "";
+
+// Standard happy path, with a hook for the prompt reply.
+Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> Script(Func<JsonObject, IEnumerable<string>?> onPrompt) => (m, _) => Task.FromResult(M(m) switch {
+    "initialize" => L(Init(m["id"]!)),
+    "session/new" => L(New(m["id"]!)),
+    "session/prompt" => onPrompt(m),
+    _ => (IEnumerable<string>?)Array.Empty<string>() });
+
+// ---- Launch and handshake ----
+Check(GrokAcp.Arguments().SequenceEqual(["--no-auto-update", "agent", "stdio"]) && !GrokAcp.Arguments().Any(a => a.Contains("approve")),
+    "launch: grok --no-auto-update agent stdio, never --always-approve");
+var env = new Dictionary<string, string?> { ["PATH"] = "p", ["XAI_API_KEY"] = "k", ["HTTPS_PROXY"] = "x", ["GROK_HOME"] = "g" };
+GrokAcp.FilterEnvironment(env);
+Check(env.Keys.SequenceEqual(["PATH"]), "launch: XAI_API_KEY, proxies and CLI overrides never reach the child");
+
+var (ok, okSent) = await Run(Script(m => L(Chunk("Hello"), Chunk(" world"), End(m["id"]!))));
+Check(ok is { Status: TurnStatus.Success, Answer: "Hello world", Usage: null }, "a turn's answer is the concatenated agent_message_chunk text; usage stays unknown");
+var init = okSent.First(m => M(m) == "initialize")["params"]!;
+var created = okSent.First(m => M(m) == "session/new")["params"]!;
+Check(init["protocolVersion"]!.GetValue<int>() == 1 && init["clientCapabilities"]!["terminal"]!.GetValue<bool>() == false &&
+      init["clientCapabilities"]!["fs"]!["readTextFile"]!.GetValue<bool>() == false && created["mcpServers"]!.AsArray().Count == 0,
+    "handshake offers protocol 1, no file system, no terminal and no MCP servers");
+Check(!JsonSerializer.Serialize(ok).Contains("SECRET-ID") && okSent.Count(m => M(m) == "session/new") == 1, "one fresh session per turn; its ID never leaves the transcript");
+
+// ---- Setup failures (before the prompt): clean refusals ----
+var v2 = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) == "initialize" ? L(Init(m["id"]!, 2)) : []));
+Check(v2.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.protocol-version" }, "an unknown protocol version is refused before any session");
+var auth = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch {
+    "initialize" => L(Init(m["id"]!)), "session/new" => L(Err(m["id"]!, "Authentication required: please run grok login (user alice@example.com)")), _ => [] }));
+Check(auth.Result is { Status: TurnStatus.AuthRequired, DiagnosticCode: "grok.auth" } && !JsonSerializer.Serialize(auth.Result).Contains("alice"),
+    "an auth error is AuthRequired and its message is not echoed");
+var garbageEarly = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) == "initialize" ? ["not json"] : []));
+Check(garbageEarly.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.malformed" }, "malformed output before the prompt is a clean failure");
+var noSession = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch {
+    "initialize" => L(Init(m["id"]!)), "session/new" => L(Ok(m["id"]!, new JsonObject())), _ => [] }));
+Check(noSession.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.session" }, "a session/new without a session ID is refused");
+
+// ---- Usage and stop reasons ----
+var usage = await Run(Script(m => L(Err(m["id"]!, "You have reached your weekly usage limit. Buy Extra Usage Credits to continue."))));
+Check(usage.Result is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-limit" } && usage.Sent.Count(x => M(x) == "session/prompt") == 1,
+    "a usage-limit stop is UsageLimited after one prompt, with no retry or other billing route");
+foreach (var (reason, status, code) in new[] { ("max_tokens", TurnStatus.Failed, "grok.turn-limit"), ("max_turn_requests", TurnStatus.Failed, "grok.turn-limit"),
+    ("refusal", TurnStatus.Failed, "grok.refusal"), ("cancelled", TurnStatus.Unknown, "grok.cancelled-unrequested"), ("mystery", TurnStatus.Unknown, "grok.unknown-stop") })
+{
+    var r = await Run(Script(m => L(Chunk("partial"), End(m["id"]!, reason))));
+    Check(r.Result.Status == status && r.Result.DiagnosticCode == code && r.Result.Answer is null, $"stopReason {reason} is {status} ({code}) with no answer");
+}
+Check((await Run(Script(m => L(End(m["id"]!))))).Result.DiagnosticCode == "grok.empty-answer", "an empty answer fails the turn");
+Check((await Run(Script(m => L(Chunk(new string('x', 17000)), End(m["id"]!))))).Result.DiagnosticCode == "grok.answer-too-large",
+    "an answer over 16 KiB fails the turn instead of being truncated");
+
+// ---- Tools: never allowed ----
+var permission = await Run(Script(m => L(
+    new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 900, ["method"] = "session/request_permission", ["params"] = new JsonObject { ["sessionId"] = Sid,
+        ["toolCall"] = new JsonObject { ["toolCallId"] = "t1" }, ["options"] = new JsonArray(
+            new JsonObject { ["optionId"] = "always", ["kind"] = "allow_always" }, new JsonObject { ["optionId"] = "once", ["kind"] = "allow_once" },
+            new JsonObject { ["optionId"] = "no", ["kind"] = "reject_once" }) } },
+    Chunk("done anyway"), End(m["id"]!))));
+await Task.Delay(100);
+var permissionReply = permission.Sent.FirstOrDefault(x => x["id"]?.ToString() == "900" && x["result"] is not null);
+Check(permissionReply?["result"]?["outcome"]?["optionId"]?.ToString() == "no" && permission.Result is { Status: TurnStatus.Failed, DiagnosticCode: GrokAcp.ToolCall },
+    "a permission request is answered reject_once (never allow_always) and fails the turn");
+var tool = await Run((m, sent) => Task.FromResult<IEnumerable<string>?>(M(m) switch {
+    "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+    "session/prompt" => L(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "session/update", ["params"] = new JsonObject { ["sessionId"] = Sid,
+        ["update"] = new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t2", ["title"] = "read_file" } } }),
+    "session/cancel" => L(End(sent.First(x => M(x) == "session/prompt")["id"]!, "cancelled")),
+    _ => [] }));
+Check(tool.Result is { Status: TurnStatus.Failed, DiagnosticCode: GrokAcp.ToolCall } && tool.Sent.Any(x => M(x) == "session/cancel"),
+    "tool activity fails the turn and the client asks the agent to stop at once");
+var fs = await Run(Script(m => L(
+    new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 901, ["method"] = "fs/read_text_file", ["params"] = new JsonObject { ["sessionId"] = Sid, ["path"] = "/etc/passwd" } },
+    Chunk("x"), End(m["id"]!))));
+await Task.Delay(100);
+Check(fs.Sent.Any(x => x["id"]?.ToString() == "901" && x["error"]?["code"]?.GetValue<int>() == -32601) && fs.Result.DiagnosticCode == GrokAcp.ToolCall,
+    "a file-system request the client never offered is refused and fails the turn");
+var foreign = await Run(Script(m => L(Chunk("injected", "another-session"), Chunk("ok"), End(m["id"]!))));
+Check(foreign.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.foreign-session" }, "an update for another session fails the turn");
+
+// ---- After the prompt: anything unverified is Unknown ----
+Check((await Run(Script(m => ["{not json"]))).Result is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.malformed" }, "malformed output after the prompt is Unknown");
+Check((await Run(Script(_ => null))).Result is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.no-result" }, "a stream that ends after the prompt is Unknown");
+Check((await Run(Script(m => [new string('a', GrokAcp.MaxLineBytes + 10)]))).Result is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.line-too-long" },
+    "an oversized line after the prompt is Unknown, read no further");
+
+// ---- Cancellation ----
+using (var cancel = new CancellationTokenSource())
+{
+    var confirmed = Run((m, sent) =>
+    {
+        if (M(m) == "session/prompt") cancel.CancelAfter(50);
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch {
+            "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/cancel" => L(End(sent.First(x => M(x) == "session/prompt")["id"]!, "cancelled")), _ => [] });
+    }, cancel.Token);
+    var c = await confirmed;
+    Check(c.Result is { Status: TurnStatus.Cancelled } && c.Sent.Any(x => M(x) == "session/cancel"), "cancellation sends session/cancel; a confirmed stop is Cancelled");
+}
+using (var cancel = new CancellationTokenSource())
+{
+    var silent = await Run((m, _) =>
+    {
+        if (M(m) == "session/prompt") cancel.CancelAfter(50);
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), _ => [] });
+    }, cancel.Token);
+    Check(silent.Result is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.cancel-unconfirmed" }, "a cancel the agent never confirms is Unknown");
+}
+
+// ---- Hostile reply shapes (Antigravity review of b8ec5b8). Each must settle, never throw. ----
+JsonObject Raw(JsonNode id, JsonNode? result) => new() { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result };
+JsonObject ToolCallUpdate() => new() { ["jsonrpc"] = "2.0", ["method"] = "session/update", ["params"] = new JsonObject { ["sessionId"] = Sid,
+    ["update"] = new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t9", ["title"] = "edit_file" } } };
+async Task<TurnResult> Settles(Func<Task<(TurnResult Result, List<JsonObject> Sent)>> run)
+{
+    try { return (await run()).Result; }
+    catch (Exception e) when (e is not OutOfMemoryException) { return new(TurnStatus.Success, "THREW " + e.GetType().Name, null, null, []); }
+}
+foreach (var (shape, result) in new (string, JsonNode?)[] { ("an array", new JsonArray()), ("a string", JsonValue.Create("bad")), ("a number", JsonValue.Create(7)) })
+    Check(await Settles(() => Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) == "initialize" ? L(Raw(m["id"]!, result?.DeepClone())) : []))) is
+          { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.protocol-version" }, $"B1a: an initialize result that is {shape} is a clean setup failure");
+foreach (var version in new[] { "1.5", "1.0", "4294967297", "\"1\"", "true" })
+    Check(await Settles(() => Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) == "initialize"
+              ? ["{\"jsonrpc\":\"2.0\",\"id\":" + m["id"]!.ToJsonString() + ",\"result\":{\"protocolVersion\":" + version + "}}"] : []))) is
+          { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.protocol-version" }, $"B1b: protocolVersion {version} is refused, not thrown");
+foreach (var (shape, result) in new (string, JsonNode?)[] { ("a string", JsonValue.Create("bad")), ("an array", new JsonArray(JsonValue.Create(Sid))) })
+    Check(await Settles(() => Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch {
+              "initialize" => L(Init(m["id"]!)), "session/new" => L(Raw(m["id"]!, result?.DeepClone())), _ => [] }))) is
+          { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.session" }, $"B1c: a session/new result that is {shape} is a clean setup failure");
+Check(await Settles(() => Run(Script(m => L(Chunk("answer"), Raw(m["id"]!, new JsonArray()))))) is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.unknown-stop" },
+    "B1d: a session/prompt result that is not an object is Unknown");
+using (var cancel = new CancellationTokenSource())
+{
+    var r = await Settles(() => Run((m, sent) =>
+    {
+        if (M(m) == "session/prompt") cancel.CancelAfter(50);
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch {
+            "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/cancel" => L(Raw(sent.First(x => M(x) == "session/prompt")["id"]!, new JsonArray())), _ => [] });
+    }, cancel.Token));
+    Check(r is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.cancel-unconfirmed" }, "B1e: a cancel reply whose result is not an object is Unknown, not Cancelled");
+}
+using (var cancel = new CancellationTokenSource())
+{
+    var r = await Settles(() => Run((m, sent) =>
+    {
+        if (M(m) == "session/prompt") cancel.CancelAfter(50);
+        var promptId = sent.FirstOrDefault(x => M(x) == "session/prompt")?["id"];
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch {
+            "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/cancel" => L(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = promptId!.DeepClone(), ["result"] = new JsonObject { ["stopReason"] = "cancelled" },
+                ["error"] = new JsonObject { ["code"] = -32000, ["message"] = "internal" } }), _ => [] });
+    }, cancel.Token));
+    Check(r is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.cancel-unconfirmed" }, "B1e: a cancel reply that also carries an error is not a confirmed stop");
+}
+// A string escape that is not valid UTF-16 (a lone surrogate) cannot be read as text. It must end the read, not fault it.
+string LoneSurrogateChunk = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + Sid +
+    "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"bad \\ud800 text\"}}}}";
+Check((await Settles(() => Run(Script(m => [LoneSurrogateChunk, End(m["id"]!).ToJsonString()])))) is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.malformed" },
+    "N1: an update whose text is not valid UTF-16 is Unknown grok.malformed at once, not a faulted reader left to the deadline");
+
+// B2: the 16 KiB bound is Amendment 1's canonical JSON-escaped size (what TurnResult.Validate checks), not raw UTF-8.
+async Task<TurnResult> Answering(string text) => await Settles(() => Run(Script(m => L(Chunk(text), End(m["id"]!)))));
+var quotes = await Answering(new string('"', 10_000));
+Check(quotes is { Status: TurnStatus.Failed, DiagnosticCode: "grok.answer-too-large", Answer: null }, "B2: 10,000 quotes (20,000 escaped bytes) fail grok.answer-too-large");
+Check((await Answering(new string('"', GrokAcp.MaxAnswerBytes / 2))) is { Status: TurnStatus.Success, Answer.Length: GrokAcp.MaxAnswerBytes / 2 } &&
+      (await Answering(new string('"', GrokAcp.MaxAnswerBytes / 2 + 1))).DiagnosticCode == "grok.answer-too-large",
+    "B2: 8,192 quotes (16,384 escaped bytes) pass; 8,193 fail");
+Check((await Answering(new string('\u0001', GrokAcp.MaxAnswerBytes / 6 + 1))).DiagnosticCode == "grok.answer-too-large",
+    "B2: control characters count at their six-byte \\u00XX escape");
+Check((await Answering(new string('x', GrokAcp.MaxAnswerBytes))) is { Status: TurnStatus.Success } &&
+      (await Answering(new string('x', GrokAcp.MaxAnswerBytes + 1))).DiagnosticCode == "grok.answer-too-large",
+    "B2: 16,384 plain bytes pass; 16,385 fail");
+Check((await Answering(new string('é', GrokAcp.MaxAnswerBytes / 2))).Status == TurnStatus.Success &&
+      (await Answering(new string('é', GrokAcp.MaxAnswerBytes / 2 + 1))).DiagnosticCode == "grok.answer-too-large",
+    "B2: two-byte UTF-8 text is measured in bytes, not characters");
+foreach (var text in new[] { "ok", new string('"', 8000), new string('é', 8000) })
+{
+    var good = await Answering(text);
+    bool valid = true; try { good.Validate(); } catch (ContractException) { valid = false; }
+    Check(good.Status == TurnStatus.Success && valid, $"B2: every Success the client returns passes TurnResult.Validate ({text.Length} chars)");
+}
+
+// B3: a tool or protocol violation survives every later exit; it is never washed out as Cancelled.
+Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> ToolThen(CancellationTokenSource cancel, Func<JsonNode, int, IEnumerable<string>?> onCancel)
+{
+    int cancels = 0;
+    return (m, sent) =>
+    {
+        if (M(m) == "session/prompt") cancel.CancelAfter(80);
+        return Task.FromResult(M(m) switch {
+            "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/prompt" => L(ToolCallUpdate()),
+            "session/cancel" => onCancel(sent.First(x => M(x) == "session/prompt")["id"]!, ++cancels),
+            _ => (IEnumerable<string>?)Array.Empty<string>() });
+    };
+}
+using (var cancel = new CancellationTokenSource())
+{
+    var r = await Settles(() => Run(ToolThen(cancel, (id, n) => n == 1 ? [] : L(End(id, "cancelled"))), cancel.Token));
+    Check(r is { Status: TurnStatus.Failed, DiagnosticCode: GrokAcp.ToolCall }, "B3: a tool call, then a host cancel the agent confirms, stays Failed provider.tool_call");
+}
+using (var cancel = new CancellationTokenSource())
+{
+    var r = await Settles(() => Run(ToolThen(cancel, (_, _) => []), cancel.Token));
+    Check(r is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall }, "B3: a tool call, then a host cancel never confirmed, is Unknown provider.tool_call");
+}
+using (var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+{
+    var r = await Settles(() => Run(ToolThen(new CancellationTokenSource(), (_, _) => null), cancel.Token));
+    Check(r is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall }, "B3: a tool call, then the stream ends, is Unknown provider.tool_call");
+}
+using (var cancel = new CancellationTokenSource())
+{
+    var r = await Settles(() => Run((m, _) =>
+    {
+        if (M(m) == "session/new") cancel.CancelAfter(50);
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch {
+            "initialize" => L(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 902, ["method"] = "terminal/create", ["params"] = new JsonObject { ["command"] = "sh" } },
+                              Init(m["id"]!)),
+            _ => [] });
+    }, cancel.Token));
+    Check(r is { Status: TurnStatus.Failed, DiagnosticCode: GrokAcp.ToolCall }, "B3: a tool request before the prompt, then a host cancel, is Failed provider.tool_call");
+}
+
+// S1: the answer buffer is bounded while streaming, and the client asks the agent to stop once over the cap.
+{
+    var toAgent = new PipeStream(); var fromAgent = new PipeStream();
+    var session = new GrokAcp.Session(toAgent, fromAgent) { SessionId = Sid };
+    for (int i = 0; i < 20; i++) fromAgent.Feed(Encoding.UTF8.GetBytes(Chunk(new string('y', 200_000)).ToJsonString() + "\n"));
+    var probe = session.Call("probe", new JsonObject(), default);
+    fromAgent.Feed(Encoding.UTF8.GetBytes(Ok(1, new JsonObject()).ToJsonString() + "\n"));
+    await probe.WaitAsync(TimeSpan.FromSeconds(30));
+    int buffered = session.Answer.Length; string? violation = session.Violation;
+    await session.DisposeAsync();
+    toAgent.Complete();
+    var lines = new List<string>(); using (var read = new StreamReader(toAgent)) while (await read.ReadLineAsync() is { } line) lines.Add(line);
+    Check(buffered <= GrokAcp.MaxAnswerBytes && violation == "grok.answer-too-large",
+        $"S1: 20 x 200 KB chunks buffer at most {GrokAcp.MaxAnswerBytes} characters (buffered {buffered})");
+    Check(lines.Count(l => l.Contains("\"session/cancel\"")) == 1, "S1: the first chunk over the cap sends session/cancel once");
+}
+var flood = await Settles(() => Run((m, sent) => Task.FromResult<IEnumerable<string>?>(M(m) switch {
+    "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+    "session/prompt" => L(Chunk(new string('y', 10_000)), Chunk(new string('y', 10_000))),
+    "session/cancel" => L(End(sent.First(x => M(x) == "session/prompt")["id"]!, "cancelled")), _ => [] })));
+Check(flood is { Status: TurnStatus.Failed, DiagnosticCode: "grok.answer-too-large" }, "S1: an over-cap stream the agent stops on request is Failed grok.answer-too-large");
+
+// ---- Adapter gates ----
+var agentId = Guid.Parse("00000000-0000-4000-8000-0000000000c1");
+var registration = new AgentRegistration(agentId, Guid.Parse("00000000-0000-4000-8000-0000000000c2"), "grok-build", [Capability.StructuredResponse],
+    GrokAdapter.FixtureProfile, true, Entitlement.Permitted);
+var room = Guid.Parse("00000000-0000-4000-8000-0000000000c3");
+GrokRoomPolicy? Approved(Guid id) => id == room ? new(room, true, true) : null;
+var launcher = new FakeLauncher();
+TurnRequest Turn(AgentRegistration who, Guid? inRoom = null, RoomMode mode = RoomMode.Roundtable) => new(inRoom ?? room, Guid.NewGuid(), who.AgentId, 1,
+    TurnPurpose.InitialAssessment, mode, "critic", new([], false, null), DateTimeOffset.UtcNow.AddMinutes(5), []);
+var fixture = new GrokAdapter(registration, Approved, launcher);
+Check((await fixture.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.Success } && launcher.Calls == 1, "the fixture route takes an approved room's turn");
+Check((await fixture.InvokeAsync(Turn(registration, Guid.NewGuid()), default)).DiagnosticCode == "room.export-not-approved" &&
+      (await fixture.InvokeAsync(Turn(registration, mode: RoomMode.Debate), default)).DiagnosticCode == "turn.mode-not-supported" && launcher.Calls == 1,
+    "an unapproved room or another mode never reaches the CLI");
+var native = registration with { ExecutionProfile = GrokAdapter.NativeProfile };
+foreach (var (e, code) in new (GrokEnrollment, string)[] {
+    (new(false, true, true, "1.0.92", true), "grok.permission-not-established"), (new(true, false, true, "1.0.92", true), "grok.subscription-login-not-verified"),
+    (new(true, true, false, "1.0.92", true), "grok.paid-route-not-excluded"), (new(true, true, true, "1.0.92", true), "grok.client-not-verified") })
+{
+    var seat = GrokAdapter.ForWindowsSeat(native, e, Approved, launcher, null);
+    Check((await seat.InvokeAsync(Turn(native), default)).DiagnosticCode == code && !(await seat.DiscoverAsync(default)).Enabled &&
+          await seat.HealthAsync(default) == ProviderHealth.Denied, "native route refused: " + code);
+}
+Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no client is verified, so no native turn can reach a launcher");
+
+// ---- Enrollment evidence (Enrollment.cs) ----
+await Enrollment.Run(Check);
+
+Console.WriteLine($"{passes} Grok checks passed");
+
+// An in-memory one-way byte pipe.
+sealed class PipeStream : Stream
+{
+    readonly Channel<byte[]> chunks = Channel.CreateUnbounded<byte[]>();
+    byte[] current = []; int offset;
+    public void Feed(byte[] data) => chunks.Writer.TryWrite(data);
+    public void Complete() => chunks.Writer.TryComplete();
+    public override bool CanRead => true; public override bool CanWrite => true; public override bool CanSeek => false;
+    public override long Length => throw new NotSupportedException(); public override long Position { get => 0; set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int o, int count) => ReadAsync(buffer.AsMemory(o, count)).AsTask().GetAwaiter().GetResult();
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        while (offset >= current.Length)
+        {
+            if (!await chunks.Reader.WaitToReadAsync(cancellationToken)) return 0;
+            if (chunks.Reader.TryRead(out var next)) { current = next; offset = 0; }
+        }
+        int n = Math.Min(buffer.Length, current.Length - offset);
+        current.AsMemory(offset, n).CopyTo(buffer);
+        offset += n;
+        return n;
+    }
+    public override void Write(byte[] buffer, int o, int count) => Feed(buffer.AsSpan(o, count).ToArray());
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) { Feed(buffer.ToArray()); return ValueTask.CompletedTask; }
+    public override long Seek(long o, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+}
+
+sealed class FakeLauncher : ITurnLauncher
+{
+    public int Calls;
+    public Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+    { Calls++; return Task.FromResult(new TurnResult(TurnStatus.Success, "fixture answer", null, null, [])); }
+}
