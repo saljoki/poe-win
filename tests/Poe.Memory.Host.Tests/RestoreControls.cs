@@ -10,6 +10,21 @@ internal static class RestoreControls
         foreach (var entry in Directory.GetFiles(from)) File.Copy(entry, Path.Combine(to, Path.GetFileName(entry)));
     }
 
+    internal static void CloneEnrolled(Fixture original, Fixture clone)
+    {
+        CopyClosed(original.DirectoryPath, clone.DirectoryPath);
+        CopyClosed(original.ControlDirectory, clone.ControlDirectory);
+        // A clone on another machine can retain the identical absolute path. Here the two
+        // private fixture roots share a machine, so translate just the machine-local path.
+        using (var db = Open(clone.DirectoryPath, "project-memory.sqlite"))
+        using (var bind = db.CreateCommand())
+        {
+            bind.CommandText = "UPDATE host_binding SET authority_path=$path WHERE singleton=1";
+            bind.Parameters.AddWithValue("$path", Path.Combine(clone.ControlDirectory, "project-memory-control.sqlite"));
+            if (bind.ExecuteNonQuery() != 1) throw new Exception("Missing fixture binding");
+        }
+    }
+
     static void Refuses<T>(Action action, Action<bool, string> check, string name) where T : Exception
     {
         try { action(); } catch (T) { check(true, name); return; }

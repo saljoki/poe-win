@@ -112,7 +112,20 @@ internal static class FreshnessChecks
                 catch (IOException) { check(true, "an ambiguous witness reservation refuses the mutation"); }
             }
             f.Freshness.LoseReply = false;
-            Refuses(() => f.Start(f.Source).Dispose(), check, "a reserved generation ahead of rolled-back SQLite cannot start");
+            var pending = f.Freshness.Current!;
+            check(pending.Phase == MemoryCheckpointPhase.Pending && pending.PredecessorGeneration == 0 &&
+                pending.PredecessorReservationId is null, "lost reservation reply retains the exact genesis predecessor");
+            f.Freshness.FailFinalize = true;
+            RetentionLifecycle.Refuses<IOException>(() => f.Start(f.Source).Dispose(), check,
+                "unavailable witness withholds startup after the abandonment receipts have committed locally");
+            check(f.Freshness.Current == pending, "failed abandonment acknowledgment leaves the reservation pending");
+            f.Freshness.FailFinalize = false;
+            using var recovered = f.Start(f.Source);
+            check(recovered.Export(f.Session).Length == 0 && f.Freshness.Current == pending.Abandoned(),
+                "restart finalizes the distinct abandonment receipt without promoting unacknowledged data");
+            f.Publish(recovered, f.Candidate);
+            check(recovered.Export(f.Session).Length == 1 && f.Freshness.Current!.Generation > pending.Generation,
+                "a fresh promotion after abandonment uses a later generation");
         }
 
         using (var live = new Fixture())

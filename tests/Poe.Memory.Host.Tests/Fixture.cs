@@ -105,6 +105,7 @@ internal sealed class Witness(MemoryCheckpoint initial) : IMemoryFreshness
     public bool UnavailableOnAdvance, DropAdvance, LoseReply, FailFinalize;
     public bool ReadUnavailable;
     public Action? OnRead;
+    public Action<MemoryCheckpoint, MemoryCheckpoint>? BeforeAdvance;
     public MemoryCheckpoint? Read()
     {
         OnRead?.Invoke();
@@ -113,6 +114,7 @@ internal sealed class Witness(MemoryCheckpoint initial) : IMemoryFreshness
     public void Advance(MemoryCheckpoint expected, MemoryCheckpoint next)
     {
         if (UnavailableOnAdvance || (FailFinalize && next.Phase == MemoryCheckpointPhase.Committed)) throw new IOException("Fixture checkpoint unavailable");
+        BeforeAdvance?.Invoke(expected, next);
         if (Current != expected || !expected.CanAdvanceTo(next))
             throw new InvalidOperationException("Stale fixture checkpoint");
         if (!DropAdvance) Current = next;
