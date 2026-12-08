@@ -7,7 +7,7 @@ using Poe.Contracts;
 using Poe.Memory.Host;
 using PoeWin;
 
-internal static class MemoryWitnessChecks
+internal static partial class MemoryWitnessChecks
 {
     static readonly Guid Slot = Guid.NewGuid(), Lineage = Guid.NewGuid();
     static readonly MemoryCheckpoint Genesis = new(Lineage, 0);
@@ -20,6 +20,7 @@ internal static class MemoryWitnessChecks
         public string Tag = "\"a\"";
         public bool Race, LosePut, Chunked, Disposed;
         public int Requests;
+        public Action<HttpResponseMessage>? OnCreated;
         public readonly List<string> PutBodies = [];
         public int Writes => PutBodies.Count;
         public long? DeclaredLength;
@@ -47,14 +48,17 @@ internal static class MemoryWitnessChecks
             if (request.Method != HttpMethod.Put || request.Headers.GetValues("x-ms-blob-type").Single() != "BlockBlob") throw new InvalidOperationException();
             if (Race) { Race = false; Tag = "\"raced\""; ServedTag = new(Tag); }
             if (request.Headers.IfMatch.SingleOrDefault()?.Tag != Tag || Bytes == null)
-                return new(HttpStatusCode.PreconditionFailed);
-            if (PutStatus.HasValue) return new(PutStatus.Value);
+                return new(HttpStatusCode.PreconditionFailed) { Headers = { ETag = ServedTag } };
+            if (PutStatus.HasValue) return new(PutStatus.Value) { Headers = { ETag = new("\"wrong-status\"") } };
             Bytes = await request.Content!.ReadAsStringAsync(ct);
             PutBodies.Add(Bytes);
             Tag = "\"" + Writes + "\"";
             ServedTag = new(Tag);
             if (LosePut) throw new HttpRequestException("private diagnostic fixture");
-            return new(HttpStatusCode.Created);
+            var created = new HttpResponseMessage(HttpStatusCode.Created);
+            created.Headers.ETag = ServedTag;
+            OnCreated?.Invoke(created);
+            return created;
         }
 
         protected override void Dispose(bool disposing) { Disposed = true; base.Dispose(disposing); }
@@ -315,6 +319,7 @@ internal static class MemoryWitnessChecks
 
     internal static void Run()
     {
+        VerifyWriteReceipts();
         var store = new Store();
         using var witness = Make(store);
         var pending = new MemoryCheckpoint(Lineage, 1, Guid.NewGuid(), MemoryCheckpointPhase.Pending, 0, null, Guid.NewGuid());

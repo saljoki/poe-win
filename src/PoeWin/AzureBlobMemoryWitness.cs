@@ -125,15 +125,22 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
         return request;
     }
 
+    static EntityTagHeaderValue StrongTag(HttpResponseMessage response)
+    {
+        if (!response.Headers.NonValidated.TryGetValues("ETag", out var values) || values.Count != 1 ||
+            !EntityTagHeaderValue.TryParse(values.First(), out var tag) || tag.IsWeak || tag.Tag == "*")
+            throw Unavailable();
+        return tag;
+    }
+
     async Task<(MemoryCheckpoint? Checkpoint, EntityTagHeaderValue? Tag)> ReadCurrent(CancellationToken ct)
     {
         using var request = await Request(HttpMethod.Get, ct).ConfigureAwait(false);
         request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound) return (null, null);
-        var tag = response.Headers.ETag;
-        if (response.StatusCode != HttpStatusCode.OK || tag is null || tag.IsWeak || tag.Tag == "*" ||
-            response.Content.Headers.ContentLength > MaxBytes) throw Unavailable();
+        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentLength > MaxBytes) throw Unavailable();
+        var tag = StrongTag(response);
         using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         var bytes = new byte[MaxBytes + 1];
         var count = await stream.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false, ct).ConfigureAwait(false);
@@ -172,6 +179,11 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
             ct.ThrowIfCancellationRequested();
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.StatusCode != HttpStatusCode.Created) throw Unavailable();
+            var writtenTag = StrongTag(response);
+            if (writtenTag.Equals(tag)) throw Unavailable();
+            // A restored copy of this write has different evidence even before the host's first read-back.
+            lastCheckpoint = next;
+            lastTag = writtenTag;
             return true;
         });
     }
