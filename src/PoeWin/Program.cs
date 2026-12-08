@@ -554,6 +554,34 @@ internal static class RoomsPilot
         return version;
     }
 
+    static SqliteRoomStore OpenRoomStore(string path)
+    {
+        if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("An absolute Rooms directory is required");
+        var dir = new DirectoryInfo(path);
+        if (!dir.Exists)
+        {
+            // Only create the final child of an existing protected directory. Existing store
+            // directories keep their ACLs and pass the store's usual ownership and link checks.
+            var parent = dir.Parent;
+            if (parent == null || !parent.Exists || dir.LinkTarget != null)
+                throw new UnauthorizedAccessException("Rooms data requires an existing private parent.");
+            if (File.Exists(path)) throw new UnauthorizedAccessException("Rooms data requires a directory.");
+            CheckPrivate(parent);
+            if (OperatingSystem.IsWindows())
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                var owner = identity.User ?? throw new UnauthorizedAccessException("Missing Rooms account SID.");
+                var acl = new DirectorySecurity();
+                acl.SetAccessRuleProtection(true, false);
+                acl.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                dir.Create(acl);
+            }
+            else Directory.CreateDirectory(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        return new SqliteRoomStore(path);
+    }
+
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
         IReadOnlyList<SeatActivation>? seats = null)
     {
@@ -596,7 +624,7 @@ internal static class RoomsPilot
                 ClientCertificateValidation = (peer, _, _) => OperatorConsole.Authorized(peer, options.OperatorCertificate)
             }));
         });
-        builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data));
+        builder.Services.AddSingleton<IRoomStore>(_ => OpenRoomStore(data));
         // With one seat the second participant is the first synthetic one (decision 21).
         var synthetic = Ids.Take(2 - seats.Count).ToArray();
         builder.Services.AddSingleton<IRoomPolicy>(new PilotPolicy(actor,
