@@ -12,6 +12,8 @@ foreach(var channel in Enum.GetValues<ChatChannel>())
     try {await Run(channel,dir);}
     finally {Directory.Delete(dir,true);}
 }
+// C22: mounted workers, host composition and read connectors over fake transports.
+await WorkerChecks.RunAll(Check);
 Console.WriteLine($"{checks} channel checks passed");
 
 async Task Run(ChatChannel kind,string dir)

@@ -1,6 +1,75 @@
 # Private Rooms over Telegram and WhatsApp
 
-C12 provides an optional creator-only bridge into `IRoomService` v1. A host that does not construct a bridge has no remote Rooms surface. A constructed bridge defaults to disabled. The current implementation contains no polling, webhook listener, network client, credential loader, model call, shell, or externally reachable endpoint. The existing Telegram notifications and WhatsApp/Claude conversation continue to use their own configuration and state. [Issue #44](https://github.com/saljoki/poe-win/issues/44) · [Frozen contract](contracts.md)
+C12 provides an optional creator-only bridge into `IRoomService` v1. C22 mounts it on one independent transport worker per enrolled account, with protected durable receipts, grant checks, credential screening and a narrow read-connector contract. A host that does not compose `ChannelHost` has no remote Rooms surface, and every route is off until the operator enables it. This package contains no network client, webhook listener, credential loader, model call, shell or externally reachable endpoint: the transport is an interface that C27 supplies, and the tests use in-memory fakes. The existing Telegram notifications and WhatsApp/Claude conversation keep their own accounts, configuration and state, and are unchanged. [Issue #44](https://github.com/saljoki/poe-win/issues/44) · [Issue #119](https://github.com/saljoki/poe-win/issues/119) · [Frozen contract](contracts.md) · [v2 contract](../specs/rooms-v2-contract.md)
+
+## Mounted workers and the owner gate (C22)
+
+`ChannelHost.Create(configuration, mounts, rooms, reservedLanes)` builds one `ChannelWorker` per `ChannelMount(route, transport, policy)`. Each route reports `Started`, `Disabled` or `Refused` with a fixed reason and a hashed destination ID, never an address.
+
+| Condition | Result |
+|---|---|
+| Host feature `channels.telegram` or `channels.whatsapp` not enabled in the C26 `HostConfiguration` | `Disabled` (`feature-off`). The transport and store are never touched |
+| The account is one of the host's reserved lanes (the alert bot, the WhatsApp Claude chat agent) | `Refused` (`reserved-lane`). The Rooms worker never polls an existing lane |
+| A second route for the same channel and account | `Refused` (`duplicate-account`) |
+| `transport.Live` is true and `channels.live` is not enabled | `Refused` (`live-not-approved`) |
+| The store or bridge cannot open (relative, linked, foreign, held by another worker) | `Refused` (`open-failed`). Other routes still start |
+
+**Owner gate for a live pilot.** Nothing in this PR is live. A real Telegram or WhatsApp delivery needs all of: a reviewed C27 transport implementing `IChannelTransport` with `Live = true`; a separately enrolled bot or agent account for Rooms (never the alert bot token or the chat agent key); the owner enabling the channel feature **and** `channels.live`; a protected receipt directory and store path; an active enrollment (`ChannelPolicy.Enabled`); channel grants and, for anything outbound, an egress grant. The live feature never enables a channel by itself. Disable by turning off either feature, revoking the grants or disabling the enrollment; the next command is refused.
+
+Each worker runs `RunAsync` on its own task. A batch is enumerated once, with its 64-event bound enforced while enumerating (its `Count` is never trusted), off the worker's own path and under the poll timeout (60 seconds by default). A failed poll, a missing or oversized batch, a batch enumerator that throws or never finishes, a hung transport, a send outage, a store fault or a room-service fault is recorded as a fixed audit code and contained in that worker. It never blocks another channel or the room service, and no exception escapes `HandleAsync` or `RunAsync` except the caller's own cancellation. Stop `RunAsync`, then dispose; a worker with an outstanding delivery keeps its lease until the delivery settles.
+
+### Events
+
+The transport returns `InboundEvent(bytes, verified)`. `verified` is the transport's own authentication of the account, sender and direct conversation, never a field of the event. The worker:
+
+1. refuses everything while the enrollment is disabled, before parsing. Whenever a disabled enrollment is observed, the selection is dropped, as in C12: after re-enabling, the creator must send a fresh `/room select`;
+2. refuses an unverified event and a foreign sender **before** any durable step, so a forged copy cannot use up a real event's ID;
+3. leaves ordinary text alone: only the exact `/room ` prefix is for Rooms. It is not claimed, answered, forwarded or audited;
+4. refuses a command containing credential-like text (the host's `SecretScan.Matches` plus built-in Telegram bot token, GitHub, OpenAI-style, xAI, Google, Meta access-token, bearer and private-key patterns). A screen that throws counts as a match;
+5. claims the event in the store (SHA-256 of channel, account, creator and provider message ID). A second delivery of the same event is `Duplicate` forever, across restarts and even if the C12 journal is reset. The bridge's own five-minute journal still applies underneath;
+6. passes it to the C12 bridge and records the outcome.
+
+A refused or duplicate event gets no acknowledgement from the worker. Delivery stays at most once: a crash after the claim leaves the outcome unknown, and the operator checks local history before sending a fresh command.
+
+### Grants
+
+`ChannelPolicy.Access(destinationId, room)` returns the host's current `ChannelGrant(GrantId, DestinationId, RoomId, Operations, Revision, ExpiresUtc)`. A command is refused unless the grant names this destination and room, includes the operation, has a revision of at least 1 and a UTC expiry in the future. Two pins make a stale grant fail:
+
+- **Per command.** Every check within one command must see the same grant ID and revision. A grant revised between the bridge's checks refuses the command.
+- **Per selection.** After `select`, other operations need the exact grant the selection was made under. A revised, reissued or replaced grant needs a fresh `/room select`.
+
+Anything outbound with room data (`status`, `show`) also needs a live, room-wide C26 `Grant` from `ChannelPolicy.EgressGrants(room)` carrying `network.egress` and `ResourceScope(Destination, destinationId, Export)`. A grant for another destination, room, a single agent or turn, an expired grant, a null entry or one that fails `Validate` is ignored. A grant list longer than 64 entries is refused whole. The egress grant is pinned per command too. `destinationId` is `ChannelWorker.DestinationId(destination)`: `chan-` and 40 hex characters of SHA-256 over the channel, account and creator, so grants and logs never carry a phone number or Telegram ID.
+
+### Consent and screening before anything leaves
+
+`show` content needs, in order: the channel grant and egress grant; the host's `ApproveExport` for that exact message and destination (no callback means no content); and a clean secret screen of the content. Then every outbound text, including status and fixed acknowledgements, is screened again and claimed in the store (`Claimed`, then `Sent` or `Failed`) before one transport attempt. A flagged text is withheld before any receipt or send (`delivery.secret-withheld`). A second attempt for the same event fails closed; an uncertain or failed delivery is never resent. The transport receives only the enrolled creator, never a destination chosen by a command.
+
+There is still no route for starting, resuming, cancelling, publishing, tool use, exporting, approving or listing rooms. A channel cannot forward a credential into a room or out of one.
+
+### Protected store
+
+`ChannelStore` follows the C16 receipt store pattern: SQLite with WAL and `synchronous=FULL`, `application_id` `0x506F6543` (`PoeC`) and `user_version` 1, an owner marker and an exact schema comparison before any write. It refuses a relative path, a linked file or ancestor, a foreign or altered database and an unclaimed file with header IDs. It opens with exclusive locking, so a second worker on the same store cannot claim events. On Unix the file is created owner-only; on Windows it inherits the protected directory ACL that C27 provisions. Triggers keep the audit append-only and make inbound claims, ingress intents and delivery receipts undeletable and final once completed.
+
+| Table | Holds |
+|---|---|
+| `inbound` | Event digest, channel, claim time and outcome |
+| `ingress` | C12 `IngressAudit` (channel, actor, room, post key) and the committed room version. This is the protected local audit store C12 asks for: `FindIngress(postKey)` reconciles an intent against the canonical `postMessage` receipt |
+| `deliveries` | Event digest, SHA-256 of the text, and state |
+| `audit` | Time, channel, optional room ID and a fixed code |
+
+The store holds no message text, creator address, account name, provider ID or credential. It grows by a small row per command; retention and backup are C27 decisions. Restoring an old copy or deleting it removes replay evidence: treat it like the C12 journal and the C28 policy store.
+
+## Approved read connectors (C22)
+
+`ConnectorRegistry` is the plug-in boundary for external **read** sources. An `IReadConnector` has only `Descriptor` and `ReadAsync(sourceId, limit)`: no send, write, list or account call.
+
+- `ConnectorDescriptor(ConnectorId, Kind, Version, Sources, MaxItems, MaxItemBytes)` names 1–8 exact sources. Broad names (`all`, `any`, `everything`, `account`, `inbox`, `me`, `default`, `global`), path-like names and repeats are refused. At most 20 items of at most 4,096 UTF-8 bytes per read.
+- `Register` needs a `ConnectorApproval` naming the connector, the descriptor's `Digest()`, one room, a non-empty approver and a future UTC expiry. A registration is never silently replaced. `Revoke` removes it.
+- Each `ReadAsync(room, connector, source)` needs the approval's room, an unexpired approval, an unchanged descriptor, an approved source, and a live room-wide C26 grant carrying `tools.read` and `ResourceScope(Tool, connectorId, Read)`. The checks run again after the read; a revocation during the read releases nothing.
+- Output is enumerated once, with the item bound enforced while enumerating (its `Count` is never trusted), off the caller's path and under the read deadline. More items than approved, or items from another source, oversized, without an ID or with a local time, make the whole read `Denied`. A throwing or hanging enumerator is `Unavailable`. Null grant entries are skipped, and a grant list longer than 64 entries is refused. Credential-like items are withheld and counted. A slow (10 seconds by default) or failing connector is `Unavailable`.
+
+Items are untrusted content. The registry never interprets them, and the host may post them only as room evidence by an operator action. Choosing and enrolling a real connector is C32 (#128) and needs owner approval.
+
 
 ## Operator commands
 
@@ -43,6 +112,6 @@ Delivery is at most one attempt per accepted event. The receipt precedes all eff
 
 ## Checks and integration
 
-Run `dotnet run --project tests/Poe.Collaboration.Channels.Tests -c Release`. The tests exercise both native event shapes through the same public bridge, a temporary receipt journal, a synthetic v1 service and an in-memory sender. They require no accounts, credentials, network, provider or paid service.
+Run `dotnet run --project tests/Poe.Collaboration.Channels.Tests -c Release`. The tests exercise both native event shapes through the same public bridge, a temporary receipt journal, a synthetic v1 service and an in-memory sender. The C22 checks drive fake Telegram and WhatsApp transports through `ChannelWorker` and `ChannelHost`: verified creator, replay across restart and journal reset, wrong room, stale grant, delivery outage and hang, secret screening and consent, the ACL drill, store protections, host gates and the connector boundary. They require no accounts, credentials, phone numbers, network, provider or paid service.
 
-C11 owns the host reference, authenticated receiver/sender, isolated worker lifecycle, local consent UI, grant revocation, protected state, and confirmation that the ordinary Claude lane and existing notifications keep their delivery behavior. A real Telegram or WhatsApp delivery requires separate operator consent, reviewed deployment configuration and independent verification. This implementation is new to poe-win and imports no Linux implementation. [Epic #32](https://github.com/saljoki/poe-win/issues/32)
+C27 (C11's successor for host composition) owns the host reference, the real authenticated `IChannelTransport`, feature configuration, the reserved-lane list, protected directories and ACLs, the local consent UI, grant issue and revocation, and confirmation that the ordinary Claude lane and existing notifications keep their delivery behavior. A real Telegram or WhatsApp delivery requires separate operator consent, reviewed deployment configuration and independent verification. This implementation is new to poe-win and imports no Linux implementation. [Epic #32](https://github.com/saljoki/poe-win/issues/32)
