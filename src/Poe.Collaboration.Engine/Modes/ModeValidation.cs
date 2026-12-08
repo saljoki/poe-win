@@ -60,20 +60,25 @@ public static class ModeLifecycle
     };
 
     /// <summary>
-    /// Normalizes optional default <see cref="ImmutableArray{T}"/> fields on a <see cref="ModeMessage"/>
-    /// so canonical JSON serialization never throws on callers that omit optional constructor arguments.
+    /// Validates required collection and visibility fields on a <see cref="ModeMessage"/> and normalizes
+    /// optional default <see cref="ModeMessage.Citations"/> to empty so canonical JSON serialization succeeds
+    /// when callers omit optional constructor arguments.
     /// </summary>
     public static ModeMessage NormalizeMessage(ModeMessage message)
     {
         if (message is null) throw new ContractException(ErrorCode.InvalidInput);
-        if (!message.RecipientIds.IsDefault && !message.Disagreements.IsDefault && !message.Citations.IsDefault)
+        if (message.RecipientIds.IsDefault || message.Disagreements.IsDefault)
+            throw new ContractException(ErrorCode.InvalidInput);
+        if (!Enum.IsDefined(message.SenderKind) || !Enum.IsDefined(message.Kind) || !Enum.IsDefined(message.Visibility))
+            throw new ContractException(ErrorCode.InvalidInput);
+        if (message.Visibility == Visibility.Recipients &&
+            (message.RecipientIds.IsEmpty || message.RecipientIds.Any(id => id == Guid.Empty)))
+            throw new ContractException(ErrorCode.InvalidInput);
+        if (message.Visibility != Visibility.Recipients && !message.RecipientIds.IsEmpty)
+            throw new ContractException(ErrorCode.InvalidInput);
+        if (!message.Citations.IsDefault)
             return message;
-        return message with
-        {
-            RecipientIds = message.RecipientIds.IsDefault ? [] : message.RecipientIds,
-            Disagreements = message.Disagreements.IsDefault ? [] : message.Disagreements,
-            Citations = message.Citations.IsDefault ? [] : message.Citations
-        };
+        return message with { Citations = [] };
     }
 
     /// <summary>

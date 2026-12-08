@@ -705,6 +705,229 @@ public static class ModeChecks
                 "explicit Unknown returned during operator-cancel cleanup grace is preserved verbatim and pauses with turnUnknown");
         }
 
+        // 11. Codex review 6237013926 regressions:
+        //     (1) blocked synchronous cancellation callback on both operator cancel and turn deadline,
+        //     (2) strict rejection of malformed required brief collections while normalizing optional Citations,
+        //     (3) configured credential diagnostic screening on Unknown, Failed, and Success through ModeSessionDriver.
+        {
+            var okPolicy = new FakePolicy(_ => new(true, [], "ok"));
+            var quickB = new FakeParticipant(AgentB, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "B reply", [])));
+            var validBrief = BriefMsg(1, "Blocked callback brief");
+
+            // 11a. Blocked cancellation callback on operator cancel must settle Unknown/runtime.cleanup_unverified BEFORE gate release
+            {
+                var room = NewRoom(
+                    "Blocked callback operator cancel", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 4, 8, 32768));
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var callbackEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var callbackExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var releaseGate = new ManualResetEventSlim(false);
+                var pendingTurn = new TaskCompletionSource<ModeTurnOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                try
+                {
+                    var blockedA = new FakeParticipant(AgentA, (_, _, _, _, _, ct) =>
+                    {
+                        ct.Register(() =>
+                        {
+                            try
+                            {
+                                callbackEntered.TrySetResult();
+                                releaseGate.Wait();
+                            }
+                            finally { callbackExited.TrySetResult(); }
+                        });
+                        entered.TrySetResult();
+                        return pendingTurn.Task;
+                    });
+                    using var opCts = new CancellationTokenSource();
+                    var runTask = new ModeSessionDriver(okPolicy, [blockedA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(50))
+                        .RunAsync(room, [validBrief], cancellation: opCts.Token);
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    opCts.Cancel();
+                    await callbackEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    var finishedBeforeRelease = await Task.WhenAny(runTask, Task.Delay(TimeSpan.FromMilliseconds(350)));
+                    Check(finishedBeforeRelease == runTask && !releaseGate.IsSet,
+                        "operator cancel with blocked cancellation callback returns before fixture releases callback");
+                    var tr = await runTask;
+                    Check(tr.Termination.Status == ModeRoomStatus.Paused &&
+                          tr.Termination.Reason == RoomReasons.TurnUnknown &&
+                          tr.SettledRecords.Length == 1 &&
+                          tr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                          tr.SettledRecords[0].DiagnosticCode == ModeLifecycle.CleanupUnverifiedDiagnostic,
+                        "operator cancel with blocked callback pauses room and records Unknown / runtime.cleanup_unverified");
+                }
+                finally
+                {
+                    releaseGate.Set();
+                    pendingTurn.TrySetCanceled();
+                    if (callbackEntered.Task.IsCompleted)
+                        await callbackExited.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                }
+            }
+
+            // 11b. Blocked cancellation callback on 1-second turn deadline must settle Unknown/runtime.cleanup_unverified BEFORE gate release
+            {
+                var room = NewRoom(
+                    "Blocked callback deadline", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 1, 5, 32768));
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var callbackEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var callbackExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var releaseGate = new ManualResetEventSlim(false);
+                var pendingTurn = new TaskCompletionSource<ModeTurnOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                try
+                {
+                    var blockedA = new FakeParticipant(AgentA, (_, _, _, _, _, ct) =>
+                    {
+                        ct.Register(() =>
+                        {
+                            try
+                            {
+                                callbackEntered.TrySetResult();
+                                releaseGate.Wait();
+                            }
+                            finally { callbackExited.TrySetResult(); }
+                        });
+                        entered.TrySetResult();
+                        return pendingTurn.Task;
+                    });
+                    var runTask = new ModeSessionDriver(okPolicy, [blockedA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(50))
+                        .RunAsync(room, [validBrief]);
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    await callbackEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    var finishedBeforeRelease = await Task.WhenAny(runTask, Task.Delay(TimeSpan.FromMilliseconds(350)));
+                    Check(finishedBeforeRelease == runTask && !releaseGate.IsSet,
+                        "1s turn deadline with blocked cancellation callback returns before fixture releases callback");
+                    var tr = await runTask;
+                    Check(tr.Termination.Status == ModeRoomStatus.Paused &&
+                          tr.Termination.Reason == RoomReasons.TurnUnknown &&
+                          tr.SettledRecords.Length == 1 &&
+                          tr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                          tr.SettledRecords[0].DiagnosticCode == ModeLifecycle.CleanupUnverifiedDiagnostic,
+                        "1s turn deadline with blocked callback pauses room and records Unknown / runtime.cleanup_unverified");
+                }
+                finally
+                {
+                    releaseGate.Set();
+                    pendingTurn.TrySetCanceled();
+                    if (callbackEntered.Task.IsCompleted)
+                        await callbackExited.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                }
+            }
+
+            // 11c. Brief collection validation: omit optional Citations (allowed), explicit empty collections (allowed),
+            //      default RecipientIds / default Disagreements / empty Recipients on Visibility.Recipients (rejected before dispatch)
+            {
+                var room = NewRoom(
+                    "Brief collection checks", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 4, 8, 32768));
+                int dispatchCalls = 0;
+                var countingA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref dispatchCalls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "A reply", []));
+                });
+                var countingB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref dispatchCalls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "B reply", []));
+                });
+                var driver = new ModeSessionDriver(okPolicy, [countingA, countingB]);
+
+                var omittedCitations = new ModeMessage(
+                    1, Guid.NewGuid(), SenderKind.Operator, Guid.NewGuid(), [], MessageKind.Question, Visibility.Room, null, null, "Omitted citations", []);
+                Check(omittedCitations.Citations.IsDefault, "omitted optional Citations starts as default");
+                var trOmitted = await driver.RunAsync(room, [omittedCitations]);
+                Check(trOmitted.Termination.Status == ModeRoomStatus.Completed && dispatchCalls == 2,
+                    "brief omitting optional Citations completes normally");
+
+                dispatchCalls = 0;
+                var explicitEmpty = new ModeMessage(
+                    1, Guid.NewGuid(), SenderKind.Operator, Guid.NewGuid(), [], MessageKind.Question, Visibility.Room, null, null, "Explicit empty", [], []);
+                var trExplicit = await driver.RunAsync(room, [explicitEmpty]);
+                Check(trExplicit.Termination.Status == ModeRoomStatus.Completed && dispatchCalls == 2,
+                    "brief with explicit valid empty collections completes normally");
+
+                var malformedBriefs = new (string Label, ModeMessage Brief)[]
+                {
+                    ("default RecipientIds on Room brief",
+                        new ModeMessage(1, Guid.NewGuid(), SenderKind.Operator, Guid.NewGuid(), default, MessageKind.Question, Visibility.Room, null, null, "Bad recipients", [])),
+                    ("default RecipientIds on Recipients brief",
+                        new ModeMessage(1, Guid.NewGuid(), SenderKind.Operator, Guid.NewGuid(), default, MessageKind.Question, Visibility.Recipients, null, null, "Bad directed recipients", [])),
+                    ("empty RecipientIds on Recipients brief",
+                        new ModeMessage(1, Guid.NewGuid(), SenderKind.Operator, Guid.NewGuid(), [], MessageKind.Question, Visibility.Recipients, null, null, "Empty directed recipients", [])),
+                    ("default Disagreements on brief",
+                        new ModeMessage(1, Guid.NewGuid(), SenderKind.Operator, Guid.NewGuid(), [], MessageKind.Question, Visibility.Room, null, null, "Bad disagreements", default))
+                };
+
+                foreach (var (label, badBrief) in malformedBriefs)
+                {
+                    dispatchCalls = 0;
+                    bool threwInvalidInput = false;
+                    try { await driver.RunAsync(room, [badBrief]); }
+                    catch (ContractException ex) when (ex.Code == ErrorCode.InvalidInput) { threwInvalidInput = true; }
+                    Check(threwInvalidInput && dispatchCalls == 0,
+                        $"malformed brief ({label}) is rejected with InvalidInput before first participant call");
+                }
+            }
+
+            // 11d. Configured containsCredential screen applies across Unknown, Failed, and Success through ModeSessionDriver
+            {
+                var room = NewRoom(
+                    "Diagnostic screen across statuses", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 4, 8, 32768));
+
+                foreach (var (label, outcome) in new (string, ModeTurnOutcome)[]
+                {
+                    ("Unknown", new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "fixture.RefusedMarker")),
+                    ("Failed", new ModeTurnOutcome(TurnStatus.Failed, null, [], DiagnosticCode: "fixture.RefusedMarker")),
+                    ("Success", new ModeTurnOutcome(TurnStatus.Success, "Clean answer", [], DiagnosticCode: "fixture.RefusedMarker"))
+                })
+                {
+                    int screenCalls = 0;
+                    bool Screen(string value)
+                    {
+                        Interlocked.Increment(ref screenCalls);
+                        return string.Equals(value, "fixture.RefusedMarker", StringComparison.Ordinal);
+                    }
+                    var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => Task.FromResult(outcome));
+                    var tr = await new ModeSessionDriver(okPolicy, [pA, quickB], containsCredential: Screen)
+                        .RunAsync(room, [validBrief]);
+                    Check(screenCalls >= 1 &&
+                          tr.SettledRecords[0].Settled.Status == outcome.Status &&
+                          tr.SettledRecords[0].DiagnosticCode == ModeLifecycle.ProviderDiagnosticFallback,
+                        $"configured credential screen runs on {label} and rewrites fixture.RefusedMarker to provider.diagnostic");
+                }
+
+                // Clean non-refused wire diagnostic is screened and preserved on both Failed and Success
+                foreach (var (label, outcome) in new (string, ModeTurnOutcome)[]
+                {
+                    ("Failed", new ModeTurnOutcome(TurnStatus.Failed, null, [], DiagnosticCode: "fixture.AllowedMarker")),
+                    ("Success", new ModeTurnOutcome(TurnStatus.Success, "Clean answer", [], DiagnosticCode: "fixture.AllowedMarker"))
+                })
+                {
+                    int screenCalls = 0;
+                    bool Screen(string value)
+                    {
+                        Interlocked.Increment(ref screenCalls);
+                        return string.Equals(value, "fixture.RefusedMarker", StringComparison.Ordinal);
+                    }
+                    var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => Task.FromResult(outcome));
+                    var tr = await new ModeSessionDriver(okPolicy, [pA, quickB], containsCredential: Screen)
+                        .RunAsync(room, [validBrief]);
+                    Check(screenCalls >= 1 &&
+                          tr.SettledRecords[0].Settled.Status == outcome.Status &&
+                          tr.SettledRecords[0].DiagnosticCode == "fixture.AllowedMarker",
+                        $"configured credential screen runs on {label} and preserves allowed diagnostic fixture.AllowedMarker");
+                }
+            }
+        }
+
         Console.WriteLine($"ALL {checks} C18 mode checks passed.");
         return checks;
     }
