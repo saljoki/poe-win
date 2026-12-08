@@ -103,7 +103,51 @@ internal static partial class HostChecks
             }
         }
         finally { Directory.Delete(root, true); }
+        using (var other = Certificate(ServerAuth))
+        {
+            string scratch = TempDirectory();
+            try
+            {
+                try { await using var refused = await LinuxRoomsHost.BuildAsync(options with { ServerCertificateSha256 = Pin(other) }, server, scratch, new LauncherClient(launcher.Path));
+                      Check(false, "host built with a server certificate that does not match its pin"); }
+                catch (InvalidDataException) { Check(true, "host refuses to build with a server certificate that does not match its pin"); }
+            }
+            finally { Directory.Delete(scratch, true); }
+        }
         await ExpiringOperator(server, launcher.Path);
+        await ConnectionGate(server, operatorCert, launcher.Path);
+    }
+
+    // Bind a non-loopback local address on purpose and connect from it: the connection gate must drop the
+    // connection before TLS, so the request never reaches the HTTP layer's own refusal.
+    static async Task ConnectionGate(System.Security.Cryptography.X509Certificates.X509Certificate2 server,
+        System.Security.Cryptography.X509Certificates.X509Certificate2 operatorCert, string launcherPath)
+    {
+        var local = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up)
+            .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
+            .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a));
+        if (local == null) { Console.WriteLine("NOTE no non-loopback IPv4 address here; the connection gate is covered by Loopback.Accept only"); return; }
+        var options = new HostOptions(1, true, FreeLoopbackPort(), Pin(server), Pin(operatorCert));
+        string root = TempDirectory();
+        try
+        {
+            string data = new ProtectedStore(root, Posix.geteuid()).PrepareData();
+            await using var host = await LinuxRoomsHost.BuildOnAsync(IPAddress.Any, options, server, data, new LauncherClient(launcherPath));
+            await host.StartAsync();
+            using var http = Client(new Uri($"https://{local}:{options.Port}/"), server, operatorCert, anyName: true);
+            try
+            {
+                using var res = await http.GetAsync(RoomApi.Prefix + "/agents");
+                Check(false, "non-loopback peer reached HTTP (" + res.StatusCode + ")");
+            }
+            catch (HttpRequestException) { Check(true, "connection from a non-loopback address is dropped before TLS"); }
+            using var loop = Client(new Uri($"https://127.0.0.1:{options.Port}/"), server, operatorCert);
+            using (var ok = await loop.GetAsync(RoomApi.Prefix + "/agents"))
+                Check(ok.IsSuccessStatusCode, "the same listener still serves a loopback operator");
+            await host.StopAsync();
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     // The request layer re-checks the operator certificate on every request, independently of the handshake:

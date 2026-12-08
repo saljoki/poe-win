@@ -45,8 +45,13 @@ internal static class LinuxRoomsHost
 
     internal static Caller OperatorFor(string pin) => new(new Guid(Convert.FromHexString(pin).AsSpan(0, 16)));
 
-    internal static async Task<WebApplication> BuildAsync(HostOptions options, X509Certificate2 server, string data, ITurnLauncher launcher,
-        Action<ILoggingBuilder>? logging = null)
+    // The host always binds 127.0.0.1. The address is not configurable.
+    internal static Task<WebApplication> BuildAsync(HostOptions options, X509Certificate2 server, string data, ITurnLauncher launcher) =>
+        BuildOnAsync(IPAddress.Loopback, options, server, data, launcher);
+
+    // Separate only so the offline suite can prove the connection gate by binding a non-loopback address.
+    internal static async Task<WebApplication> BuildOnAsync(IPAddress listen, HostOptions options, X509Certificate2 server, string data,
+        ITurnLauncher launcher)
     {
         options.Validate();
         Certificates.RequireServer(server, options.ServerCertificateSha256);
@@ -58,11 +63,10 @@ internal static class LinuxRoomsHost
         builder.Host.UseConsoleLifetime();
         builder.Services.AddRouting();
         builder.Logging.AddSimpleConsole().SetMinimumLevel(LogLevel.Warning);
-        logging?.Invoke(builder.Logging);
         builder.WebHost.UseKestrel(k => {
             k.AddServerHeader = false;
             k.Limits.MaxRequestBodySize = Wire.MaxFrameBytes;
-            k.Listen(IPAddress.Loopback, options.Port, listener => {
+            k.Listen(listen, options.Port, listener => {
                 // Refuse any non-loopback peer before TLS, whatever route or credential it presents.
                 listener.Use(next => connection => {
                     if (!Loopback.Accept(connection.RemoteEndPoint)) { connection.Abort(); return Task.CompletedTask; }
