@@ -226,10 +226,10 @@ internal static partial class HostChecks
         var pending = client.LaunchAsync(LauncherProtocol.Registration, request, cancel.Token);
         await hung.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cancel.Cancel();
-        try { await pending; Check(false, "cancelled turn returned a result"); }
-        catch (OperationCanceledException) { Check(true, "host cancellation ends the client call"); }
         await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Check(true, "host cancellation reaches the launcher's running turn");
+        var aborted = await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(aborted.Status == TurnStatus.Unknown && aborted.Answer == null, "a run that fails during cancellation leaves the turn Unknown");
     }
 
     static async Task EntryPoint()

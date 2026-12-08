@@ -5,9 +5,13 @@ using Poe.Runtime.Linux;
 namespace Poe.Host.Linux;
 
 // The host's only route to execution: one connection per turn to the root launcher's socket.
-// Cancelling the turn closes the connection, which makes the launcher kill the turn's unit.
-internal sealed class LauncherClient(string socketPath = LauncherProtocol.SocketPath) : ITurnLauncher
+// Once a request has been sent, cancellation never abandons it: the client half-closes, which makes the
+// launcher cancel the turn and kill its unit, then waits a bounded time for the launcher's settled outcome.
+// Unknown (for example runtime.cleanup_unverified) is returned as is; no outcome at all is Unknown too.
+internal sealed class LauncherClient(string socketPath = LauncherProtocol.SocketPath, TimeSpan? settleBound = null) : ITurnLauncher
 {
+    readonly TimeSpan settle = settleBound ?? LauncherProtocol.CancelSettleBound;
+
     public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
     {
         if (registration is null || request is null) throw new ContractException(ErrorCode.InvalidInput);
@@ -19,22 +23,45 @@ internal sealed class LauncherClient(string socketPath = LauncherProtocol.Socket
         try { await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cancellation); }
         catch (SocketException) { return Stop(TurnStatus.Denied, "runtime.launcher_unavailable"); }
         await using var stream = new NetworkStream(socket, ownsSocket: false);
-        bool sent = false;
+        // The frame is written whole or not at all from the launcher's view: a partial frame is never dispatched.
+        // The write is bounded but deliberately not tied to cancellation, so a cancelled write cannot hide a dispatch.
         try
         {
-            await TurnFrame.WriteAsync(stream, request, cancellation);
-            sent = true;
-            var result = await TurnFrame.ReadAsync<TurnResult>(stream, cancellation);
-            if (await stream.ReadAsync(new byte[1], cancellation) != 0) throw new ContractException(ErrorCode.InvalidInput);
-            result.Validate();
-            return result;
+            using var write = new CancellationTokenSource(LauncherProtocol.RequestReadTimeout);
+            await TurnFrame.WriteAsync(stream, request, write.Token);
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
-        catch (Exception e) when (e is IOException or SocketException or ContractException or System.Text.Json.JsonException)
+        catch (Exception e) when (e is IOException or SocketException or OperationCanceledException)
+        { return Stop(TurnStatus.Denied, "runtime.launcher_unavailable"); }
+
+        var reading = ReadOutcomeAsync(stream);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (cancellation.Register(() => cancelled.TrySetResult()))
+            await Task.WhenAny(reading, cancelled.Task);
+        if (!reading.IsCompleted)
         {
-            // Once the request has left, the worker may have run: report Unknown so the room pauses.
-            return sent ? Stop(TurnStatus.Unknown, "runtime.launcher_lost") : Stop(TurnStatus.Denied, "runtime.launcher_unavailable");
+            try { socket.Shutdown(SocketShutdown.Send); }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException) { }
+            if (await Task.WhenAny(reading, Task.Delay(settle)) != reading)
+            {
+                socket.Dispose();
+                _ = reading.ContinueWith(t => t.Exception, TaskScheduler.Default);
+                return Stop(TurnStatus.Unknown, "runtime.cleanup_unverified");
+            }
         }
+        try { return await reading; }
+        catch (Exception e) when (e is IOException or SocketException or ContractException or System.Text.Json.JsonException or ObjectDisposedException)
+        {
+            // The request left, so the worker may have run. Without the launcher's outcome the turn is Unknown.
+            return Stop(TurnStatus.Unknown, cancellation.IsCancellationRequested ? "runtime.cleanup_unverified" : "runtime.launcher_lost");
+        }
+    }
+
+    static async Task<TurnResult> ReadOutcomeAsync(Stream stream)
+    {
+        var result = await TurnFrame.ReadAsync<TurnResult>(stream, CancellationToken.None);
+        if (await stream.ReadAsync(new byte[1], CancellationToken.None) != 0) throw new ContractException(ErrorCode.InvalidInput);
+        result.Validate();
+        return result;
     }
 
     static bool Same(AgentRegistration a, AgentRegistration b) =>

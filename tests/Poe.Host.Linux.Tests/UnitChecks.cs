@@ -84,9 +84,19 @@ internal static partial class HostChecks
         }
         foreach (var error in new[] { SocketError.Success, SocketError.ConnectionRefused, SocketError.TimedOut, SocketError.MessageSize })
             Refuses<UnauthorizedAccessException>(() => Egress.Require(_ => error), "host stops when non-loopback send reports " + error);
-        IPEndPoint? target = null;
-        Egress.Require(t => { target = t; return SocketError.AccessDenied; });
-        Check(target!.Address.Equals(IPAddress.Parse("192.0.2.1")) && !IPAddress.IsLoopback(target.Address), "egress probe targets a reserved non-loopback address");
+        var targets = new List<IPEndPoint>();
+        Egress.Require(t => { targets.Add(t); return SocketError.AccessDenied; });
+        Check(targets.Select(t => t.Address.ToString()).SequenceEqual(["192.0.2.1", "2001:db8::1"]) && targets.All(t => !IPAddress.IsLoopback(t.Address)),
+            "egress probes target reserved non-loopback IPv4 and IPv6 addresses");
+        Egress.Require(t => t.AddressFamily == AddressFamily.InterNetworkV6 ? SocketError.AddressFamilyNotSupported : SocketError.AccessDenied);
+        Check(true, "a kernel without IPv6 passes the IPv6 probe");
+        Refuses<UnauthorizedAccessException>(() => Egress.Require(t => t.AddressFamily == AddressFamily.InterNetwork ? SocketError.AddressFamilyNotSupported : SocketError.AccessDenied),
+            "host stops when the IPv4 probe cannot run at all");
+        foreach (var error in new[] { SocketError.Success, SocketError.ConnectionRefused, SocketError.TimedOut })
+            Refuses<UnauthorizedAccessException>(() => Egress.Require(t => t.AddressFamily == AddressFamily.InterNetworkV6 ? error : SocketError.AccessDenied),
+                "host stops when the IPv6 probe reports " + error);
+        var v6 = Egress.Send(new IPEndPoint(IPAddress.Parse("2001:db8::1"), 9));
+        Check(Enum.IsDefined(v6), "real IPv6 probe returns an outcome instead of throwing (" + v6 + ")");
     }
 
     sealed class FakeTree : Dictionary<string, Entry>
@@ -268,6 +278,20 @@ internal static partial class HostChecks
         using var oldClient = Certificate(ClientAuth, expiresMinutes: -5);
         Check(!Certificates.Operator(oldClient, Pin(oldClient)), "expired operator certificate refused");
         Check(!Certificates.Operator(null, Pin(client)), "missing operator certificate refused");
+        using var key = System.Security.Cryptography.RSA.Create(2048);
+        string serverPem = server.ExportCertificatePem() + "\n" + server.GetRSAPrivateKey()!.ExportPkcs8PrivateKeyPem();
+        using (var loaded = Certificates.LoadServer(serverPem))
+            Check(Pin(loaded) == Pin(server) && loaded.HasPrivateKey, "server.pem with certificate and key loads");
+        foreach (var (pem, label) in new[] {
+            ("", "an empty server.pem"), ("not a pem", "text that is not PEM"), ("\0\0\0", "binary bytes"),
+            (server.ExportCertificatePem(), "a certificate without its key"), (key.ExportPkcs8PrivateKeyPem(), "a key without its certificate"),
+            (server.ExportCertificatePem() + "\n-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n", "a key that is not base64"),
+            (server.ExportCertificatePem() + "\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", "a truncated key"),
+            (server.ExportCertificatePem() + "\n" + key.ExportEncryptedPkcs8PrivateKeyPem("pw",
+                new System.Security.Cryptography.PbeParameters(System.Security.Cryptography.PbeEncryptionAlgorithm.Aes256Cbc,
+                System.Security.Cryptography.HashAlgorithmName.SHA256, 1000)), "an encrypted key"),
+            (server.ExportCertificatePem() + "\n" + key.ExportPkcs8PrivateKeyPem(), "a key for another certificate") })
+            Refuses<InvalidDataException>(() => Certificates.LoadServer(pem).Dispose(), "server.pem refused cleanly: " + label);
     }
 
     static async Task Policy()

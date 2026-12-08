@@ -12,6 +12,11 @@ public static class LauncherProtocol
     public const string HostUser = "poe-rooms";
     public const int MaxConcurrentTurns = 2;
     public static readonly TimeSpan RequestReadTimeout = TimeSpan.FromSeconds(5);
+    // How long the host waits for the launcher's outcome after cancelling a sent turn. It exceeds the worst case
+    // of LinuxTurnLauncher's cleanup (unit stop 10 s, creator exit 3 s, cgroup removal 5 s).
+    public static readonly TimeSpan CancelSettleBound = TimeSpan.FromSeconds(30);
+    // How long the launcher keeps trying to deliver one outcome frame.
+    public static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(5);
     public static AgentRegistration Registration { get; } = new(Guid.Parse("5b7f3c1e-2a64-4d0f-9e2b-7c1d4a8e6f30"),
         Guid.Parse("c3e8a9d2-71f4-4b6a-8d05-2f9e1b7c4a63"), "synthetic-v1", [Capability.StructuredResponse], "fixture.linux", true, Entitlement.Permitted);
 }
@@ -73,7 +78,7 @@ internal sealed class LauncherServer
         finally
         {
             // Stopping cancels every turn; each turn's own cleanup kills and verifies its unit.
-            try { await Task.WhenAll(running).WaitAsync(TimeSpan.FromSeconds(20)); }
+            try { await Task.WhenAll(running).WaitAsync(TimeSpan.FromSeconds(25)); }
             catch (TimeoutException) { Console.Error.WriteLine("Launcher stopped with turn cleanup still pending."); }
         }
     }
@@ -100,7 +105,7 @@ internal sealed class LauncherServer
             { return false; }
             if (!slots.Wait(0))
             {
-                await TryReplyAsync(client, new TurnResult(TurnStatus.Denied, null, null, "runtime.busy", []), stop);
+                await TryReplyAsync(client, new TurnResult(TurnStatus.Denied, null, null, "runtime.busy", []));
                 return false;
             }
             try
@@ -119,7 +124,9 @@ internal sealed class LauncherServer
                 catch (Exception e) when (e is not OutOfMemoryException) { result = null; }
                 finally { watching.Cancel(); }
                 try { await hangup; } catch (OperationCanceledException) { }
-                if (result != null && !turn.IsCancellationRequested) await TryReplyAsync(client, result, stop);
+                // Reply even after cancellation: the settled outcome (Cancelled, TimedOut or Unknown with
+                // runtime.cleanup_unverified) is what the host must record. A host that has gone simply misses it.
+                if (result != null) await TryReplyAsync(client, result);
                 return true;
             }
             finally { slots.Release(); }
@@ -137,12 +144,14 @@ internal sealed class LauncherServer
         catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException) { turn.Cancel(); }
     }
 
-    static async Task TryReplyAsync(Socket client, TurnResult result, CancellationToken stop)
+    // Bounded independently of the launcher's stop, so an outcome settled during shutdown is still delivered.
+    static async Task TryReplyAsync(Socket client, TurnResult result)
     {
         try
         {
+            using var bound = new CancellationTokenSource(LauncherProtocol.ReplyTimeout);
             await using var stream = new NetworkStream(client, ownsSocket: false);
-            await TurnFrame.WriteAsync(stream, result, stop);
+            await TurnFrame.WriteAsync(stream, result, bound.Token);
             client.Shutdown(SocketShutdown.Send);
         }
         catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException or OperationCanceledException or ContractException) { }

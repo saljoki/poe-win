@@ -44,6 +44,7 @@ internal static partial class HostChecks
         await Policy();
         Accounts();
         await LauncherServerChecks();
+        await Regressions();
         await LauncherClientChecks();
         await EntryPoint();
         await EndToEnd();

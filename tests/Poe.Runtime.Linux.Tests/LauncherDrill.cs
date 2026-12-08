@@ -115,5 +115,10 @@ internal static class LauncherDrill
         Check(Send("127.0.0.1", true).StartsWith("0:", StringComparison.Ordinal), "host IP filter still allows loopback");
         Console.WriteLine(control ? "PASS the same send succeeds without the filter, so the refusal is the filter's"
             : "NOTE this machine has no route for the control send; the filter refusal is not independently attributed here");
+        bool control6 = Send("2001:db8::1", false).StartsWith("0:", StringComparison.Ordinal);
+        Check(!Send("2001:db8::1", true).StartsWith("0:", StringComparison.Ordinal), "host IP filter refuses a non-loopback IPv6 send");
+        Check(Send("::1", true).StartsWith("0:", StringComparison.Ordinal), "host IP filter still allows IPv6 loopback");
+        Console.WriteLine(control6 ? "PASS the same IPv6 send succeeds without the filter, so the IPv6 refusal is the filter's"
+            : "NOTE this machine has no IPv6 route for the control send; the IPv6 filter refusal is not independently attributed here");
     }
 }

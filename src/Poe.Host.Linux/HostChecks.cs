@@ -41,6 +41,15 @@ internal sealed record HostOptions(int ConfigVersion, bool Enabled, int Port, st
 
 internal static class Certificates
 {
+    // server.pem holds the certificate and its private key. Anything the parser rejects is a configuration
+    // refusal, whichever exception the platform uses for it.
+    internal static X509Certificate2 LoadServer(string pem)
+    {
+        try { return X509Certificate2.CreateFromPem(pem, pem); }
+        catch (Exception e) when (e is ArgumentException or CryptographicException or FormatException)
+        { throw new InvalidDataException("server.pem must hold one PEM certificate and its unencrypted private key.", e); }
+    }
+
     const string ServerAuth = "1.3.6.1.5.5.7.3.1", ClientAuth = "1.3.6.1.5.5.7.3.2";
 
     static bool HasUsage(X509Certificate2 cert, string oid) =>
@@ -95,25 +104,37 @@ internal static class HostIdentity
     }
 }
 
-// Before serving, prove that the host cannot send to a non-loopback address. The unit's IP filter refuses
-// the send (EPERM); a machine with no route also refuses it. A successful send means traffic could leave, so
-// the host stops. The probe sends one byte to TEST-NET-1, which is reserved for documentation.
+// Before serving, prove that the host cannot send to a non-loopback address over IPv4 or IPv6. The unit's IP
+// filter refuses each send (EPERM); a machine with no route also refuses it. A successful send means traffic
+// could leave, so the host stops. Each probe sends one UDP byte to a documentation address (TEST-NET-1 and
+// 2001:db8::/32). IPv6 may also be absent from the kernel; IPv4 may not.
 internal static class Egress
 {
-    internal static readonly IPEndPoint Probe = new(IPAddress.Parse("192.0.2.1"), 9);
+    internal static readonly IPEndPoint[] Probes = [new(IPAddress.Parse("192.0.2.1"), 9), new(IPAddress.Parse("2001:db8::1"), 9)];
 
     internal static void Require(Func<IPEndPoint, SocketError> send)
     {
-        var outcome = send(Probe);
-        if (outcome is not (SocketError.AccessDenied or SocketError.NetworkUnreachable or SocketError.HostUnreachable))
-            throw new UnauthorizedAccessException("The Rooms host can reach a non-loopback address; its network filter is not in force (" + outcome + ").");
+        foreach (var probe in Probes)
+        {
+            var outcome = send(probe);
+            bool refused = outcome is SocketError.AccessDenied or SocketError.NetworkUnreachable or SocketError.HostUnreachable ||
+                (outcome == SocketError.AddressFamilyNotSupported && probe.AddressFamily == AddressFamily.InterNetworkV6);
+            if (!refused)
+                throw new UnauthorizedAccessException("The Rooms host can reach a non-loopback " +
+                    (probe.AddressFamily == AddressFamily.InterNetworkV6 ? "IPv6" : "IPv4") + " address; its network filter is not in force (" + outcome + ").");
+        }
     }
 
     internal static SocketError Send(IPEndPoint target)
     {
-        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        try { socket.SendTo([0], target); return SocketError.Success; }
+        Socket socket;
+        try { socket = new Socket(target.AddressFamily, SocketType.Dgram, ProtocolType.Udp); }
         catch (SocketException e) { return e.SocketErrorCode; }
+        using (socket)
+        {
+            try { socket.SendTo([0], target); return SocketError.Success; }
+            catch (SocketException e) { return e.SocketErrorCode; }
+        }
     }
 }
 
