@@ -105,9 +105,10 @@ snapshot() {
     getent passwd poe-rooms || echo 'no poe-rooms account'
 }
 
-worker() { bash "$installers/install.sh" "$@"; }
+# Bounded, so a mutant that blocks (for example writing into a pipe) fails instead of hanging.
+worker() { timeout --kill-after=5 120 bash "$installers/install.sh" "$@"; }
 # A non-empty inheritable set proves the self-check clears it.
-host() { setpriv --inh-caps=+net_raw -- bash "$installers/install-host.sh" "$@"; }
+host() { timeout --kill-after=5 120 setpriv --inh-caps=+net_raw -- bash "$installers/install-host.sh" "$@"; }
 as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups -- "$@"; }
 
 # refuses MESSAGE DESCRIPTION COMMAND...: nonzero exit, exactly MESSAGE as the last error line, nothing changed.
@@ -142,11 +143,12 @@ succeeds() {
 # fifo_refuses PATH CONTENT MESSAGE DESCRIPTION: a root-owned 0644 pipe in place of a managed file, whose reader gets
 # byte-identical content, must still be refused (only a regular file is the installer's own).
 fifo_refuses() {
+    local run=${5:-worker}
     rm -f -- "$1"
     mkfifo -m 0644 "$1"
     cat "$2" > "$1" &
     local writer=$!
-    refuses "$3" "$4" worker "$pay/worker-b"
+    if [[ $run == worker ]]; then refuses "$3" "$4" worker "$pay/worker-b"; else refuses "$3" "$4" host "$pay/host-b"; fi
     kill "$writer" 2>/dev/null || true
     wait "$writer" 2>/dev/null || true
     rm -f -- "$1"
@@ -530,6 +532,8 @@ s_host_existing() {
     chown 65534 "$hunit"
     refuses 'Existing poe-rooms-host.service differs; inspect it before reinstalling' 'install-host.sh refuses a host unit owned by another account' host "$pay/host-b"
     chown 0 "$hunit"
+    fifo_refuses "$hunit" "$W/unit" 'Existing poe-rooms-host.service differs; inspect it before reinstalling' 'install-host.sh refuses a pipe that serves the identical host unit' host
+    cp -p "$W/unit" "$hunit"
     rm "$dest/.host-owned-v1"
     refuses 'Existing poe-rooms-host.service is not installer-owned' 'install-host.sh refuses a host unit it did not install' host "$pay/host-b"
     : > "$dest/.host-owned-v1"
@@ -545,6 +549,9 @@ s_host_existing() {
     rm -r "$state_dir"
     : > "$state_dir"
     refuses 'Existing /var/lib/poe-rooms is not private to poe-rooms' 'install-host.sh refuses a file in place of the state directory' host "$pay/host-b"
+    chown poe-rooms:poe-rooms "$state_dir"
+    chmod 0700 "$state_dir"
+    refuses 'Existing /var/lib/poe-rooms is not private to poe-rooms' 'install-host.sh refuses a poe-rooms 0700 file in place of the state directory' host "$pay/host-b"
 }
 
 s_host_rollback() {
