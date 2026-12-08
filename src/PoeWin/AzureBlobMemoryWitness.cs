@@ -160,12 +160,17 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
     async Task<HttpRequestMessage> Request(HttpMethod method, CancellationToken ct)
     {
         var token = ValidToken(await getAccessToken(TokenScope, ct).WaitAsync(ct).ConfigureAwait(false));
-        ct.ThrowIfCancellationRequested();
         var request = new HttpRequestMessage(method, blob);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         request.Headers.Add("x-ms-version", "2023-11-03");
         request.Headers.Add("x-ms-date", DateTimeOffset.UtcNow.ToString("r"));
         return request;
+    }
+
+    Task<HttpResponseMessage> SendStorageRequest(HttpRequestMessage request, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
     }
 
     static EntityTagHeaderValue StrongTag(HttpResponseMessage response)
@@ -180,7 +185,7 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
     {
         using var request = await Request(HttpMethod.Get, ct).ConfigureAwait(false);
         request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var response = await SendStorageRequest(request, ct).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound) return (null, null);
         if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentLength > MaxBytes) throw Unavailable();
         var tag = StrongTag(response);
@@ -219,8 +224,7 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
                 next.Generation, next.ReservationId, next.Phase == MemoryCheckpointPhase.Pending ? "pending" : "committed",
                 next.PredecessorGeneration, next.PredecessorReservationId, next.AbandonmentId), Format));
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-            ct.ThrowIfCancellationRequested();
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var response = await SendStorageRequest(request, ct).ConfigureAwait(false);
             if (response.StatusCode != HttpStatusCode.Created) throw Unavailable();
             var writtenTag = StrongTag(response);
             if (writtenTag.Equals(tag)) throw Unavailable();
