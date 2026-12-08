@@ -59,6 +59,10 @@ A writer reserves the next generation while its SQLite transaction can still rol
 | Pending witness and both files already carry the exact abandonment receipt | Finish publishing abandonment after interrupted recovery. |
 | Pending witness with mixed, missing or unrelated receipts, or committed witness inconsistent with the controls | Refuse and retain both files for operator recovery. |
 
+Restore an older content-only backup under a committed witness. While the witness is pending, recovery requires content that matches the controls for one of the three pending outcomes above.
+
+If both files are restored to the exact predecessor while the witness is still pending, recovery abandons the unpublished write even if SQLite had committed it. For a retention sweep, a clock rewound before the expiry day can then make the restored note available again.
+
 Every pending outcome requires both exact local receipts, the enrolled lineage and control path, full source replay, and confirmation by the independent witness before the host serves data. If two machine copies race to publish different outcomes, only the winning compare-and-swap can confirm one. The losing receipt cannot acknowledge the write or serve a read. After an exception during publication, reopen and inspect the authoritative state before retrying the mutation. Earlier pending checkpoints without predecessor evidence can only finalize their exact proposed write. Earlier committed checkpoints with a null receipt remain supported. Deploy a witness that understands the new pending format before starting this host.
 
 The independent witness must remain outside the restore domain of both SQLite files. Replacing or restoring all three together still requires independent operator evidence. The private crash fixture exercises each side of reservation, SQLite commit and publication. Run `dotnet run --project tests/Poe.Memory.Host.Tests -c Release -- --crash-stress` for the 150-process interruption campaign.

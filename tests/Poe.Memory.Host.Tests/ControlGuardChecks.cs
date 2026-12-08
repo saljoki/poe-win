@@ -17,6 +17,7 @@ internal static class ControlGuardChecks
     internal static void Run(Action<bool, string> check)
     {
         CheckValues(check);
+        RefuseInvalidStartupEvidence(check);
         EnrollAndRestore(check);
         HandleChanges(check);
         RetentionAndGeneration(check);
@@ -42,6 +43,15 @@ internal static class ControlGuardChecks
         var legacy = new MemoryCheckpoint(committed.Lineage, 3, pending.ReservationId, MemoryCheckpointPhase.Pending);
         check(legacy.IsValid() && !committed.CanAdvanceTo(legacy) && legacy.CanAdvanceTo(legacy.Committed()) &&
             !legacy.CanAdvanceTo(pending.Abandoned()), "legacy pending can finish its recorded write only");
+        foreach (var checkpoint in new[] { committed, legacy })
+        {
+            check(!(checkpoint with { PredecessorGeneration = 1 }).IsValid(),
+                checkpoint.Phase + " refuses a lone predecessor generation");
+            check(!(checkpoint with { PredecessorReservationId = Guid.NewGuid() }).IsValid(),
+                checkpoint.Phase + " refuses a lone predecessor receipt");
+            check(!(checkpoint with { AbandonmentId = Guid.NewGuid() }).IsValid(),
+                checkpoint.Phase + " refuses a lone abandonment receipt");
+        }
         foreach (var (name, invalid) in new (string,MemoryCheckpoint)[] {
             ("missing predecessor", pending with { PredecessorGeneration = null }), ("negative predecessor", pending with { PredecessorGeneration = -1 }),
             ("predecessor at target", pending with { PredecessorGeneration = pending.Generation }),
@@ -74,6 +84,45 @@ internal static class ControlGuardChecks
             "pending cannot advance to another pending checkpoint");
         check(!committed.CanAdvanceTo(null) && !(committed with { Lineage = Guid.Empty }).CanAdvanceTo(pending with { Lineage = Guid.Empty }),
             "checkpoint transition requires valid endpoints");
+        var sharedReceipt = pending with { AbandonmentId = pending.ReservationId };
+        check(!sharedReceipt.CanAdvanceTo(pending.Committed()),
+            "a pending checkpoint with a shared terminal receipt cannot publish a valid committed successor");
+    }
+
+    static void RefuseInvalidStartupEvidence(Action<bool,string> check)
+    {
+        using (var f = new Fixture())
+        {
+            using (var host = f.Start(f.Source)) f.Publish(host, f.Candidate);
+            var committed = f.Freshness.Current!;
+            foreach (var (name, malformed) in new[] {
+                ("a committed witness carrying a predecessor generation", committed with { PredecessorGeneration = 0 }),
+                ("an undefined witness phase", committed with { Phase = (MemoryCheckpointPhase)19 }) })
+            {
+                f.Freshness.Current = malformed;
+                RetentionLifecycle.Refuses<InvalidOperationException>(() => f.Start(f.Source).Dispose(), check,
+                    "startup refuses " + name);
+            }
+            f.Freshness.Current = committed;
+            using var recovered = f.Start(f.Source);
+            check(recovered.Export(f.Session).Length == 1, "the same files serve the note with their valid committed witness");
+        }
+
+        foreach (var (pragma, value) in new[] { ("user_version", 5), ("application_id", 0x504D4332) })
+        {
+            using var f = new Fixture();
+            using (var host = f.Start(f.Source)) f.Publish(host, f.Candidate);
+            Sql(f.ControlDirectory, Controls, $"PRAGMA {pragma}={value}");
+            var path = Path.Combine(f.ControlDirectory, Controls);
+            var controls = File.ReadAllBytes(path);
+            var witness = f.Freshness.Current;
+            check(Equals(Sql(f.ControlDirectory, Controls, $"PRAGMA {pragma}"), (long)value),
+                "fixture sets unsupported control " + pragma);
+            RetentionLifecycle.Refuses<InvalidOperationException>(() => f.Start(f.Source).Dispose(), check,
+                "startup refuses unsupported control " + pragma);
+            check(controls.SequenceEqual(File.ReadAllBytes(path)) && f.Freshness.Current == witness,
+                "refusing unsupported " + pragma + " preserves the control file and witness");
+        }
     }
 
     static void EnrollAndRestore(Action<bool,string> check)
