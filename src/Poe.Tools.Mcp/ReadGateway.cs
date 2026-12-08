@@ -9,6 +9,14 @@ public sealed record TurnBinding(Caller Caller,Guid RoomId,Guid ProjectId,Guid A
 public sealed record ReadGrant(TurnBinding Binding,Classification Classification,ImmutableHashSet<Capability> Capabilities,ImmutableHashSet<string> Tools);
 public sealed record ReadAudit(Guid ActorId,Guid RoomId,string ToolId,string Code);
 
+// Thrown by a durable reader (C16) when a receipt shows this exact read was claimed before a restart and never
+// completed: whether it ran is unknown, and it is never run again.
+public sealed class ReadOutcomeUnknownException() : Exception("The outcome of this read is unknown.");
+// Thrown by a durable reader when its stored receipt for this idempotency key has a different canonical digest.
+public sealed class ReadReceiptConflictException() : Exception("A different read holds this receipt.");
+// Thrown by a durable reader when the turn's durable distinct-read budget is spent (it survives restarts).
+public sealed class ReadBudgetException() : Exception("The turn's read budget is spent.");
+
 public sealed class ReadGateway : IToolBroker
 {
     internal static readonly ImmutableDictionary<string,string> Parameters = new Dictionary<string,string> {
@@ -22,14 +30,18 @@ public sealed class ReadGateway : IToolBroker
     readonly Func<TurnBinding,ToolRequest,CancellationToken,Task<string?>> read;
     readonly Action<ReadAudit> audit;
     readonly TimeProvider clock;
+    // Optional durable delivery counter (C16): called once per delivery attempt, under the gateway lock; false means the
+    // turn's 128 deliveries are spent, counted across restarts and reopened sessions.
+    readonly Func<bool>? deliver;
     readonly object gate=new();
     sealed record Receipt(string Digest,TaskCompletionSource<ToolResult> Result);
     readonly Dictionary<Guid,Receipt> receipts=[];
     public TurnBinding Binding { get; }
 
     public ReadGateway(TurnBinding binding,Func<ReadGrant?> current,
-        Func<TurnBinding,ToolRequest,CancellationToken,Task<string?>> read,Action<ReadAudit> audit,TimeProvider? clock=null)
+        Func<TurnBinding,ToolRequest,CancellationToken,Task<string?>> read,Action<ReadAudit> audit,TimeProvider? clock=null,Func<bool>? deliver=null)
     {
+        this.deliver=deliver;
         ArgumentNullException.ThrowIfNull(binding);
         if (binding.Caller==null || new[]{binding.Caller.ActorId,binding.RoomId,binding.ProjectId,binding.AgentId,binding.ProviderId,binding.TurnId}.Contains(Guid.Empty)
             || string.IsNullOrWhiteSpace(binding.PolicyVersion)) throw new ContractException(ErrorCode.InvalidInput);
@@ -89,7 +101,7 @@ public sealed class ReadGateway : IToolBroker
         bool owner;
         lock (gate)
         {
-            if (deliveries>=MaxDeliveriesPerTurn) return Stop(ToolStatus.Denied,"read.budget");
+            if (deliveries>=MaxDeliveriesPerTurn || (deliver!=null && !deliver())) return Stop(ToolStatus.Denied,"read.budget");
             deliveries++;
             if (receipts.TryGetValue(request.IdempotencyKey,out var prior))
             {
@@ -121,10 +133,17 @@ public sealed class ReadGateway : IToolBroker
             result=content==null?Result(ToolStatus.Failed,"read.unavailable"):Bound(content);
             result.Validate();
         }
+        catch (ReadOutcomeUnknownException) { result=Result(ToolStatus.Unknown,"read.unknown"); }
+        catch (ReadReceiptConflictException) { result=Result(ToolStatus.Denied,"read.conflict"); }
+        catch (ReadBudgetException) { result=Result(ToolStatus.Denied,"read.budget"); }
         catch (OperationCanceledException) { result=Result(ToolStatus.Failed,"read.timeout"); }
         catch (Exception e) when (e is not OutOfMemoryException) { result=Result(ToolStatus.Failed,"read.failed"); }
         try { Audit(request.ToolId,result.DiagnosticCode); }
         catch (Exception e) when (e is not OutOfMemoryException) { result=Result(ToolStatus.Failed,"read.failed"); }
+        // A durable budget refusal reserved nothing: drop its local entry, so refused new keys can never crowd out the
+        // replay of a read that already completed (C16).
+        if (result.DiagnosticCode=="read.budget")
+            lock (gate) { if (receipts.TryGetValue(request.IdempotencyKey,out var held) && ReferenceEquals(held,entry)) receipts.Remove(request.IdempotencyKey); }
         entry.Result.TrySetResult(result);
     }
 

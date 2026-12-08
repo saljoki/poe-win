@@ -1,5 +1,28 @@
 # Shared room tools
 
+## C16 shared broker (`Poe.Tools.Host`) — offline, not routed
+
+[Issue #118](https://github.com/saljoki/poe-win/issues/118). `ToolHost` is the per-turn authenticated broker over the C07 `ReadGateway` and `McpPeer` below; nothing mounts it until C27 enables a tools feature gate.
+
+- **Sessions.** The host opens one session per turn with an immutable `TurnBinding` it has authenticated, and hands the provider only a turn token (256 random bits, base64url). The host keeps the token's SHA-256, never the token. Every identity comes from the session: actor, room, project, agent, provider, turn and policy version in MCP metadata or arguments grant nothing. `CloseTurn` invalidates the token at once and is a revocation for the session's whole life: an outstanding read, an `McpPeer` obtained earlier, or a callback still finishing after the turn is reopened all withhold their result. A turn has exactly one live session, and it resumes (after a close or a restart) only under the identical binding: every field of the `TurnBinding` is fingerprinted when the turn first opens and on every receipt. The token's default display is redacted.
+- **Discovery and allowlist.** `ListTools` and the token's MCP endpoint list only the C07 read tools that the current grant names, and only when the grant matches the session's binding exactly (a grant for another turn, a stale policy version or a room that is not NonSensitive authorises nothing). There is no shell, write, publish or external connector tool, and no credential is passed to a reader.
+- **Durable receipts.** Underneath the gateway, each read is claimed in SQLite before the reader runs and completed after it, in separate committed transactions (WAL, `synchronous=FULL`). After a restart:
+  - a completed read replays its stored outcome (content, unavailable, failed or timed out) without running the reader; stored content is capped at 8192 UTF-16 units, which reproduces the gateway's 4 KiB bounding byte for byte;
+  - a read claimed but never completed is **Unknown** (`read.unknown`) and is never run again;
+  - a stored receipt whose canonical digest differs from the request is a conflict (`read.conflict`) and nothing runs.
+  A completed receipt cannot be rewritten. The turn's 32 distinct reads and 128 deliveries are counted durably, so neither a restart nor a reopened session resets them; an identical replay within the delivery limit is still delivered, and new keys refused by the durable budget reserve nothing, so they never crowd out the replay of a completed read. A reader that ignores the five-second deadline cannot replace the timeout: its late result is discarded and the receipt records the timeout.
+- **Store ownership.** A new store stamps its file with SQLite `application_id` `0x506F6554` ('PoeT') and `user_version` 1, in the same transaction that creates its schema and `owner` marker. The store opens only:
+  - a genuinely unclaimed file: no schema objects at all, SQLite's own included (a `sqlite_sequence` or `sqlite_stat1` left by another application's dropped tables is a claim), and `application_id` and `user_version` both 0;
+  - or this store: its `application_id` and `user_version`, exactly its schema objects (type, name, table and SQLite's normalised SQL, compared with the same statements built in a private in-memory database; SQLite's own `sqlite_*` objects are ignored), its `owner` marker and schema 1.
+  Anything else is refused before any table, data, header or journal mode changes. This includes a view-only file, a generic `meta` table, an empty file another application has claimed, a file whose only objects are SQLite's own `sqlite_sequence` or `sqlite_stat1`, and a marked store with a renamed column, an altered trigger or a changed marker.
+- **Audit.** An append-only SQLite table (update and delete are refused by triggers) records session open, close and denial, and every gateway claim and outcome: time, actor, room, turn, an allowlisted tool name or a fixed placeholder, and an outcome code. Arguments and output are never audited.
+- **Bypass.** The provider must reach reads only through the turn's MCP endpoint. C27 must give the provider process no other route to the readers or their data, and must close the turn at turn end. If that containment cannot be established, the feature stays off.
+- **Not yet:** external connector reads (each needs explicit scope and C28 policy), v2 capability negotiation (`tools.read` with C26 grants once #135 merges), receipt retention and pruning, and the separately approved native read-only pilot.
+
+Run `dotnet run --project tests/Poe.Tools.Host.Tests -c Release`.
+
+## C07 read gateway
+
 The first live Rooms pilot grants zero external tools. The C07 assembly references `Poe.Contracts` v1 and provides an in-memory read gateway. It exposes no process, filesystem reader, listener, account, credential or effect executor. C11 can connect a synthetic `McpPeer` to a `ReadGateway` backed by `FixtureCatalog`. Run `dotnet run --project tests/Poe.Tools.Mcp.Tests -c Release` to exercise that configuration.
 
 | Tool | Argument | Data available |
