@@ -70,7 +70,25 @@ internal static class NativeDrill
             await WaitGone(nonce, pids);
         }
         await LauncherDrill.Verify();
+        InstallerGuards();
         return 0;
+    }
+
+    // The installer guard harness runs each scenario in a private mount namespace with overlays, so it never
+    // changes this machine. The CI native job starts the drill from the checkout; the guest drill does not.
+    static void InstallerGuards()
+    {
+        string harness = Path.Combine(Environment.CurrentDirectory, "tests/Poe.Runtime.Linux.Tests/installer-checks.sh");
+        if (!File.Exists(harness) || !File.Exists(Path.Combine(Environment.CurrentDirectory, "install/linux/install-host.sh")))
+        {
+            Console.WriteLine("NOTE installer guard harness not run: start the drill from a checkout to include it");
+            return;
+        }
+        var info = new ProcessStartInfo("/bin/bash") { UseShellExecute = false };
+        info.ArgumentList.Add(harness);
+        using var run = Process.Start(info)!;
+        run.WaitForExit();
+        Check(run.ExitCode == 0, "installer guard harness passes against this checkout's installers");
     }
 
     static async Task<Observed[]> WaitForTree(Guid nonce, Task result)

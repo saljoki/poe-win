@@ -54,13 +54,15 @@ internal static class HeldTurn
 
     // Waits for a new turn cgroup and for the launcher to hold that cgroup's kill handle, which it opens only after
     // the worker reported ready and the limits were verified. Then freezes the cgroup so the fixture cannot answer.
-    internal static async Task<Held> WaitPinnedAndFreeze(HashSet<string> before, Task finished, TimeSpan bound)
+    internal static async Task<Held> WaitPinnedAndFreeze(HashSet<string> before, Task finished, TimeSpan bound, Task<string>? errors = null)
     {
         var timer = Stopwatch.StartNew();
         string? group = null;
         while (timer.Elapsed < bound)
         {
-            if (finished.IsCompleted) throw new InvalidOperationException("FAIL the held turn settled before the launcher pinned its cgroup");
+            if (finished.IsCompleted)
+                throw new InvalidOperationException("FAIL the held turn settled before the launcher pinned its cgroup: " +
+                    (finished is Task<string> text ? text.Result.Trim() : "") + (errors == null ? "" : " " + (await errors).Trim()));
             group ??= Directory.Exists(Slice) ? Directory.EnumerateDirectories(Slice, "poe-rooms-turn-*.service").FirstOrDefault(d => !before.Contains(d)) : null;
             if (group != null && Pinned(group)) break;
             await Task.Delay(5);
@@ -107,22 +109,25 @@ internal static class HeldTurn
         if (Directory.Exists(ClientDirectory)) Directory.Delete(ClientDirectory, recursive: true);
         Directory.CreateDirectory(ClientDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
             UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-        string source = AppContext.BaseDirectory;
+        string source = AppContext.BaseDirectory, executable = Path.GetFileName(Environment.ProcessPath!);
+        const UnixFileMode Readable = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+        const UnixFileMode Executable = Readable | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
         foreach (string file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
         {
-            string target = Path.Combine(ClientDirectory, Path.GetRelativePath(source, file));
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            string relative = Path.GetRelativePath(source, file), target = Path.Combine(ClientDirectory, relative);
+            string? parent = Path.GetDirectoryName(target);
+            if (parent != null && !Directory.Exists(parent)) Directory.CreateDirectory(parent, Executable);
             File.Copy(file, target);
-            File.SetUnixFileMode(target, File.GetUnixFileMode(file) | UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            // An executable the host account cannot read is not dumpable, and the .NET host then cannot resolve its own path.
+            File.SetUnixFileMode(target, relative == executable ? Executable : Readable);
         }
-        foreach (string dir in Directory.EnumerateDirectories(ClientDirectory, "*", SearchOption.AllDirectories))
-            File.SetUnixFileMode(dir, File.GetUnixFileMode(ClientDirectory));
         return Path.Combine(ClientDirectory, Path.GetFileName(Environment.ProcessPath!));
     }
 
     sealed class Client(Process process) : IDisposable
     {
         internal Task<string> Outcome { get; } = process.StandardOutput.ReadToEndAsync();
+        internal Task<string> Errors { get; } = process.StandardError.ReadToEndAsync();
         internal void Cancel() { process.StandardInput.WriteLine("cancel"); process.StandardInput.Flush(); }
         public void Dispose()
         {
@@ -134,7 +139,7 @@ internal static class HeldTurn
     static Client Start(string executable, uint uid, uint gid, string mode)
     {
         var info = new ProcessStartInfo("/usr/bin/setpriv") {
-            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = false, WorkingDirectory = "/" };
+            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = "/" };
         info.Environment.Clear();
         info.Environment["PATH"] = "/usr/bin:/bin";
         info.Environment["HOME"] = "/nonexistent";
@@ -164,7 +169,7 @@ internal static class HeldTurn
             {
                 var before = Existing();
                 using var running = Start(client, uid, gid, mode);
-                var held = await WaitPinnedAndFreeze(before, running.Outcome, TimeSpan.FromSeconds(120));
+                var held = await WaitPinnedAndFreeze(before, running.Outcome, TimeSpan.FromSeconds(120), running.Errors);
                 var timer = Stopwatch.StartNew();
                 if (mode == "cancel") running.Cancel();
                 if (mode == "stop")
@@ -182,7 +187,7 @@ internal static class HeldTurn
         finally { Slow(false); }
         Check(Run("/usr/bin/systemctl", "is-active", "poe-rooms-launcher.socket") == "0:active", "launcher socket stays active after the launcher stopped");
         using var plain = Start(client, uid, gid, "plain");
-        var (after, _) = Parse(await plain.Outcome.WaitAsync(TimeSpan.FromSeconds(90)));
+        var (after, _) = Parse(await plain.Outcome.WaitAsync(TimeSpan.FromSeconds(90)) + await plain.Errors);
         Check(after == TurnStatus.Success, "socket activation restarts the launcher and the next host turn succeeds");
         Directory.Delete(ClientDirectory, recursive: true);
     }
