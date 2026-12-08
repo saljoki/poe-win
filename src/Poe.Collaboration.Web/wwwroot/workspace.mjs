@@ -86,19 +86,29 @@ export async function fetchWorkspaceOverview(fetcher = fetch) {
   return envelope.data;
 }
 
+const TERMINAL_DECISION_STATUSES = new Set(['approved', 'rejected', 'expired', 'cancelled', 'superseded']);
+
+function isTerminalDecisionStatus(status) {
+  return typeof status === 'string' && TERMINAL_DECISION_STATUSES.has(status);
+}
+
 export async function submitWorkspaceDecision(decisionId, action, fetcher = fetch, idempotencyKey = crypto.randomUUID()) {
   if (!validId(decisionId) || (action !== 'approve' && action !== 'reject') || !validId(idempotencyKey))
     throw new ApiError('invalidInput');
-  return request(`/workspace/decisions/${decisionId}`, {
+  const result = await request(`/workspace/decisions/${decisionId}`, {
     idempotencyKey,
     action
   }, fetcher);
+  if (!result || result.decisionId !== decisionId || !isTerminalDecisionStatus(result.status)) {
+    throw new ApiError('invalidResponse');
+  }
+  return result;
 }
 
 /**
  * Retains one idempotency key per unresolved (decisionId, action) attempt, preserves settled
- * decision receipts across stale overview reads, blocks concurrent duplicate submissions, and
- * reconciles settled/removed decisions against refreshed overviews.
+ * decision receipts (whether from POST or observed in an overview) across stale overview reads,
+ * blocks concurrent duplicate submissions, and reconciles settled/removed decisions against refreshed overviews.
  */
 export class DecisionAttemptTracker {
   constructor(fetcher = fetch) {
@@ -110,6 +120,11 @@ export class DecisionAttemptTracker {
 
   reconcile(overview) {
     const decisions = Array.isArray(overview?.engineering?.decisions) ? overview.engineering.decisions : [];
+    for (const d of decisions) {
+      if (d && validId(d.decisionId) && isTerminalDecisionStatus(d.status) && !d.actionAllowed && !this.settled.has(d.decisionId)) {
+        this.settled.set(d.decisionId, { decisionId: d.decisionId, status: d.status, reason: 'overviewReconciled' });
+      }
+    }
     const activePendingIds = new Set(
       decisions.filter(d => d && d.status === 'pending' && d.actionAllowed && !this.settled.has(d.decisionId)).map(d => d.decisionId)
     );
@@ -147,15 +162,16 @@ export class DecisionAttemptTracker {
     onStateChange?.();
     try {
       const result = await submitWorkspaceDecision(decisionId, action, this.fetcher, entry.idempotencyKey);
+      if (!result || result.decisionId !== decisionId || !isTerminalDecisionStatus(result.status)) {
+        throw new ApiError('invalidResponse');
+      }
       for (const [k, v] of this.attempts) {
         if (v.decisionId === decisionId) this.attempts.delete(k);
       }
-      if (result && typeof result.status === 'string' && result.status !== 'pending') {
-        this.settled.set(decisionId, result);
-      }
+      this.settled.set(decisionId, result);
       return { skipped: false, result };
     } catch (error) {
-      // Retain the exact idempotency key on ambiguous/transport failures so retry does not create a second operation.
+      // Retain the exact idempotency key on ambiguous/invalid/transport failures so retry does not create a second operation.
       if (error instanceof ApiError && !['invalidResponse', 'unavailable'].includes(error.code)) {
         this.attempts.delete(sig);
       }
@@ -260,8 +276,9 @@ export function initWorkspace(options = {}) {
     refreshing = true;
     try {
       const loaded = await fetchWorkspaceOverview();
-      overview = decisionTracker.applyToOverview(loaded ?? defaultOverview());
-      decisionTracker.reconcile(overview);
+      const nextOverview = loaded ?? defaultOverview();
+      decisionTracker.reconcile(nextOverview);
+      overview = decisionTracker.applyToOverview(nextOverview);
     } catch {
       // Keep last known overview on transient network errors rather than wiping active state.
     } finally {

@@ -213,6 +213,106 @@ test('DecisionAttemptTracker reuses exact idempotencyKey after dropped response,
   assert.equal(staleCalls, 1);
 });
 
+test('DecisionAttemptTracker retains externally observed terminal decision across lost POST -> approved overview -> stale pending overview', async () => {
+  const decisionId = '77000000-0000-4000-8000-000000000005';
+  const keys = [];
+  let applied = 0;
+  const tracker = new DecisionAttemptTracker(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    keys.push(body.data.idempotencyKey);
+    applied++;
+    throw new TypeError('connection dropped after server commit');
+  });
+
+  // 1. First approval commits on server and its response is lost.
+  await assert.rejects(tracker.submit(decisionId, 'approve'), TypeError);
+  assert.equal(applied, 1);
+  assert.equal(keys.length, 1);
+  assert.equal(tracker.attempts.size, 1);
+
+  // 2. Next overview explicitly reports decision approved and non-actionable.
+  const approvedOverview = {
+    engineering: { enabled: true, decisions: [{ decisionId, status: 'approved', actionAllowed: false }] }
+  };
+  tracker.reconcile(approvedOverview);
+  const afterApproved = tracker.applyToOverview(approvedOverview);
+  assert.equal(tracker.attempts.size, 0);
+  assert.equal(afterApproved.engineering.decisions[0].status, 'approved');
+  assert.equal(afterApproved.engineering.decisions[0].actionAllowed, false);
+
+  // 3. Later stale overview reports same decision pending and actionable -> must stay settled with 1 application, 1 key, no controls.
+  const stalePendingOverview = {
+    engineering: { enabled: true, decisions: [{ decisionId, status: 'pending', actionAllowed: true }] }
+  };
+  tracker.reconcile(stalePendingOverview);
+  const afterStale = tracker.applyToOverview(stalePendingOverview);
+  assert.equal(afterStale.engineering.decisions[0].status, 'approved');
+  assert.equal(afterStale.engineering.decisions[0].actionAllowed, false);
+
+  const retry = await tracker.submit(decisionId, 'approve');
+  assert.equal(retry.skipped, true, 'settled overview observation must block subsequent POST');
+  assert.equal(applied, 1);
+  assert.equal(keys.length, 1);
+});
+
+test('DecisionAttemptTracker rejects mismatched-ID and nonterminal HTTP 200 receipts while preserving the original idempotencyKey', async () => {
+  const decision2 = '77000000-0000-4000-8000-000000000002';
+  const decision4 = '77000000-0000-4000-8000-000000000004';
+
+  // Case A: HTTP 200 with wrong decisionId must reject, settle neither decision, and preserve key for retry.
+  const mismatchKeys = [];
+  let mismatchAttempt = 0;
+  const mismatchTracker = new DecisionAttemptTracker(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    mismatchKeys.push(body.data.idempotencyKey);
+    mismatchAttempt++;
+    if (mismatchAttempt === 1) {
+      return Response.json({ schemaVersion: 1, data: { decisionId: decision4, status: 'approved', reason: 'operatorDecision' } });
+    }
+    return Response.json({ schemaVersion: 1, data: { decisionId: decision2, status: 'approved', reason: 'operatorDecision' } });
+  });
+
+  await assert.rejects(
+    mismatchTracker.submit(decision2, 'approve'),
+    err => err?.code === 'invalidResponse'
+  );
+  assert.equal(mismatchTracker.settled.has(decision2), false, 'mismatched receipt must not settle requested decision');
+  assert.equal(mismatchTracker.settled.has(decision4), false, 'mismatched receipt must not settle foreign decision');
+  assert.equal(mismatchTracker.attempts.size, 1, 'original attempt key must be preserved after mismatched receipt');
+
+  const mismatchRetry = await mismatchTracker.submit(decision2, 'approve');
+  assert.equal(mismatchRetry.skipped, false);
+  assert.equal(mismatchRetry.result.decisionId, decision2);
+  assert.equal(mismatchKeys.length, 2);
+  assert.equal(mismatchKeys[0], mismatchKeys[1], 'retry after mismatched-ID HTTP 200 must reuse original idempotencyKey');
+
+  // Case B: HTTP 200 with nonterminal status 'pending' must reject, not settle, and preserve key for retry.
+  const pendingKeys = [];
+  let pendingAttempt = 0;
+  const pendingTracker = new DecisionAttemptTracker(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    pendingKeys.push(body.data.idempotencyKey);
+    pendingAttempt++;
+    if (pendingAttempt === 1) {
+      return Response.json({ schemaVersion: 1, data: { decisionId: decision2, status: 'pending', reason: 'stillPending' } });
+    }
+    return Response.json({ schemaVersion: 1, data: { decisionId: decision2, status: 'approved', reason: 'operatorDecision' } });
+  });
+
+  await assert.rejects(
+    pendingTracker.submit(decision2, 'approve'),
+    err => err?.code === 'invalidResponse'
+  );
+  assert.equal(pendingTracker.settled.has(decision2), false, 'nonterminal pending receipt must not settle decision');
+  assert.equal(pendingTracker.attempts.size, 1, 'original attempt key must be preserved after nonterminal receipt');
+
+  const pendingRetry = await pendingTracker.submit(decision2, 'approve');
+  assert.equal(pendingRetry.skipped, false);
+  assert.equal(pendingRetry.result.status, 'approved');
+  assert.equal(pendingKeys.length, 2);
+  assert.equal(pendingKeys[0], pendingKeys[1], 'retry after nonterminal HTTP 200 must reuse original idempotencyKey');
+});
+
 test('syncMemoryPanel mounts C29 once, preserves persistent slot across refreshes, updates in place, and unmounts cleanly when disabled', () => {
   function fakeNode(tag) {
     return {

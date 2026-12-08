@@ -269,13 +269,16 @@ try {
     memory: { enabled: true, disabledReason: '', mountId: 'surface-memory-mount', componentMounted: true, ownerTrack: 'C29' }
   });
   let overviewFetchCount = 0;
-  const decisionLog = { keys: [], applied: 0, receipts: new Map(), dropNext: true, delayMs: 0, keepStaleOverview: false };
+  const decisionLog = { keys: [], applied: 0, receipts: new Map(), dropNext: true, delayMs: 0, keepStaleOverview: false, customHandler: null };
   const instance = await demo({
     workspaceOverview: () => { overviewFetchCount++; return currentOverview; },
     extraAssets: new Map([['/collaboration/test-c29-memory.mjs', [c29FixtureModule, 'text/javascript']]]),
     onDecision: async ({ decisionId, body, res }) => {
       const key = body?.data?.idempotencyKey;
       decisionLog.keys.push(key);
+      if (decisionLog.customHandler) {
+        return decisionLog.customHandler({ decisionId, key, body, res });
+      }
       if (decisionLog.delayMs > 0) await new Promise(r => setTimeout(r, decisionLog.delayMs));
       if (!decisionLog.receipts.has(key)) {
         decisionLog.applied++;
@@ -417,6 +420,162 @@ try {
     assert.equal(decisionLog.applied - appliedBeforeStale, 1, 'approved decision with stale overview must apply exactly once');
     assert.equal(decisionLog.keys.length - keysBeforeStale, 1, 'no second POST may be sent after approved receipt');
     decisionLog.keepStaleOverview = false;
+
+    // 2c-lost-stale. Lost approval POST response -> approved overview -> stale pending overview:
+    // decision must stay settled with 1 application, 1 key, and zero controls remaining.
+    const lostStaleId = '77000000-0000-4000-8000-000000000005';
+    currentOverview = {
+      ...currentOverview,
+      engineering: {
+        ...currentOverview.engineering,
+        decisions: [{ decisionId: lostStaleId, surface: 'engineering', title: 'Lost POST then stale overview', digest: '1'.repeat(64), status: 'pending', actionAllowed: true }]
+      }
+    };
+    const keysBeforeLostStale = decisionLog.keys.length;
+    let lostStaleApplied = 0;
+    decisionLog.customHandler = ({ decisionId, key, res }) => {
+      if (!decisionLog.receipts.has(key)) {
+        lostStaleApplied++;
+        decisionLog.receipts.set(key, { decisionId, status: 'approved', reason: 'operatorDecision' });
+      }
+      // Server commits and advances overview to approved, then drops the POST response.
+      currentOverview = {
+        ...currentOverview,
+        engineering: {
+          ...currentOverview.engineering,
+          decisions: [{ decisionId: lostStaleId, surface: 'engineering', title: 'Lost POST then stale overview', digest: '1'.repeat(64), status: 'approved', actionAllowed: false }]
+        }
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end('{"schemaVersion":1,"data":');
+      return null;
+    };
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 2`, 'timeout waiting for lost-stale decision');
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-action="approve"]').click()`);
+    // Catch-path refreshOverview receives the approved overview and clears controls.
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 0`, 'timeout waiting for approved overview after lost POST');
+    // Now a stale overview reports the same decision pending and actionable again.
+    currentOverview = {
+      ...currentOverview,
+      engineering: {
+        ...currentOverview.engineering,
+        decisions: [{ decisionId: lostStaleId, surface: 'engineering', title: 'Lost POST then stale overview', digest: '1'.repeat(64), status: 'pending', actionAllowed: true }]
+      }
+    };
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    const afterLostStale = await browser.evalJs(`({
+      buttons: document.querySelectorAll('#panel-engineering button').length,
+      text: document.getElementById('panel-engineering').textContent
+    })`);
+    assert.equal(afterLostStale.buttons, 0, 'stale pending overview after approved overview must not re-expose decision buttons');
+    assert.match(afterLostStale.text, /approved/);
+    assert.equal(lostStaleApplied, 1, 'lost POST -> approved overview -> stale pending overview must apply exactly once');
+    assert.equal(decisionLog.keys.length - keysBeforeLostStale, 1, 'exactly one idempotency key / POST must be sent');
+    decisionLog.customHandler = null;
+
+    // 2c-mismatch-200 & 2c-pending-200. Wrong-decision and nonterminal HTTP 200 receipts must reject,
+    // keep controls pending, and preserve the original idempotencyKey for retry.
+    const mismatchTargetId = '77000000-0000-4000-8000-000000000006';
+    const mismatchForeignId = '77000000-0000-4000-8000-000000000007';
+    currentOverview = {
+      ...currentOverview,
+      engineering: {
+        ...currentOverview.engineering,
+        decisions: [
+          { decisionId: mismatchTargetId, surface: 'engineering', title: 'Decision two', digest: '2'.repeat(64), status: 'pending', actionAllowed: true },
+          { decisionId: mismatchForeignId, surface: 'engineering', title: 'Decision four', digest: '4'.repeat(64), status: 'pending', actionAllowed: true }
+        ]
+      }
+    };
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 4`, 'timeout waiting for two pending decisions');
+
+    // First POST for decision 2 returns HTTP 200 carrying decision 4's valid approved receipt!
+    const mismatchKeysStart = decisionLog.keys.length;
+    let mismatchCalls = 0;
+    let mismatchApplied = 0;
+    decisionLog.customHandler = ({ decisionId, key }) => {
+      mismatchCalls++;
+      if (mismatchCalls === 1) {
+        return { status: 200, payload: { schemaVersion: 1, data: { decisionId: mismatchForeignId, status: 'approved', reason: 'operatorDecision' } } };
+      }
+      if (!decisionLog.receipts.has(key)) {
+        mismatchApplied++;
+        decisionLog.receipts.set(key, { decisionId, status: 'approved', reason: 'operatorDecision' });
+      }
+      currentOverview = {
+        ...currentOverview,
+        engineering: {
+          ...currentOverview.engineering,
+          decisions: currentOverview.engineering.decisions.map(d =>
+            d.decisionId === decisionId ? { ...d, status: 'approved', actionAllowed: false } : d)
+        }
+      };
+      return { status: 200, payload: { schemaVersion: 1, data: decisionLog.receipts.get(key) } };
+    };
+    await browser.evalJs(`(() => { const n = document.getElementById('notice'); n.textContent = ''; n.hidden = true; })()`);
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-decision-id="${mismatchTargetId}"][data-action="approve"]').click()`);
+    await waitFor(
+      browser,
+      `document.getElementById('notice')?.hidden === false && document.querySelector('#panel-engineering button[data-decision-id="${mismatchTargetId}"][data-action="approve"]')?.disabled === false`,
+      'timeout waiting for notice and re-enabled buttons after mismatched-ID HTTP 200'
+    );
+    const afterMismatch = await browser.evalJs(`({
+      buttons: document.querySelectorAll('#panel-engineering button').length,
+      targetApprove: document.querySelector('#panel-engineering button[data-decision-id="${mismatchTargetId}"][data-action="approve"]') !== null,
+      foreignApprove: document.querySelector('#panel-engineering button[data-decision-id="${mismatchForeignId}"][data-action="approve"]') !== null
+    })`);
+    assert.equal(afterMismatch.buttons, 4, 'mismatched-ID HTTP 200 must leave both decisions pending with all controls');
+    assert.equal(afterMismatch.targetApprove, true);
+    assert.equal(afterMismatch.foreignApprove, true);
+    // Retry Approve on decision 2 -> must send the EXACT SAME idempotencyKey and settle only decision 2.
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-decision-id="${mismatchTargetId}"][data-action="approve"]').click()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 2`, 'timeout waiting for decision 2 retry to settle');
+    const mismatchSentKeys = decisionLog.keys.slice(mismatchKeysStart);
+    assert.equal(mismatchSentKeys.length, 2);
+    assert.equal(mismatchSentKeys[0], mismatchSentKeys[1], 'retry after wrong-decision HTTP 200 receipt must preserve original idempotencyKey');
+    assert.equal(mismatchApplied, 1);
+
+    // Nonterminal HTTP 200 receipt (status: 'pending') on decision 4 must also reject and preserve original idempotencyKey.
+    const pendingKeysStart = decisionLog.keys.length;
+    let pendingCalls = 0;
+    let pendingApplied = 0;
+    decisionLog.customHandler = ({ decisionId, key }) => {
+      pendingCalls++;
+      if (pendingCalls === 1) {
+        return { status: 200, payload: { schemaVersion: 1, data: { decisionId, status: 'pending', reason: 'stillPending' } } };
+      }
+      if (!decisionLog.receipts.has(key)) {
+        pendingApplied++;
+        decisionLog.receipts.set(key, { decisionId, status: 'approved', reason: 'operatorDecision' });
+      }
+      currentOverview = {
+        ...currentOverview,
+        engineering: {
+          ...currentOverview.engineering,
+          decisions: currentOverview.engineering.decisions.map(d =>
+            d.decisionId === decisionId ? { ...d, status: 'approved', actionAllowed: false } : d)
+        }
+      };
+      return { status: 200, payload: { schemaVersion: 1, data: decisionLog.receipts.get(key) } };
+    };
+    await browser.evalJs(`(() => { const n = document.getElementById('notice'); n.textContent = ''; n.hidden = true; })()`);
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-decision-id="${mismatchForeignId}"][data-action="approve"]').click()`);
+    await waitFor(
+      browser,
+      `document.getElementById('notice')?.hidden === false && document.querySelector('#panel-engineering button[data-decision-id="${mismatchForeignId}"][data-action="approve"]')?.disabled === false`,
+      'timeout waiting for notice and re-enabled buttons after nonterminal HTTP 200'
+    );
+    const afterPending200 = await browser.evalJs(`document.querySelectorAll('#panel-engineering button').length`);
+    assert.equal(afterPending200, 2, 'nonterminal HTTP 200 receipt must leave decision 4 pending with buttons intact');
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-decision-id="${mismatchForeignId}"][data-action="approve"]').click()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 0`, 'timeout waiting for decision 4 retry to settle');
+    const pendingSentKeys = decisionLog.keys.slice(pendingKeysStart);
+    assert.equal(pendingSentKeys.length, 2);
+    assert.equal(pendingSentKeys[0], pendingSentKeys[1], 'retry after nonterminal HTTP 200 receipt must preserve original idempotencyKey');
+    assert.equal(pendingApplied, 1);
+    decisionLog.customHandler = null;
 
     // 2d. Double-click prevention in live DOM + external overview refresh settlement.
     const doubleClickDecisionId = '77000000-0000-4000-8000-000000000003';
