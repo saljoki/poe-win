@@ -1,0 +1,344 @@
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Poe.Providers.Grok;
+
+// Operational acceptance tooling (#114): the reviewed-pin mechanism and the per-launch seam, the seat profile check, the
+// operator's pin candidate, the enrollment check and draft record, and the reviewed billing attestation. Synthetic only.
+internal static class Acceptance
+{
+    static readonly byte[] Build = Encoding.ASCII.GetBytes("synthetic grok build 1.2.3");
+    static readonly GrokAuthenticodeResult XCorp = new("valid", "X Corp.", new string('B', 40));
+    const string Model = "grok-build-test";
+    static GrokClientPin Pin => new("1.2.3", Convert.ToHexStringLower(SHA256.HashData(Build)), Model);
+    static GrokApprovals Approvals => GrokApprovals.Current with { RuntimeReview = "https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002" };
+
+    internal static void Run(Action<bool, string> check)
+    {
+        string root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "poe-grok-acceptance-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            ReviewedPin(root, check);
+            Profile(root, check);
+            Launch(root, check);
+            Candidate(root, check);
+            RealSignature(root, check);
+            EnrollmentTooling(root, check);
+            ReviewedAttestation(check);
+            check(typeof(GrokAdapter).Assembly.GetTypes().All(t => t.Namespace != "PoeWin") &&
+                  typeof(GrokAdapter).Assembly.GetType("Poe.Providers.Grok.Reused.OperatorFile") is not null &&
+                  typeof(GrokAdapter).Assembly.GetExportedTypes().All(t => t.Name.StartsWith("Grok", StringComparison.Ordinal)),
+                "namespaces: this package defines no PoeWin type, and every public type is Grok-named, so C27 can import it beside Antigravity's");
+        }
+        finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+    }
+
+    static string Home(string root, string name, Action<string>? populate = null)
+    {
+        string home = Directory.CreateDirectory(Path.Combine(root, "seat-" + name)).FullName;
+        Directory.CreateDirectory(Path.Combine(home, ".grok", "bin"));
+        File.WriteAllText(Path.Combine(home, ".grok", "auth.json"), "{\"synthetic\":true}");
+        populate?.Invoke(home);
+        Directory.CreateDirectory(Path.Combine(home, "turns", "t1"));
+        return home;
+    }
+    static string Turn(string home) => Path.Combine(home, "turns", "t1");
+
+    // ---- The pin only takes effect through a reviewed source change ----
+    static void ReviewedPin(string root, Action<bool, string> check)
+    {
+        string home = Home(root, "pin");
+        string exe = Path.Combine(home, ".grok", "bin", "grok.exe");
+        File.WriteAllBytes(exe, Build);
+        check(GrokLaunch.Prepare(exe, home, Turn(home), out var why) is null && why == "grok.client-not-verified",
+            "reviewed pin: the C27 launch call takes no pin and uses the compiled-in one, so with none reviewed nothing launches");
+        var record = GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Draft()));
+        var now = DateTimeOffset.Parse("2026-12-09T00:00:00Z");
+        check(!record.EvaluatePilot(now).Eligible && !record.EvaluateRoutine(now).NoPaidRouteVerified && record.EvaluatePilot(now).Items.VerifiedClientVersion is null,
+            "reviewed pin: the C27 evaluation calls take no pin or approvals and use the compiled-in references");
+        var takers = typeof(GrokAdapter).Assembly.GetExportedTypes().Where(t => t != typeof(GrokClientPin) && t != typeof(GrokApprovals))
+            .SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            .Where(m => m.GetParameters().Any(p => p.ParameterType == typeof(GrokClientPin) || p.ParameterType == typeof(GrokApprovals)))
+            .Select(m => m.DeclaringType!.Name + "." + m.Name).ToArray();
+        check(takers.Length == 0, "reviewed pin: no public call accepts a pin or approval references from its caller (" + string.Join(",", takers) + ")");
+        check(typeof(GrokPinCandidate).GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+                .All(m => m switch { MethodInfo x => x.ReturnType != typeof(GrokClientPin), PropertyInfo p => p.PropertyType != typeof(GrokClientPin),
+                    FieldInfo f => f.FieldType != typeof(GrokClientPin), _ => true }) &&
+              typeof(GrokClientPin).GetField("Pinned")!.IsInitOnly && GrokClientPin.Pinned is null,
+            "reviewed pin: a candidate yields no pin; the pin is a read-only compiled-in field, still null");
+
+        check(GrokClientPin.CheckExecutable(exe, Pin) is null && GrokClientPin.CheckExecutable(exe, null) == "grok.client-not-verified" &&
+              GrokClientPin.CheckExecutable(exe, Pin with { Sha256 = new string('0', 64) }) == "grok.client-unrecognised" &&
+              GrokClientPin.CheckExecutable(exe + ".missing", Pin) == "grok.client-unreadable" &&
+              GrokClientPin.CheckExecutable(exe, Pin with { Version = "1.2" }) == "grok.client-not-verified",
+            "pin: the pinned build passes; no pin, another build, a missing file or a malformed pin is refused");
+        if (!OperatingSystem.IsWindows())
+        {
+            string link = Path.Combine(home, ".grok", "bin", "grok-link");
+            File.CreateSymbolicLink(link, exe);
+            check(GrokClientPin.CheckExecutable(link, Pin) == "grok.client-unreadable", "pin: a linked executable is refused");
+            File.Delete(link);
+        }
+    }
+
+    // ---- The seat profile and turn directory ----
+    static void Profile(string root, Action<bool, string> check)
+    {
+        string? P(string home) => GrokProfile.Check(home, Turn(home));
+        void Config(string h, string text) => File.WriteAllText(Path.Combine(h, ".grok", "config.toml"), text);
+        check(P(Home(root, "clean")) is null, "profile: a fresh `grok login` profile (bin, auth.json) passes");
+        check(P(Home(root, "installed", h => {
+                Config(h, "# written by the installer\r\n[cli]\r\nchannel = \"stable\"\r\nauto_update = false   \n\n");
+                File.WriteAllText(Path.Combine(h, ".grok", "channel-switch.json"), "{}");
+                Directory.CreateDirectory(Path.Combine(h, ".grok", "sessions"));
+                Directory.CreateDirectory(Path.Combine(h, ".grok", "logs"));
+                Directory.CreateDirectory(Path.Combine(h, ".grok", "skills")); })) is null,
+            "profile: the installer's channel record, a [cli] channel, auto-update off, session and log directories and empty customisation directories pass");
+        check(P(Home(root, "no-grok", h => { Directory.Delete(Path.Combine(h, ".grok"), true); })) is null, "profile: a profile without .grok passes the profile check");
+        foreach (var (name, text) in new[] {
+            ("api-key", "[model.grok-4]\napi_key = \"xai-FIXTURE\"\n"), ("base-url", "[model.x]\nbase_url = \"https://example.invalid\"\n"),
+            ("mcp", "[mcp_servers.files]\ncommand = \"npx\"\n"), ("permission", "[permission]\nallow = [\"Bash(*)\"]\n"),
+            ("auto-update-on", "[cli]\nauto_update = true\n"), ("alpha", "[cli]\nchannel = \"alpha\"\n"), ("top-level", "remember_tool_approvals = true\n"), ("cli-key-outside-table", "auto_update = false\n"),
+            ("duplicate", "[cli]\nchannel = \"stable\"\nchannel = \"stable\"\n"), ("two-tables", "[cli]\n[cli]\n"), ("inline", "cli = { channel = \"stable\" }\n"),
+            ("ui", "[ui]\ndisable_bypass_permissions_mode = false\n") })
+            check(P(Home(root, "config-" + name, h => Config(h, text))) == "grok.profile.config.toml", "profile: config.toml with " + name + " is refused");
+        check(P(Home(root, "config-utf8", h => File.WriteAllBytes(Path.Combine(h, ".grok", "config.toml"), [.. Encoding.ASCII.GetBytes("[cli]\nchannel = \"stable\"\n# "), 0xFF, 0x0A]))) == "grok.profile.config.toml",
+            "profile: a config.toml that is not UTF-8 is refused, even where the bad byte sits in a comment");
+        foreach (var (entry, code) in new[] { ("mcp_credentials.json", "grok.profile.mcp_credentials.json"), ("managed_config.toml", "grok.profile.managed_config.toml"),
+            ("requirements.toml", "grok.profile.requirements.toml"), ("something-new", "grok.profile.something-new") })
+            check(P(Home(root, "entry-" + entry, h => File.WriteAllText(Path.Combine(h, ".grok", entry), "x"))) == code, "profile: " + entry + " in .grok is refused and named");
+        check(P(Home(root, "skills", h => { Directory.CreateDirectory(Path.Combine(h, ".grok", "skills", "s")); })) == "grok.profile.skills" &&
+              P(Home(root, "auth-dir", h => { File.Delete(Path.Combine(h, ".grok", "auth.json")); Directory.CreateDirectory(Path.Combine(h, ".grok", "auth.json")); })) == "grok.profile.auth.json",
+            "profile: a populated customisation directory or an auth.json that is not a file is refused");
+        foreach (string foreign in new[] { ".claude", ".claude.json", ".cursor", ".agents", ".mcp.json", "AGENTS.md", "CLAUDE.md", "GROK.md" })
+            check(P(Home(root, "foreign" + foreign, h => File.WriteAllText(Path.Combine(h, foreign), "x"))) == "grok.profile." + foreign,
+                "profile: " + foreign + " in the seat profile (read by Grok's compatibility scanners) is refused");
+        string busy = Home(root, "busy");
+        File.WriteAllText(Path.Combine(Turn(busy), "left.txt"), "x");
+        check(P(busy) == "grok.workspace.not-empty", "workspace: a turn directory that is not empty is refused");
+        foreach (string marker in new[] { ".git", ".grok", "AGENTS.md" })
+        {
+            string home = Home(root, "ancestor" + marker);
+            Directory.CreateDirectory(Path.Combine(home, "turns", marker == "AGENTS.md" ? "x" : marker));
+            if (marker == "AGENTS.md") { Directory.Delete(Path.Combine(home, "turns", "x")); File.WriteAllText(Path.Combine(home, "turns", marker), "x"); }
+            check(P(home) == "grok.workspace." + marker, "workspace: " + marker + " above the turn directory is refused");
+        }
+        check(GrokProfile.Check("relative/home", "relative/turn") == "grok.profile.path", "profile: a relative profile path is refused");
+        if (!OperatingSystem.IsWindows())
+        {
+            string target = Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName;
+            string linked = Home(root, "linked-grok", h => { Directory.Delete(Path.Combine(h, ".grok"), true); Directory.CreateSymbolicLink(Path.Combine(h, ".grok"), target); });
+            check(P(linked) == "grok.profile..grok", "profile: a linked .grok is refused");
+        }
+    }
+
+    // ---- The per-launch seam for C27 ----
+    static void Launch(string root, Action<bool, string> check)
+    {
+        string home = Home(root, "launch");
+        string exe = Path.Combine(home, ".grok", "bin", "grok.exe");
+        File.WriteAllBytes(exe, Build);
+        var plan = GrokLaunch.Prepare(exe, home, Turn(home), Pin, out var why);
+        check(plan is not null && why is null && plan.Arguments.SequenceEqual(["--no-auto-update", "agent", "stdio"]) && plan.WorkingDirectory == Turn(home),
+            "launch: a pinned build, a clean profile and an empty turn directory give the fixed ACP vector");
+        string other = Path.Combine(root, "other-profile");
+        var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["PATH"] = "p", ["XAI_API_KEY"] = "xai-FIXTURE", ["GROK_HOME"] = other,
+            ["GROK_XAI_API_BASE_URL"] = "u", ["HTTPS_PROXY"] = "http://127.0.0.1:9", ["USERPROFILE"] = other, ["HOME"] = other, ["APPDATA"] = other };
+        plan!.ApplyEnvironment(environment);
+        check(!environment.ContainsKey("XAI_API_KEY") && !environment.ContainsKey("GROK_HOME") && !environment.ContainsKey("GROK_XAI_API_BASE_URL") &&
+              !environment.ContainsKey("HTTPS_PROXY") && environment["USERPROFILE"] == home && environment["HOME"] == home &&
+              environment["APPDATA"]!.StartsWith(home, StringComparison.Ordinal) && environment["GROK_DISABLE_AUTOUPDATER"] == "1",
+            "launch: no API key, home override, endpoint or proxy reaches the CLI; it runs under the checked profile with the updater off");
+        check(plan.Confirm() is null, "launch: the held build still matches just before process creation");
+        File.WriteAllText(Path.Combine(home, ".grok", "config.toml"), "[model.x]\napi_key = \"k\"\n");
+        check(plan.Confirm() == "grok.profile.config.toml", "launch: a profile changed after Prepare (an API key added) is caught by Confirm");
+        File.Delete(Path.Combine(home, ".grok", "config.toml"));
+        File.WriteAllText(Path.Combine(Turn(home), "dropped"), "x");
+        check(plan.Confirm() == "grok.workspace.not-empty", "launch: a turn directory dirtied after Prepare is caught by Confirm");
+        File.Delete(Path.Combine(Turn(home), "dropped"));
+        string replacement = Path.Combine(home, ".grok", "bin", "new.tmp");
+        File.WriteAllBytes(replacement, Encoding.ASCII.GetBytes("synthetic grok build 1.2.4"));
+        bool replaced;
+        try { File.Move(replacement, exe, overwrite: true); replaced = true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { replaced = false; File.Delete(replacement); }
+        if (OperatingSystem.IsWindows())
+            check(!replaced && plan.Confirm() is null, "launch: on Windows the held executable cannot be replaced by `grok update` before launch");
+        else
+            check(replaced && plan.Confirm() == "grok.client-unrecognised", "launch: where the OS does not enforce the held handle, a replacement is caught by Confirm");
+        plan.Dispose();
+        File.WriteAllBytes(exe, Build);
+        bool refusedApply;
+        try { plan.ApplyEnvironment(new Dictionary<string, string?>()); refusedApply = false; } catch (ObjectDisposedException) { refusedApply = true; }
+        check(plan.Confirm() == "grok.plan-disposed" && refusedApply, "launch: a disposed plan never confirms and cannot shape a child environment");
+        check(GrokLaunch.Prepare(exe, Home(root, "launch-dirty", h => File.WriteAllText(Path.Combine(h, ".grok", "mcp_credentials.json"), "x")), Turn(Path.Combine(root, "seat-launch-dirty")), Pin, out why) is null &&
+              why == "grok.profile.mcp_credentials.json", "launch: an unclean profile is refused and nothing is planned");
+        File.WriteAllBytes(exe, Encoding.ASCII.GetBytes("synthetic grok build 1.2.4"));
+        check(GrokLaunch.Prepare(exe, Path.Combine(root, "no-such-home"), Turn(home), Pin, out why) is null && why == "grok.client-unrecognised",
+            "launch: an updated client is refused before the profile is even read");
+    }
+
+    // ---- Operator pin candidate ----
+    static void Candidate(string root, Action<bool, string> check)
+    {
+        string dir = Directory.CreateDirectory(Path.Combine(root, "candidate")).FullName;
+        string exe = Path.Combine(dir, "grok.exe");
+        File.WriteAllBytes(exe, Build);
+        string sha = Convert.ToHexStringLower(SHA256.HashData(Build));
+        var now = DateTimeOffset.Parse("2026-12-08T12:00:00Z");
+        bool seenOpen = false;
+        GrokPinCandidate Inspect(string path, string version = "grok 1.2.3 (stable)\n", string model = Model, string? published = null, GrokAuthenticodeResult? signature = null) =>
+            GrokPinCandidate.Inspect(path, version, model, published is null ? null : Encoding.UTF8.GetBytes(published), now,
+                (held, _) => { seenOpen = held.CanRead && held.Position == held.Length; return signature ?? XCorp; });
+        var good = Inspect(exe, published: sha + "  agent-host-1.2.3-windows-x64.exe\n");
+        check(good.ReadyForReview && good.Version == "1.2.3" && good.Model == Model && good.Sha256 == sha && good.PublishedSha256 == "matched" && seenOpen &&
+              good.PinSource() == $"public static readonly GrokClientPin? Pinned = new(\"1.2.3\", \"{sha}\", \"{Model}\");",
+            "candidate: an X Corp.-signed build matching xAI's published SHA-256 is ready for review, with the exact pin line");
+        check(Inspect(exe).ReadyForReview && Inspect(exe).PublishedSha256 == "not-supplied", "candidate: the published SHA-256 is optional (it may cover the compressed download)");
+        using (var json = JsonDocument.Parse(good.ToJson()))
+            check(json.RootElement.GetProperty("kind").GetString() == "grok-pin-candidate" && json.RootElement.GetProperty("signature").GetProperty("publisher").GetString() == "X Corp.",
+                "candidate: the review document records path, hash, version, model and signer");
+        void Refused(GrokPinCandidate c, string code, string name) =>
+            check(!c.ReadyForReview && c.Refusals.Contains(code) && c.PinSource() is null, "candidate: " + name + " is refused (" + code + ")");
+        Refused(Inspect("grok.exe"), "candidate.path-not-absolute", "a relative path");
+        Refused(Inspect(Path.Combine(dir, "missing.exe")), "candidate.unreadable", "a missing file");
+        string empty = Path.Combine(dir, "empty.exe");
+        File.WriteAllBytes(empty, []);
+        Refused(Inspect(empty), "candidate.empty", "an empty file");
+        foreach (var (output, name) in new[] { ("grok dev", "no version"), ("grok 1.2.3 (from 1.2.2)", "two versions"), ("1.2", "a two-part version"), (new string('1', 300), "over-long output") })
+            Refused(Inspect(exe, version: output), "candidate.version-unreadable", name);
+        foreach (var (model, name) in new[] { ("", "an empty model"), ("Grok 4", "a display label"), ("grok/../x", "a path-like model") })
+            Refused(Inspect(exe, model: model), "candidate.model-unreadable", name);
+        Refused(Inspect(exe, published: new string('0', 64)), "candidate.published-hash-mismatch", "a build whose SHA-256 differs from the published one");
+        foreach (var (published, name) in new[] { ("", "an empty .sha256"), ("zz", "a malformed .sha256"), (sha[..63], "a truncated digest"), (new string('g', 64), "a non-hex digest"), (new string(' ', 2000), "an over-long .sha256") })
+            Refused(Inspect(exe, published: published), "candidate.published-invalid", name);
+        Refused(Inspect(exe, signature: new("unsigned", null, null)), "candidate.signature-unsigned", "an unsigned build");
+        Refused(Inspect(exe, signature: new("invalid", null, null)), "candidate.signature-invalid", "a build whose signature does not verify");
+        Refused(Inspect(exe, signature: GrokAuthenticodeResult.NotAvailable), "candidate.signature-not-available", "a candidate inspected where no signature can be checked");
+        Refused(Inspect(exe, signature: new("valid", "X Corp. Holdings", "C")), "candidate.publisher-unexpected", "a signer other than X Corp.");
+    }
+
+    static void RealSignature(string root, Action<bool, string> check)
+    {
+        string unsigned = Path.Combine(root, "unsigned.exe");
+        File.WriteAllBytes(unsigned, Build);
+        GrokAuthenticodeResult Verify(string path)
+        {
+            using var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return GrokAuthenticode.Verify(held, path);
+        }
+        if (!OperatingSystem.IsWindows())
+        {
+            check(Verify(unsigned) == GrokAuthenticodeResult.NotAvailable, "signature: outside Windows nothing is claimed, so no candidate is ready for review");
+            return;
+        }
+        // Microsoft-signed files with embedded Authenticode on the runner: the runtime's CoreLib, the dotnet host and PowerShell 7.
+        // At least one must verify offline as valid with its signer; each one's raw result is printed for diagnosis.
+        string runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        var candidates = new[] { typeof(object).Assembly.Location, Path.GetFullPath(Path.Combine(runtime, "..", "..", "..", "dotnet.exe")),
+            Path.Combine(Environment.GetEnvironmentVariable("ProgramFiles") ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe") }.Where(File.Exists).ToArray();
+        string? signedPath = null;
+        GrokAuthenticodeResult? signed = null;
+        foreach (string path in candidates)
+        {
+            int raw;
+            using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) raw = GrokAuthenticode.WinVerify(held, path);
+            var result = Verify(path);
+            Console.WriteLine($"NOTE signature probe {Path.GetFileName(path)}: WinVerifyTrust 0x{raw:X8}, {result.Status}, {result.Publisher}");
+            if (signedPath is null && result.Status == "valid") { signedPath = path; signed = result; }
+        }
+        check(signed is { Status: "valid" } && signed.Publisher is { } publisher && publisher.Contains("Microsoft", StringComparison.Ordinal) && signed.Thumbprint is { Length: 40 },
+            "signature: a Microsoft-signed file on the runner verifies offline on Windows, with its signer");
+        signedPath ??= candidates[0];
+        check(Verify(unsigned).Status == "unsigned", "signature: an unsigned file is reported unsigned");
+        string tampered = Path.Combine(root, "tampered.dll");
+        byte[] bytes = File.ReadAllBytes(signedPath);
+        bytes[bytes.Length / 2] ^= 0xFF;
+        File.WriteAllBytes(tampered, bytes);
+        check(Verify(tampered).Status == "invalid", "signature: a signed file changed after signing is reported invalid");
+        check(GrokPinCandidate.Inspect(signedPath, "1.2.3", Model, null, DateTimeOffset.UtcNow).Refusals.Contains("candidate.publisher-unexpected"),
+            "signature: a validly signed build from another publisher is not an xAI candidate");
+    }
+
+    static string Draft(string? extra = null) =>
+        "{\"schemaVersion\":2,\"recordedUtc\":\"2026-12-08T12:00:00+00:00\",\"permissionDecision\":\"https://github.com/saljoki/poe-win/issues/114#issuecomment-7508029456\"," +
+        "\"plan\":\"supergrok\",\"loginMethod\":\"grok-login\",\"extraUsageCredits\":false,\"autoTopUp\":false,\"prepaidCreditBalanceCents\":0," +
+        "\"additionalUsageLimitCents\":null,\"apiKeyConfigured\":false,\"clientVersion\":\"1.2.3\",\"clientSha256\":\"" + Convert.ToHexStringLower(SHA256.HashData(Build)) + "\"," +
+        "\"policyReview\":\"https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234\"," +
+        "\"runtimeReview\":\"https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002\",\"pilot\":null" + (extra ?? "") + "}";
+
+    static void EnrollmentTooling(string root, Action<bool, string> check)
+    {
+        var none = new Dictionary<string, string?>();
+        GrokEnrollmentFinding Find(GrokEnrollmentReport r, string item) => r.Findings.Single(f => f.Item == item);
+        var clean = GrokEnrollmentCheck.Inspect(Home(root, "enrol"), none, Pin);
+        check(clean.NoFailures && clean.Findings.Where(f => f.State == "attest").Select(f => f.Item).Order()
+                .SequenceEqual(["billing.additional-usage", "billing.login-method", "billing.plan", "managed-config"]),
+            "enrollment check: a clean signed-in seat passes; plan, sign-in method, additional usage and managed configuration remain for the operator to attest");
+        check(Find(GrokEnrollmentCheck.Inspect(Home(root, "enrol-unpinned"), none), "client.pin") is { State: "fail", Code: "grok.client-not-verified" },
+            "enrollment check: with no reviewed pin the check fails (the public call uses the compiled-in pin)");
+        check(Find(GrokEnrollmentCheck.Inspect(Home(root, "enrol-nosession", h => File.Delete(Path.Combine(h, ".grok", "auth.json"))), none, Pin), "sign-in").State == "fail",
+            "enrollment check: a seat that has not run `grok login` fails");
+        check(Find(GrokEnrollmentCheck.Inspect(Home(root, "enrol-key", h => File.WriteAllText(Path.Combine(h, ".grok", "config.toml"), "[model.x]\napi_key = \"xai-K\"\n")), none, Pin),
+                "profile.settings") is { State: "fail", Code: "grok.profile.config.toml" },
+            "enrollment check: an API key in config.toml fails the profile check");
+        var keyed = GrokEnrollmentCheck.Inspect(Home(root, "enrol-env"), new Dictionary<string, string?> { ["xai_api_key"] = "xai-FIXTURE-SECRET", ["GROK_HOME"] = "x",
+            ["GROK_SOMETHING_NEW"] = "1", ["HTTP_PROXY"] = "p", ["PATH"] = "p" }, Pin);
+        check(Find(keyed, "environment") is { State: "fail" } env && env.Detail == "remove: GROK_HOME, GROK_SOMETHING_NEW, HTTP_PROXY, xai_api_key" &&
+              !keyed.ToJson().Contains("FIXTURE-SECRET", StringComparison.Ordinal),
+            "enrollment check: API key, home override, unknown Grok and proxy variables fail by name, in any case, and no value is reported");
+
+        var now = DateTimeOffset.Parse("2026-12-08T12:00:00Z");
+        string? draft = GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, null, now, Pin, Approvals);
+        var drafted = GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(draft!));
+        check(drafted is { Plan: "supergrok", LoginMethod: "grok-login", ExtraUsageCredits: false, AutoTopUp: false, PrepaidCreditBalanceCents: 0,
+                  AdditionalUsageLimitCents: null, ApiKeyConfigured: false, ClientVersion: "1.2.3", Pilot: null } && drafted.PermissionDecision == GrokApprovals.Current.OwnerDecision,
+            "draft record: a clean check and subscription-only attestations give a version 2 record that parses strictly");
+        check(!drafted.EvaluatePilot(Pin, Approvals, now.AddHours(1)).Items.NoPaidRouteVerified &&
+              drafted.EvaluatePilot(Pin, Approvals with { EnrollmentRecordSha256 = drafted.Sha256 }, now.AddHours(1)).Eligible,
+            "draft record: the billing attestation proves nothing until a reviewer binds its digest; then the pilot is eligible");
+        foreach (var (plan, login, extra, topUp, balance, limit, report, name) in new (string, string, bool, bool, long, long?, GrokEnrollmentReport, string)[] {
+            ("supergrok-lite", "grok-login", false, false, 0, null, clean, "another plan"), ("supergrok", "api-key", false, false, 0, null, clean, "an API key login"),
+            ("supergrok", "grok-login", true, false, 0, null, clean, "Extra Usage Credits on"), ("supergrok", "grok-login", false, true, 0, null, clean, "Auto Top-up on"),
+            ("supergrok", "grok-login", false, false, 1, null, clean, "a prepaid balance of one cent"), ("supergrok", "grok-login", false, false, 0, 500, clean, "a positive monthly limit"),
+            ("supergrok", "grok-login", false, false, 0, null, keyed, "a check with failures") })
+            check(GrokEnrollmentCheck.DraftRecord(report, plan, login, extra, topUp, balance, limit, now, Pin, Approvals) is null, "draft record: refused for " + name);
+        check(GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, 0, now, Pin, Approvals) is not null &&
+              GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, null, now) is null,
+            "draft record: a zero monthly limit is accepted; the public call uses the compiled-in pin, so with none reviewed no record is drafted");
+    }
+
+    static void ReviewedAttestation(Action<bool, string> check)
+    {
+        var now = DateTimeOffset.Parse("2026-12-09T00:00:00Z");
+        var record = GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Draft()));
+        var bound = Approvals with { EnrollmentRecordSha256 = record.Sha256 };
+        check(record.Sha256 == Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Draft()))) && record.EvaluatePilot(Pin, bound, now).Eligible,
+            "attestation: the digest is the SHA-256 of the exact bytes parsed, and the reviewed record is eligible for the pilot");
+        check(!record.EvaluatePilot(Pin, Approvals, now).Items.NoPaidRouteVerified &&
+              !record.EvaluatePilot(Pin, Approvals with { EnrollmentRecordSha256 = record.Sha256!.ToUpperInvariant() }, now).Items.NoPaidRouteVerified,
+            "attestation: no digest or a differently written digest is not a review");
+        check(!(record with { AutoTopUp = true }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
+              !(record with { PrepaidCreditBalanceCents = 100 }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
+              !(record with { Plan = "x-premium-plus" }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
+              !(record with { AdditionalUsageLimitCents = 0 }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
+              (record with { }).EvaluatePilot(Pin, bound, now).Eligible,
+            "attestation: a reviewed record changed in code after parsing is no longer reviewed; an unchanged copy still is");
+        foreach (var (json, name) in new[] { (Draft().Replace("\"prepaidCreditBalanceCents\":0", "\"prepaidCreditBalanceCents\":1"), "a prepaid balance"),
+            (Draft().Replace("\"additionalUsageLimitCents\":null", "\"additionalUsageLimitCents\":2000"), "a positive monthly limit"),
+            (Draft().Replace("\"additionalUsageLimitCents\":null", "\"additionalUsageLimitCents\":-1"), "a negative monthly limit"),
+            (Draft().Replace("\"prepaidCreditBalanceCents\":0", "\"prepaidCreditBalanceCents\":-5"), "a negative balance") })
+        {
+            var other = GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(json));
+            check(!other.EvaluatePilot(Pin, Approvals with { EnrollmentRecordSha256 = other.Sha256 }, now).Items.NoPaidRouteVerified,
+                "attestation: even reviewed, " + name + " is a paid route");
+        }
+        var zeroLimit = GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Draft().Replace("\"additionalUsageLimitCents\":null", "\"additionalUsageLimitCents\":0")));
+        check(zeroLimit.EvaluatePilot(Pin, Approvals with { EnrollmentRecordSha256 = zeroLimit.Sha256 }, now).Eligible, "attestation: a zero monthly limit is accepted");
+        var built = new GrokEnrollmentRecord(2, record.RecordedUtc, record.PermissionDecision, record.Plan, record.LoginMethod, false, false, 0, null, false,
+            record.ClientVersion, record.ClientSha256, record.PolicyReview, record.RuntimeReview, null);
+        check(built.Sha256 is null && !built.EvaluatePilot(Pin, bound, now).Eligible, "attestation: a record built in code is never reviewed");
+        check(GrokApprovals.Current.EnrollmentRecordSha256 is null && !record.EvaluatePilot(Pin, GrokApprovals.Current with { RuntimeReview = Approvals.RuntimeReview }, now).Eligible,
+            "attestation: no operator record has been reviewed yet, so the current references rule out no paid route");
+    }
+}

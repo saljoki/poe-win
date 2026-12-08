@@ -7,6 +7,7 @@ using Poe.Contracts;
 using Poe.Providers.Grok;
 
 // C17B offline checks: a scripted ACP agent over in-memory pipes. No CLI, account, key or network.
+if (OperatorTool.Run(args)) return;
 int passes = 0;
 void Check(bool good, string name) { if (!good) throw new InvalidOperationException("FAIL " + name); passes++; Console.WriteLine("PASS " + name); }
 
@@ -316,8 +317,40 @@ foreach (var (e, code) in new (GrokEnrollment, string)[] {
 }
 Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no client is verified, so no native turn can reach a launcher");
 
-// ---- Enrollment evidence (Enrollment.cs) ----
+// ---- Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it ----
+{
+    var second = Guid.NewGuid();
+    GrokRoomPolicy? Both(Guid id) => id == room || id == second ? new(id, true, true) : null;
+    var limited = new FakeLauncher { Status = TurnStatus.UsageLimited };
+    var held = new GrokAdapter(registration, Both, limited);
+    Check((await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-limit" } && held.UsageHeld &&
+          await held.HealthAsync(default) == ProviderHealth.UsageLimited, "usage hold: a usage-limit stop pauses the seat and health reports UsageLimited");
+    limited.Status = TurnStatus.Success;
+    Check((await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } &&
+          (await held.InvokeAsync(Turn(registration, second), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } && limited.Calls == 1,
+        "usage hold: later turns, in this room or another, are deferred as UsageLimited without launching (no probe of a spent pool)");
+    held.ReleaseUsageHold();
+    Check(!held.UsageHeld && (await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.Success } && limited.Calls == 2,
+        "usage hold: only the host's release lets the next turn launch");
+    var restored = new FakeLauncher();
+    var restart = new GrokAdapter(registration, Both, restored);
+    restart.HoldUsage();
+    Check((await restart.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && restored.Calls == 0,
+        "usage hold: a hold the host persisted and restored after a restart launches nothing");
+    var signin = new FakeLauncher { Status = TurnStatus.AuthRequired };
+    var unheld = new GrokAdapter(registration, Both, signin);
+    Check((await unheld.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.AuthRequired } && !unheld.UsageHeld &&
+          (await unheld.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.AuthRequired } && signin.Calls == 2,
+        "usage hold: a sign-in stop is not a usage hold");
+    var disabled = new GrokAdapter(registration with { Enabled = false }, Both, limited);
+    disabled.HoldUsage();
+    Check(await disabled.HealthAsync(default) == ProviderHealth.Denied && (await disabled.InvokeAsync(Turn(registration), default)).Status == TurnStatus.Denied,
+        "usage hold: a refused seat still reports Denied, ahead of any hold");
+}
+
+// ---- Enrollment evidence (Enrollment.cs) and acceptance tooling (Acceptance.cs) ----
 await Enrollment.Run(Check);
+Acceptance.Run(Check);
 
 Console.WriteLine($"{passes} Grok checks passed");
 
@@ -353,6 +386,13 @@ sealed class PipeStream : Stream
 sealed class FakeLauncher : ITurnLauncher
 {
     public int Calls;
+    public TurnStatus Status = TurnStatus.Success;
     public Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
-    { Calls++; return Task.FromResult(new TurnResult(TurnStatus.Success, "fixture answer", null, null, [])); }
+    {
+        Calls++;
+        return Task.FromResult(Status switch {
+            TurnStatus.Success => new TurnResult(TurnStatus.Success, "fixture answer", null, null, []),
+            TurnStatus.UsageLimited => new TurnResult(TurnStatus.UsageLimited, null, null, "grok.usage-limit", []),
+            var other => new TurnResult(other, null, null, "grok.auth", []) });
+    }
 }

@@ -47,6 +47,9 @@ public sealed class GrokAdapter : IProviderAdapter
     readonly Func<Guid, GrokRoomPolicy?> roomPolicy;
     readonly ITurnLauncher launcher;
     readonly TimeProvider clock;
+    // Set by the first UsageLimited outcome and cleared only by the host (ReleaseUsageHold). While set, no room's turn is
+    // launched: a spent weekly pool is never probed again, so a wrong billing attestation cannot turn a retry into spend.
+    int usageHold;
 
     // Public callers get the fixture route only.
     public GrokAdapter(AgentRegistration registration, Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock = null)
@@ -99,7 +102,13 @@ public sealed class GrokAdapter : IProviderAdapter
 
     public Task<AgentRegistration> DiscoverAsync(CancellationToken cancellation) { cancellation.ThrowIfCancellationRequested(); return Task.FromResult(Effective); }
     public Task<ProviderHealth> HealthAsync(CancellationToken cancellation)
-    { cancellation.ThrowIfCancellationRequested(); return Task.FromResult(Refusal() == null ? ProviderHealth.Ready : ProviderHealth.Denied); }
+    { cancellation.ThrowIfCancellationRequested(); return Task.FromResult(Refusal() != null ? ProviderHealth.Denied : UsageHeld ? ProviderHealth.UsageLimited : ProviderHealth.Ready); }
+
+    // For C27: whether this seat is paused after a usage-limit stop; the release it calls only after the weekly pool has
+    // reset (the operator's action); and the restore it calls at start for a hold it persisted. Nothing here releases it.
+    internal bool UsageHeld => Volatile.Read(ref usageHold) != 0;
+    internal void ReleaseUsageHold() => Volatile.Write(ref usageHold, 0);
+    internal void HoldUsage() => Volatile.Write(ref usageHold, 1);
 
     public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken cancellation)
     {
@@ -112,6 +121,7 @@ public sealed class GrokAdapter : IProviderAdapter
             return Stop(TurnStatus.Denied, "turn.capability-not-supported");
         if (roomPolicy(request.RoomId) is not { NonSensitive: true, ExportApproved: true } policy || policy.RoomId != request.RoomId)
             return Stop(TurnStatus.Denied, "room.export-not-approved");
+        if (UsageHeld) return Stop(TurnStatus.UsageLimited, "grok.usage-hold");
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled);
         var remaining = request.DeadlineUtc - clock.GetUtcNow();
         if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut);
@@ -122,6 +132,7 @@ public sealed class GrokAdapter : IProviderAdapter
         {
             var result = await launcher.LaunchAsync(Effective, request, stop.Token);
             result.Validate();
+            if (result.Status == TurnStatus.UsageLimited) Volatile.Write(ref usageHold, 1);
             if (result.Status == TurnStatus.Unknown) return result;   // Kept whatever fired meanwhile (Amendment 3).
             stop.Token.ThrowIfCancellationRequested();
             return result;

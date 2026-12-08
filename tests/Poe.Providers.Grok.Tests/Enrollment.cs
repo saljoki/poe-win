@@ -19,8 +19,8 @@ internal static class Enrollment
     static readonly string Good = P("2026-12-08T18:00:00+00:00", Model, 80, 74);
 
     static string Json(string? pilot = null, string? extra = null) =>
-        "{\"schemaVersion\":1,\"recordedUtc\":\"" + Recorded + "\",\"permissionDecision\":\"" + Decision + "\"," +
-        "\"plan\":\"supergrok\",\"loginMethod\":\"grok-login\",\"extraUsageCredits\":false,\"autoTopUp\":false,\"apiKeyConfigured\":false," +
+        "{\"schemaVersion\":2,\"recordedUtc\":\"" + Recorded + "\",\"permissionDecision\":\"" + Decision + "\"," +
+        "\"plan\":\"supergrok\",\"loginMethod\":\"grok-login\",\"extraUsageCredits\":false,\"autoTopUp\":false,\"prepaidCreditBalanceCents\":0,\"additionalUsageLimitCents\":0,\"apiKeyConfigured\":false," +
         "\"clientVersion\":\"VERSION\",\"clientSha256\":\"SHA256\",\"policyReview\":\"" + Policy + "\",\"runtimeReview\":\"" + Runtime + "\"," +
         "\"pilot\":" + (pilot ?? "null") + (extra ?? "") + "}";
 
@@ -43,9 +43,9 @@ internal static class Enrollment
         string Fill(string json) => json.Replace("VERSION", pin.Version).Replace("SHA256", pin.Sha256);
         GrokEnrollmentRecord Rec(string json) => GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(json)));
         GrokEnrollment Pilot(string json, GrokClientPin? against = null, GrokApprovals? with = null) =>
-            Rec(json).EvaluatePilot(against ?? pin, with ?? approvals, now).Items;
+            Rec(json).ReviewedPilot(against ?? pin, with ?? approvals, now).Items;
         GrokEnrollment Routine(string json, GrokClientPin? against = null, GrokApprovals? with = null) =>
-            Rec(json).EvaluateRoutine(against ?? pin, with ?? approvals, now);
+            Rec(json).ReviewedRoutine(against ?? pin, with ?? approvals, now);
 
         // ---- Host-owned references: the current state keeps the native route off ----
         var current = GrokApprovals.Current;
@@ -55,7 +55,7 @@ internal static class Enrollment
         var underCurrent = Pilot(Json(), with: current);
         check(underCurrent.PermissionEstablished && underCurrent.SubscriptionLoginVerified && underCurrent.NoPaidRouteVerified && !underCurrent.ContainmentVerified,
             "approvals: a record bound to the current decision establishes permission, but with no C27 review containment stays off");
-        check(GrokClientPin.Pinned is null && GrokAdapter.VerifiedClientVersion is null && Rec(Json()).EvaluatePilot(GrokClientPin.Pinned, current, now).Items.VerifiedClientVersion is null,
+        check(GrokClientPin.Pinned is null && GrokAdapter.VerifiedClientVersion is null && Rec(Json()).ReviewedPilot(GrokClientPin.Pinned, current, now).Items.VerifiedClientVersion is null,
             "approvals: no client is pinned, so VerifiedClientVersion stays null");
 
         // ---- Complete evidence ----
@@ -106,7 +106,7 @@ internal static class Enrollment
         check(topUp.SubscriptionLoginVerified && !topUp.NoPaidRouteVerified, "paid route: Auto Top Up on is a paid route");
 
         // ---- Client ----
-        check(Rec(Json()).EvaluatePilot(null, approvals, now).Items.VerifiedClientVersion is null, "client: with no pin nothing is verified");
+        check(Rec(Json()).ReviewedPilot(null, approvals, now).Items.VerifiedClientVersion is null, "client: with no pin nothing is verified");
         check(Pilot(Json(), pin with { Version = "1.0.93" }).VerifiedClientVersion is null, "client: a recorded version other than the pin is not verified");
         check(Pilot(Set(Json(), "clientSha256", "\"" + new string('a', 64) + "\"")).VerifiedClientVersion is null, "client: a recorded hash other than the pin is not verified");
         check(Pilot(Set(Json(), "clientSha256", "\"" + pin.Sha256.ToUpperInvariant() + "\"")).VerifiedClientVersion is null, "client: the hash is compared exactly (lower-case hex)");
@@ -115,7 +115,7 @@ internal static class Enrollment
             (pin with { Model = "" }, "an empty model"), (pin with { Model = "Grok Build" }, "a model with spaces") })
         {
             string json = Fill(Json()).Replace("\"" + pin.Version + "\"", "\"" + bad.Version + "\"").Replace(pin.Sha256, bad.Sha256);
-            check(GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(json)).EvaluatePilot(bad, approvals, now).Items.VerifiedClientVersion is null,
+            check(GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(json)).ReviewedPilot(bad, approvals, now).Items.VerifiedClientVersion is null,
                 "client: a malformed pin (" + name + ") verifies nothing, even against a matching record");
         }
 
@@ -152,15 +152,15 @@ internal static class Enrollment
             (P("2026-12-08T18:00:00+00:00", Model, -5, -10), "negative readings"),
             (P("2026-12-08T18:00:00+00:00", "grok-4", 80, 74), "a model other than the pin's") })
             check(!Routine(Json(pilot)).NoPaidRouteVerified, "pilot: routine use refused for " + name);
-        check(!Rec(Json(Good)).EvaluateRoutine(null, approvals, now).NoPaidRouteVerified, "pilot: with no pin a pilot's model cannot be checked, so routine stays off");
+        check(!Rec(Json(Good)).ReviewedRoutine(null, approvals, now).NoPaidRouteVerified, "pilot: with no pin a pilot's model cannot be checked, so routine stays off");
 
-        var eligibility = Rec(Json()).EvaluatePilot(pin, approvals, now);
-        check(eligibility.Eligible && !Rec(Json(Good)).EvaluatePilot(pin, approvals, now).Eligible, "pilot: eligible once; with pilot evidence no second pilot is authorised");
+        var eligibility = Rec(Json()).ReviewedPilot(pin, approvals, now);
+        check(eligibility.Eligible && !Rec(Json(Good)).ReviewedPilot(pin, approvals, now).Eligible, "pilot: eligible once; with pilot evidence no second pilot is authorised");
         foreach (var (items, name) in new[] { (new GrokEnrollment(false, true, true, "1.0.92", true), "permission"),
             (new GrokEnrollment(true, false, true, "1.0.92", true), "subscription login"), (new GrokEnrollment(true, true, false, "1.0.92", true), "no paid route"),
             (new GrokEnrollment(true, true, true, null, true), "a verified client"), (new GrokEnrollment(true, true, true, "1.0.92", false), "containment") })
             check(!new GrokPilotEligibility(items).Eligible, "pilot: eligibility needs " + name);
-        check(!Rec(Json()).EvaluatePilot(GrokClientPin.Pinned, current, now).Eligible, "pilot: under the current references no pilot is eligible");
+        check(!Rec(Json()).ReviewedPilot(GrokClientPin.Pinned, current, now).Eligible, "pilot: under the current references no pilot is eligible");
 
         // ---- Types: an enrollment is not forgeable outside the package; pilot and routine do not mix ----
         const BindingFlags Static = BindingFlags.NonPublic | BindingFlags.Static;
@@ -185,7 +185,8 @@ internal static class Enrollment
             (Json().Replace(",\"pilot\":null", ""), "a missing pilot member"),
             (Set(Json(), "plan", "null"), "a null plan"),
             (Json(Good).Replace("\"weeklyPoolAfter\":74", ""), "an incomplete pilot"),
-            (Json().Replace("\"schemaVersion\":1", "\"schemaVersion\":2"), "a future schema version"),
+            (Json().Replace("\"schemaVersion\":2", "\"schemaVersion\":3"), "a future schema version"),
+            (Json().Replace("\"schemaVersion\":2", "\"schemaVersion\":1"), "a version 1 record (no prepaid balance or limit)"),
             (Json().Replace(Recorded, "2026-12-08T17:00:00+05:00"), "a non-UTC record timestamp"),
             (Json(Good.Replace("+00:00", "+01:00")), "a non-UTC pilot timestamp"),
             ("null", "a null document") })
@@ -199,7 +200,7 @@ internal static class Enrollment
         {
             string file = Path.Combine(dir, "grok-enrollment.json");
             File.WriteAllText(file, Fill(Json(Good)));
-            check(GrokEnrollmentRecord.Load(file).EvaluateRoutine(pin, approvals, now).NoPaidRouteVerified, "load: the operator file loads through the protected reader");
+            check(GrokEnrollmentRecord.Load(file).ReviewedRoutine(pin, approvals, now).NoPaidRouteVerified, "load: the operator file loads through the protected reader");
             string big = Path.Combine(dir, "big.json");
             File.WriteAllText(big, padded);
             check(LoadRefused(big), "load: a file over 4096 bytes is refused");
@@ -223,8 +224,8 @@ internal static class Enrollment
             new([], false, null), DateTimeOffset.UtcNow.AddMinutes(5), []);
         var launcher = new FakeLauncher();
 
-        var currentRoutine = GrokAdapter.ForWindowsSeat(native, Rec(Json(Good)).EvaluateRoutine(GrokClientPin.Pinned, current, now), Both, launcher, null);
-        var currentPilot = GrokAdapter.ForPilotSeat(native, Rec(Json()).EvaluatePilot(GrokClientPin.Pinned, current, now), pilotRoom, Both, launcher, null);
+        var currentRoutine = GrokAdapter.ForWindowsSeat(native, Rec(Json(Good)).ReviewedRoutine(GrokClientPin.Pinned, current, now), Both, launcher, null);
+        var currentPilot = GrokAdapter.ForPilotSeat(native, Rec(Json()).ReviewedPilot(GrokClientPin.Pinned, current, now), pilotRoom, Both, launcher, null);
         check((await currentRoutine.InvokeAsync(Turn(pilotRoom), default)).Status == TurnStatus.Denied && !(await currentRoutine.DiscoverAsync(default)).Enabled &&
               (await currentPilot.InvokeAsync(Turn(pilotRoom), default)).DiagnosticCode == "grok.client-not-verified" &&
               await currentPilot.HealthAsync(default) == ProviderHealth.Denied && launcher.Calls == 0,
@@ -255,4 +256,14 @@ internal static class Enrollment
         try { action(); return false; }
         catch (T) { return true; }
     }
+}
+
+// The existing checks evaluate each record as if a reviewer had bound exactly that record; the review binding itself is
+// checked separately (Acceptance).
+internal static class Reviewed
+{
+    internal static GrokPilotEligibility ReviewedPilot(this GrokEnrollmentRecord record, GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now) =>
+        record.EvaluatePilot(pin, approvals with { EnrollmentRecordSha256 = record.Sha256 }, now);
+    internal static GrokEnrollment ReviewedRoutine(this GrokEnrollmentRecord record, GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now) =>
+        record.EvaluateRoutine(pin, approvals with { EnrollmentRecordSha256 = record.Sha256 }, now);
 }

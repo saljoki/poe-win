@@ -9,10 +9,51 @@
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
   </ItemGroup>
-  <!-- Reused unchanged from the merged overnight adapter: the protected operator-file reader (regular file, no link). -->
+  <!-- Reused unchanged from the merged overnight adapter: the protected operator-file reader (regular file, no link). It is
+       compiled in, not copied, but into this package's own namespace, Poe.Providers.Grok.Reused, instead of PoeWin, so this
+       assembly defines no internal PoeWin.* type. Otherwise a friend assembly (the C27 composition root) that references this
+       package together with the Antigravity package, or compiles the overnight file itself, sees the same internal type twice
+       and fails to build (CS0433 / CS0436). Only the file-scoped namespace line is rewritten, and the build fails unless the
+       file declares exactly that line once. -->
   <ItemGroup>
-    <Compile Include="../PoeWin/OperatorFile.cs" Link="Reused/OperatorFile.cs" />
+    <ReusedOvernightSource Include="../PoeWin/OperatorFile.cs" />
   </ItemGroup>
+  <PropertyGroup>
+    <ReusedOvernightNamespace>Poe.Providers.Grok.Reused</ReusedOvernightNamespace>
+  </PropertyGroup>
+  <UsingTask TaskName="RewriteReusedNamespace" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Source ParameterType="System.String" Required="true" />
+      <Destination ParameterType="System.String" Required="true" />
+      <Namespace ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Text.RegularExpressions" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        string text = File.ReadAllText(Source);
+        var declaration = new Regex(@"^namespace PoeWin;(\r?)$", RegexOptions.Multiline);
+        if (declaration.Matches(text).Count != 1 || new Regex(@"^\s*namespace\s", RegexOptions.Multiline).Matches(text).Count != 1)
+        {
+            Log.LogError(Source + " must declare exactly one 'namespace PoeWin;' line to be reused.");
+            return false;
+        }
+        string rewritten = declaration.Replace(text, "namespace " + Namespace + ";$1");
+        Directory.CreateDirectory(Path.GetDirectoryName(Destination));
+        if (!File.Exists(Destination) || File.ReadAllText(Destination) != rewritten) File.WriteAllText(Destination, rewritten);
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="CompileReusedOvernightSources" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <_ReusedOvernightOutput Include="@(ReusedOvernightSource->'$(IntermediateOutputPath)Reused/%(Filename).cs')" Source="%(FullPath)" />
+    </ItemGroup>
+    <RewriteReusedNamespace Source="%(_ReusedOvernightOutput.Source)" Destination="%(_ReusedOvernightOutput.FullPath)" Namespace="$(ReusedOvernightNamespace)" />
+    <ItemGroup>
+      <Compile Include="@(_ReusedOvernightOutput)" />
+      <FileWrites Include="@(_ReusedOvernightOutput)" />
+    </ItemGroup>
+  </Target>
   <ItemGroup>
     <InternalsVisibleTo Include="Poe.Providers.Grok.Tests" />
     <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />
