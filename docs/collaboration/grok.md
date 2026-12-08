@@ -50,7 +50,10 @@ Launch: `grok --no-auto-update agent stdio`, never `--always-approve`. The envir
 
 | Event | Outcome |
 | --- | --- |
-| `stopReason: end_turn` with a non-empty answer within 16 KiB | Success; usage stays unknown |
+| `stopReason: end_turn` with a non-empty answer that passes `TurnResult.Validate` | Success; usage stays unknown |
+| An answer over 16,384 bytes of canonical JSON-escaped UTF-8 (Amendment 1, the same bound `TurnResult.Validate` applies; a `"` counts 2 bytes, a control character 6) | Failed `grok.answer-too-large`, never truncated |
+| An answer that is not valid UTF-16 | Failed `grok.answer-invalid` |
+| Streamed text past 16,384 UTF-16 units (which can never pass) | Buffering stops; the client sends `session/cancel` once; the turn fails `grok.answer-too-large` |
 | `max_tokens` / `max_turn_requests` / `refusal` | Failed (`grok.turn-limit`, `grok.refusal`) |
 | `cancelled` that this client did not ask for, or an unknown stop reason | Unknown |
 | Any `session/request_permission` | Answered `reject_once` (or cancelled if none is offered); the turn fails `provider.tool_call` |
@@ -58,8 +61,10 @@ Launch: `grok --no-auto-update agent stdio`, never `--always-approve`. The envir
 | `fs/*`, `terminal/*` or any other agent request | Refused with JSON-RPC `-32601`; the turn fails `provider.tool_call` |
 | An update for another session | Failed `grok.foreign-session` |
 | Auth or usage-limit errors | AuthRequired `grok.auth` / UsageLimited `grok.usage-limit`, classified without echoing the message; one prompt, no retry, no other billing route |
-| Malformed output, an over-long line or end of stream | Before the prompt: Failed. After the prompt: Unknown |
-| Host cancellation | `session/cancel`; a confirmed `cancelled` stop is Cancelled, otherwise Unknown after 5 s |
+| Malformed output, an over-long line, a string that is not valid UTF-16, or end of stream | Before the prompt: Failed. After the prompt: Unknown |
+| A `result` that is not an object, or a `protocolVersion` that is not exactly the integer 1 | `initialize` / `session/new`: Failed `grok.setup.protocol-version` / `grok.setup.session`. `session/prompt`: Unknown `grok.unknown-stop`. Never an exception |
+| Host cancellation | `session/cancel`; a confirmed `cancelled` stop (an object result, no error) is Cancelled, otherwise Unknown after 5 s |
+| Host cancellation, or end of stream, after a tool or protocol violation | The violation's code is kept: Failed if the stop was confirmed or came before the prompt, Unknown otherwise. Never Cancelled |
 
 ## Adapter (`GrokAdapter`)
 
@@ -108,4 +113,4 @@ The owner's decision is recorded and bound. The remaining steps, in order:
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 127 checks (126 on Windows, where the symlink check is skipped). They cover the launch vector and environment, the handshake, setup refusals, usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt, cancellation and the adapter gates. They also cover the enrollment record, the host references, pilot versus routine evaluation and the seat factories. No CLI, account, key or network is used.
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 156 checks (155 on Windows, where the symlink check is skipped). They cover the launch vector and environment, the handshake, setup refusals, usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt, cancellation and the adapter gates. Hostile reply shapes (non-object results, non-integer protocol versions, invalid UTF-16), the canonical answer bound, violations surviving cancellation and the bounded stream buffer are each pinned by a check that a mutant of its guard fails. They also cover the enrollment record, the host references, pilot versus routine evaluation and the seat factories. No CLI, account, key or network is used.

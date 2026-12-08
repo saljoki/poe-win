@@ -59,12 +59,15 @@ public static class GrokAcp
                 ["clientCapabilities"] = new JsonObject { ["fs"] = new JsonObject { ["readTextFile"] = false, ["writeTextFile"] = false }, ["terminal"] = false }
             }, cancellation);
             if (init.Error is { } initError) return Classify(initError, false);
-            if (init.Result?["protocolVersion"]?.GetValueKind() != JsonValueKind.Number || init.Result["protocolVersion"]!.GetValue<int>() != ProtocolVersion)
+            // Every result is untrusted: anything but an object holding the exact integer is refused, never indexed or converted.
+            if (init.Result is not JsonObject initResult || initResult["protocolVersion"] is not JsonValue version ||
+                version.GetValueKind() != JsonValueKind.Number || !version.TryGetValue(out int agreed) || agreed != ProtocolVersion)
                 return Stop(TurnStatus.Failed, "grok.setup.protocol-version");
 
             var created = await session.Call("session/new", new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }, cancellation);
             if (created.Error is { } newError) return Classify(newError, false);
-            if (created.Result?["sessionId"] is not JsonValue id || id.GetValueKind() != JsonValueKind.String || id.GetValue<string>() is not { Length: > 0 and <= 256 } sessionId)
+            if (created.Result is not JsonObject createdResult || createdResult["sessionId"] is not JsonValue id ||
+                id.GetValueKind() != JsonValueKind.String || id.GetValue<string>() is not { Length: > 0 and <= 256 } sessionId)
                 return Stop(TurnStatus.Failed, "grok.setup.session");
             session.SessionId = sessionId;
 
@@ -78,35 +81,50 @@ public static class GrokAcp
             {
                 // Ask the agent to stop and wait briefly for it to confirm; only a confirmed stop is Cancelled.
                 await session.Notify("session/cancel", new JsonObject { ["sessionId"] = sessionId });
+                // A tool or protocol violation outlives the cancel: a confirmed stop is Failed with it, an unconfirmed one Unknown with it.
                 try { reply = await pending.WaitAsync(CancelGrace); }
-                catch (TimeoutException) { return Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed"); }
-                return reply.Result?["stopReason"]?.ToString() == "cancelled" ? Stop(TurnStatus.Cancelled, null) : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
+                catch (TimeoutException) { return Stop(TurnStatus.Unknown, session.Violation ?? "grok.cancel-unconfirmed"); }
+                bool confirmed = reply.Error is null && StopReason(reply.Result) == "cancelled";
+                if (session.Violation is { } breach) return Stop(confirmed ? TurnStatus.Failed : TurnStatus.Unknown, breach);
+                return confirmed ? Stop(TurnStatus.Cancelled, null) : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
             }
             if (session.Violation is { } violation) return Stop(TurnStatus.Failed, violation);
             if (reply.Error is { } promptError) return Classify(promptError, true);
-            string? stop = reply.Result?["stopReason"]?.ToString();
             string answer = session.Answer.ToString();
-            return stop switch {
+            return StopReason(reply.Result) switch {
                 "end_turn" when answer.Trim().Length == 0 => Stop(TurnStatus.Failed, "grok.empty-answer"),
-                "end_turn" when Encoding.UTF8.GetByteCount(answer) > MaxAnswerBytes => Stop(TurnStatus.Failed, "grok.answer-too-large"),
-                "end_turn" => new(TurnStatus.Success, answer, null, null, []),
+                "end_turn" => Answered(answer),
                 "max_tokens" or "max_turn_requests" => Stop(TurnStatus.Failed, "grok.turn-limit"),
                 "refusal" => Stop(TurnStatus.Failed, "grok.refusal"),
                 // The agent says it was cancelled, but this client never asked: whether it acted is unknown.
                 "cancelled" => Stop(TurnStatus.Unknown, "grok.cancelled-unrequested"),
                 _ => Stop(TurnStatus.Unknown, "grok.unknown-stop") };
         }
-        catch (AcpStreamException e) { return Stop(prompted ? TurnStatus.Unknown : TurnStatus.Failed, e.Code); }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return Stop(TurnStatus.Cancelled, null); }
+        catch (AcpStreamException e) { return Stop(prompted ? TurnStatus.Unknown : TurnStatus.Failed, session.Violation ?? e.Code); }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        { return session.Violation is { } breach ? Stop(TurnStatus.Failed, breach) : Stop(TurnStatus.Cancelled, null); }
         finally { await session.DisposeAsync(); }
     }
 
+    // The stop reason when the result is an object holding a string; anything else is no stop reason (so Unknown).
+    static string? StopReason(JsonNode? result) =>
+        result is JsonObject reply && reply["stopReason"] is JsonValue reason && reason.GetValueKind() == JsonValueKind.String ? reason.GetValue<string>() : null;
+
+    // The answer must pass the same check the room applies (Amendment 1: at most 16 KiB of canonical JSON-escaped UTF-8,
+    // valid UTF-16). A Success that TurnResult.Validate would reject is settled here as a clean failure instead.
+    static TurnResult Answered(string answer)
+    {
+        var result = new TurnResult(TurnStatus.Success, answer, null, null, []);
+        try { result.Validate(); return result; }
+        catch (ContractException e) { return Stop(TurnStatus.Failed, e.Code == ErrorCode.TooLarge ? "grok.answer-too-large" : "grok.answer-invalid"); }
+    }
+
     sealed class AcpStreamException(string code) : Exception(code) { public string Code { get; } = code; }
-    readonly record struct Reply(JsonNode? Result, string? Error);
+    internal readonly record struct Reply(JsonNode? Result, string? Error);
 
     // One JSON-RPC connection. Reads every agent message; answers the agent's own requests (permission: reject once;
     // anything else: method not found) and records a tool attempt as a violation that fails the turn.
-    sealed class Session : IAsyncDisposable
+    internal sealed class Session : IAsyncDisposable
     {
         readonly Stream output;
         readonly StreamReader input;
@@ -168,7 +186,9 @@ public static class GrokAcp
                 }
             }
             catch (AcpStreamException e) { FailAll(e.Code); }
-            catch (Exception e) when (e is IOException or DecoderFallbackException or ObjectDisposedException or OperationCanceledException) { FailAll("grok.malformed"); }
+            // InvalidOperationException (which includes ObjectDisposedException) is what System.Text.Json throws for a string
+            // escape that is not valid UTF-16; it ends the read like any other malformed line instead of faulting the reader.
+            catch (Exception e) when (e is IOException or DecoderFallbackException or InvalidOperationException or OperationCanceledException) { FailAll("grok.malformed"); }
         }
 
         async Task<string?> ReadLine()
@@ -211,8 +231,11 @@ public static class GrokAcp
                     case "agent_message_chunk":
                         if (update["content"] is JsonObject { } content && content["type"]?.ToString() == "text")
                         {
-                            Answer.Append(content["text"]?.ToString());
-                            if (Answer.Length > MaxAnswerBytes * 2) Violation ??= "grok.answer-too-large";
+                            // Every UTF-16 unit costs at least one canonical byte, so more than MaxAnswerBytes units can never
+                            // pass. Past that the buffer stops growing and the agent is asked once to stop.
+                            string text = content["text"]?.ToString() ?? "";
+                            if (Answer.Length + text.Length <= MaxAnswerBytes) Answer.Append(text);
+                            else if (Violation is null) { Violation = "grok.answer-too-large"; await Notify("session/cancel", new JsonObject { ["sessionId"] = SessionId }); }
                         }
                         break;
                     case "tool_call": case "tool_call_update":
