@@ -18,32 +18,40 @@
     <div class="connection" id="connection" role="status">Connecting</div>
   </aside>
   <main>
-    <header class="top"><span>Workspace <span aria-hidden="true">/</span> Rooms</span><span id="room-state" class="pill" hidden></span></header>
+    <header class="top"><span>Workspace <span aria-hidden="true">/</span> <span id="surface-crumb">Collaborate</span></span><span id="room-state" class="pill" hidden></span></header>
+    <div id="workspace-tabs" class="surface-tabs" role="tablist" aria-label="Workspace surfaces"></div>
     <div id="notice" role="alert" hidden></div>
-    <div class="heading">
-      <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title" tabindex="-1">Your workspace</h1></div>
-      <div id="actions" class="actions"></div>
+    <div id="panel-collaborate" role="tabpanel" aria-labelledby="tab-collaborate">
+      <div class="heading">
+        <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title" tabindex="-1">Your workspace</h1></div>
+        <div id="actions" class="actions"></div>
+      </div>
+      <p id="empty" hidden>Select a room or create one to start a conversation.</p>
+      <div id="room-content" class="room-content" hidden>
+        <section class="conversation" aria-label="Conversation">
+          <div class="section-heading"><h2>Conversation</h2><span id="count" role="status" aria-live="polite"></span></div>
+          <p id="messages-note" class="placeholder"></p>
+          <div id="messages" role="list"></div>
+          <form id="compose">
+            <div class="compose-top"><label for="recipient">Send to</label><select id="recipient"></select></div>
+            <label for="message-kind">Message type</label><select id="message-kind"><option value="question">Question</option><option value="proposal">Proposal</option><option value="challenge">Challenge</option><option value="evidence">Evidence</option><option value="review">Review</option></select>
+            <label for="message">Message</label><textarea id="message" rows="3" maxlength="16384" required placeholder="Write a message…"></textarea>
+            <div class="submit-row"><span id="compose-state"></span><button type="submit" class="primary">Send message</button></div>
+          </form>
+        </section>
+        <aside class="details" aria-label="Room details">
+          <section><h2>Participants</h2><ul id="participants"></ul></section>
+          <section><h2>Room budget</h2><dl id="budget"></dl></section>
+          <section id="outcome" hidden><h2>Final synthesis</h2><p id="synthesis"></p><h3>Unresolved disagreements</h3><ul id="disagreements"></ul></section>
+          <section><h2>Activity</h2><ol id="events"></ol></section>
+          <div id="workspace-summary"></div>
+        </aside>
+      </div>
     </div>
-    <p id="empty" hidden>Select a room or create one to start a conversation.</p>
-    <div id="room-content" class="room-content" hidden>
-      <section class="conversation" aria-label="Conversation">
-        <div class="section-heading"><h2>Conversation</h2><span id="count" role="status" aria-live="polite"></span></div>
-        <p id="messages-note" class="placeholder"></p>
-        <div id="messages" role="list"></div>
-        <form id="compose">
-          <div class="compose-top"><label for="recipient">Send to</label><select id="recipient"></select></div>
-          <label for="message-kind">Message type</label><select id="message-kind"><option value="question">Question</option><option value="proposal">Proposal</option><option value="challenge">Challenge</option><option value="evidence">Evidence</option><option value="review">Review</option></select>
-          <label for="message">Message</label><textarea id="message" rows="3" maxlength="16384" required placeholder="Write a message…"></textarea>
-          <div class="submit-row"><span id="compose-state"></span><button type="submit" class="primary">Send message</button></div>
-        </form>
-      </section>
-      <aside class="details" aria-label="Room details">
-        <section><h2>Participants</h2><ul id="participants"></ul></section>
-        <section><h2>Room budget</h2><dl id="budget"></dl></section>
-        <section id="outcome" hidden><h2>Final synthesis</h2><p id="synthesis"></p><h3>Unresolved disagreements</h3><ul id="disagreements"></ul></section>
-        <section><h2>Activity</h2><ol id="events"></ol></section>
-      </aside>
-    </div>
+    <section id="panel-engineering" class="surface-panel" role="tabpanel" aria-labelledby="tab-engineering" hidden></section>
+    <section id="panel-live" class="surface-panel" role="tabpanel" aria-labelledby="tab-live" hidden></section>
+    <section id="panel-memory" class="surface-panel" role="tabpanel" aria-labelledby="tab-memory" hidden></section>
+    <section id="panel-connect" class="surface-panel" role="tabpanel" aria-labelledby="tab-connect" hidden></section>
   </main>
 </div>
 <dialog id="create-dialog" aria-labelledby="create-title">

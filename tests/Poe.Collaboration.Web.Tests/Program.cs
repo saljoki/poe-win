@@ -75,7 +75,9 @@ async Task<byte[]> Send(string path,int expected,byte[]? body=null,string? ident
     checks++;return result.ToArray();
 }
 void Check(bool value,string detail){if(!value)throw new Exception(detail);checks++;}
-foreach(var (url,asset) in new[]{("/collaboration/","Poe Rooms"),("/collaboration/rooms.js","refresh"),("/collaboration/api.mjs","ApiError"),("/collaboration/rooms.css",":root")})
+foreach(var (url,asset) in new[]{
+    ("/collaboration/","Poe Rooms"),("/collaboration/rooms.js","refresh"),("/collaboration/api.mjs","ApiError"),
+    ("/collaboration/rooms.css",":root"),("/collaboration/workspace.mjs","initWorkspace"),("/collaboration/surfaces.mjs","SURFACES")})
 {
     await Send(url,401,identity:null);
     var bytes=await Send(url,200);
@@ -129,7 +131,8 @@ Check(routes.Length>0 && routes.All(r=>r.Methods.Count>0 && r.Methods.All(m=>m i
 Check(routes.All(r=>!r.Pattern.Contains("export",StringComparison.OrdinalIgnoreCase) && !r.Pattern.Contains("delete",StringComparison.OrdinalIgnoreCase) &&
     !r.Pattern.Contains("purge",StringComparison.OrdinalIgnoreCase) && !r.Pattern.Contains("backup",StringComparison.OrdinalIgnoreCase)),
     "Rooms API offers no export, delete, purge or backup route: "+string.Join(", ",routes.Select(r=>r.Pattern)));
-Console.WriteLine($"PASS {checks} Rooms HTTP and frozen-wire assertions");
+checks += await Poe.Collaboration.Web.Tests.WorkspaceEndpointChecks.RunAsync();
+Console.WriteLine($"PASS {checks} Rooms and Workspace HTTP and frozen-wire assertions");
 
 // A chunked sender may never terminate. The component must refuse as soon as the frame limit is crossed.
 sealed class ChunkedProbe(int available) : Stream

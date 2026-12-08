@@ -5,8 +5,9 @@ import {pathToFileURL} from 'node:url';
 import {fakeRoomService} from './fake.mjs';
 
 const assets=new Map([['/collaboration/',['index.html','text/html']],['/collaboration/rooms.css',['rooms.css','text/css']],
-  ['/collaboration/rooms.js',['rooms.js','text/javascript']],['/collaboration/api.mjs',['api.mjs','text/javascript']]]);
-export async function demo() {
+  ['/collaboration/rooms.js',['rooms.js','text/javascript']],['/collaboration/api.mjs',['api.mjs','text/javascript']],
+  ['/collaboration/workspace.mjs',['workspace.mjs','text/javascript']],['/collaboration/surfaces.mjs',['surfaces.mjs','text/javascript']]]);
+export async function demo(options={}) {
   const session=randomUUID(); let login=randomUUID(), origin, handle;
   const server=createServer(async (req,res)=>{
     try {
@@ -23,6 +24,27 @@ export async function demo() {
         if (!auth) {res.writeHead(401,headers).end();return;}
         const bytes=await readFile(new URL('../../src/Poe.Collaboration.Web/wwwroot/'+asset[0],import.meta.url));
         res.writeHead(200,{...headers,'Content-Type':asset[1]+'; charset=utf-8'}).end(bytes);return;
+      }
+      const extra=options.extraAssets?.get(url.pathname);
+      if (extra && req.method==='GET') {
+        if (!auth) {res.writeHead(401,headers).end();return;}
+        res.writeHead(200,{...headers,'Content-Type':extra[1]+'; charset=utf-8'}).end(extra[0]);return;
+      }
+      if (options.workspaceOverview && url.pathname==='/api/v1/collaboration/workspace' && req.method==='GET') {
+        if (!auth) {res.writeHead(401,headers).end();return;}
+        const overview=typeof options.workspaceOverview==='function' ? options.workspaceOverview() : options.workspaceOverview;
+        res.writeHead(200,{...headers,'Content-Type':'application/json'}).end(JSON.stringify({schemaVersion:1,data:overview}));return;
+      }
+      const decisionMatch=url.pathname.match(/^\/api\/v1\/collaboration\/workspace\/decisions\/([0-9a-f-]{36})$/i);
+      if (options.onDecision && decisionMatch && req.method==='POST') {
+        if (!auth) {res.writeHead(401,headers).end();return;}
+        if (req.headers.origin!==origin || req.headers['x-poe-operator']!=='1') {res.writeHead(403,headers).end();return;}
+        const chunks=[];let n=0;
+        for await (const part of req) {n+=part.length;if (n>65536) {res.writeHead(413,headers).end();return;} chunks.push(part);}
+        const parsed=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const outcome=await options.onDecision({decisionId:decisionMatch[1],body:parsed,req,res});
+        if (outcome===null || res.destroyed || res.headersSent) return;
+        res.writeHead(outcome.status??200,{...headers,'Content-Type':'application/json'}).end(JSON.stringify(outcome.payload));return;
       }
       const chunks=[];let n=0;
       for await (const part of req) {n+=part.length;if (n>1048576) {res.writeHead(413,headers).end();return;} chunks.push(part);}

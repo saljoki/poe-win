@@ -1,4 +1,5 @@
 import { ApiError, Feed, inventory, request, reasonLabel, roomPath, validId } from './api.mjs';
+import { initWorkspace } from './workspace.mjs';
 
 const el = id => document.getElementById(id);
 const text = (name, value, css) => {
@@ -18,6 +19,7 @@ let rooms = [], agents = [], selected = null, pending = false, listStamp = '', b
 let autoSelect = true;
 let roomPages=1, agentPages=1;
 const attempts=new Map();
+const workspace = initWorkspace({ getSelectedRoomId: () => selected?.id ?? null });
 const closed = state => ['completed','cancelled','failed'].includes(state);
 const agent = id => agents.find(a => a.agentId === id);
 function fresh(id) {
@@ -25,6 +27,7 @@ function fresh(id) {
 }
 function select(id) {
   if (!validId(id) || id === selected?.id) return;
+  workspace?.selectSurface('collaborate', false);
   selected = fresh(id); el('message').value = ''; el('recipient').value=''; notice('');
   el('room-content').hidden = true; el('room-title').textContent = 'Loading room…'; el('actions').replaceChildren();
   el('room-mode').textContent = ''; el('room-state').hidden = true; el('empty').hidden = true;
@@ -138,7 +141,9 @@ async function refresh() {
     agents = registry.items; rooms = list.items; rooms.forEach(forgetOlderAttempts); el('more-rooms').hidden=!list.more; el('more-agents').hidden=!registry.more; renderList();
     if (!view) {
       const fromUrl = location.hash.slice(1);
-      if (validId(fromUrl) || (autoSelect && rooms.length)) { select(validId(fromUrl) ? fromUrl : rooms[0].roomId); }
+      const onOtherSurface = (workspace && workspace.getActiveSurface() !== 'collaborate') || fromUrl.startsWith('surface=');
+      if (validId(fromUrl)) { select(fromUrl); }
+      else if (!onOtherSurface && autoSelect && rooms.length) { select(rooms[0].roomId); }
       else { el('empty').hidden=false; el('room-title').textContent='Your workspace'; }
     } else {
       const path = roomPath(view.id);
@@ -245,4 +250,4 @@ el('create').onsubmit=async event=>{
 };
 window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if (validId(id)) select(id); else if (!id) showList();});
 void refresh();
-setInterval(()=>{if(!document.hidden) void refresh();},3000);
+setInterval(()=>{if(!document.hidden){ void refresh(); void workspace?.refreshOverview(); }},3000);
