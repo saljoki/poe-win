@@ -139,6 +139,19 @@ succeeds() {
     pass "$description"
 }
 
+# fifo_refuses PATH CONTENT MESSAGE DESCRIPTION: a root-owned 0644 pipe in place of a managed file, whose reader gets
+# byte-identical content, must still be refused (only a regular file is the installer's own).
+fifo_refuses() {
+    rm -f -- "$1"
+    mkfifo -m 0644 "$1"
+    cat "$2" > "$1" &
+    local writer=$!
+    refuses "$3" "$4" worker "$pay/worker-b"
+    kill "$writer" 2>/dev/null || true
+    wait "$writer" 2>/dev/null || true
+    rm -f -- "$1"
+}
+
 worker_ok='Installed offline Linux Rooms fixture and its root launcher socket. No provider login.'
 host_ok="Installed the Rooms host. It starts once $state_dir/host.json exists; it listens on 127.0.0.1 only."
 host_same='Rooms host release already installed; nothing changed.'
@@ -333,6 +346,7 @@ s_worker_upgrade_refusals() {
         mkdir "$f"
         refuses "Existing $name differs; inspect it before reinstalling" "install.sh refuses a directory in place of $name" worker "$pay/worker-b"
         rmdir "$f"
+        fifo_refuses "$f" "$W/keep" "Existing $name differs; inspect it before reinstalling" "install.sh refuses a pipe that serves the identical $name"
         cp -p "$W/keep" "$f"
     done
     rm "$sysusers"
@@ -379,6 +393,9 @@ s_worker_apparmor() {
     chown 65534 "$profile"
     refuses 'Existing AppArmor policy differs; inspect it before reinstalling' 'install.sh refuses an AppArmor profile owned by another account' worker "$pay/worker-b"
     chown 0 "$profile"
+    cp -p "$profile" "$W/profile"
+    fifo_refuses "$profile" "$W/profile" 'Existing AppArmor policy differs; inspect it before reinstalling' 'install.sh refuses a pipe that serves the identical AppArmor profile'
+    cp -p "$W/profile" "$profile"
     local calls
     calls=$(grep -c '^apparmor_parser' "$ctl/calls")
     printf '# administrator edit\n' >> "$profile"
