@@ -241,8 +241,16 @@ internal static partial class HostChecks
         {
             // This test process is not the hardened unit (root, capabilities or no no_new_privs), so serving refuses
             // before reading configuration or creating the Rooms store.
-            Check(await Poe.Host.Linux.Program.Main(["--serve", root]) == 3 && !Directory.Exists(Path.Combine(root, "rooms")),
-                "host refuses to serve outside its unprivileged no_new_privs unit, before touching state");
+            var error = Console.Error;
+            var captured = new StringWriter();
+            Console.SetError(captured);
+            int status;
+            try { status = await Poe.Host.Linux.Program.Main(["--serve", root]); }
+            finally { Console.SetError(error); }
+            string message = captured.ToString();
+            Check(status == 3 && !Directory.Exists(Path.Combine(root, "rooms")) &&
+                (message.Contains("never runs as root") || message.Contains("requires no_new_privs") || message.Contains("holds capabilities")),
+                "host refuses to serve outside its unprivileged no_new_privs unit, by its identity check, before touching state");
         }
         finally { Directory.Delete(root, true); }
     }

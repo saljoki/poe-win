@@ -18,4 +18,9 @@
     <InternalsVisibleTo Include="Poe.Host.Linux.Tests" />
     <InternalsVisibleTo Include="Poe.Runtime.Linux.Tests" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Ubuntu supplies SQLite (libsqlite3-0). The single-file host carries no native library to extract. -->
+    <PackageReference Include="SQLitePCLRaw.provider.sqlite3" Version="2.1.13" />
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.13" ExcludeAssets="all" />
+  </ItemGroup>
 </Project>

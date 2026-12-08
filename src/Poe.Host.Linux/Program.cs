@@ -15,7 +15,14 @@ internal static class Program
         switch (args)
         {
             case ["--self-check"]:
-                // The installer runs this as the host account to prove the payload starts on this machine.
+                // The installer runs this as the host account to prove the payload starts on this machine,
+                // including Ubuntu's SQLite. It reads and writes no state.
+                try { LinuxRoomsHost.EnsureSqlite(); }
+                catch (Exception e) when (e is DllNotFoundException or InvalidDataException or TypeInitializationException)
+                {
+                    Console.Error.WriteLine("Self-check failed: " + e.Message);
+                    return 3;
+                }
                 Console.WriteLine(SelfCheckBanner);
                 return 0;
             case ["--serve", var root]:

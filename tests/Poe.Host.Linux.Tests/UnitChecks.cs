@@ -125,6 +125,7 @@ internal static partial class HostChecks
         Bad("a root-owned root", t => t["/var/lib/poe-rooms"] = t["/var/lib/poe-rooms"] with { Uid = 0 });
         Bad("a symbolic-link root", t => t["/var/lib/poe-rooms"] = new(EntryKind.Link, Me, 0xa1ff, 1));
         Bad("a missing root", t => t.Remove("/var/lib/poe-rooms"));
+        Bad("a regular file in place of the root", t => t["/var/lib/poe-rooms"] = new(EntryKind.Regular, Me, 0x81c0, 1));
         Bad("an ancestor owned by another account", t => t["/var/lib"] = t["/var/lib"] with { Uid = 1000 });
         Bad("a group-writable ancestor", t => t["/var/lib"] = t["/var/lib"] with { Mode = 0x41fd });
         Bad("a world-writable ancestor without sticky", t => t["/var"] = t["/var"] with { Mode = 0x41ff });
@@ -173,6 +174,7 @@ internal static partial class HostChecks
         }
         BadData("a shared Rooms data directory", t => t["/var/lib/poe-rooms/rooms"] = t["/var/lib/poe-rooms/rooms"] with { Mode = 0x41f8 });
         BadData("a linked Rooms data directory", t => t["/var/lib/poe-rooms/rooms"] = new(EntryKind.Link, Me, 0xa1ff, 1));
+        BadData("a regular file in place of the Rooms data directory", t => t["/var/lib/poe-rooms/rooms"] = new(EntryKind.Regular, Me, 0x81c0, 1));
         BadData("a foreign Rooms data directory", t => t["/var/lib/poe-rooms/rooms"] = t["/var/lib/poe-rooms/rooms"] with { Uid = 0 });
         foreach (var name in new[] { "rooms.sqlite", "rooms.sqlite-wal", "rooms.sqlite-shm", "rooms.sqlite-journal", "rooms.lock" })
         {

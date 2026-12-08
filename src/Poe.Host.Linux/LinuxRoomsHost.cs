@@ -23,6 +23,26 @@ internal static class LinuxRoomsHost
     internal static readonly (Guid Agent, Guid Provider) Synthetic =
         (Guid.Parse("8e4b2d71-3c9a-4f15-b6e0-1d7a9c3f5e24"), Guid.Parse("f1a6c0e3-9b27-4d84-a5f1-6e3b8d2c7a90"));
 
+    internal const string SystemSqlite = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0";
+
+    // Load Ubuntu's SQLite by absolute path, once, before the store's first connection. No search path is used.
+    static readonly Lazy<Version> Sqlite = new(() => {
+        System.Runtime.InteropServices.NativeLibrary.SetDllImportResolver(typeof(SQLitePCL.SQLite3Provider_sqlite3).Assembly,
+            (name, _, _) => name == "sqlite3" ? System.Runtime.InteropServices.NativeLibrary.Load(SystemSqlite) : IntPtr.Zero);
+        SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_sqlite3());
+        SQLitePCL.raw.FreezeProvider();
+        return CheckSqliteVersion(SQLitePCL.raw.sqlite3_libversion().utf8_to_string());
+    });
+
+    internal static Version EnsureSqlite() => Sqlite.Value;
+
+    internal static Version CheckSqliteVersion(string? value)
+    {
+        if (!Version.TryParse(value, out var version) || version < new Version(3, 37, 0))
+            throw new InvalidDataException("Rooms requires SQLite 3.37.0 or later for STRICT tables.");
+        return version;
+    }
+
     internal static Caller OperatorFor(string pin) => new(new Guid(Convert.FromHexString(pin).AsSpan(0, 16)));
 
     internal static async Task<WebApplication> BuildAsync(HostOptions options, X509Certificate2 server, string data, ITurnLauncher launcher,
@@ -30,6 +50,7 @@ internal static class LinuxRoomsHost
     {
         options.Validate();
         Certificates.RequireServer(server, options.ServerCertificateSha256);
+        _ = Sqlite.Value;
         var origin = new Uri($"https://127.0.0.1:{options.Port}/");
         var actor = OperatorFor(options.OperatorCertificateSha256);
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions {
