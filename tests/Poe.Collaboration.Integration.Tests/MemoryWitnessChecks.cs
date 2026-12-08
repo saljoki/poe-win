@@ -177,10 +177,11 @@ internal static partial class MemoryWitnessChecks
             var json = $$"""{"resource":"{{resource}}","token_type":"{{kind}}","access_token":"fixture"}""";
             return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(json) });
         }));
-        string Get() => AzureBlobMemoryWitness.GetVmStorageToken(client, "https://storage.azure.com/.default", default).GetAwaiter().GetResult();
+        var credential = new AzureBlobMemoryWitness.VmStorageCredential(client, TimeProvider.System);
+        string Get() => credential.GetAsync(AzureBlobMemoryWitness.TokenScope, default).GetAwaiter().GetResult();
         Check(Get() == "fixture" && correctRequest, "VM identity requests the Storage resource only at the fixed metadata endpoint");
         correctRequest = false;
-        Refused(() => AzureBlobMemoryWitness.GetVmStorageToken(client, "other", default).GetAwaiter().GetResult(), "VM identity rejects an unenrolled credential scope");
+        Refused(() => credential.GetAsync("other", default).GetAwaiter().GetResult(), "VM identity rejects an unenrolled credential scope");
         Check(!correctRequest, "unsupported scope sends no metadata request");
         status = HttpStatusCode.BadRequest;
         Refused(() => Get(), "unsuccessful token status refuses even with a valid body");
@@ -190,6 +191,7 @@ internal static partial class MemoryWitnessChecks
         kind = "Bearer";
         resource = "https://other.invalid/";
         Refused(() => Get(), "VM identity refuses a token for another resource");
+        VmStorageCredentialChecks.Run();
     }
 
     static void VerifyRecoveryDocuments()

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
@@ -31,27 +32,64 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
     // Optional enrollment for an Azure VM with a system-assigned managed identity.
     // No ambient environment, proxy or alternate authority supplies this credential.
     internal static AzureBlobMemoryWitness ForAzureVm(string account, string container, Guid slot) =>
-        new(account, container, slot, (scope, token) => GetVmStorageToken(VmIdentity.Client, scope, token));
+        new(account, container, slot, new VmStorageCredential(VmIdentity.Client, TimeProvider.System).GetAsync);
 
     static class VmIdentity
     {
         internal static readonly HttpClient Client = new(PrivateTransport()) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
-    internal static async Task<string> GetVmStorageToken(HttpClient client, string scope, CancellationToken token)
+    // One cache per explicitly enrolled witness. A timed-out caller may leave a refresh in flight.
+    internal sealed class VmStorageCredential(HttpClient client, TimeProvider clock)
     {
-        if (scope != TokenScope) throw Unavailable();
-        const string resource = "https://storage.azure.com/";
-        using var request = new HttpRequestMessage(HttpMethod.Get, "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=" + Uri.EscapeDataString(resource));
-        request.Headers.Add("Metadata", "true");
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-        if (response.StatusCode != HttpStatusCode.OK) throw Unavailable();
-        await response.Content.LoadIntoBufferAsync(65536, token).ConfigureAwait(false);
-        using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
-        var root = json.RootElement;
-        if (root.GetProperty("resource").GetString() != resource || root.GetProperty("token_type").GetString() != "Bearer")
-            throw Unavailable();
-        return root.GetProperty("access_token").GetString() ?? throw Unavailable();
+        static readonly TimeSpan RefreshMargin = TimeSpan.FromMinutes(5);
+        readonly SemaphoreSlim refresh = new(1, 1);
+        string? cached;
+        DateTimeOffset issuedAt, refreshAt;
+        long issuedTimestamp;
+
+        internal async Task<string> GetAsync(string scope, CancellationToken token)
+        {
+            if (scope != TokenScope) throw Unavailable();
+            await refresh.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                var now = clock.GetUtcNow();
+                if (cached is not null && now >= issuedAt && now < refreshAt &&
+                    clock.GetElapsedTime(issuedTimestamp) < refreshAt - issuedAt)
+                    return cached;
+                cached = null;
+                const string resource = "https://storage.azure.com/";
+                using var request = new HttpRequestMessage(HttpMethod.Get, "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=" + Uri.EscapeDataString(resource));
+                request.Headers.Add("Metadata", "true");
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                if (response.StatusCode != HttpStatusCode.OK) throw Unavailable();
+                await response.Content.LoadIntoBufferAsync(65536, token).ConfigureAwait(false);
+                using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
+                var root = json.RootElement;
+                if (root.GetProperty("resource").GetString() != resource || root.GetProperty("token_type").GetString() != "Bearer")
+                    throw Unavailable();
+                var bearer = ValidToken(root.GetProperty("access_token").GetString());
+                token.ThrowIfCancellationRequested();
+                if (!root.TryGetProperty("expires_on", out var expiry)) return bearer;
+
+                if (expiry.ValueKind is not (JsonValueKind.Number or JsonValueKind.String) ||
+                    !long.TryParse(expiry.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) ||
+                    seconds > DateTimeOffset.MaxValue.ToUnixTimeSeconds()) throw Unavailable();
+                var expiresAt = DateTimeOffset.FromUnixTimeSeconds(seconds);
+                now = clock.GetUtcNow();
+                if (expiresAt <= now) throw Unavailable();
+                if (expiresAt - now > RefreshMargin)
+                {
+                    issuedAt = now;
+                    issuedTimestamp = clock.GetTimestamp();
+                    refreshAt = expiresAt - RefreshMargin;
+                    cached = bearer;
+                }
+                return bearer;
+            }
+            finally { refresh.Release(); }
+        }
     }
 
     internal AzureBlobMemoryWitness(string account, string container, Guid slot,
@@ -112,12 +150,17 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
 
     static InvalidOperationException Unavailable() => new("Independent project memory witness unavailable or changed.");
 
-    async Task<HttpRequestMessage> Request(HttpMethod method, CancellationToken ct)
+    static string ValidToken(string? token)
     {
-        var token = await getAccessToken(TokenScope, ct).WaitAsync(ct).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
         if (string.IsNullOrEmpty(token) || token.Length > 32768 || !Regex.IsMatch(token, @"\A[A-Za-z0-9._~+/=-]+\z"))
             throw Unavailable();
+        return token;
+    }
+
+    async Task<HttpRequestMessage> Request(HttpMethod method, CancellationToken ct)
+    {
+        var token = ValidToken(await getAccessToken(TokenScope, ct).WaitAsync(ct).ConfigureAwait(false));
+        ct.ThrowIfCancellationRequested();
         var request = new HttpRequestMessage(method, blob);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         request.Headers.Add("x-ms-version", "2023-11-03");

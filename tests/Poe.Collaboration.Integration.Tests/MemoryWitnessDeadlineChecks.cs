@@ -132,7 +132,8 @@ internal static class MemoryWitnessDeadlineChecks
         {
             Content = new StreamContent(new ForwardOnlyStream(Encoding.ASCII.GetBytes(json.PadRight(size))))
         })));
-        Task<string> GetToken() => AzureBlobMemoryWitness.GetVmStorageToken(client, AzureBlobMemoryWitness.TokenScope, default);
+        Task<string> GetToken() => new AzureBlobMemoryWitness.VmStorageCredential(client, TimeProvider.System)
+            .GetAsync(AzureBlobMemoryWitness.TokenScope, default);
         Check(await GetToken() == "fixture", "VM identity accepts a valid streamed token response exactly 64 KiB long");
         size++;
         bool refused = false;
