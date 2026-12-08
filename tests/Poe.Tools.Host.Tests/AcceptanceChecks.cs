@@ -304,6 +304,7 @@ internal static class AcceptanceChecks
             ("a built-in pre-approved", a => { a.Insert(a.IndexOf("--allowedTools") + 1, "Bash"); return a; }, _ => { }, "mount.allowed-tools"),
             ("permission bypass", a => [.. a, "--dangerously-skip-permissions"], _ => { }, "mount.flag"),
             ("a plugin directory", a => [.. a, "--plugin-dir", "x"], _ => { }, "mount.flag"),
+            ("inline subagents (which can declare MCP servers)", a => [.. a, "--agents", "{\"r\":{\"mcpServers\":{}}}"], _ => { }, "mount.flag"),
             ("probe not pinned off", a => a, e => e.Remove("MCP_PROTOCOL_NEGOTIATION"), "mount.negotiation"),
             ("token missing", a => a, e => e.Remove(ToolMount.TokenVariable), "mount.token-missing"),
             ("token copied to another variable", a => a, e => e["OTHER"] = "Bearer " + token.Value, "mount.token-elsewhere") })

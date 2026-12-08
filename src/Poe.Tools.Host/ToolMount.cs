@@ -89,7 +89,9 @@ public static partial class ToolMount
 
     // Flags that would widen what the provider can reach or approve. Refused in any launch that mounts the broker.
     static readonly string[] ClaudeRefused = ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode",
-        "--plugin-dir", "--channels", "--dangerously-load-development-channels", "--add-dir", "--disallowedTools", "--disallowed-tools"];
+        "--plugin-dir", "--channels", "--dangerously-load-development-channels", "--add-dir", "--disallowedTools", "--disallowed-tools",
+        // Inline subagent definitions can declare their own MCP servers.
+        "--agents"];
     static readonly string[] CodexRefused = ["--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto", "--add-dir", "--enable"];
 
     static int Count(IReadOnlyList<string> args, string flag) => args.Count(a => a == flag);
