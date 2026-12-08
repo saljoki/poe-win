@@ -5,6 +5,8 @@ using PoeWin;
 
 internal static class VmStorageCredentialChecks
 {
+    internal static readonly Guid PrincipalId = new("6b4c31b4-d468-44b3-aba7-bc83de4d630a");
+
     sealed class Clock : TimeProvider
     {
         internal DateTimeOffset Utc = DateTimeOffset.UnixEpoch.AddDays(30000);
@@ -20,7 +22,7 @@ internal static class VmStorageCredentialChecks
         }
     }
 
-    sealed class Identity(Clock clock) : HttpMessageHandler
+    sealed class Identity(Clock clock, Guid availablePrincipal) : HttpMessageHandler
     {
         internal int Calls;
         internal Func<object?> Expiry = () => clock.Utc.AddHours(1).ToUnixTimeSeconds().ToString();
@@ -30,6 +32,9 @@ internal static class VmStorageCredentialChecks
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
         {
             int sequence = Interlocked.Increment(ref Calls);
+            var expected = "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01" +
+                "&resource=https%3A%2F%2Fstorage.azure.com%2F&object_id=" + availablePrincipal.ToString("D");
+            if (request.RequestUri?.AbsoluteUri != expected) return new(HttpStatusCode.BadRequest);
             if (Hold is { } hold) await hold.Task.WaitAsync(cancellation);
             if (Fail) return new(HttpStatusCode.ServiceUnavailable);
             var fields = new Dictionary<string, object>
@@ -59,18 +64,23 @@ internal static class VmStorageCredentialChecks
     internal static void Run()
     {
         const string scope = AzureBlobMemoryWitness.TokenScope;
-        using var firstVm = AzureBlobMemoryWitness.ForAzureVm("poefixture", "witness-check", Guid.NewGuid());
-        using var nextVm = AzureBlobMemoryWitness.ForAzureVm("poefixture", "witness-check", Guid.NewGuid());
+        using var firstVm = AzureBlobMemoryWitness.ForAzureVm("poefixture", "witness-check", Guid.NewGuid(), PrincipalId);
+        var nextPrincipal = Guid.NewGuid();
+        using var nextVm = AzureBlobMemoryWitness.ForAzureVm("poefixture", "witness-check", Guid.NewGuid(), nextPrincipal);
         var credentialField = typeof(AzureBlobMemoryWitness).GetField("getAccessToken", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var firstTarget = ((Delegate)credentialField.GetValue(firstVm)!).Target;
         var nextTarget = ((Delegate)credentialField.GetValue(nextVm)!).Target;
         Check(firstTarget is AzureBlobMemoryWitness.VmStorageCredential && nextTarget is AzureBlobMemoryWitness.VmStorageCredential &&
             !ReferenceEquals(firstTarget, nextTarget), "production VM enrollments each own a distinct in-memory storage credential");
+        var endpoint = typeof(AzureBlobMemoryWitness.VmStorageCredential).GetField("tokenEndpoint", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Check(((Uri)endpoint.GetValue(firstTarget)!).Query.EndsWith("&object_id=" + PrincipalId.ToString("D"), StringComparison.Ordinal) &&
+            ((Uri)endpoint.GetValue(nextTarget)!).Query.EndsWith("&object_id=" + nextPrincipal.ToString("D"), StringComparison.Ordinal),
+            "the production witness factory binds each token endpoint to its independently supplied principal");
 
         var clock = new Clock();
-        var identity = new Identity(clock);
+        var identity = new Identity(clock, PrincipalId);
         using var http = new HttpClient(identity);
-        var source = new AzureBlobMemoryWitness.VmStorageCredential(http, clock);
+        var source = new AzureBlobMemoryWitness.VmStorageCredential(http, clock, PrincipalId);
         string Get() => source.GetAsync(scope, default).GetAwaiter().GetResult();
         Check(Get() == "fixture-1", "VM identity fetches the first storage token");
         clock.Advance(TimeSpan.FromMinutes(55) - TimeSpan.FromSeconds(1));
@@ -89,7 +99,7 @@ internal static class VmStorageCredentialChecks
         clock.Utc -= TimeSpan.FromMinutes(1);
         Check(Get() == "fixture-5", "a rewound wall clock refreshes the VM token");
 
-        var separate = new AzureBlobMemoryWitness.VmStorageCredential(http, clock);
+        var separate = new AzureBlobMemoryWitness.VmStorageCredential(http, clock, PrincipalId);
         string Other() => separate.GetAsync(scope, default).GetAwaiter().GetResult();
         identity.Expiry = () => null;
         Check(Other() == "fixture-6" && Other() == "fixture-7", "a separate enrollment fetches its own token and an undated token is used once");
@@ -108,7 +118,7 @@ internal static class VmStorageCredentialChecks
         identity.Bearer = n => "fixture-" + n;
         Check(Other() == "fixture-14" && Other() == "fixture-14", "a corrected IMDS response is fetched and cached after a malformed token");
 
-        var concurrent = new AzureBlobMemoryWitness.VmStorageCredential(http, clock);
+        var concurrent = new AzureBlobMemoryWitness.VmStorageCredential(http, clock, PrincipalId);
         identity.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var first = concurrent.GetAsync(scope, default);
         using var cancel = new CancellationTokenSource();
@@ -122,8 +132,25 @@ internal static class VmStorageCredentialChecks
         Check(first.GetAwaiter().GetResult() == second.GetAwaiter().GetResult() && identity.Calls == beforeRelease &&
             identity.Calls == 15, "concurrent token requests share one refresh and a cancelled waiter cannot interrupt it");
 
-        var expired = new AzureBlobMemoryWitness.VmStorageCredential(http, clock);
+        var expired = new AzureBlobMemoryWitness.VmStorageCredential(http, clock, PrincipalId);
         identity.Expiry = () => clock.Utc.AddSeconds(-1).ToUnixTimeSeconds();
         Refuses(() => expired.GetAsync(scope, default).GetAwaiter().GetResult(), "a past IMDS expiry is refused as well as expiry at the current instant");
+
+        var otherPrincipal = Guid.NewGuid();
+        var enrolledIdentity = new Identity(clock, otherPrincipal);
+        using var otherHttp = new HttpClient(enrolledIdentity);
+        var wrongPrincipal = new AzureBlobMemoryWitness.VmStorageCredential(otherHttp, clock, PrincipalId);
+        Refuses(() => wrongPrincipal.GetAsync(scope, default).GetAwaiter().GetResult(),
+            "IMDS refuses an unavailable enrolled principal even when another managed identity is present");
+        Check(enrolledIdentity.Calls == 1, "a refused principal is never retried using the default VM identity");
+        var rightPrincipal = new AzureBlobMemoryWitness.VmStorageCredential(otherHttp, clock, otherPrincipal);
+        Check(rightPrincipal.GetAsync(scope, default).GetAwaiter().GetResult() == "fixture-2",
+            "the independently enrolled principal selects its own managed identity");
+        try
+        {
+            _ = new AzureBlobMemoryWitness.VmStorageCredential(otherHttp, clock, Guid.Empty);
+            throw new InvalidOperationException("VM credential accepted an empty managed identity principal");
+        }
+        catch (ArgumentException) { Check(enrolledIdentity.Calls == 2, "an empty principal refuses enrollment before IMDS"); }
     }
 }

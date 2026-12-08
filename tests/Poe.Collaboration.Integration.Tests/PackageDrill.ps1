@@ -177,6 +177,38 @@ try {
     Write-Host $evidence[0]
     Write-Host 'PASS ordinary Windows account denied configuration, database and actual Rooms API'
     Write-Host 'PASS isolated PoeWin.exe, default-off regression, Windows SQLite and authenticated fixture inventory'
+    $process.Dispose()
+    $process = $null
+
+    # Restart the same isolated executable and existing v1 data with the operator's v2 opt-in.
+    # This exercises registry, budgets, policy, artifact storage and the workspace through winsqlite3.
+    $config = Get-Content -Raw -LiteralPath $configFile | ConvertFrom-Json -AsHashtable
+    $config.ConfigVersion = 2
+    $config.Features = @{ SyntheticRoom = $true; Artifacts = $true }
+    $config | ConvertTo-Json | Set-Content -Encoding utf8NoBOM -LiteralPath $configFile
+    $process = Start-Process -FilePath $exe -ArgumentList 'rooms' -WorkingDirectory $isolated -PassThru
+    $until = [DateTime]::UtcNow.AddSeconds(45)
+    $workspace = $null
+    do {
+        if ($process.HasExited) { throw "Packaged synthetic host exited with $($process.ExitCode)." }
+        try {
+            $workspace = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/workspace").GetAwaiter().GetResult() | ConvertFrom-Json
+        } catch [Net.Http.HttpRequestException] { Start-Sleep -Milliseconds 200 }
+    } until ($workspace -or [DateTime]::UtcNow -ge $until)
+    if (!$workspace) { throw 'Packaged synthetic workspace did not start.' }
+    $view = $workspace.data
+    if ($view.agents.Count -ne 3 -or $view.rooms.Count -ne 1 -or $view.rooms[0].completedTurns -ne 4 -or
+        $view.rooms[0].state -cne 'completed' -or $view.rooms[0].artifactCount -ne 1 -or $view.engineering.artifacts.Count -ne 1) {
+        throw 'Unexpected packaged synthetic room or artifact count.'
+    }
+    $report = $view.engineering.artifacts[0]
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($report.title))).ToLowerInvariant()
+    if ($report.contentDigest -cne $digest -or $report.exportApproved -or !$report.title.Contains('Planner') -or
+        !$report.title.Contains('Reviewer') -or !$report.title.Contains('Observer') -or $report.scope -cne "Room $($view.rooms[0].roomId)") {
+        throw 'Packaged workspace did not return the verified three-agent synthesis.'
+    }
+    Write-Host 'PASS installed single-file v2 host serves the completed three-agent room and verified scoped synthesis'
+
 } finally {
     if ($process) {
         if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }

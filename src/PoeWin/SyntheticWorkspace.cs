@@ -129,16 +129,24 @@ internal sealed class SyntheticWorkspace(Caller owner) : IWorkspaceProvider
         cancellation.ThrowIfCancellationRequested();
         if (caller != owner) throw new ContractException(ErrorCode.Unauthorized);
         var current = overview ?? throw new ContractException(ErrorCode.Unavailable);
-        if (report?.Read(caller) is { } artifact)
+        if (report is null) return Task.FromResult(current);
+        WorkspaceArtifactSummary? artifact = null;
+        try { artifact = report.Read(caller); }
+        catch (Exception error) when (error is IOException or InvalidDataException or SqliteException or
+            UnauthorizedAccessException or System.Security.SecurityException or System.Text.DecoderFallbackException)
         {
-            current = current with
-            {
-                Surfaces = [.. current.Surfaces.Select(s => s.Id == WorkspaceSurfaces.Engineering
-                    ? s with { Enabled = true, Reason = "Local synthetic report." } : s)],
-                Engineering = new(true, "", [artifact], []),
-                Rooms = [current.Rooms.Single() with { ArtifactCount = 1 }]
-            };
+            // The client keeps its previous overview on HTTP failure. Respond with a fresh,
+            // explicitly withheld snapshot so a previously verified card is removed.
         }
+        bool available = artifact is not null;
+        string reason = available ? "Local synthetic report." : "The local report is unavailable or could not be verified.";
+        current = current with
+        {
+            Surfaces = [.. current.Surfaces.Select(s => s.Id == WorkspaceSurfaces.Engineering
+                ? s with { Enabled = available, Reason = reason } : s)],
+            Engineering = new(available, available ? "" : reason, artifact is null ? [] : [artifact], []),
+            Rooms = [current.Rooms.Single() with { ArtifactCount = available ? 1 : 0 }]
+        };
         return Task.FromResult(current);
     }
 

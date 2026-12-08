@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom by itself or with Artifacts.";
+        const string unavailable = "Unsupported Rooms feature combination. Enable ProjectMemory alone or SyntheticRoom by itself or with Artifacts.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -57,7 +57,9 @@ internal static class HostFeatureChecks
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"unknown\":false}", e => e.Path == "$.Features.unknown", "unknown feature name refused even when false");
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"Tools\":true,\"Tools\":false}", e => e.Message.Contains("duplicate", StringComparison.OrdinalIgnoreCase) && e.Message.Contains("Tools", StringComparison.Ordinal), "duplicate feature switch refused");
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"Tools\":\"true\"}", e => e.Path == "$.Features.Tools" && e.InnerException is InvalidOperationException, "string in place of boolean switch refused");
-            foreach (var feature in new[] { "AgentRegistry", "ProjectMemory", "Tools", "AdditionalProviders",
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true,\"SyntheticRoom\":true}",
+                e => e.Message == unavailable, "project memory and the synthetic exercise cannot be enabled together");
+            foreach (var feature in new[] { "AgentRegistry", "Tools", "AdditionalProviders",
                          "LiveSessions", "Engineering", "Channels", "Artifacts" })
                 Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"" + feature + "\":true}", e => e.Message == unavailable, "unmounted " + feature + " refused");
 

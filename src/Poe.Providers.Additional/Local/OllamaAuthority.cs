@@ -11,7 +11,11 @@ public sealed record OllamaInstallation(Guid EnrollmentId, long Revision, AgentR
     string BrokerSid, string IsolationPolicySha256, string ModelSha256, string LicenseSha256, int ContextTokens,
     int TemplateReserve)
 {
-    internal bool Allows(AgentRegistration expected)
+    // Use the adapter's full offline preparation before granting or charging a dispatch.
+    public bool AcceptsPrompt(TurnRequest turn, int outputTokens, Func<TurnRequest, string> render, Func<string, bool> screen) =>
+        OllamaChat.Prepare(turn, ContextTokens, TemplateReserve, outputTokens, render, screen, out _) is null;
+
+    public bool Allows(AgentRegistration expected)
     {
         static bool Digest(string? value) => value is { Length: 64 } && value.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
         static bool Account(string? value) => value is { Length: <= 128 } && Regex.IsMatch(value,
