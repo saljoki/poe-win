@@ -9,9 +9,45 @@ internal static class EnrolledStartup
     internal static void Run(Action<bool, string> check)
     {
         ProvisionAndRestore(check);
+        ClockAtHandoff(check);
         InterruptedEnrollment(check);
         ReopenLegacy(check);
         CompetingEnrollments(check);
+    }
+
+    static void ClockAtHandoff(Action<bool, string> check)
+    {
+        foreach (var stage in new[] { "reopen replay", "reopen witness read", "provision witness read" })
+        {
+            using var f = new Fixture();
+            var enrolledDay = f.Clock.Now.AddSeconds(1);
+            f.Clock.Now = enrolledDay;
+            var lineage = f.Freshness.Current!.Lineage;
+            ProjectMemoryHost Open(MemoryOpenMode mode, Func<IEnumerable<MemoryRevision>> replay) =>
+                ProjectMemoryHost.Start(true, f.DirectoryPath, f.ControlDirectory, replay, f, f.Freshness, f.Clock, lineage, mode)!;
+            var mode = stage == "provision witness read" ? MemoryOpenMode.ProvisionNew : MemoryOpenMode.Reopen;
+            if (mode == MemoryOpenMode.Reopen) Open(MemoryOpenMode.ProvisionNew, () => []).Dispose();
+            void Rewind() => f.Clock.Now = enrolledDay.AddSeconds(-2);
+            if (stage != "reopen replay")
+                f.Freshness.OnRead = () =>
+                {
+                    if (f.Clock.Timer is { Disposed: false }) Rewind();
+                };
+            RetentionLifecycle.Refuses<InvalidOperationException>(() => Open(mode, () =>
+            {
+                if (stage == "reopen replay") Rewind();
+                return [];
+            }).Dispose(), check, $"an earlier UTC day during {stage} refuses the host at handoff");
+            var checkpoint = f.Freshness.Current!;
+            check(f.Clock.Now < enrolledDay && f.Clock.Timer is { Disposed: true } &&
+                checkpoint is { Phase: MemoryCheckpointPhase.Committed, Generation: 1 },
+                $"refusal after {stage} stops the timer and preserves the original committed enrollment");
+            f.Freshness.OnRead = null;
+            f.Clock.Now = enrolledDay;
+            using var resumed = Open(MemoryOpenMode.Reopen, () => []);
+            check(!resumed.Completion.IsCompleted && f.Freshness.Current == checkpoint,
+                $"corrected trusted UTC after {stage} reopens the original pair without advancing the witness");
+        }
     }
 
     static void ProvisionAndRestore(Action<bool, string> check)
