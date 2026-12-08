@@ -131,7 +131,7 @@ internal static class Acceptance
             return;
         }
         // Microsoft-signed files with embedded Authenticode on the runner: the runtime's CoreLib, the dotnet host and PowerShell 7.
-        // At least one must verify offline as valid with its signer; each one's raw result is printed for diagnosis.
+        // At least one must verify offline as valid with a Microsoft signer (the .NET files are signed by ".NET"); each raw result is printed.
         string runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var candidates = new[] { typeof(object).Assembly.Location, Path.GetFullPath(Path.Combine(runtime, "..", "..", "..", "dotnet.exe")),
             Path.Combine(Environment.GetEnvironmentVariable("ProgramFiles") ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe") }.Where(File.Exists).ToArray();
@@ -143,7 +143,7 @@ internal static class Acceptance
             using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) raw = Authenticode.WinVerify(held, path);
             var result = Verify(path);
             Console.WriteLine($"NOTE signature probe {Path.GetFileName(path)}: WinVerifyTrust 0x{raw:X8}, {result.Status}, {result.Publisher}");
-            if (signedPath is null && result.Status == "valid") { signedPath = path; signed = result; }
+            if (signedPath is null && result is { Status: "valid", Publisher: { } who } && who.Contains("Microsoft", StringComparison.Ordinal)) { signedPath = path; signed = result; }
         }
         check(signed is { Status: "valid" } && signed.Publisher is { } publisher && publisher.Contains("Microsoft", StringComparison.Ordinal) && signed.Thumbprint is { Length: 40 },
             "signature: a Microsoft-signed file on the runner verifies offline on Windows, with its signer");
