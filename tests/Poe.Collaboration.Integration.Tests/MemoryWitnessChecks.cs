@@ -286,33 +286,33 @@ internal static partial class MemoryWitnessChecks
         var clock = new SweepClock();
         var authority = new ExportAuthority();
         var blob = new Store();
-        WitnessedProjectMemory Start() => WitnessedProjectMemory.Start(true, content, control,
-            () => [], authority, () => Make(blob), clock)!;
+        WitnessedProjectMemory Start(MemoryOpenMode mode) => WitnessedProjectMemory.Start(true, content, control,
+            () => [], authority, () => Make(blob), clock, Lineage, mode)!;
         try
         {
-            using (var mounted = Start())
+            using (var mounted = Start(MemoryOpenMode.ProvisionNew))
             {
                 clock.Now = clock.Now.AddDays(1);
                 blob.LosePut = true;
                 Refused(() => mounted.Host.ExpireRetainedNotes(), "a lost Azure reservation reply stops the live host");
-                Check(mounted.Host.Completion.IsFaulted && blob.Writes == 1,
+                Check(mounted.Host.Completion.IsFaulted && blob.Writes == 3,
                     "the first host stops before acknowledging the interrupted sweep");
             }
             using var inspector = Make(blob);
             var reservation = inspector.Read()!;
-            Check(reservation.Phase == MemoryCheckpointPhase.Pending && reservation.PredecessorGeneration == 0 &&
+            Check(reservation.Phase == MemoryCheckpointPhase.Pending && reservation.PredecessorGeneration == 1 &&
                 reservation.AbandonmentId.HasValue, "the independent witness retained the lost reservation");
             blob.LosePut = false;
-            using (var recovered = Start())
+            using (var recovered = Start(MemoryOpenMode.Reopen))
             {
-                using var firstTransition = Make(new Store { Bytes = blob.PutBodies[1] });
+                using var firstTransition = Make(new Store { Bytes = blob.PutBodies[3] });
                 Check(firstTransition.Read() == reservation.Abandoned(),
                     "restart publishes the separate abandonment receipt before another retention sweep");
                 Check(recovered.Host.Export(authority.Session).Length == 0 && !recovered.Host.Completion.IsCompleted,
                     "the recovered host completes current retention and serves an authorized export");
             }
             int writes = blob.Writes;
-            using var again = Start();
+            using var again = Start(MemoryOpenMode.Reopen);
             Check(again.Host.Export(authority.Session).Length == 0 && blob.Writes == writes,
                 "a second restart on the same day serves without replaying recovery");
         }
@@ -429,47 +429,63 @@ internal static partial class MemoryWitnessChecks
         Check(stalled.Requests == 0, "stalled credential causes no storage request");
         var authority = new ExportAuthority();
         Check(WitnessedProjectMemory.Start(false, "unused", "unused", () => throw new Exception(), authority,
-            () => throw new Exception(), TimeProvider.System) == null, "feature off opens neither witness nor database");
+            () => throw new Exception(), TimeProvider.System, Guid.Empty, (MemoryOpenMode)99) == null, "feature off opens neither witness nor database");
 
         var content = Integration.PrivateDirectory();
         var control = Integration.PrivateDirectory();
         try
         {
             var liveFixture = new Store();
-            using (var mounted = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(liveFixture), TimeProvider.System)!)
+            var unrelated = new Store();
+            try
             {
-                Check(!mounted.Host.Completion.IsCompleted && liveFixture.Requests > 0 && liveFixture.Writes == 0,
-                    "staged memory host opens SQLite after independent evidence and startup retention");
+                using var wrong = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(unrelated),
+                    TimeProvider.System, Guid.NewGuid(), MemoryOpenMode.ProvisionNew);
+                throw new InvalidOperationException("Wrong witness mounted");
+            }
+            catch (InvalidOperationException e) when (e.Message.Contains("enrolled memory lineage", StringComparison.Ordinal))
+            {
+                Check(unrelated.Disposed && unrelated.Writes == 0, "staged host rejects a reachable witness with the wrong independently enrolled lineage");
+            }
+            using (var mounted = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(liveFixture),
+                TimeProvider.System, Lineage, MemoryOpenMode.ProvisionNew)!)
+            {
+                Check(!mounted.Host.Completion.IsCompleted && liveFixture.Writes == 2,
+                    "staged memory host confirms the first reservation and commit before startup completes");
                 int beforeExport = liveFixture.Requests;
-                Check(mounted.Host.Export(authority.Session).Length == 0 && liveFixture.Requests > beforeExport && liveFixture.Writes == 0,
+                Check(mounted.Host.Export(authority.Session).Length == 0 && liveFixture.Requests > beforeExport && liveFixture.Writes == 2,
                     "staged export confirms the current Azure checkpoint without writing");
                 liveFixture.GetStatus = HttpStatusCode.Forbidden;
                 Refused(() => mounted.Host.Export(authority.Session), "loss of access to the blob withholds a live export");
                 Check(mounted.Host.Completion.IsFaulted, "loss of witness access faults the mounted host");
             }
             Check(liveFixture.Disposed, "host disposal closes the witness transport");
-            var rewind = new Store();
-            using (var stale = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(rewind), TimeProvider.System)!)
+            var rewind = new Store { Bytes = liveFixture.Bytes };
+            using (var stale = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(rewind),
+                TimeProvider.System, Lineage, MemoryOpenMode.Reopen)!)
             {
                 // The mounted instance never observes the other host's writes. Azure gives a restored
                 // copy a fresh strong ETag even when its bytes match the original checkpoint exactly.
                 using var writer = Make(rewind);
-                writer.Advance(Genesis, pending);
-                writer.Advance(pending, committed);
-                rewind.Bytes = Initial;
+                var initial = writer.Read()!;
+                var reservation = new MemoryCheckpoint(Lineage, initial.Generation + 1, Guid.NewGuid(), MemoryCheckpointPhase.Pending,
+                    initial.Generation, initial.ReservationId, Guid.NewGuid());
+                writer.Advance(initial, reservation);
+                writer.Advance(reservation, reservation.Committed());
+                rewind.Bytes = liveFixture.Bytes;
                 rewind.ServedTag = new("\"restored\"");
                 Refused(() => stale.Host.Export(authority.Session), "restoring an old blob with a fresh ETag withholds a live export");
                 Check(stale.Host.Completion.IsFaulted && rewind.Writes == 2, "blob rewind stops the stale host without a repair write");
             }
             var absent = new Store { Bytes = null };
-            try { using var unexpected = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(absent), TimeProvider.System); throw new InvalidOperationException("Absent witness was accepted"); }
+            try { using var unexpected = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(absent), TimeProvider.System, Lineage, MemoryOpenMode.Reopen); throw new InvalidOperationException("Absent witness was accepted"); }
             catch (InvalidOperationException ex) when (ex.Message.Contains("checkpoint", StringComparison.OrdinalIgnoreCase))
             {
                 Check(absent.Disposed && absent.Writes == 0, "an absent enrolled blob refuses the mounted host and releases its resources");
             }
             if (!absent.Disposed || absent.Writes != 0 || absent.Requests != 1) throw new InvalidOperationException("absent witness mounted or repaired");
-            var later = new Store { Bytes = Initial.Replace("\"generation\":0", "\"generation\":1") };
-            try { using var unexpected = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(later), TimeProvider.System); }
+            var later = new Store { Bytes = Initial.Replace("\"generation\":0", "\"generation\":2") };
+            try { using var unexpected = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(later), TimeProvider.System, Lineage, MemoryOpenMode.Reopen); }
             catch (InvalidOperationException error) when (error.Message.Contains("checkpoint", StringComparison.OrdinalIgnoreCase))
             {
                 Check(later.Disposed && later.Writes == 0, "fresh witness refuses restored control and closes the transport");

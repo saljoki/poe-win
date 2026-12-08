@@ -224,12 +224,14 @@ public sealed partial class ProjectMemory
 
     // The same external reservation protects all retirements and the UTC day that authorized them.
     // A pristine generation-zero store contains no notes and can record its first day on enrollment.
-    void RecordSweptDay(Microsoft.Data.Sqlite.SqliteTransaction tx, int day, long verifiedGeneration)
+    void RecordSweptDay(Microsoft.Data.Sqlite.SqliteTransaction tx, int day, long verifiedGeneration, bool claimGenesis)
     {
         using var cmd = Command("UPDATE ctl.note_authority SET swept_day=$day WHERE singleton=1 AND (swept_day IS NULL OR swept_day<$day)",
             ("$day", day));
         cmd.Transaction = tx;
-        if (cmd.ExecuteNonQuery() == 0 || (HostDay is null && verifiedGeneration == 0)) return;
+        int changed = cmd.ExecuteNonQuery();
+        // Enrolled startup spends generation zero once, even if a previous host already swept today.
+        if (!claimGenesis && (changed == 0 || (HostDay is null && verifiedGeneration == 0))) return;
         cmd.CommandText = "SELECT generation FROM ctl.note_authority WHERE singleton=1";
         if ((long)cmd.ExecuteScalar()! == verifiedGeneration) AdvanceControlGeneration(tx);
     }
