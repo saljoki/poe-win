@@ -17,6 +17,9 @@ verify_two_boot_console() {
         { sub(/\r$/, "") }
         /POE_C10_GUEST_FAILURE/ { failed=1; if (failure_line == "") failure_line=$0 }
         /^POE_C10_INSTALLER_RERUN_PASSED$/ { if (stage != 0) failed=1; stage=1 }
+        /^POE_C21_HOST_INSTALLER_PASSED$/ { if (stage != 1 || host != 0) failed=1; host=1 }
+        /^POE_C21_HOST_FIRST_BOOT_PASSED$/ { if (stage != 2 || host != 1) failed=1; host=2 }
+        /^POE_C21_HOST_SECOND_BOOT_PASSED$/ { if (stage != 4 || host != 2) failed=1; host=3 }
         /^Ubuntu [^;]+; kernel .*; systemd .*; boot [[:xdigit:]-]+$/ {
             if (stage == 1) { first=$NF; stage=2 }
             else if (stage == 3 && $NF != first) { second=$NF; stage=4 }
@@ -25,12 +28,12 @@ verify_two_boot_console() {
         /^POE_C10_READY_TO_REBOOT$/ { if (stage != 2) failed=1; stage=3 }
         /^POE_C10_SECOND_BOOT_PASSED$/ { if (stage != 4) failed=1; stage=5 }
         END {
-            if (failed || stage != 5) {
+            if (failed || stage != 5 || host != 3) {
                 if (failure_line != "") print failure_line > "/dev/stderr"
-                printf "Missing or out-of-order guest boot evidence (reached stage %d/5)\n", stage+0 > "/dev/stderr"
+                printf "Missing or out-of-order guest boot evidence (reached stage %d/5, host stage %d/3)\n", stage+0, host+0 > "/dev/stderr"
                 exit 1
             }
-            printf "Verified ordered distinct guest boots: %s -> %s\n", first, second
+            printf "Verified ordered distinct guest boots with the host service: %s -> %s\n", first, second
         }
     ' "$console_file"
 }
@@ -65,7 +68,7 @@ if [[ $mode == --guest-setup || $mode == --guest-drill ]]; then
             /-----END .*PRIVATE KEY-----/ || /-----END SSH HOST KEY KEYS-----/ { skip=0; next }
             skip { next }
             /synthetic credential fixture/ { print "[redacted canary fixture]"; next }
-            /POE_C10_(INSTALLER_RERUN_PASSED|READY_TO_REBOOT|SECOND_BOOT_PASSED)/ { next }
+            /POE_C(10_INSTALLER_RERUN_PASSED|10_READY_TO_REBOOT|10_SECOND_BOOT_PASSED|21_HOST_[A-Z_]+_PASSED)/ { next }
             { print }
         '
     }
@@ -91,6 +94,8 @@ if [[ $mode == --guest-setup || $mode == --guest-drill ]]; then
         fi
         echo "--- journal (poe-c10-drill / cloud-final) ---"
         journalctl -b --no-pager -n 40 -u poe-c10-drill.service -u cloud-final.service 2>&1 | sanitize_stream || true
+        echo "--- journal (poe-rooms host / launcher) ---"
+        journalctl -b --no-pager -n 60 -u poe-rooms-host.service -u poe-rooms-launcher.service -u poe-rooms-launcher.socket 2>&1 | sanitize_stream || true
         echo "POE_C10_FAILURE_DIAGNOSTICS_END"
     }
 
@@ -162,6 +167,39 @@ if [[ $mode == --guest-setup || $mode == --guest-drill ]]; then
         cp -p "$guest/canonical-profile" "$profile"
         bash "$installer" "$worker"
         echo POE_C10_INSTALLER_RERUN_PASSED
+        hinstaller=$guest/install/install-host.sh
+        host_a=$guest/host-a/Poe.Host.Linux
+        host_b=$guest/host-b/Poe.Host.Linux
+        installed=/usr/lib/poe-rooms-linux/host
+        unit=/usr/lib/systemd/system/poe-rooms-host.service
+        ! cmp -s "$host_a" "$host_b" || fail 'The two host releases are identical'
+        bash "$hinstaller" "$host_a"
+        cmp "$host_a" "$installed"
+        [[ $(stat -c '%U:%a' /var/lib/poe-rooms) == poe-rooms:700 && $(systemctl is-enabled poe-rooms-host.service) == enabled ]]
+        bash "$hinstaller" "$host_a" > "$guest/rerun" 2>&1
+        grep -Fx 'Rooms host release already installed; nothing changed.' "$guest/rerun"
+        if bash "$hinstaller" "$host_b" "$(printf '%064d' 0)" > "$guest/refusal" 2>&1; then fail 'Incorrect host digest was accepted'; fi
+        grep -Fx 'Published host digest mismatch' "$guest/refusal"
+        cmp "$host_a" "$installed"
+        install -m 0700 /bin/false "$guest/broken-host"
+        if bash "$hinstaller" "$guest/broken-host" > "$guest/refusal" 2>&1; then fail 'A host that cannot start was installed'; fi
+        grep -Fx 'Published host failed its self-check; nothing changed' "$guest/refusal"
+        cmp "$host_a" "$installed"
+        bash "$hinstaller" "$host_b"
+        cmp "$host_b" "$installed"
+        bash "$hinstaller" --rollback
+        cmp "$host_a" "$installed"
+        if bash "$hinstaller" --rollback > "$guest/refusal" 2>&1; then fail 'A second rollback was accepted'; fi
+        grep -Fx 'No previous host release to roll back to' "$guest/refusal"
+        cp -p "$unit" "$guest/canonical-unit"
+        printf '\n# synthetic administrator customization\n' >> "$unit"
+        if bash "$hinstaller" "$host_b" > "$guest/refusal" 2>&1; then fail 'Customized host unit was replaced'; fi
+        grep -Fx 'Existing poe-rooms-host.service differs; inspect it before reinstalling' "$guest/refusal"
+        cmp "$host_a" "$installed"
+        cp -p "$guest/canonical-unit" "$unit"
+        systemctl daemon-reload
+        "$binary" --provision-host
+        echo POE_C21_HOST_INSTALLER_PASSED
         cat > /etc/systemd/system/poe-c10-drill.service <<UNIT
 [Unit]
 Description=Disposable offline Rooms boundary drill
@@ -183,6 +221,8 @@ UNIT
         if [[ -f $guest/first-boot ]]; then
             [[ $(cat "$guest/first-boot") != "$(cat /proc/sys/kernel/random/boot_id)" ]]
             "$binary" --after-reboot
+            "$binary" --host-second-boot || fail 'Host drill failed on second boot'
+            echo POE_C21_HOST_SECOND_BOOT_PASSED
             echo POE_C10_SECOND_BOOT_PASSED
             systemctl --no-block poweroff
         else
@@ -200,6 +240,8 @@ UNIT
                 journalctl -b --no-pager -n 80 -u 'poe-rooms-turn-*' || true
                 fail 'Native drill failed on first boot'
             fi
+            "$binary" --host-first-boot || fail 'Host drill failed on first boot'
+            echo POE_C21_HOST_FIRST_BOOT_PASSED
             "$binary" --before-reboot > "$guest/before-reboot.log" 2>&1 &
             pending=$!
             ready=false
@@ -232,11 +274,16 @@ root=$(realpath -- "$(dirname -- "$0")/../..")
 [[ -f $root/src/Poe.Runtime.Linux/Poe.Runtime.Linux.csproj && -f $root/install/linux/install.sh ]] || fail 'C10 source tree required'
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-mkdir -p "$work/publish/worker" "$work/publish/tests" "$work/seed/packages"
+mkdir -p "$work/publish/worker" "$work/publish/tests" "$work/publish/host-a" "$work/publish/host-b" "$work/seed/packages"
 dotnet publish "$root/src/Poe.Runtime.Linux" -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -o "$work/publish/worker"
 dotnet publish "$root/tests/Poe.Runtime.Linux.Tests" -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=false -o "$work/publish/tests"
+# Two host releases that differ only in version, for the upgrade and rollback drill.
+for release in a:1.0.0 b:1.0.1; do
+    dotnet publish "$root/src/Poe.Host.Linux" -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true \
+        -p:Version=${release#*:} -o "$work/publish/host-${release%%:*}"
+done
 cp -a "$root/install/linux" "$work/publish/install"
-tar -C "$work/publish" -cf "$work/seed/payload.tar" worker tests install
+tar -C "$work/publish" -cf "$work/seed/payload.tar" worker tests install host-a host-b
 cp -- "$0" "$work/seed/runner.sh"
 if [[ $test_setup_failure == true ]]; then
     printf 'deliberate-setup-failure\n' > "$work/seed/inject-setup-failure"
@@ -295,7 +342,7 @@ runcmd:
             /-----END .*PRIVATE KEY-----/ || /-----END SSH HOST KEY KEYS-----/ { skip=0; next }
             skip { next }
             /synthetic credential fixture/ { print "[redacted canary fixture]"; next }
-            /POE_C10_(INSTALLER_RERUN_PASSED|READY_TO_REBOOT|SECOND_BOOT_PASSED)/ { next }
+            /POE_C(10_INSTALLER_RERUN_PASSED|10_READY_TO_REBOOT|10_SECOND_BOOT_PASSED|21_HOST_[A-Z_]+_PASSED)/ { next }
             { print }
           ' || true
           echo "POE_C10_FAILURE_DIAGNOSTICS_END"
@@ -349,7 +396,7 @@ if [[ $test_setup_failure == true ]]; then
         /^POE_C10_GUEST_FAILURE mode=--guest-setup line=[0-9]+ status=42 command=sh -c '\''exit 42'\'' poe_c10_deliberate_setup_failure$/ { saw_failure=1 }
         /^POE_C10_FAILURE_DIAGNOSTICS_BEGIN mode=--guest-setup$/ { saw_diag_begin=1 }
         /^POE_C10_FAILURE_DIAGNOSTICS_END$/ { saw_diag_end=1 }
-        /POE_C10_(INSTALLER_RERUN_PASSED|READY_TO_REBOOT|SECOND_BOOT_PASSED)/ { saw_pass_marker=1 }
+        /POE_C(10_INSTALLER_RERUN_PASSED|10_READY_TO_REBOOT|10_SECOND_BOOT_PASSED|21_HOST_[A-Z_]+_PASSED)/ { saw_pass_marker=1 }
         /synthetic credential fixture/ { saw_canary=1 }
         END {
             if (!saw_failure || !saw_diag_begin || !saw_diag_end || saw_pass_marker || saw_canary) {

@@ -25,19 +25,92 @@ if [[ -z $digest ]]; then
 fi
 profile=/etc/apparmor.d/poe-rooms-linux-fixture
 dest=/usr/lib/poe-rooms-linux
-[[ ! -L $dest && ! -L $profile ]] || die 'Linked installation path'
+units=/usr/lib/systemd/system
+sysusers=/usr/lib/sysusers.d/poe-rooms.conf
+[[ ! -L $dest && ! -L $profile && ! -L $sysusers && ! -L $units/poe-rooms-launcher.socket && ! -L $units/poe-rooms-launcher.service ]] ||
+    die 'Linked installation path'
 if [[ -e $dest ]]; then
     [[ -d $dest && $(stat -c '%u:%g:%a' "$dest") == '0:0:755' && -f $dest/.owned-v1 && ! -L $dest/.owned-v1 ]] || die 'Unowned installation directory'
 else
     [[ ! -e $profile ]] || die 'Existing AppArmor profile requires administrator review'
+    [[ ! -e $sysusers && ! -e $units/poe-rooms-launcher.socket && ! -e $units/poe-rooms-launcher.service ]] ||
+        die 'Existing Rooms launcher files require administrator review'
+    ! getent passwd poe-rooms >/dev/null || die 'Existing poe-rooms account is not installer-owned'
     install -d -o root -g root -m 0755 "$dest"
     install -m 0644 /dev/null "$dest/.owned-v1"
 fi
 [[ ! -L $dest/worker ]] || die 'Linked worker path'
+# The launcher units, the host account and the worker are one release. Each managed file is either
+# absent, byte-identical to this installer's copy, or the installer refuses before changing anything else.
+stage=$(mktemp -d /run/.poe-rooms-install.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+printf 'u poe-rooms - "Poe Rooms host" /nonexistent /usr/sbin/nologin\n' > "$stage/poe-rooms.conf"
+cat > "$stage/poe-rooms-launcher.socket" <<'UNIT'
+[Unit]
+Description=Poe Rooms turn launcher socket
+
+[Socket]
+ListenStream=/run/poe-rooms/launcher.sock
+SocketUser=root
+SocketGroup=poe-rooms
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+UNIT
+cat > "$stage/poe-rooms-launcher.service" <<'UNIT'
+[Unit]
+Description=Poe Rooms turn launcher (fixed offline sandbox only)
+Requires=poe-rooms-launcher.socket
+After=poe-rooms-launcher.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/poe-rooms-linux/worker --launcher
+User=root
+Group=root
+UMask=0077
+Environment=HOME=/tmp DOTNET_EnableDiagnostics=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN
+AmbientCapabilities=
+SystemCallFilter=~@mount @module @reboot @swap @raw-io @clock @cpu-emulation @debug @obsolete
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+KillMode=mixed
+TimeoutStopSec=30s
+UNIT
+for pair in "poe-rooms.conf:$sysusers" "poe-rooms-launcher.socket:$units/poe-rooms-launcher.socket" \
+    "poe-rooms-launcher.service:$units/poe-rooms-launcher.service"; do
+    target=${pair#*:}
+    if [[ -e $target ]]; then
+        [[ -f $target && $(stat -c '%u:%g:%a' "$target") == '0:0:644' ]] && cmp -s -- "$stage/${pair%%:*}" "$target" ||
+            die "Existing $(basename -- "$target") differs; inspect it before reinstalling"
+    fi
+done
+if getent passwd poe-rooms >/dev/null; then
+    [[ -f $sysusers ]] || die 'Existing poe-rooms account is not installer-owned'
+fi
 # Each rename replaces one complete file. Unprivileged workers never write to either parent.
 tmp=$(mktemp "$dest/.worker.XXXXXXXX")
 ptmp=''
-trap 'rm -f -- "$tmp"; if [[ -n $ptmp ]]; then rm -f -- "$ptmp"; fi' EXIT
+trap 'rm -f -- "$tmp"; if [[ -n $ptmp ]]; then rm -f -- "$ptmp"; fi; rm -rf -- "$stage"' EXIT
 install -o root -g root -m 0600 -- "$1" "$tmp"
 if [[ -n $digest ]]; then
     actual=$(sha256sum -- "$tmp")
@@ -64,4 +137,16 @@ POLICY
 fi
 chmod 0755 "$tmp"
 mv -fT -- "$tmp" "$dest/worker"
-printf 'Installed offline Linux Rooms fixture. No persistent listener or provider login.\n'
+install -d -m 0755 /usr/lib/sysusers.d
+install -o root -g root -m 0644 -- "$stage/poe-rooms.conf" "$sysusers"
+systemd-sysusers "$sysusers"
+account=$(getent passwd poe-rooms) || die 'Host account was not created'
+IFS=: read -r _ _ uid _ _ _ shell <<< "$account"
+[[ $uid =~ ^[0-9]+$ && $uid != 0 && $shell == /usr/sbin/nologin ]] || die 'Unexpected poe-rooms account'
+install -o root -g root -m 0644 -- "$stage/poe-rooms-launcher.socket" "$units/poe-rooms-launcher.socket"
+install -o root -g root -m 0644 -- "$stage/poe-rooms-launcher.service" "$units/poe-rooms-launcher.service"
+systemctl daemon-reload
+systemctl enable --now poe-rooms-launcher.socket >/dev/null 2>&1 || die 'Launcher socket did not start'
+# A running launcher still holds the previous worker; restart it so new turns use this release.
+systemctl try-restart poe-rooms-launcher.service
+printf 'Installed offline Linux Rooms fixture and its root launcher socket. No provider login.\n'
