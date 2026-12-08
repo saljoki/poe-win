@@ -74,13 +74,15 @@ public sealed class ModeSessionDriver
     readonly ImmutableDictionary<Guid, IModeParticipant> participants;
     readonly TimeProvider clock;
     readonly TimeSpan cleanupGrace;
+    readonly Func<string, bool>? containsCredential;
 
     public ModeSessionDriver(
         IModePolicy policy,
         IEnumerable<IModeParticipant> participants,
         ModeStrategyRegistry? registry = null,
         TimeProvider? clock = null,
-        TimeSpan? cleanupGrace = null)
+        TimeSpan? cleanupGrace = null,
+        Func<string, bool>? containsCredential = null)
     {
         this.policy = policy ?? throw new ArgumentNullException(nameof(policy));
         ArgumentNullException.ThrowIfNull(participants);
@@ -88,6 +90,7 @@ public sealed class ModeSessionDriver
         this.participants = participants.ToImmutableDictionary(p => p.AgentId);
         this.clock = clock ?? TimeProvider.System;
         this.cleanupGrace = cleanupGrace ?? TimeSpan.FromMilliseconds(200);
+        this.containsCredential = containsCredential;
         if (this.cleanupGrace <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(cleanupGrace));
     }
@@ -111,7 +114,9 @@ public sealed class ModeSessionDriver
         }
 
         var catalog = evidenceCatalog ?? ModeEvidenceCatalog.Empty;
-        var history = new List<ModeMessage>(preStartBrief);
+        var history = new List<ModeMessage>(preStartBrief.Count);
+        foreach (var briefMessage in preStartBrief)
+            history.Add(ModeLifecycle.NormalizeMessage(briefMessage));
         long nextSequence = history.Max(m => m.Sequence) + 1;
         long preStartCutoff = nextSequence;
 
@@ -240,12 +245,13 @@ public sealed class ModeSessionDriver
                 break;
             }
 
-            var deadlineDelay = Task.Delay(remaining, clock);
-            var completed = await Task.WhenAny(executionTask, deadlineDelay);
+            // Wake immediately on either operator cancellation or turn/room deadline so cleanup grace starts right away.
+            var stopTrigger = Task.Delay(remaining, clock, cancellation);
+            var completed = await Task.WhenAny(executionTask, stopTrigger);
             if (completed != executionTask)
             {
-                // Turn or room deadline expired while participant remained pending: cancel and bound cleanup wait.
-                await turnTimeoutCts.CancelAsync();
+                if (!cancellation.IsCancellationRequested)
+                    await turnTimeoutCts.CancelAsync();
                 var graceDelay = Task.Delay(cleanupGrace, clock);
                 var afterGrace = await Task.WhenAny(executionTask, graceDelay);
                 if (afterGrace != executionTask)
@@ -285,10 +291,10 @@ public sealed class ModeSessionDriver
                 break;
             }
 
-            // Amendment 3: Unknown stays Unknown with sanitized diagnostic even if cancellation or deadline fired.
+            // Amendment 3 / TurnPump.Unverified: Unknown stays Unknown with sanitized diagnostic even if cancellation or deadline fired.
             if (rawOutcome.Status == TurnStatus.Unknown)
             {
-                var sanitized = ModeLifecycle.SanitizeUnknownOutcome(rawOutcome);
+                var sanitized = ModeLifecycle.SanitizeUnknownOutcome(rawOutcome, containsCredential);
                 settledRecords.Add(new(new(slot, TurnStatus.Unknown), phase, sanitized.DiagnosticCode));
                 break;
             }

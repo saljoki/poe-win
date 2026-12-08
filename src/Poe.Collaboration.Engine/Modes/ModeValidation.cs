@@ -1,6 +1,5 @@
 using System.Collections.Immutable;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Poe.Contracts;
 using Poe.Contracts.V2;
 
@@ -16,8 +15,6 @@ public static class ModeLifecycle
     public const string ProviderDiagnosticFallback = "provider.diagnostic";
     public const string CleanupUnverifiedDiagnostic = "runtime.cleanup_unverified";
     public const int BriefReserveBytes = 20_480;
-
-    static readonly Regex DiagnosticShape = new(@"\A[a-z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)+\z", RegexOptions.CultureInvariant);
 
     public static string NormalizeRole(Seat seat) => seat.Role.Trim().ToLowerInvariant();
 
@@ -63,10 +60,33 @@ public static class ModeLifecycle
     };
 
     /// <summary>
+    /// Normalizes optional default <see cref="ImmutableArray{T}"/> fields on a <see cref="ModeMessage"/>
+    /// so canonical JSON serialization never throws on callers that omit optional constructor arguments.
+    /// </summary>
+    public static ModeMessage NormalizeMessage(ModeMessage message)
+    {
+        if (message is null) throw new ContractException(ErrorCode.InvalidInput);
+        if (!message.RecipientIds.IsDefault && !message.Disagreements.IsDefault && !message.Citations.IsDefault)
+            return message;
+        return message with
+        {
+            RecipientIds = message.RecipientIds.IsDefault ? [] : message.RecipientIds,
+            Disagreements = message.Disagreements.IsDefault ? [] : message.Disagreements,
+            Citations = message.Citations.IsDefault ? [] : message.Citations
+        };
+    }
+
+    /// <summary>
     /// Canonical JSON byte length of a context message list.
     /// </summary>
-    public static int MeasureContextBytes(IReadOnlyList<ModeMessage> messages) =>
-        JsonSerializer.SerializeToUtf8Bytes(messages, CanonicalJson).Length;
+    public static int MeasureContextBytes(IReadOnlyList<ModeMessage> messages)
+    {
+        if (messages is null) throw new ContractException(ErrorCode.InvalidInput);
+        var normalized = new ModeMessage[messages.Count];
+        for (int i = 0; i < messages.Count; i++)
+            normalized[i] = NormalizeMessage(messages[i]);
+        return JsonSerializer.SerializeToUtf8Bytes(normalized, CanonicalJson).Length;
+    }
 
     /// <summary>
     /// Verifies that the pre-start brief fits the room's context budget minus <see cref="BriefReserveBytes"/>,
@@ -117,33 +137,72 @@ public static class ModeLifecycle
         return [.. brief];
     }
 
-    /// <summary>
-    /// Rooms Amendment 3: a host-reserved diagnostic (<c>recoveredUnknown</c> or <c>engine.*</c>) or malformed
-    /// diagnostic from an untrusted provider is never accepted verbatim.
-    /// </summary>
-    public static string? SanitizeProviderDiagnostic(string? code, bool allowNull)
+    static bool Valid(Action check)
     {
-        if (code is null) return allowNull ? null : ProviderDiagnosticFallback;
-        bool validShape = code is { Length: >= 3 and <= 64 } && DiagnosticShape.IsMatch(code);
-        bool reserved = string.Equals(code, RoomReasons.RecoveredUnknown, StringComparison.Ordinal) ||
-                        code.StartsWith("engine.", StringComparison.Ordinal);
-        return !validShape || reserved ? ProviderDiagnosticFallback : code;
+        try { check(); return true; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
+    }
+
+    static bool IsSensitiveOutcome(ModeTurnOutcome raw, Func<string, bool>? containsCredential)
+    {
+        if (containsCredential is null) return false;
+        if (raw.Answer is { } answer && containsCredential(answer)) return true;
+        if (!raw.Disagreements.IsDefault && raw.Disagreements.Any(d => d is not null && containsCredential(d))) return true;
+        if (raw.DiagnosticCode is { } code && containsCredential(code)) return true;
+        return false;
     }
 
     /// <summary>
-    /// Rooms Amendment 3: an adapter's <see cref="TurnStatus.Unknown"/> stays <see cref="TurnStatus.Unknown"/>
-    /// with no answer/disagreements/citations; any malformed payload or host-reserved diagnostic becomes
+    /// Rooms Amendment 3 / <c>TurnPump.Unverified</c>: validates a provider diagnostic with the wire contract
+    /// (<see cref="TurnResult.Validate"/>) and reply screen, preserves absent (<c>null</c>) and valid
+    /// non-reserved codes (such as <c>fixtureStopped</c>), and rewrites <c>reply.sensitive</c>,
+    /// <c>recoveredUnknown</c>, <c>engine.*</c>, screened or malformed codes to <see cref="ProviderDiagnosticFallback"/>.
+    /// </summary>
+    public static string? SanitizeProviderDiagnostic(
+        string? code,
+        bool allowNull = true,
+        Func<string, bool>? containsCredential = null)
+    {
+        if (code is null) return allowNull ? null : ProviderDiagnosticFallback;
+        bool wireValid = Valid(() => new TurnResult(TurnStatus.Unknown, null, null, code, []).Validate());
+        bool screened = false;
+        bool screenOk = Valid(() => screened =
+            string.Equals(code, "reply.sensitive", StringComparison.Ordinal) ||
+            (containsCredential is not null && containsCredential(code))) && !screened;
+        bool reserved = string.Equals(code, RoomReasons.RecoveredUnknown, StringComparison.Ordinal) ||
+                        code.StartsWith("engine.", StringComparison.Ordinal);
+        return !wireValid || !screenOk || reserved ? ProviderDiagnosticFallback : code;
+    }
+
+    /// <summary>
+    /// Rooms Amendment 3 / <c>TurnPump.Unverified</c>: an adapter's <see cref="TurnStatus.Unknown"/> stays
+    /// <see cref="TurnStatus.Unknown"/> with no answer/disagreements/citations. Preserves <c>null</c> and valid
+    /// non-reserved diagnostics (e.g. <c>fixtureStopped</c>), and rewrites invalid payloads, reply-screen
+    /// rejections (including <c>reply.sensitive</c>), <c>recoveredUnknown</c>, and <c>engine.*</c> to
     /// <see cref="ProviderDiagnosticFallback"/>.
     /// </summary>
-    public static ModeTurnOutcome SanitizeUnknownOutcome(ModeTurnOutcome raw)
+    public static ModeTurnOutcome SanitizeUnknownOutcome(
+        ModeTurnOutcome raw,
+        Func<string, bool>? containsCredential = null)
     {
-        bool structurallyClean = true;
-        try { raw.Validate(); }
-        catch (ContractException) { structurallyClean = false; }
+        bool screened = false;
+        bool accepted = raw is not null &&
+            Valid(raw.Validate) &&
+            Valid(() => new TurnResult(
+                TurnStatus.Unknown,
+                raw.Answer,
+                null,
+                raw.DiagnosticCode,
+                raw.Disagreements.IsDefault ? [] : raw.Disagreements).Validate()) &&
+            Valid(() => screened =
+                string.Equals(raw.DiagnosticCode, "reply.sensitive", StringComparison.Ordinal) ||
+                IsSensitiveOutcome(raw, containsCredential)) && !screened;
 
-        string diagnostic = !structurallyClean
+        string? diagnostic = !accepted ||
+            string.Equals(raw!.DiagnosticCode, RoomReasons.RecoveredUnknown, StringComparison.Ordinal) ||
+            raw.DiagnosticCode?.StartsWith("engine.", StringComparison.Ordinal) == true
             ? ProviderDiagnosticFallback
-            : SanitizeProviderDiagnostic(raw.DiagnosticCode, allowNull: false)!;
+            : raw.DiagnosticCode;
 
         return new ModeTurnOutcome(TurnStatus.Unknown, null, [], Visibility.Room, [], [], diagnostic);
     }

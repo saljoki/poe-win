@@ -587,6 +587,122 @@ public static class ModeChecks
                   legitTr.Termination.Status == ModeRoomStatus.Paused &&
                   legitTr.Termination.Reason == RoomReasons.TurnUnknown,
                 "valid provider Unknown diagnostic survives under concurrent cancellation and pauses with turnUnknown");
+
+            // Amendment 3 / TurnPump.Unverified alignment (Codex review 6235472884 finding #3):
+            // 1) reply.sensitive is rejected to provider.diagnostic
+            var replySensitiveA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "reply.sensitive")));
+            var sensitiveTr = await new ModeSessionDriver(okPolicy, [replySensitiveA, pB]).RunAsync(room, [BriefMsg(1, "Brief")]);
+            Check(sensitiveTr.SettledRecords.Length == 1 &&
+                  sensitiveTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  sensitiveTr.SettledRecords[0].DiagnosticCode == ModeLifecycle.ProviderDiagnosticFallback &&
+                  sensitiveTr.Termination.Status == ModeRoomStatus.Paused &&
+                  sensitiveTr.Termination.Reason == RoomReasons.TurnUnknown,
+                "provider Unknown with reply.sensitive is rewritten to provider.diagnostic");
+
+            // 2) custom reply screen rejection on diagnostic code is rewritten to provider.diagnostic
+            var secretDiagA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "leak.SECRET-TOKEN")));
+            var secretDiagTr = await new ModeSessionDriver(okPolicy, [secretDiagA, pB], containsCredential: s => s.Contains("SECRET-TOKEN"))
+                .RunAsync(room, [BriefMsg(1, "Brief")]);
+            Check(secretDiagTr.SettledRecords.Length == 1 &&
+                  secretDiagTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  secretDiagTr.SettledRecords[0].DiagnosticCode == ModeLifecycle.ProviderDiagnosticFallback &&
+                  secretDiagTr.Termination.Status == ModeRoomStatus.Paused &&
+                  secretDiagTr.Termination.Reason == RoomReasons.TurnUnknown,
+                "provider Unknown whose diagnostic fails the reply screen is rewritten to provider.diagnostic");
+
+            // 3) absent (null) diagnostic on well-formed Unknown is preserved as null
+            var nullDiagA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: null)));
+            var nullDiagTr = await new ModeSessionDriver(okPolicy, [nullDiagA, pB]).RunAsync(room, [BriefMsg(1, "Brief")]);
+            Check(nullDiagTr.SettledRecords.Length == 1 &&
+                  nullDiagTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  nullDiagTr.SettledRecords[0].DiagnosticCode is null &&
+                  nullDiagTr.Termination.Status == ModeRoomStatus.Paused &&
+                  nullDiagTr.Termination.Reason == RoomReasons.TurnUnknown,
+                "well-formed provider Unknown with absent (null) diagnostic preserves null");
+
+            // 4) valid single-segment wire code (fixtureStopped) on well-formed Unknown is preserved verbatim
+            var singleSegA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "fixtureStopped")));
+            var singleSegTr = await new ModeSessionDriver(okPolicy, [singleSegA, pB]).RunAsync(room, [BriefMsg(1, "Brief")]);
+            Check(singleSegTr.SettledRecords.Length == 1 &&
+                  singleSegTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  singleSegTr.SettledRecords[0].DiagnosticCode == "fixtureStopped" &&
+                  singleSegTr.Termination.Status == ModeRoomStatus.Paused &&
+                  singleSegTr.Termination.Reason == RoomReasons.TurnUnknown,
+                "well-formed provider Unknown with valid wire code 'fixtureStopped' preserves it verbatim");
+        }
+
+        // 10. Ordinary ModeMessage constructor omitting optional Citations + immediate operator-cancel cleanup grace (Codex review 6235472884 findings #1 & #2)
+        {
+            var okPolicy = new FakePolicy(_ => new(true, [], "ok"));
+            var room = NewRoom(
+                "Default citations & operator cancel", StrategyRef.Roundtable,
+                [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                new LimitsV2(1, 2, 4, 8, 32768));
+
+            // Finding #1: ordinary constructor omitting optional Citations (default ImmutableArray) succeeds through RunAsync
+            var defaultCitationsBrief = new ModeMessage(
+                1, Guid.NewGuid(), SenderKind.Operator, Guid.NewGuid(), [], MessageKind.Question, Visibility.Room, null, null, "Short operator brief", []);
+            Check(defaultCitationsBrief.Citations.IsDefault, "ordinary ModeMessage constructor leaves optional Citations default");
+            var quickA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "A reply", [])));
+            var quickB = new FakeParticipant(AgentB, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "B reply", [])));
+            var defaultBriefTr = await new ModeSessionDriver(okPolicy, [quickA, quickB]).RunAsync(room, [defaultCitationsBrief]);
+            Check(defaultBriefTr.Termination.Status == ModeRoomStatus.Completed &&
+                  defaultBriefTr.SettledRecords.Length == 2 &&
+                  defaultBriefTr.SettledRecords.All(r => r.Settled.Status == TurnStatus.Success),
+                "short operator brief with omitted optional Citations completes through ModeSessionDriver.RunAsync");
+
+            // Finding #2a: immediate operator cancel on unresponsive participant starts bounded 50ms cleanup grace without waiting for 4s turn deadline
+            var startedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var unresponsiveA = new FakeParticipant(AgentA, async (_, _, _, _, _, _) =>
+            {
+                startedTcs.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(10));
+                return new ModeTurnOutcome(TurnStatus.Success, "too late", []);
+            });
+            using var opCancelUnresponsive = new CancellationTokenSource();
+            var swOp = System.Diagnostics.Stopwatch.StartNew();
+            var opTask = new ModeSessionDriver(okPolicy, [unresponsiveA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(50))
+                .RunAsync(room, [defaultCitationsBrief], cancellation: opCancelUnresponsive.Token);
+            await startedTcs.Task;
+            opCancelUnresponsive.Cancel();
+            var opUnresponsiveTr = await opTask;
+            swOp.Stop();
+            Check(swOp.Elapsed < TimeSpan.FromSeconds(1) &&
+                  opUnresponsiveTr.SettledRecords.Length == 1 &&
+                  opUnresponsiveTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  opUnresponsiveTr.SettledRecords[0].DiagnosticCode == ModeLifecycle.CleanupUnverifiedDiagnostic &&
+                  opUnresponsiveTr.Termination.Status == ModeRoomStatus.Paused &&
+                  opUnresponsiveTr.Termination.Reason == RoomReasons.TurnUnknown,
+                "immediate operator cancel on unresponsive participant starts bounded 50ms cleanup grace instead of waiting for 4s turn deadline");
+
+            // Finding #2b: explicit Unknown returned during cleanup grace after operator cancellation is preserved
+            var cleanupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cleanupUnknownA = new FakeParticipant(AgentA, async (_, _, _, _, _, ct) =>
+            {
+                cleanupStarted.TrySetResult();
+                try { await Task.Delay(TimeSpan.FromSeconds(10), ct); } catch (OperationCanceledException) { }
+                await Task.Delay(TimeSpan.FromMilliseconds(15));
+                return new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "fixtureStopped");
+            });
+            using var opCancelCleanup = new CancellationTokenSource();
+            var swCleanup = System.Diagnostics.Stopwatch.StartNew();
+            var cleanupTask = new ModeSessionDriver(okPolicy, [cleanupUnknownA, quickB], cleanupGrace: TimeSpan.FromMilliseconds(200))
+                .RunAsync(room, [defaultCitationsBrief], cancellation: opCancelCleanup.Token);
+            await cleanupStarted.Task;
+            opCancelCleanup.Cancel();
+            var cleanupUnknownTr = await cleanupTask;
+            swCleanup.Stop();
+            Check(swCleanup.Elapsed < TimeSpan.FromSeconds(1) &&
+                  cleanupUnknownTr.SettledRecords.Length == 1 &&
+                  cleanupUnknownTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  cleanupUnknownTr.SettledRecords[0].DiagnosticCode == "fixtureStopped" &&
+                  cleanupUnknownTr.Termination.Status == ModeRoomStatus.Paused &&
+                  cleanupUnknownTr.Termination.Reason == RoomReasons.TurnUnknown,
+                "explicit Unknown returned during operator-cancel cleanup grace is preserved verbatim and pauses with turnUnknown");
         }
 
         Console.WriteLine($"ALL {checks} C18 mode checks passed.");
