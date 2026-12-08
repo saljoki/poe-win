@@ -658,8 +658,11 @@ internal static class RoomsPilot
             ValueTask<Caller?> Authenticate(Microsoft.AspNetCore.Http.HttpContext ctx) =>
                 ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null);
             app.MapRooms(origin, engine, Authenticate);
-            if (app.Services.GetService<IWorkspaceProvider>() is { } workspace)
+            if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
+            {
                 app.MapWorkspace(origin, workspace, Authenticate);
+                Console.WriteLine(workspace.ReadSynthesis(actor));
+            }
             return app;
         }
         catch { await app.DisposeAsync(); throw; }

@@ -14,7 +14,7 @@ namespace PoeWin;
 
 // A single explicitly requested synthetic exercise per host lifetime. All identities, budgets,
 // adapters and grants are constructed here; no external enrollment or client supplies any of them.
-internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview) : IWorkspaceProvider
+internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview, string synthesisText) : IWorkspaceProvider
 {
     const string PolicyVersion = "host.synthetic.v2";
     const string Brief = "Independently assess this synthetic room and summarize the three assessments.";
@@ -32,7 +32,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         foreach (var role in new[] { "Planner", "Reviewer", "Observer" })
         {
             var id = Guid.NewGuid();
-            var adapter = NativeAdapter.CreateSynthetic(id, Guid.NewGuid());
+            var adapter = new ExerciseAdapter(id, Guid.NewGuid());
             var pin = await adapter.DiscoverAsync(cancellation);
             enrollments.Add(id, new(pin, adapter));
             var entry = await inventory.EnrollAsync(owner, id, cancellation);
@@ -83,7 +83,32 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             usageSummary, new(false, disabled, [], []), new(false, disabled, 0, usageSummary),
             new(false, disabled, "project-memory", false, "C29"), new(false, disabled, true, false, false,
                 origin.GetLeftPart(UriPartial.Authority), [], []));
-        return new(owner, summary);
+        return new(owner, summary, synthesis.Answer);
+    }
+
+    internal string ReadSynthesis(Caller caller) => caller == owner ? synthesisText : throw new ContractException(ErrorCode.Unauthorized);
+
+    // The offline adapter makes the synthesis a function of what actually crossed the adapter
+    // boundary. Distinct role labels let the operator identify each independent assessment.
+    sealed class ExerciseAdapter(Guid agent, Guid provider) : IProviderAdapter
+    {
+        readonly IProviderAdapter inner = NativeAdapter.CreateSynthetic(agent, provider);
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => inner.DiscoverAsync(ct);
+        public Task<ProviderHealth> HealthAsync(CancellationToken ct) => inner.HealthAsync(ct);
+
+        public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct)
+        {
+            var result = await inner.InvokeAsync(request, ct);
+            if (result.Status != TurnStatus.Success) return result;
+            if (request.Purpose == TurnPurpose.InitialAssessment)
+                return result with { Answer = request.Role + " — " + result.Answer };
+            var assessments = request.Context.Messages.Where(m => m.SenderKind == SenderKind.Agent).ToArray();
+            if (request.Purpose != TurnPurpose.Synthesis || assessments.Length != 3 ||
+                assessments.Select(m => m.SenderId).Distinct().Count() != 3 ||
+                assessments.Any(m => m.Kind != MessageKind.Proposal || m.Visibility != Visibility.Room || m.TurnId is null))
+                return new(TurnStatus.Denied, null, null, "host.assessments_incomplete", []);
+            return result with { Answer = result.Answer + " " + string.Join(" | ", assessments.Select(m => m.Content)) };
+        }
     }
 
     static SqliteConnection OpenDatabase()

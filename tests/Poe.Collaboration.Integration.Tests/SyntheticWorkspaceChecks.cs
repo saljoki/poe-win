@@ -32,6 +32,9 @@ internal static class SyntheticWorkspaceChecks
             await using var host = await RoomsPilot.BuildAsync(config, server, path);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
             var actor = host.Services.GetRequiredService<Caller>();
+            var synthesis = ((PoeWin.SyntheticWorkspace)workspace).ReadSynthesis(actor);
+            Check(synthesis == "Synthetic synthesis. Planner — Synthetic initial assessment. | Reviewer — Synthetic initial assessment. | Observer — Synthetic initial assessment.",
+                "the synthesis adapter received all three distinct public assessments in the planned order");
             var snapshot = await workspace.GetOverviewAsync(actor, default);
             var room = snapshot.Rooms.Single();
             Check(snapshot.Agents.Length == 3 && snapshot.Agents.All(a => a.Enabled && a.Provider == "fixture.synthetic") &&
