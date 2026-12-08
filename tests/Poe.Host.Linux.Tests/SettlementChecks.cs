@@ -148,6 +148,29 @@ internal static partial class HostChecks
         }
         finally { Directory.Delete(pemRoot, true); }
 
+        // A launcher outcome followed by anything else is not released.
+        string rawDir = TempDirectory();
+        try
+        {
+            using var raw = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            string rawPath = Path.Combine(rawDir, "raw.sock");
+            raw.Bind(new UnixDomainSocketEndPoint(rawPath));
+            raw.Listen(1);
+            var serve = Task.Run(async () =>
+            {
+                using var peer = await raw.AcceptAsync();
+                await using var stream = new NetworkStream(peer, ownsSocket: false);
+                _ = await TurnFrame.ReadAsync<TurnRequest>(stream, default);
+                await TurnFrame.WriteAsync(stream, Answer(Request()), default);
+                await stream.WriteAsync(new byte[] { 0 });
+                peer.Shutdown(SocketShutdown.Send);
+            });
+            var trailing = await new LauncherClient(rawPath).LaunchAsync(LauncherProtocol.Registration, Request(), default);
+            await serve.WaitAsync(TimeSpan.FromSeconds(10));
+            Check(trailing is { Status: TurnStatus.Unknown, Answer: null }, "launcher outcome with trailing bytes is never released");
+        }
+        finally { Directory.Delete(rawDir, true); }
+
         // S2: the no-network self-check must probe IPv6 as well as IPv4, and refuse open IPv6 egress.
         var targets = new List<IPEndPoint>();
         try { Egress.Require(t => { targets.Add(t); return SocketError.AccessDenied; }); } catch (UnauthorizedAccessException) { }

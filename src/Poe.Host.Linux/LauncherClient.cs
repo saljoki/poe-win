@@ -23,15 +23,15 @@ internal sealed class LauncherClient(string socketPath = LauncherProtocol.Socket
         try { await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cancellation); }
         catch (SocketException) { return Stop(TurnStatus.Denied, "runtime.launcher_unavailable"); }
         await using var stream = new NetworkStream(socket, ownsSocket: false);
-        // The frame is written whole or not at all from the launcher's view: a partial frame is never dispatched.
-        // The write is bounded but deliberately not tied to cancellation, so a cancelled write cannot hide a dispatch.
+        // The write is bounded but not tied to cancellation. A write that fails may still have delivered the
+        // whole frame, so the launcher may have dispatched it: that is Unknown, never a denial.
         try
         {
             using var write = new CancellationTokenSource(LauncherProtocol.RequestReadTimeout);
             await TurnFrame.WriteAsync(stream, request, write.Token);
         }
         catch (Exception e) when (e is IOException or SocketException or OperationCanceledException)
-        { return Stop(TurnStatus.Denied, "runtime.launcher_unavailable"); }
+        { return Stop(TurnStatus.Unknown, "runtime.launcher_lost"); }
 
         var reading = ReadOutcomeAsync(stream);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
