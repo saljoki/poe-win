@@ -17,8 +17,42 @@ public interface IMemoryAuthority
 }
 
 // C27 provisions one checkpoint per control store outside its restore domain. Missing evidence
-// means unavailable. Advance must durably compare-and-swap before returning to the caller.
-public sealed record MemoryCheckpoint(Guid Lineage, long Generation);
+// means unavailable. Advance compares the full expected value and durably installs an allowed successor.
+public enum MemoryCheckpointPhase { Committed, Pending }
+
+public sealed record MemoryCheckpoint(Guid Lineage, long Generation, Guid? ReservationId = null,
+    MemoryCheckpointPhase Phase = MemoryCheckpointPhase.Committed, long? PredecessorGeneration = null,
+    Guid? PredecessorReservationId = null, Guid? AbandonmentId = null)
+{
+    public bool IsValid()
+    {
+        if (Lineage == Guid.Empty || Generation < 0 || ReservationId == Guid.Empty || !Enum.IsDefined(Phase) ||
+            (Generation == 0 && ReservationId is not null)) return false;
+        bool hasNoPredecessor = PredecessorGeneration is null && PredecessorReservationId is null && AbandonmentId is null;
+        if (Phase == MemoryCheckpointPhase.Committed) return hasNoPredecessor;
+        if (ReservationId is null) return false;
+        // A pending value written by the earlier format can only finalize matching committed SQLite receipts.
+        if (hasNoPredecessor) return true;
+        return PredecessorGeneration is >= 0 && PredecessorGeneration < Generation &&
+            PredecessorReservationId != Guid.Empty && (PredecessorGeneration != 0 || PredecessorReservationId is null) &&
+            AbandonmentId is not null && AbandonmentId != Guid.Empty && AbandonmentId != ReservationId &&
+            AbandonmentId != PredecessorReservationId && ReservationId != PredecessorReservationId;
+    }
+
+    public MemoryCheckpoint Committed() => new(Lineage, Generation, ReservationId);
+
+    public MemoryCheckpoint Abandoned() => new(Lineage, Generation,
+        AbandonmentId ?? throw new InvalidOperationException("Checkpoint has no abandonment receipt"));
+
+    public bool CanAdvanceTo(MemoryCheckpoint? next)
+    {
+        if (!IsValid() || next is null || !next.IsValid() || next.Lineage != Lineage) return false;
+        // Only a valid pending value can name a predecessor.
+        if (Phase == MemoryCheckpointPhase.Committed)
+            return next.PredecessorGeneration == Generation && next.PredecessorReservationId == ReservationId;
+        return next == Committed() || (AbandonmentId is not null && next == Abandoned());
+    }
+}
 
 public interface IMemoryFreshness
 {

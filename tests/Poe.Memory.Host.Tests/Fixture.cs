@@ -67,18 +67,55 @@ internal sealed class Fixture : IMemoryAuthority, IDisposable
 internal sealed class ManualClock : TimeProvider
 {
     internal DateTimeOffset Now = DateTimeOffset.UnixEpoch.AddYears(60);
-    public override DateTimeOffset GetUtcNow() => Now;
+    internal bool ReadUnavailable;
+    public Action? AfterRead;
+    public override DateTimeOffset GetUtcNow()
+    {
+        if (ReadUnavailable) throw new IOException("Trusted fixture clock unavailable");
+        var observed = Now;
+        var callback = AfterRead;
+        AfterRead = null;
+        callback?.Invoke();
+        return observed;
+    }
+    internal FixtureTimer? Timer;
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+        Timer = new(callback, state, dueTime, period);
+}
+
+internal sealed class FixtureTimer(TimerCallback callback, object? state, TimeSpan due, TimeSpan period) : ITimer
+{
+    internal TimeSpan Due = due, Period = period;
+    internal bool Disposed;
+    internal void FireQueued() => callback(state);
+    public bool Change(TimeSpan dueTime, TimeSpan period)
+    {
+        if (Disposed) return false;
+        Due = dueTime;
+        Period = period;
+        return true;
+    }
+    public void Dispose() => Disposed = true;
+    public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
 }
 
 internal sealed class Witness(MemoryCheckpoint initial) : IMemoryFreshness
 {
     public MemoryCheckpoint? Current = initial;
-    public bool UnavailableOnAdvance, DropAdvance, LoseReply;
-    public MemoryCheckpoint? Read() => Current;
+    public bool UnavailableOnAdvance, DropAdvance, LoseReply, FailFinalize;
+    public bool ReadUnavailable;
+    public Action? OnRead;
+    public Action<MemoryCheckpoint, MemoryCheckpoint>? BeforeAdvance;
+    public MemoryCheckpoint? Read()
+    {
+        OnRead?.Invoke();
+        return ReadUnavailable ? throw new IOException("Fixture witness read unavailable") : Current;
+    }
     public void Advance(MemoryCheckpoint expected, MemoryCheckpoint next)
     {
-        if (UnavailableOnAdvance) throw new IOException("Fixture checkpoint unavailable");
-        if (Current != expected || next.Lineage != expected.Lineage || next.Generation <= expected.Generation)
+        if (UnavailableOnAdvance || (FailFinalize && next.Phase == MemoryCheckpointPhase.Committed)) throw new IOException("Fixture checkpoint unavailable");
+        BeforeAdvance?.Invoke(expected, next);
+        if (Current != expected || !expected.CanAdvanceTo(next))
             throw new InvalidOperationException("Stale fixture checkpoint");
         if (!DropAdvance) Current = next;
         if (LoseReply) throw new IOException("Fixture lost acknowledgement after reserving");

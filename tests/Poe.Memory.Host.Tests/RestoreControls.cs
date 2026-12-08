@@ -10,6 +10,21 @@ internal static class RestoreControls
         foreach (var entry in Directory.GetFiles(from)) File.Copy(entry, Path.Combine(to, Path.GetFileName(entry)));
     }
 
+    internal static void CloneEnrolled(Fixture original, Fixture clone)
+    {
+        CopyClosed(original.DirectoryPath, clone.DirectoryPath);
+        CopyClosed(original.ControlDirectory, clone.ControlDirectory);
+        // A clone on another machine can retain the identical absolute path. Here the two
+        // private fixture roots share a machine, so translate just the machine-local path.
+        using (var db = Open(clone.DirectoryPath, "project-memory.sqlite"))
+        using (var bind = db.CreateCommand())
+        {
+            bind.CommandText = "UPDATE host_binding SET authority_path=$path WHERE singleton=1";
+            bind.Parameters.AddWithValue("$path", Path.Combine(clone.ControlDirectory, "project-memory-control.sqlite"));
+            if (bind.ExecuteNonQuery() != 1) throw new Exception("Missing fixture binding");
+        }
+    }
+
     static void Refuses<T>(Action action, Action<bool, string> check, string name) where T : Exception
     {
         try { action(); } catch (T) { check(true, name); return; }
@@ -59,12 +74,14 @@ internal static class RestoreControls
             check(live.Recall(earlyHost).Items.Single().Note == kept.Note, "expiry on an early backup preserves the retained note");
         }
         live.Clock.Now = now;
+        Refuses<InvalidOperationException>(() => live.Start(live.Source).Dispose(), check, "restart before the persisted sweep day refuses");
+        live.Clock.Now = now.AddDays(7);
         using var restored = live.Start(live.Source);
         check(live.Recall(restored).Items.Select(i => i.Note).ToHashSet().SetEquals([kept.Note]) &&
             restored.Export(live.Session) is [var keptExport] && keptExport.Contains(kept.Note.ToString()),
             "authority-only expiry survives restoring complete content and moving the clock back");
         check(Scalar(early.DirectoryPath, content, "SELECT EXISTS(SELECT 1 FROM retired WHERE id=$id)") == 1 &&
-            Scalar(live.ControlDirectory, controls, "SELECT retired FROM note_controls WHERE id=$id") == 1 &&
+            Scalar(live.ControlDirectory, controls, "SELECT retired=1 AND project IS NULL AND clearance IS NULL FROM note_controls WHERE id=$id") == 1 &&
             Scalar(live.ControlDirectory, controls, generation) == before + 1 &&
             Scalar(early.DirectoryPath, content, "SELECT generation FROM host_binding") == before + 1,
             "repeated authority-only expiry retires both IDs and advances both generations once");
@@ -103,6 +120,7 @@ internal static class RestoreControls
                 "live delete, narrowing and expiration take effect before restoring");
             Refuses<IOException>(() => Start(copy.DirectoryPath, live.ControlDirectory).Dispose(), check, "a live authority cannot serve two content copies concurrently");
         }
+        live.Clock.Now = live.Clock.Now.AddDays(1);
         // Incorrect, missing and older control stores are all tested independently of source replay.
         var authorityFile = Path.Combine(live.ControlDirectory, "project-memory-control.sqlite");
         File.Move(authorityFile, authorityFile + ".current");

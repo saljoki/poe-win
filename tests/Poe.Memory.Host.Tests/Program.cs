@@ -20,6 +20,11 @@ static void Refuses<T>(Action action, string name) where T : Exception
 }
 
 if (args is ["--interrupted-note-change"]) { InterruptedNoteChange.Child(); return; }
+if (args is ["--crash-stress"]) { InterruptedNoteChange.Stress(Check); return; }
+ControlGuardChecks.Run(Check);
+LiveReaderChecks.Run(Check);
+RetentionLifecycle.Run(Check);
+PendingRecovery.Run(Check);
 AuthorityChecks.Run(Check);
 FreshnessChecks.Run(Check);
 RestoreControls.Run(Check);

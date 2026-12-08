@@ -35,7 +35,7 @@ internal static class FreshnessChecks
             using var saved = new Fixture();
             var original = live.Freshness.Current!;
             using (var h = live.Start(live.Source)) live.Publish(h, live.Candidate);
-            check(live.Freshness.Current == original with { Generation = 1 }, "promotion publishes its committed generation");
+            check(live.Freshness.Current is { Generation: 1, Phase: MemoryCheckpointPhase.Committed, ReservationId: not null } first && first.Lineage == original.Lineage, "promotion publishes its committed generation");
             RestoreControls.CopyClosed(live.DirectoryPath, saved.DirectoryPath);
             RestoreControls.CopyClosed(live.ControlDirectory, saved.ControlDirectory);
             using (var h = live.Start(live.Source))
@@ -43,7 +43,7 @@ internal static class FreshnessChecks
                 if (narrow) live.Publish(h, live.Candidate with { ExpectedVersion = 1, ProjectWide = false });
                 else h.Delete(live.Session, live.Candidate.Note, 1);
             }
-            check(live.Freshness.Current == original with { Generation = 2 }, "restriction publishes its committed generation");
+            check(live.Freshness.Current is { Generation: 2, Phase: MemoryCheckpointPhase.Committed, ReservationId: not null } second && second.Lineage == original.Lineage, "restriction publishes its committed generation");
             ReplaceClosed(saved.DirectoryPath, live.DirectoryPath);
             ReplaceClosed(saved.ControlDirectory, live.ControlDirectory);
             var operation = narrow ? "narrowing" : "deletion";
@@ -71,6 +71,10 @@ internal static class FreshnessChecks
             f.Freshness.DropAdvance = true;
             Refuses(() => f.Publish(h, f.Candidate), check, "a lost acknowledgement is detected before returning success");
             Refuses(() => f.Recall(h), check, "unconfirmed freshness stops recall on the existing handle");
+            f.Freshness.DropAdvance = false;
+            using var verified = f.Start(f.Source);
+            check(verified.Export(f.Session).Length == 0 && f.Freshness.Current!.Generation == 0,
+                "failed reservation read-back rolls SQLite back before it can get ahead of the witness");
         }
 
         foreach (bool empty in new[] { false, true })
@@ -108,7 +112,20 @@ internal static class FreshnessChecks
                 catch (IOException) { check(true, "an ambiguous witness reservation refuses the mutation"); }
             }
             f.Freshness.LoseReply = false;
-            Refuses(() => f.Start(f.Source).Dispose(), check, "a reserved generation ahead of rolled-back SQLite cannot start");
+            var pending = f.Freshness.Current!;
+            check(pending.Phase == MemoryCheckpointPhase.Pending && pending.PredecessorGeneration == 0 &&
+                pending.PredecessorReservationId is null, "lost reservation reply retains the exact genesis predecessor");
+            f.Freshness.FailFinalize = true;
+            RetentionLifecycle.Refuses<IOException>(() => f.Start(f.Source).Dispose(), check,
+                "unavailable witness withholds startup after the abandonment receipts have committed locally");
+            check(f.Freshness.Current == pending, "failed abandonment acknowledgment leaves the reservation pending");
+            f.Freshness.FailFinalize = false;
+            using var recovered = f.Start(f.Source);
+            check(recovered.Export(f.Session).Length == 0 && f.Freshness.Current == pending.Abandoned(),
+                "restart finalizes the distinct abandonment receipt without promoting unacknowledged data");
+            f.Publish(recovered, f.Candidate);
+            check(recovered.Export(f.Session).Length == 1 && f.Freshness.Current!.Generation > pending.Generation,
+                "a fresh promotion after abandonment uses a later generation");
         }
 
         using (var live = new Fixture())
@@ -128,6 +145,8 @@ internal static class FreshnessChecks
                 Refuses(Delete, check, "authority-only deletion enforces the note project");
                 live.Owner = owner;
                 Delete();
+                check(Sql(live.ControlDirectory,Controls,"SELECT retired=1 AND project IS NULL AND clearance IS NULL FROM note_controls") == 1,
+                    "deleting an absent note clears both scope fields in controls");
             }
             using var h2 = live.Start(live.Source);
             check(live.Recall(h2).Items.Count == 0 && h2.Export(live.Session).Length == 0,
@@ -213,10 +232,14 @@ internal static class FreshnessChecks
         RestoreControls.CopyClosed(live.DirectoryPath, early.DirectoryPath);
         using (var h = live.Start(live.Source)) live.Publish(h, live.Candidate);
         Sql(live.ControlDirectory, Controls, """
+            ALTER TABLE note_authority DROP COLUMN reservation;
+            ALTER TABLE note_authority DROP COLUMN swept_day;
             ALTER TABLE note_controls DROP COLUMN project;
             ALTER TABLE note_controls DROP COLUMN clearance;
             PRAGMA user_version=1;
             """);
+        Sql(live.DirectoryPath, Content, "ALTER TABLE host_binding DROP COLUMN reservation");
+        live.Freshness.Current = live.Freshness.Current! with { ReservationId = null };
         ProjectMemoryHost StartEarly() => ProjectMemoryHost.Start(true, early.DirectoryPath, live.ControlDirectory,
             () => [live.Source], live, live.Freshness, live.Clock)!;
         using (var h = StartEarly())
