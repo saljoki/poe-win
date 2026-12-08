@@ -14,14 +14,16 @@ namespace PoeWin;
 
 // A single explicitly requested synthetic exercise per host lifetime. All identities, budgets,
 // adapters and grants are constructed here; no external enrollment or client supplies any of them.
-internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview) : IWorkspaceProvider
+internal sealed class SyntheticWorkspace(Caller owner) : IWorkspaceProvider
 {
+    WorkspaceOverview? overview;
+    SyntheticReport? report;
     const string PolicyVersion = "host.synthetic.v2";
     const string Brief = "Independently assess this synthetic room and summarize the three assessments.";
     static readonly ImmutableArray<string> Capabilities =
         PolicyCapabilities.Canonical([PolicyCapabilities.ParticipantsN, PolicyCapabilities.TurnStructured]);
 
-    internal static async Task<SyntheticWorkspace> StartAsync(Caller owner, Uri origin, CancellationToken cancellation)
+    internal async Task StartAsync(Uri origin, string? artifactDirectory, CancellationToken cancellation)
     {
         using var registryDb = OpenDatabase();
         using var usageDb = OpenDatabase();
@@ -64,7 +66,8 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         foreach (var item in state.Items)
             context.Add(new(Guid.NewGuid(), spec.RoomId, context.Count + 1, SenderKind.Agent, item.Item.To, [],
                 MessageKind.Proposal, null, item.Item.ItemId, DateTimeOffset.UtcNow, item.Answer!, [], "fixture.synthetic", Visibility.Room));
-        var synthesis = await turns.InvokeAsync(agents[0].AgentId, Guid.NewGuid(), TurnPurpose.Synthesis, context.ToImmutable(), cancellation);
+        var synthesisTurn = Guid.NewGuid();
+        var synthesis = await turns.InvokeAsync(agents[0].AgentId, synthesisTurn, TurnPurpose.Synthesis, context.ToImmutable(), cancellation);
         if (synthesis.Status != TurnStatus.Success || synthesis.Answer is null || SecretScan.Matches(synthesis.Answer) ||
             turns.NextSlot is not null)
             throw new InvalidOperationException("The synthetic synthesis did not complete.");
@@ -73,7 +76,9 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var usageSummary = new UsageStatusSummary(UsageStates.Unknown, null, null, 0, 1,
             $"{totals.UnavailableTurns} synthetic turns without provider token measurements.");
         const string disabled = "Disabled in the synthetic room.";
-        var summary = new WorkspaceOverview(1, [.. WorkspaceSurfaces.All.Select(s =>
+        if (artifactDirectory is not null)
+            report = SyntheticReport.Publish(artifactDirectory, owner, project, spec.RoomId, synthesisTurn, synthesis.Answer);
+        overview = new WorkspaceOverview(1, [.. WorkspaceSurfaces.All.Select(s =>
             new SurfaceDescriptor(s, char.ToUpperInvariant(s[0]) + s[1..], s == WorkspaceSurfaces.Collaborate,
                 s == WorkspaceSurfaces.Collaborate ? "Synthetic room completed." : disabled))],
             Capabilities, [spec.Strategy.Code], [.. agents.Select(a => new WorkspaceAgentSummary(
@@ -83,7 +88,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             usageSummary, new(false, disabled, [], []), new(false, disabled, 0, usageSummary),
             new(false, disabled, "project-memory", false, "C29"), new(false, disabled, true, false, false,
                 origin.GetLeftPart(UriPartial.Authority), [], []));
-        return new(owner, summary);
+
     }
 
     static SqliteConnection OpenDatabase()
@@ -97,7 +102,18 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
     {
         cancellation.ThrowIfCancellationRequested();
         if (caller != owner) throw new ContractException(ErrorCode.Unauthorized);
-        return Task.FromResult(overview);
+        var current = overview ?? throw new ContractException(ErrorCode.Unavailable);
+        if (report?.Read(caller) is { } artifact)
+        {
+            current = current with
+            {
+                Surfaces = [.. current.Surfaces.Select(s => s.Id == WorkspaceSurfaces.Engineering
+                    ? s with { Enabled = true, Reason = "Local synthetic report." } : s)],
+                Engineering = new(true, "", [artifact], []),
+                Rooms = [current.Rooms.Single() with { ArtifactCount = 1 }]
+            };
+        }
+        return Task.FromResult(current);
     }
 
     public Task<WorkspaceDecisionResult> DecideAsync(Caller caller, Guid decisionId, WorkspaceDecisionRequest request,
