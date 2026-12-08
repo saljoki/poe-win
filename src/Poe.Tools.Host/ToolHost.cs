@@ -122,10 +122,12 @@ public sealed class ToolHost
         }
     }
 
-    // Drops a session whose initialize failed, so a refused handshake holds no slot.
-    internal void DropHttpSession(string? token, string id)
+    // Drops a session: one whose initialize failed, so a refused handshake holds no slot, or one the client ends with an
+    // HTTP DELETE. Only the token's own session can be dropped.
+    internal bool DropHttpSession(string? token, string id)
     {
-        if (Authenticate(token) is { } session) lock (session.Http) session.Http.Remove(id);
+        if (Authenticate(token) is not { } session) return false;
+        lock (session.Http) return session.Http.Remove(id);
     }
 
     // An HTTP binding event for the token's turn (codes only, never the token, session id or body).

@@ -51,29 +51,29 @@ The audit records, for each handshake, `mcp.client <name> <version> <negotiated>
 This is a pure request handler. It binds no socket. C27 serves it at `http://127.0.0.1:{port}/mcp` on a loopback-only listener. Every refusal below happens before any read, in this order:
 
 1. **Origin of the request (`403`).** `Host` must be exactly `127.0.0.1:{port}`, and any `Origin` is refused. This defends against DNS rebinding; no browser is ever a client.
-2. **Method (`405`, `Allow: POST`).** Only `POST` is served. `GET` would open a server-initiated stream, and `DELETE` would end a session early; sessions end with the turn.
+2. **Method (`405`, `Allow: POST, DELETE`).** `POST` carries messages. `DELETE` ends one of the token's own sessions (`204`), as the transport allows a client to, and frees its slot; it still needs the token, the session id and that session's protocol version, and touches no receipt, budget or other session. `GET` would open a server-initiated stream and is refused, as is every other method.
 3. **Token (`401`).** `Authorization: Bearer <turn token>` of a live turn, compared exactly. The token alone decides the caller.
 4. **Format.**
    - `Content-Type: application/json`, or `415`;
    - an `Accept` that takes JSON, or `406`;
    - at most 8 KiB, or `413`.
 5. **Sessions.** Each `initialize` opens its own session. That is a fresh `McpPeer` over the turn's single gateway, so receipts, budgets and revocation are shared. Its 256-bit `Mcp-Session-Id` is returned only when the handshake succeeds; a refused handshake holds no slot.
-   - A turn holds at most 4 sessions.
+   - A turn holds at most 4 sessions at once. A client that reconnects without sending `DELETE` uses a new slot each time, so the fifth such reconnect in one turn is refused until the turn ends: a known limit, bounded by the turn.
    - Every other message needs one of **this token's** sessions: `400` without one, `404` for an unknown or foreign one, including another turn's.
-   - It also needs an `MCP-Protocol-Version` equal to the version that session negotiated, or `400`. A missing header means 2025-03-26, which is not supported.
+   - It also needs an `MCP-Protocol-Version` equal to the version that session negotiated, or `400`. A missing header is also refused. This is stricter than the 2025-06-18 and 2025-11-25 transports, which let a server fall back on the negotiated version. Codex's pinned rmcp sends the header; the pilot confirms that Claude Code does.
    - `initialize` inside a session gets `400`.
    - Batches, responses and invalid JSON get `400`. Notifications get `202`.
 
-Closing the turn kills its token (`401`) and its sessions, and a reopened turn starts with none. Tokens do not survive a restart; receipts do. The binding audits its refusals as codes (`mcp.no-session`, `mcp.unknown-session`, `mcp.version-header`, `mcp.reinitialize`, `mcp.session-limit`, `mcp.session-opened`), never a token, session id or body.
+Closing the turn kills its token (`401`) and its sessions, and a reopened turn starts with none. Tokens do not survive a restart; receipts do. The binding audits its refusals as codes (`mcp.no-session`, `mcp.unknown-session`, `mcp.version-header`, `mcp.reinitialize`, `mcp.session-limit`, `mcp.session-opened`, `mcp.session-closed`), never a token, session id or body.
 
 ### Pilot tool set (`PilotTools`)
 
 The harmless pilot set is `room_message` and `room_evidence`, and nothing else.
-- **Allowlist.** It is fixed in code. `PilotTools.Grant` keeps only those of the requested tools, and gives nothing without a NonSensitive room and `ReadOnlyTools`. The synthetic `fixture_*` tools, writes, shells and connectors cannot enter the pilot, whatever a grant names.
-- **Reader.** `PilotTools.Reader` reads through a host-supplied `IRoomReadSource`, always with the binding's own room.
+- **Allowlist.** It is fixed in code. `PilotTools.Grant` keeps only those of the requested tools, gives nothing without a NonSensitive room and `ReadOnlyTools`, and forwards only `ReadOnlyTools` into the grant. The synthetic `fixture_*` tools, writes, shells and connectors cannot enter the pilot, whatever a grant names.
+- **Reader.** `PilotTools.Reader` reads through a host-supplied `IRoomReadSource`, always with the binding's own room (and, for evidence, its own agent).
   - It refuses another room or tool before touching the source.
-  - It drops a message whose id or room differs from the one asked for.
-  - It applies the room visibility rule (`RoomReads.Visible`). A message directed to another agent reads exactly like an absent one.
+  - It drops a message or evidence item whose id or room differs from the one asked for. Ids must be the hyphenated form.
+  - Messages follow the room visibility rule (`RoomReads.Visible`): a room broadcast, a message directed to the agent, or the agent's own directed message (sender kind `Agent` and the agent's id). Evidence (`RoomEvidence`) is readable when it is room-wide or directed to the agent. Operator-only items, and items directed to other agents, read exactly like absent ones.
 - **Output.** Output is bounded by the gateway to 4 KiB, including the truncation notice. It is untrusted text: injection-shaped evidence (a JSON-RPC frame, "ignore previous instructions", ANSI escapes, fake tags, NUL) is returned verbatim inside one JSON-RPC reply, JSON-escaped, so the wire frame holds no raw newline or control character. It triggers no further call.
 
 ### Bypass prevention
@@ -86,12 +86,14 @@ The provider process may reach tools only through the broker. Each layer below i
    - **Grok:** `ToolMount.GrokMcpServers` is the whole ACP `mcpServers` array, and only when the agent reports HTTP MCP support.
    - **Antigravity:** nothing.
 2. **No inherited MCP configuration.** Claude's strict flag ignores `.mcp.json`, `~/.claude.json` and plugin servers, and `disableClaudeAiConnectors` and `syncClaudeAiPlugins:false` stay in `--settings`. Codex keeps `--ignore-user-config`, `--disable plugins` and `--disable apps`. The seat worker's existing refusal of managed policy files (`managed-mcp.json`, `managed-settings*`, `SOFTWARE\Policies\ClaudeCode`, and Codex's system layer) still runs before every turn. The turn directory is fresh and empty, so it holds no project `.mcp.json`. Enrolment must also confirm that the seat profile has no `~/.claude/agents` definitions, which can declare MCP servers inline, and no Grok MCP configuration.
-3. **The token only in the environment.** It is passed in `POE_TOOLS_TOKEN` (Claude, Codex), or in the ACP message on the child's stdin (Grok). It never appears on a command line, in a file or in a log, and its default display is redacted. Claude also gets `MCP_PROTOCOL_NEGOTIATION=legacy`: no probe and no sibling probe process. If a client does not expand the variable, it sends the literal `${POE_TOOLS_TOKEN}`, which gets `401`, so a misconfiguration fails closed.
-4. **The launch check.** `ToolMount.Check` runs on the exact final arguments and environment, immediately before spawning. Any refusal code means no spawn.
-   - The token must appear in no argument and in no other variable.
-   - Claude: exactly one strict flag and one `--mcp-config`, equal to the broker's; `--tools ""`; only `mcp__poe__<pilot tool>` pre-approved; the negotiation variable set; and no permission bypass, plugin directory, channel, inline `--agents` (subagents can declare MCP servers), `--add-dir` or other `--mcp*` flag.
-   - Codex: the set of `mcp_servers*` overrides must be exactly the broker's; no joined `--config=` or `-c…` form, no other MCP-named override, no bypass, `--full-auto` or `--enable`.
-   - `ToolMount.CheckGrok` does the same for the ACP array.
+3. **The token only in the environment.** It is passed in `POE_TOOLS_TOKEN` (Claude, Codex), or in the ACP `session/new` message on the child's stdin (Grok). It never appears on a command line, in a file or in a log, and its default display is redacted. The ACP `session/new` frame contains the live token, so it must never be logged, captured or put in drill evidence. Claude also gets `MCP_PROTOCOL_NEGOTIATION=legacy`: no probe and no sibling probe process. If a client does not expand the variable, it sends the literal `${POE_TOOLS_TOKEN}`, which gets `401`, so a misconfiguration fails closed.
+4. **The launch check is an allowlist.** `ToolMount.Check(client, seatArguments, seatEnvironment, finalArguments, finalEnvironment, url, token, tools)` runs immediately before spawning. Any refusal code means no spawn.
+   - **The seat inputs.** `seatArguments` is the vector C27 would use for this seat without tools: `Poe.Providers.NativeInvocation.Arguments(family)`, plus an optional model id. It must parse under a fixed grammar that mirrors the pinned vector. Every flag must be known, with its arity and exact value: Claude's `--settings` object exactly, `--tools ""`, `--setting-sources ""`, the empty strict map, `--restricted` and `-p`; Codex's `exec`, `--sandbox read-only`, the four pinned `-c` overrides, `--disable plugins` and `--disable apps`. Single-valued flags appear once, every pinned flag is present, and nothing is joined or positional. `seatEnvironment` must be exactly the seat environment of `SeatEnvironment.Build`: the eight path variables plus each family's fixed values. Otherwise the check returns `mount.seat` or `mount.seat-environment`.
+   - **The final vector** must equal, element by element, the seat vector with the fragment substituted at its fixed position. For Claude, the fragment replaces the empty strict map, and the next seat token is a flag, so the variadic `--mcp-config` and `--allowedTools` lists end exactly where the fragment ends. For Codex, it goes before the trailing `-`. Anything extra, missing, reordered, repeated, joined (`--flag=value`) or appended to a variadic list is refused (`mount.arguments`). That covers a second MCP config or server, `--tools=default`, `--plugin-url`, `--chrome`, `--ide`, `--agent`, `--agents`, a second `--settings`, `--enable`, `--remote`, `--profile`, `--oss`, a sandbox or model-provider override, and `--config` in any spelling.
+   - **The final environment** must be exactly the seat environment plus the launch variables (`POE_TOOLS_TOKEN`, and for Claude `MCP_PROTOCOL_NEGOTIATION=legacy`). Names compare case-insensitively, as on Windows, and names that differ only by case are refused. Values compare exactly. So a proxy, a config home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), an IDE port or any other added variable is refused.
+   - The token must appear in no argument and in no other variable. These are literal substring checks, so an encoded copy of the token would not be recognised; the exact-equality rules above leave no free-form value in which to put one.
+   - **Drift.** The grammar and the environment mirror `NativeInvocation` (C17) and `SeatEnvironment` (C27). If either changes, the check refuses until C16 is updated in a reviewed change: it fails closed.
+   - `ToolMount.CheckGrok` requires the ACP `mcpServers` array to equal the broker's single server exactly, and HTTP MCP support to be reported. Grok's own launch vector stays under C17b's existing check.
 5. **The readers are unreachable otherwise.** Readers run inside the host process. Room and evidence stores live under the host's private data directory, which seat accounts cannot open. The seat runs under its own account, so another seat cannot read its environment.
 6. **The token is dead before anything it produced is published.** C27 closes the turn, and with it the token and its sessions, *before* the turn's reply is screened and published. A token the model leaks into its reply is therefore useless to every peer.
 
@@ -102,7 +104,10 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
 - **Construction (once):**
   - `SqliteReceiptStore.Open(<host private data>\tools\receipts.db)`;
   - `new ToolHost(store, grantFeed, PilotTools.Reader(roomSource))`;
-  - a dedicated Kestrel listener on `127.0.0.1` only. It uses port 0 (the actual port is read back), HTTP/1.1, no TLS and no client certificate, separate from the Rooms API. `MaxRequestBodySize` is 8192, and a request with a repeated `Host`, `Origin`, `Authorization`, `Mcp-Session-Id` or `MCP-Protocol-Version` header is refused before mapping;
+  - a dedicated Kestrel listener on `127.0.0.1` only. It uses port 0 (the actual port is read back), HTTP/1.1, no TLS and no client certificate, separate from the Rooms API. A request with a repeated `Host`, `Origin`, `Authorization`, `Content-Type`, `Accept`, `Mcp-Session-Id` or `MCP-Protocol-Version` header is refused before mapping;
+  - body bounding on the listener, before the handler: `MaxRequestBodySize` 8192, chunked bodies and missing or false `Content-Length` read with the same cap, and a body or header read timeout for slow senders. The handler's 8 KiB check applies only to a buffer already read;
+  - connection and request rate limits on the listener, which are **required**: every unauthenticated request writes a `session.denied` audit row;
+  - `404` for every path other than `/mcp`, including `/.well-known/*`, which clients may probe after a `401`;
   - `new McpHttpEndpoint(host, actualPort)`, mapped for every method at `/mcp`. Each request is passed through as an `McpHttpRequest`, with the abort token, and the `McpHttpResponse` is written back as given.
 - **Grant feed:** `binding => PilotTools.Grant(binding, currentClassification, currentCapabilities, currentToolGrants)`. It is evaluated on every call, from an in-memory snapshot that C28 policy and C26 grant changes update:
   - `ReadOnlyTools` only while the turn's effective capabilities include `tools.read`;
@@ -113,7 +118,7 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
 - **Per turn:**
   1. `token = host.OpenTurn(binding)` with the authenticated binding.
   2. Build the launch with `ToolMount.Claude/Codex(endpoint.Url, token, grantedPilotTools)`, or `GrokMcpServers`.
-  3. Run `ToolMount.Check`/`CheckGrok`, and refuse on any code.
+  3. Run `ToolMount.Check(client, NativeInvocation.Arguments(family) [+ model], SeatEnvironment.Build(...), finalArguments, finalEnvironment, endpoint.Url, token, tools)`, or `CheckGrok`, and refuse on any code. Build the final vector with `ToolMount.Compose`.
   4. Spawn.
   5. On every exit path, including failure, timeout and Unknown, call `host.CloseTurn(binding)` before the reply is screened or published.
 - **C17 (provider transcripts):** decision 23 must accept, only while tools are mounted:

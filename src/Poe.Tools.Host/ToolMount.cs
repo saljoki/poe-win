@@ -15,9 +15,11 @@ public sealed record ToolLaunch(ImmutableArray<string> Arguments, ImmutableDicti
 /// <summary>
 /// C16 bypass prevention, launch side. The provider process gets exactly one MCP server, <c>poe</c>, at the broker's
 /// loopback URL, with the turn token only in the environment variable <see cref="TokenVariable"/> (Claude, Codex) or in the
-/// ACP session/new message on the child's stdin (Grok): never on a command line or in a file. Every other MCP source of the
-/// client (user, project, plugin and connector servers) stays off by the client's own flags. <see cref="Check(ToolClient, IReadOnlyList{string}, IReadOnlyDictionary{string, string?}, string, TurnToken, IEnumerable{string})"/>
-/// is the refusal C27 runs on the final launch, after all composition, immediately before it spawns the provider.
+/// ACP session/new message on the child's stdin (Grok): never on a command line, in a file or in a log. Every other MCP
+/// source of the client (user, project, plugin and connector servers) stays off by the client's own flags, which the
+/// pinned seat vector carries. <c>Check</c> is the allowlist C27 runs on the final launch, after all composition,
+/// immediately before it spawns the provider: the final vector must be exactly the seat vector with the fragment at its
+/// fixed position, and the final environment exactly the seat environment plus the launch variables.
 /// </summary>
 public static partial class ToolMount
 {
@@ -87,73 +89,163 @@ public static partial class ToolMount
             ["headers"] = new JsonArray(new JsonObject { ["name"] = "Authorization", ["value"] = "Bearer " + token.Value }) } ];
     }
 
-    // Flags that would widen what the provider can reach or approve. Refused in any launch that mounts the broker.
-    static readonly string[] ClaudeRefused = ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode",
-        "--plugin-dir", "--channels", "--dangerously-load-development-channels", "--add-dir", "--disallowedTools", "--disallowed-tools",
-        // Inline subagent definitions can declare their own MCP servers.
-        "--agents"];
-    static readonly string[] CodexRefused = ["--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto", "--add-dir", "--enable"];
+    // ---- The launch check: an allowlist, not a deny-list ----
+    // The seat vector C27 composes without tools (Poe.Providers.NativeInvocation.Arguments, plus an optional model) must
+    // parse under this grammar: every flag known, with its arity and value, single-valued flags once, every pinned flag
+    // present. The final vector must then equal exactly that seat vector with the broker fragment substituted at the fixed
+    // position: nothing extra, missing, reordered, joined (--flag=value), repeated or appended to a variadic flag.
+    sealed record Flag(int Arity, Func<string, bool> Value, bool Required = true, bool Repeatable = false);
 
-    static int Count(IReadOnlyList<string> args, string flag) => args.Count(a => a == flag);
+    [GeneratedRegex(@"\A[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,63}\z", RegexOptions.CultureInvariant)]
+    private static partial Regex ModelId();
+    [GeneratedRegex(@"\A[a-z0-9_]{1,64}\z", RegexOptions.CultureInvariant)]
+    private static partial Regex FeatureName();
+
+    const string EmptyServers = "{\"mcpServers\":{}}";
+    static readonly JsonNode SeatSettings = JsonNode.Parse(
+        "{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}")!;
+
+    static bool Settings(string value)
+    {
+        try { return JsonNode.DeepEquals(JsonNode.Parse(value), SeatSettings); }
+        catch (JsonException) { return false; }
+    }
+
+    static readonly Dictionary<string, Flag> ClaudeGrammar = new(StringComparer.Ordinal) {
+        ["-p"] = new(0, _ => true), ["--restricted"] = new(0, _ => true),
+        ["--tools"] = new(1, v => v == ""), ["--setting-sources"] = new(1, v => v == ""), ["--settings"] = new(1, Settings),
+        ["--strict-mcp-config"] = new(0, _ => true), ["--mcp-config"] = new(1, v => v == EmptyServers),
+        ["--disable-slash-commands"] = new(0, _ => true), ["--no-session-persistence"] = new(0, _ => true),
+        ["--output-format"] = new(1, v => v == "stream-json"), ["--verbose"] = new(0, _ => true),
+        ["--model"] = new(1, v => ModelId().IsMatch(v), Required: false) };
+
+    // The seat's -c overrides, exactly as pinned; any other key or value (sandbox, MCP, model provider, profile) is refused.
+    static readonly HashSet<string> CodexOverrides = new(StringComparer.Ordinal) {
+        "web_search=\"disabled\"", "tools.experimental_request_user_input.enabled=false", "cloud.skills.enabled=false", "agents.enabled=false" };
+
+    static readonly Dictionary<string, Flag> CodexGrammar = new(StringComparer.Ordinal) {
+        ["--strict-config"] = new(0, _ => true), ["--json"] = new(0, _ => true), ["--ephemeral"] = new(0, _ => true),
+        ["--skip-git-repo-check"] = new(0, _ => true), ["--sandbox"] = new(1, v => v == "read-only"),
+        ["--ignore-user-config"] = new(0, _ => true), ["--ignore-rules"] = new(0, _ => true),
+        ["--disable"] = new(1, v => FeatureName().IsMatch(v), Repeatable: true),
+        ["-c"] = new(1, CodexOverrides.Contains, Repeatable: true),
+        ["-m"] = new(1, v => ModelId().IsMatch(v), Required: false), ["--model"] = new(1, v => ModelId().IsMatch(v), Required: false) };
+
+    // Parses a seat vector between its fixed ends; null when any token is unknown, malformed, missing or repeated.
+    static List<(string Flag, string? Value)>? Parse(IReadOnlyList<string> args, int from, int to, Dictionary<string, Flag> grammar)
+    {
+        var parsed = new List<(string, string?)>();
+        for (int i = from; i < to; i++)
+        {
+            if (!grammar.TryGetValue(args[i], out var flag)) return null;
+            string? value = null;
+            if (flag.Arity == 1) { if (++i >= to) return null; value = args[i]; if (!flag.Value(value)) return null; }
+            parsed.Add((args[i - flag.Arity], value));
+        }
+        foreach (var (name, flag) in grammar)
+        {
+            int count = parsed.Count(p => p.Item1 == name);
+            if ((flag.Required && count == 0) || (!flag.Repeatable && count > 1)) return null;
+        }
+        return parsed;
+    }
+
+    static bool ClaudeSeat(IReadOnlyList<string> seat)
+    {
+        if (Parse(seat, 0, seat.Count, ClaudeGrammar) is null) return false;
+        int i = IndexOf(seat, "--strict-mcp-config");
+        // The empty strict map is the substitution point. The token after it must be a flag, so the fragment's variadic
+        // --allowedTools list ends exactly where the fragment ends.
+        return i >= 0 && i + 3 < seat.Count && seat[i + 1] == "--mcp-config" && seat[i + 2] == EmptyServers && ClaudeGrammar.ContainsKey(seat[i + 3]);
+    }
+
+    static bool CodexSeat(IReadOnlyList<string> seat)
+    {
+        if (seat.Count < 2 || seat[0] != "exec" || seat[^1] != "-") return false;
+        if (Parse(seat, 1, seat.Count - 1, CodexGrammar) is not { } parsed) return false;
+        if (parsed.Count(p => p.Flag is "-m" or "--model") > 1) return false;
+        var disabled = parsed.Where(p => p.Flag == "--disable").Select(p => p.Value).ToHashSet(StringComparer.Ordinal);
+        return disabled.Contains("plugins") && disabled.Contains("apps") && parsed.Count(p => p.Flag == "-c") == CodexOverrides.Count &&
+            parsed.Where(p => p.Flag == "-c").Select(p => p.Value).Distinct(StringComparer.Ordinal).Count() == CodexOverrides.Count;
+    }
+
+    /// <summary>The final vector: the seat vector with the broker fragment at its fixed position. Throws for a seat vector
+    /// outside the grammar.</summary>
+    public static ImmutableArray<string> Compose(ToolClient client, IReadOnlyList<string> seat, ToolLaunch launch)
+    {
+        ArgumentNullException.ThrowIfNull(seat); ArgumentNullException.ThrowIfNull(launch);
+        if (seat.Any(a => a is null)) throw new ArgumentException("Invalid seat vector.", nameof(seat));
+        switch (client)
+        {
+            case ToolClient.Claude when ClaudeSeat(seat):
+            {
+                int i = IndexOf(seat, "--strict-mcp-config");
+                return [.. seat.Take(i), .. launch.Arguments, .. seat.Skip(i + 3)];
+            }
+            case ToolClient.Codex when CodexSeat(seat):
+                return [.. seat.Take(seat.Count - 1), .. launch.Arguments, "-"];
+            default: throw new ArgumentException("The seat vector is not the pinned seat grammar.", nameof(seat));
+        }
+    }
+
+    // The seat process environment, mirrored from Poe.Runtime.Windows.Collaboration.SeatEnvironment (C27): the base path
+    // variables plus each family's fixed values. Names compare case-insensitively, as Windows does.
+    static readonly string[] SeatPaths = ["SystemRoot", "WINDIR", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"];
+    static IReadOnlyDictionary<string, string> SeatFixed(ToolClient client) => client switch {
+        ToolClient.Claude => new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+            ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1", ["CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL"] = "1" },
+        _ => new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) };
+
+    static bool UniqueNames(IReadOnlyDictionary<string, string?> environment) =>
+        environment.Keys.Distinct(StringComparer.OrdinalIgnoreCase).Count() == environment.Count;
+
+    static bool SeatEnvironment(ToolClient client, IReadOnlyDictionary<string, string?> seat)
+    {
+        if (!UniqueNames(seat)) return false;
+        var fix = SeatFixed(client);
+        if (seat.Count != SeatPaths.Length + fix.Count) return false;
+        foreach (var (key, value) in seat)
+        {
+            if (value is null || value.Length == 0 || value.Contains('\0') || key.Contains('\0') || key.Contains('=')) return false;
+            if (fix.TryGetValue(key, out var pinned)) { if (value != pinned) return false; }
+            else if (!SeatPaths.Contains(key, StringComparer.OrdinalIgnoreCase)) return false;
+        }
+        return true;
+    }
 
     /// <summary>
-    /// Null when the final launch connects the provider to the broker and to no other MCP server, with the token only where
-    /// it belongs; otherwise a fixed refusal code, and C27 must not spawn. Run it on exactly the arguments and environment
-    /// the process will receive.
+    /// Null when the final launch is exactly the seat launch with the broker mounted, and nothing else; otherwise a fixed
+    /// refusal code, and C27 must not spawn. <paramref name="seatArguments"/> and <paramref name="seatEnvironment"/> are the
+    /// vector and environment C27 would use for this seat without tools; <paramref name="finalArguments"/> and
+    /// <paramref name="finalEnvironment"/> are exactly what the process will receive.
     /// </summary>
-    public static string? Check(ToolClient client, IReadOnlyList<string> args, IReadOnlyDictionary<string, string?> environment, string url,
-        TurnToken token, IEnumerable<string> tools)
+    public static string? Check(ToolClient client, IReadOnlyList<string> seatArguments, IReadOnlyDictionary<string, string?> seatEnvironment,
+        IReadOnlyList<string> finalArguments, IReadOnlyDictionary<string, string?> finalEnvironment, string url, TurnToken token, IEnumerable<string> tools)
     {
-        if (args is null || environment is null || token is null || tools is null) return "mount.invalid";
+        if (seatArguments is null || seatEnvironment is null || finalArguments is null || finalEnvironment is null || token is null || tools is null)
+            return "mount.invalid";
+        if (client is not (ToolClient.Claude or ToolClient.Codex)) return "mount.client";
         if (!LoopbackUrl().IsMatch(url ?? "")) return "mount.url";
         ImmutableArray<string> allowed;
         try { allowed = RequireTools(tools); } catch (ArgumentException) { return "mount.tools"; }
-        if (args.Any(a => a is null)) return "mount.invalid";
+        if (seatArguments.Any(a => a is null) || finalArguments.Any(a => a is null)) return "mount.invalid";
+        if (!(client == ToolClient.Claude ? ClaudeSeat(seatArguments) : CodexSeat(seatArguments))) return "mount.seat";
+        if (!SeatEnvironment(client, seatEnvironment) || seatEnvironment.Values.Any(v => v!.Contains(token.Value, StringComparison.Ordinal)))
+            return "mount.seat-environment";
         // The token reaches the process only through its own variable.
-        if (args.Any(a => a.Contains(token.Value, StringComparison.Ordinal))) return "mount.token-in-arguments";
-        if (!environment.TryGetValue(TokenVariable, out var carried) || carried != token.Value) return "mount.token-missing";
-        if (environment.Any(e => e.Key != TokenVariable && (e.Value?.Contains(token.Value, StringComparison.Ordinal) ?? false))) return "mount.token-elsewhere";
-        switch (client)
-        {
-            case ToolClient.Claude:
-            {
-                if (args.Any(a => ClaudeRefused.Contains(a) || ClaudeRefused.Any(f => a.StartsWith(f + "=", StringComparison.Ordinal)))) return "mount.flag";
-                if (args.Any(a => a.StartsWith("--mcp", StringComparison.Ordinal) && a != "--mcp-config") ||
-                    args.Any(a => a.StartsWith("--strict-mcp-config=", StringComparison.Ordinal) || a.StartsWith("--mcp-config=", StringComparison.Ordinal)))
-                    return "mount.mcp-flag";
-                if (Count(args, "--strict-mcp-config") != 1) return "mount.not-strict";
-                int config = IndexOf(args, "--mcp-config");
-                if (Count(args, "--mcp-config") != 1 || config + 1 >= args.Count || args[config + 1] != ClaudeMcpConfig(url!)) return "mount.server";
-                int builtIn = IndexOf(args, "--tools");
-                if (Count(args, "--tools") != 1 || builtIn + 1 >= args.Count || args[builtIn + 1] != "") return "mount.built-in-tools";
-                if (Count(args, "--allowedTools") + Count(args, "--allowed-tools") != 1) return "mount.allowed-tools";
-                int start = Math.Max(IndexOf(args, "--allowedTools"), IndexOf(args, "--allowed-tools")) + 1;
-                var approved = args.Skip(start).TakeWhile(a => !a.StartsWith('-')).ToArray();
-                if (approved.Length == 0 || approved.Any(a => !allowed.Select(t => "mcp__" + ServerName + "__" + t).Contains(a))) return "mount.allowed-tools";
-                if (!environment.TryGetValue("MCP_PROTOCOL_NEGOTIATION", out var negotiation) || negotiation != "legacy") return "mount.negotiation";
-                return null;
-            }
-            case ToolClient.Codex:
-            {
-                if (args.Any(a => CodexRefused.Contains(a))) return "mount.flag";
-                if (Count(args, "--ignore-user-config") != 1) return "mount.user-config";
-                if (!Pair(args, "--disable", "plugins") || !Pair(args, "--disable", "apps")) return "mount.plugins";
-                var overrides = new List<string>();
-                for (int i = 0; i < args.Count; i++)
-                {
-                    if (args[i].StartsWith("--config=", StringComparison.Ordinal) || (args[i].StartsWith("-c", StringComparison.Ordinal) && args[i] != "-c"))
-                        return "mount.config-form";
-                    if (args[i] is "-c" or "--config") { if (i + 1 >= args.Count) return "mount.config-form"; overrides.Add(args[++i]); }
-                }
-                var expected = Codex(url!, token, allowed).Arguments.Where((_, i) => i % 2 == 1).ToHashSet(StringComparer.Ordinal);
-                var servers = overrides.Where(o => o.TrimStart().StartsWith("mcp_servers", StringComparison.Ordinal)).ToList();
-                if (servers.Count != expected.Count || !servers.ToHashSet(StringComparer.Ordinal).SetEquals(expected)) return "mount.server";
-                if (overrides.Any(o => !o.TrimStart().StartsWith("mcp_servers", StringComparison.Ordinal) && o.Contains("mcp", StringComparison.OrdinalIgnoreCase)))
-                    return "mount.mcp-override";
-                return null;
-            }
-            default: return "mount.client";
-        }
+        if (finalArguments.Any(a => a.Contains(token.Value, StringComparison.Ordinal))) return "mount.token-in-arguments";
+        var launch = client == ToolClient.Claude ? Claude(url!, token, allowed) : Codex(url!, token, allowed);
+        if (!finalArguments.SequenceEqual(Compose(client, seatArguments, launch), StringComparer.Ordinal)) return "mount.arguments";
+        if (!UniqueNames(finalEnvironment)) return "mount.environment-duplicate";
+        if (finalEnvironment.Any(e => !string.Equals(e.Key, TokenVariable, StringComparison.OrdinalIgnoreCase) &&
+            (e.Value?.Contains(token.Value, StringComparison.Ordinal) ?? false))) return "mount.token-elsewhere";
+        var expected = new Dictionary<string, string?>(seatEnvironment, StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in launch.Environment) expected[key] = value;
+        var actual = new Dictionary<string, string?>(finalEnvironment, StringComparer.OrdinalIgnoreCase);
+        if (!actual.TryGetValue(TokenVariable, out var carried) || carried != token.Value) return "mount.token-missing";
+        if (actual.Count != expected.Count || expected.Any(e => !actual.TryGetValue(e.Key, out var v) || !string.Equals(v, e.Value, StringComparison.Ordinal)))
+            return "mount.environment";
+        return null;
     }
 
     /// <summary>Null when the ACP session/new <c>mcpServers</c> is exactly the broker's one HTTP server for this token and the
@@ -172,9 +264,4 @@ public static partial class ToolMount
         return -1;
     }
 
-    static bool Pair(IReadOnlyList<string> args, string flag, string value)
-    {
-        for (int i = 0; i + 1 < args.Count; i++) if (args[i] == flag && args[i + 1] == value) return true;
-        return false;
-    }
 }

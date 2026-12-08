@@ -86,6 +86,17 @@ internal static class Negotiation
                 check(f.Calls == calls && Code(await Rpc(f, "tools/call", new { name = "shell", arguments = new { } })) == -32602, label + ": an unknown tool is a protocol error and nothing runs");
             }
 
+        {
+            var f = new Fixture();
+            check(await f.Peer.ExchangeAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""u8.ToArray()) == null &&
+                  Code(await Rpc(f, "tools/list", new { })) == -32002, "notifications/initialized before initialize readies nothing");
+            await Send(f, Initialize("2025-11-25", new JsonObject()));
+            check(Code(await Rpc(f, "tools/list", new { })) == -32002 && Code(await Rpc(f, "tools/call", new { name = "fixture_read", arguments = new { path = "notes/readme.txt" } })) == -32002 &&
+                  f.Calls == 0, "after initialize, an earlier initialized does not count: discovery and calls still wait");
+            await f.Peer.ExchangeAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""u8.ToArray());
+            check((await Rpc(f, "tools/list", new { }))!.Value.TryGetProperty("result", out _), "initialized after initialize readies the session");
+        }
+
         // ---- Version negotiation: supported versions echo, others are answered with the latest supported ----
         foreach (var (requested, answered) in new[] { ("2025-11-25", "2025-11-25"), ("2025-06-18", "2025-06-18"), ("2025-03-26", "2025-11-25"),
             ("2024-11-05", "2025-11-25"), ("2026-07-28", "2025-11-25"), ("2099-01-01", "2025-11-25") })

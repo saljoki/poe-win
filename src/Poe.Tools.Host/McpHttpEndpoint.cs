@@ -18,12 +18,14 @@ public sealed record McpHttpResponse(int Status, string? ContentType, string? Se
 /// each request through unchanged. Every refusal happens before any read:
 /// <list type="bullet">
 /// <item>Host must be exactly <c>127.0.0.1:{port}</c> and any Origin is refused (DNS rebinding; no browser is a client): 403.</item>
-/// <item>Only POST: GET (no server-initiated stream) and DELETE (sessions end with the turn) get 405.</item>
+/// <item>POST, and DELETE to end one of the token's own sessions (204, freeing its slot); GET (no server-initiated stream)
+/// and every other method get 405.</item>
 /// <item><c>Authorization: Bearer {turn token}</c> of a live turn, or 401. The token alone decides the caller.</item>
 /// <item>JSON content type (415), an Accept that takes JSON (406), at most 8 KiB (413).</item>
 /// <item>initialize opens a session (a fresh McpPeer over the turn's gateway) and returns its Mcp-Session-Id. Every other
 /// message needs one of this token's sessions (400 without, 404 for an unknown or foreign one) and an MCP-Protocol-Version
-/// equal to the version that session negotiated (400 otherwise: no header means 2025-03-26, which is not supported).</item>
+/// equal to the version that session negotiated (400 otherwise, including a missing header: stricter than the transport,
+/// which lets a server assume the negotiated version).</item>
 /// </list>
 /// A request without a session, such as the 2026-07-28 server/discover probe, gets 400 with a plain JSON-RPC error, so a
 /// dual-era client falls back to initialize.
@@ -87,9 +89,20 @@ public sealed class McpHttpEndpoint
         ArgumentNullException.ThrowIfNull(request);
         // Transport origin first: nothing about the token is looked at for a request a browser could have sent.
         if (!string.Equals(request.Host, authority, StringComparison.Ordinal) || request.Origin is not null) return Status(403);
-        if (!string.Equals(request.Method, "POST", StringComparison.Ordinal)) return Status(405, "POST");
+        bool delete = string.Equals(request.Method, "DELETE", StringComparison.Ordinal);
+        if (!delete && !string.Equals(request.Method, "POST", StringComparison.Ordinal)) return Status(405, "POST, DELETE");
         string? token = Bearer(request.Authorization);
         if (!host.Authenticated(token)) return Status(401);
+        if (delete)
+        {
+            // The transport's explicit session end: frees the slot. Receipts, budgets and the turn are untouched.
+            if (request.SessionId is null) return Status(400);
+            if (host.HttpSession(token, request.SessionId) is not { } ending) { host.AuditHttp(token, "mcp.unknown-session"); return Status(404); }
+            if (!string.Equals(request.ProtocolVersion, ending.NegotiatedVersion, StringComparison.Ordinal)) { host.AuditHttp(token, "mcp.version-header"); return Status(400); }
+            host.DropHttpSession(token, request.SessionId);
+            host.AuditHttp(token, "mcp.session-closed");
+            return Status(204);
+        }
         if (!Json(request.ContentType)) return Status(415);
         if (!AcceptsJson(request.Accept)) return Status(406);
         if (request.Body.Length > MaxBody) return Status(413);
