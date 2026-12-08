@@ -56,6 +56,16 @@ internal static class EnrolledOllamaGuards
     static async Task Enrollment(AgentRegistration agent, TurnRequest turn, FixtureClock clock, Action<bool,string> check)
     {
         var baseline = new Host(agent, turn).Pin!;
+        const int approval = LocalProvider.MaxOutputTokens;
+        int roomForText = baseline.ContextTokens - baseline.TemplateReserve - approval;
+        string exactText = new string('a', roomForText - 2) + "é";
+        check(baseline.AcceptsPrompt(turn, approval, _ => exactText, _ => false) &&
+            !baseline.AcceptsPrompt(turn, approval, _ => exactText + "a", _ => false),
+            "admission shares the chat UTF-8 byte boundary including template and all approved output");
+        check(baseline.AcceptsPrompt(turn, 1, _ => "public", _ => false) &&
+            !baseline.AcceptsPrompt(turn, 0, _ => "public", _ => false) &&
+            !baseline.AcceptsPrompt(turn, approval + 1, _ => "public", _ => false),
+            "shared admission refuses zero or excessive output independently from prompt size");
         foreach (var (name, pin) in new (string,OllamaInstallation)[] {
             ("empty enrollment id",baseline with{EnrollmentId=Guid.Empty}), ("zero revision",baseline with{Revision=0}),
             ("out-of-range revision",baseline with{Revision=Wire.MaxExactInteger+1}), ("missing peer",baseline with{Peer=null!}),

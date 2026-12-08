@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Poe.Collaboration.Store;
 using Poe.Contracts;
 using Poe.Policy;
+using Poe.Providers;
 using Poe.Providers.Additional;
 using Poe.Usage;
 
@@ -20,6 +21,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
     string recordsDirectory, Caller coordinator, Guid approver, TurnRequest engineTurn,
     RuntimeCapabilityAdvertisement runtime, ImmutableArray<string> configuredCapabilities, bool enableSyntheticExercise, TimeProvider clock)
 {
+    readonly RoomPrompt prompt = new(SecretScan.Matches);
     internal const string Destination = "local.ollama-coordinator-gateway";
     internal static readonly JsonSerializerOptions RecordFormat = new()
     {
@@ -60,7 +62,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
             engineTurn.Validate();
             if (agentId != engineTurn.AgentId || turnId != engineTurn.TurnId || engineTurn.Mode != RoomMode.Roundtable ||
                 !engineTurn.AllowedCapabilities.IsEmpty ||
-                engineTurn.Context.Messages.Any(m => m.Visibility != Visibility.Room || !m.RecipientIds.IsEmpty || SecretScan.Matches(m.Content)) ||
+                engineTurn.Context.Messages.Any(m => m.Visibility != Visibility.Room || !m.RecipientIds.IsEmpty) ||
                 OllamaPermit.Digest(engineTurn) != requestSha256) return null;
             var enrollment = Read<OllamaEnrollmentRecord>(agentId.ToString("N") + ".enrollment.json");
             var pin = enrollment.Installation;
@@ -86,6 +88,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
             var now = clock.GetUtcNow();
             var subject = Subject(enrollment, room, requestSha256, turnId, consent.OutputTokens, egress.GrantRevision);
             if (!PolicyApprovals.Verify(consent.Decision, subject, now, approver, egress.GrantRevision).IsPermitted) return null;
+            if (!pin.AcceptsPrompt(engineTurn, consent.OutputTokens, prompt.Render, prompt.ContainsCredential)) return null;
             var expiry = engineTurn.DeadlineUtc < consent.Decision.ExpiresUtc ? engineTurn.DeadlineUtc : consent.Decision.ExpiresUtc;
             if (expiry <= now) return null;
             var permit = new OllamaPermit(pin.EnrollmentId, pin.Revision, room.RoomId, turnId, agentId, pin.Agent.ProviderId,

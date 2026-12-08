@@ -28,7 +28,7 @@ internal static class OllamaAdmissionChecks
 
     internal static void Run()
     {
-        foreach (var context in new[] { "room", "directed", "credential", "revoke-during-reservation" })
+        foreach (var context in new[] { "room", "directed", "credential", "role", "notice", "revoke-during-reservation" })
         {
             var root = Integration.PrivateDirectory();
             var policies = Integration.PrivateDirectory();
@@ -54,8 +54,10 @@ internal static class OllamaAdmissionChecks
         var project = Guid.NewGuid();
         var fx = new FixturePolicyService(grantAuthority: grants, projectId: project, boundAgentId: agent.AgentId);
         var now = fx.Clock.GetUtcNow();
+        const string screened = "-----BEGIN PRIVATE KEY-----";
+        var role = context == "role" ? screened : "author";
         var input = new CreateRoom(Guid.NewGuid(), project, "offline", RoomMode.Roundtable,
-            [new(agent.AgentId, "author"), new(Guid.NewGuid(), "critic")], RoomLimits.Pilot, Classification.NonSensitive);
+            [new(agent.AgentId, role), new(Guid.NewGuid(), "critic")], RoomLimits.Pilot, Classification.NonSensitive);
         var proposed = new Room(Guid.NewGuid(), project, input.Title, input.Mode, RoomState.Draft, 1, now, input.Participants,
             input.Limits, input.Classification, fx.Engine.ActivePolicyVersion, Visibility.Room, [agent.ProviderId]);
         var room = rooms.CreateAsync(fx.Operator, input, proposed, default).Result;
@@ -70,10 +72,10 @@ internal static class OllamaAdmissionChecks
         Append("start", new StateWrite(RoomState.Running, RoomReasons.OperatorStart));
         var message = new Message(Guid.NewGuid(), room.RoomId, 1, SenderKind.Operator, fx.Operator.ActorId,
             context == "directed" ? [agent.AgentId] : [], MessageKind.Proposal, null, null, now,
-            context == "credential" ? "-----BEGIN PRIVATE KEY-----" : "fixture report", [], "fixture",
+            context == "credential" ? screened : "fixture report", [], "fixture",
             context == "directed" ? Visibility.Recipients : Visibility.Room);
         var turn = new TurnRequest(room.RoomId, Guid.NewGuid(), agent.AgentId, 1, TurnPurpose.InitialAssessment,
-            RoomMode.Roundtable, "author", new([message], false, null), now.AddMinutes(10), []);
+            RoomMode.Roundtable, role, new([message], context == "notice", context == "notice" ? screened : null), now.AddMinutes(10), []);
         string digest = OllamaPermit.Digest(turn);
         var pin = FixturePolicyService.CreateSyntheticPin(agentId: agent.AgentId, providerId: agent.ProviderId, modelId: agent.ModelId,
             executionProfile: agent.ExecutionProfile, advertised: [PolicyCapabilities.NetworkEgress]);
@@ -101,10 +103,20 @@ internal static class OllamaAdmissionChecks
         Write(approvalPath, new { unknown = "unrecognized record" });
         Check(Inspect() == null, "an invalid approval file supplies no grant");
         Write(approvalPath, consent);
-        if (context is "directed" or "credential")
+        if (context is "directed" or "credential" or "role" or "notice")
         {
-            Check(Inspect() == null && usage.Totals(project, BudgetDimension.Room, room.RoomId).OpenReservations == 0,
-                $"even an operator-approved {context} transcript cannot enter the synthetic Ollama lane");
+            usage.SetBudget(project, BudgetDimension.Room, room.RoomId, installation.ContextTokens);
+            usage.SetBudget(project, BudgetDimension.Provider, agent.ProviderId, installation.ContextTokens);
+            var purported = new OllamaAdmission(installation, new(installation.EnrollmentId, installation.Revision, room.RoomId,
+                turn.TurnId, agent.AgentId, agent.ProviderId, digest, room.Classification, consent.OutputTokens, consent.Decision.ExpiresUtc),
+                new(project, room.RoomId, agent.ProviderId), rev, installation.ContextTokens);
+            bool refusedInspection = Inspect() is null;
+            bool refusedReservation = !gate.ReserveFixtureDispatch(purported);
+            var roomUsage = usage.Totals(project, BudgetDimension.Room, room.RoomId);
+            var providerUsage = usage.Totals(project, BudgetDimension.Provider, agent.ProviderId);
+            Check(refusedInspection && refusedReservation && roomUsage.OpenReservations == 0 && roomUsage.BudgetConsumed == 0 &&
+                providerUsage.OpenReservations == 0 && providerUsage.BudgetConsumed == 0,
+                $"an approved but nonexportable {context} refuses inspection and reservation with zero room and provider charge");
             return;
         }
         var admitted = Inspect() ?? throw new InvalidOperationException("FAIL eligible synthetic Ollama admission");
