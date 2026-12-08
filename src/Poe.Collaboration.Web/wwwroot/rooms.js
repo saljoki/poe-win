@@ -141,7 +141,9 @@ async function refresh() {
     agents = registry.items; rooms = list.items; rooms.forEach(forgetOlderAttempts); el('more-rooms').hidden=!list.more; el('more-agents').hidden=!registry.more; renderList();
     if (!view) {
       const fromUrl = location.hash.slice(1);
-      if (validId(fromUrl) || (autoSelect && rooms.length)) { select(validId(fromUrl) ? fromUrl : rooms[0].roomId); }
+      const onOtherSurface = (workspace && workspace.getActiveSurface() !== 'collaborate') || fromUrl.startsWith('surface=');
+      if (validId(fromUrl)) { select(fromUrl); }
+      else if (!onOtherSurface && autoSelect && rooms.length) { select(rooms[0].roomId); }
       else { el('empty').hidden=false; el('room-title').textContent='Your workspace'; }
     } else {
       const path = roomPath(view.id);
@@ -248,4 +250,4 @@ el('create').onsubmit=async event=>{
 };
 window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if (validId(id)) select(id); else if (!id) showList();});
 void refresh();
-setInterval(()=>{if(!document.hidden) void refresh();},3000);
+setInterval(()=>{if(!document.hidden){ void refresh(); void workspace?.refreshOverview(); }},3000);

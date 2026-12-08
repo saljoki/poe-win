@@ -82,64 +82,95 @@ async function launchChrome() {
 }
 
 const xssPayload = '<img src=x onerror="document.body.dataset.xss=1">';
-const fixtureOverview = {
-  schemaVersion: 1,
-  surfaces: [
-    { id: 'collaborate', label: 'Collaborate', enabled: true, reason: 'Local loopback Rooms active.', consoleLink: '/collaboration/' },
-    { id: 'engineering', label: 'Engineering', enabled: true, reason: 'Offline engineering fixture active.', consoleLink: null },
-    { id: 'live', label: 'Live', enabled: false, reason: 'Live sessions disabled until C25 enrollment.', consoleLink: null },
-    { id: 'memory', label: 'Memory', enabled: false, reason: 'C29 Memory UI not mounted.', consoleLink: null },
-    { id: 'connect', label: 'Connect', enabled: false, reason: 'Loopback-only; remote access disabled by default.', consoleLink: null }
-  ],
-  capabilities: ['rooms.strategies'],
-  enabledModes: ['roundtable', 'debate', 'lead-specialists', 'research', 'red-team'],
-  agents: [
-    { agentId: '22000000-0000-4000-8000-000000000001', displayName: 'Atlas fixture', provider: 'synthetic', status: 'ready', capabilities: ['structuredResponse'], enabled: true, policyStatus: 'permitted' }
-  ],
-  rooms: [],
-  usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: 1, maxRooms: 2, note: 'Unknown usage stays labeled Unknown.' },
-  engineering: {
-    enabled: true,
-    disabledReason: '',
-    artifacts: [{ artifactId: 'art-1', title: 'Spec diff ' + xssPayload, scope: 'room', contentDigest: 'a'.repeat(64), exportApproved: false }],
-    decisions: [{ decisionId: '77000000-0000-4000-8000-000000000001', surface: 'engineering', title: 'Approve plan ' + xssPayload, digest: 'b'.repeat(64), status: 'pending', actionAllowed: true }]
+function makeFixtureOverview(overrides = {}) {
+  return {
+    schemaVersion: 1,
+    surfaces: [
+      { id: 'collaborate', label: 'Collaborate', enabled: true, reason: 'Local loopback Rooms active.', consoleLink: '/collaboration/' },
+      { id: 'engineering', label: 'Engineering', enabled: true, reason: 'Offline engineering fixture active.', consoleLink: null },
+      { id: 'live', label: 'Live', enabled: false, reason: 'Live sessions disabled until C25 enrollment.', consoleLink: null },
+      { id: 'memory', label: 'Memory', enabled: false, reason: 'C29 Memory UI not mounted.', consoleLink: null },
+      { id: 'connect', label: 'Connect', enabled: false, reason: 'Loopback-only; remote access disabled by default.', consoleLink: null }
+    ],
+    capabilities: ['rooms.strategies'],
+    enabledModes: ['roundtable', 'debate', 'lead-specialists', 'research', 'red-team'],
+    agents: [
+      { agentId: '22000000-0000-4000-8000-000000000001', displayName: 'Atlas fixture', provider: 'synthetic', status: 'ready', capabilities: ['structuredResponse'], enabled: true, policyStatus: 'permitted' }
+    ],
+    rooms: [],
+    usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: 1, maxRooms: 2, note: 'Unknown usage stays labeled Unknown.' },
+    engineering: {
+      enabled: true,
+      disabledReason: '',
+      artifacts: [{ artifactId: 'art-1', title: 'Spec diff ' + xssPayload, scope: 'room', contentDigest: 'a'.repeat(64), exportApproved: false }],
+      decisions: [{ decisionId: '77000000-0000-4000-8000-000000000001', surface: 'engineering', title: 'Approve plan ' + xssPayload, digest: 'b'.repeat(64), status: 'pending', actionAllowed: true }]
+    },
+    live: { enabled: false, disabledReason: 'Live sessions disabled until C25 enrollment.', activeSessions: 0, usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: 0, maxRooms: 0, note: 'Disabled.' } },
+    memory: { enabled: false, disabledReason: 'C29 Memory UI not mounted.', mountId: 'surface-memory-mount', componentMounted: false, ownerTrack: 'C29' },
+    connect: {
+      enabled: false,
+      disabledReason: 'Loopback-only; remote access disabled by default.',
+      loopbackOnly: true,
+      publicListenerAllowed: false,
+      remoteAccessEnabled: false,
+      boundOrigin: 'local loopback',
+      requiredGates: ['Windows authorization design', 'Explicit operator opt-in'],
+      configuredConnectors: []
+    },
+    ...overrides
+  };
+}
+
+const c29FixtureModule = `
+import { registerMemoryFeature } from './workspace.mjs';
+const stats = (window.__c29Stats = { mountCount: 0, updateCount: 0, unmountCount: 0, slotId: null });
+registerMemoryFeature({
+  mount(slot) {
+    stats.mountCount++;
+    stats.slotId = slot.id;
+    const input = document.createElement('input');
+    input.id = 'c29-draft';
+    input.type = 'text';
+    input.value = 'initial-memory-note';
+    slot.replaceChildren(input);
   },
-  live: { enabled: false, disabledReason: 'Live sessions disabled until C25 enrollment.', activeSessions: 0, usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: 0, maxRooms: 0, note: 'Disabled.' } },
-  memory: { enabled: false, disabledReason: 'C29 Memory UI not mounted.', mountId: 'surface-memory-mount', componentMounted: false, ownerTrack: 'C29' },
-  connect: {
-    enabled: false,
-    disabledReason: 'Loopback-only; remote access disabled by default.',
-    loopbackOnly: true,
-    publicListenerAllowed: false,
-    remoteAccessEnabled: false,
-    boundOrigin: 'local loopback',
-    requiredGates: ['Windows authorization design', 'Explicit operator opt-in'],
-    configuredConnectors: []
+  update() {
+    stats.updateCount++;
+  },
+  unmount() {
+    stats.unmountCount++;
   }
-};
+});
+`;
+
+async function waitFor(browser, expr, message, timeoutMs = 8000) {
+  await browser.evalJs(`new Promise((resolve, reject) => {
+    const deadline = Date.now() + ${timeoutMs};
+    const poll = () => {
+      try {
+        if (${expr}) return resolve(true);
+      } catch {}
+      if (Date.now() > deadline) return reject(new Error(${JSON.stringify(message)}));
+      setTimeout(poll, 40);
+    };
+    poll();
+  })`);
+}
 
 const browser = await launchChrome();
 try {
+  // 1. Five-surface acceptance, XSS safety, disabled states, unknown usage, Roundtable-only create, and zero overflow at 390px and 1280px.
   for (const width of [390, 1280]) {
-    const instance = await demo({ workspaceOverview: fixtureOverview });
+    const instance = await demo({ workspaceOverview: makeFixtureOverview() });
     try {
       await browser.send('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: width < 500 });
       await browser.send('Page.navigate', { url: instance.url });
+      await waitFor(
+        browser,
+        `document.querySelectorAll('#workspace-tabs [role=tab]').length === 5 && document.getElementById('room-title')?.textContent === 'A durable handoff'`,
+        `timeout waiting for workspace render at ${width}px`
+      );
 
-      // Wait for room heading and workspace tabs to render
-      await browser.evalJs(`new Promise((resolve, reject) => {
-        const deadline = Date.now() + 8000;
-        const poll = () => {
-          const tabs = document.querySelectorAll('#workspace-tabs [role=tab]');
-          const title = document.getElementById('room-title')?.textContent;
-          if (tabs.length === 5 && title === 'A durable handoff') return resolve(true);
-          if (Date.now() > deadline) return reject(new Error('timeout waiting for workspace render: tabs=' + tabs.length + ' title=' + title));
-          setTimeout(poll, 50);
-        };
-        poll();
-      })`);
-
-      // Verify Collaborate surface default, unknown usage label, and capability-gated modes
       const collab = await browser.evalJs(`({
         tabs: [...document.querySelectorAll('#workspace-tabs [role=tab]')].map(b => ({ id: b.dataset.surface, selected: b.getAttribute('aria-selected'), text: b.textContent })),
         modes: [...document.querySelectorAll('#mode option')].map(o => o.value),
@@ -149,11 +180,11 @@ try {
       assert.equal(collab.tabs.length, 5);
       assert.equal(collab.tabs[0].id, 'collaborate');
       assert.equal(collab.tabs[0].selected, 'true');
-      assert.deepEqual(collab.modes, ['roundtable', 'debate', 'lead-specialists', 'research', 'red-team']);
+      assert.deepEqual(collab.modes, ['roundtable'], 'v1 create dialog must stay strictly Roundtable-only');
+      assert.match(collab.summaryText, /Roundtable \(v1\)/);
       assert.match(collab.summaryText, /Unknown/);
       assert.equal(collab.overflow, false, `horizontal overflow on Collaborate at ${width}px`);
 
-      // Navigate across all 4 remaining surfaces and verify a11y, XSS safety, disabled states, no fake actions, and zero overflow
       for (const surface of ['engineering', 'live', 'memory', 'connect']) {
         const state = await browser.evalJs(`(() => {
           document.getElementById('tab-${surface}').click();
@@ -204,11 +235,231 @@ try {
       assert.equal(back.collabHidden, false);
       assert.equal(back.hash, '');
 
+      // Real room creation using the advertised #mode option succeeds end-to-end.
+      if (width === 1280) {
+        await browser.evalJs(`(() => {
+          document.getElementById('new-room').click();
+          document.getElementById('title').value = 'Created from browser fixture';
+          const rows = [...document.querySelectorAll('#agent-options > div')];
+          const roles = ['Planner', 'Reviewer'];
+          rows.slice(0, 2).forEach((row, i) => {
+            const cb = row.querySelector('input[type=checkbox]');
+            cb.checked = true;
+            cb.dispatchEvent(new Event('change'));
+            row.querySelector('.participant-role').value = roles[i];
+          });
+          document.getElementById('create').requestSubmit();
+        })()`);
+        await waitFor(
+          browser,
+          `document.getElementById('room-title')?.textContent === 'Created from browser fixture'`,
+          'timeout waiting for newly created room to open'
+        );
+      }
+
       assert.deepEqual(browser.exceptions, [], `uncaught page exceptions at ${width}px`);
       console.log(`PASS C24 five-surface workspace browser fixture (a11y, XSS, disabled states, unknown usage, zero overflow) at ${width}px`);
     } finally {
       await instance.close();
     }
+  }
+
+  // 2. Direct surface deep-link (#surface=engineering) + reload persistence + v1 room deep-link + C29 independent module lifecycle + idempotent decision retries & external reconciliation.
+  let currentOverview = makeFixtureOverview({
+    memory: { enabled: true, disabledReason: '', mountId: 'surface-memory-mount', componentMounted: true, ownerTrack: 'C29' }
+  });
+  const decisionLog = { keys: [], applied: 0, receipts: new Map(), dropNext: true, delayMs: 0 };
+  const instance = await demo({
+    workspaceOverview: () => currentOverview,
+    extraAssets: new Map([['/collaboration/test-c29-memory.mjs', [c29FixtureModule, 'text/javascript']]]),
+    onDecision: async ({ decisionId, body, res }) => {
+      const key = body?.data?.idempotencyKey;
+      decisionLog.keys.push(key);
+      if (decisionLog.delayMs > 0) await new Promise(r => setTimeout(r, decisionLog.delayMs));
+      if (!decisionLog.receipts.has(key)) {
+        decisionLog.applied++;
+        decisionLog.receipts.set(key, { decisionId, status: 'approved', reason: 'operatorDecision' });
+      }
+      if (decisionLog.dropNext) {
+        decisionLog.dropNext = false;
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end('{"schemaVersion":1,"data":');
+        return null;
+      }
+      // Mark settled on overview after successful response.
+      currentOverview = {
+        ...currentOverview,
+        engineering: {
+          ...currentOverview.engineering,
+          decisions: currentOverview.engineering.decisions.map(d =>
+            d.decisionId === decisionId ? { ...d, status: 'approved', actionAllowed: false } : d)
+        }
+      };
+      return { status: 200, payload: { schemaVersion: 1, data: decisionLog.receipts.get(key) } };
+    }
+  });
+  try {
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 850, deviceScaleFactor: 1, mobile: false });
+    // Establish authenticated session cookie first.
+    await browser.send('Page.navigate', { url: instance.url });
+    await waitFor(browser, `document.querySelectorAll('#workspace-tabs [role=tab]').length === 5`, 'timeout establishing session');
+
+    // 2a. Fresh navigation directly to /collaboration/?review=1#surface=engineering with preexisting rooms must NOT be clobbered by autoSelect.
+    await browser.evalJs(`window.__beforeNav = 1`);
+    await browser.send('Page.navigate', { url: instance.origin + '/collaboration/?review=1#surface=engineering' });
+    await waitFor(
+      browser,
+      `!window.__beforeNav && document.querySelectorAll('#room-list button').length >= 2 && document.getElementById('tab-engineering')?.getAttribute('aria-selected') === 'true'`,
+      'timeout waiting for direct #surface=engineering load with preexisting rooms'
+    );
+    // Wait briefly beyond initial refresh to ensure inventory completion did not clobber #surface=engineering.
+    await new Promise(r => setTimeout(r, 250));
+    const directState = await browser.evalJs(`({
+      hash: location.hash,
+      search: location.search,
+      engSelected: document.getElementById('tab-engineering').getAttribute('aria-selected'),
+      engHidden: document.getElementById('panel-engineering').hidden,
+      collabHidden: document.getElementById('panel-collaborate').hidden
+    })`);
+    assert.equal(directState.hash, '#surface=engineering');
+    assert.equal(directState.search, '?review=1');
+    assert.equal(directState.engSelected, 'true');
+    assert.equal(directState.engHidden, false);
+    assert.equal(directState.collabHidden, true);
+
+    // 2b. Page reload keeps Engineering active and #surface=engineering intact.
+    await browser.evalJs(`window.__beforeReload = 1`);
+    await browser.send('Page.reload');
+    await waitFor(
+      browser,
+      `!window.__beforeReload && document.querySelectorAll('#room-list button').length >= 2 && document.getElementById('panel-engineering')?.querySelectorAll('button').length === 2`,
+      'timeout waiting for #surface=engineering after reload'
+    );
+    const afterReload = await browser.evalJs(`({
+      hash: location.hash,
+      engSelected: document.getElementById('tab-engineering').getAttribute('aria-selected'),
+      engHidden: document.getElementById('panel-engineering').hidden
+    })`);
+    assert.equal(afterReload.hash, '#surface=engineering');
+    assert.equal(afterReload.engSelected, 'true');
+    assert.equal(afterReload.engHidden, false);
+
+    // 2c. Decision dropped-response retry sends the EXACT same idempotencyKey and applies once!
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-action="approve"]').click()`);
+    await waitFor(browser, `document.getElementById('notice')?.hidden === false`, 'timeout waiting for dropped-response notice');
+    assert.equal(decisionLog.applied, 1);
+    assert.equal(decisionLog.keys.length, 1);
+
+    // Operator retries Approve after dropped response -> same idempotencyKey, server applies once, overview reconciles & removes buttons.
+    await browser.evalJs(`document.querySelector('#panel-engineering button[data-action="approve"]').click()`);
+    await waitFor(
+      browser,
+      `document.querySelectorAll('#panel-engineering button').length === 0`,
+      'timeout waiting for approved decision buttons to clear'
+    );
+    assert.equal(decisionLog.keys.length, 2);
+    assert.equal(decisionLog.keys[0], decisionLog.keys[1], 'browser retry after dropped response must reuse exact idempotencyKey');
+    assert.equal(decisionLog.applied, 1, 'server must apply decision only once across dropped-response retry');
+
+    // 2d. Double-click prevention in live DOM + external overview refresh settlement.
+    const doubleClickDecisionId = '77000000-0000-4000-8000-000000000003';
+    currentOverview = {
+      ...currentOverview,
+      engineering: {
+        ...currentOverview.engineering,
+        decisions: [{ decisionId: doubleClickDecisionId, surface: 'engineering', title: 'Double click guard', digest: 'd'.repeat(64), status: 'pending', actionAllowed: true }]
+      }
+    };
+    const keysBeforeDblClick = decisionLog.keys.length;
+    decisionLog.delayMs = 200;
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 2`, 'timeout waiting for double-click decision');
+    const dblState = await browser.evalJs(`(() => {
+      const btn = document.querySelector('#panel-engineering button[data-action="approve"]');
+      btn.click();
+      const disabledAfterFirst = document.querySelector('#panel-engineering button[data-action="approve"]')?.disabled ?? false;
+      btn.click();
+      return { disabledAfterFirst };
+    })()`);
+    assert.equal(dblState.disabledAfterFirst, true, 'Approve button must disable immediately while request is in flight');
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 0`, 'timeout waiting for double-click decision to settle');
+    decisionLog.delayMs = 0;
+    assert.equal(decisionLog.keys.length - keysBeforeDblClick, 1, 'double-click in browser must submit only one POST');
+
+    const secondDecisionId = '77000000-0000-4000-8000-000000000002';
+    currentOverview = {
+      ...currentOverview,
+      engineering: {
+        ...currentOverview.engineering,
+        decisions: [{ decisionId: secondDecisionId, surface: 'engineering', title: 'Second plan', digest: 'c'.repeat(64), status: 'pending', actionAllowed: true }]
+      }
+    };
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 2`, 'timeout waiting for second pending decision');
+
+    // Simulate external settlement and verify overview refresh removes stale buttons.
+    currentOverview = {
+      ...currentOverview,
+      engineering: {
+        ...currentOverview.engineering,
+        decisions: [{ decisionId: secondDecisionId, surface: 'engineering', title: 'Second plan', digest: 'c'.repeat(64), status: 'rejected', actionAllowed: false }]
+      }
+    };
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === 0`, 'timeout waiting for externally settled decision buttons to disappear');
+
+    // 2e. Independent C29 ES module mounts once, preserves DOM state across tab switches & refreshes, and unmounts when disabled.
+    await browser.evalJs(`(async () => {
+      await import('/collaboration/test-c29-memory.mjs');
+      document.getElementById('tab-memory').click();
+    })()`);
+    await waitFor(browser, `document.getElementById('c29-draft') !== null`, 'timeout waiting for independent C29 module mount');
+    await browser.evalJs(`(() => {
+      const input = document.getElementById('c29-draft');
+      input.value = 'operator-unsaved-edit';
+      document.getElementById('tab-connect').click();
+      document.getElementById('tab-collaborate').click();
+      document.getElementById('tab-memory').click();
+    })()`);
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    const c29Alive = await browser.evalJs(`({
+      stats: window.__c29Stats,
+      draftValue: document.getElementById('c29-draft')?.value ?? null,
+      slotId: document.getElementById('surface-memory-mount')?.id ?? null
+    })`);
+    assert.equal(c29Alive.stats.mountCount, 1, 'C29 must mount exactly once across tab switches and refreshes');
+    assert.ok(c29Alive.stats.updateCount >= 1, 'C29 update() must be called on refresh');
+    assert.equal(c29Alive.stats.unmountCount, 0);
+    assert.equal(c29Alive.draftValue, 'operator-unsaved-edit', 'C29 DOM input state must survive tab switches and refreshes');
+    assert.equal(c29Alive.slotId, 'surface-memory-mount');
+
+    // Disable memory in overview -> C29 unmounts cleanly once and disabled banner renders.
+    currentOverview = {
+      ...currentOverview,
+      memory: { enabled: false, disabledReason: 'Memory disabled by operator policy.', mountId: 'surface-memory-mount', componentMounted: false, ownerTrack: 'C29' }
+    };
+    await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+    const c29Unmounted = await browser.evalJs(`({
+      stats: window.__c29Stats,
+      draftPresent: document.getElementById('c29-draft') !== null,
+      panelText: document.getElementById('panel-memory').textContent
+    })`);
+    assert.equal(c29Unmounted.stats.unmountCount, 1, 'disabling Memory must call C29 unmount() once');
+    assert.equal(c29Unmounted.draftPresent, false);
+    assert.match(c29Unmounted.panelText, /Memory disabled by operator policy/);
+
+    // 2f. Direct v1 room deep-link still opens Collaborate on that room.
+    await browser.send('Page.navigate', { url: instance.origin + '/collaboration/#12000000-0000-4000-8000-000000000002' });
+    await waitFor(
+      browser,
+      `document.getElementById('tab-collaborate')?.getAttribute('aria-selected') === 'true' && document.getElementById('room-title')?.textContent === 'Release checklist'`,
+      'timeout waiting for direct v1 room deep-link'
+    );
+
+    assert.deepEqual(browser.exceptions, [], 'uncaught page exceptions during deep-link/C29/decision browser tests');
+    console.log('PASS C24 browser deep-link, reload, C29 independent module lifecycle, and idempotent decision retry tests');
+  } finally {
+    await instance.close();
   }
 } finally {
   await browser.close();

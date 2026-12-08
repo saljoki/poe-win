@@ -166,7 +166,8 @@ export function renderCollaborateSummary(container, overview) {
 
   const dl = makeNode('dl', '', 'compact-dl');
   const rows = [
-    ['Enabled modes', modes.join(', ')],
+    ['Room creation', 'Roundtable (v1)'],
+    ['Host strategies', modes.join(', ')],
     ['Registered agents', String(agents.length)],
     ['Usage state', usage.stateLabel],
     ['Input tokens', usage.inputLabel],
@@ -179,7 +180,7 @@ export function renderCollaborateSummary(container, overview) {
   container.replaceChildren(card);
 }
 
-export function renderEngineeringPanel(container, overview, onDecision) {
+export function renderEngineeringPanel(container, overview, onDecision, decisionPending = false) {
   const eng = overview?.engineering;
   if (!eng?.enabled) {
     container.replaceChildren(renderDisabledBanner(
@@ -219,13 +220,19 @@ export function renderEngineeringPanel(container, overview, onDecision) {
       const info = makeNode('div', '');
       info.append(makeNode('strong', d.title), makeNode('small', `Digest ${d.digest} · ${d.status}`));
       li.append(info);
-      if (d.actionAllowed && typeof onDecision === 'function') {
+      if (d.actionAllowed && d.status === 'pending' && typeof onDecision === 'function') {
         const actions = makeNode('div', '', 'actions');
         const approve = makeNode('button', 'Approve', 'primary');
         approve.type = 'button';
+        approve.disabled = Boolean(decisionPending);
+        approve.dataset.decisionId = d.decisionId;
+        approve.dataset.action = 'approve';
         approve.addEventListener('click', () => onDecision(d.decisionId, 'approve'));
         const reject = makeNode('button', 'Reject');
         reject.type = 'button';
+        reject.disabled = Boolean(decisionPending);
+        reject.dataset.decisionId = d.decisionId;
+        reject.dataset.action = 'reject';
         reject.addEventListener('click', () => onDecision(d.decisionId, 'reject'));
         actions.append(approve, reject);
         li.append(actions);
@@ -269,24 +276,72 @@ export function renderLivePanel(container, overview) {
   container.replaceChildren(card);
 }
 
-export function renderMemoryPanel(container, overview, mountHandler) {
+/**
+ * Maintains a persistent single-instance mount container for C29 (Features/Memory/**) inside #panel-memory.
+ * Never replaces the mount element on unrelated tab switches or refreshes; mounts once on enable,
+ * calls update() while enabled, and calls unmount() when disabled or unregistered.
+ */
+export function syncMemoryPanel(container, overview, lifecycle) {
   const mem = overview?.memory;
-  const slot = makeNode('div', '', 'memory-mount-slot');
-  slot.id = mem?.mountId || 'surface-memory-mount';
-  slot.dataset.ownerTrack = mem?.ownerTrack || 'C29';
+  const mountId = mem?.mountId || 'surface-memory-mount';
+  const ownerTrack = mem?.ownerTrack || 'C29';
 
-  if (mem?.enabled && typeof mountHandler === 'function') {
-    container.replaceChildren(slot);
-    mountHandler(slot, mem);
+  let bannerHost = container.querySelector('[data-memory-banner-host]');
+  let slot = container.querySelector('[data-memory-mount-slot]');
+  if (!bannerHost || !slot) {
+    bannerHost = makeNode('div', '');
+    bannerHost.dataset.memoryBannerHost = '1';
+    slot = makeNode('div', '', 'memory-mount-slot');
+    slot.dataset.memoryMountSlot = '1';
+    container.replaceChildren(bannerHost, slot);
+  }
+  if (slot.id !== mountId) slot.id = mountId;
+  slot.dataset.ownerTrack = ownerTrack;
+
+  const component = lifecycle.component;
+  const shouldBeMounted = Boolean(mem?.enabled && component);
+
+  if (shouldBeMounted) {
+    bannerHost.hidden = true;
+    slot.hidden = false;
+    if (!lifecycle.mounted || lifecycle.mountedComponent !== component) {
+      unmountMemoryLifecycle(slot, lifecycle);
+      lifecycle.mounted = true;
+      lifecycle.mountedComponent = component;
+      const cleanup = typeof component === 'function'
+        ? component(slot, mem)
+        : component.mount?.(slot, mem);
+      lifecycle.cleanup = typeof cleanup === 'function' ? cleanup : null;
+    } else if (typeof component === 'object' && typeof component.update === 'function') {
+      component.update(slot, mem);
+    }
     return;
   }
 
-  const banner = renderDisabledBanner(
+  unmountMemoryLifecycle(slot, lifecycle);
+  slot.hidden = true;
+  bannerHost.hidden = false;
+  bannerHost.replaceChildren(renderDisabledBanner(
     'Personal & project memory',
     mem?.disabledReason || SURFACES[3].defaultReason,
     ['Reserved independent mount slot for C29 (Features/Memory/**). No memory writes are available while unmounted.']
-  );
-  container.replaceChildren(banner, slot);
+  ));
+}
+
+export function unmountMemoryLifecycle(slot, lifecycle) {
+  if (!lifecycle.mounted) return;
+  try {
+    if (typeof lifecycle.cleanup === 'function') {
+      lifecycle.cleanup();
+    } else if (lifecycle.mountedComponent && typeof lifecycle.mountedComponent === 'object' && typeof lifecycle.mountedComponent.unmount === 'function') {
+      lifecycle.mountedComponent.unmount(slot);
+    }
+  } finally {
+    lifecycle.mounted = false;
+    lifecycle.mountedComponent = null;
+    lifecycle.cleanup = null;
+    if (slot) slot.replaceChildren();
+  }
 }
 
 export function renderConnectPanel(container, overview) {

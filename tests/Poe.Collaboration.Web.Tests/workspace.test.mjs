@@ -4,14 +4,19 @@ import { readFile } from 'node:fs/promises';
 import {
   SURFACES,
   defaultOverview,
-  formatUsageSummary
+  formatUsageSummary,
+  syncMemoryPanel
 } from '../../src/Poe.Collaboration.Web/wwwroot/surfaces.mjs';
 import {
+  DecisionAttemptTracker,
   fetchWorkspaceOverview,
+  hasExplicitSurfaceHash,
   parseSurfaceFromHash,
+  registerMemoryFeature,
   submitWorkspaceDecision,
   syncModeOptions
 } from '../../src/Poe.Collaboration.Web/wwwroot/workspace.mjs';
+import { fakeRoomService } from './fake.mjs';
 
 test('all C24 web assets have no external URLs, HTML interpreters, eval, or inline handlers', async () => {
   for (const file of ['rooms.js', 'api.mjs', 'index.html', 'rooms.css', 'workspace.mjs', 'surfaces.mjs']) {
@@ -51,16 +56,20 @@ test('usage formatter keeps unknown, partial, and measured usage strictly distin
   assert.equal(measured.outputLabel, '45');
 });
 
-test('hash routing is stable for all five surfaces and falls back safely to Collaborate for room UUIDs or bogus hashes', () => {
+test('hash routing is stable for all five surfaces and distinguishes explicit surface hashes from room UUIDs', () => {
   for (const id of ['collaborate', 'engineering', 'live', 'memory', 'connect']) {
     assert.equal(parseSurfaceFromHash(`#surface=${id}`), id);
+    assert.equal(hasExplicitSurfaceHash(`#surface=${id}`), true);
   }
   assert.equal(parseSurfaceFromHash('#12000000-0000-4000-8000-000000000001'), 'collaborate');
+  assert.equal(hasExplicitSurfaceHash('#12000000-0000-4000-8000-000000000001'), false);
   assert.equal(parseSurfaceFromHash('#surface=../../admin'), 'collaborate');
+  assert.equal(hasExplicitSurfaceHash('#surface=../../admin'), false);
   assert.equal(parseSurfaceFromHash(''), 'collaborate');
+  assert.equal(hasExplicitSurfaceHash(''), false);
 });
 
-test('mode dropdown stays Roundtable-only without rooms.strategies and exposes verified v2 modes only when authorized', () => {
+test('mode dropdown stays Roundtable-only for v1 POST /rooms even when rooms.strategies is advertised, and every option creates a room', async () => {
   const options = [];
   const fakeSelect = {
     options,
@@ -72,8 +81,34 @@ test('mode dropdown stays Roundtable-only without rooms.strategies and exposes v
     syncModeOptions(fakeSelect, { capabilities: [], enabledModes: ['roundtable', 'debate', 'red-team'] });
     assert.deepEqual(options.map(o => o.value), ['roundtable']);
 
-    syncModeOptions(fakeSelect, { capabilities: ['rooms.strategies'], enabledModes: ['roundtable', 'debate', 'lead-specialists', 'research', 'red-team', 'injected-unknown'] });
-    assert.deepEqual(options.map(o => o.value), ['roundtable', 'debate', 'lead-specialists', 'research', 'red-team']);
+    // Even when host advertises rooms.strategies, v1 POST /rooms only accepts roundtable.
+    syncModeOptions(fakeSelect, { capabilities: ['rooms.strategies'], enabledModes: ['roundtable', 'debate', 'lead-specialists', 'research', 'red-team'] });
+    assert.deepEqual(options.map(o => o.value), ['roundtable']);
+
+    const origin = 'http://127.0.0.1:4321';
+    const service = fakeRoomService(origin);
+    for (const opt of options) {
+      const res = await service(new Request(origin + '/api/v1/collaboration/rooms', {
+        method: 'POST',
+        headers: { Origin: origin, 'X-Poe-Operator': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          schemaVersion: 1,
+          data: {
+            idempotencyKey: crypto.randomUUID(),
+            projectId: null,
+            title: 'Create check ' + opt.value,
+            mode: opt.value,
+            participants: [
+              { agentId: '22000000-0000-4000-8000-000000000001', role: 'Lead' },
+              { agentId: '22000000-0000-4000-8000-000000000002', role: 'Reviewer' }
+            ],
+            limits: { maxRounds: 3, maxTurns: 7, turnTimeoutSeconds: 720, roomTimeoutSeconds: 3600, contextBytes: 65536 },
+            classification: 'nonSensitive'
+          }
+        })
+      }), true);
+      assert.equal(res.status, 201, `advertised mode ${opt.value} must succeed on POST /rooms`);
+    }
   } finally {
     delete globalThis.Option;
   }
@@ -100,3 +135,146 @@ test('workspace overview degrades cleanly on v1-only 404 and decisions enforce C
   assert.equal(sent.schemaVersion, 1);
   assert.equal(sent.data.action, 'approve');
 });
+
+test('DecisionAttemptTracker reuses exact idempotencyKey after dropped response, blocks double-clicks, and reconciles settled decisions', async () => {
+  const decisionId = '77000000-0000-4000-8000-000000000001';
+  const seenKeys = [];
+  const receipts = new Map();
+  let appliedCount = 0;
+  let dropNext = true;
+
+  const countingFetcher = async (_url, init) => {
+    const body = JSON.parse(init.body).data;
+    seenKeys.push(body.idempotencyKey);
+    if (!receipts.has(body.idempotencyKey)) {
+      appliedCount++;
+      receipts.set(body.idempotencyKey, { decisionId, status: 'approved', reason: 'operatorDecision' });
+    }
+    if (dropNext) {
+      dropNext = false;
+      throw new TypeError('network drop after server applied decision');
+    }
+    return Response.json({ schemaVersion: 1, data: receipts.get(body.idempotencyKey) });
+  };
+
+  const tracker = new DecisionAttemptTracker(countingFetcher);
+
+  // First click applies on server then drops reply.
+  await assert.rejects(tracker.submit(decisionId, 'approve'), TypeError);
+  assert.equal(appliedCount, 1);
+  assert.equal(seenKeys.length, 1);
+
+  // Retry sends the EXACT same idempotency key so server does not apply a second time.
+  const retry = await tracker.submit(decisionId, 'approve');
+  assert.equal(retry.skipped, false);
+  assert.equal(retry.result.status, 'approved');
+  assert.equal(seenKeys.length, 2);
+  assert.equal(seenKeys[0], seenKeys[1], 'retry after dropped response must reuse the exact idempotencyKey');
+  assert.equal(appliedCount, 1, 'idempotent retry must apply decision once');
+
+  // Double-click while in flight is skipped and issues only one POST.
+  let releaseInflight;
+  let inflightCalls = 0;
+  const slowTracker = new DecisionAttemptTracker(async () => {
+    inflightCalls++;
+    await new Promise(resolve => { releaseInflight = resolve; });
+    return Response.json({ schemaVersion: 1, data: { decisionId, status: 'approved', reason: 'operatorDecision' } });
+  });
+  const first = slowTracker.submit(decisionId, 'approve');
+  const second = await slowTracker.submit(decisionId, 'approve');
+  assert.equal(second.skipped, true, 'concurrent duplicate click must be skipped');
+  releaseInflight();
+  const firstResult = await first;
+  assert.equal(firstResult.skipped, false);
+  assert.equal(inflightCalls, 1);
+
+  // Reconciliation removes stale keys when overview marks decision settled.
+  const dropTracker = new DecisionAttemptTracker(async () => { throw new TypeError('offline'); });
+  await assert.rejects(dropTracker.submit(decisionId, 'reject'), TypeError);
+  assert.equal(dropTracker.attempts.size, 1);
+  dropTracker.reconcile({ engineering: { decisions: [{ decisionId, status: 'approved', actionAllowed: false }] } });
+  assert.equal(dropTracker.attempts.size, 0, 'reconcile must drop attempts for externally settled decisions');
+});
+
+test('syncMemoryPanel mounts C29 once, preserves persistent slot across refreshes, updates in place, and unmounts cleanly when disabled', () => {
+  function fakeNode(tag) {
+    return {
+      tagName: tag.toUpperCase(),
+      id: '',
+      className: '',
+      textContent: '',
+      hidden: false,
+      dataset: {},
+      children: [],
+      attributes: new Map(),
+      setAttribute(k, v) { this.attributes.set(k, v); },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = [...nodes]; },
+      querySelector(sel) {
+        if (sel === '[data-memory-banner-host]') return this.children.find(c => c.dataset?.memoryBannerHost === '1') ?? null;
+        if (sel === '[data-memory-mount-slot]') return this.children.find(c => c.dataset?.memoryMountSlot === '1') ?? null;
+        return null;
+      }
+    };
+  }
+  const origDocument = globalThis.document;
+  globalThis.document = { createElement: fakeNode };
+  try {
+    const container = fakeNode('section');
+    let mountCount = 0;
+    let updateCount = 0;
+    let unmountCount = 0;
+    let mountedSlotRef = null;
+    const c29Component = {
+      mount(slot) {
+        mountCount++;
+        mountedSlotRef = slot;
+        const input = fakeNode('input');
+        input.value = 'unsaved-note';
+        slot.replaceChildren(input);
+      },
+      update() { updateCount++; },
+      unmount() { unmountCount++; }
+    };
+    const lifecycle = { component: c29Component, mounted: false, mountedComponent: null, cleanup: null };
+
+    const enabledOverview = {
+      memory: { enabled: true, disabledReason: '', mountId: 'surface-memory-mount', componentMounted: true, ownerTrack: 'C29' }
+    };
+
+    // First sync mounts once.
+    syncMemoryPanel(container, enabledOverview, lifecycle);
+    assert.equal(mountCount, 1);
+    assert.equal(updateCount, 0);
+    assert.equal(unmountCount, 0);
+    const slotAfterFirst = container.querySelector('[data-memory-mount-slot]');
+    assert.equal(slotAfterFirst, mountedSlotRef);
+    assert.equal(slotAfterFirst.children[0].value, 'unsaved-note');
+
+    // Second sync (simulating tab switch or periodic overview refresh) preserves exact slot & state and calls update().
+    syncMemoryPanel(container, enabledOverview, lifecycle);
+    assert.equal(mountCount, 1, 'refresh must not re-mount C29');
+    assert.equal(updateCount, 1);
+    assert.equal(container.querySelector('[data-memory-mount-slot]'), mountedSlotRef, 'slot element identity must stay stable');
+    assert.equal(slotAfterFirst.children[0].value, 'unsaved-note', 'C29 local DOM state must survive refresh');
+
+    // Flipping disabled unmounts cleanly once and clears slot.
+    const disabledOverview = {
+      memory: { enabled: false, disabledReason: 'C29 disabled by policy.', mountId: 'surface-memory-mount', componentMounted: false, ownerTrack: 'C29' }
+    };
+    syncMemoryPanel(container, disabledOverview, lifecycle);
+    assert.equal(unmountCount, 1);
+    assert.equal(lifecycle.mounted, false);
+    assert.equal(slotAfterFirst.hidden, true);
+    assert.equal(slotAfterFirst.children.length, 0);
+
+    // Module-level registerMemoryFeature returns an unregister callback and rejects invalid registrations.
+    const unregister = registerMemoryFeature(c29Component);
+    assert.equal(typeof unregister, 'function');
+    unregister();
+    assert.throws(() => registerMemoryFeature(null), TypeError);
+  } finally {
+    globalThis.document = origDocument;
+  }
+});
+
