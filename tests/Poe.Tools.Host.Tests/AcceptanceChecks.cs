@@ -329,6 +329,7 @@ internal static class AcceptanceChecks
             ("the joined config form", a => { a.Insert(1, "--config=mcp_servers.x.url=\"u\""); return a; }, "mount.config-form"),
             ("the attached config form", a => { a.Insert(1, "-cmcp_servers.x.url=\"u\""); return a; }, "mount.config-form"),
             ("an MCP feature override", a => { a.InsertRange(1, ["-c", "features.mcp_2026_07_28=true"]); return a; }, "mount.mcp-override"),
+            ("a quoted mcp_servers key", a => { a.InsertRange(1, ["-c", "\"mcp_servers\".x.command=\"cmd\""]); return a; }, "mount.mcp-override"),
             ("sandbox bypass", a => { a.Insert(1, "--dangerously-bypass-approvals-and-sandbox"); return a; }, "mount.flag"),
             ("token on the command line", a => { a.InsertRange(1, ["-c", "x=\"" + token.Value + "\""]); return a; }, "mount.token-in-arguments") })
             check(ToolMount.Check(ToolClient.Codex, mutate(CodexArgs()), Env(codex), url, token, tools) == code, "the Codex launch check refuses " + name + " (" + code + ")");
