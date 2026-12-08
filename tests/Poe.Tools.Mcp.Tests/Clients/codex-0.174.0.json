@@ -1,0 +1,22 @@
+{
+  "fixture": "codex-0.174.0",
+  "client": "Codex CLI",
+  "clientVersion": "0.174.0",
+  "provenance": "Recorded shape, not a live capture: reconstructed from the Codex source at tag rust-v0.174.0 (mcp_initialize_request_params; McpProtocolMode defaults to Legacy because the mcp_2026_07_28 feature is under development and off by default). rust-v0.173.0 builds the same initialize. Request ids are illustrative.",
+  "sources": [
+    "https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/codex-mcp/src/rmcp_client.rs",
+    "https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rmcp-client/src/protocol_mode.rs",
+    "https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/config/mod.rs",
+    "https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/config/src/mcp_types.rs"
+  ],
+  "transports": ["stdio", "streamable_http"],
+  "negotiation": "Legacy: initialize only, no server/discover probe.",
+  "probe": null,
+  "capabilities": [
+    {"elicitation":{}},
+    {"elicitation":{"form":{},"url":{}}}
+  ],
+  "initialize": {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":null,
+    "clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"0.174.0"}}},
+  "expectedVersion": "2025-06-18"
+}
