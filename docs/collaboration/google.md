@@ -8,14 +8,19 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 204 checks in `tests/Poe.Providers.Google.Tests` (130 before the enrollment follow-up), revised after Codex's reviews of `df881c0` and `2d1c161` |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 283 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
 | One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
+| Operator pin tooling (`AntigravityPinCandidate`) | **Done.** Inspects an installed `agy.exe` and produces a candidate for review: path, SHA-256, SHA-512, version, match with Google's updater manifest, Authenticode signer. It never produces a pin (below, Client pin) |
+| Enrollment tooling (`AntigravityEnrollmentCheck`) | **Done.** A read-only check of the seat profile, effective credit settings, account environment and tool restrictions, and a draft record from the operator's attestations (below, Enrollment check) |
+| Billing attestation | **Mechanism done; none reviewed.** What the client cannot prove (plan, sign-in method, AI Credit Overages) is the operator's attestation in the enrollment record, and counts only once a reviewer binds that exact record's SHA-256 in `AntigravityApprovals.Current.EnrollmentRecordSha256` (null) |
+| Usage-limit hold | **Done.** After a usage-limit stop the seat launches nothing, in any room, until the host releases it after the quota resets |
 | Client pinning (`AntigravityClientPin`) | **Mechanism done; no pin yet.** A pin holds `agy --version`, the SHA-256 of `agy.exe` and the SHA-512 from Google's CLI auto-updater manifest. The executable is checked against it before every launch, so a background self-update fails closed until re-verified. `Pinned` stays null until an operator verifies an install and the pin is reviewed |
 | Enrollment record (`AntigravityEnrollmentRecord`) | **Done.** The operator's evidence (owner decision, plan, login method, `useG1Credits`, credit overages, client identity, C28/C27 approvals, pilot) in a strict 4 KiB operator file, dated between the owner's decision and now. The decision and each approval must equal the host-owned reference for its own role (`AntigravityApprovals`, changed only by a reviewed commit; no C27 runtime approval yet, so containment stays off). Two separate results: `EvaluatePilot` gives `AntigravityPilotEligibility` (its own type) for the one operator pilot, only while no pilot evidence exists; `EvaluateRoutine` gives `AntigravityRoutineEnrollment`, the only thing `ForWindowsSeat` takes, and needs a pilot that reported the pinned model, ran between the record and now, and spent no credits. Both grants have private constructors and come only from evaluating a record, so the composition root (a friend assembly) cannot build either, and nothing it can read from pilot eligibility is accepted by the routine factory. `AntigravityEnrollment` is only a read-only view of the items; no seat factory accepts one |
 | Per-launch seam for C27 (`AntigravityLaunch.Prepare`) | **Done.** Pin, then profile, then a fresh empty turn directory; returns a disposable plan or a refusal code. The plan holds the checked executable open (write and delete sharing denied, enforced on Windows) until disposed. `Confirm()` repeats every check (executable, profile, empty turn directory) immediately before process creation and never succeeds after disposal; `ApplyEnvironment` sets the child's profile variables to the checked home and refuses after disposal |
-| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | C28 approved at `c676935` (#136); C26 in review (#135); C27 host wiring not started — requirements below |
+| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | C28 approved at `c676935` (#136). C27 host wiring not started: the exact interface is below (C27 interface) and on [#126](https://github.com/saljoki/poe-win/issues/126) |
+| Operator pilot | Not run. Runbook below (Pilot runbook) |
 | Gemini Developer API | Not implemented. A separate route that needs owner approval, a credential and a budget |
 
 ## First-party evidence (checked 2026-12-07)
@@ -59,7 +64,31 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 | `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GEMINI_HOME` | Cloud credentials and project; a moved configuration and credential scope | Dropped by the environment allow-list |
 | Workspace accounts | No Antigravity plan | The operator uses a personal plan |
 
-A usage-limit stop returns `UsageLimited` once, from a single launch. Nothing retries it through another route.
+A usage-limit stop returns `UsageLimited` once, from a single launch. Nothing retries it through another route. The seat then holds (below, Billing safeguards).
+
+## Billing safeguards (fail closed)
+
+First-party sources, rechecked 2026-12-08:
+- [Plans](https://antigravity.google/docs/plans/): Pro and Ultra may spend purchased or promotional AI credits above the baseline quota, "consumed at standard Gemini Enterprise consumption pricing". Once a model's baseline quota runs out, credit use "is controlled by the AI Credit Overages user setting": **Never** waits for the quota to refresh, **Always** spends credits. Quota usage is shown on the app's Settings page.
+- [CLI AI credits](https://antigravity.google/docs/cli/credits): the CLI's own switch is `useG1Credits` in `settings.json` (or "Use AI Credits" in `/config`); off restricts fallback billing. The statusline shows the credit balance, `/credits` opens credit usage and `/usage` shows per-model quotas.
+- [Settings](https://antigravity.google/docs/settings): `useG1Credits` is off by default; `modelProvider: "gemini"` sends requests to the Gemini API with `GEMINI_API_KEY`; `gcp` is saved by the "Use a Google Cloud project" sign-in; `customModelsConfig` applies only with an API key. No managed or system settings file is documented.
+- [Installation and auth](https://antigravity.google/docs/cli/install): sign-in is the personal Google account (browser OAuth), a Google Cloud project (Gemini Enterprise or pay as you go), a Gemini API key, or ADC (`AGY_ADC_AUTH=true`); credentials live in the OS keyring (Windows Credential Manager). Variables it names: `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_GENAI_USE_ENTERPRISE`, `GOOGLE_CLOUD_PROJECT`.
+
+What the client can prove, and what it cannot:
+
+| Item | Proof | If not proven |
+| --- | --- | --- |
+| CLI credit fallback (`useG1Credits`) | Read from the profile before every turn and forced false on the command line | The profile check refuses the launch |
+| API-key, Cloud project, custom model, ADC routes in settings | Deny-by-default profile check (`gcp`, `modelProvider`, `customModelsConfig`, `enableAdc`) | Refused |
+| API-key, ADC, endpoint and project variables | Dropped from every child; the enrollment check fails while the seat account defines any | Refused |
+| Account **AI Credit Overages** | Not readable offline (an account setting) | Operator attestation `creditOverages: "never"`, reviewed |
+| Sign-in method (personal Google account, not a Cloud project) | Not readable (the keyring is never read); a `gcp` entry disproves it | Operator attestation `loginMethod: "google-account"`, reviewed |
+| Plan (Pro or Ultra, personal) | Not readable | Operator attestation, reviewed |
+| Remaining quota and credit balance | Not readable without starting the CLI; the turn's own `usage` is reported only when it reconciles | **Unknown** stays unknown: never assumed to be zero or plenty |
+
+**Reviewed attestation.** The enrollment record is the operator's attestation. `NoPaidRouteVerified` is true only when the exact bytes parsed from the operator file hash to `AntigravityApprovals.Current.EnrollmentRecordSha256`, set by a reviewed commit after a reviewer has compared the record with the operator's evidence (screenshots of the account's Plan and AI Credit Overages pages, the enrollment check output). A record changed in code after parsing, or built in code, is never the reviewed one. Adding pilot evidence changes the digest, so routine use needs a second review, and that review closes pilot eligibility at the same time.
+
+**Usage-limit hold.** The first `UsageLimited` result sets a hold on the seat's adapter. While it is set, every turn in every room returns `UsageLimited` (`antigravity.usage-hold`) without launching, and `HealthAsync` reports `UsageLimited`. A spent quota is therefore never probed again, so even a wrongly attested overage setting cannot turn retries into spend. Only the host releases the hold (`ReleaseUsageHold`), after the operator confirms the quota has reset; C27 persists it across restarts (`HoldUsage`). A sign-in stop does not hold.
 
 ## Permission: owner decision
 
@@ -103,6 +132,10 @@ The overnight suite (`tests/PoeWin.Tests`) covers both rules. Its checks fail ag
 
 **Parity:** `tests/Poe.Providers.Google.Tests` runs the overnight adapter, through reflection, against a stub CLI that accepts only the shared vector. The Rooms transcript must agree on all 49 scenarios.
 
+**Compiled, not copied, in this package's own namespace.** `AntigravityProfile.cs` and `OperatorFile.cs` are the overnight sources, compiled into `Poe.Providers.Google.Reused` by a build step that rewrites only the file-scoped `namespace PoeWin;` line (the build fails unless each file declares exactly that line once). This package therefore defines no internal `PoeWin.*` type, so the C27 composition root can reference it together with the Grok package, or compile the overnight files itself, without CS0433/CS0436.
+
+**Overnight regression guard.** The overnight path is unchanged. The suite pins the shared vector, `--settings` document, stdin event and environment allow-list byte for byte as on `main` at `a35bc5c`, checks that the overnight assembly still defines its own `PoeWin.AntigravityProfile` and `PoeWin.OperatorFile`, and runs the overnight and reused profile checks on the same profiles (clean, credits on, Cloud project, ADC on and off, hooks, legacy settings, skills), which must decide identically.
+
 ## The turn
 
 - **Invocation (`AntigravityInvocation`):**
@@ -144,55 +177,178 @@ Cancellation is observed while the transcript waits for the process to exit and 
   - Cancellation returns Cancelled and the deadline returns TimedOut; both apply before launch and in flight.
   - An Unknown from the launcher is kept even if cancellation fired meanwhile.
 
-## Integration requirements
+## C27 interface
 
-- **C27 (host and seat runtime), behind a feature gate that is off by default:**
-  - an Antigravity seat family beside `NativeFamily { Claude, Codex }` in `SeatJob`;
-  - a dedicated Windows account and profile with official interactive sign-in;
-  - the vector and environment above;
-  - `AntigravityLaunch.Prepare` immediately before each launch; keep the plan until the child process exists, apply `ApplyEnvironment` to the child, call `Confirm()` just before process creation, then dispose. Nothing is launched on a refusal;
-  - routine seats from `AntigravityEnrollmentRecord.Load(<protected operator file>).EvaluateRoutine(AntigravityClientPin.Pinned, AntigravityApprovals.Current, trusted now)` through `ForWindowsSeat`;
-  - the one operator pilot from `EvaluatePilot(...)` through `ForPilotSeat`, bound to the single approved pilot room. C27 must record that pilot grant durably and consume it once; after the pilot, the operator adds the pilot evidence, which closes pilot eligibility and is what routine use requires;
-  - between `Prepare` and process creation, keep the profile directory and turn directory under the seat account's protected ACLs, so `Confirm()` checks what the child will see;
-  - after C27's runtime review is approved, add its review link to `AntigravityApprovals.Current` in a reviewed commit;
-  - `AntigravityTranscript.CaptureAsync` on the seat's streams;
-  - process-tree cleanup that returns Unknown when unverified, as for the other seats;
-  - drill capture and attestation like the other seats;
-  - construction through `ForWindowsSeat` with the routine grant from `EvaluateRoutine`, and through `ForPilotSeat` with pilot eligibility; never construct or modify an `AntigravityEnrollmentRecord` in code, only load the operator file.
-- **C28 (policy):** the provider terms and entitlement gate covering the open permission question; non-sensitive rooms only; no paid fallback.
+Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collaboration` is a friend assembly, so it reaches the `internal` members named here. It must not call any other internal member: the overloads that take a pin or approval references exist only for the offline checks.
+
+1. **Feature code.** Off by default. While it is off, none of the calls below is made and no Antigravity registration exists.
+2. **Evidence**, once per host start and again before each pilot or routine seat is built:
+   - `var record = AntigravityEnrollmentRecord.Load(<protected operator path>);`, a strict parse of at most 4 KiB through the regular-file reader;
+   - routine use: `AntigravityRoutineEnrollment routine = record.EvaluateRoutine(trustedUtcNow);` (check `routine.Permitted`);
+   - the one pilot: `AntigravityPilotEligibility pilot = record.EvaluatePilot(trustedUtcNow);` (check `pilot.Eligible`);
+   - both calls use the compiled-in `AntigravityClientPin.Pinned` and `AntigravityApprovals.Current`. C27 never constructs, modifies or serialises a record, and never supplies a pin or approvals.
+3. **Registration.** An `AgentRegistration` with:
+   - its own agent and provider identity;
+   - `ExecutionProfile = AntigravityAdapter.NativeProfile` (`native.antigravity`);
+   - `ModelId = AntigravityInvocation.Model`;
+   - `Capabilities = [StructuredResponse]`;
+   - `PolicyStatus` from C28;
+   - `Enabled = true` only when the feature code is on. Discovery still reports it disabled until every gate passes.
+4. **Adapter**, `IProviderAdapter`:
+   - routine: `AntigravityAdapter.ForWindowsSeat(registration, routine, roomPolicy, launcher, clock)`;
+   - pilot: `AntigravityAdapter.ForPilotSeat(registration, pilot, pilotRoomId, roomPolicy, launcher, clock)`. Record the pilot grant durably and consume it once;
+   - `roomPolicy` is `Func<Guid, AntigravityRoomPolicy?>` from C28's room classification. Return null for any room that is not non-sensitive and approved for export to Google;
+   - keep one adapter instance per seat for the life of the host process. The usage hold lives on it.
+5. **Launcher** (`ITurnLauncher`), for each turn:
+   1. Create a fresh, empty turn directory under the seat account's protected ACLs.
+   2. Call `using var plan = AntigravityLaunch.Prepare(executable, seatHome, turnDirectory, RoomPrompt.Render(request), out var refusal);`. On null, return `Denied` with `refusal` as the diagnostic code and launch nothing.
+   3. Build `ProcessStartInfo(plan.Executable)` with `plan.Arguments`, `plan.WorkingDirectory` and redirected stdio. Call `plan.ApplyEnvironment(start.Environment)`.
+   4. Call `plan.Confirm()` immediately before `Process.Start`. A non-null result refuses as in step 2.
+   5. Start the process, write `plan.StdinLine` and a newline, close stdin, then dispose the plan.
+   6. Return `await AntigravityTranscript.CaptureAsync(stdout, stderr, exit, turnDirectory, cancellation)`.
+   7. Clean up the process tree. Return `Unknown` (`runtime.cleanup_unverified`) when you cannot establish that the process ended.
+6. **Usage hold.** Surface `HealthAsync() == UsageLimited` (or `adapter.UsageHeld`) to the operator. Persist the hold, and restore it at start with `adapter.HoldUsage()`. Call `adapter.ReleaseUsageHold()` only on the operator's explicit action after the plan's quota has reset.
+7. **Operator commands** (optional, read-only), as `PoeWin.exe` subcommands run by an administrator:
+   - `AntigravityPinCandidate.Inspect(path, versionOutput, manifestBytes, now).ToJson()`;
+   - `AntigravityEnrollmentCheck.Inspect(seatHome, seatAccountVariables).ToJson()`;
+   - `AntigravityEnrollmentCheck.DraftRecord(...)`;
+   - `AntigravityEnrollmentRecord.Load(path).Sha256`.
+
+   Until C27 mounts them, the same calls run from the test project (Operator runbook).
+8. **Reviewed constants** change only in reviewed commits in this package: `AntigravityClientPin.Pinned`, `AntigravityApprovals.Current` (`RuntimeReview` after C27's seat review, then `EnrollmentRecordSha256`).
+
+Other packages:
+- **C28 (policy):** the provider terms and entitlement gate; non-sensitive rooms only; no paid fallback.
 - **C26/C13 (contracts and registry):**
   - v1 rooms have exactly two participants. The three-peer check here drives the adapters directly over one shared context.
   - The engine path for 3+ participants, mode strategies and a capability/model descriptor wait for v2.
   - Antigravity registers as its own provider identity with the pinned model and no fixed role.
 
-## Enrollment (operator, later)
+## Operator runbook
 
-1. Record the permission decision above (owner, personal use) as `PermissionEstablished`.
-2. Use a personal **Google AI Pro (paid) or Ultra** plan. [Gemini 4 Neon](https://antigravity.google/docs/models/#gemini-4-neon) is not available on Free or Plus, and Workspace has no Antigravity plan. Sign the dedicated account in through the Google account login, **not** "Use a Google Cloud project".
-3. Verify that the profile's `useG1Credits` is false or absent, and set the account's AI Credit Overages to Never.
-4. Record `agy --version`, the SHA-256 of the installed `agy.exe`, and the SHA-512 that Google's CLI auto-updater manifest (`windows_amd64.json`) publishes for that version; they must agree. Confirm that the vector is accepted (`init` reports `strict` and the pinned model), then add the pin to `AntigravityClientPin.Pinned` in a reviewed change. The CLI updates itself in the background: after any update the launch check refuses until this step is repeated.
-5. Write the enrollment record (schema below) to the protected operator directory. Only `google-account` logins on `google-ai-pro` or `google-ai-ultra` count; Cloud project, API key and ADC (`AGY_ADC_AUTH`) logins are refused, and those variables never reach the CLI.
-6. Run a disposable non-sensitive room with Claude and Codex as peers. Record the model identity and the (empty) tool list from `init`, the reported usage, the plan's quota, and the AI credit balance (`/credits`) before and after, to show that no credits were spent. Add them to the record's `pilot`; any decrease, or an unreadable balance, turns the route back off.
+Run each command as the seat machine's administrator, from a checkout of the reviewed `main`. No command starts the CLI, reads a credential or changes a file. Each one prints a JSON document for the review PR.
 
-```json
-{"schemaVersion":1,"recordedUtc":"…Z","permissionDecision":"https://github.com/saljoki/poe-win/issues/115#issuecomment-7473403159",
- "plan":"google-ai-pro","loginMethod":"google-account","useG1Credits":false,"creditOverages":"never",
- "clientVersion":"…","clientSha256":"…","clientManifestSha512":"…",
- "policyReview":"https://github.com/saljoki/poe-win/pull/…#pullrequestreview-…","runtimeReview":"https://github.com/saljoki/poe-win/pull/…#pullrequestreview-…",
- "pilot":null}
 ```
+dotnet run --project tests/Poe.Providers.Google.Tests -c Release -- <command> …
+```
+
+### 1. Dedicated account and official sign-in
+
+1. Create a dedicated local Windows account for the seat. No other user's files, keys or repositories belong in it.
+2. Confirm that the account's environment (System Properties > Environment Variables, user and system) defines none of the following:
+   - `GEMINI_*`, `GOOGLE_*`, `AGY_*` or `ANTIGRAVITY_*`;
+   - `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`.
+3. Install the official CLI as that account from Google's [installation page](https://antigravity.google/docs/cli/install).
+4. Sign in interactively with `agy`, choosing the **personal Google account** browser sign-in. Do not choose "Use a Google Cloud project", an API key or ADC. Do not copy tokens or keyring entries from anywhere else.
+5. In the account's Antigravity app or web settings, set **Models > AI Credit Overages** to **Never**.
+6. Leave **Use AI Credits** (`useG1Credits`) off.
+7. Keep screenshots of the plan page and the overages setting. They hold no credential: crop out the e-mail address if you prefer.
+
+### 2. Pin candidate
+
+1. As the seat account, run `agy --version > version.txt`.
+2. Save Google's updater manifest for Windows x64 (`…/manifests/windows_amd64.json`, the file the CLI's updater reads) as `manifest.json`.
+3. Run `pin-candidate <full path to agy.exe> version.txt manifest.json`. The exit code is 0 only when the candidate is ready for review.
+
+The candidate refuses with a fixed code in each of these cases:
+- the path is relative or not canonical, a link or not a regular file;
+- the file is empty;
+- the version output is not exactly one version;
+- the manifest is missing or malformed, or its version or SHA-512 does not match;
+- the Authenticode signature is missing or does not verify (checked offline);
+- the signer is not **Google LLC**.
+
+Google's pages do not name the signer. A third-party analysis ([Origin](https://www.originhq.com/research/a-morning-reversing-antigravity)) reports a valid Google LLC signature and describes the manifest as `{version, url, sha512}`. Both are for the reviewer to confirm on the real file. If the manifest's SHA-512 turns out to cover an installer or archive rather than `agy.exe`, every candidate is refused and the route stays off until this package is changed in a reviewed PR.
+
+Open a PR in this package that sets `AntigravityClientPin.Pinned` to the candidate's `pinSource` line, with the candidate JSON in the body. The reviewer re-checks the hashes against the manifest and the signer. The pin is effective only once that PR merges. Nothing reads a candidate at runtime.
+
+The CLI updates itself in the background. After any update, the launch check refuses with `antigravity.client-unrecognised` until this step is repeated.
+
+### 3. Enrollment check and record
+
+1. As the seat account, run `enrollment-check <seat profile directory>`. Every finding must be `pass` or `attest`.
+
+   | Finding | Meaning |
+   | --- | --- |
+   | `client.pin` | The reviewed pin exists |
+   | `profile.settings` | The deny-by-default profile rules; a failure names the refused entry |
+   | `settings.credits` | `useG1Credits` absent or false; no `gcp`, `modelProvider` or `customModelsConfig` |
+   | `environment` | Forbidden variable names, never their values |
+   | `tools` | Strict permissions and every tool family denied per turn |
+   | `billing.plan`, `billing.login-method`, `billing.overages`, `managed-config` | The client cannot prove these, so the operator attests them in the record |
+
+2. Wait until C27's seat runtime review is approved and bound as `AntigravityApprovals.Current.RuntimeReview`.
+3. Run `draft-record <seat profile directory> google-ai-pro google-account never` (or `google-ai-ultra`).
+4. Save the output to the protected operator directory. Never edit it by hand afterwards.
+5. Run `record-sha256 <record>`.
+6. Open a PR that sets `AntigravityApprovals.Current.EnrollmentRecordSha256` to that digest. Put the record, the enrollment check output and the screenshots from step 1 in the PR body.
+7. The reviewer confirms that the attestations match the evidence. Only then does `EvaluatePilot` report `Eligible`.
+
+### 4. Pilot runbook (disposable, non-sensitive, three agents)
+
+**Preconditions:**
+- the reviewed pin, `RuntimeReview` and the record digest are all on `main`;
+- the C27 feature code is on for this seat only;
+- `EvaluatePilot(now).Eligible` is true.
+
+**Room:**
+- a new disposable room, classified non-sensitive and approved for export to Google, with no repository, files or tools;
+- participants: Claude, Codex and Antigravity, with roles assigned by the room (for example architect, implementer, reviewer);
+- a synthetic brief such as "compare two cache eviction policies for a toy key-value store";
+- two rounds.
+
+**Before the first turn,** record in the agy app or CLI:
+- the AI credit balance (`/credits` or the statusline);
+- the per-model quota (`/usage` or the Settings page);
+- the plan page.
+
+**Evidence to capture:**
+
+| Evidence | Source | Proves |
+| --- | --- | --- |
+| Model identity | `init.model` equals `gemini-4-neon-high` (otherwise the transcript refuses `antigravity.setup.init-model`) and the turn's diagnostic record | The pinned model answered |
+| Empty tool list, `strict` permission | `init` (otherwise `antigravity.setup.*`) | Tool-free turn |
+| Subscription sign-in | The account page shows the personal plan; no `gcp` entry appeared in `settings.json`; `enrollment-check` still passes afterwards | No Cloud or API route |
+| Reported usage | Each turn's `TurnResult.Usage`, or null when it did not reconcile | Usage is reported, never invented |
+| No unintended spend | AI credit balance after equals before; quota fell within the plan | Nothing was billed beyond the plan |
+| Peer collaboration | Antigravity's second-round prompt holds Claude's and Codex's answers, and all three answered | A native peer, not a fixed role |
+
+**Stop conditions.** Stop the room and turn the feature code off at once if any of these happens:
+- the credit balance falls by any amount;
+- any turn returns `UsageLimited`. The seat holds: do not release it during the pilot;
+- `AuthRequired`;
+- any `antigravity.setup.*` or `provider.tool_call` result;
+- an `Unknown` result;
+- a profile or workspace refusal from `Confirm()`;
+- a CLI self-update (`antigravity.client-unrecognised`);
+- any prompt for a Cloud project, an API key or a purchase.
+
+**After a clean pilot:**
+1. Add `"pilot":{"runUtc":"…Z","reportedModel":"gemini-4-neon-high","creditsBefore":N,"creditsAfter":N}` to the record.
+2. Run `record-sha256`.
+3. Open the review PR that replaces the digest.
+
+Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot record (with its pilot eligibility) no longer matches.
+
+**Rollback** (any stop, or the owner's decision):
+1. Turn the C27 feature code off.
+2. Revert the digest (and, if the client is in doubt, the pin) in a reviewed PR. With either one null the route is off whatever the operator file says.
+3. Sign the seat account out with `agy` `/logout`, which clears the keyring entry.
+4. Delete the disposable room.
+5. If any credit was spent, set AI Credit Overages back to Never and raise it on #115 before any further use.
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 204 checks:
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 283 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
 
 - parity with the overnight adapter on 49 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;
 - invocation, settings and environment;
 - profile refusals for every paid setting, MCP and hooks files, and a non-empty turn directory;
 - adapter refusals, the native enrollment gates and the Gemini API refusal;
-- single-launch stops, cancellation, the deadline and Unknown;
+- single-launch stops, the usage-limit hold, cancellation, the deadline and Unknown;
 - three peers over one shared context;
-- client pinning (self-update, manifest hash, links), the enrollment record (every item, pilot credits, strict parsing), the C27 handoff (pilot eligibility can never supply a routine seat, checked over every friend-visible member) and the per-launch plan's order and refusals.
+- client pinning (self-update, manifest hash, links), the enrollment record (every item, pilot credits, strict parsing), the C27 handoff (pilot eligibility can never supply a routine seat, checked over every friend-visible member) and the per-launch plan's order and refusals;
+- the reviewed-pin mechanism (no public call takes a pin or approvals), the operator pin candidate, real Authenticode on Windows, the enrollment check and draft record, the reviewed billing attestation, and the overnight regression guard.
 
 No account, credential, network or real CLI is used.

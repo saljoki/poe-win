@@ -8,7 +8,7 @@ namespace Poe.Providers.Google;
 // for that Windows x64 build, recorded so the file is traceable to Google's release rather than only to one machine.
 public sealed record AntigravityClientPin(string Version, string Sha256, string ManifestSha512)
 {
-    // No pin yet. A pin is added here only after an operator has verified an install (google.md, Enrollment) and the
+    // No pin yet. A pin is added here only after an operator has verified an install (google.md, Operator runbook, step 2) and the
     // change has been reviewed. Until then no enrollment can name a verified client and the native route stays off.
     public static readonly AntigravityClientPin? Pinned = null;
 
@@ -36,7 +36,7 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
         try
         {
             // The same handle-validated open the overnight adapter uses for operator files: a regular file, no link.
-            stream = PoeWin.OperatorFile.OpenRead(path, FileShare.Read);
+            stream = Reused.OperatorFile.OpenRead(path, FileShare.Read);
             using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var sha512 = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
             var buffer = new byte[81920];

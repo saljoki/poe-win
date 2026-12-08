@@ -48,6 +48,9 @@ public sealed class AntigravityAdapter : IProviderAdapter
     readonly ITurnLauncher launcher;
     readonly TimeProvider clock;
     readonly string profile;
+    // Set by the first UsageLimited outcome and cleared only by the host (ReleaseUsageHold). While set, no room's turn is
+    // launched: a spent quota is never probed again, so a misconfigured overage setting cannot turn a retry into spend.
+    int usageHold;
 
     // Public callers get the fixture route only: the launcher is a test double and the profile is fixture.antigravity.
     public AntigravityAdapter(AgentRegistration registration, Func<Guid, AntigravityRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock = null)
@@ -122,8 +125,15 @@ public sealed class AntigravityAdapter : IProviderAdapter
     public Task<ProviderHealth> HealthAsync(CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        return Task.FromResult(Refusal() == null ? ProviderHealth.Ready : ProviderHealth.Denied);
+        return Task.FromResult(Refusal() != null ? ProviderHealth.Denied : UsageHeld ? ProviderHealth.UsageLimited : ProviderHealth.Ready);
     }
+
+    // For C27: whether this seat is paused after a usage-limit stop, and the release it calls only after the plan's quota
+    // has reset (the operator's action, or a reset time the operator confirmed). Nothing in this package releases it.
+    internal bool UsageHeld => Volatile.Read(ref usageHold) != 0;
+    internal void ReleaseUsageHold() => Volatile.Write(ref usageHold, 0);
+    // For C27 at startup: restores a hold it persisted, so a restart does not release a spent quota by itself.
+    internal void HoldUsage() => Volatile.Write(ref usageHold, 1);
 
     public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken cancellation)
     {
@@ -138,6 +148,7 @@ public sealed class AntigravityAdapter : IProviderAdapter
             return Stop(TurnStatus.Denied, "turn.capability-not-supported");
         if (roomPolicy(request.RoomId) is not { NonSensitive: true, ExportApproved: true } policy || policy.RoomId != request.RoomId)
             return Stop(TurnStatus.Denied, "room.export-not-approved");
+        if (UsageHeld) return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold");
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled);
         TimeSpan remaining = request.DeadlineUtc - clock.GetUtcNow();
         if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut);
@@ -148,6 +159,7 @@ public sealed class AntigravityAdapter : IProviderAdapter
         {
             var result = await launcher.LaunchAsync(Effective, request, stop.Token);
             result.Validate();
+            if (result.Status == TurnStatus.UsageLimited) Volatile.Write(ref usageHold, 1);
             // An Unknown outcome is kept as it is, whatever fired meanwhile (Amendment 3).
             if (result.Status == TurnStatus.Unknown) return result;
             stop.Token.ThrowIfCancellationRequested();

@@ -7,6 +7,7 @@ using Poe.Providers;
 using Poe.Providers.Google;
 
 if (Scenarios.Stub(args)) return;
+if (OperatorTool.Run(args)) return;
 
 int passes = 0;
 void Check(bool good, string name) { if (!good) throw new InvalidOperationException("FAIL " + name); passes++; Console.WriteLine("PASS " + name); }
@@ -228,11 +229,11 @@ try
     // another record (the reviewed case), but the only routine grant it yields refuses before the client-pin gate, so it
     // stays refused when a pin is reviewed. The structural half (nothing else reaches the routine factory) is in Enrollment.
     var evidence = Enrollment.Evidence();
-    var pilotOnly = evidence.PilotOnly.EvaluatePilot(evidence.Pin, evidence.Approvals, evidence.Now);
-    var proven = evidence.Piloted.EvaluateRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
+    var pilotOnly = evidence.PilotOnly.ReviewedPilot(evidence.Pin, evidence.Approvals, evidence.Now);
+    var proven = evidence.Piloted.ReviewedRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
     Check(pilotOnly.Eligible && proven.Permitted && pilotOnly.Items == proven.Items,
         "handoff: pilot-only eligibility and a proven routine enrollment hold equal items (only the grant type tells them apart)");
-    var fromPilotEvidence = evidence.PilotOnly.EvaluateRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
+    var fromPilotEvidence = evidence.PilotOnly.ReviewedRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
     var pilotSeat = AntigravityAdapter.ForWindowsSeat(native, fromPilotEvidence, Approved, launcher, clock);
     Check(!fromPilotEvidence.Permitted && Invoke(pilotSeat, Turn(native, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "antigravity.paid-route-not-excluded" } &&
           !pilotSeat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled,
@@ -261,6 +262,36 @@ try
         var stops = new FixtureLauncher(prompt, root, scenario);
         var stopped = Invoke(new AntigravityAdapter(agent, Approved, stops, clock), Turn(agent, "r"));
         Check(stopped.Status == status && stops.Lines.Count == 1, $"{scenario}: {status} after exactly one launch, with no fallback");
+    }
+
+    // Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it.
+    {
+        var limited = new FixtureLauncher(prompt, root, "quota-after-init");
+        var held = new AntigravityAdapter(agent, Approved, limited, clock);
+        Check(Invoke(held, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && held.UsageHeld &&
+              held.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
+            "usage hold: a usage-limit stop pauses the seat and health reports UsageLimited");
+        var again = Invoke(held, Turn(agent, "r"));
+        Guid second = Guid.NewGuid();
+        var otherRoom = Invoke(held, Turn(agent, "r", roomId: second, messages: [Said(owner, SenderKind.Operator, 1, "Another non-sensitive room.") with { RoomId = second }]));
+        Check(again is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
+              otherRoom is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && limited.Lines.Count == 1,
+            "usage hold: later turns, in this room or another, are deferred as UsageLimited without launching (no probe of a spent quota)");
+        held.ReleaseUsageHold();
+        Check(!held.UsageHeld && Invoke(held, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && limited.Lines.Count == 2,
+            "usage hold: only the host's release lets the next turn launch");
+        var restored = new FixtureLauncher(prompt, root, "success");
+        var restart = new AntigravityAdapter(agent, Approved, restored, clock);
+        restart.HoldUsage();
+        Check(Invoke(restart, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && restored.Lines.Count == 0,
+            "usage hold: a hold the host persisted and restored after a restart launches nothing");
+        var signin = new FixtureLauncher(prompt, root, "signin-before-init");
+        var unheld = new AntigravityAdapter(agent, Approved, signin, clock);
+        Check(Invoke(unheld, Turn(agent, "r")) is { Status: TurnStatus.AuthRequired } && !unheld.UsageHeld && Invoke(unheld, Turn(agent, "r")) is { Status: TurnStatus.AuthRequired } &&
+              signin.Lines.Count == 2, "usage hold: a sign-in stop is not a usage hold (re-signing in spends nothing)");
+        var disabled = new AntigravityAdapter(agent with { Enabled = false }, Approved, limited, clock);
+        Check(Invoke(disabled, Turn(agent, "r")) is { Status: TurnStatus.Denied } && disabled.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
+            "usage hold: a refused seat still reports Denied, ahead of any hold");
     }
 
     // Cancellation, deadline and Unknown.
@@ -318,6 +349,7 @@ try
     Check(context.Count == 7 && context.Skip(1).Select(m => m.SenderId).Distinct().Count() == 3, "three distinct participants contributed to one shared context");
 
     Enrollment.Run(root, Check);
+    Acceptance.Run(root, Check);
     Console.WriteLine($"{passes} checks passed");
 }
 finally

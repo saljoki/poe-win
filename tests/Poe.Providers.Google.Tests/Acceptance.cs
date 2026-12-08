@@ -1,0 +1,299 @@
+using System.Collections.Immutable;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Poe.Providers.Google;
+
+namespace GoogleProviderChecks;
+
+// Operational acceptance tooling (#115): the reviewed-pin mechanism and the operator's pin candidate, the enrollment check
+// and draft record, the reviewed billing attestation, and the overnight path's regression guard. Synthetic files only.
+internal static class Acceptance
+{
+    static readonly byte[] Build = Encoding.ASCII.GetBytes("synthetic agy build 2.0.1");
+    static readonly AuthenticodeResult Google = new("valid", "Google LLC", new string('A', 40));
+
+    internal static void Run(string root, Action<bool, string> check)
+    {
+        string dir = Directory.CreateDirectory(Path.Combine(root, "acceptance")).FullName;
+        ReviewedPin(dir, check);
+        Candidate(dir, check);
+        RealSignature(dir, check);
+        EnrollmentTooling(dir, check);
+        ReviewedAttestation(check);
+        Overnight(dir, check);
+    }
+
+    static string Manifest(string version, string sha512) => "{\"version\":\"" + version + "\",\"url\":\"https://example.invalid/agy.exe\",\"sha512\":\"" + sha512 + "\"}";
+
+    // ---- The pin only takes effect through a reviewed source change ----
+    static void ReviewedPin(string dir, Action<bool, string> check)
+    {
+        string exe = Path.Combine(dir, "pinned-agy.exe");
+        File.WriteAllBytes(exe, Build);
+        string home = Directory.CreateDirectory(Path.Combine(dir, "pin-home")).FullName;
+        string turn = Directory.CreateDirectory(Path.Combine(dir, "pin-turn")).FullName;
+        check(AntigravityLaunch.Prepare(exe, home, turn, "p", out var why) is null && why == "antigravity.client-not-verified",
+            "reviewed pin: the C27 launch call takes no pin and uses the compiled-in one, so with none reviewed nothing launches");
+        var record = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Draft()));
+        var now = DateTimeOffset.Parse("2026-12-09T00:00:00Z");
+        check(!record.EvaluatePilot(now).Eligible && !record.EvaluateRoutine(now).Permitted && record.EvaluatePilot(now).Items.VerifiedClientVersion is null,
+            "reviewed pin: the C27 evaluation calls take no pin or approvals and use the compiled-in references");
+        var assembly = typeof(AntigravityAdapter).Assembly;
+        var publicTakers = assembly.GetExportedTypes().Where(t => t != typeof(AntigravityClientPin) && t != typeof(AntigravityApprovals))
+            .SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            .Where(m => m.GetParameters().Any(p => p.ParameterType == typeof(AntigravityClientPin) || p.ParameterType == typeof(AntigravityApprovals)))
+            .Select(m => m.DeclaringType!.Name + "." + m.Name).ToArray();
+        check(publicTakers.Length == 0, "reviewed pin: no public call accepts a pin or approval references from its caller (" + string.Join(",", publicTakers) + ")");
+        check(typeof(AntigravityPinCandidate).GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+                .All(m => m switch { MethodInfo x => x.ReturnType != typeof(AntigravityClientPin), PropertyInfo p => p.PropertyType != typeof(AntigravityClientPin),
+                    FieldInfo f => f.FieldType != typeof(AntigravityClientPin), _ => true }) &&
+              typeof(AntigravityClientPin).GetField("Pinned")!.IsInitOnly && AntigravityClientPin.Pinned is null,
+            "reviewed pin: a candidate yields no pin; the pin is a read-only compiled-in field, still null");
+    }
+
+    // ---- Operator pin candidate ----
+    static void Candidate(string dir, Action<bool, string> check)
+    {
+        string exe = Path.Combine(dir, "agy.exe");
+        File.WriteAllBytes(exe, Build);
+        string sha256 = Convert.ToHexStringLower(SHA256.HashData(Build)), sha512 = Convert.ToHexStringLower(SHA512.HashData(Build));
+        var now = DateTimeOffset.Parse("2026-12-08T12:00:00Z");
+        bool seenOpen = false; string? seenPath = null;
+        AntigravityPinCandidate Inspect(string path, string version, string? manifest, AuthenticodeResult? signature = null) =>
+            AntigravityPinCandidate.Inspect(path, version, manifest is null ? null : Encoding.UTF8.GetBytes(manifest), now,
+                (held, p) => { seenOpen = held.CanRead && held.Position == held.Length; seenPath = p; return signature ?? Google; });
+
+        var good = Inspect(exe, "agy 2.0.1\n", Manifest("2.0.1", sha512));
+        check(good.ReadyForReview && good.Version == "2.0.1" && good.Sha256 == sha256 && good.Sha512 == sha512 && good.Length == Build.Length &&
+              good.Manifest == "matched" && good.PinSource() == $"public static readonly AntigravityClientPin? Pinned = new(\"2.0.1\", \"{sha256}\", \"{sha512}\");",
+            "candidate: a signed build that matches Google's manifest is ready for review, with the exact pin line to paste");
+        check(seenOpen && seenPath == exe, "candidate: the signature is checked while the hashed handle is still held open, on the same path");
+        using (var json = JsonDocument.Parse(good.ToJson()))
+            check(json.RootElement.GetProperty("kind").GetString() == "antigravity-pin-candidate" && json.RootElement.GetProperty("readyForReview").GetBoolean() &&
+                  json.RootElement.GetProperty("signature").GetProperty("publisher").GetString() == "Google LLC",
+                "candidate: the review document records path, hashes, version, manifest and signer");
+        check(Inspect(exe, "2.0.1", Manifest("v2.0.1", Convert.ToBase64String(SHA512.HashData(Build)))).ReadyForReview,
+            "candidate: the manifest's SHA-512 may be base64, and a leading v on its version is accepted");
+
+        void Refused(AntigravityPinCandidate c, string code, string name) =>
+            check(!c.ReadyForReview && c.Refusals.Contains(code) && c.PinSource() is null, "candidate: " + name + " is refused (" + code + ")");
+        Refused(Inspect("agy.exe", "2.0.1", Manifest("2.0.1", sha512)), "candidate.path-not-absolute", "a relative path");
+        Refused(Inspect(Path.Combine(dir, "..", Path.GetFileName(dir), "agy.exe"), "2.0.1", Manifest("2.0.1", sha512)), "candidate.path-not-absolute", "a non-canonical path");
+        Refused(Inspect(Path.Combine(dir, "missing.exe"), "2.0.1", Manifest("2.0.1", sha512)), "candidate.unreadable", "a missing file");
+        Refused(Inspect(dir, "2.0.1", Manifest("2.0.1", sha512)), "candidate.unreadable", "a directory");
+        if (!OperatingSystem.IsWindows())
+        {
+            string link = Path.Combine(dir, "agy-link.exe");
+            File.CreateSymbolicLink(link, exe);
+            Refused(Inspect(link, "2.0.1", Manifest("2.0.1", sha512)), "candidate.unreadable", "a linked executable");
+        }
+        string empty = Path.Combine(dir, "empty.exe");
+        File.WriteAllBytes(empty, []);
+        Refused(Inspect(empty, "2.0.1", Manifest("2.0.1", Convert.ToHexStringLower(SHA512.HashData([])))), "candidate.empty", "an empty file");
+        foreach (var (output, name) in new[] { ("", "empty version output"), ("agy\n2.0.1", "multi-line version output"), ("agy 2.0.1 (go 1.24.2)", "two different versions"),
+            ("agy dev build", "no version"), (new string('1', 300), "over-long output"), ("2", "a bare number") })
+            Refused(Inspect(exe, output, Manifest("2.0.1", sha512)), "candidate.version-unreadable", name);
+        Refused(Inspect(exe, "2.0.1", null), "candidate.manifest-not-supplied", "no manifest");
+        foreach (var (manifest, name) in new[] { ("not json", "malformed manifest"), ("[]", "a manifest that is not an object"),
+            ("{\"version\":\"2.0.1\"}", "a manifest without sha512"), ("{\"version\":\"2.0.1\",\"sha512\":\"" + sha512[..127] + "\"}", "a truncated sha512"),
+            ("{\"version\":\"2.0.1\",\"sha512\":\"" + sha512 + "\",\"sha512\":\"" + sha512 + "\"}", "duplicate members"),
+            ("{\"version\":2,\"sha512\":\"" + sha512 + "\"}", "a version that is not a string") })
+            Refused(Inspect(exe, "2.0.1", manifest), "candidate.manifest-invalid", name);
+        Refused(Inspect(exe, "2.0.1", Manifest("2.0.2", sha512)), "candidate.manifest-version-mismatch", "a manifest for another version");
+        Refused(Inspect(exe, "2.0.1", Manifest("2.0.1", new string('0', 128))), "candidate.manifest-hash-mismatch", "a build whose SHA-512 differs from Google's manifest");
+        Refused(Inspect(exe, "2.0.1", Manifest("2.0.1", sha512), new("unsigned", null, null)), "candidate.signature-unsigned", "an unsigned build");
+        Refused(Inspect(exe, "2.0.1", Manifest("2.0.1", sha512), new("invalid", null, null)), "candidate.signature-invalid", "a build whose signature does not verify");
+        Refused(Inspect(exe, "2.0.1", Manifest("2.0.1", sha512), AuthenticodeResult.NotAvailable), "candidate.signature-not-available", "a candidate inspected where no signature can be checked");
+        Refused(Inspect(exe, "2.0.1", Manifest("2.0.1", sha512), new("valid", "Google LLC Updates", "B")), "candidate.publisher-unexpected", "a signer other than Google LLC");
+        Refused(Inspect(exe, "2.0.1", Manifest("2.0.1", sha512), new("valid", null, "B")), "candidate.publisher-unexpected", "a valid signature with no signer name");
+        check(AntigravityPinCandidate.CheckManifest(Encoding.UTF8.GetBytes(Manifest("2.0.1", sha512)[..^1] + ",\"pad\":\"" + new string('x', AntigravityPinCandidate.MaxManifestBytes) + "\"}"),
+                  "2.0.1", SHA512.HashData(Build)) == "invalid",
+            "candidate: a manifest over 64 KiB is refused unread");
+    }
+
+    // ---- Real Authenticode, where Windows provides it ----
+    static void RealSignature(string dir, Action<bool, string> check)
+    {
+        string unsigned = Path.Combine(dir, "unsigned.exe");
+        File.WriteAllBytes(unsigned, Build);
+        AuthenticodeResult Verify(string path)
+        {
+            using var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return Authenticode.Verify(held, path);
+        }
+        if (!OperatingSystem.IsWindows())
+        {
+            check(Verify(unsigned) == AuthenticodeResult.NotAvailable &&
+                  AntigravityPinCandidate.Inspect(unsigned, "2.0.1", null, DateTimeOffset.UtcNow).Refusals.Contains("candidate.signature-not-available"),
+                "signature: outside Windows nothing is claimed, so no candidate is ready for review");
+            return;
+        }
+        // The runtime's own CoreLib carries Microsoft's embedded Authenticode signature.
+        string signedPath = typeof(object).Assembly.Location;
+        var signed = Verify(signedPath);
+        check(signed.Status == "valid" && signed.Publisher is { } publisher && publisher.Contains("Microsoft", StringComparison.Ordinal) && signed.Thumbprint is { Length: 40 },
+            "signature: a Microsoft-signed runtime file verifies offline on Windows, with its signer");
+        check(Verify(unsigned).Status == "unsigned", "signature: an unsigned file is reported unsigned");
+        string tampered = Path.Combine(dir, "tampered.dll");
+        byte[] bytes = File.ReadAllBytes(signedPath);
+        bytes[bytes.Length / 2] ^= 0xFF;
+        File.WriteAllBytes(tampered, bytes);
+        check(Verify(tampered).Status == "invalid", "signature: a signed file changed after signing is reported invalid");
+        var microsoft = AntigravityPinCandidate.Inspect(signedPath, "2.0.1", null, DateTimeOffset.UtcNow);
+        check(microsoft.Refusals.Contains("candidate.publisher-unexpected"), "signature: a validly signed build from another publisher is not a Google candidate");
+    }
+
+    // ---- Enrollment check and draft record ----
+    static string Draft() =>
+        "{\"schemaVersion\":1,\"recordedUtc\":\"2026-12-08T12:00:00+00:00\",\"permissionDecision\":\"https://github.com/saljoki/poe-win/issues/115#issuecomment-7473403159\"," +
+        "\"plan\":\"google-ai-pro\",\"loginMethod\":\"google-account\",\"useG1Credits\":false,\"creditOverages\":\"never\"," +
+        "\"clientVersion\":\"2.0.1\",\"clientSha256\":\"" + Convert.ToHexStringLower(SHA256.HashData(Build)) + "\",\"clientManifestSha512\":\"" +
+        Convert.ToHexStringLower(SHA512.HashData(Build)) + "\",\"policyReview\":\"https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234\"," +
+        "\"runtimeReview\":\"https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002\",\"pilot\":null}";
+
+    static AntigravityClientPin Pin => new("2.0.1", Convert.ToHexStringLower(SHA256.HashData(Build)), Convert.ToHexStringLower(SHA512.HashData(Build)));
+    static AntigravityApprovals Approvals => AntigravityApprovals.Current with { RuntimeReview = "https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002" };
+
+    static void EnrollmentTooling(string dir, Action<bool, string> check)
+    {
+        string Home(string name, string? settings = null, string? configFile = null)
+        {
+            string home = Directory.CreateDirectory(Path.Combine(dir, "seat-" + name)).FullName;
+            Directory.CreateDirectory(Path.Combine(home, ".gemini", "antigravity-cli"));
+            Directory.CreateDirectory(Path.Combine(home, ".gemini", "config"));
+            if (settings is not null) File.WriteAllText(Path.Combine(home, ".gemini", "antigravity-cli", "settings.json"), settings);
+            if (configFile is not null) File.WriteAllText(Path.Combine(home, ".gemini", "config", configFile), "{}");
+            return home;
+        }
+        var none = new Dictionary<string, string?>();
+        EnrollmentFinding Find(AntigravityEnrollmentReport r, string item) => r.Findings.Single(f => f.Item == item);
+
+        var clean = AntigravityEnrollmentCheck.Inspect(Home("clean"), none, Pin);
+        check(clean.NoFailures && Find(clean, "settings.credits").Code == "antigravity.credits-default-off" &&
+              clean.Findings.Where(f => f.State == "attest").Select(f => f.Item).Order().SequenceEqual(["billing.login-method", "billing.overages", "billing.plan", "managed-config"]),
+            "enrollment check: a clean seat profile passes; plan, sign-in method, overages and managed configuration remain for the operator to attest");
+        var unpinned = AntigravityEnrollmentCheck.Inspect(Home("unpinned"), none);
+        check(!unpinned.NoFailures && Find(unpinned, "client.pin") is { State: "fail", Code: "antigravity.client-not-verified" },
+            "enrollment check: with no reviewed pin the check fails (the public call uses the compiled-in pin)");
+        check(Find(AntigravityEnrollmentCheck.Inspect(Home("off"), none, Pin), "settings.credits").State == "pass" &&
+              Find(AntigravityEnrollmentCheck.Inspect(Home("explicit-off", "{\"useG1Credits\":false}"), none, Pin), "settings.credits").Code == "antigravity.credits-off",
+            "enrollment check: useG1Credits absent (off by default) or false passes");
+        foreach (var (settings, code, name) in new[] { ("{\"useG1Credits\":true}", "antigravity.credits-on", "AI credits on"),
+            ("{\"gcp\":{\"project\":\"p\"}}", "antigravity.paid-route-configured", "a Cloud project sign-in (gcp)"),
+            ("{\"modelProvider\":\"gemini\"}", "antigravity.paid-route-configured", "the Gemini API-key provider"),
+            ("{\"customModelsConfig\":{}}", "antigravity.paid-route-configured", "custom models"),
+            ("[1]", "antigravity.settings-unreadable", "settings that are not an object"),
+            ("{\"useG1Credits\":false,\"useG1Credits\":true}", "antigravity.settings-unreadable", "duplicate members") })
+        {
+            var report = AntigravityEnrollmentCheck.Inspect(Home("settings-" + code + name.Length, settings), none, Pin);
+            check(!report.NoFailures && Find(report, "settings.credits") is { State: "fail" } f && f.Code == code && Find(report, "profile.settings").State == "fail",
+                "enrollment check: " + name + " fails both the credit check and the profile check");
+        }
+        var mcp = AntigravityEnrollmentCheck.Inspect(Home("mcp", configFile: "mcp_config.json"), none, Pin);
+        check(Find(mcp, "profile.settings") is { State: "fail" } m && m.Detail.EndsWith("config/mcp_config.json", StringComparison.Ordinal),
+            "enrollment check: a shared MCP configuration fails, naming the entry");
+        var keyed = AntigravityEnrollmentCheck.Inspect(Home("keyed"), new Dictionary<string, string?> { ["gemini_api_key"] = "AIza-FIXTURE-SECRET",
+            ["AGY_ADC_AUTH"] = "true", ["GOOGLE_SOMETHING_NEW"] = "x", ["HTTPS_PROXY"] = "http://127.0.0.1:9", ["PATH"] = "p" }, Pin);
+        check(Find(keyed, "environment") is { State: "fail" } env && env.Detail == "remove: AGY_ADC_AUTH, GOOGLE_SOMETHING_NEW, HTTPS_PROXY, gemini_api_key" &&
+              !keyed.ToJson().Contains("AIza", StringComparison.Ordinal),
+            "enrollment check: API-key, ADC, unknown Google and proxy variables fail by name, in any case, and no value is reported");
+
+        var now = DateTimeOffset.Parse("2026-12-08T12:00:00Z");
+        string? draft = AntigravityEnrollmentCheck.DraftRecord(clean, "google-ai-pro", "google-account", "never", now, Pin, Approvals);
+        var drafted = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(draft!));
+        check(drafted is { Plan: "google-ai-pro", LoginMethod: "google-account", UseG1Credits: false, CreditOverages: "never", ClientVersion: "2.0.1", Pilot: null } &&
+              drafted.PermissionDecision == AntigravityApprovals.Current.OwnerDecision,
+            "draft record: a clean check and subscription attestations give a record that parses strictly, bound to the owner decision and the pin");
+        check(!drafted.EvaluatePilot(Pin, Approvals, now.AddHours(1)).Items.NoPaidRouteVerified &&
+              drafted.EvaluatePilot(Pin, Approvals with { EnrollmentRecordSha256 = drafted.Sha256 }, now.AddHours(1)).Eligible,
+            "draft record: the operator's billing attestation proves nothing until a reviewer binds its digest; then the pilot is eligible");
+        foreach (var (plan, login, overages, when, report, name) in new[] {
+            ("google-ai-plus", "google-account", "never", now, clean, "a plan without Antigravity frontier models"),
+            ("google-ai-pro", "google-cloud-project", "never", now, clean, "a Cloud project sign-in"),
+            ("google-ai-pro", "google-account", "always", now, clean, "credit overages on"),
+            ("google-ai-pro", "google-account", "never", now.ToOffset(TimeSpan.FromHours(5)), clean, "a non-UTC time"),
+            ("google-ai-pro", "google-account", "never", now, keyed, "a check with failures") })
+            check(AntigravityEnrollmentCheck.DraftRecord(report, plan, login, overages, when, Pin, Approvals) is null, "draft record: refused for " + name);
+        check(AntigravityEnrollmentCheck.DraftRecord(clean, "google-ai-pro", "google-account", "never", now) is null,
+            "draft record: the public call uses the compiled-in pin, so with none reviewed no record is drafted");
+    }
+
+    // ---- The billing attestation counts only as the exact reviewed record ----
+    static void ReviewedAttestation(Action<bool, string> check)
+    {
+        var now = DateTimeOffset.Parse("2026-12-09T00:00:00Z");
+        var record = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Draft()));
+        var bound = Approvals with { EnrollmentRecordSha256 = record.Sha256 };
+        check(record.Sha256 == Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Draft()))),
+            "attestation: the digest is the SHA-256 of the exact bytes parsed");
+        check(record.EvaluatePilot(Pin, bound, now).Eligible, "attestation: the reviewed record is eligible for the pilot");
+        check(!record.EvaluatePilot(Pin, Approvals, now).Items.NoPaidRouteVerified && !record.EvaluatePilot(Pin, Approvals with { EnrollmentRecordSha256 = new string('0', 64) }, now).Items.NoPaidRouteVerified &&
+              !record.EvaluatePilot(Pin, Approvals with { EnrollmentRecordSha256 = record.Sha256!.ToUpperInvariant() }, now).Items.NoPaidRouteVerified,
+            "attestation: no digest, another digest or a differently written digest is not a review");
+        string reworded = Draft().Replace("\"plan\":\"google-ai-pro\"", "\"plan\":\"google-ai-ultra\"");
+        check(!AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(reworded)).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified,
+            "attestation: a record that differs from the reviewed one by any byte is not reviewed");
+        check(!(record with { CreditOverages = "always" }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
+              !(record with { UseG1Credits = true }).EvaluatePilot(Pin, bound, now).Items.NoPaidRouteVerified &&
+              !(record with { Pilot = new(now.AddHours(-1), AntigravityInvocation.Model, 5, 5) }).EvaluateRoutine(Pin, bound, now).Permitted &&
+              (record with { }).EvaluatePilot(Pin, bound, now).Eligible,
+            "attestation: a reviewed record changed in code after parsing is no longer the reviewed attestation; an unchanged copy still is");
+        var built = new AntigravityEnrollmentRecord(1, record.RecordedUtc, record.PermissionDecision, record.Plan, record.LoginMethod, false, "never",
+            record.ClientVersion, record.ClientSha256, record.ClientManifestSha512, record.PolicyReview, record.RuntimeReview, null);
+        check(built.Sha256 is null && !built.EvaluatePilot(Pin, bound, now).Eligible && !built.EvaluatePilot(Pin, Approvals with { EnrollmentRecordSha256 = null }, now).Eligible,
+            "attestation: a record built in code, not read from the operator's file, is never reviewed");
+        check(AntigravityApprovals.Current.EnrollmentRecordSha256 is null && !record.EvaluatePilot(Pin, AntigravityApprovals.Current with { RuntimeReview = Approvals.RuntimeReview }, now).Eligible,
+            "attestation: no operator record has been reviewed yet, so the current references rule out no paid route");
+        bool refused;
+        try { AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Draft().Replace("\"pilot\":null",
+            "\"pilot\":{\"runUtc\":\"2026-12-08T13:00:00+05:00\",\"reportedModel\":\"gemini-4-neon-high\",\"creditsBefore\":5,\"creditsAfter\":5}"))); refused = false; }
+        catch (InvalidDataException) { refused = true; }
+        check(refused, "attestation: pilot evidence with a non-UTC run time is refused at parse");
+    }
+
+    // ---- The overnight path is unchanged ----
+    static void Overnight(string dir, Action<bool, string> check)
+    {
+        check(string.Join(" ", AntigravityInvocation.Arguments()) ==
+              "--input-format stream-json --output-format stream-json --disable-slash-commands --model gemini-4-neon-high --settings " + AntigravityInvocation.Settings &&
+              AntigravityInvocation.Settings == "{\"agentMode\":\"\",\"toolPermission\":\"strict\",\"allowNonWorkspaceAccess\":false,\"useG1Credits\":false,\"historySize\":0," +
+                  "\"permissions\":{\"deny\":[\"command(*)\",\"unsandboxed(*)\",\"read_file(*)\",\"write_file(*)\",\"read_url(*)\",\"execute_url(*)\",\"mcp(*)\"]}}" &&
+              AntigravityInvocation.StdinLine("x") == "{\"event\":\"user\",\"message\":{\"content\":\"x\"}}" &&
+              string.Join(",", AntigravityInvocation.KeptEnvironment) == "APPDATA,LOCALAPPDATA,USERPROFILE,HOME,USERNAME,USERDOMAIN,HOMEDRIVE,HOMEPATH,SystemRoot," +
+                  "SystemDrive,WINDIR,ComSpec,TEMP,TMP,TMPDIR,PATH,PATHEXT,LANG,LC_ALL,PROGRAMDATA,ProgramFiles,ProgramFiles(x86),CommonProgramFiles",
+            "overnight regression: the shared vector, settings, stdin event and environment allow-list are byte-for-byte those on main at a35bc5c");
+        var overnight = typeof(PoeWin.ProviderStop).Assembly;
+        check(overnight.GetType("PoeWin.AntigravityProfile") is not null && overnight.GetType("PoeWin.OperatorFile") is not null &&
+              typeof(AntigravityAdapter).Assembly.GetTypes().All(t => t.Namespace != "PoeWin") &&
+              typeof(AntigravityAdapter).Assembly.GetType("Poe.Providers.Google.Reused.AntigravityProfile") is not null,
+            "overnight regression: the overnight assembly keeps its own profile and operator-file types; this package defines no PoeWin type");
+        var overnightCheck = overnight.GetType("PoeWin.AntigravityProfile")!.GetMethod("Check", BindingFlags.NonPublic | BindingFlags.Static)!;
+        string Outcome(Action run)
+        {
+            try { run(); return "pass"; }
+            catch (TargetInvocationException e) when (e.InnerException is { } inner) { return inner.GetType().Name + ":" + (inner.Data["entry"] as string ?? ""); }
+            catch (Exception e) { return e.GetType().Name + ":" + (e.Data["entry"] as string ?? ""); }
+        }
+        foreach (var (name, populate) in new (string, Action<string>)[] {
+            ("clean", _ => { }),
+            ("credits-on", h => File.WriteAllText(Path.Combine(h, ".gemini", "antigravity-cli", "settings.json"), "{\"useG1Credits\":true}")),
+            ("gcp", h => File.WriteAllText(Path.Combine(h, ".gemini", "antigravity-cli", "settings.json"), "{\"gcp\":{}}")),
+            ("adc", h => File.WriteAllText(Path.Combine(h, ".gemini", "config", "config.json"), "{\"enableAdc\":true}")),
+            ("adc-off", h => File.WriteAllText(Path.Combine(h, ".gemini", "config", "config.json"), "{\"enableAdc\":false}")),
+            ("hooks", h => File.WriteAllText(Path.Combine(h, ".gemini", "config", "hooks.json"), "{}")),
+            ("legacy", h => { Directory.CreateDirectory(Path.Combine(h, ".antigravity")); File.WriteAllText(Path.Combine(h, ".antigravity", "settings.json"), "{}"); }),
+            ("skills", h => { Directory.CreateDirectory(Path.Combine(h, ".gemini", "skills", "s")); }) })
+        {
+            string home = Directory.CreateDirectory(Path.Combine(dir, "parity-" + name)).FullName;
+            Directory.CreateDirectory(Path.Combine(home, ".gemini", "antigravity-cli"));
+            Directory.CreateDirectory(Path.Combine(home, ".gemini", "config"));
+            populate(home);
+            string before = Outcome(() => overnightCheck.Invoke(null, [home]));
+            string rooms = Outcome(() => Poe.Providers.Google.Reused.AntigravityProfile.Check(home));
+            check(before == rooms && (name is "clean" or "adc-off") == (rooms == "pass"),
+                $"overnight regression: the reused profile rules decide '{name}' exactly as the overnight copy does ({rooms})");
+        }
+    }
+}
