@@ -82,6 +82,71 @@ public static class ModeChecks
         new(seq, Guid.NewGuid(), SenderKind.Operator, Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
             [.. recipients], MessageKind.Question, visibility, null, "brief", content, [], [], "operator");
 
+    sealed class ManualClock(DateTimeOffset start) : TimeProvider
+    {
+        readonly object gate = new();
+        readonly List<ManualTimer> timers = [];
+        DateTimeOffset now = start;
+
+        public override DateTimeOffset GetUtcNow() { lock (gate) return now; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ManualTimer(this, callback, state);
+            timer.Change(dueTime, period);
+            return timer;
+        }
+
+        public void Advance(TimeSpan delta)
+        {
+            List<(TimerCallback Callback, object? State)> due = [];
+            lock (gate)
+            {
+                now += delta;
+                foreach (var timer in timers)
+                {
+                    if (!timer.Disposed && timer.DueUtc <= now)
+                    {
+                        timer.DueUtc = DateTimeOffset.MaxValue;
+                        due.Add((timer.Callback, timer.State));
+                    }
+                }
+            }
+            foreach (var (cb, state) in due) cb(state);
+        }
+
+        sealed class ManualTimer(ManualClock owner, TimerCallback callback, object? state) : ITimer
+        {
+            public TimerCallback Callback { get; } = callback;
+            public object? State { get; } = state;
+            public DateTimeOffset DueUtc { get; set; } = DateTimeOffset.MaxValue;
+            public bool Disposed { get; private set; }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                bool fireNow = false;
+                lock (owner.gate)
+                {
+                    if (Disposed) return false;
+                    if (!owner.timers.Contains(this)) owner.timers.Add(this);
+                    if (dueTime == Timeout.InfiniteTimeSpan) { DueUtc = DateTimeOffset.MaxValue; return true; }
+                    if (dueTime <= TimeSpan.Zero) { DueUtc = DateTimeOffset.MaxValue; fireNow = true; }
+                    else DueUtc = owner.now + dueTime;
+                }
+                if (fireNow) Callback(State);
+                return true;
+            }
+
+            public void Dispose() { lock (owner.gate) { Disposed = true; DueUtc = DateTimeOffset.MaxValue; owner.timers.Remove(this); } }
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+    }
+
+    sealed class InlineSyncContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state) => d(state);
+    }
+
     public static async Task<int> RunAllAsync()
     {
         int checks = 0;
@@ -1475,6 +1540,186 @@ public static class ModeChecks
                     }
                     finally { screenRelease.Set(); }
                 }
+            }
+        }
+
+        // 15. Codex review 6242506875 regressions:
+        //     Mutually exclusive queued-start vs withdrawal on a saturated worker pool:
+        //     (1) queued-but-unstarted turn expiring past 1s deadline + 100ms grace settles TimedOut / provider.timeout
+        //         with 0 participant calls, 0 dispatches, 0 agent messages (even after pool release & queue drain),
+        //     (2) queued-but-unstarted turn cancelled by operator settles Cancelled / operatorCancel with 0 calls/dispatches,
+        //     (3) paired control where the participant DOES start and stalls past grace settles Unknown / runtime.cleanup_unverified
+        //         with 1 participant call and 1 dispatch.
+        {
+            var okPolicy = new FakePolicy(_ => new(true, [], "ok"));
+            var validBrief = BriefMsg(1, "Review 6242506875 brief");
+
+            async Task<(ModeTranscript Transcript, bool ReturnedBeforeRelease, int ParticipantCalls)> RunSaturatedQueuedCase(bool cancelByOperator)
+            {
+                var room = NewRoom(
+                    cancelByOperator ? "Queued cancel withdrawn" : "Queued deadline withdrawn",
+                    StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 1, 5, 32768));
+                var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+                int calls = 0;
+                var pA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must never run", []));
+                });
+                var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "must never run", []));
+                });
+
+                ModeTranscript? result = null;
+                bool returnedBeforeRelease = false;
+                Exception? threadError = null;
+                var blockers = new List<Task>();
+                using var releasePool = new ManualResetEventSlim(false);
+                var driverDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                // Run the entire pool-saturated phase on a dedicated OS thread with an inline SynchronizationContext.
+                // RunAllAsync awaits driverDone asynchronously so it does NOT hold a ThreadPool worker itself.
+                var driverThread = new Thread(() =>
+                {
+                    ThreadPool.GetMinThreads(out int origMinW, out int origMinIo);
+                    ThreadPool.GetMaxThreads(out int origMaxW, out int origMaxIo);
+                    int maxWorkers = Environment.ProcessorCount;
+                    try
+                    {
+                        SynchronizationContext.SetSynchronizationContext(new InlineSyncContext());
+                        ThreadPool.SetMinThreads(1, 1);
+                        ThreadPool.SetMaxThreads(maxWorkers, Math.Max(maxWorkers, origMaxIo));
+
+                        // Hold ThreadPool workers one-by-one until a newly queued probe cannot enter within 150 ms,
+                        // proving the pool is saturated regardless of core count or previously created workers.
+                        var satDeadline = Stopwatch.StartNew();
+                        while (satDeadline.Elapsed < TimeSpan.FromSeconds(5))
+                        {
+                            var entered = new ManualResetEventSlim(false);
+                            blockers.Add(Task.Run(() =>
+                            {
+                                entered.Set();
+                                releasePool.Wait();
+                            }));
+                            if (!entered.Wait(150))
+                                break;
+                        }
+
+                        using var opCts = new CancellationTokenSource();
+                        var driver = new ModeSessionDriver(okPolicy, [pA, pB], clock: clock, cleanupGrace: TimeSpan.FromMilliseconds(100));
+                        var runTask = driver.RunAsync(room, [validBrief], cancellation: opCts.Token);
+
+                        // By the time RunAsync returns its pending Task, executionTask is queued on the saturated pool.
+                        if (cancelByOperator)
+                        {
+                            opCts.Cancel();
+                        }
+                        else
+                        {
+                            clock.Advance(TimeSpan.FromMilliseconds(1000));
+                            clock.Advance(TimeSpan.FromMilliseconds(150));
+                        }
+
+                        returnedBeforeRelease = runTask.IsCompleted && !releasePool.IsSet;
+                        if (runTask.IsCompleted)
+                            result = runTask.GetAwaiter().GetResult();
+                        else
+                        {
+                            releasePool.Set();
+                            result = runTask.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                        }
+                    }
+                    catch (Exception ex) { threadError = ex; }
+                    finally
+                    {
+                        releasePool.Set();
+                        ThreadPool.SetMaxThreads(origMaxW, origMaxIo);
+                        ThreadPool.SetMinThreads(origMinW, origMinIo);
+                        driverDone.TrySetResult();
+                    }
+                }) { IsBackground = true };
+
+                driverThread.Start();
+                await driverDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                if (blockers.Count > 0)
+                    await Task.WhenAll(blockers).WaitAsync(TimeSpan.FromSeconds(5));
+                // Drain the queue after releasing the pool to prove the withdrawn turn never invokes the participant.
+                await Task.Run(() => { }).WaitAsync(TimeSpan.FromSeconds(5));
+                if (threadError is not null) throw threadError;
+                return (result!, returnedBeforeRelease, Volatile.Read(ref calls));
+            }
+
+            // 15a. Queued-but-unstarted turn under 1s deadline + 100ms grace settles TimedOut / provider.timeout with 0 calls/dispatches
+            {
+                var (tr, beforeRelease, calls) = await RunSaturatedQueuedCase(cancelByOperator: false);
+                Check(beforeRelease &&
+                      calls == 0 &&
+                      tr.DispatchedCapabilities.Length == 0 &&
+                      tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                      tr.SettledRecords.Length == 1 &&
+                      tr.SettledRecords[0].Settled.Status == TurnStatus.TimedOut &&
+                      tr.SettledRecords[0].DiagnosticCode == "provider.timeout" &&
+                      tr.Termination.Status == ModeRoomStatus.Paused &&
+                      tr.Termination.Reason == RoomReasons.TimedOut,
+                    "queued-but-unstarted turn withdrawn on 1s deadline settles TimedOut / provider.timeout with 0 calls, 0 dispatches after queue drain");
+            }
+
+            // 15b. Queued-but-unstarted turn withdrawn on operator cancel settles Cancelled / operatorCancel with 0 calls/dispatches
+            {
+                var (tr, beforeRelease, calls) = await RunSaturatedQueuedCase(cancelByOperator: true);
+                Check(beforeRelease &&
+                      calls == 0 &&
+                      tr.DispatchedCapabilities.Length == 0 &&
+                      tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                      tr.SettledRecords.Length == 1 &&
+                      tr.SettledRecords[0].Settled.Status == TurnStatus.Cancelled &&
+                      tr.Termination.Status == ModeRoomStatus.Cancelled &&
+                      tr.Termination.Reason == RoomReasons.OperatorCancel,
+                    "queued-but-unstarted turn withdrawn on operator cancel settles Cancelled / operatorCancel with 0 calls, 0 dispatches after queue drain");
+            }
+
+            // 15c. Paired control: participant actually starts and stays blocked past 1s deadline + 100ms grace -> Unknown / runtime.cleanup_unverified
+            {
+                var room = NewRoom(
+                    "Started-but-stalled control", StrategyRef.Roundtable,
+                    [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                    new LimitsV2(1, 2, 1, 5, 32768));
+                var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var stallGate = new TaskCompletionSource<ModeTurnOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int calls = 0;
+                var stalledA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    entered.TrySetResult();
+                    return stallGate.Task;
+                });
+                var quickB = new FakeParticipant(AgentB, (_, _, _, _, _, _) =>
+                    Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "B", [])));
+                try
+                {
+                    var runTask = new ModeSessionDriver(okPolicy, [stalledA, quickB], clock: clock, cleanupGrace: TimeSpan.FromMilliseconds(100))
+                        .RunAsync(room, [validBrief]);
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    clock.Advance(TimeSpan.FromMilliseconds(1000));
+                    clock.Advance(TimeSpan.FromMilliseconds(150));
+                    var tr = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                    Check(!stallGate.Task.IsCompleted &&
+                          Volatile.Read(ref calls) == 1 &&
+                          tr.DispatchedCapabilities.Length == 1 &&
+                          tr.Messages.All(m => m.SenderKind != SenderKind.Agent) &&
+                          tr.SettledRecords.Length == 1 &&
+                          tr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                          tr.SettledRecords[0].DiagnosticCode == ModeLifecycle.CleanupUnverifiedDiagnostic &&
+                          tr.Termination.Status == ModeRoomStatus.Paused &&
+                          tr.Termination.Reason == RoomReasons.TurnUnknown,
+                        "paired control: started-but-stalled participant past grace settles Unknown / runtime.cleanup_unverified with 1 call and 1 dispatch");
+                }
+                finally { stallGate.TrySetCanceled(); }
             }
         }
 
