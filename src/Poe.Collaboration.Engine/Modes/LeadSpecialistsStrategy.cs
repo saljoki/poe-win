@@ -1,30 +1,27 @@
 using System.Collections.Immutable;
 using Poe.Contracts;
+using Poe.Contracts.V2;
 
 namespace Poe.Collaboration.Engine.Modes;
 
 /// <summary>
-/// Lead-specialists collaboration strategy (<c>lead-specialists@1</c>).
+/// Lead-specialists collaboration strategy (<c>lead-specialists@1</c>), implementing C26 <see cref="IModeStrategy"/>.
 /// Requires exactly one <c>lead</c> seat and one to seven specialist seats.
-/// Round 1 runs lead framing first, followed by independent bounded specialist work (each specialist sees
-/// only the pre-start brief plus lead framing/directed guidance, never sibling specialists' round-1 outputs).
-/// Subsequent rounds alternate lead review and specialist revisions within <c>MaxRounds</c> and <c>MaxTurns</c>,
-/// finishing with lead synthesis that preserves unresolved specialist disagreements.
 /// </summary>
-public sealed class LeadSpecialistsStrategy : IModeStrategy
+public sealed class LeadSpecialistsStrategy : ICollaborationModeStrategy
 {
     public static readonly LeadSpecialistsStrategy Instance = new();
 
-    public StrategyRef Strategy => StrategyRef.LeadSpecialists;
+    public StrategyRef Strategy => ModeStrategies.LeadSpecialists;
     public ImmutableArray<string> Requires => [];
 
-    static (ModeSeat Lead, ImmutableArray<ModeSeat> Specialists) Partition(ModeRoomSpec room)
+    static (Seat Lead, ImmutableArray<Seat> Specialists) Partition(RoomSpec room)
     {
-        ModeSeat? lead = null;
-        var specialists = ImmutableArray.CreateBuilder<ModeSeat>();
+        Seat? lead = null;
+        var specialists = ImmutableArray.CreateBuilder<Seat>();
         foreach (var seat in room.Seats)
         {
-            if (seat.NormalizedRole == "lead")
+            if (ModeLifecycle.NormalizeRole(seat) == "lead")
             {
                 if (lead is not null) throw new ContractException(ErrorCode.InvalidInput);
                 lead = seat;
@@ -35,17 +32,17 @@ public sealed class LeadSpecialistsStrategy : IModeStrategy
         return (lead, specialists.ToImmutable());
     }
 
-    public void ValidateRoom(ModeRoomSpec room)
+    public void ValidateRoom(RoomSpec room, bool requireNew = false)
     {
         if (room is null) throw new ContractException(ErrorCode.InvalidInput);
-        room.Validate();
+        if (requireNew) room.ValidateNew(); else room.Validate();
         if (room.Strategy != Strategy) throw new ContractException(ErrorCode.InvalidInput);
         Partition(room);
     }
 
-    public ModeSlot? Next(ModeRoomSpec room, ImmutableArray<SettledModeSlot> settled)
+    public Slot? Next(RoomSpec room, ImmutableArray<SettledSlot> settled)
     {
-        ValidateRoom(room);
+        ValidateRoom(room, requireNew: false);
         var (lead, specialists) = Partition(room);
         int slot = ModeLifecycle.CountSuccesses(room, settled);
         int seatsPerRound = 1 + specialists.Length;
@@ -54,52 +51,53 @@ public sealed class LeadSpecialistsStrategy : IModeStrategy
         if (slot >= totalSlots) return null;
 
         if (slot == regular)
-            return new(lead.AgentId, room.Limits.MaxRounds, TurnPurpose.Synthesis, lead.Role, "lead-synthesis");
+            return new(lead.AgentId, room.Limits.MaxRounds, TurnPurpose.Synthesis, lead.Role);
 
         int round = Math.Min(slot / seatsPerRound + 1, room.Limits.MaxRounds);
         int offset = slot % seatsPerRound;
         if (offset == 0)
         {
             bool framing = round == 1;
-            return new(
-                lead.AgentId,
-                round,
-                framing ? TurnPurpose.InitialAssessment : TurnPurpose.PeerReply,
-                lead.Role,
-                framing ? "lead-framing" : "lead-review");
+            return new(lead.AgentId, round, framing ? TurnPurpose.InitialAssessment : TurnPurpose.PeerReply, lead.Role);
         }
 
         var specialist = specialists[offset - 1];
         bool initialWork = round == 1;
-        return new(
-            specialist.AgentId,
-            round,
-            initialWork ? TurnPurpose.InitialAssessment : TurnPurpose.PeerReply,
-            specialist.Role,
-            initialWork ? "specialist-work" : "specialist-revision");
+        return new(specialist.AgentId, round, initialWork ? TurnPurpose.InitialAssessment : TurnPurpose.PeerReply, specialist.Role);
+    }
+
+    public string DescribePhase(RoomSpec room, Slot slot)
+    {
+        var (lead, _) = Partition(room);
+        bool isLead = slot.AgentId == lead.AgentId;
+        return slot.Purpose switch
+        {
+            TurnPurpose.Synthesis => "lead-synthesis",
+            TurnPurpose.InitialAssessment => isLead ? "lead-framing" : "specialist-work",
+            _ => isLead ? "lead-review" : "specialist-revision"
+        };
     }
 
     public ImmutableArray<ModeMessage> FilterContext(
-        ModeRoomSpec room,
-        ModeSlot slot,
+        RoomSpec room,
+        Slot slot,
         IReadOnlyList<ModeMessage> history,
         long preStartCutoff)
     {
         var (lead, _) = Partition(room);
+        string phase = DescribePhase(room, slot);
         var result = ImmutableArray.CreateBuilder<ModeMessage>();
 
         foreach (var message in history)
         {
             if (!ModeLifecycle.IsBaseVisible(message, slot.AgentId)) continue;
 
-            if (slot.Phase == "lead-framing")
+            if (phase == "lead-framing")
             {
                 if (message.Sequence >= preStartCutoff) continue;
             }
-            else if (slot.Phase == "specialist-work")
+            else if (phase == "specialist-work")
             {
-                // Specialists in round 1 see the frozen brief plus the lead's framing (broadcast or
-                // directed to them), never sibling specialists' round-1 outputs.
                 bool inBrief = message.Sequence < preStartCutoff;
                 bool isLeadFraming = message.SenderKind == SenderKind.Agent &&
                                      message.SenderId == lead.AgentId &&
@@ -113,18 +111,29 @@ public sealed class LeadSpecialistsStrategy : IModeStrategy
         return result.ToImmutable();
     }
 
-    public ImmutableHashSet<string>? SeatCapabilityCeiling(ModeSeat seat) => null;
+    public ImmutableHashSet<string>? SeatCapabilityCeiling(Seat seat) => null;
 
     public ModeOutcomeDecision EvaluateOutcome(
-        ModeRoomSpec room,
-        ModeSlot slot,
+        RoomSpec room,
+        Slot slot,
         ModeTurnOutcome outcome,
         IReadOnlyList<ModeMessage> visiblePriorHistory,
         ModeEvidenceCatalog evidenceCatalog)
     {
+        if (outcome.Status == TurnStatus.Unknown)
+        {
+            var sanitized = ModeLifecycle.SanitizeUnknownOutcome(outcome);
+            return new(true, sanitized, sanitized.DiagnosticCode);
+        }
         outcome.Validate();
         if (outcome.Status != TurnStatus.Success)
-            return new(true, outcome, outcome.DiagnosticCode);
+        {
+            var safeCode = ModeLifecycle.SanitizeProviderDiagnostic(outcome.DiagnosticCode, allowNull: true);
+            return new(true, outcome with { DiagnosticCode = safeCode }, safeCode);
+        }
+
+        string? diag = ModeLifecycle.SanitizeProviderDiagnostic(outcome.DiagnosticCode, allowNull: true);
+        outcome = outcome with { DiagnosticCode = diag };
 
         if (!ModeLifecycle.HasValidAudience(room, outcome))
         {

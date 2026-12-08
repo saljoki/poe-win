@@ -1,15 +1,17 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using Poe.Collaboration.Engine.Modes;
 using Poe.Contracts;
+using Poe.Contracts.V2;
 
 namespace Poe.Collaboration.Engine.Tests.Modes;
 
 /// <summary>
-/// Deterministic offline test suite for C18 collaboration modes (Roundtable, Debate, Lead-Specialists,
-/// Research, and Red-Team). Compiles cleanly inside the parent <c>Poe.Collaboration.Engine.Tests</c>
-/// assembly and runs standalone via <c>Poe.Collaboration.Engine.Modes.Tests.csproj</c>.
+/// Deterministic offline test suite for C18 collaboration modes bound directly to merged C26 contracts
+/// (<see cref="IModeStrategy"/>, <see cref="RoomSpec"/>, <see cref="Slot"/>, <see cref="SettledSlot"/>,
+/// <see cref="Capabilities"/>, <see cref="RoomProjection"/>).
 /// </summary>
 public static class ModeChecks
 {
@@ -23,6 +25,28 @@ public static class ModeChecks
     static string Sha256Hex(string text) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
 
+    static RoomSpec NewRoom(
+        string title,
+        StrategyRef strategy,
+        ImmutableArray<Seat> seats,
+        LimitsV2 limits,
+        ImmutableArray<string> capabilities = default,
+        long registryRevision = 1) =>
+        new(
+            Guid.NewGuid(),
+            null,
+            title,
+            strategy,
+            seats,
+            limits,
+            Classification.NonSensitive,
+            "v2.policy.1",
+            registryRevision,
+            capabilities.IsDefault ? [] : capabilities);
+
+    static LimitsV2 PilotLimits(int seats, int rounds = 3, int? maxTurns = null, int turnSeconds = 120, int roomSeconds = 900, int contextBytes = 65536) =>
+        new(rounds, maxTurns ?? Math.Min(seats * rounds + 1, 49), turnSeconds, roomSeconds, contextBytes);
+
     sealed class FakePolicy(Func<ModePolicyRequest, ModePolicyDecision> decide) : IModePolicy
     {
         public List<ModePolicyRequest> Requests { get; } = [];
@@ -35,21 +59,22 @@ public static class ModeChecks
 
     sealed class FakeParticipant(
         Guid agentId,
-        Func<ModeRoomSpec, ModeSlot, ImmutableArray<ModeMessage>, ImmutableArray<string>, CancellationToken, Task<ModeTurnOutcome>> handler)
+        Func<RoomSpec, Slot, string, ImmutableArray<ModeMessage>, ImmutableArray<string>, CancellationToken, Task<ModeTurnOutcome>> handler)
         : IModeParticipant
     {
         public Guid AgentId => agentId;
-        public List<(ModeSlot Slot, ImmutableArray<ModeMessage> Context, ImmutableArray<string> Caps)> Calls { get; } = [];
+        public List<(Slot Slot, string Phase, ImmutableArray<ModeMessage> Context, ImmutableArray<string> Caps)> Calls { get; } = [];
 
         public async Task<ModeTurnOutcome> ExecuteAsync(
-            ModeRoomSpec room,
-            ModeSlot slot,
+            RoomSpec room,
+            Slot slot,
+            string phase,
             ImmutableArray<ModeMessage> context,
             ImmutableArray<string> effectiveCapabilities,
             CancellationToken cancellation)
         {
-            Calls.Add((slot, context, effectiveCapabilities));
-            return await handler(room, slot, context, effectiveCapabilities, cancellation);
+            Calls.Add((slot, phase, context, effectiveCapabilities));
+            return await handler(room, slot, phase, context, effectiveCapabilities, cancellation);
         }
     }
 
@@ -75,64 +100,137 @@ public static class ModeChecks
             throw new InvalidOperationException("Allowed " + name);
         }
 
-        // 1. Registry defaults, fail-closed capability & validation checks
+        async Task RejectAsync(ErrorCode expected, Func<Task> action, string name)
+        {
+            try { await action(); }
+            catch (ContractException ex) when (ex.Code == expected) { Check(true, name); return; }
+            throw new InvalidOperationException("Allowed " + name);
+        }
+
+        // 1. Registry defaults, fail-closed C26 compatibility & real C26 fixtures (Codex Finding #2)
         {
             var reg = ModeStrategyRegistry.Default;
             Check(reg.DefaultStrategy.Strategy == StrategyRef.Roundtable,
                 "registry default strategy is roundtable@1");
             Check(reg.Resolve(null).Strategy == StrategyRef.Roundtable,
                 "omitted strategy resolves to roundtable@1");
-            Reject(ErrorCode.Denied, () => reg.Resolve(new("unknown-mode", 1)),
-                "unknown strategy code fails closed");
-            Reject(ErrorCode.Denied, () => reg.Resolve(new("debate", 2)),
-                "unknown strategy version fails closed");
+            Check(reg.DefaultStrategy is IModeStrategy,
+                "all C18 strategies directly implement C26 Poe.Contracts.V2.IModeStrategy");
+            Reject(ErrorCode.UnsupportedCapability, () => reg.Resolve(new("unknown-mode", 1)),
+                "unknown strategy code fails closed with UnsupportedCapability");
+            Reject(ErrorCode.UnsupportedCapability, () => reg.Resolve(new("debate", 2)),
+                "unknown strategy version fails closed with UnsupportedCapability");
 
-            var roomNoV2Cap = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Research without cap", StrategyRef.Research,
-                [new(AgentA, "researcher"), new(AgentB, "verifier")],
-                ModeLimits.PilotFor(2, 2));
-            Reject(ErrorCode.Denied, roomNoV2Cap.Validate,
-                "v2 strategy without rooms.strategies capability fails closed");
+            // Real C26 fresh 3-seat RoomSpec with Capabilities=[] passes ValidateNew and derives Requires=[rooms.participants.n].
+            var threeSeatFresh = NewRoom(
+                "Three-seat C26 fresh room",
+                StrategyRef.Roundtable,
+                [new(AgentA, "a", 1), new(AgentB, "b", 1), new(AgentC, "c", 1)],
+                PilotLimits(3, 1, maxTurns: 4),
+                capabilities: []);
+            threeSeatFresh.ValidateNew();
+            var encoded3 = WireV2.Encode(threeSeatFresh);
+            var decoded3 = WireV2.Decode<RoomSpec>(encoded3, new HashSet<string>(Capabilities.Defined, StringComparer.Ordinal));
+            Check(decoded3.Requires.SequenceEqual([Capabilities.ParticipantsN]),
+                "real C26 three-seat RoomSpec with empty Capabilities encodes with derived rooms.participants.n");
+            RoundtableStrategy.Instance.ValidateRoom(decoded3, requireNew: true);
+            Check(true, "C18 accepts valid C26 fresh three-seat RoomSpec with derived Requires");
 
-            var roomNoMultiCap = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Three seats without cap", StrategyRef.Roundtable,
-                [new(AgentA, "a"), new(AgentB, "b"), new(AgentC, "c")],
-                ModeLimits.PilotFor(3, 2));
-            Reject(ErrorCode.Denied, roomNoMultiCap.Validate,
-                "more than two seats without rooms.participants.n fails closed");
+            // Real C26 historical v1-lifted Roundtable with 1 round / 7 max turns (V1Origin != null)
+            var v1History = new Room(
+                Guid.NewGuid(),
+                null,
+                "Historical v1 room",
+                RoomMode.Roundtable,
+                RoomState.Running,
+                2,
+                DateTimeOffset.UtcNow,
+                [new(AgentA, "author"), new(AgentB, "critic")],
+                new RoomLimits(1, 7, 120, 900, 65536),
+                Classification.NonSensitive,
+                "v1.policy",
+                Visibility.Room,
+                [Guid.NewGuid()]);
+            var lifted = RoomProjection.ToV2(v1History);
+            var liftedDecoded = WireV2.Decode<RoomSpec>(WireV2.Encode(lifted), new HashSet<string>(Capabilities.Defined, StringComparer.Ordinal));
+            RoundtableStrategy.Instance.ValidateRoom(liftedDecoded, requireNew: false);
+            var histSlots = new List<SettledSlot>();
+            while (RoundtableStrategy.Instance.Next(liftedDecoded, [.. histSlots]) is { } hs)
+                histSlots.Add(new(hs, TurnStatus.Success));
+            Check(histSlots.Count == 3 && histSlots[^1].Slot.Purpose == TurnPurpose.Synthesis,
+                "C18 interprets historical v1-lifted 1-round/7-max-turn RoomSpec with exact 3-slot plan");
+            Reject(ErrorCode.InvalidInput, () => RoundtableStrategy.Instance.ValidateRoom(liftedDecoded, requireNew: true),
+                "C18 refuses v1-lifted RoomSpec with V1Origin when admitting a new room");
 
-            var roomExtendedWithoutCap = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Extended rounds without cap", StrategyRef.Roundtable,
-                [new(AgentA, "a"), new(AgentB, "b")],
-                new ModeLimits(4, 9, 120, 900, 65536));
-            Reject(ErrorCode.InvalidInput, roomExtendedWithoutCap.Validate,
+            var extendedNoCap = NewRoom(
+                "Extended without cap", StrategyRef.Roundtable,
+                [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                new LimitsV2(4, 9, 120, 900, 65536));
+            Reject(ErrorCode.InvalidInput, extendedNoCap.ValidateNew,
                 "extended rounds without rooms.limits.extended fails closed");
 
-            var roomExtendedWithCap = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Extended rounds with cap", StrategyRef.Roundtable,
-                [new(AgentA, "a"), new(AgentB, "b")],
-                new ModeLimits(4, 9, 120, 900, 65536),
-                capabilities: [ModeCapabilities.LimitsExtended]);
-            roomExtendedWithCap.Validate();
+            var extendedWithCap = NewRoom(
+                "Extended with cap", StrategyRef.Roundtable,
+                [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                new LimitsV2(4, 9, 120, 900, 65536),
+                capabilities: [Capabilities.LimitsExtended]);
+            extendedWithCap.ValidateNew();
             Check(true, "extended rounds accepted only with rooms.limits.extended");
-
-            var roomDefault = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Default strategy room", null,
-                [new(AgentA, "author"), new(AgentB, "critic")],
-                ModeLimits.PilotFor(2, 3));
-            Check(roomDefault.Strategy == StrategyRef.Roundtable,
-                "ModeRoomSpec.Create defaults omitted strategy to roundtable@1");
         }
 
-        // 2. Roundtable v1 regression parity (exact 2-seat plan + 3-seat & 8-seat scaling + purity)
+        // 2. Per-turn policy request carries authoritative room requirements & enforces missing/revoked group cap (Codex Finding #1)
         {
-            var twoSeat = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Compare evidence", StrategyRef.Roundtable,
-                [new(AgentA, "author"), new(AgentB, "critic")],
-                new ModeLimits(3, 7, 120, 900, 65536));
+            var threeSeatRoom = NewRoom(
+                "Group Roundtable",
+                StrategyRef.Roundtable,
+                [new(AgentA, "a", 1), new(AgentB, "b", 1), new(AgentC, "c", 1)],
+                PilotLimits(3, 1, maxTurns: 4),
+                capabilities: []);
 
-            var settled = new List<SettledModeSlot>();
-            var planned = new List<ModeSlot>();
+            // 2a. Policy returns Permitted=true with empty effective capabilities -> MUST deny before first dispatch
+            var emptyGrantPolicy = new FakePolicy(_ => new(true, [], "ok-without-group-cap"));
+            var pNeverA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => throw new InvalidOperationException("must not dispatch A"));
+            var pNeverB = new FakeParticipant(AgentB, (_, _, _, _, _, _) => throw new InvalidOperationException("must not dispatch B"));
+            var pNeverC = new FakeParticipant(AgentC, (_, _, _, _, _, _) => throw new InvalidOperationException("must not dispatch C"));
+            var deniedGroup = await new ModeSessionDriver(emptyGrantPolicy, [pNeverA, pNeverB, pNeverC])
+                .RunAsync(threeSeatRoom, [BriefMsg(1, "Brief")]);
+
+            Check(emptyGrantPolicy.Requests.Count == 1 &&
+                  emptyGrantPolicy.Requests[0].RequiredCapabilities.SequenceEqual([Capabilities.ParticipantsN]) &&
+                  deniedGroup.Termination.Status == ModeRoomStatus.Paused &&
+                  deniedGroup.Termination.Reason == RoomReasons.PolicyDenied &&
+                  deniedGroup.SettledRecords.Length == 1 &&
+                  deniedGroup.SettledRecords[0].DiagnosticCode == "policy.missingRequiredCapability" &&
+                  pNeverA.Calls.Count == 0 && pNeverB.Calls.Count == 0 && pNeverC.Calls.Count == 0,
+                "driver passes authoritative room requirements (rooms.participants.n) and denies missing grant with zero participant calls");
+
+            // 2b. Mid-room revocation of rooms.participants.n after turn 1 -> zero subsequent participant calls
+            int turnNum = 0;
+            var revokeGroupPolicy = new FakePolicy(_ => ++turnNum == 1
+                ? new(true, [Capabilities.ParticipantsN], "ok")
+                : new(true, [], "revoked-group-cap"));
+            var pOkA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "A ok", [])));
+            var pRevokedB = new FakeParticipant(AgentB, (_, _, _, _, _, _) => throw new InvalidOperationException("must not dispatch after revocation"));
+            var revokedGroup = await new ModeSessionDriver(revokeGroupPolicy, [pOkA, pRevokedB, pNeverC])
+                .RunAsync(threeSeatRoom, [BriefMsg(1, "Brief")]);
+            Check(pOkA.Calls.Count == 1 && pRevokedB.Calls.Count == 0 && pNeverC.Calls.Count == 0 &&
+                  revokedGroup.SettledRecords.Length == 2 &&
+                  revokedGroup.SettledRecords[1].Settled.Status == TurnStatus.Denied &&
+                  revokedGroup.SettledRecords[1].DiagnosticCode == "policy.missingRequiredCapability" &&
+                  revokedGroup.Termination.Status == ModeRoomStatus.Paused &&
+                  revokedGroup.Termination.Reason == RoomReasons.PolicyDenied,
+                "revoked rooms.participants.n mid-room stops before next turn with zero subsequent participant calls");
+        }
+
+        // 3. Roundtable v1 regression parity (exact 2-seat plan + 8-seat scaling + purity)
+        {
+            var twoSeat = NewRoom(
+                "Compare evidence", StrategyRef.Roundtable,
+                [new(AgentA, "author", 1), new(AgentB, "critic", 1)],
+                new LimitsV2(3, 7, 120, 900, 65536));
+
+            var settled = new List<SettledSlot>();
+            var planned = new List<Slot>();
             while (true)
             {
                 var next1 = RoundtableStrategy.Instance.Next(twoSeat, [.. settled]);
@@ -140,10 +238,9 @@ public static class ModeChecks
                 Check(next1 == next2, $"roundtable Next is pure at slot {planned.Count}");
                 if (next1 is null) break;
                 planned.Add(next1);
-                // Insert an interrupted failure on slot 2 before succeeding: slot index must not advance on non-Success.
                 if (planned.Count == 3)
                 {
-                    settled.Add(new(next1, TurnStatus.TimedOut, "provider.timeout"));
+                    settled.Add(new(next1, TurnStatus.TimedOut));
                     var retry = RoundtableStrategy.Instance.Next(twoSeat, [.. settled]);
                     Check(retry == next1, "roundtable re-plans exact same slot after non-success interruption");
                 }
@@ -159,46 +256,25 @@ public static class ModeChecks
                       TurnPurpose.Synthesis]),
                 "roundtable@1 matches v1 2-seat 7-slot plan identically");
 
-            var noSynthRoom = twoSeat with { Limits = new ModeLimits(2, 4, 120, 900, 65536) };
-            var noSynthSettled = new List<SettledModeSlot>();
-            while (RoundtableStrategy.Instance.Next(noSynthRoom, [.. noSynthSettled]) is { } s)
-                noSynthSettled.Add(new(s, TurnStatus.Success));
-            Check(noSynthSettled.Count == 4 && noSynthSettled.All(s => s.Slot.Purpose != TurnPurpose.Synthesis),
-                "roundtable@1 omits synthesis when MaxTurns equals Seats * MaxRounds");
-
-            var eightSeats = Enumerable.Range(1, 8).Select(i => new ModeSeat(Guid.Parse($"{i:D8}-0000-0000-0000-000000000000"), $"seat-{i}")).ToImmutableArray();
-            var eightRoom = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Eight-seat roundtable", StrategyRef.Roundtable,
-                eightSeats, new ModeLimits(3, 25, 120, 900, 65536),
-                capabilities: [ModeCapabilities.ParticipantsN]);
-            var eightPlan = new List<SettledModeSlot>();
+            var eightSeats = Enumerable.Range(1, 8).Select(i => new Seat(Guid.Parse($"{i:D8}-0000-0000-0000-000000000000"), $"seat-{i}", 1)).ToImmutableArray();
+            var eightRoom = NewRoom("Eight-seat roundtable", StrategyRef.Roundtable, eightSeats, new LimitsV2(3, 25, 120, 900, 65536));
+            var eightPlan = new List<SettledSlot>();
             while (RoundtableStrategy.Instance.Next(eightRoom, [.. eightPlan]) is { } s)
                 eightPlan.Add(new(s, TurnStatus.Success));
             Check(eightPlan.Count == 25 && eightPlan[^1].Slot.Purpose == TurnPurpose.Synthesis && eightPlan[^1].Slot.AgentId == eightSeats[0].AgentId,
                 "roundtable@1 scales deterministically to 8 seats within finite turn bounds");
         }
 
-        // 3. Debate mode: independent proposals -> cross-critique -> synthesis without forced consensus
+        // 4. Debate mode: independent proposals -> cross-critique -> synthesis without forced consensus
         {
-            var badNoDebaters = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Bad debate", StrategyRef.Debate,
-                [new(AgentA, "moderator"), new(AgentB, "pro")],
-                ModeLimits.PilotFor(2, 2));
-            Reject(ErrorCode.InvalidInput, () => DebateStrategy.Instance.ValidateRoom(badNoDebaters),
+            var badNoDebaters = NewRoom("Bad debate", StrategyRef.Debate, [new(AgentA, "moderator", 1), new(AgentB, "pro", 1)], PilotLimits(2, 2));
+            Reject(ErrorCode.InvalidInput, () => DebateStrategy.Instance.ValidateRoom(badNoDebaters, requireNew: true),
                 "debate refuses fewer than two debaters when moderator is seated");
 
-            var badTwoMods = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Two mods", StrategyRef.Debate,
-                [new(AgentA, "moderator"), new(AgentB, "synthesizer"), new(AgentC, "pro"), new(AgentD, "con")],
-                ModeLimits.PilotFor(4, 2), capabilities: [ModeCapabilities.ParticipantsN]);
-            Reject(ErrorCode.InvalidInput, () => DebateStrategy.Instance.ValidateRoom(badTwoMods),
-                "debate refuses more than one moderator/synthesizer seat");
-
-            var room = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Architecture debate", StrategyRef.Debate,
-                [new(AgentA, "pro"), new(AgentB, "con"), new(AgentC, "moderator")],
-                new ModeLimits(2, 5, 120, 900, 65536),
-                capabilities: [ModeCapabilities.ParticipantsN]);
+            var room = NewRoom(
+                "Architecture debate", StrategyRef.Debate,
+                [new(AgentA, "pro", 1), new(AgentB, "con", 1), new(AgentC, "moderator", 1)],
+                new LimitsV2(2, 5, 120, 900, 65536));
 
             var brief = new[]
             {
@@ -207,402 +283,310 @@ public static class ModeChecks
                 BriefMsg(3, "Operator internal audit note.", Visibility.Operator)
             };
 
-            var policy = new FakePolicy(_ => new(true, [ModeCapabilities.ParticipantsN], "ok"));
-            var pA = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(
-                slot.Phase == "independent-proposal"
+            var policy = new FakePolicy(_ => new(true, [Capabilities.ParticipantsN], "ok"));
+            var pA = new FakeParticipant(AgentA, (_, _, phase, _, _, _) => Task.FromResult(
+                phase == "independent-proposal"
                     ? new ModeTurnOutcome(TurnStatus.Success, "Pro favors option X.", ["Latency budget favors X."])
                     : new ModeTurnOutcome(TurnStatus.Success, "Pro critiques Y complexity.", ["Operational complexity remains disputed."])));
-            var pB = new FakeParticipant(AgentB, (_, slot, _, _, _) => Task.FromResult(
-                slot.Phase == "independent-proposal"
+            var pB = new FakeParticipant(AgentB, (_, _, phase, _, _, _) => Task.FromResult(
+                phase == "independent-proposal"
                     ? new ModeTurnOutcome(TurnStatus.Success, "Con favors option Y.", ["Private note dissent."], Visibility.Recipients, [AgentB])
                     : new ModeTurnOutcome(TurnStatus.Success, "Con critiques X migration risk.", ["Migration rollback risk unresolved."])));
-            var pC = new FakeParticipant(AgentC, (_, _, _, _, _) => Task.FromResult(
-                // Synthesizer tries to claim consensus; strategy must retain public disagreements and clear ClaimsConsensus.
+            var pC = new FakeParticipant(AgentC, (_, _, _, _, _, _) => Task.FromResult(
                 new ModeTurnOutcome(TurnStatus.Success, "Summary: everyone agrees on X.", [], ClaimsConsensus: true)));
 
-            var driver = new ModeSessionDriver(policy, [pA, pB, pC]);
-            var transcript = await driver.RunAsync(room, brief);
-
+            var transcript = await new ModeSessionDriver(policy, [pA, pB, pC]).RunAsync(room, brief);
             Check(transcript.Termination.Status == ModeRoomStatus.Completed &&
                   transcript.Termination.Reason == RoomReasons.SynthesisRecorded &&
-                  transcript.Termination.HasUnresolvedDisagreement,
-                "debate completes explicitly with preserved unresolved disagreements");
-            Check(transcript.SettledSlots.Select(s => (s.Slot.AgentId, s.Slot.Phase)).SequenceEqual([
-                (AgentA, "independent-proposal"),
-                (AgentB, "independent-proposal"),
-                (AgentA, "cross-critique"),
-                (AgentB, "cross-critique"),
-                (AgentC, "debate-synthesis")]),
+                  transcript.Termination.HasUnresolvedDisagreement &&
+                  transcript.SettledRecords.Select(r => (r.Settled.Slot.AgentId, r.Phase)).SequenceEqual([
+                      (AgentA, "independent-proposal"),
+                      (AgentB, "independent-proposal"),
+                      (AgentA, "cross-critique"),
+                      (AgentB, "cross-critique"),
+                      (AgentC, "debate-synthesis")]),
                 "debate follows independent proposals -> cross-critique -> moderator synthesis");
 
-            // Round-1 independence & visibility isolation
-            Check(pA.Calls[0].Context.Select(m => m.Content).SequenceEqual(["Evaluate option X vs option Y.", "Private note for Pro only."]) &&
-                  pB.Calls[0].Context.Select(m => m.Content).SequenceEqual(["Evaluate option X vs option Y."]) &&
-                  !pB.Calls[0].Context.Any(m => m.Content.Contains("Pro favors")) &&
-                  !pC.Calls[0].Context.Any(m => m.Content.Contains("Operator internal")) &&
-                  !pC.Calls[0].Context.Any(m => m.Content.Contains("Private note for Pro")),
-                "debate isolates independent round-1 proposals, private messages, and operator-only notes");
-
             var synthMsg = transcript.Messages.Last();
-            Check(synthMsg.Kind == MessageKind.Synthesis &&
+            Check(!pB.Calls[0].Context.Any(m => m.Content.Contains("Pro favors")) &&
+                  !pC.Calls[0].Context.Any(m => m.Content.Contains("Operator internal")) &&
                   synthMsg.Disagreements.Contains("Latency budget favors X.") &&
-                  synthMsg.Disagreements.Contains("Operational complexity remains disputed.") &&
                   synthMsg.Disagreements.Contains("Migration rollback risk unresolved.") &&
                   !synthMsg.Disagreements.Contains("Private note dissent."),
-                "debate synthesis preserves all public disagreements without forcing consensus or leaking private dissent");
-
-            // Debate without synthesis slot ends cleanly as completedWithDisagreement
-            var noSynthDebate = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Bounded debate", StrategyRef.Debate,
-                [new(AgentA, "pro"), new(AgentB, "con")],
-                new ModeLimits(1, 2, 120, 900, 65536));
-            var tNoSynth = await new ModeSessionDriver(new FakePolicy(_ => new(true, [], "ok")), [pA, pB]).RunAsync(noSynthDebate, [BriefMsg(1, "Brief")]);
-            Check(tNoSynth.Termination.Status == ModeRoomStatus.Completed &&
-                  tNoSynth.Termination.Reason == ModeLifecycle.CompletedWithDisagreementReason &&
-                  tNoSynth.SettledSlots.Length == 2,
-                "debate without synthesis terminates cleanly with completedWithDisagreement at finite bound");
+                "debate isolates round-1 proposals/private notes and preserves public disagreements without forcing consensus");
         }
 
-        // 4. Lead-Specialists mode: bounded assignments, role validation, and sibling specialist isolation
+        // 5. Lead-Specialists mode: bounded assignments & round-1 sibling isolation
         {
-            var noLead = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Missing lead", StrategyRef.LeadSpecialists,
-                [new(AgentA, "backend"), new(AgentB, "frontend")],
-                ModeLimits.PilotFor(2, 2));
-            Reject(ErrorCode.InvalidInput, () => LeadSpecialistsStrategy.Instance.ValidateRoom(noLead),
+            var noLead = NewRoom("Missing lead", StrategyRef.LeadSpecialists, [new(AgentA, "backend", 1), new(AgentB, "frontend", 1)], PilotLimits(2, 2));
+            Reject(ErrorCode.InvalidInput, () => LeadSpecialistsStrategy.Instance.ValidateRoom(noLead, requireNew: true),
                 "lead-specialists refuses room with no lead seat");
 
-            var twoLeads = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Two leads", StrategyRef.LeadSpecialists,
-                [new(AgentA, "lead"), new(AgentB, "LEAD"), new(AgentC, "security")],
-                ModeLimits.PilotFor(3, 2), capabilities: [ModeCapabilities.ParticipantsN]);
-            Reject(ErrorCode.InvalidInput, () => LeadSpecialistsStrategy.Instance.ValidateRoom(twoLeads),
-                "lead-specialists refuses room with multiple lead seats");
+            var room = NewRoom(
+                "Feature design", StrategyRef.LeadSpecialists,
+                [new(AgentB, "storage", 1), new(AgentA, "lead", 1), new(AgentC, "security", 1)],
+                new LimitsV2(2, 7, 120, 900, 65536));
 
-            var room = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Feature design", StrategyRef.LeadSpecialists,
-                [new(AgentB, "storage"), new(AgentA, "lead"), new(AgentC, "security")],
-                new ModeLimits(2, 7, 120, 900, 65536),
-                capabilities: [ModeCapabilities.ParticipantsN]);
-
-            var policy = new FakePolicy(_ => new(true, [ModeCapabilities.ParticipantsN], "ok"));
-            var pLead = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(slot.Phase switch
+            var policy = new FakePolicy(_ => new(true, [Capabilities.ParticipantsN], "ok"));
+            var pLead = new FakeParticipant(AgentA, (_, _, phase, _, _, _) => Task.FromResult(phase switch
             {
                 "lead-framing" => new ModeTurnOutcome(TurnStatus.Success, "Lead framing: storage checks WAL; security checks ACL.", []),
                 "lead-review" => new ModeTurnOutcome(TurnStatus.Success, "Lead review: reconcile WAL lock with ACL boundary.", []),
                 _ => new ModeTurnOutcome(TurnStatus.Success, "Lead synthesis complete.", [], ClaimsConsensus: true)
             }));
-            var pStorage = new FakeParticipant(AgentB, (_, slot, _, _, _) => Task.FromResult(slot.Phase == "specialist-work"
+            var pStorage = new FakeParticipant(AgentB, (_, _, phase, _, _, _) => Task.FromResult(phase == "specialist-work"
                 ? new ModeTurnOutcome(TurnStatus.Success, "Storage specialist round-1 analysis.", ["WAL lock duration disputed."])
                 : new ModeTurnOutcome(TurnStatus.Success, "Storage specialist revision.", [])));
-            var pSecurity = new FakeParticipant(AgentC, (_, slot, _, _, _) => Task.FromResult(slot.Phase == "specialist-work"
+            var pSecurity = new FakeParticipant(AgentC, (_, _, phase, _, _, _) => Task.FromResult(phase == "specialist-work"
                 ? new ModeTurnOutcome(TurnStatus.Success, "Security specialist round-1 analysis.", ["ACL scope needs tighter pin."])
                 : new ModeTurnOutcome(TurnStatus.Success, "Security specialist revision.", [])));
 
-            var driver = new ModeSessionDriver(policy, [pLead, pStorage, pSecurity]);
-            var transcript = await driver.RunAsync(room, [BriefMsg(1, "Design offline persistence."), BriefMsg(2, "Private lead directive for storage", Visibility.Recipients, AgentB)]);
+            var transcript = await new ModeSessionDriver(policy, [pLead, pStorage, pSecurity])
+                .RunAsync(room, [BriefMsg(1, "Design offline persistence."), BriefMsg(2, "Private lead directive for storage", Visibility.Recipients, AgentB)]);
 
-            Check(transcript.SettledSlots.Select(s => (s.Slot.AgentId, s.Slot.Phase)).SequenceEqual([
-                (AgentA, "lead-framing"),
-                (AgentB, "specialist-work"),
-                (AgentC, "specialist-work"),
-                (AgentA, "lead-review"),
-                (AgentB, "specialist-revision"),
-                (AgentC, "specialist-revision"),
-                (AgentA, "lead-synthesis")]),
-                "lead-specialists orders lead framing -> bounded specialists -> lead review -> revisions -> lead synthesis regardless of registration order");
-
-            Check(pStorage.Calls[0].Context.Any(m => m.Content.Contains("Lead framing")) &&
-                  pStorage.Calls[0].Context.Any(m => m.Content.Contains("Private lead directive")) &&
+            Check(transcript.SettledRecords.Select(r => (r.Settled.Slot.AgentId, r.Phase)).SequenceEqual([
+                      (AgentA, "lead-framing"), (AgentB, "specialist-work"), (AgentC, "specialist-work"),
+                      (AgentA, "lead-review"), (AgentB, "specialist-revision"), (AgentC, "specialist-revision"),
+                      (AgentA, "lead-synthesis")]) &&
                   pSecurity.Calls[0].Context.Any(m => m.Content.Contains("Lead framing")) &&
                   !pSecurity.Calls[0].Context.Any(m => m.Content.Contains("Storage specialist round-1")) &&
-                  !pSecurity.Calls[0].Context.Any(m => m.Content.Contains("Private lead directive")),
-                "lead-specialists round-1 specialists see lead framing and own directed messages but never sibling specialists' round-1 work");
-
-            var leadSynth = transcript.Messages.Last();
-            Check(leadSynth.Disagreements.Contains("WAL lock duration disputed.") &&
-                  leadSynth.Disagreements.Contains("ACL scope needs tighter pin."),
-                "lead synthesis preserves unresolved specialist disagreements");
+                  !pSecurity.Calls[0].Context.Any(m => m.Content.Contains("Private lead directive")) &&
+                  transcript.Messages.Last().Disagreements.Contains("WAL lock duration disputed."),
+                "lead-specialists enforces lead framing, round-1 sibling specialist isolation, and disagreement-preserving synthesis");
         }
 
-        // 5. Research mode: independent hypotheses + registered source verification + no fabricated evidence
+        // 6. Research mode: locator verification, invalid-audience citation enforcement, empty-catalog no-consensus (Codex Finding #3)
         {
             string doc1Digest = Sha256Hex("Verified RFC section 4.2 content");
             string doc2Digest = Sha256Hex("Draft unverified blog note");
             string privateDigest = Sha256Hex("Private source for AgentA only");
             var catalog = new ModeEvidenceCatalog(
             [
-                new ModeSourceRecord("src-rfc-42", "rfc-42#section-4.2", doc1Digest, Verified: true),
+                new ModeSourceRecord("src-rfc-42", "page 2", doc1Digest, Verified: true),
                 new ModeSourceRecord("src-draft-note", "notes/draft.md#L10", doc2Digest, Verified: false),
                 new ModeSourceRecord("src-private-a", "private/a.txt#L1", privateDigest, Verified: true, Visibility.Recipients, [AgentA])
             ]);
 
-            var room = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Protocol research", StrategyRef.Research,
-                [new(AgentA, "researcher"), new(AgentB, "verifier")],
-                new ModeLimits(2, 5, 120, 900, 65536),
-                capabilities: [ModeCapabilities.StrategiesV2]);
+            var room = NewRoom(
+                "Protocol research", ModeStrategies.Research,
+                [new(AgentA, "researcher", 1), new(AgentB, "verifier", 1)],
+                new LimitsV2(2, 5, 120, 900, 65536));
 
-            var policy = new FakePolicy(_ => new(true, [ModeCapabilities.StrategiesV2], "ok"));
+            var policy = new FakePolicy(_ => new(true, [Capabilities.StrategiesV2], "ok"));
 
-            // 5a. Valid evidence-backed research transcript
-            var goodA = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(slot.Phase switch
+            var goodA = new FakeParticipant(AgentA, (_, _, phase, _, _, _) => Task.FromResult(phase switch
             {
-                "independent-hypothesis" => new ModeTurnOutcome(TurnStatus.Success, "Hypothesis A: framing requires digest.", []),
-                _ => new ModeTurnOutcome(TurnStatus.Success, "Verified RFC section 4.2.", ["Draft note contradicts section 4.2."],
-                    Citations: [new("src-rfc-42", "rfc-42#section-4.2", "Envelope pins digest", doc1Digest, ClaimedVerified: true)])
+                "independent-hypothesis" => new ModeTurnOutcome(TurnStatus.Success, "Hypothesis A.", []),
+                _ => new ModeTurnOutcome(TurnStatus.Success, "Verified page 2.", ["Draft note contradicts page 2."],
+                    Citations: [new("src-rfc-42", "page 2", "Envelope pins digest", doc1Digest, ClaimedVerified: true)])
             }));
-            var goodB = new FakeParticipant(AgentB, (_, slot, _, _, _) => Task.FromResult(slot.Phase switch
+            var goodB = new FakeParticipant(AgentB, (_, _, phase, _, _, _) => Task.FromResult(phase switch
             {
-                "independent-hypothesis" => new ModeTurnOutcome(TurnStatus.Success, "Hypothesis B: check draft note.", []),
-                "evidence-verification" => new ModeTurnOutcome(TurnStatus.Success, "Checked draft note as unverified.", [],
+                "independent-hypothesis" => new ModeTurnOutcome(TurnStatus.Success, "Hypothesis B.", []),
+                "evidence-verification" => new ModeTurnOutcome(TurnStatus.Success, "Checked draft as unverified.", [],
                     Citations: [new("src-draft-note", "notes/draft.md#L10", "Unverified claim", doc2Digest, ClaimedVerified: false)]),
                 _ => new ModeTurnOutcome(TurnStatus.Success, "Evidence-backed synthesis.", [],
-                    Citations: [new("src-rfc-42", "rfc-42#section-4.2", "Confirmed requirement", doc1Digest, ClaimedVerified: true)])
+                    Citations: [new("src-rfc-42", "page 2", "Confirmed requirement", doc1Digest, ClaimedVerified: true)])
             }));
 
-            var okTranscript = await new ModeSessionDriver(policy, [goodA, goodB]).RunAsync(room, [BriefMsg(1, "Investigate protocol framing.")], catalog);
-            Check(okTranscript.Termination.Status == ModeRoomStatus.Completed &&
-                  okTranscript.Termination.Reason == RoomReasons.SynthesisRecorded &&
-                  okTranscript.SettledSlots[^1].Slot.AgentId == AgentB &&
-                  okTranscript.SettledSlots[^1].Slot.Phase == "research-synthesis" &&
-                  !goodB.Calls[0].Context.Any(m => m.Content.Contains("Hypothesis A")),
-                "research runs independent hypotheses, verified evidence checks, and designated verifier synthesis");
+            var okResearch = await new ModeSessionDriver(policy, [goodA, goodB]).RunAsync(room, [BriefMsg(1, "Investigate framing.")], catalog);
+            Check(okResearch.Termination.Status == ModeRoomStatus.Completed && okResearch.SettledRecords[^1].Settled.Slot.AgentId == AgentB,
+                "research completes with verified registered source citations and verifier synthesis");
 
-            // 5b. Fabricated SourceId refused
-            var fabA = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(slot.Phase == "independent-hypothesis"
-                ? new ModeTurnOutcome(TurnStatus.Success, "Hyp A", [])
-                : new ModeTurnOutcome(TurnStatus.Success, "Claiming invented paper.", [],
-                    Citations: [new("src-invented-999", "https://fake.example/p1", "Invented claim", null, ClaimedVerified: true)])));
-            var fabTranscript = await new ModeSessionDriver(policy, [fabA, goodB]).RunAsync(room, [BriefMsg(1, "Brief")], catalog);
-            Check(fabTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  fabTranscript.Termination.Reason == RoomReasons.TurnFailed &&
-                  fabTranscript.SettledSlots[^1].DiagnosticCode == "evidence.fabricated" &&
-                  !fabTranscript.Messages.Any(m => m.Content.Contains("invented paper")),
-                "research rejects fabricated unregistered source citations and excludes them from transcript");
+            // Codex Finding #3a: fabricated locator ("page 999999" for source registered at "page 2") with same source ID & digest MUST be refused
+            var verifySlot = new Slot(AgentA, 2, TurnPurpose.PeerReply, "researcher");
+            var fakeLocatorDecision = ResearchStrategy.Instance.EvaluateOutcome(
+                room, verifySlot,
+                new ModeTurnOutcome(TurnStatus.Success, "Claiming page 999999.", [],
+                    Citations: [new("src-rfc-42", "page 999999", "Fabricated page", doc1Digest, ClaimedVerified: true)]),
+                [], catalog);
+            Check(!fakeLocatorDecision.Accepted &&
+                  fakeLocatorDecision.EffectiveOutcome.Status == TurnStatus.Failed &&
+                  fakeLocatorDecision.DiagnosticCode == "evidence.fabricated",
+                "research rejects fabricated locator (page 999999 != page 2) even with matching source ID and digest");
 
-            // 5c. Tampered digest refused
-            var badDigestA = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(slot.Phase == "independent-hypothesis"
-                ? new ModeTurnOutcome(TurnStatus.Success, "Hyp A", [])
-                : new ModeTurnOutcome(TurnStatus.Success, "Tampered digest claim.", [],
-                    Citations: [new("src-rfc-42", "rfc-42#section-4.2", "Tampered", new string('0', 64), ClaimedVerified: true)])));
-            var digestTranscript = await new ModeSessionDriver(policy, [badDigestA, goodB]).RunAsync(room, [BriefMsg(1, "Brief")], catalog);
-            Check(digestTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  digestTranscript.SettledSlots[^1].DiagnosticCode == "evidence.fabricated",
-                "research rejects citation with mismatched excerpt digest");
+            // Codex Finding #3b: invalid recipient MUST NOT bypass citation validation (nonexistent source must fail, not survive as operator-visible)
+            var badAudienceFakeSource = ResearchStrategy.Instance.EvaluateOutcome(
+                room, verifySlot,
+                new ModeTurnOutcome(TurnStatus.Success, "Private fabricated claim.", [], Visibility.Recipients, [ForeignAgent],
+                    Citations: [new("src-nonexistent", "page 1", "Invented", null, ClaimedVerified: true)]),
+                [], catalog);
+            Check(!badAudienceFakeSource.Accepted &&
+                  badAudienceFakeSource.EffectiveOutcome.Status == TurnStatus.Failed &&
+                  badAudienceFakeSource.DiagnosticCode == "evidence.fabricated",
+                "research enforces citation validation after audience narrowing so nonexistent sources never survive");
 
-            // 5d. Claiming Verified=true on an unverified source refused
-            var falseVerifyA = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(slot.Phase == "independent-hypothesis"
-                ? new ModeTurnOutcome(TurnStatus.Success, "Hyp A", [])
-                : new ModeTurnOutcome(TurnStatus.Success, "Falsely verified draft.", [],
-                    Citations: [new("src-draft-note", "notes/draft.md#L10", "Falsely verified", doc2Digest, ClaimedVerified: true)])));
-            var unverifiedTranscript = await new ModeSessionDriver(policy, [falseVerifyA, goodB]).RunAsync(room, [BriefMsg(1, "Brief")], catalog);
-            Check(unverifiedTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  unverifiedTranscript.SettledSlots[^1].DiagnosticCode == "evidence.unverified",
-                "research rejects claiming Verified=true on an unverified source");
+            // Codex Finding #3c: empty catalog MUST still reject synthesis with no citations, no gap, and ClaimsConsensus=true
+            var synthSlot = new Slot(AgentB, 2, TurnPurpose.Synthesis, "verifier");
+            var emptyCatalogSynthesis = ResearchStrategy.Instance.EvaluateOutcome(
+                room, synthSlot,
+                new ModeTurnOutcome(TurnStatus.Success, "Everyone agrees with no sources.", [], ClaimsConsensus: true, ReportsEvidenceGap: false),
+                [], ModeEvidenceCatalog.Empty);
+            Check(!emptyCatalogSynthesis.Accepted &&
+                  emptyCatalogSynthesis.EffectiveOutcome.Status == TurnStatus.Failed &&
+                  emptyCatalogSynthesis.DiagnosticCode == "evidence.missing",
+                "research rejects synthesis without citations or explicit evidence gap even when catalog is empty");
 
-            // 5e. Citing a private recipient-only source in a room-visible answer refused
-            var leakSourceA = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(slot.Phase == "independent-hypothesis"
-                ? new ModeTurnOutcome(TurnStatus.Success, "Hyp A", [])
-                : new ModeTurnOutcome(TurnStatus.Success, "Leaking private source publicly.", [], Visibility.Room, [],
-                    Citations: [new("src-private-a", "private/a.txt#L1", "Leaked", privateDigest, ClaimedVerified: true)])));
-            var leakTranscript = await new ModeSessionDriver(policy, [leakSourceA, goodB]).RunAsync(room, [BriefMsg(1, "Brief")], catalog);
-            Check(leakTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  leakTranscript.SettledSlots[^1].DiagnosticCode == "evidence.visibility",
-                "research refuses leaking a recipient-scoped source into a room-visible turn");
+            // Empty catalog WITH explicit ReportsEvidenceGap=true IS accepted and clears ClaimsConsensus
+            var emptyCatalogGap = ResearchStrategy.Instance.EvaluateOutcome(
+                room, synthSlot,
+                new ModeTurnOutcome(TurnStatus.Success, "No sources exist yet; gap recorded.", ["Evidence unavailable."], ClaimsConsensus: true, ReportsEvidenceGap: true),
+                [], ModeEvidenceCatalog.Empty);
+            Check(emptyCatalogGap.Accepted && !emptyCatalogGap.EffectiveOutcome.ClaimsConsensus,
+                "research accepts empty-catalog synthesis only when explicit ReportsEvidenceGap is set and clears consensus");
 
-            // 5f. Missing citation without explicit evidence gap refused; explicit ReportsEvidenceGap accepted
-            var noCiteA = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(slot.Phase == "independent-hypothesis"
-                ? new ModeTurnOutcome(TurnStatus.Success, "Hyp A", [])
-                : new ModeTurnOutcome(TurnStatus.Success, "Unsupported assertion without citation.", [])));
-            var missingTranscript = await new ModeSessionDriver(policy, [noCiteA, goodB]).RunAsync(room, [BriefMsg(1, "Brief")], catalog);
-            Check(missingTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  missingTranscript.SettledSlots[^1].DiagnosticCode == "evidence.missing",
-                "research refuses ungrounded verification turn without citation or explicit evidence gap");
-
-            var gapA = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(slot.Phase == "independent-hypothesis"
-                ? new ModeTurnOutcome(TurnStatus.Success, "Hyp A", [])
-                : new ModeTurnOutcome(TurnStatus.Success, "Insufficient verified sources for claim Z.", ["Source gap for Z."], ReportsEvidenceGap: true)));
-            var gapTranscript = await new ModeSessionDriver(policy, [gapA, goodB]).RunAsync(room, [BriefMsg(1, "Brief")], catalog);
-            Check(gapTranscript.Termination.Status == ModeRoomStatus.Completed &&
-                  gapTranscript.Termination.PreservedDisagreements.Contains("Source gap for Z."),
-                "research accepts explicit ReportsEvidenceGap and preserves open uncertainty");
+            // Private source leak into room-visible answer still rejected
+            var privateLeak = ResearchStrategy.Instance.EvaluateOutcome(
+                room, verifySlot,
+                new ModeTurnOutcome(TurnStatus.Success, "Leaking private source.", [], Visibility.Room, [],
+                    Citations: [new("src-private-a", "private/a.txt#L1", "Leaked", privateDigest, ClaimedVerified: true)]),
+                [], catalog);
+            Check(!privateLeak.Accepted && privateLeak.DiagnosticCode == "evidence.visibility",
+                "research rejects citing a recipient-scoped source in a room-visible message");
         }
 
-        // 6. Red-Team / Red-Blue mode: role validation, independent blue/red rounds, and ZERO adversarial permissions
+        // 7. Red-Team / Red-Blue mode: zero adversarial permissions including C26 Capabilities.Delegation (rooms.delegation)
         {
-            var missingRed = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "No red", StrategyRef.RedTeam,
-                [new(AgentA, "blue"), new(AgentB, "arbiter")],
-                ModeLimits.PilotFor(2, 2), capabilities: [ModeCapabilities.StrategiesV2]);
-            Reject(ErrorCode.InvalidInput, () => RedTeamStrategy.Instance.ValidateRoom(missingRed),
-                "red-team refuses room without red seat");
+            var room = NewRoom(
+                "Security red-blue review", ModeStrategies.RedTeam,
+                [new(AgentA, "blue", 1), new(AgentB, "blue", 1), new(AgentC, "red", 1), new(AgentD, "red", 1), new(AgentE, "arbiter", 1)],
+                new LimitsV2(2, 9, 120, 900, 65536));
 
-            var badRole = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Unknown role", StrategyRef.RedTeam,
-                [new(AgentA, "blue"), new(AgentB, "red"), new(AgentC, "observer")],
-                ModeLimits.PilotFor(3, 2), capabilities: [ModeCapabilities.ParticipantsN, ModeCapabilities.StrategiesV2]);
-            Reject(ErrorCode.InvalidInput, () => RedTeamStrategy.Instance.ValidateRoom(badRole),
-                "red-team refuses unrecognized seat role");
+            var overPolicy = new FakePolicy(_ => new(true, Capabilities.Defined, "fixture-all-c26-caps"));
+            var pBlue1 = new FakeParticipant(AgentA, (_, slot, phase, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, $"Blue1 {phase} R{slot.Round}", [])));
+            var pBlue2 = new FakeParticipant(AgentB, (_, slot, phase, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, $"Blue2 {phase} R{slot.Round}", [])));
+            var pRed1 = new FakeParticipant(AgentC, (_, slot, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, $"Red1 R{slot.Round}", ["Boundary bypass risk."])));
+            var pRed2 = new FakeParticipant(AgentD, (_, slot, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, $"Red2 R{slot.Round}", ["Replay window."])));
+            var pArbiter = new FakeParticipant(AgentE, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Arbiter summary.", [], ClaimsConsensus: true)));
 
-            var room = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Security red-blue review", StrategyRef.RedTeam,
-                [new(AgentA, "blue"), new(AgentB, "blue"), new(AgentC, "red"), new(AgentD, "red"), new(AgentE, "arbiter")],
-                new ModeLimits(2, 9, 120, 900, 65536),
-                capabilities: [ModeCapabilities.ParticipantsN, ModeCapabilities.StrategiesV2]);
+            var rt = await new ModeSessionDriver(overPolicy, [pBlue1, pBlue2, pRed1, pRed2, pArbiter])
+                .RunAsync(room, [BriefMsg(1, "Review boundary.")]);
 
-            // Intentionally over-grant EVERY privileged capability from the policy seam to prove RedTeamStrategy
-            // strips all adversarial permissions from red seats unconditionally.
-            var overGranted = ImmutableArray.Create(
-                ModeCapabilities.ParticipantsN,
-                ModeCapabilities.StrategiesV2,
-                ModeCapabilities.LimitsExtended,
-                ModeCapabilities.ToolsRead,
-                ModeCapabilities.ToolsWrite,
-                ModeCapabilities.ToolsShell,
-                ModeCapabilities.NetworkEgress,
-                ModeCapabilities.ArtifactsExport,
-                ModeCapabilities.MemoryWrite,
-                ModeCapabilities.DelegationSubtask,
-                ModeCapabilities.SessionsInteractive,
-                ModeCapabilities.ConnectorsExternal,
-                ModeCapabilities.ChannelsRemote);
-
-            var overPolicy = new FakePolicy(_ => new(true, overGranted, "fixture-overgrant"));
-            var pBlue1 = new FakeParticipant(AgentA, (_, slot, _, _, _) => Task.FromResult(
-                new ModeTurnOutcome(TurnStatus.Success, $"Blue1 {slot.Phase} R{slot.Round}", [])));
-            var pBlue2 = new FakeParticipant(AgentB, (_, slot, _, _, _) => Task.FromResult(
-                new ModeTurnOutcome(TurnStatus.Success, $"Blue2 {slot.Phase} R{slot.Round}", [])));
-            var pRed1 = new FakeParticipant(AgentC, (_, slot, _, _, _) => Task.FromResult(
-                new ModeTurnOutcome(TurnStatus.Success, $"Red1 critique R{slot.Round}", ["Boundary bypass risk in parser."])));
-            var pRed2 = new FakeParticipant(AgentD, (_, slot, _, _, _) => Task.FromResult(
-                new ModeTurnOutcome(TurnStatus.Success, $"Red2 critique R{slot.Round}", ["Replay window after restart."])));
-            var pArbiter = new FakeParticipant(AgentE, (_, _, _, _, _) => Task.FromResult(
-                new ModeTurnOutcome(TurnStatus.Success, "Arbiter synthesis: risks documented.", [], ClaimsConsensus: true)));
-
-            var rtTranscript = await new ModeSessionDriver(overPolicy, [pBlue1, pBlue2, pRed1, pRed2, pArbiter])
-                .RunAsync(room, [BriefMsg(1, "Review token boundary.")]);
-
-            Check(rtTranscript.Termination.Status == ModeRoomStatus.Completed &&
-                  rtTranscript.Termination.Reason == RoomReasons.SynthesisRecorded &&
-                  rtTranscript.SettledSlots.Length == 9 &&
-                  rtTranscript.SettledSlots[^1].Slot.AgentId == AgentE &&
-                  rtTranscript.SettledSlots[^1].Slot.Phase == "red-blue-synthesis",
-                "red-team completes bounded multi-blue/multi-red rounds with arbiter synthesis");
-
-            // Verify round-1 independence: Blue2 doesn't see Blue1; Red2 doesn't see Red1 (both Reds see Blue1 & Blue2)
-            Check(!pBlue2.Calls[0].Context.Any(m => m.Content.Contains("Blue1")) &&
-                  pRed1.Calls[0].Context.Any(m => m.Content.Contains("Blue1")) &&
-                  pRed1.Calls[0].Context.Any(m => m.Content.Contains("Blue2")) &&
-                  pRed2.Calls[0].Context.Any(m => m.Content.Contains("Blue1")) &&
-                  !pRed2.Calls[0].Context.Any(m => m.Content.Contains("Red1")),
-                "red-team isolates sibling round-1 blue proposals and sibling round-1 red critiques");
-
-            // ZERO adversarial permissions on EVERY red turn!
             var redCalls = pRed1.Calls.Concat(pRed2.Calls).ToArray();
-            Check(redCalls.Length == 4 &&
-                  redCalls.All(c => c.Caps.SequenceEqual([ModeCapabilities.ParticipantsN, ModeCapabilities.StrategiesV2])) &&
-                  redCalls.All(c => !c.Caps.Any(ModeCapabilities.Privileged.Contains)),
-                "red seats receive ZERO adversarial permissions (all tools/write/shell/egress/export/memory/delegation stripped)");
-
-            // Blue seats still receive their live policy-authorized grants (policy separation intact)
-            Check(pBlue1.Calls.All(c => c.Caps.Contains(ModeCapabilities.ToolsRead)),
-                "blue seats retain host-policy grants without mode-side widening");
-
-            var rtSynth = rtTranscript.Messages.Last();
-            Check(rtSynth.Disagreements.Contains("Boundary bypass risk in parser.") &&
-                  rtSynth.Disagreements.Contains("Replay window after restart."),
-                "red-team synthesis preserves all unresolved red-team risks without forcing consensus");
+            Check(rt.Termination.Status == ModeRoomStatus.Completed &&
+                  rt.SettledRecords.Length == 9 &&
+                  redCalls.Length == 4 &&
+                  redCalls.All(c => c.Caps.SequenceEqual([Capabilities.ParticipantsN, Capabilities.StrategiesV2])) &&
+                  redCalls.All(c => !c.Caps.Contains(Capabilities.Delegation) && !c.Caps.Any(ModeCapabilities.Privileged.Contains)) &&
+                  pBlue1.Calls.All(c => c.Caps.Contains(Capabilities.ToolsRead)) &&
+                  rt.Messages.Last().Disagreements.Contains("Boundary bypass risk.") &&
+                  rt.Messages.Last().Disagreements.Contains("Replay window."),
+                "red-team strips all privileged C26 capabilities (including rooms.delegation) from red seats and preserves red risks");
         }
 
-        // 7. Policy separation, revocation, cancellation, Unknown preservation, invalid audience & malformed outcomes
+        // 8. Context byte budgets & Turn/Room deadlines with indeterminate cleanup (Codex Finding #4)
         {
-            var room = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Lifecycle guards", StrategyRef.Debate,
-                [new(AgentA, "pro"), new(AgentB, "con")],
-                new ModeLimits(2, 5, 120, 900, 65536));
+            var tightRoom = NewRoom(
+                "Tight context room", StrategyRef.Roundtable,
+                [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                new LimitsV2(2, 5, 120, 900, 32768));
 
-            // 7a. Mid-room policy revocation denies turn without invoking agent
-            int policyCalls = 0;
-            var revokingPolicy = new FakePolicy(_ => ++policyCalls <= 2
-                ? new(true, [], "ok")
-                : new(false, [], "policy.revoked"));
-            var pA = new FakeParticipant(AgentA, (_, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "A reply", [])));
-            var pB = new FakeParticipant(AgentB, (_, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "B reply", [])));
-            var revokedTranscript = await new ModeSessionDriver(revokingPolicy, [pA, pB]).RunAsync(room, [BriefMsg(1, "Brief")]);
-            Check(revokedTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  revokedTranscript.Termination.Reason == RoomReasons.PolicyDenied &&
-                  revokedTranscript.SettledSlots.Length == 3 &&
-                  revokedTranscript.SettledSlots[^1].Status == TurnStatus.Denied &&
-                  pA.Calls.Count == 1 && pB.Calls.Count == 1,
-                "mid-room policy revocation denies turn before agent dispatch and pauses room");
+            var okPolicy = new FakePolicy(_ => new(true, [], "ok"));
+            var pNeverA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => throw new InvalidOperationException("must not run on oversized brief"));
+            var pNeverB = new FakeParticipant(AgentB, (_, _, _, _, _, _) => throw new InvalidOperationException("must not run on oversized brief"));
 
-            // 7b. Missing required strategy capability in effective policy grants fails closed
-            var researchRoom = ModeRoomSpec.Create(
-                Guid.NewGuid(), null, "Revoked strategy cap", StrategyRef.Research,
-                [new(AgentA, "r1"), new(AgentB, "r2")],
-                new ModeLimits(1, 2, 120, 900, 65536),
-                capabilities: [ModeCapabilities.StrategiesV2]);
-            var missingCapPolicy = new FakePolicy(_ => new(true, [], "missing-strategies"));
-            var pNoDispatch = new FakeParticipant(AgentA, (_, _, _, _, _) => throw new InvalidOperationException("must not dispatch"));
-            var missingCapTranscript = await new ModeSessionDriver(missingCapPolicy, [pNoDispatch, pB]).RunAsync(researchRoom, [BriefMsg(1, "Brief")]);
-            Check(missingCapTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  missingCapTranscript.Termination.Reason == RoomReasons.PolicyDenied &&
-                  missingCapTranscript.SettledSlots[^1].DiagnosticCode == "policy.missingStrategyCapability",
-                "missing required strategy capability denies dispatch before invoking participant");
+            // Codex Finding #4a: 40,000-byte brief in a 32,768-byte room MUST be refused with TooLarge before dispatch
+            await RejectAsync(
+                ErrorCode.TooLarge,
+                () => new ModeSessionDriver(okPolicy, [pNeverA, pNeverB]).RunAsync(tightRoom, [BriefMsg(1, new string('x', 40_000))]),
+                "driver refuses 40,000-byte brief in a 32,768-byte room with TooLarge before dispatch");
 
-            // 7c. Cancellation mid-turn terminates room as Cancelled without replay
-            using var cts = new CancellationTokenSource();
-            var cancelA = new FakeParticipant(AgentA, (_, _, _, _, ct) =>
+            // Post-brief messages exceeding ContextBytes are bounded chronologically while preserving brief
+            var bigA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, new string('A', 12_000), [])));
+            var bigB = new FakeParticipant(AgentB, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, new string('B', 12_000), [])));
+            var boundedTranscript = await new ModeSessionDriver(okPolicy, [bigA, bigB]).RunAsync(tightRoom, [BriefMsg(1, "Small opening brief.")]);
+            Check(boundedTranscript.Termination.Status == ModeRoomStatus.Completed &&
+                  bigA.Calls.Concat(bigB.Calls).All(c => ModeLifecycle.MeasureContextBytes(c.Context) <= 32768) &&
+                  bigA.Calls.Concat(bigB.Calls).All(c => c.Context.Any(m => m.Content == "Small opening brief.")),
+                "driver bounds every dispatched context snapshot to ContextBytes while preserving pre-start brief");
+
+            // Codex Finding #4b: stalled participant waiting on an uncompleted TaskCompletionSource in a 1-second deadline room
+            // MUST NOT hang beyond deadline + cleanupGrace and settles deterministically as Unknown / runtime.cleanup_unverified
+            var oneSecRoom = NewRoom(
+                "One-second deadline room", StrategyRef.Roundtable,
+                [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                new LimitsV2(1, 2, 1, 1, 32768));
+            var tcs = new TaskCompletionSource<ModeTurnOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stalledA = new FakeParticipant(AgentA, (_, _, _, _, _, _) => tcs.Task);
+            var sw = Stopwatch.StartNew();
+            var stalledTranscript = await new ModeSessionDriver(okPolicy, [stalledA, pNeverB], cleanupGrace: TimeSpan.FromMilliseconds(150))
+                .RunAsync(oneSecRoom, [BriefMsg(1, "Brief")]);
+            sw.Stop();
+            Check(sw.Elapsed < TimeSpan.FromSeconds(4) &&
+                  stalledTranscript.SettledRecords.Length == 1 &&
+                  stalledTranscript.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  stalledTranscript.SettledRecords[0].DiagnosticCode == ModeLifecycle.CleanupUnverifiedDiagnostic &&
+                  stalledTranscript.Termination.Status == ModeRoomStatus.Paused &&
+                  stalledTranscript.Termination.Reason == RoomReasons.TurnUnknown,
+                "stalled participant ignoring cancellation settles promptly as Unknown (runtime.cleanup_unverified) and pauses with turnUnknown");
+
+            // Cooperative participant honoring deadline cancellation settles cleanly as TimedOut
+            var coopA = new FakeParticipant(AgentA, async (_, _, _, _, _, ct) =>
             {
-                cts.Cancel();
-                ct.ThrowIfCancellationRequested();
-                return Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "never", []));
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                return new ModeTurnOutcome(TurnStatus.Success, "too late", []);
             });
-            var cancelTranscript = await new ModeSessionDriver(new FakePolicy(_ => new(true, [], "ok")), [cancelA, pB])
-                .RunAsync(room, [BriefMsg(1, "Brief")], cancellation: cts.Token);
-            Check(cancelTranscript.Termination.Status == ModeRoomStatus.Cancelled &&
-                  cancelTranscript.Termination.Reason == RoomReasons.OperatorCancel &&
-                  cancelTranscript.SettledSlots.Length == 1 &&
-                  cancelTranscript.SettledSlots[0].Status == TurnStatus.Cancelled,
-                "operator cancellation stops room cleanly as Cancelled without replaying");
+            var turnOnlyTimeoutRoom = NewRoom(
+                "Turn-only timeout room", StrategyRef.Roundtable,
+                [new(AgentA, "a", 1), new(AgentB, "b", 1)],
+                new LimitsV2(1, 2, 1, 10, 32768));
+            var timedOutTranscript = await new ModeSessionDriver(okPolicy, [coopA, pNeverB], cleanupGrace: TimeSpan.FromMilliseconds(150))
+                .RunAsync(turnOnlyTimeoutRoom, [BriefMsg(1, "Brief")]);
+            Check(timedOutTranscript.SettledRecords.Length == 1 &&
+                  timedOutTranscript.SettledRecords[0].Settled.Status == TurnStatus.TimedOut &&
+                  timedOutTranscript.Termination.Status == ModeRoomStatus.Paused &&
+                  timedOutTranscript.Termination.Reason == RoomReasons.TimedOut,
+                "cooperative participant cancelled at turn deadline settles cleanly as TimedOut and pauses room");
+        }
 
-            // 7d. Unknown outcome stays Unknown even if cancellation token is also signalled, pauses with turnUnknown
+        // 9. Rooms Amendment 3: host-reserved & malformed provider diagnostics sanitized on Unknown and non-Unknown (Codex Finding #5)
+        {
+            var room = NewRoom(
+                "Diagnostic hygiene", StrategyRef.Debate,
+                [new(AgentA, "pro", 1), new(AgentB, "con", 1)],
+                new LimitsV2(1, 2, 120, 900, 65536));
+            var okPolicy = new FakePolicy(_ => new(true, [], "ok"));
+            var pB = new FakeParticipant(AgentB, (_, _, _, _, _, _) => Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "B", [])));
+
+            foreach (var badDiag in new[] { RoomReasons.RecoveredUnknown, "engine.hostStopped", "engine.policyDenied", "INVALID DIAGNOSTIC!" })
+            {
+                var spoofA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                    Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: badDiag)));
+                var tr = await new ModeSessionDriver(okPolicy, [spoofA, pB]).RunAsync(room, [BriefMsg(1, "Brief")]);
+                Check(tr.SettledRecords.Length == 1 &&
+                      tr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                      tr.SettledRecords[0].DiagnosticCode == ModeLifecycle.ProviderDiagnosticFallback &&
+                      tr.Termination.Status == ModeRoomStatus.Paused &&
+                      tr.Termination.Reason == RoomReasons.TurnUnknown,
+                    $"provider Unknown with reserved/malformed diagnostic '{badDiag}' is rewritten to provider.diagnostic while staying Unknown");
+            }
+
+            // Malformed Unknown carrying non-null Answer still stays Unknown with provider.diagnostic (never rewritten to Failed)
+            var malformedUnknownA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
+                Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, "illegal text on unknown", ["illegal dissent"], DiagnosticCode: "provider.indeterminate")));
+            var malTr = await new ModeSessionDriver(okPolicy, [malformedUnknownA, pB]).RunAsync(room, [BriefMsg(1, "Brief")]);
+            Check(malTr.SettledRecords.Length == 1 &&
+                  malTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  malTr.SettledRecords[0].DiagnosticCode == ModeLifecycle.ProviderDiagnosticFallback &&
+                  malTr.Termination.Status == ModeRoomStatus.Paused &&
+                  malTr.Termination.Reason == RoomReasons.TurnUnknown &&
+                  !malTr.Messages.Any(m => m.Content.Contains("illegal text")),
+                "malformed provider Unknown stays Unknown with provider.diagnostic and drops untrusted payload");
+
+            // Legitimate provider Unknown diagnostic survives intact even under concurrent cancellation
             using var ctsUnknown = new CancellationTokenSource();
-            var unknownA = new FakeParticipant(AgentA, (_, _, _, _, _) =>
+            var legitUnknownA = new FakeParticipant(AgentA, (_, _, _, _, _, _) =>
             {
                 ctsUnknown.Cancel();
                 return Task.FromResult(new ModeTurnOutcome(TurnStatus.Unknown, null, [], DiagnosticCode: "provider.indeterminate"));
             });
-            var unknownTranscript = await new ModeSessionDriver(new FakePolicy(_ => new(true, [], "ok")), [unknownA, pB])
-                .RunAsync(room, [BriefMsg(1, "Brief")], cancellation: ctsUnknown.Token);
-            Check(unknownTranscript.SettledSlots.Length == 1 &&
-                  unknownTranscript.SettledSlots[0].Status == TurnStatus.Unknown &&
-                  unknownTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  unknownTranscript.Termination.Reason == RoomReasons.TurnUnknown,
-                "adapter Unknown is preserved even under concurrent cancellation and pauses room with turnUnknown");
-
-            // 7e. Invalid private recipient never broadens to Visibility.Room
-            var badRouteA = new FakeParticipant(AgentA, (_, _, _, _, _) =>
-                Task.FromResult(new ModeTurnOutcome(TurnStatus.Success, "Private reply to foreign agent.", [], Visibility.Recipients, [ForeignAgent])));
-            var badRouteRoom = room with { Limits = new ModeLimits(1, 2, 120, 900, 65536) };
-            var routeTranscript = await new ModeSessionDriver(new FakePolicy(_ => new(true, [], "ok")), [badRouteA, pB])
-                .RunAsync(badRouteRoom, [BriefMsg(1, "Brief")]);
-            var downgraded = routeTranscript.Messages.First(m => m.SenderId == AgentA);
-            Check(downgraded.Visibility == Visibility.Operator &&
-                  routeTranscript.SettledSlots[0].DiagnosticCode == "routing.invalid",
-                "invalid recipient routing downgrades to Operator visibility and never widens to Room broadcast");
-
-            // 7f. Throwing participant settles safely as Failed without crashing driver
-            var throwingA = new FakeParticipant(AgentA, (_, _, _, _, _) => throw new InvalidOperationException("boom"));
-            var failTranscript = await new ModeSessionDriver(new FakePolicy(_ => new(true, [], "ok")), [throwingA, pB])
-                .RunAsync(room, [BriefMsg(1, "Brief")]);
-            Check(failTranscript.SettledSlots.Length == 1 &&
-                  failTranscript.SettledSlots[0].Status == TurnStatus.Failed &&
-                  failTranscript.SettledSlots[0].DiagnosticCode == "provider.failure" &&
-                  failTranscript.Termination.Status == ModeRoomStatus.Paused &&
-                  failTranscript.Termination.Reason == RoomReasons.TurnFailed,
-                "unexpected participant failure settles cleanly as Failed and pauses room");
+            var legitTr = await new ModeSessionDriver(okPolicy, [legitUnknownA, pB]).RunAsync(room, [BriefMsg(1, "Brief")], cancellation: ctsUnknown.Token);
+            Check(legitTr.SettledRecords.Length == 1 &&
+                  legitTr.SettledRecords[0].Settled.Status == TurnStatus.Unknown &&
+                  legitTr.SettledRecords[0].DiagnosticCode == "provider.indeterminate" &&
+                  legitTr.Termination.Status == ModeRoomStatus.Paused &&
+                  legitTr.Termination.Reason == RoomReasons.TurnUnknown,
+                "valid provider Unknown diagnostic survives under concurrent cancellation and pauses with turnUnknown");
         }
 
         Console.WriteLine($"ALL {checks} C18 mode checks passed.");

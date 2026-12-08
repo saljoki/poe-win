@@ -1,31 +1,31 @@
 using System.Collections.Immutable;
 using Poe.Contracts;
+using Poe.Contracts.V2;
 
 namespace Poe.Collaboration.Engine.Modes;
 
 /// <summary>
-/// Default collaboration strategy (<c>roundtable@1</c>).
-/// Matches v1 <c>RoomService</c> / <c>Roundtable</c> slot order exactly for 2 seats and scales deterministically
-/// to 2–8 seats: independent round-1 assessments, alternating peer replies across configured rounds,
-/// and one final synthesis by seat 0 when <c>MaxTurns</c> allows a slot beyond <c>Seats.Length * MaxRounds</c>.
+/// Default collaboration strategy (<c>roundtable@1</c>), implementing C26 <see cref="IModeStrategy"/>.
+/// Matches v1 <c>RoomService</c> / <c>Roundtable</c> slot order exactly for 2 seats (including historical
+/// v1-lifted rooms with <see cref="V1Origin"/>) and scales deterministically to 2–8 seats.
 /// </summary>
-public sealed class RoundtableStrategy : IModeStrategy
+public sealed class RoundtableStrategy : ICollaborationModeStrategy
 {
     public static readonly RoundtableStrategy Instance = new();
 
-    public StrategyRef Strategy => StrategyRef.Roundtable;
+    public StrategyRef Strategy => ModeStrategies.Roundtable;
     public ImmutableArray<string> Requires => [];
 
-    public void ValidateRoom(ModeRoomSpec room)
+    public void ValidateRoom(RoomSpec room, bool requireNew = false)
     {
         if (room is null) throw new ContractException(ErrorCode.InvalidInput);
-        room.Validate();
+        if (requireNew) room.ValidateNew(); else room.Validate();
         if (room.Strategy != Strategy) throw new ContractException(ErrorCode.InvalidInput);
     }
 
-    public ModeSlot? Next(ModeRoomSpec room, ImmutableArray<SettledModeSlot> settled)
+    public Slot? Next(RoomSpec room, ImmutableArray<SettledSlot> settled)
     {
-        ValidateRoom(room);
+        ValidateRoom(room, requireNew: false);
         int slot = ModeLifecycle.CountSuccesses(room, settled);
         int seats = room.Seats.Length;
         int regular = seats * room.Limits.MaxRounds;
@@ -35,39 +35,55 @@ public sealed class RoundtableStrategy : IModeStrategy
         if (slot == regular)
         {
             var synthSeat = room.Seats[0];
-            return new(synthSeat.AgentId, room.Limits.MaxRounds, TurnPurpose.Synthesis, synthSeat.Role, "roundtable-synthesis");
+            return new(synthSeat.AgentId, room.Limits.MaxRounds, TurnPurpose.Synthesis, synthSeat.Role);
         }
 
         var seat = room.Seats[slot % seats];
         int round = Math.Min(slot / seats + 1, room.Limits.MaxRounds);
         var purpose = slot < seats ? TurnPurpose.InitialAssessment : TurnPurpose.PeerReply;
-        string phase = purpose == TurnPurpose.InitialAssessment ? "initial-assessment" : "peer-reply";
-        return new(seat.AgentId, round, purpose, seat.Role, phase);
+        return new(seat.AgentId, round, purpose, seat.Role);
     }
 
+    public string DescribePhase(RoomSpec room, Slot slot) => slot.Purpose switch
+    {
+        TurnPurpose.InitialAssessment => "initial-assessment",
+        TurnPurpose.Synthesis => "roundtable-synthesis",
+        _ => "peer-reply"
+    };
+
     public ImmutableArray<ModeMessage> FilterContext(
-        ModeRoomSpec room,
-        ModeSlot slot,
+        RoomSpec room,
+        Slot slot,
         IReadOnlyList<ModeMessage> history,
         long preStartCutoff) =>
         ModeLifecycle.FilterStandardContext(slot, history, preStartCutoff);
 
-    public ImmutableHashSet<string>? SeatCapabilityCeiling(ModeSeat seat) => null;
+    public ImmutableHashSet<string>? SeatCapabilityCeiling(Seat seat) => null;
 
     public ModeOutcomeDecision EvaluateOutcome(
-        ModeRoomSpec room,
-        ModeSlot slot,
+        RoomSpec room,
+        Slot slot,
         ModeTurnOutcome outcome,
         IReadOnlyList<ModeMessage> visiblePriorHistory,
         ModeEvidenceCatalog evidenceCatalog)
     {
+        if (outcome.Status == TurnStatus.Unknown)
+        {
+            var sanitized = ModeLifecycle.SanitizeUnknownOutcome(outcome);
+            return new(true, sanitized, sanitized.DiagnosticCode);
+        }
         outcome.Validate();
         if (outcome.Status != TurnStatus.Success)
-            return new(true, outcome, outcome.DiagnosticCode);
+        {
+            var safeCode = ModeLifecycle.SanitizeProviderDiagnostic(outcome.DiagnosticCode, allowNull: true);
+            return new(true, outcome with { DiagnosticCode = safeCode }, safeCode);
+        }
+
+        string? diag = ModeLifecycle.SanitizeProviderDiagnostic(outcome.DiagnosticCode, allowNull: true);
+        outcome = outcome with { DiagnosticCode = diag };
 
         if (!ModeLifecycle.HasValidAudience(room, outcome))
         {
-            // A rejected private address never widens to a broadcast.
             var restricted = outcome with { Visibility = Visibility.Operator, RecipientIds = [], DiagnosticCode = "routing.invalid" };
             return new(true, restricted, "routing.invalid");
         }

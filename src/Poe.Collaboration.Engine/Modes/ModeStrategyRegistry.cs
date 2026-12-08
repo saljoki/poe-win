@@ -1,11 +1,13 @@
 using System.Collections.Immutable;
 using Poe.Contracts;
+using Poe.Contracts.V2;
 
 namespace Poe.Collaboration.Engine.Modes;
 
 /// <summary>
-/// Immutable registry of deterministic C18 collaboration strategies.
-/// Defaults to <see cref="RoundtableStrategy"/> (<c>roundtable@1</c>) and fails closed on unknown strategy codes/versions.
+/// Immutable registry of deterministic C18 collaboration strategies implementing C26 <see cref="IModeStrategy"/>.
+/// Defaults to <see cref="RoundtableStrategy"/> (<c>roundtable@1</c>) and fails closed with
+/// <see cref="ErrorCode.UnsupportedCapability"/> on unknown strategy codes or versions.
 /// </summary>
 public sealed class ModeStrategyRegistry
 {
@@ -18,12 +20,12 @@ public sealed class ModeStrategyRegistry
         RedTeamStrategy.Instance
     ]);
 
-    readonly ImmutableDictionary<StrategyRef, IModeStrategy> strategies;
+    readonly ImmutableDictionary<StrategyRef, ICollaborationModeStrategy> strategies;
 
-    public ModeStrategyRegistry(IEnumerable<IModeStrategy> strategies)
+    public ModeStrategyRegistry(IEnumerable<ICollaborationModeStrategy> strategies)
     {
         ArgumentNullException.ThrowIfNull(strategies);
-        var builder = ImmutableDictionary.CreateBuilder<StrategyRef, IModeStrategy>();
+        var builder = ImmutableDictionary.CreateBuilder<StrategyRef, ICollaborationModeStrategy>();
         foreach (var strategy in strategies)
         {
             if (strategy is null) throw new ContractException(ErrorCode.InvalidInput);
@@ -31,37 +33,38 @@ public sealed class ModeStrategyRegistry
             if (!builder.TryAdd(strategy.Strategy, strategy))
                 throw new ContractException(ErrorCode.Conflict);
         }
-        if (!builder.ContainsKey(StrategyRef.Default))
+        if (!builder.ContainsKey(ModeStrategies.Default))
             throw new ContractException(ErrorCode.InvalidInput);
         this.strategies = builder.ToImmutable();
     }
 
-    public IModeStrategy DefaultStrategy => strategies[StrategyRef.Default];
+    public ICollaborationModeStrategy DefaultStrategy => strategies[ModeStrategies.Default];
 
     public IReadOnlyCollection<StrategyRef> SupportedStrategies => strategies.Keys.ToArray();
 
-    public IModeStrategy Resolve(StrategyRef? strategy)
+    public ICollaborationModeStrategy Resolve(StrategyRef? strategy)
     {
-        var target = strategy ?? StrategyRef.Default;
+        var target = strategy ?? ModeStrategies.Default;
         target.Validate();
         if (!strategies.TryGetValue(target, out var resolved))
-            throw new ContractException(ErrorCode.Denied);
+            throw new ContractException(ErrorCode.UnsupportedCapability);
         return resolved;
     }
 }
 
 /// <summary>Immutable transcript snapshot produced by <see cref="ModeSessionDriver"/>.</summary>
 public sealed record ModeTranscript(
-    ModeRoomSpec Room,
+    RoomSpec Room,
     ImmutableArray<ModeMessage> Messages,
-    ImmutableArray<SettledModeSlot> SettledSlots,
+    ImmutableArray<ModeSettledRecord> SettledRecords,
     ImmutableArray<ImmutableArray<string>> DispatchedCapabilities,
     ModeTermination Termination);
 
 /// <summary>
 /// Policy-separated offline session driver for deterministic C18 mode execution and fixture transcripts.
-/// Keeps scheduling pure (<see cref="IModeStrategy.Next"/>), consults <see cref="IModePolicy"/> before every turn,
-/// enforces mode capability ceilings, preserves <see cref="TurnStatus.Unknown"/> without replay, and bounds all work.
+/// Enforces C26 room validation (new vs historical), authoritative room + strategy capability requirements,
+/// red-seat capability ceilings, canonical context byte budgets, turn/room deadlines with indeterminate
+/// cleanup handling (<c>runtime.cleanup_unverified</c>), and Rooms Amendment 3 diagnostic sanitization.
 /// Not wired to any live provider or host route until C15/C27 integration.
 /// </summary>
 public sealed class ModeSessionDriver
@@ -69,31 +72,37 @@ public sealed class ModeSessionDriver
     readonly ModeStrategyRegistry registry;
     readonly IModePolicy policy;
     readonly ImmutableDictionary<Guid, IModeParticipant> participants;
+    readonly TimeProvider clock;
+    readonly TimeSpan cleanupGrace;
 
     public ModeSessionDriver(
         IModePolicy policy,
         IEnumerable<IModeParticipant> participants,
-        ModeStrategyRegistry? registry = null)
+        ModeStrategyRegistry? registry = null,
+        TimeProvider? clock = null,
+        TimeSpan? cleanupGrace = null)
     {
         this.policy = policy ?? throw new ArgumentNullException(nameof(policy));
         ArgumentNullException.ThrowIfNull(participants);
         this.registry = registry ?? ModeStrategyRegistry.Default;
         this.participants = participants.ToImmutableDictionary(p => p.AgentId);
+        this.clock = clock ?? TimeProvider.System;
+        this.cleanupGrace = cleanupGrace ?? TimeSpan.FromMilliseconds(200);
+        if (this.cleanupGrace <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(cleanupGrace));
     }
 
     public async Task<ModeTranscript> RunAsync(
-        ModeRoomSpec room,
+        RoomSpec room,
         IReadOnlyList<ModeMessage> preStartBrief,
         ModeEvidenceCatalog? evidenceCatalog = null,
+        bool admitNewRoom = true,
         CancellationToken cancellation = default)
     {
         if (room is null) throw new ContractException(ErrorCode.InvalidInput);
-        if (preStartBrief is null || preStartBrief.Count == 0)
-            throw new ContractException(ErrorCode.InvalidInput);
-
         var strategy = registry.Resolve(room.Strategy);
-        room.Validate();
-        strategy.ValidateRoom(room);
+        strategy.ValidateRoom(room, requireNew: admitNewRoom);
+        ModeLifecycle.AdmitBrief(preStartBrief, room.Limits.ContextBytes);
 
         foreach (var seat in room.Seats)
         {
@@ -106,11 +115,15 @@ public sealed class ModeSessionDriver
         long nextSequence = history.Max(m => m.Sequence) + 1;
         long preStartCutoff = nextSequence;
 
-        var settled = ImmutableArray.CreateBuilder<SettledModeSlot>();
+        var settledRecords = ImmutableArray.CreateBuilder<ModeSettledRecord>();
         var dispatchedCaps = ImmutableArray.CreateBuilder<ImmutableArray<string>>();
         bool operatorCancelled = false;
+        bool roomDeadlineReached = false;
+        bool contextBudgetExceeded = false;
 
-        // Hard finite loop ceiling: at most MaxTurns dispatches (no auto-retry on non-success turns).
+        var roomDeadline = clock.GetUtcNow().AddSeconds(room.Limits.RoomTimeoutSeconds);
+        var requiredCaps = ModeLifecycle.AuthoritativeRequiredCapabilities(room, strategy);
+
         for (int step = 0; step < room.Limits.MaxTurns; step++)
         {
             if (cancellation.IsCancellationRequested)
@@ -119,75 +132,178 @@ public sealed class ModeSessionDriver
                 break;
             }
 
-            var currentSettled = settled.ToImmutable();
-            var slot = strategy.Next(room, currentSettled);
+            var now = clock.GetUtcNow();
+            if (now >= roomDeadline)
+            {
+                roomDeadlineReached = true;
+                break;
+            }
+
+            var currentSlots = settledRecords.Select(r => r.Settled).ToImmutableArray();
+            var slot = strategy.Next(room, currentSlots);
             if (slot is null) break;
 
+            string phase = strategy.DescribePhase(room, slot);
             var seat = room.Seats.First(s => s.AgentId == slot.AgentId);
             var ceiling = strategy.SeatCapabilityCeiling(seat);
-            var ceilingArray = ceiling is null ? ImmutableArray<string>.Empty : ModeCapabilities.Canonical(ceiling);
+            var ceilingArray = ceiling is null ? ImmutableArray<string>.Empty : Capabilities.Canonical(ceiling);
 
+            // Pass the authoritative room + strategy requirements into every per-turn policy decision.
             var decision = policy.AuthorizeTurn(new ModePolicyRequest(
                 room.RoomId,
                 room.ProjectId,
                 room.Strategy,
                 seat,
                 slot,
-                strategy.Requires,
+                phase,
+                requiredCaps,
                 ceilingArray));
 
             if (!decision.Permitted)
             {
-                settled.Add(new(slot, TurnStatus.Denied, decision.Reason));
+                settledRecords.Add(new(new(slot, TurnStatus.Denied), phase, decision.Reason));
                 dispatchedCaps.Add([]);
                 break;
             }
 
-            var effectiveCaps = ModeLifecycle.NarrowCapabilities(decision.EffectiveCapabilities, ceiling);
-            if (strategy.Requires.Any(req => !effectiveCaps.Contains(req, StringComparer.Ordinal)))
+            ImmutableArray<string> grantedCaps;
+            try
             {
-                settled.Add(new(slot, TurnStatus.Denied, "policy.missingStrategyCapability"));
-                dispatchedCaps.Add(effectiveCaps);
+                ModeCapabilities.ValidateSet(decision.EffectiveCapabilities);
+                grantedCaps = Capabilities.Canonical(decision.EffectiveCapabilities);
+            }
+            catch (ContractException)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.Denied), phase, "policy.invalidCapabilities"));
+                dispatchedCaps.Add([]);
                 break;
             }
 
-            var context = strategy.FilterContext(room, slot, history, preStartCutoff);
-            dispatchedCaps.Add(effectiveCaps);
+            // Enforce all authoritative room & strategy live grants before narrowing or dispatching.
+            if (requiredCaps.Any(req => !grantedCaps.Contains(req, StringComparer.Ordinal)))
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.Denied), phase, "policy.missingRequiredCapability"));
+                dispatchedCaps.Add([]);
+                break;
+            }
 
-            ModeTurnOutcome rawOutcome;
+            // Apply seat capability ceiling (e.g., red-team zero adversarial permissions).
+            var effectiveCaps = ModeLifecycle.NarrowCapabilities(grantedCaps, ceiling);
+
+            ImmutableArray<ModeMessage> context;
             try
             {
-                rawOutcome = await participants[seat.AgentId].ExecuteAsync(room, slot, context, effectiveCaps, cancellation);
+                var visible = strategy.FilterContext(room, slot, history, preStartCutoff);
+                context = ModeLifecycle.BoundContext(visible, preStartCutoff, room.Limits.ContextBytes);
+            }
+            catch (ContractException ex) when (ex.Code == ErrorCode.TooLarge)
+            {
+                contextBudgetExceeded = true;
+                break;
+            }
+
+            var turnEnd = now.AddSeconds(room.Limits.TurnTimeoutSeconds);
+            var effectiveDeadline = turnEnd < roomDeadline ? turnEnd : roomDeadline;
+            var remaining = effectiveDeadline - clock.GetUtcNow();
+            if (remaining <= TimeSpan.Zero)
+            {
+                if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
+                else settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                break;
+            }
+
+            dispatchedCaps.Add(effectiveCaps);
+
+            using var turnTimeoutCts = new CancellationTokenSource(remaining, clock);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellation, turnTimeoutCts.Token);
+
+            Task<ModeTurnOutcome> executionTask;
+            try
+            {
+                executionTask = participants[seat.AgentId].ExecuteAsync(room, slot, phase, context, effectiveCaps, linkedCts.Token);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
-                settled.Add(new(slot, TurnStatus.Cancelled, "engine.operatorCancel"));
+                settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
                 operatorCancelled = true;
+                break;
+            }
+            catch (OperationCanceledException) when (turnTimeoutCts.IsCancellationRequested)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
                 break;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                settled.Add(new(slot, TurnStatus.Failed, "provider.failure"));
+                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.failure"));
+                break;
+            }
+
+            var deadlineDelay = Task.Delay(remaining, clock);
+            var completed = await Task.WhenAny(executionTask, deadlineDelay);
+            if (completed != executionTask)
+            {
+                // Turn or room deadline expired while participant remained pending: cancel and bound cleanup wait.
+                await turnTimeoutCts.CancelAsync();
+                var graceDelay = Task.Delay(cleanupGrace, clock);
+                var afterGrace = await Task.WhenAny(executionTask, graceDelay);
+                if (afterGrace != executionTask)
+                {
+                    // Unresponsive participant whose cleanup could not be verified: do not block shared worker.
+                    settledRecords.Add(new(new(slot, TurnStatus.Unknown), phase, ModeLifecycle.CleanupUnverifiedDiagnostic));
+                    break;
+                }
+            }
+
+            ModeTurnOutcome rawOutcome;
+            try
+            {
+                rawOutcome = await executionTask;
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
+                operatorCancelled = true;
+                break;
+            }
+            catch (OperationCanceledException) when (turnTimeoutCts.IsCancellationRequested)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
+                break;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.failure"));
                 break;
             }
 
             if (rawOutcome is null)
             {
-                settled.Add(new(slot, TurnStatus.Failed, "provider.invalidOutcome"));
+                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.invalidOutcome"));
                 break;
             }
 
-            // Preserve adapter Unknown unconditionally without rewriting to Cancelled or replaying.
+            // Amendment 3: Unknown stays Unknown with sanitized diagnostic even if cancellation or deadline fired.
             if (rawOutcome.Status == TurnStatus.Unknown)
             {
-                settled.Add(new(slot, TurnStatus.Unknown, rawOutcome.DiagnosticCode ?? "provider.unknown"));
+                var sanitized = ModeLifecycle.SanitizeUnknownOutcome(rawOutcome);
+                settledRecords.Add(new(new(slot, TurnStatus.Unknown), phase, sanitized.DiagnosticCode));
                 break;
             }
 
             if (cancellation.IsCancellationRequested)
             {
-                settled.Add(new(slot, TurnStatus.Cancelled, "engine.operatorCancel"));
+                settledRecords.Add(new(new(slot, TurnStatus.Cancelled), phase, "engine.operatorCancel"));
                 operatorCancelled = true;
+                break;
+            }
+
+            if (turnTimeoutCts.IsCancellationRequested || clock.GetUtcNow() >= effectiveDeadline)
+            {
+                settledRecords.Add(new(new(slot, TurnStatus.TimedOut), phase, "provider.timeout"));
+                if (clock.GetUtcNow() >= roomDeadline) roomDeadlineReached = true;
                 break;
             }
 
@@ -198,14 +314,15 @@ public sealed class ModeSessionDriver
             }
             catch (ContractException)
             {
-                settled.Add(new(slot, TurnStatus.Failed, "provider.invalidOutcome"));
+                settledRecords.Add(new(new(slot, TurnStatus.Failed), phase, "provider.invalidOutcome"));
                 break;
             }
-            var finalOutcome = evaluated.EffectiveOutcome;
 
+            var finalOutcome = evaluated.EffectiveOutcome;
             if (!evaluated.Accepted || finalOutcome.Status != TurnStatus.Success)
             {
-                settled.Add(new(slot, finalOutcome.Status, evaluated.DiagnosticCode ?? finalOutcome.DiagnosticCode));
+                string? diag = evaluated.DiagnosticCode ?? finalOutcome.DiagnosticCode;
+                settledRecords.Add(new(new(slot, finalOutcome.Status), phase, diag));
                 break;
             }
 
@@ -221,22 +338,24 @@ public sealed class ModeSessionDriver
                 kind,
                 finalOutcome.Visibility,
                 slot.Round,
-                slot.Phase,
+                phase,
                 finalOutcome.Answer!,
                 finalOutcome.Disagreements,
                 citations));
 
-            settled.Add(new(slot, TurnStatus.Success, evaluated.DiagnosticCode));
+            settledRecords.Add(new(new(slot, TurnStatus.Success), phase, evaluated.DiagnosticCode));
         }
 
-        var finalSettled = settled.ToImmutable();
+        var finalRecords = settledRecords.ToImmutable();
         var termination = ModeLifecycle.ResolveTermination(
             strategy,
             room,
-            finalSettled,
+            finalRecords,
             history,
-            operatorCancelled: operatorCancelled);
+            operatorCancelled: operatorCancelled,
+            roomDeadlineReached: roomDeadlineReached,
+            contextBudgetExceeded: contextBudgetExceeded);
 
-        return new(room, [.. history], finalSettled, dispatchedCaps.ToImmutable(), termination);
+        return new(room, [.. history], finalRecords, dispatchedCaps.ToImmutable(), termination);
     }
 }

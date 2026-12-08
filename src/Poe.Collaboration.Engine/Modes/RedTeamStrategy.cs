@@ -1,33 +1,31 @@
 using System.Collections.Immutable;
 using Poe.Contracts;
+using Poe.Contracts.V2;
 
 namespace Poe.Collaboration.Engine.Modes;
 
 /// <summary>
-/// Red-team / red-blue collaboration strategy (<c>red-team@1</c>, requires <c>rooms.strategies</c>).
-/// Requires at least one <c>blue</c> seat and at least one <c>red</c> seat, plus at most one optional
-/// <c>arbiter</c> seat; unrecognized roles are refused.
-/// Round 1 runs independent <c>blue</c> proposal(s) followed by independent <c>red</c> adversarial critique(s).
-/// Subsequent rounds alternate <c>blue</c> defense/mitigation and <c>red</c> critique within finite bounds,
-/// concluding with <c>arbiter</c> (or first <c>blue</c>) synthesis preserving all unresolved red-team risks.
-/// Security invariant: <c>red</c> seats receive zero adversarial permissions (strictly capped to structural
-/// room-mode capability flags; never tools, writes, shell, network egress, export, memory write or delegation).
+/// Red-team / red-blue collaboration strategy (<c>red-team@1</c>, requires <c>rooms.strategies</c>),
+/// implementing C26 <see cref="IModeStrategy"/>.
+/// Security invariant: <c>red</c> seats receive zero adversarial permissions (strictly capped to
+/// <see cref="ModeCapabilities.StructuralOnly"/>; never tools, writes, memory, artifacts, sessions,
+/// network egress, export, <c>rooms.delegation</c> or <c>rooms.limits.extended</c>).
 /// </summary>
-public sealed class RedTeamStrategy : IModeStrategy
+public sealed class RedTeamStrategy : ICollaborationModeStrategy
 {
     public static readonly RedTeamStrategy Instance = new();
 
-    public StrategyRef Strategy => StrategyRef.RedTeam;
-    public ImmutableArray<string> Requires => [ModeCapabilities.StrategiesV2];
+    public StrategyRef Strategy => ModeStrategies.RedTeam;
+    public ImmutableArray<string> Requires => [Capabilities.StrategiesV2];
 
-    static (ImmutableArray<ModeSeat> Blues, ImmutableArray<ModeSeat> Reds, ModeSeat? Arbiter) Partition(ModeRoomSpec room)
+    static (ImmutableArray<Seat> Blues, ImmutableArray<Seat> Reds, Seat? Arbiter) Partition(RoomSpec room)
     {
-        var blues = ImmutableArray.CreateBuilder<ModeSeat>();
-        var reds = ImmutableArray.CreateBuilder<ModeSeat>();
-        ModeSeat? arbiter = null;
+        var blues = ImmutableArray.CreateBuilder<Seat>();
+        var reds = ImmutableArray.CreateBuilder<Seat>();
+        Seat? arbiter = null;
         foreach (var seat in room.Seats)
         {
-            switch (seat.NormalizedRole)
+            switch (ModeLifecycle.NormalizeRole(seat))
             {
                 case "blue":
                     blues.Add(seat);
@@ -47,17 +45,17 @@ public sealed class RedTeamStrategy : IModeStrategy
         return (blues.ToImmutable(), reds.ToImmutable(), arbiter);
     }
 
-    public void ValidateRoom(ModeRoomSpec room)
+    public void ValidateRoom(RoomSpec room, bool requireNew = false)
     {
         if (room is null) throw new ContractException(ErrorCode.InvalidInput);
-        room.Validate();
+        if (requireNew) room.ValidateNew(); else room.Validate();
         if (room.Strategy != Strategy) throw new ContractException(ErrorCode.InvalidInput);
         Partition(room);
     }
 
-    public ModeSlot? Next(ModeRoomSpec room, ImmutableArray<SettledModeSlot> settled)
+    public Slot? Next(RoomSpec room, ImmutableArray<SettledSlot> settled)
     {
-        ValidateRoom(room);
+        ValidateRoom(room, requireNew: false);
         var (blues, reds, arbiter) = Partition(room);
         int slot = ModeLifecycle.CountSuccesses(room, settled);
         int perRound = blues.Length + reds.Length;
@@ -68,7 +66,7 @@ public sealed class RedTeamStrategy : IModeStrategy
         if (slot == regular)
         {
             var synthesizer = arbiter ?? blues[0];
-            return new(synthesizer.AgentId, room.Limits.MaxRounds, TurnPurpose.Synthesis, synthesizer.Role, "red-blue-synthesis");
+            return new(synthesizer.AgentId, room.Limits.MaxRounds, TurnPurpose.Synthesis, synthesizer.Role);
         }
 
         int round = Math.Min(slot / perRound + 1, room.Limits.MaxRounds);
@@ -77,38 +75,39 @@ public sealed class RedTeamStrategy : IModeStrategy
         {
             var blue = blues[offset];
             bool initial = round == 1;
-            return new(
-                blue.AgentId,
-                round,
-                initial ? TurnPurpose.InitialAssessment : TurnPurpose.PeerReply,
-                blue.Role,
-                initial ? "blue-proposal" : "blue-defense");
+            return new(blue.AgentId, round, initial ? TurnPurpose.InitialAssessment : TurnPurpose.PeerReply, blue.Role);
         }
 
         var red = reds[offset - blues.Length];
-        return new(red.AgentId, round, TurnPurpose.PeerReply, red.Role, "red-critique");
+        return new(red.AgentId, round, TurnPurpose.PeerReply, red.Role);
+    }
+
+    public string DescribePhase(RoomSpec room, Slot slot)
+    {
+        if (slot.Purpose == TurnPurpose.Synthesis) return "red-blue-synthesis";
+        var role = slot.Role.Trim().ToLowerInvariant();
+        if (role == "red") return "red-critique";
+        return slot.Purpose == TurnPurpose.InitialAssessment ? "blue-proposal" : "blue-defense";
     }
 
     public ImmutableArray<ModeMessage> FilterContext(
-        ModeRoomSpec room,
-        ModeSlot slot,
+        RoomSpec room,
+        Slot slot,
         IReadOnlyList<ModeMessage> history,
         long preStartCutoff)
     {
+        string phase = DescribePhase(room, slot);
         var result = ImmutableArray.CreateBuilder<ModeMessage>();
         foreach (var message in history)
         {
             if (!ModeLifecycle.IsBaseVisible(message, slot.AgentId)) continue;
 
-            if (slot.Phase == "blue-proposal")
+            if (phase == "blue-proposal")
             {
-                // Multiple blue seats produce independent initial proposals from the pre-start brief only.
                 if (message.Sequence >= preStartCutoff) continue;
             }
-            else if (slot.Phase == "red-critique" && slot.Round == 1)
+            else if (phase == "red-critique" && slot.Round == 1)
             {
-                // Round-1 red seats see the brief and settled round-1 blue proposals, never sibling
-                // round-1 red critiques, keeping adversarial assessments independent.
                 bool inBrief = message.Sequence < preStartCutoff;
                 bool isRound1BlueProposal = message.Round == 1 && message.Phase == "blue-proposal";
                 if (!inBrief && !isRound1BlueProposal) continue;
@@ -119,23 +118,30 @@ public sealed class RedTeamStrategy : IModeStrategy
         return result.ToImmutable();
     }
 
-    /// <summary>
-    /// Red seats never gain adversarial permissions: every tool, write, shell, egress, export, memory,
-    /// delegation or extended-limit capability is stripped unconditionally.
-    /// </summary>
-    public ImmutableHashSet<string>? SeatCapabilityCeiling(ModeSeat seat) =>
-        seat.NormalizedRole == "red" ? ModeCapabilities.StructuralOnly : null;
+    public ImmutableHashSet<string>? SeatCapabilityCeiling(Seat seat) =>
+        ModeLifecycle.NormalizeRole(seat) == "red" ? ModeCapabilities.StructuralOnly : null;
 
     public ModeOutcomeDecision EvaluateOutcome(
-        ModeRoomSpec room,
-        ModeSlot slot,
+        RoomSpec room,
+        Slot slot,
         ModeTurnOutcome outcome,
         IReadOnlyList<ModeMessage> visiblePriorHistory,
         ModeEvidenceCatalog evidenceCatalog)
     {
+        if (outcome.Status == TurnStatus.Unknown)
+        {
+            var sanitized = ModeLifecycle.SanitizeUnknownOutcome(outcome);
+            return new(true, sanitized, sanitized.DiagnosticCode);
+        }
         outcome.Validate();
         if (outcome.Status != TurnStatus.Success)
-            return new(true, outcome, outcome.DiagnosticCode);
+        {
+            var safeCode = ModeLifecycle.SanitizeProviderDiagnostic(outcome.DiagnosticCode, allowNull: true);
+            return new(true, outcome with { DiagnosticCode = safeCode }, safeCode);
+        }
+
+        string? diag = ModeLifecycle.SanitizeProviderDiagnostic(outcome.DiagnosticCode, allowNull: true);
+        outcome = outcome with { DiagnosticCode = diag };
 
         if (!ModeLifecycle.HasValidAudience(room, outcome))
         {

@@ -1,17 +1,30 @@
 using System.Collections.Immutable;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Poe.Contracts;
+using Poe.Contracts.V2;
 
 namespace Poe.Collaboration.Engine.Modes;
 
 /// <summary>
-/// Shared deterministic helpers for visibility isolation, disagreement retention, capability narrowing
-/// and explicit room termination across all C18 collaboration modes.
+/// Shared deterministic helpers for visibility isolation, context byte budgeting, diagnostic sanitization
+/// (Rooms Amendment 3), disagreement retention, capability narrowing and explicit room termination.
 /// </summary>
 public static class ModeLifecycle
 {
     public const string CompletedWithDisagreementReason = "completedWithDisagreement";
+    public const string ProviderDiagnosticFallback = "provider.diagnostic";
+    public const string CleanupUnverifiedDiagnostic = "runtime.cleanup_unverified";
+    public const int BriefReserveBytes = 20_480;
 
-    public static int CountSuccesses(ModeRoomSpec room, ImmutableArray<SettledModeSlot> settled)
+    static readonly Regex DiagnosticShape = new(@"\A[a-z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)+\z", RegexOptions.CultureInvariant);
+
+    public static string NormalizeRole(Seat seat) => seat.Role.Trim().ToLowerInvariant();
+
+    public static ImmutableArray<string> AuthoritativeRequiredCapabilities(RoomSpec room, IModeStrategy strategy) =>
+        Capabilities.Canonical(room.Requires.Concat(strategy.Requires));
+
+    public static int CountSuccesses(RoomSpec room, ImmutableArray<SettledSlot> settled)
     {
         if (settled.IsDefault) throw new ContractException(ErrorCode.InvalidInput);
         int successes = 0;
@@ -40,8 +53,99 @@ public static class ModeLifecycle
         ImmutableHashSet<string>? ceiling)
     {
         ModeCapabilities.ValidateSet(policyGranted);
-        if (ceiling is null) return ModeCapabilities.Canonical(policyGranted);
-        return ModeCapabilities.Canonical(policyGranted.Where(ceiling.Contains));
+        if (ceiling is null) return Capabilities.Canonical(policyGranted);
+        return Capabilities.Canonical(policyGranted.Where(ceiling.Contains));
+    }
+
+    static readonly JsonSerializerOptions CanonicalJson = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    /// <summary>
+    /// Canonical JSON byte length of a context message list.
+    /// </summary>
+    public static int MeasureContextBytes(IReadOnlyList<ModeMessage> messages) =>
+        JsonSerializer.SerializeToUtf8Bytes(messages, CanonicalJson).Length;
+
+    /// <summary>
+    /// Verifies that the pre-start brief fits the room's context budget minus <see cref="BriefReserveBytes"/>,
+    /// mirroring v1 <c>Roundtable.AdmitBrief</c>.
+    /// </summary>
+    public static void AdmitBrief(IReadOnlyList<ModeMessage> preStartBrief, int contextBytes)
+    {
+        if (preStartBrief is null || preStartBrief.Count == 0)
+            throw new ContractException(ErrorCode.InvalidInput);
+        int limit = Math.Max(0, contextBytes - BriefReserveBytes);
+        if (MeasureContextBytes(preStartBrief) > limit)
+            throw new ContractException(ErrorCode.TooLarge);
+    }
+
+    /// <summary>
+    /// Bounds a slot's visible context to <paramref name="contextBytes"/>, retaining all visible pre-start
+    /// brief messages and the longest chronological suffix of post-cutoff messages that fits.
+    /// Throws <see cref="ErrorCode.TooLarge"/> if the visible brief itself exceeds <paramref name="contextBytes"/>.
+    /// </summary>
+    public static ImmutableArray<ModeMessage> BoundContext(
+        ImmutableArray<ModeMessage> visible,
+        long preStartCutoff,
+        int contextBytes)
+    {
+        if (MeasureContextBytes(visible) <= contextBytes) return visible;
+
+        var brief = new List<ModeMessage>();
+        var tail = new Queue<ModeMessage>();
+        foreach (var message in visible)
+        {
+            if (message.Sequence < preStartCutoff) brief.Add(message);
+            else tail.Enqueue(message);
+        }
+
+        if (MeasureContextBytes(brief) > contextBytes)
+            throw new ContractException(ErrorCode.TooLarge);
+
+        while (tail.Count > 0)
+        {
+            var candidate = new List<ModeMessage>(brief.Count + tail.Count);
+            candidate.AddRange(brief);
+            candidate.AddRange(tail);
+            if (MeasureContextBytes(candidate) <= contextBytes)
+                return [.. candidate];
+            tail.Dequeue();
+        }
+
+        return [.. brief];
+    }
+
+    /// <summary>
+    /// Rooms Amendment 3: a host-reserved diagnostic (<c>recoveredUnknown</c> or <c>engine.*</c>) or malformed
+    /// diagnostic from an untrusted provider is never accepted verbatim.
+    /// </summary>
+    public static string? SanitizeProviderDiagnostic(string? code, bool allowNull)
+    {
+        if (code is null) return allowNull ? null : ProviderDiagnosticFallback;
+        bool validShape = code is { Length: >= 3 and <= 64 } && DiagnosticShape.IsMatch(code);
+        bool reserved = string.Equals(code, RoomReasons.RecoveredUnknown, StringComparison.Ordinal) ||
+                        code.StartsWith("engine.", StringComparison.Ordinal);
+        return !validShape || reserved ? ProviderDiagnosticFallback : code;
+    }
+
+    /// <summary>
+    /// Rooms Amendment 3: an adapter's <see cref="TurnStatus.Unknown"/> stays <see cref="TurnStatus.Unknown"/>
+    /// with no answer/disagreements/citations; any malformed payload or host-reserved diagnostic becomes
+    /// <see cref="ProviderDiagnosticFallback"/>.
+    /// </summary>
+    public static ModeTurnOutcome SanitizeUnknownOutcome(ModeTurnOutcome raw)
+    {
+        bool structurallyClean = true;
+        try { raw.Validate(); }
+        catch (ContractException) { structurallyClean = false; }
+
+        string diagnostic = !structurallyClean
+            ? ProviderDiagnosticFallback
+            : SanitizeProviderDiagnostic(raw.DiagnosticCode, allowNull: false)!;
+
+        return new ModeTurnOutcome(TurnStatus.Unknown, null, [], Visibility.Room, [], [], diagnostic);
     }
 
     /// <summary>
@@ -66,7 +170,7 @@ public static class ModeLifecycle
     /// and room/recipient visibility for subsequent turns.
     /// </summary>
     public static ImmutableArray<ModeMessage> FilterStandardContext(
-        ModeSlot slot,
+        Slot slot,
         IReadOnlyList<ModeMessage> history,
         long preStartCutoff)
     {
@@ -139,7 +243,7 @@ public static class ModeLifecycle
     /// Validates audience routing for an agent message: recipients must all be seated in the room.
     /// An invalid audience never silently broadens to room visibility.
     /// </summary>
-    public static bool HasValidAudience(ModeRoomSpec room, ModeTurnOutcome outcome)
+    public static bool HasValidAudience(RoomSpec room, ModeTurnOutcome outcome)
     {
         if (outcome.Visibility == Visibility.Room) return outcome.RecipientIds.IsDefaultOrEmpty;
         if (outcome.Visibility == Visibility.Operator) return outcome.RecipientIds.IsDefaultOrEmpty;
@@ -152,37 +256,48 @@ public static class ModeLifecycle
     }
 
     /// <summary>
-    /// Explicitly resolves room status and termination/pause reason from settled slots without auto-retrying
+    /// Explicitly resolves room status and termination/pause reason from settled records without auto-retrying
     /// failures, replaying Unknown turns, or looping to force consensus.
     /// </summary>
     public static ModeTermination ResolveTermination(
-        IModeStrategy strategy,
-        ModeRoomSpec room,
-        ImmutableArray<SettledModeSlot> settled,
+        ICollaborationModeStrategy strategy,
+        RoomSpec room,
+        ImmutableArray<ModeSettledRecord> settled,
         IReadOnlyList<ModeMessage> history,
         bool operatorCancelled = false,
         bool hostStopped = false,
+        bool roomDeadlineReached = false,
+        bool contextBudgetExceeded = false,
         int acknowledgedInterruptPrefix = 0)
     {
         ArgumentNullException.ThrowIfNull(strategy);
-        room.Validate();
-        strategy.ValidateRoom(room);
+        strategy.ValidateRoom(room, requireNew: false);
         if (settled.IsDefault || acknowledgedInterruptPrefix < 0 || acknowledgedInterruptPrefix > settled.Length)
             throw new ContractException(ErrorCode.InvalidInput);
 
         var disagreements = PublicDisagreements(history);
         bool hasDisagreement = !disagreements.IsEmpty;
 
+        // An unacknowledged Unknown pauses with turnUnknown even if deadline or host stop also fired (Amendment 3).
+        for (int i = settled.Length - 1; i >= acknowledgedInterruptPrefix; i--)
+        {
+            if (settled[i].Settled.Status == TurnStatus.Unknown)
+                return new(ModeRoomStatus.Paused, RoomReasons.TurnUnknown, disagreements, hasDisagreement);
+        }
+
         if (operatorCancelled)
             return new(ModeRoomStatus.Cancelled, RoomReasons.OperatorCancel, disagreements, hasDisagreement);
 
-        // Inspect unacknowledged non-success outcomes after the last operator start/resume.
+        if (roomDeadlineReached)
+            return new(ModeRoomStatus.Completed, RoomReasons.RoomDeadline, disagreements, hasDisagreement);
+
+        if (contextBudgetExceeded)
+            return new(ModeRoomStatus.Paused, RoomReasons.ContextBudget, disagreements, hasDisagreement);
+
         for (int i = settled.Length - 1; i >= acknowledgedInterruptPrefix; i--)
         {
-            var status = settled[i].Status;
+            var status = settled[i].Settled.Status;
             if (status == TurnStatus.Success) continue;
-            if (status == TurnStatus.Unknown)
-                return new(ModeRoomStatus.Paused, RoomReasons.TurnUnknown, disagreements, hasDisagreement);
             if (status == TurnStatus.Cancelled)
             {
                 string reason = settled[i].DiagnosticCode == "engine.hostStopped" || hostStopped
@@ -205,11 +320,12 @@ public static class ModeLifecycle
         if (hostStopped)
             return new(ModeRoomStatus.Paused, RoomReasons.HostStopped, disagreements, hasDisagreement);
 
-        var next = strategy.Next(room, settled);
+        var settledSlots = settled.Select(r => r.Settled).ToImmutableArray();
+        var next = strategy.Next(room, settledSlots);
         if (next is not null)
             return new(ModeRoomStatus.Running, RoomReasons.OperatorStart, disagreements, hasDisagreement);
 
-        bool synthesisRecorded = settled.Any(s => s.Status == TurnStatus.Success && s.Slot.Purpose == TurnPurpose.Synthesis);
+        bool synthesisRecorded = settled.Any(r => r.Settled.Status == TurnStatus.Success && r.Settled.Slot.Purpose == TurnPurpose.Synthesis);
         string doneReason = synthesisRecorded
             ? RoomReasons.SynthesisRecorded
             : hasDisagreement ? CompletedWithDisagreementReason : RoomReasons.TurnPlanFinished;
