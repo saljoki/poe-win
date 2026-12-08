@@ -44,6 +44,12 @@ public sealed partial class SqliteRoomStore : IAdmissionController
                 q.Number("SELECT count(*) FROM turns WHERE disposition=$1", (int)ClaimDisposition.Acquired) == 0 &&
                 q.Number("SELECT count(*) FROM effects WHERE disposition=$1", (int)ClaimDisposition.Acquired) == 0,
                 ErrorCode.HostBusy);
+            // A format-2 completion can be Unknown even when its claim is marked Completed.
+            // Neither normal completion nor recovery in that format can record verified cleanup.
+            foreach (var row in q.Rows("SELECT data FROM events WHERE message IS NULL"))
+                Require(Decode<RoomEvent>(row[0]).Turn?.Status != TurnStatus.Unknown, ErrorCode.HostBusy);
+            foreach (var row in q.Rows("SELECT result FROM effects"))
+                Require(Decode<ToolResult>(row[0]).Status != ToolStatus.Unknown, ErrorCode.HostBusy);
             ApplySchema(q, "fixture-admission.sql");
             q.Execute("INSERT INTO fixture_policy VALUES(1,$1)", digest);
             q.Execute("PRAGMA user_version=3");
