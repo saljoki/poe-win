@@ -121,5 +121,9 @@ internal static class VmStorageCredentialChecks
         identity.Hold.SetResult();
         Check(first.GetAwaiter().GetResult() == second.GetAwaiter().GetResult() && identity.Calls == beforeRelease &&
             identity.Calls == 15, "concurrent token requests share one refresh and a cancelled waiter cannot interrupt it");
+
+        var expired = new AzureBlobMemoryWitness.VmStorageCredential(http, clock);
+        identity.Expiry = () => clock.Utc.AddSeconds(-1).ToUnixTimeSeconds();
+        Refuses(() => expired.GetAsync(scope, default).GetAwaiter().GetResult(), "a past IMDS expiry is refused as well as expiry at the current instant");
     }
 }
