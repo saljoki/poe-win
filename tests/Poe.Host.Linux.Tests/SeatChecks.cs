@@ -114,7 +114,8 @@ internal static partial class HostChecks
         SeatRefuses(f => f.Entries.Remove(rec), "record is missing or invalid", "seat login: refuses a missing record");
         SeatRefuses(f => f.Entries[rec] = new(EntryKind.Regular, 0, 0x1b4, 1), "record is missing or invalid", "seat login: refuses a group-writable record");
         SeatRefuses(f => f.Entries[rec] = new(EntryKind.Regular, 1000, 0x1a4, 1), "record is missing or invalid", "seat login: refuses a record owned by another account");
-        SeatRefuses(f => f.Entries[rec] = new(EntryKind.Link, 0, 0x1ff, 1), "record is missing or invalid", "seat login: refuses a linked record");
+        SeatRefuses(f => f.Entries[rec] = new(EntryKind.Link, 0, 0x1a4, 1), "record is missing or invalid", "seat login: refuses a linked record");
+        SeatRefuses(f => f.Entries[rec] = new(EntryKind.Directory, 0, 0x1a4, 1), "record is missing or invalid", "seat login: refuses a directory in place of the record");
         SeatRefuses(f => f.Entries[rec] = new(EntryKind.Regular, 0, 0x1a4, 2), "record is missing or invalid", "seat login: refuses a hard-linked record");
         SeatRefuses(f => f.Entries["/etc/poe-rooms"] = new(EntryKind.Directory, 0, 0x1fd, 2), "record is missing or invalid", "seat login: refuses a record under a group-writable directory");
         SeatRefuses(f => f.Record = "{", "record is missing or invalid", "seat login: refuses malformed JSON");
@@ -137,7 +138,9 @@ internal static partial class HostChecks
         SeatRefuses(f => f.Entries[exe] = new(EntryKind.Regular, 0, 0x1fd, 1), "not a protected root-owned file", "seat login: refuses a group-writable client");
         SeatRefuses(f => f.Entries[exe] = new(EntryKind.Regular, 0, 0x1a4, 1), "not a protected root-owned file", "seat login: refuses a client that is not executable");
         SeatRefuses(f => f.Entries[exe] = new(EntryKind.Regular, 0, 0x9ed, 1), "not a protected root-owned file", "seat login: refuses a setuid client");
-        SeatRefuses(f => f.Entries[exe] = new(EntryKind.Link, 0, 0x1ff, 1), "not a protected root-owned file", "seat login: refuses a linked client");
+        SeatRefuses(f => f.Entries[exe] = new(EntryKind.Link, 0, 0x1ed, 1), "not a protected root-owned file", "seat login: refuses a linked client");
+        SeatRefuses(f => f.Entries["/usr/local/lib/poe-rooms-seats"] = new(EntryKind.Link, 0, 0x1ed, 1), "not a protected root-owned file",
+            "seat login: refuses a client reached through a linked directory");
         SeatRefuses(f => f.Entries["/usr/local/lib/poe-rooms-seats"] = new(EntryKind.Directory, 1000, 0x1ed, 2), "not a protected root-owned file",
             "seat login: refuses a client under a directory owned by another account");
         SeatRefuses(f => f.ClientHash = new string('c', 64), "does not match its reviewed pin", "seat login: refuses a client that does not match its pin");
@@ -164,17 +167,18 @@ internal static partial class HostChecks
         string home = Claude.Home, dir = home + "/.claude", file = dir + "/.credentials.json";
         SeatRefuses(f => f.Entries["/var/lib"] = new(EntryKind.Directory, 0, 0x1ff, 2), "seat root and its ancestors", "seat login: refuses a writable seat-root ancestor");
         SeatRefuses(f => f.Entries["/var/lib/poe-rooms-seats"] = new(EntryKind.Directory, 1000, 0x1ed, 2), "seat root and its ancestors", "seat login: refuses a seat root owned by another account");
-        SeatRefuses(f => f.Entries["/var/lib/poe-rooms-seats"] = new(EntryKind.Link, 0, 0x1ff, 1), "seat root and its ancestors", "seat login: refuses a linked seat root");
+        SeatRefuses(f => f.Entries["/var/lib/poe-rooms-seats"] = new(EntryKind.Link, 0, 0x1ed, 1), "seat root and its ancestors", "seat login: refuses a linked seat root");
         SeatRefuses(f => f.Entries[home] = new(EntryKind.Directory, SeatHostUid, 0x1c0, 2), "seat home", "seat login: refuses a home owned by the host account");
         SeatRefuses(f => f.Entries[home] = new(EntryKind.Directory, SeatUid, 0x1e8, 2), "seat home", "seat login: refuses a group-readable home");
-        SeatRefuses(f => f.Entries[home] = new(EntryKind.Link, SeatUid, 0x1ff, 1), "seat home", "seat login: refuses a linked home");
+        SeatRefuses(f => f.Entries[home] = new(EntryKind.Link, SeatUid, 0x1c0, 1), "seat home", "seat login: refuses a linked home");
         SeatRefuses(f => f.Entries.Remove(home), "seat home", "seat login: refuses a missing home");
         SeatRefuses(f => f.Entries[dir] = new(EntryKind.Directory, SeatUid, 0x1e8, 2), "profile directory", "seat login: refuses a group-readable profile directory");
         SeatRefuses(f => f.Entries[dir] = new(EntryKind.Directory, 0, 0x1c0, 2), "profile directory", "seat login: refuses a profile directory owned by another account");
-        SeatRefuses(f => f.Entries[dir] = new(EntryKind.Link, SeatUid, 0x1ff, 1), "profile directory", "seat login: refuses a linked profile directory");
+        SeatRefuses(f => f.Entries[dir] = new(EntryKind.Link, SeatUid, 0x1c0, 1), "profile directory", "seat login: refuses a linked profile directory");
         SeatRefuses(f => f.Entries[file] = new(EntryKind.Regular, SeatUid, 0x1a0, 1), "seat login file", "seat login: refuses a group-readable login file");
         SeatRefuses(f => f.Entries[file] = new(EntryKind.Regular, SeatHostUid, 0x180, 1), "seat login file", "seat login: refuses a login file owned by the host account");
-        SeatRefuses(f => f.Entries[file] = new(EntryKind.Link, SeatUid, 0x1ff, 1), "seat login file", "seat login: refuses a linked login file");
+        SeatRefuses(f => f.Entries[file] = new(EntryKind.Link, SeatUid, 0x180, 1), "seat login file", "seat login: refuses a linked login file");
+        SeatRefuses(f => f.Entries[file] = new(EntryKind.Directory, SeatUid, 0x180, 1), "seat login file", "seat login: refuses a directory in place of the login file");
         SeatRefuses(f => f.Entries[file] = new(EntryKind.Regular, SeatUid, 0x180, 2), "seat login file", "seat login: refuses a hard-linked login file");
     }
 }
