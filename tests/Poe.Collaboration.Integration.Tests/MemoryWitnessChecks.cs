@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Reflection;
 using System.Text;
 using System.Text.Json.Nodes;
 using Poe.Contracts;
@@ -99,10 +100,31 @@ internal static class MemoryWitnessChecks
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request, ct);
     }
 
+    static void CheckProductionClient(HttpClient client, string name)
+    {
+        // HttpClient has no public handler accessor. Find it by type on the invoker
+        // so the fixture never sends a request or depends on a runtime field name.
+        var handlerField = typeof(HttpMessageInvoker).GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+            .Single(field => typeof(HttpMessageHandler).IsAssignableFrom(field.FieldType));
+        var handler = handlerField.GetValue(client);
+        Check(handler is SocketsHttpHandler { AllowAutoRedirect: false, UseProxy: false, UseCookies: false }
+            or HttpClientHandler { AllowAutoRedirect: false, UseProxy: false, UseCookies: false },
+            name + " client disables redirects, proxies and cookies");
+    }
+
     static void VerifyTransportAndCredentials()
     {
         using var handler = AzureBlobMemoryWitness.PrivateTransport();
         Check(!handler.AllowAutoRedirect && !handler.UseProxy && !handler.UseCookies, "the production handler disables redirects, proxies and cookies");
+        using var production = AzureBlobMemoryWitness.ForAzureVm("poefixture", "witness-check", Slot);
+        var witnessType = typeof(AzureBlobMemoryWitness);
+        var blobClient = witnessType.GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+            .Single(field => field.FieldType == typeof(HttpClient));
+        CheckProductionClient((HttpClient)blobClient.GetValue(production)!, "production blob");
+        var vmIdentity = witnessType.GetNestedType("VmIdentity", BindingFlags.NonPublic)!;
+        var identityClient = vmIdentity.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+            .Single(field => field.FieldType == typeof(HttpClient));
+        CheckProductionClient((HttpClient)identityClient.GetValue(null)!, "production VM identity");
         foreach (var (slot, wait) in new[] { (Guid.Empty, TimeSpan.FromSeconds(2)), (Slot, TimeSpan.Zero), (Slot, TimeSpan.FromSeconds(31)) })
         {
             try { using var invalid = new AzureBlobMemoryWitness("poefixture", "witness-check", slot, (_, _) => Task.FromResult("fixture"), new Store(), wait); }
@@ -183,10 +205,17 @@ internal static class MemoryWitnessChecks
             (Guid)persisted["abandonmentId"]! == pending.AbandonmentId, "v2 blob stores the full predecessor and the distinct abandonment receipt");
         using var restarted = Make(store);
         Check(restarted.Read() == pending, "a fresh witness reads back every reservation field from the blob");
-        foreach (var expected in new[] { pending with { PredecessorGeneration = committed.Generation - 1 },
-            pending with { PredecessorReservationId = Guid.NewGuid() }, pending with { AbandonmentId = Guid.NewGuid() } })
+        foreach (var (field, expected) in new[] {
+            ("lineage", pending with { Lineage = Guid.NewGuid() }),
+            ("generation", pending with { Generation = pending.Generation + 1 }),
+            ("reservationId", pending with { ReservationId = Guid.NewGuid() }),
+            ("predecessorGeneration", pending with { PredecessorGeneration = committed.Generation - 1 }),
+            ("predecessorReservationId", pending with { PredecessorReservationId = Guid.NewGuid() }),
+            ("abandonmentId", pending with { AbandonmentId = Guid.NewGuid() }) })
         {
-            Refused(() => restarted.Advance(expected, expected.Committed()), "mismatched recovery evidence cannot finalize a reservation");
+            int requests = store.Requests;
+            Refused(() => restarted.Advance(expected, expected.Committed()), "mismatched " + field + " cannot finalize a reservation");
+            Check(store.Requests == requests + 1, "mismatched " + field + " sends only the verification GET");
         }
         Check(store.Writes == 1, "mismatched recovery evidence produced no writes");
         store.LosePut = true;
@@ -227,6 +256,11 @@ internal static class MemoryWitnessChecks
         using var legacyReader = Make(legacy);
         var old = new MemoryCheckpoint(Lineage, pending.Generation, pending.ReservationId, MemoryCheckpointPhase.Pending);
         Check(legacyReader.Read() == old, "v1 pending remains readable without invented recovery evidence");
+        var nextReservation = new MemoryCheckpoint(Lineage, old.Generation + 1, Guid.NewGuid(), MemoryCheckpointPhase.Pending,
+            old.Generation, old.ReservationId, Guid.NewGuid());
+        int requestsBefore = legacy.Requests;
+        Refused(() => legacyReader.Advance(old.Committed(), nextReservation), "a committed expectation cannot reserve over the same v1 pending receipt");
+        Check(legacy.Requests == requestsBefore + 1 && legacy.Writes == 0, "mismatched v1 phase sends only the verification GET");
         Refused(() => legacyReader.Advance(old, pending.Abandoned()), "a legacy reservation cannot abandon without predecessor evidence");
         legacyReader.Advance(old, old.Committed());
         Check(legacyReader.Read() == old.Committed() && legacy.Writes == 1,
@@ -294,18 +328,24 @@ internal static class MemoryWitnessChecks
         Refused(() => witness.Advance(Genesis, pending), "stale checkpoint cannot replace the current witness");
         Refused(() => witness.Advance(committed, Genesis), "committed generation cannot rewind");
         string trustedBytes = store.Bytes!, trustedTag = store.Tag;
-        foreach (var invalid in new[] { Initial, trustedBytes.Replace(Lineage.ToString(), Guid.NewGuid().ToString()),
-            trustedBytes.Replace(pending.ReservationId!.Value.ToString(), Guid.NewGuid().ToString()), pendingBytes })
+        var laterForeign = JsonNode.Parse(trustedBytes)!.AsObject();
+        laterForeign["lineage"] = Guid.NewGuid();
+        laterForeign["generation"] = committed.Generation + 6;
+        foreach (var (invalid, reason) in new[] { (Initial, "earlier generation"),
+            (trustedBytes.Replace(Lineage.ToString(), Guid.NewGuid().ToString()), "foreign lineage at the same generation"),
+            (laterForeign.ToJsonString(), "foreign lineage at a later generation"),
+            (trustedBytes.Replace(pending.ReservationId!.Value.ToString(), Guid.NewGuid().ToString()), "different receipt at the same generation"),
+            (pendingBytes, "earlier phase") })
         {
             var history = new Store { Bytes = trustedBytes, ServedTag = new(trustedTag) };
             using var observer = Make(history);
             Check(observer.Read() == committed, "reader observes the committed checkpoint");
             history.Bytes = invalid;
             history.ServedTag = new("\"other-version\"");
-            Refused(() => observer.Read(), "a backwards or divergent observation stops the live witness");
+            Refused(() => observer.Read(), reason + " stops the live witness");
             history.Bytes = trustedBytes;
             history.ServedTag = new(trustedTag);
-            Refused(() => observer.Read(), "later observations cannot reinstate a rewound live witness");
+            Refused(() => observer.Read(), "restoring the original blob cannot reinstate the witness after " + reason);
         }
         var contention = new Store { Race = true };
         using (var competing = Make(contention))
