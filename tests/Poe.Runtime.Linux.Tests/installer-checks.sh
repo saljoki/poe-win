@@ -47,6 +47,9 @@ setup() {
     for f in passwd group shadow gshadow; do [[ ! -f /etc/$f ]] || sed -i '/^poe-rooms:/d' "/etc/$f"; done
     rm -f /etc/os-release
     printf 'NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\n' > /etc/os-release
+    # systemd-sysusers asks userdb over /run/systemd/userdb when it exists; the sockets under the /run overlay do not
+    # answer, so the namespace falls back to the files it can see.
+    rm -rf /run/systemd/userdb
     mkdir -p /run/systemd/system "$ctl"
     stub /usr/bin/systemctl 'printf "systemctl %s\n" "$*" >> /run/poe-check/calls; [[ ! -e /run/poe-check/systemctl-fails || $1 != enable ]]'
     stub /usr/bin/systemd-analyze 'printf "systemd-analyze %s\n" "$*" >> /run/poe-check/calls; [[ ! -e /run/poe-check/verify-fails ]]'
@@ -74,6 +77,9 @@ echo '$banner'
 PAYLOAD
     done
     printf '#!/bin/sh\necho "poe-rooms-host self-check v0"\n' > "$pay/host-wrong-banner"
+    printf '#!/bin/sh\necho "%s"\nexit 1\n' "$banner" > "$pay/host-banner-fails"
+    # Passes its first self-check only: the installer must check the installed copy again.
+    printf '#!/bin/sh\n[ ! -e /tmp/.poe-check-once ] || exit 1\n: > /tmp/.poe-check-once\necho "%s"\n' "$banner" > "$pay/host-once"
     cp /bin/false "$pay/host-broken"
     chmod 0755 "$pay"/*
     export POE_CHECK_LEAK=1
@@ -97,7 +103,8 @@ snapshot() {
 }
 
 worker() { bash "$installers/install.sh" "$@"; }
-host() { bash "$installers/install-host.sh" "$@"; }
+# A non-empty inheritable set proves the self-check clears it.
+host() { setpriv --inh-caps=+net_raw -- bash "$installers/install-host.sh" "$@"; }
 as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups -- "$@"; }
 
 # refuses MESSAGE DESCRIPTION COMMAND...: nonzero exit, exactly MESSAGE as the last error line, nothing changed.
@@ -145,7 +152,9 @@ s_worker_arguments() {
     refuses "$worker_usage" 'install.sh refuses three arguments' worker "$pay/worker-a" "$(sum "$pay/worker-a")" extra
     refuses 'Invalid SHA-256' 'install.sh refuses an upper-case digest' worker "$pay/worker-a" "$(sum "$pay/worker-a" | tr a-f A-F)"
     refuses 'Invalid SHA-256' 'install.sh refuses a short digest' worker "$pay/worker-a" abc
-    refuses 'Invalid published worker' 'install.sh refuses a relative worker path' worker opt/poe-check/worker-a
+    refuses 'Invalid published worker' 'install.sh refuses a relative worker path' bash -c "cd / && exec bash '$installers/install.sh' opt/poe-check/worker-a"
+    cp "$pay/worker-a" "$pay/worker a"
+    refuses 'Invalid published worker' 'install.sh refuses a worker path outside the safe character set' worker "$pay/worker a"
     ln -s "$pay/worker-a" "$pay/worker-link"
     refuses 'Invalid published worker' 'install.sh refuses a linked worker' worker "$pay/worker-link"
     install -m 0644 "$pay/worker-a" "$pay/worker-noexec"
@@ -381,7 +390,9 @@ s_host_arguments() {
     refuses "$host_usage" 'install-host.sh refuses three arguments' host "$pay/host-a" "$(sum "$pay/host-a")" extra
     refuses "$host_usage" 'install-host.sh refuses --rollback with another argument' host --rollback extra
     refuses 'Invalid SHA-256' 'install-host.sh refuses an upper-case digest' host "$pay/host-a" "$(sum "$pay/host-a" | tr a-f A-F)"
-    refuses 'Invalid published host' 'install-host.sh refuses a relative host path' host opt/poe-check/host-a
+    refuses 'Invalid published host' 'install-host.sh refuses a relative host path' bash -c "cd / && exec setpriv --inh-caps=+net_raw -- bash '$installers/install-host.sh' opt/poe-check/host-a"
+    cp -p "$pay/host-a" "$pay/host a"
+    refuses 'Invalid published host' 'install-host.sh refuses a host path outside the safe character set' host "$pay/host a"
     ln -s "$pay/host-a" "$pay/host-link"
     refuses 'Invalid published host' 'install-host.sh refuses a linked host' host "$pay/host-link"
     install -m 0644 "$pay/host-a" "$pay/host-noexec"
@@ -448,6 +459,7 @@ s_host_install() {
     install_worker
     refuses 'Published host failed its self-check; nothing changed' 'install-host.sh refuses a host that cannot start' host "$pay/host-broken"
     refuses 'Published host failed its self-check; nothing changed' 'install-host.sh refuses a host with another self-check banner' host "$pay/host-wrong-banner"
+    refuses 'Published host failed its self-check; nothing changed' 'install-host.sh refuses a host whose self-check prints the banner but fails' host "$pay/host-banner-fails"
     refuses 'Published host digest mismatch' 'install-host.sh refuses a wrong host digest' host "$pay/host-a" "$(sum "$pay/host-b")"
     install_host 'install-host.sh self-checks the payload as poe-rooms with no privileges and an empty environment, then installs'
     local uid gid
@@ -540,6 +552,11 @@ s_host_verification() {
     refuses_late 'Installed host failed verification; the previous release was restored' 'install-host.sh restores the previous release when an upgrade fails verification' host "$pay/host-b"
     cmp -s "$pay/host-a" "$dest/host" && [[ ! -e $dest/.rollback ]] || fail 'install-host.sh automatic rollback restores release A'
     pass 'install-host.sh automatic rollback restores release A'
+    rm "$ctl/verify-fails"
+    rm -f /tmp/.poe-check-once
+    refuses_late 'Installed host failed verification; the previous release was restored' 'install-host.sh checks the installed copy again after installing it' host "$pay/host-once"
+    cmp -s "$pay/host-a" "$dest/host" || fail 'install-host.sh restores release A when the installed copy fails its second self-check'
+    pass 'install-host.sh restores release A when the installed copy fails its second self-check'
 }
 
 # ---------------------------------------------------------------- driver
@@ -548,7 +565,7 @@ if [[ ${1:-} == --scenario ]]; then
     installers=$POE_INSTALLERS
     scenario=$2
     setup
-    trap 'rm -rf -- "$W"' EXIT
+    trap 'rm -rf -- "$W" /tmp/.poe-check-once' EXIT
     "$scenario"
     printf 'SCENARIO-PASSED %s %d\n' "$scenario" "$passed"
     exit 0

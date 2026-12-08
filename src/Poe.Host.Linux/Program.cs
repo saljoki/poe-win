@@ -26,10 +26,45 @@ internal static class Program
                 return 0;
             case ["--serve", var root]:
                 return await Guarded(() => ServeAsync(root));
+            case ["--seat-login", var provider]:
+                return SeatLogin(provider);
             default:
-                Console.Error.WriteLine("Usage: host --serve /var/lib/poe-rooms | --self-check");
+                Console.Error.WriteLine("Usage: host --serve /var/lib/poe-rooms | --self-check | --seat-login <provider>");
                 return 2;
         }
+    }
+
+    // The owner runs this as root to ask whether a seat could be signed in. It reads only the owner's record, the
+    // client's bytes and account and directory metadata; it never runs a client or reads a login. Refusal: exit 3.
+    internal static int SeatLogin(string provider, SeatMachine? machine = null, uint? euid = null)
+    {
+        if ((euid ?? Posix.geteuid()) != 0) { Console.Error.WriteLine("Seat login checks run as root."); return 2; }
+        var spec = SeatCatalog.Find(provider);
+        if (spec == null)
+        {
+            Console.Error.WriteLine("Unknown seat provider. Known: " + string.Join(", ", SeatCatalog.All.Select(s => s.Id)) + ".");
+            return 2;
+        }
+        SeatLoginDecision decision;
+        try
+        {
+            if (machine == null)
+            {
+                var host = File.ReadAllLines("/etc/passwd").Select(l => l.Split(':')).Single(f => f.Length == 7 && f[0] == LauncherProtocol.HostUser);
+                machine = SeatMachine.Real(uint.Parse(host[2], System.Globalization.CultureInfo.InvariantCulture),
+                    uint.Parse(host[3], System.Globalization.CultureInfo.InvariantCulture));
+            }
+            decision = SeatLoginGate.Evaluate(spec, machine, DateTimeOffset.UtcNow, SeatApprovals.OwnerDecisions, SeatApprovals.ClientPins,
+                SeatApprovals.LoginRouteEnabled);
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or FormatException or OverflowException)
+        {
+            Console.Error.WriteLine("Seat login refused: the host account or machine state could not be read.");
+            return 3;
+        }
+        if (!decision.Permitted) { Console.Error.WriteLine("Seat login refused: " + decision.Reason); return 3; }
+        Console.WriteLine(decision.Reason);
+        return 0;
     }
 
     // A refusal is a message and exit code 3, never an unhandled exception.

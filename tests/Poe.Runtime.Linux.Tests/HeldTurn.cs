@@ -121,7 +121,10 @@ internal static class HeldTurn
             // An executable the host account cannot read is not dumpable, and the .NET host then cannot resolve its own path.
             File.SetUnixFileMode(target, relative == executable ? Executable : Readable);
         }
-        return Path.Combine(ClientDirectory, Path.GetFileName(Environment.ProcessPath!));
+        // Directory creation honours the process umask (077 in the guest drill); set every directory's mode explicitly.
+        File.SetUnixFileMode(ClientDirectory, Executable);
+        foreach (string dir in Directory.EnumerateDirectories(ClientDirectory, "*", SearchOption.AllDirectories)) File.SetUnixFileMode(dir, Executable);
+        return Path.Combine(ClientDirectory, executable);
     }
 
     sealed class Client(Process process) : IDisposable
