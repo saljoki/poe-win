@@ -291,7 +291,7 @@ internal static class RoomsPilot
     // remain the responsibility of the reviewed component and policy implementation.
     internal sealed record FeatureOptions(bool AgentRegistry = false, bool ProjectMemory = false,
         bool Tools = false, bool AdditionalProviders = false, bool LiveSessions = false,
-        bool Engineering = false, bool Channels = false, bool Artifacts = false);
+        bool Engineering = false, bool Channels = false, bool Artifacts = false, bool SyntheticRoom = false);
 
     internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate,
         SeatOptions[]? Seats = null, int ConfigVersion = 1, FeatureOptions? Features = null);
@@ -496,10 +496,10 @@ internal static class RoomsPilot
         if (options.Features is null) return;
         if (options.ConfigVersion == 1)
             throw new InvalidDataException("Rooms Features requires ConfigVersion 2.");
-        // No Phase 2 component is mounted yet. Checking the entire record keeps a newly
-        // added switch off until its startup and authorization checks are implemented.
-        if (options.Features != new FeatureOptions())
-            throw new InvalidDataException("This Rooms host has no Phase 2 extensions installed. Set all Features to false.");
+        if (options.Features.SyntheticRoom && options.Seats is { Length: > 0 })
+            throw new InvalidDataException("The synthetic room requires a configuration without live seats.");
+        if (options.Features with { SyntheticRoom = false } != new FeatureOptions())
+            throw new InvalidDataException("Unsupported Rooms feature combination. Only SyntheticRoom can be enabled.");
     }
 
     static void Validate(Options options)
@@ -649,12 +649,17 @@ internal static class RoomsPilot
         builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
         builder.Services.AddSingleton<PilotPump>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
+        if (options.Features?.SyntheticRoom == true)
+            builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, CancellationToken.None));
         var app = builder.Build();
         try
         {
             var engine = app.Services.GetRequiredService<RoomService>();
-            app.MapRooms(origin, engine, ctx =>
-                ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null));
+            ValueTask<Caller?> Authenticate(Microsoft.AspNetCore.Http.HttpContext ctx) =>
+                ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null);
+            app.MapRooms(origin, engine, Authenticate);
+            if (app.Services.GetService<IWorkspaceProvider>() is { } workspace)
+                app.MapWorkspace(origin, workspace, Authenticate);
             return app;
         }
         catch { await app.DisposeAsync(); throw; }

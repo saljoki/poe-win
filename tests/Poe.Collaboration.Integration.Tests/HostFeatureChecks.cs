@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "This Rooms host has no Phase 2 extensions installed. Set all Features to false.";
+        const string unavailable = "Unsupported Rooms feature combination. Only SyntheticRoom can be enabled.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -74,13 +74,17 @@ internal static class HostFeatureChecks
             }
 
             Check(Read(",\"ConfigVersion\":2,\"Features\":{}").Features == new RoomsPilot.FeatureOptions(), "an empty v2 feature object requests no extensions");
+            Check(Read(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true}").Features?.SyntheticRoom == true,
+                "the protected v2 configuration opts into the synthetic workspace");
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"AdditionalProviders\":true}",
+                e => e.Message == unavailable, "the synthetic host refuses additional provider activation");
             var off = Read(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":false,\"AdditionalProviders\":false}");
             try
             {
                 await using var invalid = await RoomsPilot.BuildAsync(off with { Features = new(Tools: true) }, server, data);
                 throw new InvalidOperationException("Direct composition accepted an unmounted feature.");
             }
-            catch (InvalidDataException ex) when (ex.Message.Contains("extensions installed", StringComparison.Ordinal))
+            catch (InvalidDataException ex) when (ex.Message == unavailable)
             {
                 Check(Directory.GetFiles(data).Length == 1, "direct composition refuses a feature before creating the store");
             }
@@ -188,6 +192,7 @@ internal static class HostFeatureChecks
             }
             else Check(File.GetUnixFileMode(storeDirectory) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute),
                 "first composition creates the data directory with exact mode 0700");
+            Check(host.Services.GetService<Poe.Collaboration.Web.IWorkspaceProvider>() is null, "the opt-out host has no synthetic workspace");
             var actor = host.Services.GetRequiredService<Caller>();
             var agents = (await host.Services.GetRequiredService<RoomService>().ListAgentsAsync(actor, null, 10, default)).Items;
             Check(agents.Length == 2 && agents.All(a => a.ExecutionProfile == "fixture.synthetic") &&

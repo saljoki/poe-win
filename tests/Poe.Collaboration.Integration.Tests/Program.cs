@@ -56,7 +56,7 @@ internal static class Integration
             OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.EphemeralKeySet);
     }
 
-    static HttpClient Client(Uri origin, X509Certificate2 server, X509Certificate2? peer)
+    internal static HttpClient Client(Uri origin, X509Certificate2 server, X509Certificate2? peer)
     {
         var handler = new HttpClientHandler { UseProxy = false, ClientCertificateOptions = ClientCertificateOption.Manual,
             ServerCertificateCustomValidationCallback = (_, cert, _, errors) =>
@@ -322,6 +322,7 @@ internal static class Integration
         await DeadlineChecks.Run();
         await SeatHostChecks.Run(server,peer);
         await HostFeatureChecks.Run(server,peer,!offlineOnly);
+        await SyntheticWorkspaceChecks.Run(server, peer, stranger, !offlineOnly);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();
