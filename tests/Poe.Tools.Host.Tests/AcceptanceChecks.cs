@@ -391,6 +391,8 @@ internal static class AcceptanceChecks
         { var a = ClaudeArgs(); a[a.IndexOf("--mcp-config") + 1] = "{\"mcpServers\":{\"poe\":{},\"x\":{}}}"; claudeCases.Add(("another server in the config", a)); }
         { var a = ClaudeArgs(); int i = a.IndexOf("--verbose"); (a[i], a[i - 1]) = (a[i - 1], a[i]); claudeCases.Add(("a reordered vector", a)); }
         { var a = ClaudeArgs(); a.RemoveAt(a.IndexOf("mcp__poe__room_message")); claudeCases.Add(("a missing pre-approval", a)); }
+        { var a = ClaudeArgs(); a[a.IndexOf("--tools")] = "--Tools"; claudeCases.Add(("--Tools for --tools", a)); }
+        check(C(claudeCases[^1].Item2) == "mount.arguments", "flag names compare exactly: --Tools is not --tools");
         foreach (var (name, args) in claudeCases)
             check(C(args) is not null, "the Claude launch check refuses " + name + " (" + C(args) + ")");
         check(C(Append("--tools=default")) == "mount.arguments" && C(Append("--append-system-prompt", token.Value)) == "mount.token-in-arguments",
@@ -405,6 +407,7 @@ internal static class AcceptanceChecks
             ("seat settings with an extra key", Seat(a => { a[a.IndexOf("--settings") + 1] = "{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false,\"x\":1}"; return a; })),
             ("seat settings with a hook allowed", Seat(a => { a[a.IndexOf("--settings") + 1] = "{\"disableAllHooks\":false,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}"; return a; })),
             ("a seat without --restricted", Seat(a => { a.Remove("--restricted"); return a; })),
+            ("a flag between the strict flag and --mcp-config", Seat(a => { a.Remove("--verbose"); a.Remove("--restricted"); a.InsertRange(a.IndexOf("--strict-mcp-config") + 1, ["--verbose", "--restricted"]); return a; })),
             ("seat built-in tools enabled", Seat(a => { a[a.IndexOf("--tools") + 1] = "Read"; return a; })),
             ("seat setting sources", Seat(a => { a[a.IndexOf("--setting-sources") + 1] = "user"; return a; })),
             ("seat output format", Seat(a => { a[a.IndexOf("--output-format") + 1] = "text"; return a; })), ("a seat with a repeated -p", Seat(a => [.. a, "-p"])),
@@ -439,6 +442,7 @@ internal static class AcceptanceChecks
             ("a missing fixed value", ((Func<Dictionary<string, string?>>)(() => { var e = SeatEnv(ToolClient.Claude); e.Remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"); e["OTHER"] = "1"; return e; }))()),
             ("an empty path", new(SeatEnv(ToolClient.Claude)) { ["TEMP"] = "" }),
             ("a fixed value changed", new(SeatEnv(ToolClient.Claude)) { ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "0" }),
+            ("a case duplicate", ((Func<Dictionary<string, string?>>)(() => { var e = new Dictionary<string, string?>(SeatEnv(ToolClient.Claude), StringComparer.Ordinal); e.Remove("TMP"); e["temp"] = @"C:\scratch"; return e; }))()),
             ("a missing path", ((Func<Dictionary<string, string?>>)(() => { var e = SeatEnv(ToolClient.Claude); e.Remove("TEMP"); return e; }))()),
             ("the token", new(SeatEnv(ToolClient.Claude)) { ["TEMP"] = token.Value }) })
             check(C(ClaudeArgs(), seatEnv: seatEnv) == "mount.seat-environment", "a seat environment outside the allowlist is refused: " + name);
@@ -470,6 +474,8 @@ internal static class AcceptanceChecks
         { var a = CodexArgs(); a[a.IndexOf("mcp_servers.poe.url=\"" + url + "\"")] = "mcp_servers.poe.url=\"http://127.0.0.1:9/mcp\""; codexCases.Add(("a changed URL", a)); }
         { var a = CodexArgs(); int i = a.IndexOf("mcp_servers.poe.enabled_tools=[\"room_evidence\",\"room_message\"]"); a.RemoveRange(i - 1, 2); codexCases.Add(("the tool allowlist dropped", a)); }
         { var a = CodexArgs(); a.Add("extra"); codexCases.Add(("an argument after the trailing -", a)); }
+        { var a = CodexArgs(); a[a.IndexOf("-c")] = "-C"; codexCases.Add(("-C for -c", a)); }
+        check(X(codexCases[^1].Item2) == "mount.arguments", "flag names compare exactly: -C is not -c");
         foreach (var (name, args) in codexCases)
             check(X(args) is not null, "the Codex launch check refuses " + name + " (" + X(args) + ")");
         string[] CSeat(Func<List<string>, List<string>> edit) => [.. edit([.. CodexSeat])];
@@ -477,6 +483,9 @@ internal static class AcceptanceChecks
             ("sandbox danger-full-access", CSeat(a => { a[a.IndexOf("--sandbox") + 1] = "danger-full-access"; return a; })),
             ("--enable", CSeat(a => { a.InsertRange(1, ["--enable", "x"]); return a; })), ("another -c key", CSeat(a => { a.InsertRange(1, ["-c", "sandbox_mode=\"x\""]); return a; })),
             ("a repeated -c", CSeat(a => { a.InsertRange(1, ["-c", "agents.enabled=false"]); return a; })),
+            ("plugins not disabled", CSeat(a => { int i = a.IndexOf("plugins"); a.RemoveRange(i - 1, 2); return a; })),
+            ("an invalid feature name", CSeat(a => { a.InsertRange(1, ["--disable", "Plugins!"]); return a; })),
+            ("a model id with a space", CSeat(a => { a.InsertRange(1, ["-m", "a b"]); return a; })),
             ("a pinned -c replaced by another key", CSeat(a => { a[a.IndexOf("agents.enabled=false")] = "sandbox_mode=\"danger-full-access\""; return a; })),
             ("a pinned -c replaced by a duplicate", CSeat(a => { a[a.IndexOf("agents.enabled=false")] = "cloud.skills.enabled=false"; return a; })), ("apps enabled", CSeat(a => { int i = a.IndexOf("apps"); a.RemoveRange(i - 1, 2); return a; })),
             ("no trailing -", CSeat(a => a.SkipLast(1).ToList())), ("a first argument other than exec", CSeat(a => { a[0] = "review"; return a; })), ("two models", CSeat(a => { a.InsertRange(1, ["-m", "a", "--model", "b"]); return a; })) })
