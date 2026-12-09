@@ -102,7 +102,7 @@ public sealed record NativeTurnOutcome(TurnResult Result, [property: JsonIgnore]
    - An adapter that throws, or returns no outcome or a contract-invalid one → Unknown. This holds on the fresh path too.
    - A resume answered from another conversation, compared exactly (`session.handle-mismatch`) → Unknown.
    - A success with no confirmed ID, or an ID in the wrong shape → Unknown.
-   - An `Open` whose ID another session already records, in any letter case (`session.handle-aliased`) → Unknown.
+   - An `Open` whose ID another session already records, in any letter case (`session.handle-aliased`) → Unknown. The registry checks and records in one write transaction (`BEGIN IMMEDIATE`). So two first turns reporting the same ID, even through two connections to the same file, cannot both win. The schema is unchanged. The public `CompleteTurn` refuses the same case with `Conflict`, after settling the turn Unknown.
    - A stateless turn that reports a handle → Unknown.
    - Cancelled and TimedOut → interrupted. Unknown → Unknown. Any other non-success → Failed, which keeps the recorded conversation.
    - A diagnostic that carries the conversation ID is replaced by `session.diagnostic-redacted`.
@@ -211,7 +211,7 @@ Offline success is not live acceptance. Do each step on the Windows host, on a *
 
 ## Tests
 
-`dotnet run --project tests/Poe.Sessions.Tests -c Release`: 182 checks with fakes and disposable SQLite files. Every check runs and is reported; any failure exits non-zero. Wire sizes are checked against an independent oracle (the contract's own serializer options), across a sweep of budgets and at the exact boundary.
+`dotnet run --project tests/Poe.Sessions.Tests -c Release`: 185 checks with fakes and disposable SQLite files. Every check runs and is reported; any failure exits non-zero. Wire sizes are checked against an independent oracle (the contract's own serializer options), across a sweep of budgets and at the exact boundary.
 
 - **Conformance kit:** runs in full against a reference UUID client, a reference opaque ACP client and a reference stateless client.
 - **The kit's own test:** 28 single-fault adapters (24 faults, some on several declarations), including the twelve from review 6250755886. Each must fail its **pinned** set of check IDs, so weakening or deleting any of those checks fails the self-test.
@@ -220,7 +220,7 @@ Offline success is not live acceptance. Do each step on the Windows host, on a *
   - a refusal or throw spends no turn;
   - revocation, closing, sign-out or expiry while C28 answers launches nothing.
 
-  Also covered: exact profile and ID comparison, aliasing, stops before launch, diagnostic redaction, serialization, and validation and Unknown on the fresh path.
+  Also covered: exact profile and ID comparison, aliasing (including a 25-round race between two registry connections, where exactly one wins each round), stops before launch, diagnostic redaction, serialization, and validation and Unknown on the fresh path.
 - **Context acceptance:** the contract's own `TurnRequest` privacy rule is the oracle over 160 random transcripts. Also covered: operator-only messages, order independence, refusal of repeated sequences, and the message cap.
 
 Each guard added for the Antigravity review of `ecc2121` (B1–B3, S1–S3) has a mutant that makes the suite fail, as do the pre-existing fallback, room-provenance and close-after-revoke guards. The runner, registry-release, gate, handle-shape and kit-check guards added here are covered the same way; their mutant table is in the PR.

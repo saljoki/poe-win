@@ -194,15 +194,37 @@ public sealed class SessionRegistry : IDisposable
     /// </summary>
     public void CompleteTurn(Guid sessionId, Guid turnId, TurnEnding ending, string? nativeHandle)
     {
+        // A conversation another session records is never recorded again: the turn is settled Unknown and Conflict thrown.
+        if (SettleTurn(sessionId, turnId, ending, nativeHandle) != Settlement.Settled) throw new ContractException(ErrorCode.Conflict);
+    }
+
+    internal enum Settlement { Settled, Aliased, Conflict }
+
+    /// <summary>
+    /// Settles the admitted turn in one write transaction (BEGIN IMMEDIATE), so the check that no other session records
+    /// this conversation and the recording itself are atomic, across threads and across processes sharing the file. A
+    /// successful turn reporting a conversation another session already holds (in any letter case) settles Unknown
+    /// instead: Aliased. A turn that is no longer the session's open turn settles nothing: Conflict.
+    /// </summary>
+    internal Settlement SettleTurn(Guid sessionId, Guid turnId, TurnEnding ending, string? nativeHandle)
+    {
         if (nativeHandle is not null && (nativeHandle.Length is 0 or > 256 || nativeHandle.Any(char.IsControl))) throw new ContractException(ErrorCode.InvalidInput);
         lock (gate)
         {
+            using var tx = connection.BeginTransaction(deferred: false);
+            bool aliased = false;
+            if (ending == TurnEnding.Success && nativeHandle is not null)
+            {
+                using var held = Cmd(connection, "SELECT count(*) FROM sessions WHERE native_handle = $h COLLATE NOCASE AND session_id <> $id", tx);
+                held.Parameters.AddWithValue("$h", nativeHandle); held.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+                aliased = Convert.ToInt64(held.ExecuteScalar()) > 0;
+            }
             using var update = Cmd(connection, """
                 UPDATE sessions SET state = $state, open_turn = NULL, turns = turns + 1,
                     native_handle = CASE WHEN $state <> 1 THEN NULL WHEN $success = 1 AND native_handle IS NULL THEN $handle ELSE native_handle END
                 WHERE session_id = $id AND state = 2 AND open_turn = $turn AND (native_handle IS NULL OR $state <> 1 OR $handle IS NULL OR native_handle = $handle)
-                """);
-            var state = ending switch {
+                """, tx);
+            var state = aliased ? SessionState.Unknown : ending switch {
                 TurnEnding.Success => SessionState.Active, TurnEnding.Failed => SessionState.Active,
                 TurnEnding.Cancelled => SessionState.Interrupted, _ => SessionState.Unknown };
             update.Parameters.AddWithValue("$state", (int)state);
@@ -210,7 +232,9 @@ public sealed class SessionRegistry : IDisposable
             update.Parameters.AddWithValue("$handle", (object?)nativeHandle ?? DBNull.Value);
             update.Parameters.AddWithValue("$id", sessionId.ToString("D"));
             update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
-            if (update.ExecuteNonQuery() != 1) throw new ContractException(ErrorCode.Conflict);
+            int rows = update.ExecuteNonQuery();
+            tx.Commit();
+            return rows != 1 ? Settlement.Conflict : aliased ? Settlement.Aliased : Settlement.Settled;
         }
     }
 
@@ -251,17 +275,6 @@ public sealed class SessionRegistry : IDisposable
             if (now >= P(r.GetString(4))) return "session.expired";
             string? handle = r.IsDBNull(1) ? null : r.GetString(1);
             return string.Equals(handle, expectedHandle, StringComparison.Ordinal) ? null : "session.turn-changed";
-        }
-    }
-
-    /// <summary>Whether another session already records this native conversation (a client that reopened one).</summary>
-    internal bool HandleHeldElsewhere(Guid sessionId, string handle)
-    {
-        lock (gate)
-        {
-            using var q = Cmd(connection, "SELECT count(*) FROM sessions WHERE native_handle = $h COLLATE NOCASE AND session_id <> $id");
-            q.Parameters.AddWithValue("$h", handle); q.Parameters.AddWithValue("$id", sessionId.ToString("D"));
-            return Convert.ToInt64(q.ExecuteScalar()) > 0;
         }
     }
 

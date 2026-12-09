@@ -701,6 +701,51 @@ try
                     "B3: a session " + label + " while C28 answers is never launched");
             }
         }
+        // Aliasing is atomic: two first turns, on two registry connections to the same file, report the same new ID at the
+        // same moment. In every round exactly one records it; the other is Unknown and records nothing.
+        {
+            var regB = SessionRegistry.Open(runnerDb, clock);
+            try
+            {
+                var runA = new NativeSessionTurns(rreg, [claudeEnabled], _ => true, clock);
+                var runB = new NativeSessionTurns(regB, [claudeEnabled], _ => true, clock);
+                int rounds = 0, good = 0;
+                for (int round = 0; round < 25; round++, rounds++)
+                {
+                    string shared = Uh();
+                    var sa = rreg.OpenSession(rb, policy); var sb2 = rreg.OpenSession(rb, policy);
+                    using var gateBoth = new Barrier(2);
+                    FakeNativeClient Racer() => new(claudeLike) { Override = (_, _) => Task.Run(() =>
+                    {
+                        gateBoth.SignalAndWait(TimeSpan.FromSeconds(10));
+                        return (NativeTurnOutcome?)new NativeTurnOutcome(new(TurnStatus.Success, "ok", null, null, []), shared);
+                    }) };
+                    var ta = Task.Run(() => runA.RunAsync(Racer(), rb, sa, Req()));
+                    var tb = Task.Run(() => runB.RunAsync(Racer(), rb, sb2, Req()));
+                    var results = await Task.WhenAll(ta, tb);
+                    var stored = new[] { StoredHandle(runnerDb, sa), StoredHandle(runnerDb, sb2) };
+                    int winners = results.Count(r => r.Status == TurnStatus.Success);
+                    var loser = results.SingleOrDefault(r => r.Status != TurnStatus.Success);
+                    var loserId = results[0].Status == TurnStatus.Success ? sb2 : sa;
+                    if (winners == 1 && loser is { Status: TurnStatus.Unknown, DiagnosticCode: "session.handle-aliased" } &&
+                        stored.Count(h => h == shared) == 1 && stored.Count(h => h is null) == 1 && rreg.Find(loserId) is { State: SessionState.Unknown, OpenTurn: null })
+                        good++;
+                    else Console.WriteLine("  round " + round + ": winners " + winners + ", stored " + stored.Count(h => h == shared));
+                }
+                Check(good == rounds, "runner: two first turns racing to record the same new conversation: exactly one wins, the other is Unknown (" + good + "/" + rounds + " rounds)");
+            }
+            finally { regB.Dispose(); }
+        }
+        // The registry's public settlement refuses aliasing too: Conflict, and the turn is settled Unknown.
+        {
+            var ra1 = rreg.OpenSession(rb, policy); var ra2 = rreg.OpenSession(rb, policy); string rah = "conv-" + Guid.NewGuid().ToString("N");
+            var rt1 = Guid.NewGuid(); rreg.BeginTurn(ra1, rb, rt1); rreg.CompleteTurn(ra1, rt1, TurnEnding.Success, rah);
+            var rt2 = Guid.NewGuid(); rreg.BeginTurn(ra2, rb, rt2);
+            Throws(ErrorCode.Conflict, () => rreg.CompleteTurn(ra2, rt2, TurnEnding.Success, rah.ToUpperInvariant()),
+                "registry: settling a turn with a conversation another session records is a Conflict");
+            Check(rreg.Find(ra2) is { State: SessionState.Unknown, OpenTurn: null } && StoredHandle(runnerDb, ra2) is null && StoredHandle(runnerDb, ra1) == rah,
+                "registry: that turn is settled Unknown, records nothing, and the other session keeps its conversation");
+        }
         // B3 for the first, saved turn: a session revoked or closed while C28 answers is never opened.
         foreach (var (label, act) in new (string, Action<Guid>)[] { ("revoked", id => rreg.Revoke(id)), ("closed", id => rreg.Close(id)) })
         {

@@ -139,12 +139,6 @@ public sealed class NativeSessionTurns
             Settle(id, request.TurnId, TurnEnding.Unknown, null);
             return Stop(TurnStatus.Unknown, handle is null ? "session.handle-unconfirmed" : "session.handle-invalid");
         }
-        // A new conversation whose ID another session already records means the client reopened an existing one.
-        if (result.Status == TurnStatus.Success && plan.Kind == NativeTurnKind.Open && registry.HandleHeldElsewhere(id, handle!))
-        {
-            Settle(id, request.TurnId, TurnEnding.Unknown, null);
-            return Stop(TurnStatus.Unknown, "session.handle-aliased");
-        }
         // A diagnostic never carries a conversation ID out of this layer.
         if (result.DiagnosticCode is { } code && ((plan.Handle is { } ph && code.Contains(ph, StringComparison.OrdinalIgnoreCase)) ||
                                                   (handle is not null && code.Contains(handle, StringComparison.OrdinalIgnoreCase))))
@@ -155,7 +149,10 @@ public sealed class NativeSessionTurns
             // A stop by the caller or the deadline may leave work in the native conversation: never resumed.
             TurnStatus.Cancelled or TurnStatus.TimedOut => TurnEnding.Cancelled,
             _ => TurnEnding.Failed };
-        Settle(id, request.TurnId, ending, ending == TurnEnding.Success && plan.Kind == NativeTurnKind.Open ? handle : null);
+        // A new conversation whose ID another session already records means the client reopened an existing one. The
+        // registry checks and records in one write transaction, so two first turns reporting the same ID cannot both win.
+        if (Settle(id, request.TurnId, ending, ending == TurnEnding.Success && plan.Kind == NativeTurnKind.Open ? handle : null) == SessionRegistry.Settlement.Aliased)
+            return Stop(TurnStatus.Unknown, "session.handle-aliased");
         return result;
     }
 
@@ -167,9 +164,5 @@ public sealed class NativeSessionTurns
 
     // A session revoked or closed while its turn ran cannot be settled; the registry already ended it and forgot its
     // handle, so there is nothing left to record.
-    void Settle(Guid id, Guid turnId, TurnEnding ending, string? handle)
-    {
-        try { registry.CompleteTurn(id, turnId, ending, handle); }
-        catch (ContractException e) when (e.Code == ErrorCode.Conflict) { }
-    }
+    SessionRegistry.Settlement Settle(Guid id, Guid turnId, TurnEnding ending, string? handle) => registry.SettleTurn(id, turnId, ending, handle);
 }
