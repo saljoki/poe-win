@@ -317,6 +317,36 @@ internal static class PeerChecks
         check(SettledOnceUnknown(fd) && PausedUnknown(fd.State), "peer: an agent's own cancellation (foreign token) after the deadline settles once as Unknown, not TimedOut");
         await NeverAgain(fd, "after a foreign-token cancellation following the deadline");
 
+        // Re-review of 893a078 (N10): a cancellation with no token, or with a token the agent linked itself, is not ours
+        // either. Each, after a pause, a host stop or the deadline, settles once as Unknown and is never requeued.
+        foreach (var (shape, unwind) in new (string, Func<CancellationToken, Task>)[]
+        {
+            ("new OperationCanceledException()", _ => throw new OperationCanceledException()),
+            ("TaskCanceledException(message)", _ => throw new TaskCanceledException("http timeout " + Leak)),
+            ("TaskCompletionSource.SetCanceled()", _ => { var tcs = new TaskCompletionSource(); tcs.SetCanceled(); return tcs.Task; }),
+            ("an agent-linked token", ct => { using var own = CancellationTokenSource.CreateLinkedTokenSource(ct); own.Token.ThrowIfCancellationRequested(); return Task.CompletedTask; }),
+        })
+        foreach (var stopKind in new[] { "pause", "host stop", "deadline" })
+        {
+            using var host = new CancellationTokenSource();
+            var clock = new SteppedClock();
+            var r = await Fault(async (w, ct) =>
+                {
+                    try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
+                    await unwind(ct);
+                    return Answer("never");
+                },
+                h => stopKind switch
+                {
+                    "pause" => h.Coordinator.PauseAsync(h.Room.RoomId, default),
+                    "host stop" => host.CancelAsync(),
+                    _ => Task.Run(() => clock.Advance(TimeSpan.FromHours(2))),
+                }, host, clock);
+            bool roomOk = stopKind == "pause" ? r.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.Operator } : PausedUnknown(r.State);
+            check(SettledOnceUnknown(r) && roomOk, "peer: " + shape + " after a " + stopKind + " settles once as Unknown / provider.diagnostic, not a confirmed stop");
+            await NeverAgain(r, shape + " after a " + stopKind);
+        }
+
         // Our token, thrown before we cancelled it, is not a confirmed stop either.
         var early = await Fault(async (w, ct) => { await Task.Yield(); throw new OperationCanceledException(ct); });
         check(SettledOnceUnknown(early) && PausedUnknown(early.State), "peer: an agent that throws a cancellation with our token before any stop settles once as Unknown");
