@@ -361,8 +361,20 @@ try
         Check(!NativeResumeGate.Enabled(ollamaLike, [claudeEnabled with { ProviderId = ollamaLike.ProviderId, ExecutionProfile = ollamaLike.ExecutionProfile }], clock.GetUtcNow()),
             "capability: a stateless client is never enabled, whatever the owner enables");
         Check(!NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { ExecutionProfile = "NATIVE.CLAUDE" }], clock.GetUtcNow()), "capability: profiles match exactly (case-sensitive)");
-        Check(!NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { DecidedUtc = clock.GetUtcNow().AddSeconds(1) }], clock.GetUtcNow()),
-            "capability: an enablement dated after now does not apply");
+        Throws(ErrorCode.InvalidInput, () => NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { DecidedUtc = clock.GetUtcNow().AddSeconds(1) }], clock.GetUtcNow()),
+            "capability: an enablement dated after now is refused, never armed for later");
+        Throws(ErrorCode.InvalidInput, () => NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { DecidedUtc = default }], clock.GetUtcNow()),
+            "capability: an enablement with no date is malformed (G9)");
+        Throws(ErrorCode.InvalidInput, () => NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { DecidedUtc = NativeResumeEnablement.EarliestDecision.AddTicks(-1) }], clock.GetUtcNow()),
+            "capability: an enablement dated before C19 is malformed");
+        Check(NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { DecidedUtc = NativeResumeEnablement.EarliestDecision }], clock.GetUtcNow()) &&
+              NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { DecidedUtc = clock.GetUtcNow() }], clock.GetUtcNow()),
+            "capability: the earliest decision date and a decision made now are both accepted");
+        foreach (var bad in new[] { "https://x/decision", "https://localhost/decision", "https://127.0.0.1/decision", "https://[::1]/decision", "https://owner.localhost/d",
+            "https://user:pw@github.com/d", "https://github.com/d ecision", "https://github.com/d\necision", "https://github.com:8443/decision",
+            "https://printer.local/decision", "https://corp.internal/decision", "file:///C:/decision", "https://github.com/\u0001" })
+            Throws(ErrorCode.InvalidInput, () => NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { DecisionRef = bad }], clock.GetUtcNow()),
+                "capability: an enablement's decision reference is a public https page (refuses " + bad.Replace("\n", "\\n").Replace("\u0001", "\\u0001") + ")");
         Throws(ErrorCode.InvalidInput, () => NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { Mechanism = NativeResumeMechanism.None }], clock.GetUtcNow()),
             "capability: an enablement of 'None' is malformed");
         Throws(ErrorCode.InvalidInput, () => NativeResumeGate.Enabled(claudeLike, [claudeEnabled with { DecisionRef = "http://github.com/saljoki/poe-win/issues/120" }], clock.GetUtcNow()),
@@ -379,6 +391,14 @@ try
         Check(acpLike.Accepts("sess_01HZX.9:a-b") && !acpLike.Accepts("-sess") && !acpLike.Accepts("sess 1") && !acpLike.Accepts("../sess") && !acpLike.Accepts("") &&
               !acpLike.Accepts(new string('s', 257)) && acpLike.Accepts(new string('s', 256)) && !acpLike.Accepts("séss"),
             "capability: an opaque client accepts only bounded ASCII IDs starting with a letter or digit");
+        Check(new[] { "latest", "LAST", "Continue", "recent", "new", "con", "NUL.txt", "com1", "lpt9:x", "conin$", "C:", "c:foo" }.All(v => !acpLike.Accepts(v)) &&
+              acpLike.Accepts("latest-1") && acpLike.Accepts("console") && acpLike.Accepts("c1:foo"),
+            "capability: an opaque handle is never a 'latest/last/continue' word, a Windows device name or a drive");
+        Check(!ollamaLike.Accepts("abc") && !ollamaLike.Accepts(Guid.NewGuid().ToString("D")), "capability: a stateless declaration accepts no handle at all");
+        string ser = System.Text.Json.JsonSerializer.Serialize(new NativeTurnPlan(NativeTurnKind.Resume, "SECRET-HANDLE")) +
+                     System.Text.Json.JsonSerializer.Serialize(new NativeTurnOutcome(new(TurnStatus.Success, "a", null, null, []), "SECRET-HANDLE")) +
+                     System.Text.Json.JsonSerializer.Serialize(new TurnStart(TurnStartKind.Resume, "SECRET-HANDLE", "session.resume"));
+        Check(!ser.Contains("SECRET"), "capability: plans, outcomes and turn starts never serialize their handle");
         Check(!new NativeTurnPlan(NativeTurnKind.Resume, "SECRET-HANDLE").ToString().Contains("SECRET") &&
               !new NativeTurnOutcome(new(TurnStatus.Success, "a", null, null, []), "SECRET-HANDLE").ToString().Contains("SECRET"),
             "capability: plans and outcomes never print their handle");
@@ -391,22 +411,50 @@ try
         {
             var results = await NativeResumeConformance.RunAsync(() => new FakeNativeClient(decl), root);
             foreach (var r in results.Where(r => !r.Passed)) Console.WriteLine("  " + label + " failed: " + r.Name + " (" + r.Detail + ")");
-            Check(results.Count >= (decl.Declared ? 30 : 6) && results.All(r => r.Passed), "kit: the reference " + label + " passes all " + results.Count + " conformance checks");
+            Check(results.Count >= (decl.Declared ? 30 : 7) && results.All(r => r.Passed), "kit: the reference " + label + " passes all " + results.Count + " conformance checks");
         }
         catch (Exception ex) { Console.WriteLine("  threw " + ex.GetType().Name + ": " + ex.Message); Check(false, "kit: the reference " + label + " passes"); }
     }
-    foreach (var (fault, decl) in new (Fault, NativeResumeDeclaration)[] {
-        (Fault.OpenUsesLatest, claudeLike), (Fault.ResumeUsesLatest, claudeLike), (Fault.ResumeOpensNew, claudeLike), (Fault.PersistsStateless, claudeLike),
-        (Fault.HandleOnStateless, claudeLike), (Fault.SilentFreshWhenUnsupported, acpLike), (Fault.AcceptsMalformed, claudeLike), (Fault.AcceptsMalformed, acpLike),
-        (Fault.ClaimsPlannedHandle, acpLike), (Fault.LeaksHandle, claudeLike), (Fault.StatelessAcceptsResume, ollamaLike), (Fault.PersistsStateless, ollamaLike),
-        (Fault.CancelledAsSuccess, claudeLike), (Fault.OpenReportsNothing, claudeLike) })
+    // Each fault must fail exactly the kit checks that exist to catch it (and may fail others): deleting or weakening any
+    // of those checks makes this self-test fail.
+    var faultCatchers = new (Fault Fault, NativeResumeDeclaration Decl, string[] Ids)[] {
+        (Fault.OpenUsesLatest, claudeLike, ["K04", "K12", "K22", "K31"]),
+        (Fault.ResumeUsesLatest, claudeLike, ["K06", "K12", "K22", "K24", "K30"]),
+        (Fault.ResumeOpensNew, claudeLike, ["K06", "K12", "K22", "K24", "K30"]),
+        (Fault.PersistsStateless, claudeLike, ["K02", "K12", "K20", "K21", "K28", "K30", "K31"]),
+        (Fault.HandleOnStateless, claudeLike, ["K02", "K20", "K21", "K28", "K30", "K31"]),
+        (Fault.SilentFreshWhenUnsupported, acpLike, ["K09", "K12"]),
+        (Fault.AcceptsMalformed, claudeLike, ["K10", "K12"]),
+        (Fault.AcceptsMalformed, acpLike, ["K10", "K12"]),
+        (Fault.ClaimsPlannedHandle, acpLike, ["K08", "K12", "K29"]),
+        (Fault.LeaksHandle, claudeLike, ["K11"]),
+        (Fault.StatelessAcceptsResume, ollamaLike, ["K12", "K14"]),
+        (Fault.PersistsStateless, ollamaLike, ["K02", "K12", "K20"]),
+        (Fault.CancelledAsSuccess, claudeLike, ["K07", "K12", "K27", "K28"]),
+        (Fault.OpenReportsNothing, claudeLike, ["K04", "K12", "K22", "K24", "K26", "K29", "K30", "K31"]),
+        (Fault.OpenCancelledAsSuccess, claudeLike, ["K05", "K12", "K27"]),
+        (Fault.OpenUnknownAsSuccess, acpLike, ["K05", "K12", "K27"]),
+        (Fault.OpenUnknownAsFailed, claudeLike, ["K05", "K12", "K27"]),
+        (Fault.OpenRecoversInterruptedById, acpLike, ["K04", "K12", "K31"]),
+        (Fault.StatelessUnknownAsSuccess, claudeLike, ["K03"]),
+        (Fault.StatelessUnknownAsSuccess, ollamaLike, ["K03"]),
+        (Fault.StatelessCancelledAsSuccess, ollamaLike, ["K03"]),
+        (Fault.FailedAsSuccess, claudeLike, ["K03", "K05", "K07"]),
+        (Fault.LeaksHandleInDiagnosticOnStop, acpLike, ["K11"]),
+        (Fault.LeaksHandleWhenRuntimeUnsupported, claudeLike, ["K11"]),
+        (Fault.IgnoresCancelledToken, claudeLike, ["K13"]),
+        (Fault.IgnoresCancelledToken, ollamaLike, ["K13"]),
+        (Fault.ResumeCancelledAsFailed, claudeLike, ["K07", "K12", "K27", "K28"]),
+        (Fault.ResumeUnknownAsCancelled, acpLike, ["K07"]) };
+    foreach (var (fault, decl, ids) in faultCatchers)
     {
         try
         {
             var results = await NativeResumeConformance.RunAsync(() => new FakeNativeClient(decl, fault), root);
-            var failed = results.Where(r => !r.Passed).Select(r => r.Name).ToList();
-            Console.WriteLine("  " + fault + " on " + decl.ExecutionProfile + " caught by: " + string.Join(" | ", failed.Take(3)));
-            Check(failed.Count > 0, "kit: catches a broken adapter (" + fault + ", " + decl.ExecutionProfile + ")");
+            var failed = results.Where(r => !r.Passed).Select(r => r.Id).ToHashSet();
+            var missed = ids.Where(id => !failed.Contains(id)).ToList();
+            Console.WriteLine("  " + fault + " on " + decl.ExecutionProfile + " fails " + string.Join(",", failed.Order()) + (missed.Count > 0 ? "; NOT " + string.Join(",", missed) : ""));
+            Check(missed.Count == 0, "kit: catches a broken adapter (" + fault + ", " + decl.ExecutionProfile + ") with checks " + string.Join(",", ids));
         }
         catch (Exception ex) { Console.WriteLine("  threw " + ex.GetType().Name + ": " + ex.Message); Check(false, "kit: catches " + fault); }
     }
@@ -441,12 +489,13 @@ try
         // Resume never widens context: the adapter receives exactly the request's context.
         var (cs, ch) = await Opened();
         var ctx = TranscriptCompactor.Compact(transcript, room, me, 64 * 1024);
-        var (crs, cf) = await Go(cs, new(true, ch, NativeScriptEnd.Success), request: Req(ctx));
+        var creq = Req(ctx);
+        var (crs, cf) = await Go(cs, new(true, ch, NativeScriptEnd.Success), request: creq);
         Check(crs.Status == TurnStatus.Success && cf.Seen.Count == 1 && cf.Seen[0].Kind == NativeTurnKind.Resume && ReferenceEquals(cf.Seen[0].Context, ctx),
             "runner: a resumed turn carries exactly the compacted context, nothing more");
         Check(asked is { } q && q.Handle is { Revision: 1 } hv && hv.SessionId == cs && hv.RoomId == rb.RoomId && hv.AgentId == rb.AgentId &&
-              hv.ExpiresUtc == rreg.Find(cs)!.ExpiresUtc && q.Binding == rb && q.Handle.ToString() is var t && !t.Contains(ch),
-            "runner: C28 is asked with the contract session handle for this room, agent and expiry (revision 1), never the native handle");
+              hv.ExpiresUtc == rreg.Find(cs)!.ExpiresUtc && q.Binding == rb && q.TurnId == creq.TurnId && q.Handle.ToString() is var t && !t.Contains(ch),
+            "runner: C28 is asked for this very turn with the contract session handle for this room, agent and expiry (revision 1), never the native handle");
         // A request carrying another agent's private message is refused before any launch.
         var smuggle = new ContextSnapshot([transcript[1]], false, null);
         var sf = new FakeNativeClient(claudeLike);
@@ -506,9 +555,10 @@ try
         var throwing = new NativeSessionTurns(rreg, [claudeEnabled], _ => throw new InvalidOperationException("policy down"), clock);
         var pf = new FakeNativeClient(claudeLike); pf.Next(new(true, ph, NativeScriptEnd.Success));
         var pr = await throwing.RunAsync(pf, rb, ps, Req());
-        Check(pr is { Status: TurnStatus.Denied, DiagnosticCode: "session.resume-denied" } && pf.Observed.Launches == 0 &&
-              rreg.Find(ps) is { State: SessionState.Active, OpenTurn: null } && StoredHandle(runnerDb, ps) == ph,
-            "runner: a policy that throws authorizes nothing and leaves the session as it was");
+        int turnsBefore = rreg.Find(ps)!.Turns;
+        Check(pr.Status == TurnStatus.Success && pf.Observed is { Launches: 1, Address: NativeAddress.New, Persisted: false } &&
+              rreg.Find(ps) is { State: SessionState.Active, OpenTurn: null } p2 && p2.Turns == turnsBefore && StoredHandle(runnerDb, ps) == ph,
+            "runner: a policy that throws authorizes nothing: the turn is fresh and unsaved and the session exactly as it was");
 
         // A stateless turn that reports a saved conversation broke its plan.
         var (sr, _) = await Go(null, new(true, Uh(), NativeScriptEnd.Success), Fault.HandleOnStateless);
@@ -545,6 +595,138 @@ try
                   rreg.Find(bs) is { State: SessionState.Active, OpenTurn: null },
                 "runner: an adapter for another " + label + " never resumes this binding's session, even where both are enabled");
         }
+        // ---- Review 6250755886: B4 survivors and notes ----
+        {
+            // R4b: the runner compares profiles exactly.
+            var pc = new FakeNativeClient(claudeLike);
+            var pcr = await runner.RunAsync(pc, rb with { ExecutionProfile = "NATIVE.CLAUDE" }, null, Req());
+            Check(pcr is { Status: TurnStatus.Denied, DiagnosticCode: "session.binding-request-mismatch" } && pc.Observed.Launches == 0,
+                "runner: a binding whose profile differs only in letter case is refused before launch");
+            // R9b: a resumed opaque conversation is confirmed only by the identical ID.
+            var acpEnabled = new NativeResumeEnablement(acpLike.ProviderId, acpLike.ExecutionProfile, acpLike.Mechanism, "https://github.com/saljoki/poe-win/issues/120", decisionAt);
+            var acpRunner = new NativeSessionTurns(rreg, [acpEnabled], _ => true, clock);
+            var ab = new SessionBinding(acpLike.ProviderId, "acct-owner", rb.AgentId, rb.RoomId, acpLike.ExecutionProfile);
+            var asn = rreg.OpenSession(ab, policy); string ah = "conv-abc" + Guid.NewGuid().ToString("N");
+            var af1 = new FakeNativeClient(acpLike); af1.Next(new(true, ah, NativeScriptEnd.Success));
+            await acpRunner.RunAsync(af1, ab, asn, Req());
+            af1.Next(new(true, ah.ToUpperInvariant(), NativeScriptEnd.Success));
+            var acr = await acpRunner.RunAsync(af1, ab, asn, Req());
+            Check(acr is { Status: TurnStatus.Unknown, DiagnosticCode: "session.handle-mismatch" } && rreg.Find(asn) is { State: SessionState.Unknown },
+                "runner: a resume the client confirms with a differently-cased ID is Unknown");
+            // N1: a new conversation whose ID another session already holds (in any letter case) is never recorded.
+            var al1 = rreg.OpenSession(ab, policy); var al2 = rreg.OpenSession(ab, policy); string alh = "conv-alias" + Guid.NewGuid().ToString("N");
+            var alf = new FakeNativeClient(acpLike); alf.Next(new(true, alh, NativeScriptEnd.Success));
+            await acpRunner.RunAsync(alf, ab, al1, Req());
+            alf.Next(new(true, alh.ToUpperInvariant(), NativeScriptEnd.Success));
+            var alr = await acpRunner.RunAsync(alf, ab, al2, Req());
+            Check(alr is { Status: TurnStatus.Unknown, DiagnosticCode: "session.handle-aliased" } && StoredHandle(runnerDb, al2) is null &&
+                  rreg.Find(al2) is { State: SessionState.Unknown } && StoredHandle(runnerDb, al1) == alh,
+                "runner: an open that reports a conversation another session holds is Unknown and records nothing");
+            // R15b / R15d: the v1 path also settles invalid outcomes and throws as Unknown.
+            var (sv, _) = await Go(null, new(true, Uh(), NativeScriptEnd.Success),
+                fake: new FakeNativeClient(claudeLike) { Override = (_, _) => Task.FromResult<NativeTurnOutcome?>(new(new(TurnStatus.Success, null, null, null, []), null)) });
+            var (sn, _) = await Go(null, new(true, Uh(), NativeScriptEnd.Success), fake: new FakeNativeClient(claudeLike) { Override = (_, _) => Task.FromResult<NativeTurnOutcome?>(null) });
+            var (sx, _) = await Go(null, new(true, Uh(), NativeScriptEnd.Success), fake: new FakeNativeClient(claudeLike) { Override = (_, _) => throw new IOException("pipe") });
+            Check(sv is { Status: TurnStatus.Unknown, DiagnosticCode: "session.adapter-invalid" } && sn is { Status: TurnStatus.Unknown, DiagnosticCode: "session.adapter-invalid" } &&
+                  sx is { Status: TurnStatus.Unknown, DiagnosticCode: "session.adapter-fault" },
+                "runner: on the fresh path too, an invalid or missing outcome and an adapter throw are Unknown");
+            // N4: nothing launches for a stopped turn or a passed deadline, and the session is untouched.
+            var (ns2, nh2) = await Opened();
+            int nt = rreg.Find(ns2)!.Turns;
+            using var stopped = new CancellationTokenSource(); stopped.Cancel();
+            var nf = new FakeNativeClient(claudeLike); nf.Next(new(true, nh2, NativeScriptEnd.Success));
+            var nr1 = await runner.RunAsync(nf, rb, ns2, Req(), stopped.Token);
+            var late = Req() with { DeadlineUtc = clock.GetUtcNow().AddSeconds(-1) };
+            var nr2 = await runner.RunAsync(nf, rb, ns2, late);
+            var nr3 = await runner.RunAsync(nf, rb, null, late);
+            var ig = new FakeNativeClient(claudeLike, Fault.IgnoresCancelledToken); ig.Next(new(true, nh2, NativeScriptEnd.Success));
+            var nr4 = await runner.RunAsync(ig, rb, null, Req(), stopped.Token);
+            var nr5 = await runner.RunAsync(ig, rb, ns2, Req(), stopped.Token);
+            Check(nr4.Status == TurnStatus.Cancelled && nr5.Status == TurnStatus.Cancelled && ig.Observed.Launches == 0,
+                "runner: an already-cancelled turn is never handed to an adapter, even one that ignores its token");
+            Check(nr1.Status == TurnStatus.Cancelled && nr2.Status == TurnStatus.TimedOut && nr3.Status == TurnStatus.TimedOut && nf.Observed.Launches == 0 &&
+                  rreg.Find(ns2) is { State: SessionState.Active, OpenTurn: null } nv && nv.Turns == nt,
+                "runner: a turn already cancelled or past its deadline never launches and leaves the session as it was");
+            // A token cancelled while C28 answers: the admitted turn is handed back, uncounted.
+            using var during = new CancellationTokenSource();
+            var dRunner = new NativeSessionTurns(rreg, [claudeEnabled], _ => { during.Cancel(); return true; }, clock);
+            var df2 = new FakeNativeClient(claudeLike); df2.Next(new(true, nh2, NativeScriptEnd.Success));
+            var dr2 = await dRunner.RunAsync(df2, rb, ns2, Req(), during.Token);
+            Check(dr2.Status == TurnStatus.Cancelled && df2.Observed.Launches == 0 && rreg.Find(ns2) is { State: SessionState.Active, OpenTurn: null } dv && dv.Turns == nt,
+                "runner: a turn cancelled while C28 answers never launches and spends nothing");
+            // N5: a diagnostic carrying the conversation ID is redacted.
+            var (rs, rh) = await Opened();
+            var (rr, _) = await Go(rs, new(true, rh, NativeScriptEnd.Success), fake: new FakeNativeClient(claudeLike) {
+                Override = (plan, _) => Task.FromResult<NativeTurnOutcome?>(new(new(TurnStatus.Failed, null, null, "client.error." + plan.Handle!.ToUpperInvariant(), []), null)) });
+            Check(rr is { Status: TurnStatus.Failed, DiagnosticCode: "session.diagnostic-redacted" }, "runner: a diagnostic that carries the conversation ID is redacted");
+        }
+
+        // ---- Review 6246745574 / 6250755886 blockers ----
+        {
+            int asks = 0; bool allowB = false; Action? during = null;
+            var b = new NativeSessionTurns(rreg, [claudeEnabled], q => { asks++; during?.Invoke(); return allowB; }, clock);
+            async Task<(TurnResult R, FakeNativeClient F)> GoB(Guid? sid, string h, CancellationToken token = default)
+            {
+                var f = new FakeNativeClient(claudeLike); f.Next(new(true, h, NativeScriptEnd.Success));
+                return (await b.RunAsync(f, rb, sid, Req(), token), f);
+            }
+            // B1: the first, saved turn is put to C28; a refusal keeps the turn fresh and unsaved.
+            var b1 = rreg.OpenSession(rb, policy);
+            var (b1r, b1f) = await GoB(b1, Uh());
+            Check(asks == 1 && b1r.Status == TurnStatus.Success && b1f.Observed is { Launches: 1, Address: NativeAddress.New, Persisted: false } &&
+                  StoredHandle(runnerDb, b1) is null && rreg.Find(b1) is { Turns: 0, State: SessionState.Active, OpenTurn: null },
+                "B1: C28 is asked before a session's first, saved turn; refused, the turn is fresh and unsaved and the session untouched");
+            // B2: a refusal or a throwing policy never spends a turn.
+            allowB = true;
+            var b2 = rreg.OpenSession(rb, policy with { MaxTurns = 2 }); string b2h = Uh();
+            await GoB(b2, b2h);
+            allowB = false; await GoB(b2, b2h); await GoB(b2, b2h);
+            during = () => throw new InvalidOperationException("policy down"); await GoB(b2, b2h); during = null;
+            allowB = true;
+            var (b2r, b2f) = await GoB(b2, b2h);
+            Check(b2r.Status == TurnStatus.Success && b2f.Observed.AddressedHandle == b2h && rreg.Find(b2) is { Turns: 2 },
+                "B2: C28 refusals and throws spend no turn: the session still resumes within its turn limit");
+            // B3: the session is re-checked after C28 answers and before anything launches.
+            foreach (var (label, act, after) in new (string, Action<Guid>, SessionState)[] { ("revoked", id => rreg.Revoke(id), SessionState.Revoked),
+                ("closed", id => rreg.Close(id), SessionState.Closed), ("signed out", _ => rreg.RevokeAccount("acct-owner"), SessionState.Revoked),
+                ("expired", _ => clock.Advance(TimeSpan.FromMinutes(11)), SessionState.Active) })
+            {
+                var b3 = rreg.OpenSession(rb, policy with { Ttl = TimeSpan.FromMinutes(10) }); string b3h = Uh();
+                await GoB(b3, b3h);
+                during = () => act(b3);
+                var (b3r, b3f) = await GoB(b3, b3h);
+                during = null;
+                Check(b3r.Status == TurnStatus.Denied && b3f.Observed.Launches == 0 && rreg.Find(b3) is { OpenTurn: null, Turns: 1 } b3v && b3v.State == after &&
+                      (after == SessionState.Active || StoredHandle(runnerDb, b3) is null),
+                    "B3: a session " + label + " while C28 answers is never launched");
+            }
+        }
+        // B3 for the first, saved turn: a session revoked or closed while C28 answers is never opened.
+        foreach (var (label, act) in new (string, Action<Guid>)[] { ("revoked", id => rreg.Revoke(id)), ("closed", id => rreg.Close(id)) })
+        {
+            var os3 = rreg.OpenSession(rb, policy);
+            var ot = new NativeSessionTurns(rreg, [claudeEnabled], _ => { act(os3); return true; }, clock);
+            var of3 = new FakeNativeClient(claudeLike); of3.Next(new(true, Uh(), NativeScriptEnd.Success));
+            var or3 = await ot.RunAsync(of3, rb, os3, Req());
+            Check(or3.Status == TurnStatus.Denied && of3.Observed.Launches == 0 && rreg.Find(os3) is { Turns: 0, OpenTurn: null } && StoredHandle(runnerDb, os3) is null,
+                "runner: a session " + label + " while C28 answers its first turn is never opened");
+        }
+        // Defence in depth: the session's record changed underneath while C28 answered (another writer, or by hand).
+        foreach (var (label, sql) in new[] { ("binding", "UPDATE sessions SET fingerprint = lower(hex(randomblob(32))) WHERE session_id = $id"),
+            ("recorded conversation", "UPDATE sessions SET native_handle = '" + Uh() + "' WHERE session_id = $id") })
+        {
+            var (ts2, th2) = await Opened();
+            var tamper = new NativeSessionTurns(rreg, [claudeEnabled], _ =>
+            {
+                using var raw = new SqliteConnection("Data Source=" + runnerDb + ";Pooling=False");
+                raw.Open();
+                using var w = raw.CreateCommand(); w.CommandText = sql; w.Parameters.AddWithValue("$id", ts2.ToString("D")); w.ExecuteNonQuery();
+                return true;
+            }, clock);
+            var tf = new FakeNativeClient(claudeLike); tf.Next(new(true, th2, NativeScriptEnd.Success));
+            var tr2 = await tamper.RunAsync(tf, rb, ts2, Req());
+            Check(tr2.Status == TurnStatus.Denied && tf.Observed.Launches == 0, "runner: a session whose " + label + " changed while C28 answered is never launched");
+        }
         // Defence in depth: a recorded handle outside the declared shape (written by another build or by hand) never leaves.
         var (ds, _) = await Opened();
         using (var raw = new SqliteConnection("Data Source=" + runnerDb + ";Pooling=False"))
@@ -556,8 +738,9 @@ try
         }
         var df = new FakeNativeClient(claudeLike, Fault.AcceptsMalformed); df.Next(new(true, "--continue", NativeScriptEnd.Success));
         var dr = await runner.RunAsync(df, rb, ds, Req());
-        Check(dr is { Status: TurnStatus.Denied, DiagnosticCode: "session.resume-denied" } && df.Observed.Launches == 0,
-            "runner: a stored handle outside the declared shape is never handed to the adapter");
+        Check(dr is { Status: TurnStatus.Denied, DiagnosticCode: "session.handle-invalid" } && df.Observed.Launches == 0 &&
+              rreg.Find(ds) is { State: SessionState.Unknown } && StoredHandle(runnerDb, ds) is null,
+            "runner: a stored handle outside the declared shape is never handed to the adapter, and the session never resumes");
     }
     catch (Exception ex) { failures++; Console.WriteLine("FAIL runner section (threw " + ex.GetType().Name + ": " + ex.Message + ")"); }
     rreg.Dispose();

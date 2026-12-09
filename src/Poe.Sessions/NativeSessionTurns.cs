@@ -22,9 +22,10 @@ public sealed class NativeSessionTurns
         this.registry = registry ?? throw new ArgumentNullException(nameof(registry));
         ArgumentNullException.ThrowIfNull(enablements);
         this.enablements = [.. enablements];
-        foreach (var e in this.enablements) { if (e is null) throw new ContractException(ErrorCode.InvalidInput); e.Validate(); }
         this.authorizeResume = authorizeResume ?? throw new ArgumentNullException(nameof(authorizeResume));
         this.clock = clock ?? TimeProvider.System;
+        var now = this.clock.GetUtcNow();
+        foreach (var e in this.enablements) { if (e is null) throw new ContractException(ErrorCode.InvalidInput); e.Validate(now); }
     }
 
     static TurnResult Stop(TurnStatus status, string code) => new(status, null, null, code, []);
@@ -47,6 +48,10 @@ public sealed class NativeSessionTurns
             !string.Equals(binding.ExecutionProfile, declaration.ExecutionProfile, StringComparison.Ordinal))
             return Stop(TurnStatus.Denied, "session.binding-request-mismatch");
 
+        // Nothing launches for a turn the caller has already stopped or whose deadline has passed.
+        if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled, "session.stopped-before-launch");
+        if (request.DeadlineUtc <= clock.GetUtcNow()) return Stop(TurnStatus.TimedOut, "session.deadline-passed");
+
         if (sessionId is not { } id || !NativeResumeGate.Enabled(declaration, enablements, clock.GetUtcNow()))
             return await Stateless(adapter, request, cancellation);
 
@@ -55,25 +60,45 @@ public sealed class NativeSessionTurns
         {
             case TurnStartKind.Refused: return Stop(TurnStatus.Denied, start.Code);
             case TurnStartKind.FreshFallback: return await Stateless(adapter, request, cancellation);
-            case TurnStartKind.Fresh: return await Admitted(adapter, new(NativeTurnKind.Open, null), id, request, declaration, cancellation);
+        }
+        var plan = new NativeTurnPlan(start.Kind == TurnStartKind.Resume ? NativeTurnKind.Resume : NativeTurnKind.Open, start.NativeHandle);
+        if (plan.Kind == NativeTurnKind.Resume && !declaration.Accepts(plan.Handle))
+        {
+            // A recorded handle outside the declared shape (another build, or written by hand) never leaves, and the session
+            // never resumes.
+            Settle(id, request.TurnId, TurnEnding.Unknown, null);
+            return Stop(TurnStatus.Denied, "session.handle-invalid");
         }
 
-        // Resume. The handle was accepted in this declaration's shape when it was recorded; check again before it leaves.
+        // C28 decides whether this room may keep a saved conversation at all: before the first, saved turn (Open) and before
+        // every resume. A refusal, or a policy that cannot answer, gives the room the v1 fresh, unsaved turn instead; the
+        // admitted turn is handed back uncounted, so the session is exactly as it was.
         bool authorized;
         try
         {
-            var view = registry.Find(id) ?? throw new ContractException(ErrorCode.Conflict);
-            authorized = declaration.Accepts(start.NativeHandle) &&
+            // Whatever happens to the session meanwhile, Recheck below decides before anything launches.
+            authorized = registry.Find(id) is { } view &&
                 authorizeResume(new(binding, request.TurnId, new SessionHandle(id, binding.RoomId, binding.AgentId, 1, view.ExpiresUtc)));
         }
-        catch (Exception) { authorized = false; }   // A policy that cannot answer has not authorized anything.
+        catch (Exception) { authorized = false; }
         if (!authorized)
         {
-            // Nothing ran: settle as Failed, which keeps the session and its recorded conversation as they were.
-            Settle(id, request.TurnId, TurnEnding.Failed, null);
-            return Stop(TurnStatus.Denied, "session.resume-denied");
+            registry.ReleaseTurn(id, request.TurnId);
+            return await Stateless(adapter, request, cancellation);
         }
-        return await Admitted(adapter, new(NativeTurnKind.Resume, start.NativeHandle), id, request, declaration, cancellation);
+
+        // The session may have been revoked, closed, signed out or expired while C28 answered: re-read it now.
+        if (registry.Recheck(id, binding, request.TurnId, plan.Handle) is { } changed)
+        {
+            registry.ReleaseTurn(id, request.TurnId);
+            return Stop(TurnStatus.Denied, changed);
+        }
+        if (cancellation.IsCancellationRequested || request.DeadlineUtc <= clock.GetUtcNow())
+        {
+            registry.ReleaseTurn(id, request.TurnId);
+            return cancellation.IsCancellationRequested ? Stop(TurnStatus.Cancelled, "session.stopped-before-launch") : Stop(TurnStatus.TimedOut, "session.deadline-passed");
+        }
+        return await Admitted(adapter, plan, id, request, declaration, cancellation);
     }
 
     // A fresh, unpersisted turn. No session is touched; a client that reports a saved conversation broke the plan.
@@ -114,6 +139,16 @@ public sealed class NativeSessionTurns
             Settle(id, request.TurnId, TurnEnding.Unknown, null);
             return Stop(TurnStatus.Unknown, handle is null ? "session.handle-unconfirmed" : "session.handle-invalid");
         }
+        // A new conversation whose ID another session already records means the client reopened an existing one.
+        if (result.Status == TurnStatus.Success && plan.Kind == NativeTurnKind.Open && registry.HandleHeldElsewhere(id, handle!))
+        {
+            Settle(id, request.TurnId, TurnEnding.Unknown, null);
+            return Stop(TurnStatus.Unknown, "session.handle-aliased");
+        }
+        // A diagnostic never carries a conversation ID out of this layer.
+        if (result.DiagnosticCode is { } code && ((plan.Handle is { } ph && code.Contains(ph, StringComparison.OrdinalIgnoreCase)) ||
+                                                  (handle is not null && code.Contains(handle, StringComparison.OrdinalIgnoreCase))))
+            result = result with { DiagnosticCode = "session.diagnostic-redacted" };
         var ending = result.Status switch {
             TurnStatus.Success => TurnEnding.Success,
             TurnStatus.Unknown => TurnEnding.Unknown,

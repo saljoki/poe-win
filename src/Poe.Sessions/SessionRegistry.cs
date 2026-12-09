@@ -37,7 +37,7 @@ public enum TurnEnding { Success, Failed, Cancelled, Unknown }
 // session cannot resume, its policy allows an unrelated fresh turn instead, nothing is recorded and there is nothing to
 // settle here. Refused means no turn at all.
 public enum TurnStartKind { Resume, Fresh, Refused, FreshFallback }
-public sealed record TurnStart(TurnStartKind Kind, string? NativeHandle, string Code)
+public sealed record TurnStart(TurnStartKind Kind, [property: System.Text.Json.Serialization.JsonIgnore] string? NativeHandle, string Code)
 {
     // The native handle must never appear in logs or results.
     public override string ToString() => $"TurnStart {{ Kind = {Kind}, Code = {Code} }}";
@@ -211,6 +211,57 @@ public sealed class SessionRegistry : IDisposable
             update.Parameters.AddWithValue("$id", sessionId.ToString("D"));
             update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
             if (update.ExecuteNonQuery() != 1) throw new ContractException(ErrorCode.Conflict);
+        }
+    }
+
+    /// <summary>
+    /// Hands back an admitted turn that never launched (C28 refused, the caller stopped, the deadline passed). The session
+    /// returns to exactly how it was: no turn is counted and the recorded conversation is kept. Only the admitted turn of
+    /// an InTurn session can be released.
+    /// </summary>
+    internal bool ReleaseTurn(Guid sessionId, Guid turnId)
+    {
+        lock (gate)
+        {
+            using var update = Cmd(connection, "UPDATE sessions SET state = 1, open_turn = NULL WHERE session_id = $id AND state = 2 AND open_turn = $turn");
+            update.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
+            return update.ExecuteNonQuery() == 1;
+        }
+    }
+
+    /// <summary>
+    /// Re-reads an admitted turn immediately before launch: the session must still be InTurn with this very turn, under
+    /// the identical binding, unexpired, and hold the same recorded conversation (or none). Returns a refusal code or null.
+    /// </summary>
+    internal string? Recheck(Guid sessionId, SessionBinding binding, Guid turnId, string? expectedHandle)
+    {
+        var now = clock.GetUtcNow();
+        lock (gate)
+        {
+            using var q = Cmd(connection, "SELECT fingerprint, native_handle, state, open_turn, expires_utc FROM sessions WHERE session_id = $id");
+            q.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            using var r = q.ExecuteReader();
+            if (!r.Read()) return "session.unknown";
+            if (!CryptographicOperations.FixedTimeEquals(Convert.FromHexString(r.GetString(0)), Convert.FromHexString(binding.Fingerprint())))
+                return "session.binding-mismatch";
+            var state = (SessionState)r.GetInt32(2);
+            if (state != SessionState.InTurn || r.IsDBNull(3) || r.GetString(3) != turnId.ToString("D"))
+                return state switch { SessionState.Revoked => "session.revoked", SessionState.Closed => "session.closed", _ => "session.turn-changed" };
+            if (now >= P(r.GetString(4))) return "session.expired";
+            string? handle = r.IsDBNull(1) ? null : r.GetString(1);
+            return string.Equals(handle, expectedHandle, StringComparison.Ordinal) ? null : "session.turn-changed";
+        }
+    }
+
+    /// <summary>Whether another session already records this native conversation (a client that reopened one).</summary>
+    internal bool HandleHeldElsewhere(Guid sessionId, string handle)
+    {
+        lock (gate)
+        {
+            using var q = Cmd(connection, "SELECT count(*) FROM sessions WHERE native_handle = $h COLLATE NOCASE AND session_id <> $id");
+            q.Parameters.AddWithValue("$h", handle); q.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            return Convert.ToInt64(q.ExecuteScalar()) > 0;
         }
     }
 
