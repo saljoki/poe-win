@@ -659,6 +659,28 @@ try
             var (rr, _) = await Go(rs, new(true, rh, NativeScriptEnd.Success), fake: new FakeNativeClient(claudeLike) {
                 Override = (plan, _) => Task.FromResult<NativeTurnOutcome?>(new(new(TurnStatus.Failed, null, null, "client.error." + plan.Handle!.ToUpperInvariant(), []), null)) });
             Check(rr is { Status: TurnStatus.Failed, DiagnosticCode: "session.diagnostic-redacted" }, "runner: a diagnostic that carries the conversation ID is redacted");
+            // B6/T20b: an open whose diagnostic carries the newly reported ID.
+            var os6 = rreg.OpenSession(rb, policy); string oh6 = Uh();
+            var (or6, _) = await Go(os6, new(true, oh6, NativeScriptEnd.Success), fake: new FakeNativeClient(claudeLike) {
+                Override = (_, _) => Task.FromResult<NativeTurnOutcome?>(new(new(TurnStatus.Success, "ok", null, "client.opened." + oh6, []), oh6)) });
+            Check(or6 is { Status: TurnStatus.Success, DiagnosticCode: "session.diagnostic-redacted" } && StoredHandle(runnerDb, os6) == oh6,
+                "runner: an open whose diagnostic carries the new conversation's ID is redacted (and still recorded)");
+            // Answers and dissents never carry a conversation ID out either.
+            var (ms, mh) = await Opened();
+            var (mr6, _) = await Go(ms, new(true, mh, NativeScriptEnd.Success), fake: new FakeNativeClient(claudeLike) {
+                Override = (plan, _) => Task.FromResult<NativeTurnOutcome?>(new(new(TurnStatus.Success, "see " + plan.Handle!.ToUpperInvariant() + " done", null, null, ["dissent " + plan.Handle]), plan.Handle)) });
+            Check(mr6.Status == TurnStatus.Success && mr6.Answer == "see " + new string('*', mh.Length) + " done" && mr6.Disagreements.Single() == "dissent " + new string('*', mh.Length),
+                "runner: a conversation ID in an answer or dissent is masked, in any letter case");
+            // B6/T10b: the deadline passes while C28 answers: handed back uncounted, nothing launches.
+            var (ds6, dh6) = await Opened();
+            int dt6 = rreg.Find(ds6)!.Turns;
+            var dreq = Req() with { DeadlineUtc = clock.GetUtcNow().AddMinutes(1) };
+            var slow = new NativeSessionTurns(rreg, [claudeEnabled], _ => { clock.Advance(TimeSpan.FromMinutes(2)); return true; }, clock);
+            var df6 = new FakeNativeClient(claudeLike); df6.Next(new(true, dh6, NativeScriptEnd.Success));
+            var dr6 = await slow.RunAsync(df6, rb, ds6, dreq);
+            Check(dr6 is { Status: TurnStatus.TimedOut, DiagnosticCode: "session.deadline-passed" } && df6.Observed.Launches == 0 &&
+                  rreg.Find(ds6) is { State: SessionState.Active, OpenTurn: null } d6v && d6v.Turns == dt6,
+                "runner: a deadline that passes while C28 answers launches nothing and spends no turn");
         }
 
         // ---- Review 6246745574 / 6250755886 blockers ----

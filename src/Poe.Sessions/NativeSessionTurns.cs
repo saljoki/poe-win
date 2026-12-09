@@ -143,6 +143,12 @@ public sealed class NativeSessionTurns
         if (result.DiagnosticCode is { } code && ((plan.Handle is { } ph && code.Contains(ph, StringComparison.OrdinalIgnoreCase)) ||
                                                   (handle is not null && code.Contains(handle, StringComparison.OrdinalIgnoreCase))))
             result = result with { DiagnosticCode = "session.diagnostic-redacted" };
+        // Nor does an answer or a dissent: each occurrence is masked with as many '*', so the text stays the same length
+        // and still validates.
+        string[] ids = [.. new[] { plan.Handle, handle }.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase)];
+        string? Mask(string? text) => text is null ? null : ids.Aggregate(text, (t, h) => t.Replace(h, new string('*', h.Length), StringComparison.OrdinalIgnoreCase));
+        if (result.Answer is not null || !result.Disagreements.IsDefaultOrEmpty)
+            result = result with { Answer = Mask(result.Answer), Disagreements = result.Disagreements.IsDefault ? result.Disagreements : [.. result.Disagreements.Select(d => Mask(d)!)] };
         var ending = result.Status switch {
             TurnStatus.Success => TurnEnding.Success,
             TurnStatus.Unknown => TurnEnding.Unknown,

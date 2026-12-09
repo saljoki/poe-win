@@ -105,7 +105,7 @@ public sealed record NativeTurnOutcome(TurnResult Result, [property: JsonIgnore]
    - An `Open` whose ID another session already records, in any letter case (`session.handle-aliased`) → Unknown. The registry checks and records in one write transaction (`BEGIN IMMEDIATE`). So two first turns reporting the same ID, even through two connections to the same file, cannot both win. The schema is unchanged. The public `CompleteTurn` refuses the same case with `Conflict`, after settling the turn Unknown.
    - A stateless turn that reports a handle → Unknown.
    - Cancelled and TimedOut → interrupted. Unknown → Unknown. Any other non-success → Failed, which keeps the recorded conversation.
-   - A diagnostic that carries the conversation ID is replaced by `session.diagnostic-redacted`.
+   - A diagnostic that carries the conversation ID is replaced by `session.diagnostic-redacted`. In answers and dissents, every occurrence of the ID (in any letter case) is masked with `*` of the same length.
    - A session revoked while its turn ran records nothing.
 
 **C15 and C27.** C27 wraps each seat's adapter in a C15 `IPeerAgent`:
@@ -211,7 +211,7 @@ Offline success is not live acceptance. Do each step on the Windows host, on a *
 
 ## Tests
 
-`dotnet run --project tests/Poe.Sessions.Tests -c Release`: 185 checks with fakes and disposable SQLite files. Every check runs and is reported; any failure exits non-zero. Wire sizes are checked against an independent oracle (the contract's own serializer options), across a sweep of budgets and at the exact boundary.
+`dotnet run --project tests/Poe.Sessions.Tests -c Release`: 188 checks with fakes and disposable SQLite files. Every check runs and is reported; any failure exits non-zero. Wire sizes are checked against an independent oracle (the contract's own serializer options), across a sweep of budgets and at the exact boundary.
 
 - **Conformance kit:** runs in full against a reference UUID client, a reference opaque ACP client and a reference stateless client.
 - **The kit's own test:** 28 single-fault adapters (24 faults, some on several declarations), including the twelve from review 6250755886. Each must fail its **pinned** set of check IDs, so weakening or deleting any of those checks fails the self-test.
