@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -145,25 +146,39 @@ public sealed record PersistedEngineeringPlan(
     bool RollbackUnverified,
     string StatusNote,
     DateTimeOffset CreatedUtc,
-    DateTimeOffset UpdatedUtc);
+    DateTimeOffset UpdatedUtc,
+    Guid? InFlightOwnerId = null);
 
 public sealed record EngineeringWorkflowPersistedState(
     ImmutableArray<PersistedEngineeringPlan> Plans,
     ImmutableArray<Guid> UsedApprovalIds,
     ImmutableArray<OperationKeyBinding> UsedQueueKeys,
-    ImmutableArray<OperationKeyBinding> UsedPublishKeys);
+    ImmutableArray<OperationKeyBinding> UsedPublishKeys,
+    long Version = 0);
 
 /// <summary>
 /// Durable recovery boundary for C23 coordinator state (reservations, operation keys, used approvals, and rollback state).
+/// Supports versioned transactional read-modify-write updates so concurrent coordinator instances or processes cannot
+/// clobber live reservations or operation identities.
 /// </summary>
 public interface IEngineeringWorkflowStateStore
 {
     EngineeringWorkflowPersistedState? Load();
     void Save(EngineeringWorkflowPersistedState state);
+
+    EngineeringWorkflowPersistedState Update(Func<EngineeringWorkflowPersistedState?, EngineeringWorkflowPersistedState> mutator)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+        var current = Load();
+        var next = mutator(current);
+        ArgumentNullException.ThrowIfNull(next);
+        Save(next);
+        return next;
+    }
 }
 
 /// <summary>
-/// Thread-safe shared in-memory durable state store fixture for restart/recovery testing.
+/// Thread-safe shared in-memory durable state store fixture with versioned transactional updates for restart/concurrency testing.
 /// </summary>
 public sealed class InMemoryEngineeringWorkflowStateStore : IEngineeringWorkflowStateStore
 {
@@ -178,13 +193,43 @@ public sealed class InMemoryEngineeringWorkflowStateStore : IEngineeringWorkflow
     public void Save(EngineeringWorkflowPersistedState state)
     {
         ArgumentNullException.ThrowIfNull(state);
-        lock (gate) this.state = state;
+        lock (gate)
+        {
+            long expectedNextVersion = (this.state?.Version ?? 0) + 1;
+            this.state = ValidateAndNormalizeVersion(state, expectedNextVersion);
+        }
+    }
+
+    public EngineeringWorkflowPersistedState Update(Func<EngineeringWorkflowPersistedState?, EngineeringWorkflowPersistedState> mutator)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+        lock (gate)
+        {
+            long expectedNextVersion = (state?.Version ?? 0) + 1;
+            var next = mutator(state);
+            ArgumentNullException.ThrowIfNull(next);
+            next = ValidateAndNormalizeVersion(next, expectedNextVersion);
+            state = next;
+            return next;
+        }
+    }
+
+    static EngineeringWorkflowPersistedState ValidateAndNormalizeVersion(
+        EngineeringWorkflowPersistedState candidate,
+        long expectedNextVersion)
+    {
+        if (candidate.Version == 0)
+            return candidate with { Version = expectedNextVersion };
+        if (candidate.Version != expectedNextVersion)
+            throw new ContractException(ErrorCode.Conflict);
+        return candidate;
     }
 }
 
 /// <summary>
-/// Crash-safe atomic JSON file state store for durable coordinator recovery across process restarts.
-/// Refuses symlinked state files or parent directories and writes via flushed temp file + atomic rename.
+/// Crash-safe atomic JSON file state store for durable coordinator recovery across instances and process restarts.
+/// Serializes read-modify-write transactions across instances and processes via a per-path gate and an exclusive sidecar
+/// lock file, enforces monotonic journal versions, refuses symlinked paths, and writes via flushed temp file + atomic rename.
 /// </summary>
 public sealed class FileEngineeringWorkflowStateStore : IEngineeringWorkflowStateStore
 {
@@ -194,33 +239,68 @@ public sealed class FileEngineeringWorkflowStateStore : IEngineeringWorkflowStat
         Converters = { new JsonStringEnumConverter() }
     };
 
-    readonly Lock gate = new();
+    static readonly ConcurrentDictionary<string, SemaphoreSlim> ProcessPathLocks = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     readonly string filePath;
+    readonly string lockPath;
+    readonly SemaphoreSlim pathGate;
 
     public FileEngineeringWorkflowStateStore(string filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !Path.IsPathFullyQualified(filePath))
             throw new ContractException(ErrorCode.InvalidInput);
         this.filePath = Path.GetFullPath(filePath);
+        this.lockPath = this.filePath + ".lock";
+        this.pathGate = ProcessPathLocks.GetOrAdd(this.filePath, static _ => new SemaphoreSlim(1, 1));
     }
 
     public EngineeringWorkflowPersistedState? Load()
     {
-        lock (gate)
+        pathGate.Wait();
+        try
         {
             ValidateNoSymlinkPath();
-            if (!File.Exists(filePath))
-                return null;
-            byte[] json = File.ReadAllBytes(filePath);
-            return JsonSerializer.Deserialize<EngineeringWorkflowPersistedState>(json, JsonOptions)
-                ?? throw new ContractException(ErrorCode.InvalidState);
+            return LoadUnlocked();
+        }
+        finally
+        {
+            pathGate.Release();
         }
     }
 
     public void Save(EngineeringWorkflowPersistedState state)
     {
         ArgumentNullException.ThrowIfNull(state);
-        lock (gate)
+        WithExclusiveFileLock(() =>
+        {
+            var current = LoadUnlocked();
+            long expectedNextVersion = (current?.Version ?? 0) + 1;
+            var toWrite = ValidateAndNormalizeVersion(state, expectedNextVersion);
+            SaveUnlocked(toWrite);
+            return toWrite;
+        });
+    }
+
+    public EngineeringWorkflowPersistedState Update(Func<EngineeringWorkflowPersistedState?, EngineeringWorkflowPersistedState> mutator)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+        return WithExclusiveFileLock(() =>
+        {
+            var current = LoadUnlocked();
+            long expectedNextVersion = (current?.Version ?? 0) + 1;
+            var next = mutator(current);
+            ArgumentNullException.ThrowIfNull(next);
+            var toWrite = ValidateAndNormalizeVersion(next, expectedNextVersion);
+            SaveUnlocked(toWrite);
+            return toWrite;
+        });
+    }
+
+    T WithExclusiveFileLock<T>(Func<T> action)
+    {
+        pathGate.Wait();
+        try
         {
             string? dir = Path.GetDirectoryName(filePath);
             if (string.IsNullOrWhiteSpace(dir))
@@ -228,24 +308,111 @@ public sealed class FileEngineeringWorkflowStateStore : IEngineeringWorkflowStat
             Directory.CreateDirectory(dir);
             ValidateNoSymlinkPath();
 
-            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions);
-            string tmpPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+            using var lockStream = AcquireCrossProcessLockStream();
+            ValidateNoSymlinkPath();
+            return action();
+        }
+        finally
+        {
+            pathGate.Release();
+        }
+    }
+
+    FileStream AcquireCrossProcessLockStream()
+    {
+        long deadline = Environment.TickCount64 + 5_000;
+        int attempt = 0;
+        while (true)
+        {
             try
             {
-                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    fs.Write(payload, 0, payload.Length);
-                    fs.Flush(flushToDisk: true);
-                }
+                var stream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 if (!OperatingSystem.IsWindows())
-                    File.SetUnixFileMode(tmpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                File.Move(tmpPath, filePath, overwrite: true);
+                {
+                    try { File.SetUnixFileMode(lockPath, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+                    catch { /* best-effort permissions on lock file */ }
+                }
+                return stream;
             }
-            finally
+            catch (IOException ex) when (IsLockContention(ex) && Environment.TickCount64 < deadline)
             {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                attempt++;
+                Thread.Sleep(Math.Min(25, 2 + attempt * 2));
             }
         }
+    }
+
+    EngineeringWorkflowPersistedState? LoadUnlocked()
+    {
+        if (!File.Exists(filePath))
+            return null;
+
+        long deadline = Environment.TickCount64 + 500;
+        int attempt = 0;
+        while (true)
+        {
+            try
+            {
+                byte[] json = File.ReadAllBytes(filePath);
+                return JsonSerializer.Deserialize<EngineeringWorkflowPersistedState>(json, JsonOptions)
+                    ?? throw new ContractException(ErrorCode.InvalidState);
+            }
+            catch (FileNotFoundException)
+            {
+                return null;
+            }
+            catch (IOException ex) when (IsLockContention(ex) && Environment.TickCount64 < deadline)
+            {
+                attempt++;
+                Thread.Sleep(Math.Min(20, 2 + attempt * 2));
+            }
+        }
+    }
+
+    void SaveUnlocked(EngineeringWorkflowPersistedState state)
+    {
+        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions);
+        string tmpPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(payload, 0, payload.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(tmpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.Move(tmpPath, filePath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+        }
+    }
+
+    static EngineeringWorkflowPersistedState ValidateAndNormalizeVersion(
+        EngineeringWorkflowPersistedState candidate,
+        long expectedNextVersion)
+    {
+        if (candidate.Version == 0)
+            return candidate with { Version = expectedNextVersion };
+        if (candidate.Version != expectedNextVersion)
+            throw new ContractException(ErrorCode.Conflict);
+        return candidate;
+    }
+
+    static bool IsLockContention(IOException ex)
+    {
+        if (ex is FileNotFoundException or DirectoryNotFoundException or PathTooLongException or EndOfStreamException)
+            return false;
+
+        const int ErrorSharingViolation = unchecked((int)0x80070020);
+        const int ErrorLockViolation = unchecked((int)0x80070021);
+        if (ex.HResult is ErrorSharingViolation or ErrorLockViolation or 32 or 33)
+            return true;
+
+        // POSIX flock(LOCK_EX | LOCK_NB) contention returns EAGAIN/EWOULDBLOCK (11 on Linux, 35 on macOS).
+        return !OperatingSystem.IsWindows() && ex.HResult is 11 or 35;
     }
 
     void ValidateNoSymlinkPath()
@@ -263,6 +430,12 @@ public sealed class FileEngineeringWorkflowStateStore : IEngineeringWorkflowStat
             if (fi.LinkTarget is not null)
                 throw new ContractException(ErrorCode.Denied);
         }
+        if (File.Exists(lockPath))
+        {
+            var lfi = new FileInfo(lockPath);
+            if (lfi.LinkTarget is not null)
+                throw new ContractException(ErrorCode.Denied);
+        }
     }
 }
 
@@ -278,6 +451,7 @@ public sealed class InMemoryOvernightQueueGateway : IOvernightQueueGateway
     public Func<OvernightQueueRequest, CancellationToken, Task<OvernightQueueReceipt>>? OnEnqueue { get; set; }
     public Func<Guid, CancellationToken, Task<OvernightQueueReceipt?>>? OnLookup { get; set; }
     public Func<string, Guid, string, string, CancellationToken, Task<bool>>? OnWithdraw { get; set; }
+    public Func<CancellationToken, Task<ImmutableArray<ActiveQueueReservation>>>? OnListActive { get; set; }
     public int ActiveCount { get { lock (gate) return entries.Values.Count(e => e.Active); } }
 
     public Task<OvernightQueueReceipt> EnqueueSpecAsync(OvernightQueueRequest request, CancellationToken cancellation)
@@ -337,6 +511,7 @@ public sealed class InMemoryOvernightQueueGateway : IOvernightQueueGateway
 
     public Task<ImmutableArray<ActiveQueueReservation>> ListActiveSpecsAsync(CancellationToken cancellation)
     {
+        if (OnListActive is not null) return OnListActive(cancellation);
         cancellation.ThrowIfCancellationRequested();
         lock (gate)
         {
@@ -366,6 +541,7 @@ public sealed class InMemoryWorktreeCoordinator : IWorktreeIsolationCoordinator
     public Func<WorktreeLeaseRequest, CancellationToken, Task<WorktreeLease>>? OnAcquire { get; set; }
     public Func<Guid, CancellationToken, Task<WorktreeLease?>>? OnLookup { get; set; }
     public Func<Guid, Guid, string, CancellationToken, Task<bool>>? OnRelease { get; set; }
+    public Func<CancellationToken, Task<ImmutableArray<ActiveWorktreeReservation>>>? OnListActive { get; set; }
     public int ActiveLeaseCount { get { lock (gate) return leases.Values.Count(l => l.Active); } }
 
     public Task<WorktreeLease> AcquireWorktreeAsync(WorktreeLeaseRequest request, CancellationToken cancellation)
@@ -429,6 +605,7 @@ public sealed class InMemoryWorktreeCoordinator : IWorktreeIsolationCoordinator
 
     public Task<ImmutableArray<ActiveWorktreeReservation>> ListActiveWorktreesAsync(CancellationToken cancellation)
     {
+        if (OnListActive is not null) return OnListActive(cancellation);
         cancellation.ThrowIfCancellationRequested();
         lock (gate)
         {
@@ -458,6 +635,7 @@ public sealed class InMemoryDraftPrAuthority : IDraftPrAuthority
     public Func<DraftPrPublishRequest, CancellationToken, Task<DraftPrReceipt>>? OnPublish { get; set; }
     public Func<Guid, CancellationToken, Task<DraftPrReceipt?>>? OnLookup { get; set; }
     public Func<RepositoryTarget, int, Guid, string, string, CancellationToken, Task<bool>>? OnClose { get; set; }
+    public Func<CancellationToken, Task<ImmutableArray<ActiveDraftPrReservation>>>? OnListActive { get; set; }
     public int OpenPullCount { get { lock (gate) return pulls.Values.Count(p => p.Open); } }
 
     public Task<DraftPrReceipt> PublishDraftPrAsync(DraftPrPublishRequest request, CancellationToken cancellation)
@@ -522,6 +700,7 @@ public sealed class InMemoryDraftPrAuthority : IDraftPrAuthority
 
     public Task<ImmutableArray<ActiveDraftPrReservation>> ListOpenDraftPrsAsync(CancellationToken cancellation)
     {
+        if (OnListActive is not null) return OnListActive(cancellation);
         cancellation.ThrowIfCancellationRequested();
         lock (gate)
         {

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,26 +11,27 @@ namespace Poe.Engineering.Collaboration;
 /// Translates approved Room decisions into bounded, digest-pinned engineering specs and disjoint tasks,
 /// enforces exact operator plan/spec/artifact digest approval, isolates branch/spec/path-prefix conflicts,
 /// delegates overnight queueing, worktree isolation, and draft-only PR publication through narrow seams
-/// with durable state recovery, plan-bound operation-identity reconciliation for lost create/cleanup acks,
-/// independently authenticated review provenance bound to exact plan/head evidence, and full verified
-/// rollback without touching Pipeline.cs or QueueStore.cs.
+/// with transactional versioned durable state recovery, plan-bound operation-identity reconciliation for lost
+/// create/cleanup acks, independently authenticated review provenance bound to exact plan/head evidence,
+/// and full verified rollback without touching Pipeline.cs or QueueStore.cs.
 /// </summary>
 public sealed class EngineeringWorkflowCoordinator
 {
     public const int MaxTestEvidenceRecords =
         EngineeringFeatureOptions.MaxTasksPerPlanCeiling * EngineeringTaskSpec.MaxVerificationCommands;
 
+    static readonly ConcurrentDictionary<(Guid OwnerId, Guid PlanId), byte> LiveInFlightOwners = [];
+
     readonly Lock gate = new();
+    readonly Guid instanceId = Guid.NewGuid();
     readonly EngineeringFeatureOptions options;
     readonly IOvernightQueueGateway queueGateway;
     readonly IWorktreeIsolationCoordinator worktreeCoordinator;
     readonly IDraftPrAuthority draftPrAuthority;
     readonly IEngineeringWorkflowStateStore? stateStore;
     readonly TimeProvider clock;
-    readonly Dictionary<Guid, ManagedPlan> plans = [];
-    readonly HashSet<Guid> usedApprovalIds = [];
-    readonly Dictionary<Guid, Guid> usedQueueKeys = [];
-    readonly Dictionary<Guid, Guid> usedPublishKeys = [];
+    readonly HashSet<Guid> activeLocalInFlightPlans = [];
+    CoordinatorState localState = new();
 
     public bool IsEnabled => options.Enabled;
 
@@ -50,7 +52,18 @@ public sealed class EngineeringWorkflowCoordinator
         this.stateStore = stateStore;
 
         if (this.stateStore is not null)
-            RestoreFromStoreLocked(this.stateStore.Load());
+        {
+            var initial = this.stateStore.Load();
+            if (initial is not null && HasAnyCrashedInFlightPlan(initial))
+            {
+                initial = this.stateStore.Update(current =>
+                {
+                    var recovered = DeserializeState(current, recoverInFlightAsCrashed: true);
+                    return SerializeState(recovered, nextVersion: (current?.Version ?? 0) + 1);
+                });
+            }
+            localState = DeserializeState(initial, recoverInFlightAsCrashed: false);
+        }
     }
 
     public EngineeringPlanSnapshot TranslateRoomDecisionToPlan(
@@ -83,24 +96,23 @@ public sealed class EngineeringWorkflowCoordinator
 
         DateTimeOffset now = UtcNow();
         Guid planId = Guid.NewGuid();
-        var plan = new ManagedPlan(
-            planId,
-            caller.ActorId,
-            normalizedDecision,
-            specMarkdown,
-            specSha,
-            artifactDigests,
-            validatedTasks,
-            planDigest,
-            now);
 
-        lock (gate)
+        return ExecuteStateTransaction(state =>
         {
             RequireEnabled();
-            plans.Add(planId, plan);
-            PersistLocked();
+            var plan = new ManagedPlan(
+                planId,
+                caller.ActorId,
+                normalizedDecision,
+                specMarkdown,
+                specSha,
+                artifactDigests,
+                validatedTasks,
+                planDigest,
+                now);
+            state.Plans.Add(planId, plan);
             return ToSnapshot(plan);
-        }
+        });
     }
 
     public EngineeringPlanSnapshot RevisePlan(
@@ -133,10 +145,10 @@ public sealed class EngineeringWorkflowCoordinator
             specSha, artifactDigests, validatedTasks,
             normalizedDecision.BuilderActorId, normalizedDecision.IndependentReviewerId);
 
-        lock (gate)
+        return ExecuteStateTransaction(state =>
         {
             RequireEnabled();
-            var plan = RequireOwnedPlanLocked(caller, planId);
+            var plan = RequireOwnedPlan(state, caller, planId);
             if (IsInFlight(plan) || plan.RollbackUnverified || HasExternalResources(plan))
                 throw new ContractException(ErrorCode.InvalidState);
             if (plan.Revision != expectedRevision)
@@ -157,9 +169,8 @@ public sealed class EngineeringWorkflowCoordinator
             plan.Revision++;
             plan.UpdatedUtc = UtcNow();
             plan.StatusNote = "revised.requires_fresh_approval";
-            PersistLocked();
             return ToSnapshot(plan);
-        }
+        });
     }
 
     public EngineeringPlanSnapshot ApprovePlan(Caller caller, PlanApprovalRecord approval)
@@ -175,17 +186,17 @@ public sealed class EngineeringWorkflowCoordinator
             approval.ExpiresUtc <= now)
             throw new ContractException(ErrorCode.Denied);
 
-        lock (gate)
+        return ExecuteStateTransaction(state =>
         {
             RequireEnabled();
-            var plan = RequireOwnedPlanLocked(caller, approval.PlanId);
+            var plan = RequireOwnedPlan(state, caller, approval.PlanId);
             if (IsInFlight(plan) || plan.RollbackUnverified || HasExternalResources(plan))
                 throw new ContractException(ErrorCode.InvalidState);
             if (plan.State != EngineeringPlanState.Draft)
                 throw new ContractException(ErrorCode.InvalidState);
             if (plan.Revision != approval.PlanRevision)
                 throw new ContractException(ErrorCode.StaleRevision);
-            if (usedApprovalIds.Contains(approval.ApprovalId))
+            if (state.UsedApprovalIds.Contains(approval.ApprovalId))
                 throw new ContractException(ErrorCode.Conflict);
 
             if (!FixedTimeEquals(approval.ExactPlanDigest, plan.PlanDigest) ||
@@ -193,15 +204,14 @@ public sealed class EngineeringWorkflowCoordinator
                 !approval.ExactArtifactDigests.Order(StringComparer.Ordinal).SequenceEqual(plan.ArtifactDigests, StringComparer.Ordinal))
                 throw new ContractException(ErrorCode.Denied);
 
-            usedApprovalIds.Add(approval.ApprovalId);
+            state.UsedApprovalIds.Add(approval.ApprovalId);
             plan.Approval = approval;
             plan.State = EngineeringPlanState.Approved;
             plan.Revision++;
             plan.UpdatedUtc = now;
             plan.StatusNote = "approved";
-            PersistLocked();
             return ToSnapshot(plan);
-        }
+        });
     }
 
     public EngineeringPlanSnapshot RejectPlan(Caller caller, Guid planId, long expectedRevision, string reason)
@@ -212,10 +222,10 @@ public sealed class EngineeringWorkflowCoordinator
             throw new ContractException(ErrorCode.InvalidInput);
         EngineeringValidation.ValidateSafeText(reason, 512);
 
-        lock (gate)
+        return ExecuteStateTransaction(state =>
         {
             RequireEnabled();
-            var plan = RequireOwnedPlanLocked(caller, planId);
+            var plan = RequireOwnedPlan(state, caller, planId);
             if (IsInFlight(plan) || plan.RollbackUnverified || HasExternalResources(plan))
                 throw new ContractException(ErrorCode.InvalidState);
             if (plan.Revision != expectedRevision)
@@ -228,9 +238,8 @@ public sealed class EngineeringWorkflowCoordinator
             plan.Revision++;
             plan.UpdatedUtc = UtcNow();
             plan.StatusNote = $"rejected: {reason.Trim()}";
-            PersistLocked();
             return ToSnapshot(plan);
-        }
+        });
     }
 
     public async Task<EngineeringPlanSnapshot> QueueApprovedPlanAsync(
@@ -245,61 +254,64 @@ public sealed class EngineeringWorkflowCoordinator
         if (planId == Guid.Empty || expectedRevision < 1 || idempotencyKey == Guid.Empty)
             throw new ContractException(ErrorCode.InvalidInput);
 
-        ManagedPlan plan;
         Guid worktreeOpKey = Guid.NewGuid();
-        WorktreeLeaseRequest wtReq;
-        HashSet<Guid> knownActivePlanIds;
 
-        lock (gate)
-        {
-            RequireEnabled();
-            cancellation.ThrowIfCancellationRequested();
-            plan = RequireOwnedPlanLocked(caller, planId);
-            if (IsInFlight(plan) || plan.RollbackUnverified || HasExternalResources(plan))
-                throw new ContractException(ErrorCode.InvalidState);
-            if (plan.Revision != expectedRevision)
-                throw new ContractException(ErrorCode.StaleRevision);
-            if (plan.State != EngineeringPlanState.Approved || plan.Approval is null)
-                throw new ContractException(ErrorCode.InvalidState);
-            if (!IsApprovalLiveAndMatchingLocked(plan, UtcNow()))
-                throw new ContractException(ErrorCode.Denied);
-
-            // Reject duplicate caller-supplied queue operation key belonging to another plan BEFORE touching any authority.
-            if (usedQueueKeys.TryGetValue(idempotencyKey, out var priorOwnerPlanId) && priorOwnerPlanId != plan.PlanId)
-                throw new ContractException(ErrorCode.Conflict);
-
-            knownActivePlanIds = plans.Values
-                .Where(HoldsIsolationReservation)
-                .Select(p => p.PlanId)
-                .ToHashSet();
-
-            if (knownActivePlanIds.Count >= options.MaxConcurrentPlans)
-                throw new ContractException(ErrorCode.HostBusy);
-
-            foreach (var other in plans.Values)
+        // Atomic versioned read-admit-save BEFORE touching any external authority.
+        // If persistence fails (e.g., transient read-only journal), neither localState nor the durable journal is altered.
+        var (planSnapshot, wtReq, knownActivePlanIds) = ExecuteStateTransaction(
+            state =>
             {
-                if (other.PlanId == plan.PlanId || !HoldsIsolationReservation(other))
-                    continue;
-                if (!string.Equals(other.Decision.Target.FullName, plan.Decision.Target.FullName, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (EngineeringValidation.BranchesConflict(other.Decision.BranchScope.BranchName, plan.Decision.BranchScope.BranchName))
-                    throw new ContractException(ErrorCode.Conflict);
-                if (HasReservedPathConflict(other, plan))
-                    throw new ContractException(ErrorCode.Conflict);
-            }
+                RequireEnabled();
+                cancellation.ThrowIfCancellationRequested();
+                var plan = RequireOwnedPlan(state, caller, planId);
+                if (IsInFlight(plan) || plan.RollbackUnverified || HasExternalResources(plan))
+                    throw new ContractException(ErrorCode.InvalidState);
+                if (plan.Revision != expectedRevision)
+                    throw new ContractException(ErrorCode.StaleRevision);
+                if (plan.State != EngineeringPlanState.Approved || plan.Approval is null)
+                    throw new ContractException(ErrorCode.InvalidState);
+                if (!IsApprovalLiveAndMatching(plan, UtcNow()))
+                    throw new ContractException(ErrorCode.Denied);
 
-            plan.QueueingInFlight = true;
-            plan.Revision++;
-            plan.UpdatedUtc = UtcNow();
-            PersistLocked();
+                // Reject duplicate caller-supplied queue operation key belonging to another plan BEFORE touching any authority.
+                if (state.UsedQueueKeys.TryGetValue(idempotencyKey, out var priorOwnerPlanId) && priorOwnerPlanId != plan.PlanId)
+                    throw new ContractException(ErrorCode.Conflict);
 
-            wtReq = new WorktreeLeaseRequest(
-                worktreeOpKey,
-                plan.PlanId,
-                plan.Decision.Target,
-                plan.Decision.BranchScope.BranchName,
-                plan.Decision.BranchScope.AllowedPathPrefixes);
-        }
+                var activeIds = state.Plans.Values
+                    .Where(HoldsIsolationReservation)
+                    .Select(p => p.PlanId)
+                    .ToHashSet();
+
+                if (activeIds.Count >= options.MaxConcurrentPlans)
+                    throw new ContractException(ErrorCode.HostBusy);
+
+                foreach (var other in state.Plans.Values)
+                {
+                    if (other.PlanId == plan.PlanId || !HoldsIsolationReservation(other))
+                        continue;
+                    if (!string.Equals(other.Decision.Target.FullName, plan.Decision.Target.FullName, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (EngineeringValidation.BranchesConflict(other.Decision.BranchScope.BranchName, plan.Decision.BranchScope.BranchName))
+                        throw new ContractException(ErrorCode.Conflict);
+                    if (HasReservedPathConflict(other, plan))
+                        throw new ContractException(ErrorCode.Conflict);
+                }
+
+                plan.QueueingInFlight = true;
+                plan.InFlightOwnerId = instanceId;
+                plan.Revision++;
+                plan.UpdatedUtc = UtcNow();
+
+                var req = new WorktreeLeaseRequest(
+                    worktreeOpKey,
+                    plan.PlanId,
+                    plan.Decision.Target,
+                    plan.Decision.BranchScope.BranchName,
+                    plan.Decision.BranchScope.AllowedPathPrefixes);
+
+                return (plan, req, activeIds);
+            },
+            markLocalInFlightPlanId: planId);
 
         WorktreeLease? lease = null;
         OvernightQueueReceipt? receipt = null;
@@ -309,22 +321,23 @@ public sealed class EngineeringWorkflowCoordinator
         {
             // Verify surviving external authorities have no untracked active resources that violate concurrency or overlap
             // (protects fail-closed even if a fresh coordinator is constructed over surviving authorities without a store).
-            await EnsureNoUntrackedAuthorityConflictAsync(plan, knownActivePlanIds, cancellation);
+            await EnsureNoUntrackedAuthorityConflictAsync(planSnapshot, knownActivePlanIds, cancellation);
 
             // Persist the worktree operation identity BEFORE invoking the worktree authority.
-            lock (gate)
+            ExecuteStateTransaction(state =>
             {
                 RequireEnabled();
                 cancellation.ThrowIfCancellationRequested();
+                var plan = RequirePlanById(state, planId);
                 plan.WorktreeOperationKey = worktreeOpKey;
-                PersistLocked();
-            }
+                return true;
+            });
 
             worktreeDispatched = true;
             lease = await worktreeCoordinator.AcquireWorktreeAsync(wtReq, cancellation);
             if (lease is null ||
                 lease.LeaseId == Guid.Empty ||
-                lease.PlanId != plan.PlanId ||
+                lease.PlanId != planSnapshot.PlanId ||
                 string.IsNullOrWhiteSpace(lease.IsolatedWorktreePath) ||
                 !string.Equals(lease.BranchName, wtReq.BranchName, StringComparison.Ordinal))
                 throw new ContractException(ErrorCode.Denied);
@@ -332,20 +345,21 @@ public sealed class EngineeringWorkflowCoordinator
             // Re-check cancellation, feature gate, and approval expiry/digests IMMEDIATELY before enqueue.
             cancellation.ThrowIfCancellationRequested();
 
-            OvernightQueueRequest qReq;
-            lock (gate)
+            OvernightQueueRequest qReq = ExecuteStateTransaction(state =>
             {
                 RequireEnabled();
-                if (!IsApprovalLiveAndMatchingLocked(plan, UtcNow()))
+                var plan = RequirePlanById(state, planId);
+                if (!IsApprovalLiveAndMatching(plan, UtcNow()))
                     throw new ContractException(ErrorCode.Denied);
+                if (state.UsedQueueKeys.TryGetValue(idempotencyKey, out var priorOwner) && priorOwner != plan.PlanId)
+                    throw new ContractException(ErrorCode.Conflict);
 
                 // Retain validated lease identity AND both operation keys BEFORE invoking the queue authority.
                 plan.WorktreeLeaseId = lease.LeaseId;
                 plan.QueueOperationKey = idempotencyKey;
-                usedQueueKeys[idempotencyKey] = plan.PlanId;
-                PersistLocked();
+                state.UsedQueueKeys[idempotencyKey] = plan.PlanId;
 
-                qReq = new OvernightQueueRequest(
+                return new OvernightQueueRequest(
                     idempotencyKey,
                     plan.PlanId,
                     lease.LeaseId,
@@ -356,23 +370,25 @@ public sealed class EngineeringWorkflowCoordinator
                     plan.PlanDigest,
                     lease.BranchName,
                     plan.SpecMarkdown);
-            }
+            });
 
             enqueueDispatched = true;
             receipt = await queueGateway.EnqueueSpecAsync(qReq, cancellation);
             if (receipt is null ||
                 string.IsNullOrWhiteSpace(receipt.QueueEntryId) ||
-                receipt.PlanId != plan.PlanId ||
+                receipt.PlanId != planSnapshot.PlanId ||
                 !FixedTimeEquals(receipt.SpecSha256, qReq.SpecSha256) ||
                 !FixedTimeEquals(receipt.PlanDigest, qReq.PlanDigest))
                 throw new InvalidOperationException("Queue receipt digest or plan mismatch.");
 
             cancellation.ThrowIfCancellationRequested();
 
-            lock (gate)
+            return ExecuteStateTransaction(state =>
             {
+                var plan = RequirePlanById(state, planId);
                 DateTimeOffset now = UtcNow();
                 plan.QueueingInFlight = false;
+                plan.InFlightOwnerId = null;
                 plan.WorktreeLeaseId = lease.LeaseId;
                 plan.WorktreeOperationKey = worktreeOpKey;
                 plan.QueueEntryId = receipt.QueueEntryId;
@@ -382,46 +398,73 @@ public sealed class EngineeringWorkflowCoordinator
                 plan.Revision++;
                 plan.UpdatedUtc = now;
                 plan.StatusNote = "queued";
-                PersistLocked();
                 return ToSnapshot(plan);
-            }
+            });
         }
         catch (Exception ex)
         {
             string? knownQueueEntry = receipt is not null &&
                 !string.IsNullOrWhiteSpace(receipt.QueueEntryId) &&
-                receipt.PlanId == plan.PlanId
+                receipt.PlanId == planSnapshot.PlanId
                     ? receipt.QueueEntryId
                     : null;
 
             var (queueClean, unverifiedQueueEntry, unverifiedQueueKey) = enqueueDispatched
-                ? await ReconcileAndWithdrawQueueAsync(plan, knownQueueEntry, idempotencyKey, "queue.failed_rollback")
+                ? await ReconcileAndWithdrawQueueAsync(planSnapshot, knownQueueEntry, idempotencyKey, "queue.failed_rollback")
                 : (true, null, null);
 
-            Guid? knownLeaseId = lease is not null && lease.LeaseId != Guid.Empty && lease.PlanId == plan.PlanId
+            Guid? knownLeaseId = lease is not null && lease.LeaseId != Guid.Empty && lease.PlanId == planSnapshot.PlanId
                 ? lease.LeaseId
                 : null;
 
-            var (worktreeClean, unverifiedLease, unverifiedWorktreeKey) = worktreeDispatched
-                ? await ReconcileAndReleaseWorktreeAsync(plan, knownLeaseId, worktreeOpKey, "queue.failed_rollback")
-                : (true, null, null);
-
-            lock (gate)
+            // Keep the bound worktree lease alive until queue absence is verified; never release a live job's worktree.
+            bool worktreeClean;
+            Guid? unverifiedLease;
+            Guid? unverifiedWorktreeKey;
+            if (!worktreeDispatched)
             {
-                plan.QueueingInFlight = false;
-                plan.QueueEntryId = unverifiedQueueEntry;
-                plan.QueueOperationKey = unverifiedQueueKey;
-                plan.WorktreeLeaseId = unverifiedLease;
-                plan.WorktreeOperationKey = unverifiedWorktreeKey;
-                plan.RollbackUnverified = !queueClean || !worktreeClean;
-                plan.StatusNote = plan.RollbackUnverified ? "queue.failed_cleanup_unverified" : "queue.failed";
-                plan.Revision++;
-                plan.UpdatedUtc = UtcNow();
-                PersistLocked();
+                (worktreeClean, unverifiedLease, unverifiedWorktreeKey) = (true, null, null);
+            }
+            else if (!queueClean)
+            {
+                (worktreeClean, unverifiedLease, unverifiedWorktreeKey) = (false, knownLeaseId, worktreeOpKey);
+            }
+            else
+            {
+                (worktreeClean, unverifiedLease, unverifiedWorktreeKey) =
+                    await ReconcileAndReleaseWorktreeAsync(planSnapshot, knownLeaseId, worktreeOpKey, "queue.failed_rollback");
+            }
+
+            try
+            {
+                ExecuteStateTransaction(state =>
+                {
+                    var plan = RequirePlanById(state, planId);
+                    plan.QueueingInFlight = false;
+                    plan.InFlightOwnerId = null;
+                    plan.QueueEntryId = unverifiedQueueEntry;
+                    plan.QueueOperationKey = unverifiedQueueKey;
+                    plan.WorktreeLeaseId = unverifiedLease;
+                    plan.WorktreeOperationKey = unverifiedWorktreeKey;
+                    plan.RollbackUnverified = !queueClean || !worktreeClean;
+                    plan.StatusNote = plan.RollbackUnverified ? "queue.failed_cleanup_unverified" : "queue.failed";
+                    plan.Revision++;
+                    plan.UpdatedUtc = UtcNow();
+                    return true;
+                });
+            }
+            catch
+            {
+                // If journal write fails during compensation, finally clears activeLocalInFlightPlans so InspectPlan
+                // and RollbackPlanAsync can recover the plan once the journal becomes writable again.
             }
 
             if (ex is ContractException or OperationCanceledException) throw;
             throw new ContractException(ErrorCode.Unavailable);
+        }
+        finally
+        {
+            ClearLocalInFlight(planId);
         }
     }
 
@@ -454,10 +497,10 @@ public sealed class EngineeringWorkflowCoordinator
         if (testEvidence.Any(t => !string.Equals(t.HeadSha, batchHeadSha, StringComparison.Ordinal)))
             throw new ContractException(ErrorCode.InvalidInput);
 
-        lock (gate)
+        return ExecuteStateTransaction(state =>
         {
             RequireEnabled();
-            var plan = RequireOwnedPlanLocked(caller, planId);
+            var plan = RequireOwnedPlan(state, caller, planId);
             if (IsInFlight(plan) || plan.RollbackUnverified)
                 throw new ContractException(ErrorCode.InvalidState);
             if (plan.Revision != expectedRevision)
@@ -482,10 +525,9 @@ public sealed class EngineeringWorkflowCoordinator
 
             plan.Revision++;
             plan.UpdatedUtc = now;
-            EvaluateReadinessLocked(plan);
-            PersistLocked();
+            EvaluateReadiness(plan);
             return ToSnapshot(plan);
-        }
+        });
     }
 
     /// <summary>
@@ -505,10 +547,10 @@ public sealed class EngineeringWorkflowCoordinator
             throw new ContractException(ErrorCode.InvalidInput);
         review.Validate();
 
-        lock (gate)
+        return ExecuteStateTransaction(state =>
         {
             RequireEnabled();
-            if (!plans.TryGetValue(planId, out var plan))
+            if (!state.Plans.TryGetValue(planId, out var plan))
                 throw new ContractException(ErrorCode.NotFound);
             if (reviewerCaller.ActorId != plan.Decision.IndependentReviewerId ||
                 reviewerCaller.ActorId == plan.Decision.BuilderActorId ||
@@ -533,10 +575,9 @@ public sealed class EngineeringWorkflowCoordinator
             plan.Review = review;
             plan.Revision++;
             plan.UpdatedUtc = now;
-            EvaluateReadinessLocked(plan);
-            PersistLocked();
+            EvaluateReadiness(plan);
             return ToSnapshot(plan);
-        }
+        });
     }
 
     public async Task<EngineeringPlanSnapshot> PublishDraftPrAsync(
@@ -555,68 +596,70 @@ public sealed class EngineeringWorkflowCoordinator
             throw new ContractException(ErrorCode.InvalidInput);
         EngineeringValidation.ValidateGitSha(headSha);
 
-        ManagedPlan plan;
-        DraftPrPublishRequest pubReq;
+        // Atomic versioned write BEFORE calling the external PR authority; failed journal write leaves no in-flight state.
+        var (planSnapshot, pubReq) = ExecuteStateTransaction(
+            state =>
+            {
+                RequireEnabled();
+                cancellation.ThrowIfCancellationRequested();
+                var plan = RequireOwnedPlan(state, caller, planId);
+                if (IsInFlight(plan) || plan.RollbackUnverified || plan.PrOperationKey is not null || plan.DraftPrNumber is not null)
+                    throw new ContractException(ErrorCode.InvalidState);
+                if (plan.Revision != expectedRevision)
+                    throw new ContractException(ErrorCode.StaleRevision);
+                if (plan.State != EngineeringPlanState.ReadyForDraftPr ||
+                    plan.Approval is null ||
+                    plan.Review is null ||
+                    !plan.Review.Approved ||
+                    plan.QueuedUtc is not DateTimeOffset queuedUtc)
+                    throw new ContractException(ErrorCode.InvalidState);
 
-        lock (gate)
-        {
-            RequireEnabled();
-            cancellation.ThrowIfCancellationRequested();
-            plan = RequireOwnedPlanLocked(caller, planId);
-            if (IsInFlight(plan) || plan.RollbackUnverified || plan.PrOperationKey is not null || plan.DraftPrNumber is not null)
-                throw new ContractException(ErrorCode.InvalidState);
-            if (plan.Revision != expectedRevision)
-                throw new ContractException(ErrorCode.StaleRevision);
-            if (plan.State != EngineeringPlanState.ReadyForDraftPr ||
-                plan.Approval is null ||
-                plan.Review is null ||
-                !plan.Review.Approved ||
-                plan.QueuedUtc is not DateTimeOffset queuedUtc)
-                throw new ContractException(ErrorCode.InvalidState);
+                // Reject duplicate caller-supplied publish operation key belonging to another plan BEFORE touching PR authority.
+                if (state.UsedPublishKeys.TryGetValue(idempotencyKey, out var priorOwnerPlanId) && priorOwnerPlanId != plan.PlanId)
+                    throw new ContractException(ErrorCode.Conflict);
 
-            // Reject duplicate caller-supplied publish operation key belonging to another plan BEFORE touching PR authority.
-            if (usedPublishKeys.TryGetValue(idempotencyKey, out var priorOwnerPlanId) && priorOwnerPlanId != plan.PlanId)
-                throw new ContractException(ErrorCode.Conflict);
+                if (plan.Review.PlanId != plan.PlanId ||
+                    !FixedTimeEquals(plan.Review.PlanDigest, plan.PlanDigest) ||
+                    plan.Review.ReviewerActorId != plan.Decision.IndependentReviewerId ||
+                    plan.Review.ReviewerActorId == plan.Decision.BuilderActorId)
+                    throw new ContractException(ErrorCode.Denied);
 
-            if (plan.Review.PlanId != plan.PlanId ||
-                !FixedTimeEquals(plan.Review.PlanDigest, plan.PlanDigest) ||
-                plan.Review.ReviewerActorId != plan.Decision.IndependentReviewerId ||
-                plan.Review.ReviewerActorId == plan.Decision.BuilderActorId)
-                throw new ContractException(ErrorCode.Denied);
+                if (!string.Equals(headSha, plan.Review.ReviewedHeadSha, StringComparison.Ordinal))
+                    throw new ContractException(ErrorCode.StaleRevision);
 
-            if (!string.Equals(headSha, plan.Review.ReviewedHeadSha, StringComparison.Ordinal))
-                throw new ContractException(ErrorCode.StaleRevision);
+                if (!HasCompletePassingEvidenceForHead(plan, headSha, queuedUtc))
+                    throw new ContractException(ErrorCode.StaleRevision);
 
-            if (!HasCompletePassingEvidenceForHeadLocked(plan, headSha, queuedUtc))
-                throw new ContractException(ErrorCode.StaleRevision);
+                if (!FixedTimeEquals(plan.Approval.ExactPlanDigest, plan.PlanDigest) ||
+                    !FixedTimeEquals(plan.Approval.ExactSpecSha256, plan.SpecSha256) ||
+                    !plan.Approval.ExactArtifactDigests.Order(StringComparer.Ordinal).SequenceEqual(plan.ArtifactDigests, StringComparer.Ordinal))
+                    throw new ContractException(ErrorCode.Denied);
 
-            if (!FixedTimeEquals(plan.Approval.ExactPlanDigest, plan.PlanDigest) ||
-                !FixedTimeEquals(plan.Approval.ExactSpecSha256, plan.SpecSha256) ||
-                !plan.Approval.ExactArtifactDigests.Order(StringComparer.Ordinal).SequenceEqual(plan.ArtifactDigests, StringComparer.Ordinal))
-                throw new ContractException(ErrorCode.Denied);
+                // Retain PR publish operation identity BEFORE calling the external PR authority.
+                plan.PublishingInFlight = true;
+                plan.InFlightOwnerId = instanceId;
+                plan.PrOperationKey = idempotencyKey;
+                state.UsedPublishKeys[idempotencyKey] = plan.PlanId;
+                plan.Revision++;
+                plan.UpdatedUtc = UtcNow();
 
-            // Retain PR publish operation identity BEFORE calling the external PR authority.
-            plan.PublishingInFlight = true;
-            plan.PrOperationKey = idempotencyKey;
-            usedPublishKeys[idempotencyKey] = plan.PlanId;
-            plan.Revision++;
-            plan.UpdatedUtc = UtcNow();
-            PersistLocked();
+                var req = new DraftPrPublishRequest(
+                    IdempotencyKey: idempotencyKey,
+                    PlanId: plan.PlanId,
+                    Target: plan.Decision.Target,
+                    BranchName: plan.Decision.BranchScope.BranchName,
+                    HeadSha: headSha,
+                    Title: plan.Decision.Title,
+                    PlanDigest: plan.PlanDigest,
+                    SpecSha256: plan.SpecSha256,
+                    IndependentReviewerId: plan.Decision.IndependentReviewerId,
+                    IsDraft: true,
+                    AutoMerge: false,
+                    Deploy: false);
 
-            pubReq = new DraftPrPublishRequest(
-                IdempotencyKey: idempotencyKey,
-                PlanId: plan.PlanId,
-                Target: plan.Decision.Target,
-                BranchName: plan.Decision.BranchScope.BranchName,
-                HeadSha: headSha,
-                Title: plan.Decision.Title,
-                PlanDigest: plan.PlanDigest,
-                SpecSha256: plan.SpecSha256,
-                IndependentReviewerId: plan.Decision.IndependentReviewerId,
-                IsDraft: true,
-                AutoMerge: false,
-                Deploy: false);
-        }
+                return (plan, req);
+            },
+            markLocalInFlightPlanId: planId);
 
         DraftPrReceipt? receipt = null;
         try
@@ -625,17 +668,19 @@ public sealed class EngineeringWorkflowCoordinator
             if (receipt is null ||
                 !receipt.IsDraft ||
                 receipt.PullRequestNumber < 1 ||
-                receipt.PlanId != plan.PlanId ||
-                !FixedTimeEquals(receipt.PlanDigest, plan.PlanDigest) ||
+                receipt.PlanId != planSnapshot.PlanId ||
+                !FixedTimeEquals(receipt.PlanDigest, planSnapshot.PlanDigest) ||
                 !string.Equals(receipt.HeadSha, headSha, StringComparison.Ordinal) ||
                 !EngineeringValidation.IsValidGitHubPullUrl(pubReq.Target, receipt.PullRequestNumber, receipt.Url))
                 throw new ContractException(ErrorCode.Denied);
 
             cancellation.ThrowIfCancellationRequested();
 
-            lock (gate)
+            return ExecuteStateTransaction(state =>
             {
+                var plan = RequirePlanById(state, planId);
                 plan.PublishingInFlight = false;
+                plan.InFlightOwnerId = null;
                 plan.PrOperationKey = idempotencyKey;
                 plan.DraftPrNumber = receipt.PullRequestNumber;
                 plan.DraftPrUrl = receipt.Url;
@@ -643,41 +688,54 @@ public sealed class EngineeringWorkflowCoordinator
                 plan.Revision++;
                 plan.UpdatedUtc = UtcNow();
                 plan.StatusNote = "published_draft_pr";
-                PersistLocked();
                 return ToSnapshot(plan);
-            }
+            });
         }
         catch (Exception ex)
         {
             int? knownPr = receipt is not null &&
                 receipt.PullRequestNumber >= 1 &&
-                receipt.PlanId == plan.PlanId
+                receipt.PlanId == planSnapshot.PlanId
                     ? receipt.PullRequestNumber
                     : null;
 
             var (prClean, unverifiedPr, unverifiedPrKey) =
-                await ReconcileAndClosePrAsync(plan, headSha, knownPr, idempotencyKey, "publish.invalid_or_lost_ack");
+                await ReconcileAndClosePrAsync(planSnapshot, headSha, knownPr, idempotencyKey, "publish.invalid_or_lost_ack");
 
-            lock (gate)
+            try
             {
-                plan.PublishingInFlight = false;
-                plan.DraftPrNumber = unverifiedPr;
-                plan.PrOperationKey = unverifiedPrKey;
-                if (!prClean)
+                ExecuteStateTransaction(state =>
                 {
-                    plan.RollbackUnverified = true;
-                    plan.StatusNote = "publish.failed_pr_close_unverified";
-                }
-                else
-                {
-                    plan.StatusNote = "publish.failed";
-                }
-                plan.Revision++;
-                plan.UpdatedUtc = UtcNow();
-                PersistLocked();
+                    var plan = RequirePlanById(state, planId);
+                    plan.PublishingInFlight = false;
+                    plan.InFlightOwnerId = null;
+                    plan.DraftPrNumber = unverifiedPr;
+                    plan.PrOperationKey = unverifiedPrKey;
+                    if (!prClean)
+                    {
+                        plan.RollbackUnverified = true;
+                        plan.StatusNote = "publish.failed_pr_close_unverified";
+                    }
+                    else
+                    {
+                        plan.StatusNote = "publish.failed";
+                    }
+                    plan.Revision++;
+                    plan.UpdatedUtc = UtcNow();
+                    return true;
+                });
             }
+            catch
+            {
+                // Leave durable in-flight state recoverable via InspectPlan / RollbackPlanAsync once journal is writable.
+            }
+
             if (ex is ContractException or OperationCanceledException) throw;
             throw new ContractException(ErrorCode.Unavailable);
+        }
+        finally
+        {
+            ClearLocalInFlight(planId);
         }
     }
 
@@ -694,99 +752,140 @@ public sealed class EngineeringWorkflowCoordinator
             throw new ContractException(ErrorCode.InvalidInput);
         EngineeringValidation.ValidateSafeText(reason, 512);
 
-        ManagedPlan plan;
-        string? queueEntryId;
-        Guid? queueOpKey;
-        Guid? leaseId;
-        Guid? worktreeOpKey;
-        int? prNumber;
-        Guid? prOpKey;
-        string? reviewedHeadSha;
-
+        // Fast-path idempotent check for an already cleanly rolled-back plan without unnecessary journal writes.
         lock (gate)
         {
             RequireEnabled();
             cancellation.ThrowIfCancellationRequested();
-            plan = RequireOwnedPlanLocked(caller, planId);
-            if (IsInFlight(plan))
-                throw new ContractException(ErrorCode.InvalidState);
-            if (plan.Revision != expectedRevision)
-                throw new ContractException(ErrorCode.StaleRevision);
-            if (plan.State == EngineeringPlanState.Rejected)
-                throw new ContractException(ErrorCode.InvalidState);
-            if (plan.State == EngineeringPlanState.RolledBack && !plan.RollbackUnverified && !HasExternalResources(plan))
-                return ToSnapshot(plan);
-
-            plan.RollbackInFlight = true;
-            plan.Revision++;
-            plan.UpdatedUtc = UtcNow();
-            PersistLocked();
-
-            queueEntryId = plan.QueueEntryId;
-            queueOpKey = plan.QueueOperationKey;
-            leaseId = plan.WorktreeLeaseId;
-            worktreeOpKey = plan.WorktreeOperationKey;
-            prNumber = plan.DraftPrNumber;
-            prOpKey = plan.PrOperationKey;
-            reviewedHeadSha = plan.Review?.ReviewedHeadSha;
+            if (stateStore is not null)
+                localState = DeserializeState(stateStore.Load(), recoverInFlightAsCrashed: false);
+            if (localState.Plans.TryGetValue(planId, out var existing) &&
+                existing.OwnerOperatorId == caller.ActorId &&
+                existing.Revision == expectedRevision &&
+                existing.State == EngineeringPlanState.RolledBack &&
+                !existing.RollbackUnverified &&
+                !HasExternalResources(existing) &&
+                !IsInFlight(existing))
+            {
+                return ToSnapshot(existing);
+            }
         }
+
+        // Atomic versioned entry transaction; failed journal write leaves no in-flight state.
+        var (planSnapshot, queueEntryId, queueOpKey, leaseId, worktreeOpKey, prNumber, prOpKey, reviewedHeadSha) =
+            ExecuteStateTransaction(
+                state =>
+                {
+                    RequireEnabled();
+                    cancellation.ThrowIfCancellationRequested();
+                    var plan = RequireOwnedPlan(state, caller, planId);
+                    if (IsInFlight(plan) && !IsAbandonedLocalInFlightLocked(plan))
+                        throw new ContractException(ErrorCode.InvalidState);
+                    if (plan.Revision != expectedRevision)
+                        throw new ContractException(ErrorCode.StaleRevision);
+                    if (plan.State == EngineeringPlanState.Rejected)
+                        throw new ContractException(ErrorCode.InvalidState);
+
+                    plan.QueueingInFlight = false;
+                    plan.PublishingInFlight = false;
+                    plan.RollbackInFlight = true;
+                    plan.InFlightOwnerId = instanceId;
+                    plan.Revision++;
+                    plan.UpdatedUtc = UtcNow();
+
+                    return (
+                        plan,
+                        plan.QueueEntryId,
+                        plan.QueueOperationKey,
+                        plan.WorktreeLeaseId,
+                        plan.WorktreeOperationKey,
+                        plan.DraftPrNumber,
+                        plan.PrOperationKey,
+                        plan.Review?.ReviewedHeadSha);
+                },
+                markLocalInFlightPlanId: planId);
 
         bool allVerified = true;
         try
         {
-            if (prNumber is not null || prOpKey is not null)
+            try
             {
-                var (prClean, remPr, remPrKey) = await ReconcileAndClosePrAsync(plan, reviewedHeadSha, prNumber, prOpKey, reason);
-                lock (gate)
+                if (prNumber is not null || prOpKey is not null)
                 {
-                    plan.DraftPrNumber = remPr;
-                    plan.PrOperationKey = remPrKey;
-                    if (prClean) plan.DraftPrUrl = null;
-                    PersistLocked();
+                    var (prClean, remPr, remPrKey) = await ReconcileAndClosePrAsync(planSnapshot, reviewedHeadSha, prNumber, prOpKey, reason);
+                    ExecuteStateTransaction(state =>
+                    {
+                        var plan = RequirePlanById(state, planId);
+                        plan.DraftPrNumber = remPr;
+                        plan.PrOperationKey = remPrKey;
+                        if (prClean) plan.DraftPrUrl = null;
+                        return true;
+                    });
+                    if (!prClean) allVerified = false;
                 }
-                if (!prClean) allVerified = false;
-            }
 
-            if (queueEntryId is not null || queueOpKey is not null)
-            {
-                var (qClean, remQueue, remQueueKey) = await ReconcileAndWithdrawQueueAsync(plan, queueEntryId, queueOpKey, reason);
-                lock (gate)
+                bool queueVerifiedClean = true;
+                if (queueEntryId is not null || queueOpKey is not null)
                 {
-                    plan.QueueEntryId = remQueue;
-                    plan.QueueOperationKey = remQueueKey;
-                    PersistLocked();
+                    var (qClean, remQueue, remQueueKey) = await ReconcileAndWithdrawQueueAsync(planSnapshot, queueEntryId, queueOpKey, reason);
+                    ExecuteStateTransaction(state =>
+                    {
+                        var plan = RequirePlanById(state, planId);
+                        plan.QueueEntryId = remQueue;
+                        plan.QueueOperationKey = remQueueKey;
+                        return true;
+                    });
+                    if (!qClean)
+                    {
+                        allVerified = false;
+                        queueVerifiedClean = false;
+                    }
                 }
-                if (!qClean) allVerified = false;
-            }
 
-            if (leaseId is not null || worktreeOpKey is not null)
-            {
-                var (wtClean, remLease, remWtKey) = await ReconcileAndReleaseWorktreeAsync(plan, leaseId, worktreeOpKey, reason);
-                lock (gate)
+                // Never release a bound worktree lease while queue absence is unverified (a live overnight job may still use it).
+                if (leaseId is not null || worktreeOpKey is not null)
                 {
-                    plan.WorktreeLeaseId = remLease;
-                    plan.WorktreeOperationKey = remWtKey;
-                    PersistLocked();
+                    if (queueVerifiedClean)
+                    {
+                        var (wtClean, remLease, remWtKey) = await ReconcileAndReleaseWorktreeAsync(planSnapshot, leaseId, worktreeOpKey, reason);
+                        ExecuteStateTransaction(state =>
+                        {
+                            var plan = RequirePlanById(state, planId);
+                            plan.WorktreeLeaseId = remLease;
+                            plan.WorktreeOperationKey = remWtKey;
+                            return true;
+                        });
+                        if (!wtClean) allVerified = false;
+                    }
+                    else
+                    {
+                        allVerified = false;
+                    }
                 }
-                if (!wtClean) allVerified = false;
+            }
+            finally
+            {
+                ExecuteStateTransaction(state =>
+                {
+                    var plan = RequirePlanById(state, planId);
+                    plan.RollbackInFlight = false;
+                    plan.InFlightOwnerId = null;
+                    plan.Approval = null;
+                    plan.State = EngineeringPlanState.RolledBack;
+                    plan.RollbackUnverified = !allVerified || HasExternalResources(plan);
+                    plan.Revision++;
+                    plan.UpdatedUtc = UtcNow();
+                    plan.StatusNote = !plan.RollbackUnverified ? $"rolled_back: {reason.Trim()}" : "rollback.cleanup_unverified";
+                    return true;
+                });
             }
         }
         finally
         {
-            lock (gate)
-            {
-                plan.RollbackInFlight = false;
-                plan.Approval = null;
-                plan.State = EngineeringPlanState.RolledBack;
-                plan.RollbackUnverified = !allVerified || HasExternalResources(plan);
-                plan.Revision++;
-                plan.UpdatedUtc = UtcNow();
-                plan.StatusNote = !plan.RollbackUnverified ? $"rolled_back: {reason.Trim()}" : "rollback.cleanup_unverified";
-                PersistLocked();
-            }
+            ClearLocalInFlight(planId);
         }
 
-        lock (gate) return ToSnapshot(plan);
+        lock (gate) return ToSnapshot(RequirePlanById(localState, planId));
     }
 
     /// <summary>
@@ -806,10 +905,15 @@ public sealed class EngineeringWorkflowCoordinator
         lock (gate)
         {
             RequireEnabled();
-            if (!plans.TryGetValue(planId, out var plan)) return null;
+            if (stateStore is not null)
+                localState = DeserializeState(stateStore.Load(), recoverInFlightAsCrashed: false);
+            if (!localState.Plans.TryGetValue(planId, out var plan)) return null;
             if (plan.OwnerOperatorId != caller.ActorId && plan.Decision.IndependentReviewerId != caller.ActorId)
                 throw new ContractException(ErrorCode.Denied);
-            return ToSnapshot(plan);
+            var snapshot = ToSnapshot(plan);
+            if (IsAbandonedLocalInFlightLocked(plan))
+                snapshot = snapshot with { RollbackUnverified = true, StatusNote = "recovered.persist_failed_requires_rollback" };
+            return snapshot;
         }
     }
 
@@ -832,6 +936,21 @@ public sealed class EngineeringWorkflowCoordinator
             throw new ContractException(ErrorCode.Unavailable);
         }
 
+        // Refresh tracked active plans from durable state (excluding this plan) so concurrently admitted tracked plans
+        // sharing the same journal are counted once and not double-counted as untracked authority entries.
+        var trackedActivePlanIds = knownActivePlanIds;
+        if (stateStore is not null)
+        {
+            var latest = stateStore.Load();
+            if (latest is not null && !latest.Plans.IsDefault)
+            {
+                trackedActivePlanIds = latest.Plans
+                    .Where(p => p.PlanId != plan.PlanId && HoldsIsolationReservation(p))
+                    .Select(p => p.PlanId)
+                    .ToHashSet();
+            }
+        }
+
         var untrackedPlanIds = new HashSet<Guid>();
         var candidatePaths = plan.Decision.BranchScope.AllowedPathPrefixes.Add(plan.Decision.SpecRelativePath);
         string targetFull = plan.Decision.Target.FullName;
@@ -840,7 +959,7 @@ public sealed class EngineeringWorkflowCoordinator
         {
             foreach (var wt in activeWorktrees)
             {
-                if (wt.PlanId == plan.PlanId || knownActivePlanIds.Contains(wt.PlanId))
+                if (wt.PlanId == plan.PlanId || trackedActivePlanIds.Contains(wt.PlanId))
                     continue;
                 untrackedPlanIds.Add(wt.PlanId);
                 if (string.Equals(wt.Target.FullName, targetFull, StringComparison.OrdinalIgnoreCase))
@@ -857,7 +976,7 @@ public sealed class EngineeringWorkflowCoordinator
         {
             foreach (var sp in activeSpecs)
             {
-                if (sp.PlanId == plan.PlanId || knownActivePlanIds.Contains(sp.PlanId))
+                if (sp.PlanId == plan.PlanId || trackedActivePlanIds.Contains(sp.PlanId))
                     continue;
                 untrackedPlanIds.Add(sp.PlanId);
                 string spTarget = $"{sp.Owner.ToLowerInvariant()}/{sp.Repo.ToLowerInvariant()}";
@@ -875,7 +994,7 @@ public sealed class EngineeringWorkflowCoordinator
         {
             foreach (var pr in activePrs)
             {
-                if (pr.PlanId == plan.PlanId || knownActivePlanIds.Contains(pr.PlanId))
+                if (pr.PlanId == plan.PlanId || trackedActivePlanIds.Contains(pr.PlanId))
                     continue;
                 untrackedPlanIds.Add(pr.PlanId);
                 if (string.Equals(pr.Target.FullName, targetFull, StringComparison.OrdinalIgnoreCase) &&
@@ -884,7 +1003,7 @@ public sealed class EngineeringWorkflowCoordinator
             }
         }
 
-        if (knownActivePlanIds.Count + untrackedPlanIds.Count >= options.MaxConcurrentPlans)
+        if (trackedActivePlanIds.Count + untrackedPlanIds.Count >= options.MaxConcurrentPlans)
             throw new ContractException(ErrorCode.HostBusy);
     }
 
@@ -1080,34 +1199,95 @@ public sealed class EngineeringWorkflowCoordinator
         return (false, found.PullRequestNumber, key);
     }
 
-    void RestoreFromStoreLocked(EngineeringWorkflowPersistedState? persisted)
+    TResult ExecuteStateTransaction<TResult>(
+        Func<CoordinatorState, TResult> action,
+        Guid? markLocalInFlightPlanId = null)
     {
+        lock (gate)
+        {
+            if (stateStore is null)
+            {
+                var working = DeserializeState(SerializeState(localState, nextVersion: 0), recoverInFlightAsCrashed: false);
+                TResult result = action(working);
+                localState = working;
+                if (markLocalInFlightPlanId is Guid pid)
+                {
+                    activeLocalInFlightPlans.Add(pid);
+                    LiveInFlightOwners[(instanceId, pid)] = 1;
+                }
+                return result;
+            }
+            else
+            {
+                TResult result = default!;
+                var committed = stateStore.Update(persisted =>
+                {
+                    var working = DeserializeState(persisted, recoverInFlightAsCrashed: false);
+                    result = action(working);
+                    return SerializeState(working, nextVersion: (persisted?.Version ?? 0) + 1);
+                });
+                localState = DeserializeState(committed, recoverInFlightAsCrashed: false);
+                if (markLocalInFlightPlanId is Guid pid)
+                {
+                    activeLocalInFlightPlans.Add(pid);
+                    LiveInFlightOwners[(instanceId, pid)] = 1;
+                }
+                return result;
+            }
+        }
+    }
+
+    void ClearLocalInFlight(Guid planId)
+    {
+        lock (gate)
+        {
+            activeLocalInFlightPlans.Remove(planId);
+            LiveInFlightOwners.TryRemove((instanceId, planId), out _);
+        }
+    }
+
+    bool IsAbandonedLocalInFlightLocked(ManagedPlan p) =>
+        IsInFlight(p) &&
+        p.InFlightOwnerId == instanceId &&
+        !activeLocalInFlightPlans.Contains(p.PlanId);
+
+    static bool IsCrashedInFlight(PersistedEngineeringPlan p) =>
+        (p.QueueingInFlight || p.PublishingInFlight || p.RollbackInFlight) &&
+        !(p.InFlightOwnerId is Guid ownerId && LiveInFlightOwners.ContainsKey((ownerId, p.PlanId)));
+
+    static bool HasAnyCrashedInFlightPlan(EngineeringWorkflowPersistedState persisted) =>
+        !persisted.Plans.IsDefault &&
+        persisted.Plans.Any(IsCrashedInFlight);
+
+    static CoordinatorState DeserializeState(EngineeringWorkflowPersistedState? persisted, bool recoverInFlightAsCrashed)
+    {
+        var state = new CoordinatorState();
         if (persisted is null)
-            return;
+            return state;
 
         if (!persisted.UsedApprovalIds.IsDefault)
         {
             foreach (var aid in persisted.UsedApprovalIds)
-                usedApprovalIds.Add(aid);
+                state.UsedApprovalIds.Add(aid);
         }
 
         if (!persisted.UsedQueueKeys.IsDefault)
         {
             foreach (var kb in persisted.UsedQueueKeys)
-                usedQueueKeys[kb.OperationKey] = kb.PlanId;
+                state.UsedQueueKeys[kb.OperationKey] = kb.PlanId;
         }
 
         if (!persisted.UsedPublishKeys.IsDefault)
         {
             foreach (var kb in persisted.UsedPublishKeys)
-                usedPublishKeys[kb.OperationKey] = kb.PlanId;
+                state.UsedPublishKeys[kb.OperationKey] = kb.PlanId;
         }
 
         if (!persisted.Plans.IsDefault)
         {
             foreach (var p in persisted.Plans)
             {
-                bool crashedMidFlight = p.QueueingInFlight || p.PublishingInFlight || p.RollbackInFlight;
+                bool crashedMidFlight = recoverInFlightAsCrashed && IsCrashedInFlight(p);
                 var managed = new ManagedPlan(
                     p.PlanId,
                     p.OwnerOperatorId,
@@ -1132,24 +1312,24 @@ public sealed class EngineeringWorkflowCoordinator
                     DraftPrNumber = p.DraftPrNumber,
                     PrOperationKey = p.PrOperationKey,
                     DraftPrUrl = p.DraftPrUrl,
-                    QueueingInFlight = false,
-                    PublishingInFlight = false,
-                    RollbackInFlight = false,
+                    QueueingInFlight = !crashedMidFlight && p.QueueingInFlight,
+                    PublishingInFlight = !crashedMidFlight && p.PublishingInFlight,
+                    RollbackInFlight = !crashedMidFlight && p.RollbackInFlight,
+                    InFlightOwnerId = crashedMidFlight ? null : p.InFlightOwnerId,
                     RollbackUnverified = p.RollbackUnverified || crashedMidFlight,
                     StatusNote = crashedMidFlight ? "recovered.interrupted_in_flight_requires_rollback" : p.StatusNote,
                     UpdatedUtc = p.UpdatedUtc
                 };
-                plans[managed.PlanId] = managed;
+                state.Plans[managed.PlanId] = managed;
             }
         }
+
+        return state;
     }
 
-    void PersistLocked()
+    static EngineeringWorkflowPersistedState SerializeState(CoordinatorState state, long nextVersion)
     {
-        if (stateStore is null)
-            return;
-
-        var persistedPlans = plans.Values.Select(p => new PersistedEngineeringPlan(
+        var persistedPlans = state.Plans.Values.Select(p => new PersistedEngineeringPlan(
             p.PlanId,
             p.OwnerOperatorId,
             p.Revision,
@@ -1177,15 +1357,15 @@ public sealed class EngineeringWorkflowCoordinator
             p.RollbackUnverified,
             p.StatusNote,
             p.CreatedUtc,
-            p.UpdatedUtc)).ToImmutableArray();
+            p.UpdatedUtc,
+            p.InFlightOwnerId)).ToImmutableArray();
 
-        var state = new EngineeringWorkflowPersistedState(
+        return new EngineeringWorkflowPersistedState(
             Plans: persistedPlans,
-            UsedApprovalIds: [.. usedApprovalIds],
-            UsedQueueKeys: [.. usedQueueKeys.Select(kvp => new OperationKeyBinding(kvp.Key, kvp.Value))],
-            UsedPublishKeys: [.. usedPublishKeys.Select(kvp => new OperationKeyBinding(kvp.Key, kvp.Value))]);
-
-        stateStore.Save(state);
+            UsedApprovalIds: [.. state.UsedApprovalIds],
+            UsedQueueKeys: [.. state.UsedQueueKeys.Select(kvp => new OperationKeyBinding(kvp.Key, kvp.Value))],
+            UsedPublishKeys: [.. state.UsedPublishKeys.Select(kvp => new OperationKeyBinding(kvp.Key, kvp.Value))],
+            Version: nextVersion);
     }
 
     static RoomDecisionInput NormalizeDecision(RoomDecisionInput decision) =>
@@ -1193,14 +1373,14 @@ public sealed class EngineeringWorkflowCoordinator
             ? decision with { ArtifactRefs = ImmutableArray<ArtifactRef>.Empty }
             : decision;
 
-    static bool IsApprovalLiveAndMatchingLocked(ManagedPlan plan, DateTimeOffset nowUtc) =>
+    static bool IsApprovalLiveAndMatching(ManagedPlan plan, DateTimeOffset nowUtc) =>
         plan.Approval is not null &&
         plan.Approval.ExpiresUtc > nowUtc &&
         FixedTimeEquals(plan.Approval.ExactPlanDigest, plan.PlanDigest) &&
         FixedTimeEquals(plan.Approval.ExactSpecSha256, plan.SpecSha256) &&
         plan.Approval.ExactArtifactDigests.Order(StringComparer.Ordinal).SequenceEqual(plan.ArtifactDigests, StringComparer.Ordinal);
 
-    static void EvaluateReadinessLocked(ManagedPlan plan)
+    static void EvaluateReadiness(ManagedPlan plan)
     {
         plan.State = EngineeringPlanState.Queued;
         if (plan.QueuedUtc is not DateTimeOffset queuedUtc)
@@ -1222,7 +1402,7 @@ public sealed class EngineeringWorkflowCoordinator
         }
 
         string evidenceHeadSha = plan.TestEvidence[0].HeadSha;
-        if (!HasCompletePassingEvidenceForHeadLocked(plan, evidenceHeadSha, queuedUtc))
+        if (!HasCompletePassingEvidenceForHead(plan, evidenceHeadSha, queuedUtc))
         {
             plan.StatusNote = "verification.required_commands_missing";
             return;
@@ -1250,7 +1430,7 @@ public sealed class EngineeringWorkflowCoordinator
         plan.StatusNote = "ready_for_draft_pr";
     }
 
-    static bool HasCompletePassingEvidenceForHeadLocked(ManagedPlan plan, string headSha, DateTimeOffset queuedUtc)
+    static bool HasCompletePassingEvidenceForHead(ManagedPlan plan, string headSha, DateTimeOffset queuedUtc)
     {
         if (plan.TestEvidence.IsDefaultOrEmpty)
             return false;
@@ -1341,6 +1521,19 @@ public sealed class EngineeringWorkflowCoordinator
         HasExternalResources(p) ||
         p.State is EngineeringPlanState.Queued or EngineeringPlanState.ReadyForDraftPr or EngineeringPlanState.PublishedDraftPr;
 
+    static bool HoldsIsolationReservation(PersistedEngineeringPlan p) =>
+        p.QueueingInFlight ||
+        p.PublishingInFlight ||
+        p.RollbackInFlight ||
+        p.RollbackUnverified ||
+        p.WorktreeLeaseId is not null ||
+        p.WorktreeOperationKey is not null ||
+        p.QueueEntryId is not null ||
+        p.QueueOperationKey is not null ||
+        p.DraftPrNumber is not null ||
+        p.PrOperationKey is not null ||
+        p.State is EngineeringPlanState.Queued or EngineeringPlanState.ReadyForDraftPr or EngineeringPlanState.PublishedDraftPr;
+
     static string RenderBoundedSpecMarkdown(
         RoomDecisionInput decision,
         ImmutableArray<EngineeringTaskSpec> tasks,
@@ -1374,12 +1567,19 @@ public sealed class EngineeringWorkflowCoordinator
         return markdown;
     }
 
-    ManagedPlan RequireOwnedPlanLocked(Caller caller, Guid planId)
+    static ManagedPlan RequireOwnedPlan(CoordinatorState state, Caller caller, Guid planId)
     {
-        if (!plans.TryGetValue(planId, out var plan))
+        if (!state.Plans.TryGetValue(planId, out var plan))
             throw new ContractException(ErrorCode.NotFound);
         if (plan.OwnerOperatorId != caller.ActorId)
             throw new ContractException(ErrorCode.Denied);
+        return plan;
+    }
+
+    static ManagedPlan RequirePlanById(CoordinatorState state, Guid planId)
+    {
+        if (!state.Plans.TryGetValue(planId, out var plan))
+            throw new ContractException(ErrorCode.NotFound);
         return plan;
     }
 
@@ -1426,6 +1626,14 @@ public sealed class EngineeringWorkflowCoordinator
         CreatedUtc: p.CreatedUtc,
         UpdatedUtc: p.UpdatedUtc);
 
+    sealed class CoordinatorState
+    {
+        public Dictionary<Guid, ManagedPlan> Plans { get; } = [];
+        public HashSet<Guid> UsedApprovalIds { get; } = [];
+        public Dictionary<Guid, Guid> UsedQueueKeys { get; } = [];
+        public Dictionary<Guid, Guid> UsedPublishKeys { get; } = [];
+    }
+
     sealed class ManagedPlan(
         Guid planId,
         Guid ownerOperatorId,
@@ -1461,6 +1669,7 @@ public sealed class EngineeringWorkflowCoordinator
         public bool QueueingInFlight { get; set; }
         public bool PublishingInFlight { get; set; }
         public bool RollbackInFlight { get; set; }
+        public Guid? InFlightOwnerId { get; set; }
         public bool RollbackUnverified { get; set; }
         public string StatusNote { get; set; } = "draft";
         public DateTimeOffset CreatedUtc { get; } = createdUtc;

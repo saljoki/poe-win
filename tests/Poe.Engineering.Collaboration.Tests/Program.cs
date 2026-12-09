@@ -22,6 +22,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("ConflictingOperationKeyNeverCleansUpAnotherPlansQueueOrDraftPr", ConflictingOperationKeyNeverCleansUpAnotherPlansQueueOrDraftPrAsync),
     ("FreshCoordinatorRestartPreservesReservationsRecoveryAndBlocksOverlappingWork", FreshCoordinatorRestartPreservesReservationsRecoveryAndBlocksOverlappingWorkAsync),
     ("LostCleanupAcknowledgementReconcilesConfirmedAbsenceVsAuthorityOutage", LostCleanupAcknowledgementReconcilesConfirmedAbsenceVsAuthorityOutageAsync),
+    ("TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRollbackIdentities", TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRollbackIdentitiesAsync),
+    ("UnverifiedQueueWithdrawalRetainsBoundWorktreeLeaseOnRollbackAndCompensation", UnverifiedQueueWithdrawalRetainsBoundWorktreeLeaseOnRollbackAndCompensationAsync),
+    ("TransientJournalWriteFailureDoesNotLeaveCoordinatorStuckInFlight", TransientJournalWriteFailureDoesNotLeaveCoordinatorStuckInFlightAsync),
 };
 
 int passed = 0;
@@ -1207,8 +1210,9 @@ static async Task LostCleanupAcknowledgementReconcilesConfirmedAbsenceVsAuthorit
     p1 = await coord.PublishDraftPrAsync(op, p1.PlanId, p1.Revision, sha, Guid.NewGuid());
     Assert(q.ActiveCount == 1 && wt.ActiveLeaseCount == 1 && pr.OpenPullCount == 1, "All three resources live");
 
-    // 1) Make ALL THREE cleanup calls SUCCEED (remove the resources) and then THROW before returning,
+    // 1) Make PR close and queue withdraw SUCCEED (remove resources) and THROW before returning,
     //    AND simulate a simultaneous authority lookup outage so first rollback cannot confirm absence!
+    //    Because queue absence is NOT yet verified, rollback MUST NOT release the bound worktree yet!
     q.OnWithdraw = async (id, pid, dig, rsn, ct) =>
     {
         q.OnWithdraw = null;
@@ -1235,7 +1239,8 @@ static async Task LostCleanupAcknowledgementReconcilesConfirmedAbsenceVsAuthorit
     pr.OnLookup = (_, _) => throw new IOException("pr lookup outage");
 
     var rbOutage1 = await coord.RollbackPlanAsync(op, p1.PlanId, p1.Revision, "lost cleanup acks");
-    Assert(q.ActiveCount == 0 && wt.ActiveLeaseCount == 0 && pr.OpenPullCount == 0, "All three resources are physically gone");
+    Assert(q.ActiveCount == 0 && pr.OpenPullCount == 0 && wt.ActiveLeaseCount == 1,
+        "PR and queue are physically gone while bound worktree remains intact until queue absence is verified");
     Assert(rbOutage1.RollbackUnverified, "During authority lookup outage, rollback MUST stay RollbackUnverified (cannot confirm absence)");
 
     // 2) Retry while authority lookup is STILL in outage -> MUST stay RollbackUnverified and keep slot blocked under MaxConcurrentPlans=1!
@@ -1245,25 +1250,620 @@ static async Task LostCleanupAcknowledgementReconcilesConfirmedAbsenceVsAuthorit
         "Authority outage during rollback must keep MaxConcurrentPlans=1 slot held");
 
     var rbOutage2 = await coord.RollbackPlanAsync(op, rbOutage1.PlanId, rbOutage1.Revision, "retry during outage");
-    Assert(rbOutage2.RollbackUnverified, "Retry while lookup still throws must distinguish outage from confirmed absence and remain unverified");
+    Assert(rbOutage2.RollbackUnverified && wt.ActiveLeaseCount == 1,
+        "Retry while lookup still throws must distinguish outage from confirmed absence and keep worktree intact");
     await AssertContractErrorAsync(ErrorCode.HostBusy, () => coord.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid()),
         "Slot must remain held while authority outage persists");
 
-    // 3) Authorities recover (lookup returns null = confirmed absent, even though withdraw/release/close now return false for already-clean resources)!
+    // 3) PR and queue lookups recover (returning null = confirmed absent); NOW worktree release fires and hits its own lost ack + lookup outage!
     int qLookups = 0, wtLookups = 0, prLookups = 0;
     q.OnLookup = (k, ct) => { qLookups++; q.OnLookup = null; return q.LookupEnqueuedSpecAsync(k, ct); };
-    wt.OnLookup = (k, ct) => { wtLookups++; wt.OnLookup = null; return wt.LookupWorktreeAsync(k, ct); };
     pr.OnLookup = (k, ct) => { prLookups++; pr.OnLookup = null; return pr.LookupDraftPrAsync(k, ct); };
 
-    var rbRecovered = await coord.RollbackPlanAsync(op, rbOutage2.PlanId, rbOutage2.Revision, "reconcile confirmed absence");
+    var rbWtOutage = await coord.RollbackPlanAsync(op, rbOutage2.PlanId, rbOutage2.Revision, "confirm pr+queue, lose wt ack");
+    Assert(q.ActiveCount == 0 && pr.OpenPullCount == 0 && wt.ActiveLeaseCount == 0,
+        "Once queue absence is verified, worktree release runs (physically removing worktree before throwing lost ack)");
+    Assert(rbWtOutage.RollbackUnverified && rbWtOutage.QueueEntryId is null && rbWtOutage.DraftPrNumber is null && rbWtOutage.WorktreeLeaseId is not null,
+        "PR & queue confirmed absent while worktree lost ack + lookup outage keeps RollbackUnverified and slot held");
+    await AssertContractErrorAsync(ErrorCode.HostBusy, () => coord.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid()),
+        "Slot must remain held while worktree lookup outage persists");
+
+    // 4) Worktree lookup recovers (returns null = confirmed absent) -> rollback verifies cleanly and frees capacity!
+    wt.OnLookup = (k, ct) => { wtLookups++; wt.OnLookup = null; return wt.LookupWorktreeAsync(k, ct); };
+    var rbRecovered = await coord.RollbackPlanAsync(op, rbWtOutage.PlanId, rbWtOutage.Revision, "reconcile confirmed wt absence");
     Assert(!rbRecovered.RollbackUnverified && rbRecovered.QueueEntryId is null && rbRecovered.WorktreeLeaseId is null && rbRecovered.DraftPrNumber is null,
-        "Confirmed absence via preserved operation keys must verify rollback and clear resource IDs");
+        "Confirmed absence via preserved operation keys must verify rollback and clear all resource IDs");
     Assert(qLookups == 1 && wtLookups == 1 && prLookups == 1,
         $"Expected reconciliation lookup on all 3 authorities, got q={qLookups}, wt={wtLookups}, pr={prLookups}");
 
     // Capacity is NOW freed and Plan 2 queues cleanly under MaxConcurrentPlans=1!
     var p2Queued = await coord.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid());
     Assert(p2Queued.State == EngineeringPlanState.Queued, "After confirmed absence clears rollback, MaxConcurrentPlans=1 capacity is freed");
+}
+
+static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRollbackIdentitiesAsync()
+{
+    // Codex Round-3 Finding 1: Two coordinators on the same real journal MUST serialize read-admit-save,
+    // enforce MaxConcurrentPlans and scope isolation, and NEVER overwrite another plan's queued state or rollback identities!
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+    string tempDir = Path.Combine(Path.GetTempPath(), $"poe-c23-twocoord-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tempDir);
+    try
+    {
+        // --- Case 1: Two coordinators on same real journal at MaxConcurrentPlans = 1 with two overlapping approved plans ---
+        {
+            string statePath = Path.Combine(tempDir, "shared-limit1.json");
+            var q = new InMemoryOvernightQueueGateway();
+            var wt = new InMemoryWorktreeCoordinator();
+            var pr = new InMemoryDraftPrAuthority();
+
+            var seedCoord = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new MutableTimeProvider(now),
+                new FileEngineeringWorkflowStateStore(statePath));
+
+            var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/shared-1", specPath: "specs/shared/p1.md", pathPrefix: "src/SharedOverlap", testPathPrefix: "tests/SharedOverlap");
+            var (d2, t2) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/shared-2", specPath: "specs/shared/p2.md", pathPrefix: "src/SharedOverlap/Sub", testPathPrefix: "tests/SharedOverlap2");
+            var p1 = seedCoord.ApprovePlan(op, PlanApprovalRecord.Create(op, seedCoord.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
+            var p2 = seedCoord.ApprovePlan(op, PlanApprovalRecord.Create(op, seedCoord.TranslateRoomDecisionToPlan(op, d2, t2), now, TimeSpan.FromMinutes(20)));
+
+            // Open TWO independent coordinators on the SAME real journal + SAME fixture authorities!
+            var coordA = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new MutableTimeProvider(now),
+                new FileEngineeringWorkflowStateStore(statePath));
+            var coordB = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new MutableTimeProvider(now),
+                new FileEngineeringWorkflowStateStore(statePath));
+
+            // Hold whichever coordinator reaches ListActiveWorktreesAsync first so the second races concurrently while authority lists are still empty!
+            int listEntered = 0;
+            var firstAtAuthorityList = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            wt.OnListActive = async ct =>
+            {
+                Interlocked.Increment(ref listEntered);
+                firstAtAuthorityList.TrySetResult();
+                await releaseFirst.Task;
+                wt.OnListActive = null;
+                return await wt.ListActiveWorktreesAsync(ct);
+            };
+
+            var taskA = Task.Run(() => coordA.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid()));
+            await firstAtAuthorityList.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // While coordA is paused at the empty authority list, coordB tries to admit p2 on the same journal -> MUST immediately fail with HostBusy!
+            await AssertContractErrorAsync(ErrorCode.HostBusy,
+                () => coordB.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid()),
+                "Second coordinator on same journal must see in-flight reservation and fail with HostBusy at limit 1");
+
+            Assert(Volatile.Read(ref listEntered) == 1, $"Second coordinator must be rejected before reaching authority lists (saw {listEntered})");
+            releaseFirst.SetResult();
+            var queuedA = await taskA;
+            Assert(queuedA.State == EngineeringPlanState.Queued && q.ActiveCount == 1 && wt.ActiveLeaseCount == 1,
+                "First coordinator admitted cleanly with exactly 1 queue entry and 1 worktree lease");
+
+            // Reopen a fresh coordinator on the SAME real journal and verify surviving rollback identities!
+            var coordReopen = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new MutableTimeProvider(now),
+                new FileEngineeringWorkflowStateStore(statePath));
+
+            var reopenedP1 = coordReopen.InspectPlan(op, p1.PlanId);
+            var reopenedP2 = coordReopen.InspectPlan(op, p2.PlanId);
+            Assert(reopenedP1 is not null && reopenedP1.State == EngineeringPlanState.Queued &&
+                   reopenedP1.QueueEntryId == queuedA.QueueEntryId && reopenedP1.WorktreeLeaseId == queuedA.WorktreeLeaseId,
+                "Reopened journal must retain admitted plan's queued state and exact resource identities");
+            Assert(reopenedP2 is not null && reopenedP2.State == EngineeringPlanState.Approved && reopenedP2.Revision == p2.Revision,
+                "Rejected second plan must remain cleanly Approved in journal");
+
+            var rb1 = await coordReopen.RollbackPlanAsync(op, reopenedP1!.PlanId, reopenedP1.Revision, "reopened cleanup");
+            Assert(!rb1.RollbackUnverified && q.ActiveCount == 0 && wt.ActiveLeaseCount == 0,
+                "Reopened coordinator must cleanly roll back the surviving plan to 0 active queue/worktree entries");
+
+            // After rollback frees capacity, plan 2 can now be admitted cleanly!
+            var queuedP2 = await coordReopen.QueueApprovedPlanAsync(op, reopenedP2!.PlanId, reopenedP2.Revision, Guid.NewGuid());
+            Assert(queuedP2.State == EngineeringPlanState.Queued && q.ActiveCount == 1 && wt.ActiveLeaseCount == 1,
+                "Plan 2 queues cleanly after verified rollback of Plan 1");
+        }
+
+        // --- Case 2: Two coordinators at MaxConcurrentPlans = 2 with OVERLAPPING scopes -> Conflict, no overwrite ---
+        {
+            string statePath = Path.Combine(tempDir, "shared-overlap.json");
+            var q = new InMemoryOvernightQueueGateway();
+            var wt = new InMemoryWorktreeCoordinator();
+            var pr = new InMemoryDraftPrAuthority();
+
+            var seed = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2),
+                new MutableTimeProvider(now),
+                new FileEngineeringWorkflowStateStore(statePath));
+            var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/ov-1", specPath: "specs/ov/1.md", pathPrefix: "src/OvRoot", testPathPrefix: "tests/Ov1");
+            var (d2, t2) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/ov-2", specPath: "specs/ov/2.md", pathPrefix: "src/OvRoot/Child", testPathPrefix: "tests/Ov2");
+            var p1 = seed.ApprovePlan(op, PlanApprovalRecord.Create(op, seed.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
+            var p2 = seed.ApprovePlan(op, PlanApprovalRecord.Create(op, seed.TranslateRoomDecisionToPlan(op, d2, t2), now, TimeSpan.FromMinutes(20)));
+
+            var cA = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+            var cB = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            wt.OnAcquire = async (req, ct) =>
+            {
+                entered.TrySetResult();
+                await release.Task;
+                wt.OnAcquire = null;
+                return await wt.AcquireWorktreeAsync(req, ct);
+            };
+
+            var tA = Task.Run(() => cA.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid()));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            await AssertContractErrorAsync(ErrorCode.Conflict,
+                () => cB.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid()),
+                "Overlapping scope on second coordinator must fail with Conflict even at MaxConcurrentPlans=2");
+
+            release.SetResult();
+            await tA;
+            Assert(q.ActiveCount == 1 && wt.ActiveLeaseCount == 1, "Only first overlapping plan admitted");
+        }
+
+        // --- Case 3: Two coordinators at MaxConcurrentPlans = 2 with DISJOINT scopes racing concurrently -> BOTH admitted & NEITHER overwrites the other! ---
+        {
+            string statePath = Path.Combine(tempDir, "shared-disjoint.json");
+            var q = new InMemoryOvernightQueueGateway();
+            var wt = new InMemoryWorktreeCoordinator();
+            var pr = new InMemoryDraftPrAuthority();
+
+            var seed = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2),
+                new MutableTimeProvider(now),
+                new FileEngineeringWorkflowStateStore(statePath));
+            var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/disj-1", specPath: "specs/disj/1.md", pathPrefix: "src/DisjA", testPathPrefix: "tests/DisjA");
+            var (d2, t2) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/disj-2", specPath: "specs/disj/2.md", pathPrefix: "src/DisjB", testPathPrefix: "tests/DisjB");
+            var p1 = seed.ApprovePlan(op, PlanApprovalRecord.Create(op, seed.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
+            var p2 = seed.ApprovePlan(op, PlanApprovalRecord.Create(op, seed.TranslateRoomDecisionToPlan(op, d2, t2), now, TimeSpan.FromMinutes(20)));
+
+            var cA = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+            var cB = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+
+            // Synchronize BOTH disjoint coordinators inside OnAcquire so they run truly concurrently and interleave journal writes!
+            int acquireCount = 0;
+            var bothAcquiring = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hookGate = new Lock();
+            wt.OnAcquire = async (req, ct) =>
+            {
+                if (Interlocked.Increment(ref acquireCount) == 2)
+                    bothAcquiring.TrySetResult();
+                await bothAcquiring.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                lock (hookGate)
+                {
+                    var prev = wt.OnAcquire;
+                    wt.OnAcquire = null;
+                    try { return wt.AcquireWorktreeAsync(req, ct).GetAwaiter().GetResult(); }
+                    finally { wt.OnAcquire = prev; }
+                }
+            };
+
+            var results = await Task.WhenAll(
+                Task.Run(() => cA.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid())),
+                Task.Run(() => cB.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid())));
+            wt.OnAcquire = null;
+
+            Assert(results[0].State == EngineeringPlanState.Queued && results[1].State == EngineeringPlanState.Queued,
+                "Both disjoint plans must queue cleanly concurrently");
+            Assert(q.ActiveCount == 2 && wt.ActiveLeaseCount == 2, "Both queue entries and leases active");
+
+            // Reopen fresh coordinator and confirm NEITHER plan's queued state or rollback identities were discarded!
+            var cReopen = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2),
+                new MutableTimeProvider(now),
+                new FileEngineeringWorkflowStateStore(statePath));
+
+            var r1 = cReopen.InspectPlan(op, p1.PlanId)!;
+            var r2 = cReopen.InspectPlan(op, p2.PlanId)!;
+            Assert(r1.State == EngineeringPlanState.Queued && r1.QueueEntryId == results[0].QueueEntryId && r1.WorktreeLeaseId == results[0].WorktreeLeaseId,
+                "Plan 1 queued state and rollback identities survived concurrent writes");
+            Assert(r2.State == EngineeringPlanState.Queued && r2.QueueEntryId == results[1].QueueEntryId && r2.WorktreeLeaseId == results[1].WorktreeLeaseId,
+                "Plan 2 queued state and rollback identities survived concurrent writes");
+
+            var rb1 = await cReopen.RollbackPlanAsync(op, r1.PlanId, r1.Revision, "rb1");
+            Assert(!rb1.RollbackUnverified && q.ActiveCount == 1 && wt.ActiveLeaseCount == 1, "Rolling back Plan 1 leaves Plan 2 intact");
+            var rb2 = await cReopen.RollbackPlanAsync(op, r2.PlanId, r2.Revision, "rb2");
+            Assert(!rb2.RollbackUnverified && q.ActiveCount == 0 && wt.ActiveLeaseCount == 0, "Rolling back Plan 2 clears remaining resources");
+
+            // Also verify optimistic version guard rejects stale Save() directly on FileEngineeringWorkflowStateStore,
+            // AND verify cross-process sidecar .lock contention waits cleanly until lock release!
+            var rawStore = new FileEngineeringWorkflowStateStore(statePath);
+            var loaded = rawStore.Load()!;
+            Assert(loaded.Version >= 2, $"Expected monotonic journal version >= 2, got {loaded.Version}");
+            AssertContractError(ErrorCode.Conflict, () => rawStore.Save(loaded with { Version = loaded.Version }),
+                "Saving stale journal version must fail with Conflict");
+
+            string lockPath = statePath + ".lock";
+            var lockHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holderTask = Task.Run(async () =>
+            {
+                using var extLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                lockHeld.TrySetResult();
+                await Task.Delay(80);
+            });
+            await lockHeld.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var updated = rawStore.Update(cur => cur! with { Version = cur.Version + 1 });
+            await holderTask;
+            Assert(updated.Version == loaded.Version + 1, "Store update must wait for external sidecar lock and commit next version");
+        }
+    }
+    finally
+    {
+        try { Directory.Delete(tempDir, true); } catch { }
+    }
+}
+
+static async Task UnverifiedQueueWithdrawalRetainsBoundWorktreeLeaseOnRollbackAndCompensationAsync()
+{
+    // Codex Round-3 Finding 2: Unverified queue withdrawal MUST NOT release a live job's bound worktree lease
+    // on either RollbackPlanAsync or QueueApprovedPlanAsync compensation; both must remain during outage and clear on recovery!
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewerId = Guid.NewGuid();
+
+    // --- Path A: Queued plan rollback with failing withdrawal while lookup still returns the active queue entry ---
+    {
+        var q = new InMemoryOvernightQueueGateway();
+        var wt = new InMemoryWorktreeCoordinator();
+        var pr = new InMemoryDraftPrAuthority();
+        var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
+            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+            new MutableTimeProvider(now));
+
+        var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/keep-wt-rb", specPath: "specs/wtkeep/rb.md", pathPrefix: "src/WtKeepRb", testPathPrefix: "tests/WtKeepRb");
+        var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
+        p1 = await coord.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid());
+        Assert(q.ActiveCount == 1 && wt.ActiveLeaseCount == 1 && p1.QueueEntryId is not null && p1.WorktreeLeaseId is not null,
+            "Plan queued with live queue entry and bound worktree lease");
+
+        string originalQueueId = p1.QueueEntryId!;
+        Guid originalLeaseId = p1.WorktreeLeaseId!.Value;
+
+        int wtReleaseAttempts = 0;
+        wt.OnRelease = (lid, pid, rsn, ct) =>
+        {
+            wtReleaseAttempts++;
+            var prev = wt.OnRelease;
+            wt.OnRelease = null;
+            try { return wt.ReleaseWorktreeAsync(lid, pid, rsn, ct); }
+            finally { wt.OnRelease = prev; }
+        };
+        // Withdrawal fails (returns false) while LookupEnqueuedSpecAsync continues returning the active queue entry!
+        q.OnWithdraw = (_, _, _, _, _) => Task.FromResult(false);
+
+        var rbDuringOutage = await coord.RollbackPlanAsync(op, p1.PlanId, p1.Revision, "withdraw failing");
+        Assert(rbDuringOutage.RollbackUnverified, "Rollback must be marked RollbackUnverified when withdrawal fails");
+        Assert(q.ActiveCount == 1 && wt.ActiveLeaseCount == 1,
+            "Both original queue entry AND bound worktree lease MUST remain live during withdrawal failure");
+        Assert(wtReleaseAttempts == 0, $"Worktree release must NOT be attempted while queue is still live (attempts={wtReleaseAttempts})");
+        Assert(rbDuringOutage.QueueEntryId == originalQueueId && rbDuringOutage.WorktreeLeaseId == originalLeaseId,
+            "Original queue entry ID and bound worktree lease ID must remain tracked for recovery");
+
+        // Also verify when WithdrawSpecAsync throws while lookup returns active entry -> lease STILL retained!
+        q.OnWithdraw = (_, _, _, _, _) => throw new IOException("withdraw network error");
+        var rbDuringThrow = await coord.RollbackPlanAsync(op, rbDuringOutage.PlanId, rbDuringOutage.Revision, "withdraw throwing");
+        Assert(rbDuringThrow.RollbackUnverified && q.ActiveCount == 1 && wt.ActiveLeaseCount == 1 && wtReleaseAttempts == 0,
+            "Throwing withdrawal with live lookup must still keep queue entry and bound worktree lease intact");
+
+        // Recovery: withdrawal works again -> BOTH original queue entry and bound worktree lease clear cleanly!
+        q.OnWithdraw = null;
+        var rbRecovered = await coord.RollbackPlanAsync(op, rbDuringThrow.PlanId, rbDuringThrow.Revision, "recover");
+        Assert(!rbRecovered.RollbackUnverified && rbRecovered.QueueEntryId is null && rbRecovered.WorktreeLeaseId is null,
+            "Recovery rollback must verify clean and clear both queue and worktree IDs");
+        Assert(q.ActiveCount == 0 && wt.ActiveLeaseCount == 0 && wtReleaseAttempts == 1,
+            $"Both queue entry and bound lease must clear on recovery (wtReleaseAttempts={wtReleaseAttempts})");
+    }
+
+    // --- Path B: QueueApprovedPlanAsync compensation when enqueue commits with lost response AND withdrawal fails ---
+    {
+        var q = new InMemoryOvernightQueueGateway();
+        var wt = new InMemoryWorktreeCoordinator();
+        var pr = new InMemoryDraftPrAuthority();
+        var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
+            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+            new MutableTimeProvider(now));
+
+        int wtReleaseAttempts = 0;
+        wt.OnRelease = (lid, pid, rsn, ct) =>
+        {
+            wtReleaseAttempts++;
+            var prev = wt.OnRelease;
+            wt.OnRelease = null;
+            try { return wt.ReleaseWorktreeAsync(lid, pid, rsn, ct); }
+            finally { wt.OnRelease = prev; }
+        };
+
+        // Enqueue commits on authority then throws (lost ack); withdrawal fails while lookup still sees active entry!
+        Guid? committedLeaseId = null;
+        q.OnEnqueue = async (req, ct) =>
+        {
+            q.OnEnqueue = null;
+            committedLeaseId = req.WorktreeLeaseId;
+            _ = await q.EnqueueSpecAsync(req, ct);
+            throw new IOException("lost enqueue ack");
+        };
+        q.OnWithdraw = (_, _, _, _, _) => Task.FromResult(false);
+
+        var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/keep-wt-comp", specPath: "specs/wtkeep/comp.md", pathPrefix: "src/WtKeepComp", testPathPrefix: "tests/WtKeepComp");
+        var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
+
+        await AssertContractErrorAsync(ErrorCode.Unavailable,
+            () => coord.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid()),
+            "Lost enqueue ack throws Unavailable");
+
+        var afterFail = coord.InspectPlan(op, p1.PlanId)!;
+        Assert(afterFail.RollbackUnverified, "Compensation with failed withdrawal must mark RollbackUnverified");
+        Assert(q.ActiveCount == 1 && wt.ActiveLeaseCount == 1,
+            "Committed queue entry AND its bound worktree lease MUST both remain active during compensation outage");
+        Assert(wtReleaseAttempts == 0, $"Compensation must NOT release worktree while queue entry is live (attempts={wtReleaseAttempts})");
+        Assert(afterFail.QueueEntryId is not null && afterFail.WorktreeLeaseId == committedLeaseId,
+            "Coordinator must retain both the discovered queue entry ID and bound worktree lease ID");
+
+        // Recovery: withdrawal succeeds -> BOTH queue entry and worktree lease clear cleanly and slot frees!
+        q.OnWithdraw = null;
+        var rbRecovered = await coord.RollbackPlanAsync(op, afterFail.PlanId, afterFail.Revision, "compensation recovery");
+        Assert(!rbRecovered.RollbackUnverified && q.ActiveCount == 0 && wt.ActiveLeaseCount == 0 && wtReleaseAttempts == 1,
+            "Recovery rollback must withdraw committed queue entry and then release its bound worktree lease");
+
+        var (d2, t2) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/after-comp", specPath: "specs/wtkeep/next.md", pathPrefix: "src/WtKeepNext", testPathPrefix: "tests/WtKeepNext");
+        var p2 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, d2, t2), now, TimeSpan.FromMinutes(20)));
+        var queued2 = await coord.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid());
+        Assert(queued2.State == EngineeringPlanState.Queued && q.ActiveCount == 1 && wt.ActiveLeaseCount == 1,
+            "Capacity is freed cleanly after verified recovery");
+    }
+}
+
+static async Task TransientJournalWriteFailureDoesNotLeaveCoordinatorStuckInFlightAsync()
+{
+    // Codex Round-3 Finding 3: A transient journal write failure on Queue / Publish / Rollback entry (or mid-flight)
+    // MUST NOT leave the coordinator stuck in flight with a drifted in-memory revision!
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var builderId = Guid.NewGuid();
+    var reviewer = new Caller(Guid.NewGuid());
+    string tempDir = Path.Combine(Path.GetTempPath(), $"poe-c23-journal-fail-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tempDir);
+
+    static void SetJournalWriteBlocked(string dir, string path, bool blocked)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(dir, blocked
+                ? UnixFileMode.UserRead | UnixFileMode.UserExecute
+                : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        else if (File.Exists(path))
+        {
+            File.SetAttributes(path, blocked ? FileAttributes.ReadOnly : FileAttributes.Normal);
+        }
+    }
+
+    try
+    {
+        // --- Case 1: Real FileEngineeringWorkflowStateStore write failure on Queue, Publish, and Rollback entry paths ---
+        {
+            string subDir = Path.Combine(tempDir, "real-fs");
+            Directory.CreateDirectory(subDir);
+            string statePath = Path.Combine(subDir, "journal.json");
+
+            var q = new InMemoryOvernightQueueGateway();
+            var wt = new InMemoryWorktreeCoordinator();
+            var pr = new InMemoryDraftPrAuthority();
+            var store = new FileEngineeringWorkflowStateStore(statePath);
+            var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true, MaxConcurrentPlans: 2),
+                new MutableTimeProvider(now),
+                store);
+
+            // Create and approve two plans on the real file journal.
+            var (d1, t1) = MakeFixtureDecision(builderId, reviewer.ActorId, branch: "feature/jfail-1", specPath: "specs/jfail/1.md", pathPrefix: "src/JFail1", testPathPrefix: "tests/JFail1");
+            var (d2, t2) = MakeFixtureDecision(builderId, reviewer.ActorId, branch: "feature/jfail-2", specPath: "specs/jfail/2.md", pathPrefix: "src/JFail2", testPathPrefix: "tests/JFail2");
+            var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
+            var p2 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, d2, t2), now, TimeSpan.FromMinutes(20)));
+
+            byte[] savedJournal = File.ReadAllBytes(statePath);
+            Guid queueKey1 = Guid.NewGuid();
+
+            // 1A) Force real file-store write failure on QueueApprovedPlanAsync before enqueue!
+            SetJournalWriteBlocked(subDir, statePath, blocked: true);
+            bool queueThrew = false;
+            try
+            {
+                await coord.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, queueKey1);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                queueThrew = true;
+            }
+            finally
+            {
+                SetJournalWriteBlocked(subDir, statePath, blocked: false);
+            }
+            Assert(queueThrew, "Real read-only journal must fail QueueApprovedPlanAsync write");
+            Assert(q.ActiveCount == 0 && wt.ActiveLeaseCount == 0, "External counts must remain zero on failed journal save");
+
+            // Restore original journal bytes, inspect, and retry QueueApprovedPlanAsync with InspectPlan revision!
+            File.WriteAllBytes(statePath, savedJournal);
+            var inspected1 = coord.InspectPlan(op, p1.PlanId)!;
+            Assert(inspected1.State == EngineeringPlanState.Approved && inspected1.Revision == p1.Revision && !inspected1.RollbackUnverified,
+                $"InspectPlan must reflect durable Approved revision {p1.Revision}, got state={inspected1.State} rev={inspected1.Revision}");
+
+            var queued1 = await coord.QueueApprovedPlanAsync(op, inspected1.PlanId, inspected1.Revision, queueKey1);
+            Assert(queued1.State == EngineeringPlanState.Queued && q.ActiveCount == 1 && wt.ActiveLeaseCount == 1,
+                "Retrying QueueApprovedPlanAsync after journal becomes writable must succeed cleanly");
+
+            // 1B) Also prove RollbackPlanAsync succeeds (not InvalidState) after a failed QueueApprovedPlanAsync journal write on p2!
+            SetJournalWriteBlocked(subDir, statePath, blocked: true);
+            bool p2QueueThrew = false;
+            try
+            {
+                await coord.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid());
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                p2QueueThrew = true;
+            }
+            finally
+            {
+                SetJournalWriteBlocked(subDir, statePath, blocked: false);
+            }
+            Assert(p2QueueThrew, "Real read-only journal must fail p2 QueueApprovedPlanAsync write");
+            var inspected2 = coord.InspectPlan(op, p2.PlanId)!;
+            Assert(inspected2.State == EngineeringPlanState.Approved && inspected2.Revision == p2.Revision,
+                "p2 revision and state must remain durable after failed write");
+            var rb2 = await coord.RollbackPlanAsync(op, inspected2.PlanId, inspected2.Revision, "cancel after failed journal write");
+            Assert(rb2.State == EngineeringPlanState.RolledBack && !rb2.RollbackUnverified,
+                "RollbackPlanAsync after transient queue journal write failure must succeed cleanly");
+
+            // 1C) Transient real journal write failure on PublishDraftPrAsync entry path -> retry with SAME publish key succeeds!
+            string sha = GitSha('f');
+            var ready1 = VerifyAndApproveForPublish(coord, op, reviewer, queued1, sha, now);
+            Guid pubKey = Guid.NewGuid();
+
+            SetJournalWriteBlocked(subDir, statePath, blocked: true);
+            bool pubThrew = false;
+            try
+            {
+                await coord.PublishDraftPrAsync(op, ready1.PlanId, ready1.Revision, sha, pubKey);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                pubThrew = true;
+            }
+            finally
+            {
+                SetJournalWriteBlocked(subDir, statePath, blocked: false);
+            }
+            Assert(pubThrew && pr.OpenPullCount == 0, "Failed publish entry journal write must not open PR");
+
+            var inspectedReady = coord.InspectPlan(op, ready1.PlanId)!;
+            Assert(inspectedReady.State == EngineeringPlanState.ReadyForDraftPr && inspectedReady.Revision == ready1.Revision,
+                "InspectPlan must keep durable ReadyForDraftPr revision after failed publish save");
+            var published1 = await coord.PublishDraftPrAsync(op, inspectedReady.PlanId, inspectedReady.Revision, sha, pubKey);
+            Assert(published1.State == EngineeringPlanState.PublishedDraftPr && pr.OpenPullCount == 1,
+                "Retry PublishDraftPrAsync with same key after journal recovers must succeed");
+
+            // 1D) Transient real journal write failure on RollbackPlanAsync entry path -> retry succeeds!
+            SetJournalWriteBlocked(subDir, statePath, blocked: true);
+            bool rbThrew = false;
+            try
+            {
+                await coord.RollbackPlanAsync(op, published1.PlanId, published1.Revision, "rb fail");
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                rbThrew = true;
+            }
+            finally
+            {
+                SetJournalWriteBlocked(subDir, statePath, blocked: false);
+            }
+            Assert(rbThrew && pr.OpenPullCount == 1 && q.ActiveCount == 1 && wt.ActiveLeaseCount == 1,
+                "Failed rollback entry journal write must not touch external resources");
+
+            var inspectedPub = coord.InspectPlan(op, published1.PlanId)!;
+            Assert(inspectedPub.State == EngineeringPlanState.PublishedDraftPr && inspectedPub.Revision == published1.Revision,
+                "InspectPlan must keep durable PublishedDraftPr revision after failed rollback entry save");
+            var rolled1 = await coord.RollbackPlanAsync(op, inspectedPub.PlanId, inspectedPub.Revision, "rb retry");
+            Assert(rolled1.State == EngineeringPlanState.RolledBack && !rolled1.RollbackUnverified &&
+                   pr.OpenPullCount == 0 && q.ActiveCount == 0 && wt.ActiveLeaseCount == 0,
+                "Retry RollbackPlanAsync after journal recovers must succeed and clean all resources");
+        }
+
+        // --- Case 2: Mid-flight journal outage AFTER Transaction #1 already committed QueueingInFlight=true ---
+        {
+            string statePath = Path.Combine(tempDir, "midflight-fail.json");
+            var q = new InMemoryOvernightQueueGateway();
+            var wt = new InMemoryWorktreeCoordinator();
+            var pr = new InMemoryDraftPrAuthority();
+            var wrappedStore = new FailingStateStoreWrapper(new FileEngineeringWorkflowStateStore(statePath));
+            var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
+                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new MutableTimeProvider(now),
+                wrappedStore);
+
+            var (d1, t1) = MakeFixtureDecision(builderId, reviewer.ActorId, branch: "feature/midfail", specPath: "specs/midfail/1.md", pathPrefix: "src/MidFail", testPathPrefix: "tests/MidFail");
+            var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
+
+            // Allow Transaction #1 (QueueingInFlight=true) to commit, then fail the next 2 updates (WorktreeOperationKey + catch cleanup)!
+            wrappedStore.SkipThenFail(skipCount: 1, failCount: 2);
+            await AssertContractErrorAsync(ErrorCode.Unavailable,
+                () => coord.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid()),
+                "Mid-flight journal write failure throws Unavailable before touching authorities");
+            Assert(q.ActiveCount == 0 && wt.ActiveLeaseCount == 0, "No external resources were allocated");
+
+            // Journal is now writable again: same coordinator instance MUST NOT be permanently stuck in flight!
+            var inspected = coord.InspectPlan(op, p1.PlanId)!;
+            Assert(inspected.RollbackUnverified, "Abandoned local in-flight write failure must surface RollbackUnverified for recovery");
+            var recovered = await coord.RollbackPlanAsync(op, inspected.PlanId, inspected.Revision, "recover abandoned in-flight");
+            Assert(recovered.State == EngineeringPlanState.RolledBack && !recovered.RollbackUnverified,
+                "RollbackPlanAsync on same coordinator instance must recover abandoned local in-flight state once journal is writable");
+        }
+    }
+    finally
+    {
+        try
+        {
+            string subDir = Path.Combine(tempDir, "real-fs");
+            string statePath = Path.Combine(subDir, "journal.json");
+            if (Directory.Exists(subDir))
+                SetJournalWriteBlocked(subDir, statePath, blocked: false);
+            Directory.Delete(tempDir, true);
+        }
+        catch { }
+    }
+}
+
+sealed class FailingStateStoreWrapper(IEngineeringWorkflowStateStore inner) : IEngineeringWorkflowStateStore
+{
+    int skipRemaining;
+    int failRemaining;
+
+    public void SkipThenFail(int skipCount, int failCount)
+    {
+        skipRemaining = skipCount;
+        failRemaining = failCount;
+    }
+
+    public EngineeringWorkflowPersistedState? Load() => inner.Load();
+
+    public void Save(EngineeringWorkflowPersistedState state)
+    {
+        ThrowIfArmed();
+        inner.Save(state);
+    }
+
+    public EngineeringWorkflowPersistedState Update(Func<EngineeringWorkflowPersistedState?, EngineeringWorkflowPersistedState> mutator)
+    {
+        ThrowIfArmed();
+        return inner.Update(mutator);
+    }
+
+    void ThrowIfArmed()
+    {
+        if (skipRemaining > 0)
+        {
+            skipRemaining--;
+            return;
+        }
+        if (failRemaining > 0)
+        {
+            failRemaining--;
+            throw new IOException("simulated transient journal write failure");
+        }
+    }
 }
 
 sealed class MutableTimeProvider(DateTimeOffset start) : TimeProvider
