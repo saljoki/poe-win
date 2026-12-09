@@ -325,8 +325,24 @@ internal static class RoomsPilot
         using var certificates = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         certificates.Open(OpenFlags.ReadOnly);
         using var server = FindServerCertificate(certificates.Certificates, options.ServerCertificate);
-        await using var host = await BuildAsync(options, server, Path.Combine(root, "data"), seats);
+        await using var host = await BuildForServiceAsync(options, server, Path.Combine(root, "data"), seats);
         return await RunMonitoredAsync(host, host.Services.GetRequiredService<PilotPump>());
+    }
+
+    static async Task<WebApplication> BuildForServiceAsync(Options options, X509Certificate2 server, string data,
+        IReadOnlyList<SeatActivation> seats)
+    {
+        if (options.Features?.SyntheticRoom != true) return await BuildAsync(options, server, data, seats);
+        // Before the web host starts, forward a console stop to the active synthetic claim.
+        using var stop = new CancellationTokenSource();
+        void OnStop(object? sender, ConsoleCancelEventArgs args)
+        {
+            args.Cancel = true;
+            stop.Cancel();
+        }
+        Console.CancelKeyPress += OnStop;
+        try { return await BuildAsync(options, server, data, seats, syntheticCancellation: stop.Token); }
+        finally { Console.CancelKeyPress -= OnStop; }
     }
 
     internal static Options ReadOptions(FileInfo file)
@@ -588,7 +604,8 @@ internal static class RoomsPilot
     }
 
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
-        IReadOnlyList<SeatActivation>? seats = null)
+        IReadOnlyList<SeatActivation>? seats = null, SyntheticWorkspaceHooks? syntheticHooks = null,
+        CancellationToken syntheticCancellation = default)
     {
         Validate(options);
         seats ??= [];
@@ -650,7 +667,7 @@ internal static class RoomsPilot
         builder.Services.AddSingleton<PilotPump>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
         if (options.Features?.SyntheticRoom == true)
-            builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, CancellationToken.None));
+            builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks));
         var app = builder.Build();
         try
         {
@@ -661,6 +678,7 @@ internal static class RoomsPilot
             if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
             {
                 app.MapWorkspace(origin, workspace, Authenticate);
+                syntheticCancellation.ThrowIfCancellationRequested();
                 Console.WriteLine(workspace.ReadSynthesis(actor));
             }
             return app;
