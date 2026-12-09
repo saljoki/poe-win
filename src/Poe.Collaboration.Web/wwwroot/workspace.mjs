@@ -12,7 +12,8 @@ import {
   renderEngineeringPanel,
   renderLivePanel,
   renderSurfaceTabs,
-  syncMemoryPanel
+  syncMemoryPanel,
+  unavailableOverview
 } from './surfaces.mjs';
 
 let activeInstance = null;
@@ -71,6 +72,34 @@ export function syncModeOptions(selectEl) {
   selectEl.value = 'roundtable';
 }
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isValidWorkspaceOverview(data) {
+  if (!isPlainObject(data)) return false;
+  if (!Array.isArray(data.surfaces) || !data.surfaces.every(s => isPlainObject(s) && typeof s.id === 'string')) return false;
+  if (data.enabledModes !== undefined && (!Array.isArray(data.enabledModes) || !data.enabledModes.every(m => typeof m === 'string'))) return false;
+  if (!Array.isArray(data.agents) || !data.agents.every(isPlainObject)) return false;
+  if (!Array.isArray(data.rooms) || !data.rooms.every(isPlainObject)) return false;
+  if (data.usage !== undefined && data.usage !== null && !isPlainObject(data.usage)) return false;
+  if (!isPlainObject(data.engineering)) return false;
+  if (!Array.isArray(data.engineering.artifacts) || !data.engineering.artifacts.every(a =>
+    isPlainObject(a) && typeof a.title === 'string' && typeof a.scope === 'string' && typeof a.contentDigest === 'string'
+  )) return false;
+  if (!Array.isArray(data.engineering.decisions) || !data.engineering.decisions.every(d =>
+    isPlainObject(d) && typeof d.decisionId === 'string' && typeof d.title === 'string' && typeof d.digest === 'string' && typeof d.status === 'string'
+  )) return false;
+  if (data.live !== undefined && !isPlainObject(data.live)) return false;
+  if (data.memory !== undefined && !isPlainObject(data.memory)) return false;
+  if (data.connect !== undefined) {
+    if (!isPlainObject(data.connect)) return false;
+    if (data.connect.requiredGates !== undefined && !Array.isArray(data.connect.requiredGates)) return false;
+    if (data.connect.configuredConnectors !== undefined && !Array.isArray(data.connect.configuredConnectors)) return false;
+  }
+  return true;
+}
+
 export async function fetchWorkspaceOverview(fetcher = fetch) {
   const response = await fetcher(prefix + '/workspace', {
     credentials: 'same-origin',
@@ -79,10 +108,16 @@ export async function fetchWorkspaceOverview(fetcher = fetch) {
     headers: { Accept: 'application/json' }
   });
   if (response.status === 404) return null;
+  if (response.status === 401) throw new ApiError('unauthorized');
+  if (response.status === 403) throw new ApiError('denied');
+  if (response.status === 503) throw new ApiError('unavailable');
   let envelope;
   try { envelope = await response.json(); } catch { throw new ApiError('invalidResponse'); }
-  if (envelope?.schemaVersion !== 1 || !envelope.data) throw new ApiError('invalidResponse');
-  if (!response.ok) throw new ApiError(envelope.data.code);
+  if (envelope?.schemaVersion !== 1 || !isPlainObject(envelope.data)) {
+    throw new ApiError('invalidResponse');
+  }
+  if (!response.ok) throw new ApiError(envelope.data.code || 'unavailable');
+  if (!isValidWorkspaceOverview(envelope.data)) throw new ApiError('invalidResponse');
   return envelope.data;
 }
 
@@ -195,8 +230,10 @@ export function initWorkspace(options = {}) {
 
   let overview = defaultOverview();
   let activeSurface = parseSurfaceFromHash(location.hash);
-  let refreshing = false;
-  const decisionTracker = new DecisionAttemptTracker();
+  let activeRefresh = null;
+  let queuedRefresh = null;
+  const overviewFetcher = typeof options.fetcher === 'function' ? options.fetcher : fetch;
+  const decisionTracker = new DecisionAttemptTracker(overviewFetcher);
   const memoryLifecycle = {
     get component() { return registeredMemoryComponent; },
     mounted: false,
@@ -270,20 +307,49 @@ export function initWorkspace(options = {}) {
     render();
   }
 
-  async function refreshOverview() {
-    if (refreshing) return;
-    refreshing = true;
+  function unavailableReasonForError(error) {
+    if (error instanceof ApiError && (error.code === 'unauthorized' || error.code === 'denied')) {
+      return 'Workspace authentication or authorization failed; cached artifacts, decisions, and rooms are withheld until a fresh authenticated response arrives.';
+    }
+    if (error instanceof ApiError && error.code === 'unavailable') {
+      return 'Workspace overview is temporarily unavailable; cached artifacts, decisions, and rooms are withheld until a fresh authenticated response arrives.';
+    }
+    return 'Workspace overview refresh failed; cached artifacts, decisions, and rooms are withheld until a fresh authenticated response arrives.';
+  }
+
+  async function runSingleRefresh() {
     try {
-      const loaded = await fetchWorkspaceOverview();
+      const loaded = await fetchWorkspaceOverview(overviewFetcher);
       const nextOverview = loaded ?? defaultOverview();
       decisionTracker.reconcile(nextOverview);
       overview = decisionTracker.applyToOverview(nextOverview);
-    } catch {
-      // Keep last known overview on transient network errors rather than wiping active state.
-    } finally {
-      refreshing = false;
+      render();
+    } catch (error) {
+      // Withhold cached artifact titles, digests, decisions, and rooms on 503, 401/403,
+      // malformed nested overview shapes, render failure, or transport loss until a fresh
+      // authenticated overview arrives. Do not clear decisionTracker so unresolved approval
+      // retry keys remain intact across outages.
+      overview = unavailableOverview(unavailableReasonForError(error));
+      render();
     }
-    render();
+  }
+
+  function refreshOverview() {
+    if (!activeRefresh) {
+      const run = runSingleRefresh().finally(() => {
+        if (activeRefresh === run) activeRefresh = null;
+      });
+      activeRefresh = run;
+      return run;
+    }
+    if (!queuedRefresh) {
+      const followUp = activeRefresh.then(() => {
+        queuedRefresh = null;
+        return refreshOverview();
+      });
+      queuedRefresh = followUp;
+    }
+    return queuedRefresh;
   }
 
   window.addEventListener('hashchange', () => {
