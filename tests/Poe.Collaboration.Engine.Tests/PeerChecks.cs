@@ -72,7 +72,9 @@ internal sealed class GrantPolicy : IPeerPolicy
     internal readonly List<(Guid Agent, WorkItem Item, ImmutableArray<string> Effective)> Dispatches = [];
     public ImmutableArray<string> Effective(Guid roomId, Guid agentId) => Grants.TryGetValue(agentId, out var g) ? g : [];
     public bool AuthorizeDispatch(Guid roomId, Guid agentId, WorkItem item, ImmutableArray<string> effective)
-    { Dispatches.Add((agentId, item, effective)); return !DenyDispatch.Contains(agentId); }
+    { Dispatches.Add((agentId, item, effective)); OnDispatch?.Invoke(agentId); return !DenyDispatch.Contains(agentId); }
+    // Runs inside AuthorizeDispatch, after the claim and before the agent is called.
+    internal Action<Guid>? OnDispatch;
     public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) => !VetoDelegation;
 }
 
@@ -89,6 +91,7 @@ internal static class PeerChecks
     static readonly Guid A = Guid.Parse("00000000-0000-4000-8000-0000000000a1"), B = Guid.Parse("00000000-0000-4000-8000-0000000000b2"),
         C = Guid.Parse("00000000-0000-4000-8000-0000000000c3"), Stranger = Guid.Parse("00000000-0000-4000-8000-0000000000ee");
     const string Secret = "SECRET-TOKEN";
+    const string ScreenDown = "SCREEN-DOWN";
 
     static PeerOutcome Answer(string text, ImmutableArray<string> dissent = default, params PeerIntent[] intents) =>
         new(TurnStatus.Success, text, dissent.IsDefault ? [] : dissent, [.. intents]);
@@ -118,7 +121,9 @@ internal static class PeerChecks
                 budget ?? new(24, 3, 4, 4, DateTimeOffset.UnixEpoch.AddHours(1)));
             Coordinator = NewCoordinator();
         }
-        internal PeerCoordinator NewCoordinator() => new(Log, Policy, Agents.Values.Select(a => (IPeerAgent)new Recording(a, Calls)), v => v.Contains(Secret), custom ?? Clock);
+        internal PeerCoordinator NewCoordinator() => new(Log, Policy, Agents.Values.Select(a => (IPeerAgent)new Recording(a, Calls)), Screen, custom ?? Clock);
+        // The credential screen; an answer containing ScreenDown makes the screen itself fail.
+        static bool Screen(string v) => v.Contains(ScreenDown) ? throw new InvalidOperationException("screen offline") : v.Contains(Secret);
         internal void Script(Guid id, Func<PeerWork, PeerOutcome> reply) => Agents[id].Reply = (w, _) => Task.FromResult(reply(w));
         internal async Task<PeerState> Run(int cap = 200)
         {
@@ -164,8 +169,9 @@ internal static class PeerChecks
     }).Where(s => s is not null));
 
     // Review of Codex's #152 (Should fix 2): an exception thrown by an agent once its invocation has started has an
-    // unknown effect. It settles once as Unknown / provider.diagnostic, closes the claim and pauses a running room
-    // (Amendment 3, §10); it is never rethrown with the claim left open, never Failed, and its message is never kept.
+    // unknown effect. It settles once as Unknown / provider.diagnostic (the code from Amendment 3,
+    // docs/specs/rooms-contract-v1-amendments.md §10; the Unknown status is a C15 decision), closes the claim and pauses a
+    // running room; it is never rethrown with the claim left open, never Failed, and its message is never kept.
     static async Task AgentFaults(Action<bool, string> check)
     {
         const string Leak = "launcher said token=" + Secret + " for seat";
@@ -276,6 +282,122 @@ internal static class PeerChecks
                   !new[] { A, B, C }.SelectMany(v => done.Unresolved(v)).Any(d => d.Disagreement.Contains(Secret)),
                 "peer: an agent exception's message (" + fault().GetType().Name + ") is never stored or published");
         }
+
+        // 6. A confirmed stop is identified by the token, not by timing (internal review of #172). An agent's own cancellation
+        // (a TaskCanceledException carrying a foreign token, as a provider HTTP timeout does) that escapes after a pause,
+        // a host stop or the deadline is an agent fault: one Unknown settlement, never requeued, never run again.
+        using var foreign = new CancellationTokenSource();
+        foreign.Cancel();
+        Func<PeerWork, CancellationToken, Task<PeerOutcome>> ownTimeoutAfterStop = async (w, ct) =>
+        {
+            try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
+            throw new TaskCanceledException("http timeout " + Leak, null, foreign.Token);
+        };
+        async Task NeverAgain((Harness H, Exception? Thrown, PeerState State, ImmutableArray<PeerEvent> Events, Guid Item) r, string row)
+        {
+            // A second call would answer at once, so a wrongly requeued item shows up as a second call, not a hang.
+            r.H.Agents[A].Reply = (w, _) => Task.FromResult(Answer("second run"));
+            if (r.State.State == PeerRoomState.Paused) await r.H.Coordinator.ResumeAsync(r.H.Room.RoomId, default);
+            await r.H.Run();
+            check(r.H.Calls.Count(c => c.Agent == A) == 1 && (await r.H.Events()).Count(e => e.Kind == PeerEventKind.Settled && e.ItemId == r.Item) == 1 &&
+                  !Persisted(await r.H.Events()).Contains(Secret), "peer: " + row + ", the item is never dispatched again and nothing of the exception is stored");
+        }
+        var fp = await Fault(ownTimeoutAfterStop, h => h.Coordinator.PauseAsync(h.Room.RoomId, default));
+        check(SettledOnceUnknown(fp) && fp.State.State == PeerRoomState.Paused && fp.State.StateReason == PeerReasons.Operator,
+            "peer: an agent's own cancellation (foreign token) after an operator pause settles once as Unknown, not as a confirmed stop");
+        await NeverAgain(fp, "after a foreign-token cancellation following a pause");
+        using (var host = new CancellationTokenSource())
+        {
+            var fh = await Fault(ownTimeoutAfterStop, _ => host.CancelAsync(), host);
+            check(SettledOnceUnknown(fh) && PausedUnknown(fh.State), "peer: an agent's own cancellation (foreign token) after a host stop settles once as Unknown and pauses the room");
+            await NeverAgain(fh, "after a foreign-token cancellation following a host stop");
+        }
+        var foreignDeadline = new SteppedClock();
+        var fd = await Fault(ownTimeoutAfterStop, _ => { foreignDeadline.Advance(TimeSpan.FromHours(2)); return Task.CompletedTask; }, clock: foreignDeadline);
+        check(SettledOnceUnknown(fd) && PausedUnknown(fd.State), "peer: an agent's own cancellation (foreign token) after the deadline settles once as Unknown, not TimedOut");
+        await NeverAgain(fd, "after a foreign-token cancellation following the deadline");
+
+        // Our token, thrown before we cancelled it, is not a confirmed stop either.
+        var early = await Fault(async (w, ct) => { await Task.Yield(); throw new OperationCanceledException(ct); });
+        check(SettledOnceUnknown(early) && PausedUnknown(early.State), "peer: an agent that throws a cancellation with our token before any stop settles once as Unknown");
+
+        // A confirmed stop still requeues when the agent wraps nothing: our token's exception escapes after the stop.
+        var ours = await Fault(async (w, ct) => { try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { } ct.ThrowIfCancellationRequested(); return Answer("never"); },
+            h => h.Coordinator.PauseAsync(h.Room.RoomId, default));
+        check(ours.Thrown is null && ours.State[ours.Item] is { State: PeerItemState.Queued, Claims: 1 } &&
+              ours.Events.Single(e => e.Kind == PeerEventKind.Settled && e.ItemId == ours.Item) is { Status: TurnStatus.Cancelled, Reason: PeerReasons.Interrupted },
+            "peer: an agent that rethrows our own cancellation after a pause is still a confirmed stop and is requeued");
+
+        // Race: the agent's own timeout and an operator pause land together, many times. Whichever wins, the turn settles
+        // exactly once as Unknown and the item is never run again.
+        int raced = 0, pauseWon = 0, bad = 0;
+        for (int run = 0; run < 200; run++)
+        {
+            var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var r = await Fault(async (w, ct) => { await go.Task; throw new TaskCanceledException("http timeout", null, foreign.Token); },
+                async h =>
+                {
+                    async Task<bool> Pause() { try { await h.Coordinator.PauseAsync(h.Room.RoomId, default); return true; } catch (ContractException e) when (e.Code == ErrorCode.InvalidState) { return false; } }
+                    // A third of the runs pause first, a third release first, and a third race both on the thread pool.
+                    bool won = (run % 3) switch
+                    {
+                        0 => await Pause() & go.TrySetResult(),
+                        1 => go.TrySetResult() & await Task.Run(Pause),
+                        _ => await Task.WhenAll(Task.Run(Pause), Task.Run(() => go.TrySetResult())).ContinueWith(t => t.Result[0]),
+                    };
+                    if (won) pauseWon++;
+                });
+            raced++;
+            if (r.State.State == PeerRoomState.Paused) await r.H.Coordinator.ResumeAsync(r.H.Room.RoomId, default);
+            await r.H.Run();
+            var settled = (await r.H.Events()).Where(e => e.Kind == PeerEventKind.Settled && e.ItemId == r.Item).ToList();
+            if (!SettledOnceUnknown(r) || settled.Count != 1 || r.H.Calls.Count(c => c.Agent == A) != 1) bad++;
+        }
+        Console.WriteLine("INFO peer race: the operator pause won " + pauseWon + " of " + raced + " runs");
+        check(raced == 200 && bad == 0, "peer: an agent's own cancellation racing an operator pause (200 runs) always settles exactly once as Unknown and is never run again");
+
+        // The outer handler (dispatch policy and screen) uses the same token test: a policy that faults with a foreign
+        // cancellation while a pause is pending is not a confirmed stop. The turn fails without calling the agent, settles
+        // once as Cancelled (interrupted late, nothing kept) and is never requeued.
+        var pf = new Harness();
+        pf.Policy.OnDispatch = agent =>
+        {
+            if (agent != A) return;
+            pf.Coordinator.PauseAsync(pf.Room.RoomId, default).GetAwaiter().GetResult();
+            throw new OperationCanceledException("policy timeout", foreign.Token);
+        };
+        await pf.Coordinator.OpenAsync(pf.Room, default);
+        await pf.Coordinator.StepAsync(pf.Room.RoomId, default);
+        pf.Policy.OnDispatch = null;
+        var pfState = await pf.Coordinator.ReadAsync(pf.Room.RoomId, default);
+        var pfItem = pfState.Items.Single(i => i.Item.To == A).Item.ItemId;
+        check(pfState.OpenClaim is null && pfState[pfItem] is { State: PeerItemState.Settled, Status: TurnStatus.Cancelled, Answer: null, Claims: 1 } &&
+              (await pf.Events()).Single(e => e.Kind == PeerEventKind.Settled && e.ItemId == pfItem).Reason == PeerReasons.InterruptedLate &&
+              pf.Agents[A].Seen.Count == 0 && pfState.StateReason == PeerReasons.Operator,
+            "peer: a dispatch-policy fault with a foreign cancellation during a pause is not a confirmed stop and is not requeued");
+        await pf.Coordinator.ResumeAsync(pf.Room.RoomId, default);
+        await pf.Run();
+        check(pf.Agents[A].Seen.Count == 0 && (await pf.Events()).Count(e => e.Kind == PeerEventKind.Settled && e.ItemId == pfItem) == 1,
+            "peer: after resume that item is never dispatched");
+
+        // 7. A ContractException raised by the coordinator itself (here an unavailable credential screen after a Success) is
+        // not an agent outcome: it is rethrown with the claim open, and the next step recovers it once as Unknown.
+        var screen = new Harness();
+        screen.Script(A, w => Answer("answer with " + ScreenDown));
+        await screen.Coordinator.OpenAsync(screen.Room, default);
+        Exception? screenThrown = null;
+        try { await screen.Coordinator.StepAsync(screen.Room.RoomId, default); } catch (Exception e) { screenThrown = e; }
+        var screenState = await screen.Coordinator.ReadAsync(screen.Room.RoomId, default);
+        var screenItem = screenState.Items.Single(i => i.Item.To == A).Item.ItemId;
+        check(screenThrown is ContractException { Code: ErrorCode.Unavailable } && screenState.OpenClaim == screenItem &&
+              !(await screen.Events()).Any(e => e.Kind == PeerEventKind.Settled),
+            "peer: a coordinator-side ContractException (credential screen down) is rethrown and leaves the claim open");
+        await screen.Coordinator.StepAsync(screen.Room.RoomId, default);
+        screenState = await screen.Coordinator.ReadAsync(screen.Room.RoomId, default);
+        check(screenState.OpenClaim is null && screenState[screenItem] is { Status: TurnStatus.Unknown, Answer: null } &&
+              (await screen.Events()).Single(e => e.Kind == PeerEventKind.Settled).Reason == PeerReasons.RecoveredUnknown &&
+              PausedUnknown(screenState) && screen.Calls.Count == 1 && !Persisted(await screen.Events()).Contains(ScreenDown),
+            "peer: the next step recovers that claim once as Unknown, with no second agent call and nothing of the answer stored");
 
         // 5. An out-of-memory condition is not an agent outcome: it propagates, and the claim it leaves is recovered once as
         // engine.recoveredUnknown with no further adapter call.
