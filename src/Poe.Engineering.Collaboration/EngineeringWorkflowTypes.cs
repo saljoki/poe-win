@@ -19,11 +19,15 @@ public sealed record EngineeringFeatureOptions(
     int MaxTasksPerPlan = 8,
     int MaxConcurrentPlans = 4)
 {
+    public const int MaxTasksPerPlanCeiling = 16;
+    public const int MaxConcurrentPlansCeiling = 16;
+
     public static EngineeringFeatureOptions Default { get; } = new(Enabled: false, AllowDraftPrPublication: false);
 
     public void Validate()
     {
-        if (MaxTasksPerPlan is < 1 or > 16 || MaxConcurrentPlans is < 1 or > 16)
+        if (MaxTasksPerPlan is < 1 or > MaxTasksPerPlanCeiling ||
+            MaxConcurrentPlans is < 1 or > MaxConcurrentPlansCeiling)
             throw new ContractException(ErrorCode.InvalidInput);
         if (!Enabled && AllowDraftPrPublication)
             throw new ContractException(ErrorCode.InvalidInput);
@@ -102,12 +106,14 @@ public sealed record EngineeringTaskSpec(
     ImmutableArray<string> VerificationCommands,
     int MaxDurationMinutes = 30) : IContract
 {
+    public const int MaxVerificationCommands = 8;
+
     public void Validate()
     {
         if (TaskId == Guid.Empty ||
             MaxDurationMinutes is < 1 or > 120 ||
             AllowedPathPrefixes.IsDefaultOrEmpty || AllowedPathPrefixes.Length > 8 ||
-            VerificationCommands.IsDefaultOrEmpty || VerificationCommands.Length > 8)
+            VerificationCommands.IsDefaultOrEmpty || VerificationCommands.Length > MaxVerificationCommands)
             throw new ContractException(ErrorCode.InvalidInput);
 
         EngineeringValidation.ValidateSingleLineText(Title, 200);
@@ -234,6 +240,9 @@ public sealed record PlanApprovalRecord(
 }
 
 public sealed record TestEvidenceRecord(
+    Guid PlanId,
+    string PlanDigest,
+    string HeadSha,
     string Command,
     bool Passed,
     int ExitCode,
@@ -242,6 +251,10 @@ public sealed record TestEvidenceRecord(
 {
     public void Validate()
     {
+        if (PlanId == Guid.Empty)
+            throw new ContractException(ErrorCode.InvalidInput);
+        PolicyDigest.ValidateHex(PlanDigest);
+        EngineeringValidation.ValidateGitSha(HeadSha);
         EngineeringValidation.ValidateSingleLineText(Command, 256);
         PolicyDigest.ValidateHex(OutputDigest);
         if (RecordedUtc == default || RecordedUtc.Offset != TimeSpan.Zero)
@@ -252,6 +265,8 @@ public sealed record TestEvidenceRecord(
 }
 
 public sealed record ReviewHandoffRecord(
+    Guid PlanId,
+    string PlanDigest,
     Guid ReviewerActorId,
     string ReviewedHeadSha,
     bool Approved,
@@ -260,9 +275,11 @@ public sealed record ReviewHandoffRecord(
 {
     public void Validate()
     {
-        if (ReviewerActorId == Guid.Empty || ReviewerActorId == Message.SystemSenderId ||
+        if (PlanId == Guid.Empty ||
+            ReviewerActorId == Guid.Empty || ReviewerActorId == Message.SystemSenderId ||
             RecordedUtc == default || RecordedUtc.Offset != TimeSpan.Zero)
             throw new ContractException(ErrorCode.InvalidInput);
+        PolicyDigest.ValidateHex(PlanDigest);
         EngineeringValidation.ValidateGitSha(ReviewedHeadSha);
         EngineeringValidation.ValidateSafeText(Summary, 1024);
     }
@@ -401,6 +418,15 @@ internal static class EngineeringValidation
     {
         string a = NormalizePrefix(normA).ToLowerInvariant();
         string b = NormalizePrefix(normB).ToLowerInvariant();
+        return a == b ||
+               a.StartsWith(b + "/", StringComparison.Ordinal) ||
+               b.StartsWith(a + "/", StringComparison.Ordinal);
+    }
+
+    public static bool BranchesConflict(string branchA, string branchB)
+    {
+        string a = branchA.Trim().ToLowerInvariant();
+        string b = branchB.Trim().ToLowerInvariant();
         return a == b ||
                a.StartsWith(b + "/", StringComparison.Ordinal) ||
                b.StartsWith(a + "/", StringComparison.Ordinal);

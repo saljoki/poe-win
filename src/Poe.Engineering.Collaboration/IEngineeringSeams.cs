@@ -6,6 +6,7 @@ namespace Poe.Engineering.Collaboration;
 public sealed record OvernightQueueRequest(
     Guid IdempotencyKey,
     Guid PlanId,
+    Guid WorktreeLeaseId,
     string Owner,
     string Repo,
     string SpecRelativePath,
@@ -21,14 +22,17 @@ public sealed record OvernightQueueReceipt(
 
 /// <summary>
 /// Narrow C23->C27 seam to the protected overnight queue (QueueStore / Pipeline) without editing Pipeline.cs or QueueStore.cs directly.
+/// Supports idempotency-key lookup so lost acknowledgements can be reconciled before releasing reservations.
 /// </summary>
 public interface IOvernightQueueGateway
 {
     Task<OvernightQueueReceipt> EnqueueSpecAsync(OvernightQueueRequest request, CancellationToken cancellation);
+    Task<OvernightQueueReceipt?> LookupEnqueuedSpecAsync(Guid idempotencyKey, CancellationToken cancellation);
     Task<bool> WithdrawSpecAsync(string queueEntryId, string reason, CancellationToken cancellation);
 }
 
 public sealed record WorktreeLeaseRequest(
+    Guid IdempotencyKey,
     Guid PlanId,
     RepositoryTarget Target,
     string BranchName,
@@ -41,10 +45,12 @@ public sealed record WorktreeLease(
 
 /// <summary>
 /// Narrow seam for isolated workspace/worktree provisioning per engineering plan.
+/// Supports idempotency-key lookup so lost acknowledgements can be reconciled before releasing reservations.
 /// </summary>
 public interface IWorktreeIsolationCoordinator
 {
     Task<WorktreeLease> AcquireWorktreeAsync(WorktreeLeaseRequest request, CancellationToken cancellation);
+    Task<WorktreeLease?> LookupWorktreeAsync(Guid idempotencyKey, CancellationToken cancellation);
     Task<bool> ReleaseWorktreeAsync(Guid leaseId, string reason, CancellationToken cancellation);
 }
 
@@ -69,10 +75,12 @@ public sealed record DraftPrReceipt(
 
 /// <summary>
 /// Narrow seam to protected draft PR publication authority. Strictly draft-only: auto-merge and deployment are never allowed.
+/// Supports idempotency-key lookup so lost acknowledgements can be reconciled before releasing reservations.
 /// </summary>
 public interface IDraftPrAuthority
 {
     Task<DraftPrReceipt> PublishDraftPrAsync(DraftPrPublishRequest request, CancellationToken cancellation);
+    Task<DraftPrReceipt?> LookupDraftPrAsync(Guid idempotencyKey, CancellationToken cancellation);
     Task<bool> CloseDraftPrAsync(RepositoryTarget target, int pullRequestNumber, string reason, CancellationToken cancellation);
 }
 
@@ -86,6 +94,7 @@ public sealed class InMemoryOvernightQueueGateway : IOvernightQueueGateway
     readonly Dictionary<string, (OvernightQueueRequest Request, bool Active)> entries = [];
 
     public Func<OvernightQueueRequest, CancellationToken, Task<OvernightQueueReceipt>>? OnEnqueue { get; set; }
+    public Func<Guid, CancellationToken, Task<OvernightQueueReceipt?>>? OnLookup { get; set; }
     public Func<string, string, CancellationToken, Task<bool>>? OnWithdraw { get; set; }
     public int ActiveCount { get { lock (gate) return entries.Values.Count(e => e.Active); } }
 
@@ -93,6 +102,8 @@ public sealed class InMemoryOvernightQueueGateway : IOvernightQueueGateway
     {
         if (OnEnqueue is not null) return OnEnqueue(request, cancellation);
         cancellation.ThrowIfCancellationRequested();
+        if (request.IdempotencyKey == Guid.Empty || request.WorktreeLeaseId == Guid.Empty)
+            throw new ContractException(ErrorCode.InvalidInput);
         lock (gate)
         {
             if (byKey.TryGetValue(request.IdempotencyKey, out var existing))
@@ -111,6 +122,19 @@ public sealed class InMemoryOvernightQueueGateway : IOvernightQueueGateway
             byKey[request.IdempotencyKey] = (request, receipt);
             entries[id] = (request, true);
             return Task.FromResult(receipt);
+        }
+    }
+
+    public Task<OvernightQueueReceipt?> LookupEnqueuedSpecAsync(Guid idempotencyKey, CancellationToken cancellation)
+    {
+        if (OnLookup is not null) return OnLookup(idempotencyKey, cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            if (byKey.TryGetValue(idempotencyKey, out var existing) &&
+                entries.TryGetValue(existing.Receipt.QueueEntryId, out var current) && current.Active)
+                return Task.FromResult<OvernightQueueReceipt?>(existing.Receipt);
+            return Task.FromResult<OvernightQueueReceipt?>(null);
         }
     }
 
@@ -133,9 +157,11 @@ public sealed class InMemoryOvernightQueueGateway : IOvernightQueueGateway
 public sealed class InMemoryWorktreeCoordinator : IWorktreeIsolationCoordinator
 {
     readonly Lock gate = new();
-    readonly Dictionary<Guid, (WorktreeLeaseRequest Req, bool Active)> leases = [];
+    readonly Dictionary<Guid, (WorktreeLeaseRequest Req, WorktreeLease Lease)> byKey = [];
+    readonly Dictionary<Guid, (WorktreeLeaseRequest Req, WorktreeLease Lease, bool Active)> leases = [];
 
     public Func<WorktreeLeaseRequest, CancellationToken, Task<WorktreeLease>>? OnAcquire { get; set; }
+    public Func<Guid, CancellationToken, Task<WorktreeLease?>>? OnLookup { get; set; }
     public Func<Guid, string, CancellationToken, Task<bool>>? OnRelease { get; set; }
     public int ActiveLeaseCount { get { lock (gate) return leases.Values.Count(l => l.Active); } }
 
@@ -143,18 +169,44 @@ public sealed class InMemoryWorktreeCoordinator : IWorktreeIsolationCoordinator
     {
         if (OnAcquire is not null) return OnAcquire(request, cancellation);
         cancellation.ThrowIfCancellationRequested();
+        if (request.IdempotencyKey == Guid.Empty)
+            throw new ContractException(ErrorCode.InvalidInput);
         lock (gate)
         {
-            foreach (var (existing, active) in leases.Values)
+            if (byKey.TryGetValue(request.IdempotencyKey, out var existing))
+            {
+                if (existing.Req != request ||
+                    !leases.TryGetValue(existing.Lease.LeaseId, out var cur) || !cur.Active)
+                    throw new ContractException(ErrorCode.Conflict);
+                return Task.FromResult(existing.Lease);
+            }
+
+            foreach (var (existingReq, _, active) in leases.Values)
             {
                 if (!active) continue;
-                if (existing.Target.FullName == request.Target.FullName &&
-                    string.Equals(existing.BranchName, request.BranchName, StringComparison.OrdinalIgnoreCase))
+                if (existingReq.Target.FullName == request.Target.FullName &&
+                    EngineeringValidation.BranchesConflict(existingReq.BranchName, request.BranchName))
                     throw new ContractException(ErrorCode.Conflict);
             }
+
             Guid id = Guid.NewGuid();
-            leases[id] = (request, true);
-            return Task.FromResult(new WorktreeLease(id, Path.Combine(Path.GetTempPath(), "poe-wt", id.ToString("N")), request.BranchName));
+            var lease = new WorktreeLease(id, Path.Combine(Path.GetTempPath(), "poe-wt", id.ToString("N")), request.BranchName);
+            byKey[request.IdempotencyKey] = (request, lease);
+            leases[id] = (request, lease, true);
+            return Task.FromResult(lease);
+        }
+    }
+
+    public Task<WorktreeLease?> LookupWorktreeAsync(Guid idempotencyKey, CancellationToken cancellation)
+    {
+        if (OnLookup is not null) return OnLookup(idempotencyKey, cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            if (byKey.TryGetValue(idempotencyKey, out var existing) &&
+                leases.TryGetValue(existing.Lease.LeaseId, out var cur) && cur.Active)
+                return Task.FromResult<WorktreeLease?>(existing.Lease);
+            return Task.FromResult<WorktreeLease?>(null);
         }
     }
 
@@ -165,7 +217,7 @@ public sealed class InMemoryWorktreeCoordinator : IWorktreeIsolationCoordinator
         {
             if (!leases.TryGetValue(leaseId, out var existing) || !existing.Active)
                 return Task.FromResult(false);
-            leases[leaseId] = (existing.Req, false);
+            leases[leaseId] = (existing.Req, existing.Lease, false);
             return Task.FromResult(true);
         }
     }
@@ -182,6 +234,7 @@ public sealed class InMemoryDraftPrAuthority : IDraftPrAuthority
     int nextNumber = 1000;
 
     public Func<DraftPrPublishRequest, CancellationToken, Task<DraftPrReceipt>>? OnPublish { get; set; }
+    public Func<Guid, CancellationToken, Task<DraftPrReceipt?>>? OnLookup { get; set; }
     public Func<RepositoryTarget, int, string, CancellationToken, Task<bool>>? OnClose { get; set; }
     public int OpenPullCount { get { lock (gate) return pulls.Values.Count(p => p.Open); } }
 
@@ -191,6 +244,8 @@ public sealed class InMemoryDraftPrAuthority : IDraftPrAuthority
             throw new ContractException(ErrorCode.Denied);
         if (OnPublish is not null) return OnPublish(request, cancellation);
         cancellation.ThrowIfCancellationRequested();
+        if (request.IdempotencyKey == Guid.Empty)
+            throw new ContractException(ErrorCode.InvalidInput);
         lock (gate)
         {
             if (byKey.TryGetValue(request.IdempotencyKey, out var existing))
@@ -205,6 +260,19 @@ public sealed class InMemoryDraftPrAuthority : IDraftPrAuthority
             byKey[request.IdempotencyKey] = (request, receipt);
             pulls[num] = (request.Target, true);
             return Task.FromResult(receipt);
+        }
+    }
+
+    public Task<DraftPrReceipt?> LookupDraftPrAsync(Guid idempotencyKey, CancellationToken cancellation)
+    {
+        if (OnLookup is not null) return OnLookup(idempotencyKey, cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            if (byKey.TryGetValue(idempotencyKey, out var existing) &&
+                pulls.TryGetValue(existing.Receipt.PullRequestNumber, out var cur) && cur.Open)
+                return Task.FromResult<DraftPrReceipt?>(existing.Receipt);
+            return Task.FromResult<DraftPrReceipt?>(null);
         }
     }
 
