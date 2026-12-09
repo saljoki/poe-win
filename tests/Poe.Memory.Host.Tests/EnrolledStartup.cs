@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.Data.Sqlite;
 using Poe.Memory;
 using Poe.Memory.Host;
@@ -8,11 +9,63 @@ internal static class EnrolledStartup
 
     internal static void Run(Action<bool, string> check)
     {
+        var starts = typeof(ProjectMemoryHost).GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Where(method => method.Name == nameof(ProjectMemoryHost.Start)).ToArray();
+        check(starts is [var start] && start.GetParameters() is [.., var lineage, var mode] &&
+            lineage.ParameterType == typeof(Guid) && !lineage.IsOptional &&
+            mode.ParameterType == typeof(MemoryOpenMode) && !mode.IsOptional,
+            "the only public static memory host start requires an enrolled lineage and open mode");
         ProvisionAndRestore(check);
+        ClockBeforeRecovery(check);
         ClockAtHandoff(check);
         InterruptedEnrollment(check);
         ReopenLegacy(check);
         CompetingEnrollments(check);
+    }
+
+    static void ClockBeforeRecovery(Action<bool, string> check)
+    {
+        foreach (bool committedDelete in new[] { false, true })
+        {
+            using var f = new Fixture();
+            var lineage = f.Freshness.Current!.Lineage;
+            ProjectMemoryHost Open(MemoryOpenMode mode) => ProjectMemoryHost.Start(true, f.DirectoryPath,
+                f.ControlDirectory, () => [f.Source], f, f.Freshness, f.Clock, lineage, mode)!;
+            string state = committedDelete ? "a committed deletion" : "the exact predecessor";
+            using (var writer = Open(MemoryOpenMode.ProvisionNew))
+            {
+                f.Publish(writer, f.Candidate);
+                // Lose the reservation reply before SQLite commits, or refuse finalization after it commits.
+                f.Freshness.LoseReply = !committedDelete;
+                f.Freshness.FailFinalize = committedDelete;
+                RetentionLifecycle.Refuses<IOException>(() => writer.Delete(f.Session, f.Candidate.Note, 1), check,
+                    $"an interrupted deletion leaves a pending witness with {state}");
+            }
+            f.Freshness.LoseReply = false;
+            f.Freshness.FailFinalize = false;
+            var pending = f.Freshness.Current!;
+            check(pending.Phase == MemoryCheckpointPhase.Pending, $"{state} has a pending reservation to recover");
+
+            var contentPath = Path.Combine(f.DirectoryPath, Content);
+            var controlPath = Path.Combine(f.ControlDirectory, Controls);
+            var content = File.ReadAllBytes(contentPath);
+            var controls = File.ReadAllBytes(controlPath);
+            var sweptDay = f.Clock.Now;
+            f.Clock.Now = sweptDay.AddDays(-1);
+            int advances = 0;
+            f.Freshness.BeforeAdvance = (_, _) => advances++;
+            RetentionLifecycle.Refuses<InvalidOperationException>(() => Open(MemoryOpenMode.Reopen).Dispose(), check,
+                $"a clock behind the sweep day refuses reopen with {state}");
+            check(advances == 0 && f.Freshness.Current == pending &&
+                File.ReadAllBytes(contentPath).SequenceEqual(content) && File.ReadAllBytes(controlPath).SequenceEqual(controls),
+                $"clock refusal with {state} leaves the pending witness and both databases unchanged without an advance attempt");
+
+            f.Clock.Now = sweptDay;
+            using var recovered = Open(MemoryOpenMode.Reopen);
+            check(advances == 1 && f.Freshness.Current == (committedDelete ? pending.Committed() : pending.Abandoned()) &&
+                recovered.Export(f.Session).Length == (committedDelete ? 0 : 1),
+                $"corrected trusted UTC recovers the pending reservation with {state}");
+        }
     }
 
     static void ClockAtHandoff(Action<bool, string> check)
