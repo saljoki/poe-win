@@ -173,8 +173,10 @@ internal static partial class Program
             }, r => Request(r), Answer, Text, Check);
             UpgradeFormatOne();
             FixtureAdmissions();
+            AdmissionGuardChecks();
             FixtureConcurrencyRecovery();
             FixtureScheduleChecks();
+            SerialServiceUsesOneSlot();
             ConcurrencyEngineChecks.Run(Check).GetAwaiter().GetResult();
         }
         finally { dir.Delete(true); }

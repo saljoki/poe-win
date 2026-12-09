@@ -202,6 +202,7 @@ public sealed partial class RoomService
     async Task<(TurnResult Result,MessageWrite? Message)> Invoke(Caller caller,ActiveTurn turn,
         CancellationToken cancellation,CancellationToken timeout)
     {
+        bool invokingFixture = false;
         try
         {
             if (!agents.TryGetValue(turn.Request.AgentId,out var entry) || !entry.Registration.Enabled ||
@@ -218,6 +219,7 @@ public sealed partial class RoomService
 
             cancellation.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.Request.DeadlineUtc) return (Stopped(TurnStatus.TimedOut),null);
+            invokingFixture = fixtureOnly;
             var raw=await entry.Adapter.InvokeAsync(turn.Request,cancellation);
             // Decided from the status alone, before validation or the screen can refuse the result.
             if (raw is {Status:TurnStatus.Unknown}) return (Unverified(raw),null);
@@ -248,10 +250,14 @@ public sealed partial class RoomService
                 result=result with {DiagnosticCode="provider.diagnostic"};
             return (result,message);
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (OperationCanceledException e) when (cancellation.IsCancellationRequested &&
+            (!invokingFixture || e.CancellationToken == cancellation))
         { return (Stopped(timeout.IsCancellationRequested?TurnStatus.TimedOut:TurnStatus.Cancelled),null); }
         catch (Exception ex) when (ex is not OutOfMemoryException)
-        { return (Stopped(TurnStatus.Failed,code:"provider.failure"),null); }
+        {
+            return invokingFixture ? (Stopped(TurnStatus.Unknown,code:"provider.diagnostic"),null)
+                : (Stopped(TurnStatus.Failed,code:"provider.failure"),null);
+        }
     }
 
     /// <summary>
@@ -292,7 +298,13 @@ public sealed partial class RoomService
         try { turn=await Prepare(roomId,cancellation); }
         finally { gate.Release(); }
         if (turn==null) return false;
+        await RunClaimedTurnAsync(caller,turn,cancellation);
+        return true;
+    }
 
+    async Task RunClaimedTurnAsync(Caller caller, ActiveTurn turn, CancellationToken cancellation)
+    {
+        var roomId=turn.Request.RoomId;
         try
         {
             var remaining=turn.Request.DeadlineUtc-clock.GetUtcNow();
@@ -330,7 +342,6 @@ public sealed partial class RoomService
                 }
             }
             finally { gate.Release(); }
-            return true;
         }
         finally
         {

@@ -76,13 +76,13 @@ internal static class ConcurrencyEngineChecks
     static async Task RunPair(string directory, bool afterCommit, Action<bool,string> check)
     {
         var caller = new Caller(Guid.NewGuid());
-        var pins = Enumerable.Range(0,4).Select(_ => new FixtureSeat(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid())).ToImmutableArray();
+        var pins = Enumerable.Range(0,6).Select(_ => new FixtureSeat(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid())).ToImmutableArray();
         var seats = pins.Select(pin => new Seat(pin)).ToArray();
-        using var store = SqliteRoomStore.OpenForFixtureConcurrency(directory, new(2,2,2,1,pins));
+        using var store = SqliteRoomStore.OpenForFixtureConcurrency(directory, new(3,3,2,1,pins));
         var fault = new CompletionFault(store, afterCommit);
         var policy = new FixturePolicy();
         var registrations = seats.Select(s => (s.Registration,(IProviderAdapter)s)).ToArray();
-        var engine = RoomService.CreateForFixtureConcurrency(fault,policy,registrations,"fixture-v1",c=>c==caller,_=>false,2);
+        var engine = RoomService.CreateForFixtureConcurrency(fault,policy,registrations,"fixture-v1",c=>c==caller,_=>false,2,store.IsFixtureSeatEnrolled);
 
         if (afterCommit)
         {
@@ -97,7 +97,7 @@ internal static class ConcurrencyEngineChecks
             {
                 try
                 {
-                    RoomService.CreateForFixtureConcurrency(fault,policy,[(denied,first)],"fixture-v1",c=>c==caller,_=>false,2);
+                    RoomService.CreateForFixtureConcurrency(fault,policy,[(denied,first)],"fixture-v1",c=>c==caller,_=>false,2,store.IsFixtureSeatEnrolled);
                     throw new Exception("accepted a noneligible registration in concurrent fixture mode");
                 }
                 catch (ContractException e) when (e.Code==ErrorCode.Denied) { }
@@ -140,6 +140,11 @@ internal static class ConcurrencyEngineChecks
         seats[0].Finish.SetResult(afterCommit ? Success("first room answer") : new(TurnStatus.Unknown,null,new(2,1),"fixture.uncertain",[]));
         try { await aStep.WaitAsync(Bound); throw new Exception("fixture completion unexpectedly acknowledged"); }
         catch (IOException) { }
+        var spare = await Start("third admitted room",4);
+        seats[4].Finish.SetResult(Success("third reply"));
+        check(!await engine.StepAsync(caller,spare.RoomId,default).WaitAsync(Bound) && seats[4].Calls==0,
+            "an unacknowledged completion reserves a slot alongside another running turn");
+        await engine.CommandAsync(caller,spare.RoomId,RoomAction.Cancel,new(spare.Version,Guid.NewGuid()),default);
         seats[2].Finish.SetResult(Success("second room answer"));
         seats[3].Finish.SetResult(Success("second room review"));
         check(await bStep.WaitAsync(Bound) && await engine.StepAsync(caller,b.RoomId,default).WaitAsync(Bound) &&

@@ -28,8 +28,15 @@ public sealed partial class RoomService : IRoomService
     /// admission and resource reservations. The host may call StepAsync concurrently for separately admitted rooms.</summary>
     public static RoomService CreateForFixtureConcurrency(IRoomStore store,IRoomPolicy policy,
         IEnumerable<(AgentRegistration Registration,IProviderAdapter Adapter)> registrations,string policyVersion,
-        Func<Caller,bool> authenticated,Func<string,bool> containsCredential,int maxConcurrentRooms,TimeProvider? clock=null) =>
-        new(store,policy,registrations,policyVersion,authenticated,containsCredential,clock,maxConcurrentRooms,true);
+        Func<Caller,bool> authenticated,Func<string,bool> containsCredential,int maxConcurrentRooms,
+        Func<Guid,Guid,bool> enrolledSeat,TimeProvider? clock=null)
+    {
+        ArgumentNullException.ThrowIfNull(enrolledSeat);
+        var service = new RoomService(store,policy,registrations,policyVersion,authenticated,containsCredential,clock,maxConcurrentRooms,true);
+        if (service.agents.Values.Any(entry => !enrolledSeat(entry.Registration.AgentId,entry.Registration.ProviderId)))
+            throw new ContractException(ErrorCode.Denied);
+        return service;
+    }
 
     RoomService(IRoomStore store,IRoomPolicy policy,IEnumerable<(AgentRegistration Registration,IProviderAdapter Adapter)> registrations,
         string policyVersion,Func<Caller,bool> authenticated,Func<string,bool> containsCredential,TimeProvider? clock,

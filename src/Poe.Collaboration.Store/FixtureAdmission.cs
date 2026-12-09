@@ -15,6 +15,9 @@ public sealed partial class SqliteRoomStore : IAdmissionController
 {
     private readonly FixtureConcurrencyLimits? fixtureLimits;
 
+    public bool IsFixtureSeatEnrolled(Guid agentId, Guid providerId) =>
+        fixtureLimits?.Seats.Any(seat => seat.AgentId == agentId && seat.ProviderId == providerId) == true;
+
     // Only a fixture coordinator can opt in. The normal host still opens a one-room format-2 store.
     public static SqliteRoomStore OpenForFixtureConcurrency(
         string privateDirectory, FixtureConcurrencyLimits limits, TimeProvider? clock = null)
