@@ -655,8 +655,13 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
         if (mode === '503') return { status: 503, ok: false, json: async () => { throw new Error('empty'); } };
         if (mode === '401') return { status: 401, ok: false, json: async () => { throw new Error('empty'); } };
         if (mode === '403') return { status: 403, ok: false, json: async () => { throw new Error('empty'); } };
+        if (mode === '404') return { status: 404, ok: false, json: async () => { throw new Error('empty'); } };
         if (mode === 'network_drop') throw new TypeError('Failed to fetch');
         if (mode === 'corrupt') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: [] }) };
+        if (mode === 'invalid_surfaces') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, surfaces: {} } }) };
+        if (mode === 'invalid_rooms') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, rooms: {} } }) };
+        if (mode === 'invalid_artifacts') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, engineering: { enabled: true, disabledReason: null, artifacts: {}, decisions: [] } } }) };
+        if (mode === 'invalid_decisions') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, engineering: { enabled: true, disabledReason: null, artifacts: [], decisions: 'bad' } } }) };
         return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: okOverview }) };
       }
     });
@@ -665,6 +670,7 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
     const summary = byId.get('workspace-summary');
     assert.match(engPanel.textContent, /Verified Synthesis Report/);
     assert.match(engPanel.textContent, /sha256:abc123/);
+    assert.equal(engPanel.querySelectorAll('button').length, 2, 'initial valid overview must show Approve/Reject buttons');
     assert.match(summary.textContent, /Live Synthesis Room/);
 
     for (const [failMode, expected] of [
@@ -672,21 +678,37 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
       ['401', /authentication or authorization failed/i],
       ['403', /authentication or authorization failed/i],
       ['network_drop', /refresh failed/i],
-      ['corrupt', /refresh failed/i]
+      ['corrupt', /refresh failed/i],
+      ['invalid_surfaces', /refresh failed/i],
+      ['invalid_rooms', /refresh failed/i],
+      ['invalid_artifacts', /refresh failed/i],
+      ['invalid_decisions', /refresh failed/i]
     ]) {
       mode = failMode;
       await ws.refreshOverview();
       assert.doesNotMatch(engPanel.textContent, /Verified Synthesis Report/, `${failMode}: cached artifact title must be withheld`);
       assert.doesNotMatch(engPanel.textContent, /sha256:abc123/, `${failMode}: cached digest must be withheld`);
       assert.doesNotMatch(engPanel.textContent, /Approve handoff/, `${failMode}: cached decision must be withheld`);
+      assert.equal(engPanel.querySelectorAll('button').length, 0, `${failMode}: decision controls must be withheld`);
       assert.equal(summary.querySelectorAll('.workspace-room-row').length, 0, `${failMode}: stale rooms must be withheld`);
       assert.match(engPanel.textContent, expected);
 
       mode = 'ok';
       await ws.refreshOverview();
       assert.match(engPanel.textContent, /Verified Synthesis Report/, `${failMode}: artifact must recover`);
+      assert.match(engPanel.textContent, /sha256:abc123/, `${failMode}: digest must recover`);
+      assert.equal(engPanel.querySelectorAll('button').length, 2, `${failMode}: decision controls must recover`);
       assert.equal(summary.querySelectorAll('.workspace-room-row').length, 1, `${failMode}: room row must recover`);
     }
+
+    // Preserve v1 404 compatibility: 404 degrades cleanly to defaultOverview() and next valid response restores.
+    mode = '404';
+    await ws.refreshOverview();
+    assert.doesNotMatch(engPanel.textContent, /Verified Synthesis Report/, '404 must clear prior v2 artifact');
+    assert.equal(summary.querySelectorAll('.workspace-room-row').length, 0, '404 must clear prior v2 rooms');
+    mode = 'ok';
+    await ws.refreshOverview();
+    assert.match(engPanel.textContent, /Verified Synthesis Report/, 'valid overview after 404 must restore');
   } finally {
     globalThis.document = origDocument;
     globalThis.window = origWindow;

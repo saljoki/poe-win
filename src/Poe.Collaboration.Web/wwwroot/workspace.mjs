@@ -72,6 +72,34 @@ export function syncModeOptions(selectEl) {
   selectEl.value = 'roundtable';
 }
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isValidWorkspaceOverview(data) {
+  if (!isPlainObject(data)) return false;
+  if (!Array.isArray(data.surfaces) || !data.surfaces.every(s => isPlainObject(s) && typeof s.id === 'string')) return false;
+  if (data.enabledModes !== undefined && (!Array.isArray(data.enabledModes) || !data.enabledModes.every(m => typeof m === 'string'))) return false;
+  if (!Array.isArray(data.agents) || !data.agents.every(isPlainObject)) return false;
+  if (!Array.isArray(data.rooms) || !data.rooms.every(isPlainObject)) return false;
+  if (data.usage !== undefined && data.usage !== null && !isPlainObject(data.usage)) return false;
+  if (!isPlainObject(data.engineering)) return false;
+  if (!Array.isArray(data.engineering.artifacts) || !data.engineering.artifacts.every(a =>
+    isPlainObject(a) && typeof a.title === 'string' && typeof a.scope === 'string' && typeof a.contentDigest === 'string'
+  )) return false;
+  if (!Array.isArray(data.engineering.decisions) || !data.engineering.decisions.every(d =>
+    isPlainObject(d) && typeof d.decisionId === 'string' && typeof d.title === 'string' && typeof d.digest === 'string' && typeof d.status === 'string'
+  )) return false;
+  if (data.live !== undefined && !isPlainObject(data.live)) return false;
+  if (data.memory !== undefined && !isPlainObject(data.memory)) return false;
+  if (data.connect !== undefined) {
+    if (!isPlainObject(data.connect)) return false;
+    if (data.connect.requiredGates !== undefined && !Array.isArray(data.connect.requiredGates)) return false;
+    if (data.connect.configuredConnectors !== undefined && !Array.isArray(data.connect.configuredConnectors)) return false;
+  }
+  return true;
+}
+
 export async function fetchWorkspaceOverview(fetcher = fetch) {
   const response = await fetcher(prefix + '/workspace', {
     credentials: 'same-origin',
@@ -85,10 +113,11 @@ export async function fetchWorkspaceOverview(fetcher = fetch) {
   if (response.status === 503) throw new ApiError('unavailable');
   let envelope;
   try { envelope = await response.json(); } catch { throw new ApiError('invalidResponse'); }
-  if (envelope?.schemaVersion !== 1 || !envelope.data || typeof envelope.data !== 'object' || Array.isArray(envelope.data)) {
+  if (envelope?.schemaVersion !== 1 || !isPlainObject(envelope.data)) {
     throw new ApiError('invalidResponse');
   }
   if (!response.ok) throw new ApiError(envelope.data.code || 'unavailable');
+  if (!isValidWorkspaceOverview(envelope.data)) throw new ApiError('invalidResponse');
   return envelope.data;
 }
 
@@ -294,13 +323,15 @@ export function initWorkspace(options = {}) {
       const nextOverview = loaded ?? defaultOverview();
       decisionTracker.reconcile(nextOverview);
       overview = decisionTracker.applyToOverview(nextOverview);
+      render();
     } catch (error) {
       // Withhold cached artifact titles, digests, decisions, and rooms on 503, 401/403,
-      // or transport loss until a fresh authenticated overview arrives. Do not clear
-      // decisionTracker so unresolved approval retry keys remain intact across outages.
+      // malformed nested overview shapes, render failure, or transport loss until a fresh
+      // authenticated overview arrives. Do not clear decisionTracker so unresolved approval
+      // retry keys remain intact across outages.
       overview = unavailableOverview(unavailableReasonForError(error));
+      render();
     }
-    render();
   }
 
   function refreshOverview() {

@@ -148,7 +148,8 @@ export function unavailableOverview(reason = 'Workspace overview is unavailable;
 }
 
 export function renderSurfaceTabs(container, overview, activeId, onSelect) {
-  const descriptors = new Map((overview?.surfaces ?? []).map(s => [s.id, s]));
+  const surfaceList = Array.isArray(overview?.surfaces) ? overview.surfaces : [];
+  const descriptors = new Map(surfaceList.filter(s => s && typeof s === 'object').map(s => [s.id, s]));
   const existing = SURFACES.map(meta => container.querySelector?.(`#tab-${meta.id}`) ?? null);
   const reuse = existing.every(Boolean) && container.children?.length === SURFACES.length;
 

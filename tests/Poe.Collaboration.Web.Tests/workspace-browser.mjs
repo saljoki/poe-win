@@ -806,6 +806,19 @@ try {
           res.destroy();
           return null;
         }
+        if (overviewMode === 'invalid_surfaces') {
+          return {
+            ...makeFixtureOverview({ agents: threeAgents, rooms: activeRooms, engineering: verifiedEngineering }),
+            surfaces: {}
+          };
+        }
+        if (overviewMode === 'invalid_artifacts') {
+          return makeFixtureOverview({
+            agents: threeAgents,
+            rooms: activeRooms,
+            engineering: { ...verifiedEngineering, artifacts: {} }
+          });
+        }
         if (overviewMode === 'transport_loss') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
           res.end('{"schemaVersion":1,"data":');
@@ -907,14 +920,16 @@ try {
       assert.match(engBefore, /sha256:verified999/);
       assert.match(engBefore, /Approve synthesis handoff/);
 
-      // 3e. Exercise success -> 503 / empty-503 / 401 / 403 / socket network_drop / truncated transport_loss -> recovery.
+      // 3e. Exercise success -> 503 / empty-503 / 401 / 403 / socket network_drop / truncated transport_loss / invalid nested shapes -> recovery.
       for (const [mode, expectedNotice] of [
         ['503', /temporarily unavailable/i],
         ['503_empty', /temporarily unavailable/i],
         ['401', /authentication or authorization failed/i],
         ['403', /authentication or authorization failed/i],
         ['network_drop', /refresh failed/i],
-        ['transport_loss', /refresh failed/i]
+        ['transport_loss', /refresh failed/i],
+        ['invalid_surfaces', /refresh failed/i],
+        ['invalid_artifacts', /refresh failed/i]
       ]) {
         overviewMode = mode;
         await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
