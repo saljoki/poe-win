@@ -108,27 +108,38 @@ public sealed class TelegramRoomsTransport : RoomsTransport
             throw new ChannelTransportException(TransportFault.Malformed);
         var events = new List<InboundEvent>();
         long? last = null;
+        bool reset = false;
         foreach (var update in updates.EnumerateArray())
         {
             // Every update has an ID; they strictly increase. Anything else is not the Bot API and moves nothing.
             if (Integer(update, "update_id") is not long id || id <= 0 || last is long prior && id <= prior)
                 throw new ChannelTransportException(TransportFault.Malformed);
             last = id;
-            // Already confirmed: a server replay. The worker's claims would refuse it too.
-            if (offset is long confirmed && id < confirmed) { CountSkipped(); continue; }
+            // Below the committed position. Confirmed updates are deleted by the Bot API, so this is a restarted sequence
+            // (random IDs after a week without updates) or the queue head served for an offset "in the future". The
+            // update is delivered, the worker's durable per-message claims and freshness window refuse anything already
+            // handled, and the cursor is re-seated to this batch so the transport never wedges.
+            if (offset is long committed && id < committed) reset = true;
             if (Event(update) is { } built) events.Add(built);
         }
-        return new(events, last is long top ? top + 1 : offset, false);
+        return new(events, last is long top ? top + 1 : offset, false, reset);
     }
 
     // A direct, unforwarded private text from a human user, with its IDs; null for anything else. No creator check here.
     internal static (long Update, long Message, long Sender, long Date, string Text)? Direct(JsonElement update)
     {
+        try { return Checked(update); }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    static (long Update, long Message, long Sender, long Date, string Text)? Checked(JsonElement update)
+    {
         if (update.ValueKind != JsonValueKind.Object || Integer(update, "update_id") is not long updateId || update.GetRawText().Length > MaxEventBytes ||
             update.EnumerateObject().Count() != 2 || !update.TryGetProperty("message", out var m) ||
             m.ValueKind != JsonValueKind.Object || Indirect.Any(name => m.TryGetProperty(name, out _)) ||
             Integer(m, "message_id") is not long messageId || messageId <= 0 || Integer(m, "date") is not long date ||
-            !m.TryGetProperty("from", out var from) || !m.TryGetProperty("chat", out var chat) || Text(chat, "type") != "private" ||
+            !m.TryGetProperty("from", out var from) || from.ValueKind != JsonValueKind.Object || !m.TryGetProperty("chat", out var chat) ||
+            chat.ValueKind != JsonValueKind.Object || Text(chat, "type") != "private" ||
             chat.TryGetProperty("is_direct_messages", out _) || chat.TryGetProperty("is_forum", out _) ||
             !from.TryGetProperty("is_bot", out var bot) || bot.ValueKind != JsonValueKind.False ||
             Integer(from, "id") is not long sender || sender <= 0 || Integer(chat, "id") is not long chatId || chatId != sender ||
@@ -180,9 +191,10 @@ public sealed class TelegramRoomsTransport : RoomsTransport
         try
         {
             using var doc = JsonDocument.Parse(reply.Body, Strict);
-            if (doc.RootElement.TryGetProperty("parameters", out var p) && Integer(p, "retry_after") is long s) return ChannelHttp.Bound(s);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("parameters", out var p) &&
+                Integer(p, "retry_after") is long s) return ChannelHttp.Bound(s);
         }
-        catch (JsonException) { }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { }
         return reply.RetryAfter is { } header && header > TimeSpan.Zero ? header : null;
     }
 }

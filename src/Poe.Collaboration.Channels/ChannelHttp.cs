@@ -45,7 +45,7 @@ public sealed class ChannelTransportException(TransportFault fault) : Exception(
 
 // Operator-visible transport state: counters and fixed codes only.
 public sealed record TransportHealth(ChatChannel Channel, TransportFault LastFault, DateTimeOffset? LastPollUtc, DateTimeOffset? CooldownUntilUtc,
-    long Polls, long Events, long Foreign, long Skipped, long Sent, long SendFailures);
+    long Polls, long Events, long Foreign, long Skipped, long Sent, long SendFailures, long Resets = 0);
 
 internal readonly record struct HttpReply(int Status, byte[] Body, TimeSpan? RetryAfter);
 
@@ -82,20 +82,22 @@ internal static class ChannelHttp
             MaxResponseHeadersLength = MaxHeaderKilobytes,
             MaxResponseDrainSize = 0,
             SslOptions = new SslClientAuthenticationOptions { EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13 },
+            // No trace context (traceparent, tracestate, baggage) is sent to the provider.
+            ActivityHeadersPropagator = null,
         };
     }
 
     // One request under its own deadline. Caller cancellation surfaces as a plain OperationCanceledException; every other
     // failure becomes a ChannelTransportException with no inner exception. sent reports whether the request may have
     // reached the provider (false only when the connection was never established).
-    internal static async Task<HttpReply> Exchange(HttpMessageInvoker http, HttpRequestMessage request, int maxBytes, TimeSpan timeout,
+    internal static async Task<HttpReply> Exchange(ChannelSender http, HttpRequestMessage request, int maxBytes, TimeSpan timeout,
         CancellationToken cancellation, bool delivery)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(timeout);
         try
         {
-            using var response = await http.SendAsync(request, deadline.Token).ConfigureAwait(false);
+            using var response = await http.Forward(request, deadline.Token).ConfigureAwait(false);
             int status = (int)response.StatusCode;
             TimeSpan? retryAfter = response.Headers.RetryAfter?.Delta;
             if (status is >= 300 and < 400) throw new ChannelTransportException(delivery ? TransportFault.UncertainDelivery : TransportFault.Refused);
@@ -136,6 +138,22 @@ internal static class ChannelHttp
     internal static TimeSpan Bound(long seconds) => TimeSpan.FromSeconds(Math.Clamp(seconds, 1, 3600));
 
     internal static string Invariant(long value) => value.ToString(CultureInfo.InvariantCulture);
+}
+
+/// <summary>
+/// Sends straight to the handler. HttpClient and HttpMessageInvoker emit the System.Net.Http RequestStart event with the
+/// request path, and a Telegram request path carries the bot token; this sender skips that layer, so no token reaches
+/// an EventListener or EventPipe session through it. The handler's own connection events carry no path.
+/// </summary>
+internal sealed class ChannelSender(HttpMessageHandler inner, bool owned) : DelegatingHandler(inner)
+{
+    internal Task<HttpResponseMessage> Forward(HttpRequestMessage request, CancellationToken cancellation) => base.SendAsync(request, cancellation);
+
+    protected override void Dispose(bool disposing)
+    {
+        // An injected handler (offline fakes) belongs to its caller.
+        if (owned) base.Dispose(disposing);
+    }
 }
 
 // A rolling budget for one method, kept below the provider's published limit. A refusal sends nothing.

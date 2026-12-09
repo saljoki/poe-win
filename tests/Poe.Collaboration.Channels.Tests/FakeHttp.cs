@@ -82,9 +82,11 @@ internal sealed class MemorySecrets : IChannelSecretStore
     readonly Dictionary<string, string> values = new(StringComparer.Ordinal);
     public int Reads;
     public bool Fail;
+    public Exception? FailWith;
     public ChannelSecret? Read(ChannelSecretName name)
     {
         Reads++;
+        if (FailWith is { } e) throw e;
         if (Fail) throw new IOException("synthetic secret store outage");
         lock (values) return values.TryGetValue(name.Name, out var v) ? new ChannelSecret(v) : null;
     }

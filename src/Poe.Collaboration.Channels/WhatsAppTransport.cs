@@ -128,7 +128,7 @@ public sealed class WhatsAppRoomsTransport : RoomsTransport
             throw new ChannelTransportException(TransportFault.Malformed);
         var change = changes[0];
         if (Text(change, "field") != "messages" || !change.TryGetProperty("value", out var value) || Text(value, "messaging_product") != Product ||
-            !value.TryGetProperty("messages", out var messages) || messages.ValueKind != JsonValueKind.Array || messages.GetArrayLength() > 100)
+            !value.TryGetProperty("messages", out var messages) || messages.ValueKind != JsonValueKind.Array || messages.GetArrayLength() > ChannelWorker.MaxBatch)
             throw new ChannelTransportException(TransportFault.Malformed);
         var events = new List<InboundEvent>();
         foreach (var message in messages.EnumerateArray())
@@ -138,6 +138,12 @@ public sealed class WhatsAppRoomsTransport : RoomsTransport
 
     // A direct, unforwarded text message with its fields; null for anything else. No creator check here.
     internal static (string From, string Id, string Stamp, string Text)? Direct(JsonElement m)
+    {
+        try { return Checked(m); }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    static (string From, string Id, string Stamp, string Text)? Checked(JsonElement m)
     {
         if (m.ValueKind != JsonValueKind.Object || m.GetRawText().Length > MaxEventBytes || Text(m, "type") != "text" || m.TryGetProperty("group_id", out _) ||
             Text(m, "from") is not { } from || Text(m, "id") is not { } id || !ValidWamid(id) ||

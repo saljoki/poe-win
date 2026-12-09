@@ -10,7 +10,11 @@ namespace Poe.Collaboration.Channels;
 // agent, which binds that sender. It is never logged and expires.
 public sealed record EnrollmentChallenge(string Code, DateTimeOffset IssuedUtc, DateTimeOffset ExpiresUtc)
 {
+    int spent;
     public override string ToString() => "EnrollmentChallenge(redacted)";
+    // Single use: the first successful match spends the code, and a spent code binds nothing again.
+    internal bool Spent => Volatile.Read(ref spent) == 1;
+    internal bool Spend() => Interlocked.Exchange(ref spent, 1) == 0;
 }
 
 // Lanes a Rooms enrollment must never reuse: SHA-256 digests (ChannelSecret.Digest) of the alert bot token and the chat
@@ -58,8 +62,10 @@ public static class ChannelEnrollment
         return new("ROOMS-" + new string(code[..5]) + "-" + new string(code[5..]), now, now + ChallengeLifetime);
     }
 
+    // Constant time over the normalised text; a length difference reveals only the length.
     static bool Matches(EnrollmentChallenge challenge, string text) =>
-        string.Equals(text.Trim(), challenge.Code, StringComparison.OrdinalIgnoreCase);
+        CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(text.Trim().ToUpperInvariant()),
+            System.Text.Encoding.UTF8.GetBytes(challenge.Code));
 
     /// <summary>Validates and stores a new Rooms credential. Refuses a reserved lane's credential or bot.</summary>
     public static EnrollmentOutcome StoreCredential(ChannelSecretName name, ChannelSecret credential, IChannelSecretStore store, ReservedLanes reserved)
@@ -99,7 +105,7 @@ public static class ChannelEnrollment
 
     sealed class Session : IDisposable
     {
-        internal readonly HttpMessageInvoker Http;
+        internal readonly ChannelSender Http;
         internal readonly TimeProvider Clock;
         internal Session(HttpMessageHandler? handler, Uri? proxy, TimeProvider? clock)
         {
@@ -155,6 +161,7 @@ public static class ChannelEnrollment
         ArgumentNullException.ThrowIfNull(challenge); ArgumentNullException.ThrowIfNull(reserved);
         var name = new ChannelSecretName(ChatChannel.Telegram, account);
         if (!name.Valid()) return new(EnrollmentStatus.Refused, "invalid-name");
+        if (challenge.Spent) return new(EnrollmentStatus.Refused, "challenge-used");
         using var session = new Session(handler, proxy, clock);
         if (Read(store, name, out var digest) is not { } token || TelegramRoomsTransport.BotIdOf(token) is not long bot)
             return new(EnrollmentStatus.Refused, "credential-unavailable");
@@ -192,6 +199,7 @@ public static class ChannelEnrollment
                     if (TelegramRoomsTransport.Direct(update) is not { } d || !Matches(challenge, d.Text) ||
                         d.Date < challenge.IssuedUtc.ToUnixTimeSeconds() - RoomChannel.MaxSkewSeconds || d.Date > challenge.ExpiresUtc.ToUnixTimeSeconds()) continue;
                     if (d.Sender == bot || reserved.Holds(null, ChannelHttp.Invariant(d.Sender))) return new(EnrollmentStatus.Refused, "creator-invalid");
+                    if (!challenge.Spend()) return new(EnrollmentStatus.Refused, "challenge-used");
                     var record = new ChannelEnrollmentRecord(ChatChannel.Telegram, account, ChannelHttp.Invariant(bot), ChannelHttp.Invariant(d.Sender),
                         session.Clock.GetUtcNow(), id + 1);
                     return Seed(cursorPath, ChatChannel.Telegram, account, record);
@@ -200,6 +208,7 @@ public static class ChannelEnrollment
             return new(EnrollmentStatus.Expired, "expired");
         }
         catch (ChannelTransportException e) { return Fault(e); }
+        catch (InvalidOperationException) { return new(EnrollmentStatus.Unavailable, "provider-unavailable"); }
     }
 
     /// <summary>
@@ -213,6 +222,7 @@ public static class ChannelEnrollment
         ArgumentNullException.ThrowIfNull(challenge); ArgumentNullException.ThrowIfNull(reserved);
         var name = new ChannelSecretName(ChatChannel.WhatsApp, account);
         if (!name.Valid()) return new(EnrollmentStatus.Refused, "invalid-name");
+        if (challenge.Spent) return new(EnrollmentStatus.Refused, "challenge-used");
         using var session = new Session(handler, proxy, clock);
         if (Read(store, name, out var digest) is not { } key || !WhatsAppRoomsTransport.ValidKey(key)) return new(EnrollmentStatus.Refused, "credential-unavailable");
         if (reserved.Holds(digest, null)) return new(EnrollmentStatus.Refused, "reserved-lane");
@@ -256,6 +266,7 @@ public static class ChannelEnrollment
                     if (confirmed.Status == 403) continue;
                     if (Rejected(confirmed)) return new(EnrollmentStatus.CredentialRejected, "credential-rejected");
                     if (confirmed.Status != 200 || !Succeeded(confirmed.Body)) return new(EnrollmentStatus.Unavailable, "creator-unconfirmed");
+                    if (!challenge.Spend()) return new(EnrollmentStatus.Refused, "challenge-used");
                     var record = new ChannelEnrollmentRecord(ChatChannel.WhatsApp, account, agent, creator, session.Clock.GetUtcNow(), next);
                     return Seed(cursorPath, ChatChannel.WhatsApp, account, record);
                 }
@@ -264,6 +275,7 @@ public static class ChannelEnrollment
             return new(EnrollmentStatus.Expired, "expired");
         }
         catch (ChannelTransportException e) { return Fault(e); }
+        catch (InvalidOperationException) { return new(EnrollmentStatus.Unavailable, "provider-unavailable"); }
     }
 
     static bool Rejected(HttpReply reply)
@@ -273,9 +285,10 @@ public static class ChannelEnrollment
         try
         {
             using var doc = JsonDocument.Parse(reply.Body, RoomsTransport.Strict);
-            return doc.RootElement.TryGetProperty("error", out var error) && RoomsTransport.Integer(error, "code") is 100 or 190;
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("error", out var error) &&
+                   RoomsTransport.Integer(error, "code") is 100 or 190;
         }
-        catch (JsonException) { return false; }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return false; }
     }
 
     static bool Succeeded(byte[] body)

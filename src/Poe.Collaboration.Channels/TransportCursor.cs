@@ -89,6 +89,25 @@ public sealed class TransportCursor : IDisposable
         lock (gate)
         {
             if (offset < 0 || offset < (Offset ?? 0)) throw new InvalidOperationException("A transport cursor never moves backwards");
+            Write(offset);
+        }
+    }
+
+    // Moves the position anywhere, including backwards: only after the provider has restarted its own sequence (Telegram
+    // update IDs restart at a random value after a week without updates). Replay safety then rests on the worker's
+    // durable per-message claims and the freshness window, not on the position.
+    internal void Reseat(long offset)
+    {
+        lock (gate)
+        {
+            if (offset < 0) throw new InvalidOperationException("A transport cursor is never negative");
+            Write(offset);
+        }
+    }
+
+    void Write(long offset)
+    {
+        {
             if (offset == Offset) return;
             long next = sequence + 1;
             byte[] slot = new byte[Slot];

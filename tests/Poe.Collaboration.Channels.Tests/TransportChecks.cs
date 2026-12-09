@@ -8,7 +8,7 @@ using Poe.Contracts.V2;
 
 // The authenticated Rooms transports against an in-memory HTTP provider. No socket, account, credential, phone number
 // or provider is involved: the "credentials" are synthetic canaries that must never appear outside the request itself.
-internal static class TransportChecks
+internal static partial class TransportChecks
 {
     const long Bot = 4242424242, Creator = 123456789, Stranger = 987654321;
     internal const string TgToken = "4242424242:CANARYtgCANARYtgCANARYtgCANARYtg42", TgSecretPart = "CANARYtgCANARYtgCANARYtgCANARYtg42";
@@ -32,9 +32,13 @@ internal static class TransportChecks
         Secret(check);
         Cursor(check);
         await Telegram(check);
+        await TelegramReset(check);
         await WhatsApp(check);
         await Enrollment(check);
         await Mounted(check);
+        await Review(check);
+        string tdir = Directory.CreateTempSubdirectory("poe-c22-telemetry-").FullName;
+        try { await TelemetryChecks.Run(check, TgToken, new MemorySecrets(), tdir); } finally { Directory.Delete(tdir, true); }
         Leakage(check);
     }
 
@@ -247,7 +251,8 @@ internal static class TransportChecks
             // Server replay of confirmed updates is dropped; a non-increasing or oversized response moves nothing.
             http.On("getUpdates", 200, Tg.Ok(tg.Update(115, Creator, "/room status"), tg.Update(116, Creator, "/room status")));
             var replay = await t.ReceiveAsync(default);
-            check(replay.Count == 1 && JsonNode.Parse(replay[0].Bytes.Span)!["update_id"]!.GetValue<long>() == 116, lane + ": an already-confirmed update is not delivered again");
+            check(replay.Count == 2 && t.Health.Resets == 1,
+                lane + ": an update below the committed offset is a sequence restart: delivered for the worker's claims to judge, and counted");
             http.On("getUpdates", 200, Tg.Ok());
             await t.ReceiveAsync(default);
             check(t.Offset == 117, lane + ": asking for the next batch confirms the previous one");
@@ -402,6 +407,56 @@ internal static class TransportChecks
             t.Dispose();
             check(await Fault(() => t.ReceiveAsync(default)) == TransportFault.Closed, lane + ": a disposed transport fails closed");
             using (var reopened = Open()) check(reopened.Offset == 120, lane + ": a restart resumes from the committed position");
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    // Review 6258798381 B1: the Bot API restarts update IDs at a random value after a week without updates, and serves the
+    // queue head when the offset is ahead of it. A lower ID must re-seat the cursor, never wedge the transport.
+    static async Task TelegramReset(Action<bool, string> check)
+    {
+        const string lane = "Transport/Telegram reset";
+        string dir = Directory.CreateTempSubdirectory("poe-c22-tgreset-").FullName;
+        try
+        {
+            var clock = new ManualClock();
+            var http = new FakeHttp();
+            var secrets = new MemorySecrets();
+            var options = new TelegramRoomsOptions("rooms-telegram", Bot, Creator, Path.Combine(dir, "tg.cursor"));
+            secrets.Put(options.Secret, TgToken);
+            var tg = new Tg(clock);
+            var t = new TelegramRoomsTransport(options, secrets, http, clock);
+            http.On("getMe", 200, Tg.Me()).On("getUpdates", 200, Tg.Ok(tg.Update(99, Creator, "/room select work")));
+            await t.ReceiveAsync(default);
+            http.On("getUpdates", 200, Tg.Ok());
+            await t.ReceiveAsync(default);
+            check(t.Offset == 100, lane + ": the cursor stands at 100");
+            // The reviewer's repro: cursor 100, the provider returns only update 50.
+            http.On("getUpdates", 200, Tg.Ok(tg.Update(50, Creator, "/room status", date: clock.Now + 1)));
+            var low = await t.ReceiveAsync(default);
+            check(low.Count == 1 && low[0].Verified && t.Health.Resets == 1, lane + ": the restarted update is delivered and the restart counted");
+            http.On("getUpdates", 200, Tg.Ok());
+            var after = await Fault(() => t.ReceiveAsync(default));
+            check(after is null && t.Offset == 51 && JsonDocument.Parse(http.Requests.Last().Body).RootElement.GetProperty("offset").GetInt64() == 51,
+                lane + ": the next poll re-seats the cursor to 51 and polls from there instead of wedging");
+            for (int i = 0; i < 3; i++)
+            {
+                http.On("getUpdates", 200, Tg.Ok());
+                check(await Fault(() => t.ReceiveAsync(default)) is null, lane + ": polling continues after the restart");
+                clock.Now += 1;
+            }
+            // A restart does not open replay: the same message again is refused by the worker's per-message claim.
+            t.Dispose();
+            using (var again = new TelegramRoomsTransport(options, secrets, http, clock))
+                check(again.Offset == 51, lane + ": the re-seated position is durable");
+            // A forward batch never re-seats backwards.
+            using (var c = TransportCursor.Open(Path.Combine(dir, "x.cursor"), ChatChannel.Telegram, "rooms-telegram"))
+            {
+                c.Advance(10); c.Reseat(4);
+                bool negative = false;
+                try { c.Reseat(-1); } catch (InvalidOperationException) { negative = true; }
+                check(c.Offset == 4 && negative, lane + ": only an explicit re-seat moves the cursor back, and never below zero");
+            }
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -645,14 +700,19 @@ internal static class TransportChecks
             check(bound is { Status: EnrollmentStatus.Bound, Record: { AccountId: "4242424242", CreatorId: "123456789", InitialOffset: 305 } },
                 lane + ": the code from a direct private chat binds its sender, past forwarded, group and old copies");
             using (var c = TransportCursor.Open(tgCursor, ChatChannel.Telegram, "rooms-telegram")) check(c.Offset == 305, lane + ": the cursor is seeded past the code");
-            http.On("getMe", 200, Tg.Me()).On("getUpdates", 200, Tg.Ok(tg.Update(306, Creator, challenge.Code)));
-            check((await ChannelEnrollment.BindTelegramAsync("rooms-telegram", challenge, tgCursor, secrets, reserved, http, clock: clock)).Reason == "cursor-exists",
+            int beforeSpent = http.Requests.Count;
+            check((await ChannelEnrollment.BindTelegramAsync("rooms-telegram", challenge, Path.Combine(dir, "other.cursor"), secrets, reserved, http, clock: clock)).Reason ==
+                  "challenge-used" && http.Requests.Count == beforeSpent, lane + ": a spent code binds nothing again, before any request");
+            var fresh = ChannelEnrollment.Challenge(clock);
+            http.On("getMe", 200, Tg.Me()).On("getUpdates", 200, Tg.Ok(tg.Update(306, Creator, fresh.Code)));
+            check((await ChannelEnrollment.BindTelegramAsync("rooms-telegram", fresh, tgCursor, secrets, reserved, http, clock: clock)).Reason == "cursor-exists",
                 lane + ": a second binding never overwrites an existing cursor");
             var record = bound.Record!;
             using (var fromRecord = new TelegramRoomsTransport(record.Telegram(tgCursor), secrets, http, clock))
                 check(fromRecord.Destination == new Destination(ChatChannel.Telegram, "rooms-telegram", "123456789") && fromRecord.Offset == 305,
                     lane + ": the record builds the transport options");
             http.Clear();
+            challenge = ChannelEnrollment.Challenge(clock);
             http.On("getMe", 401, Tg.Error(401));
             check((await ChannelEnrollment.BindTelegramAsync("rooms-telegram", challenge, Path.Combine(dir, "x.cursor"), secrets, reserved, http, clock: clock)).Status ==
                   EnrollmentStatus.CredentialRejected, lane + ": a revoked token is reported");
@@ -664,6 +724,7 @@ internal static class TransportChecks
                   EnrollmentStatus.Expired && http.Count("getUpdates") == 0, lane + ": an expired code binds nothing");
             clock.Now = late;
 
+            challenge = ChannelEnrollment.Challenge(clock);
             string waCursor = Path.Combine(dir, "wa.cursor");
             http.Clear();
             http.On("updates", 204, "").On("updates", 200, Wa.Ok(40, Agent,
@@ -676,14 +737,17 @@ internal static class TransportChecks
                 lane + ": WhatsApp binds only the sender the provider confirms as the agent's creator");
             check(JsonDocument.Parse(http.Requests.Last(r => r.Name == "statuses").Body).RootElement.GetProperty("message_id").GetString() == "wamid.E3",
                 lane + ": the confirming read receipt names the code message");
+            challenge = ChannelEnrollment.Challenge(clock);
             http.Clear();
             http.On("updates", 200, Wa.Ok(40, "999000111", wa.Message("user:" + WaCreator, challenge.Code, "wamid.E3")));
             check((await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", challenge, Path.Combine(dir, "wa2.cursor"), secrets, reserved, http, clock: clock)).Reason ==
                   "reserved-lane", lane + ": a key for the reserved chat agent is refused");
+            challenge = ChannelEnrollment.Challenge(clock);
             http.Clear();
             http.On("updates", 200, Wa.Ok(40, Agent, wa.Message("user:" + new string('7', 25), challenge.Code, "wamid.E4")));
             check((await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", challenge, Path.Combine(dir, "wa3.cursor"), secrets, reserved, http, clock: clock)).Reason ==
                   "creator-unsupported", lane + ": an identifier the bridge cannot hold is refused, not truncated");
+            challenge = ChannelEnrollment.Challenge(clock);
             http.Clear();
             http.On("updates", 401, Wa.Error(190));
             check((await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", challenge, Path.Combine(dir, "wa4.cursor"), secrets, reserved, http, clock: clock)).Status ==
@@ -764,7 +828,8 @@ internal static class TransportChecks
             // Replay: the provider re-sends the batch (the offset was never confirmed). The worker's claims refuse it.
             http.On("getUpdates", 200, Tg.Ok(tg.Update(500, Creator, "/room select work"), tg.Update(502, Creator, "/room status", date: clock.Now + 1)));
             var replayed = await Drive(tgWorker, tgT);
-            check(replayed.Count == 0 && tgT.Offset == 503, lane + ": confirmed updates replayed by the provider are dropped by the transport");
+            check(replayed.SequenceEqual([ChannelResult.Duplicate, ChannelResult.Duplicate]) && tgT.Offset == 503 && http.Count("sendMessage") == 1,
+                lane + ": updates served again below the offset reach the worker, whose durable claims refuse them with no second send");
             // Uncertain send: one attempt, recorded failed, never repeated by the worker.
             http.On("getUpdates", 200, Tg.Ok(tg.Update(503, Creator, "/room status", date: clock.Now + 2)));
             http.On("sendMessage", 500, Tg.Error(500));

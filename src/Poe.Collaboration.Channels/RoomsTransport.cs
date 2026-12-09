@@ -2,7 +2,8 @@ using System.Text.Json;
 
 namespace Poe.Collaboration.Channels;
 
-internal readonly record struct PollResult(IReadOnlyList<InboundEvent> Events, long? Next, bool IdentityConfirmed);
+// Reset: the provider restarted its sequence below the committed position. Next then re-seats the cursor.
+internal readonly record struct PollResult(IReadOnlyList<InboundEvent> Events, long? Next, bool IdentityConfirmed, bool Reset = false);
 
 /// <summary>
 /// The shared discipline of the two authenticated Rooms transports. One poll at a time; the polling position is
@@ -20,7 +21,7 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
     internal static readonly JsonDocumentOptions Strict = new() { MaxDepth = 64, AllowDuplicateProperties = false };
 
     private protected readonly TimeProvider clock;
-    private protected readonly HttpMessageInvoker http;
+    private protected readonly ChannelSender http;
     readonly IChannelSecretStore secrets;
     readonly ChannelSecretName secretName;
     readonly TransportCursor cursor;
@@ -29,11 +30,12 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
     private protected readonly Func<TimeSpan, CancellationToken, Task> wait;
     readonly object state = new();
     long? pending;
+    bool pendingReset;
     string? rejected, verified;
     DateTimeOffset cooldownUntil;
     TransportFault cooldownFault, lastFault;
     DateTimeOffset? lastPoll;
-    long pollCount, eventCount, foreign, skipped, sent, sendFailures;
+    long pollCount, eventCount, foreign, skipped, sent, sendFailures, resets;
     volatile bool disposed;
 
     private protected RoomsTransport(ChatChannel channel, string account, string creator, ChannelSecretName secret, string cursorPath,
@@ -50,8 +52,7 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
         sends = new(sendsPerMinute, TimeSpan.FromMinutes(1), this.clock);
         polls = new(pollsPerMinute, TimeSpan.FromMinutes(1), this.clock);
         // An injected handler (offline fakes) is left to its owner; the production handler is owned and locked down.
-        http = handler is null ? new HttpMessageInvoker(ChannelHttp.CreateHandler(proxy), disposeHandler: true)
-                               : new HttpMessageInvoker(handler, disposeHandler: false);
+        http = handler is null ? new ChannelSender(ChannelHttp.CreateHandler(proxy), owned: true) : new ChannelSender(handler, owned: false);
         try { cursor = TransportCursor.Open(cursorPath, channel, account); }
         catch { http.Dispose(); throw; }
     }
@@ -75,7 +76,7 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
         {
             lock (state)
                 return new(Channel, lastFault, lastPoll, cooldownUntil > clock.GetUtcNow() ? cooldownUntil : null, pollCount, eventCount, foreign,
-                    skipped, sent, sendFailures);
+                    skipped, sent, sendFailures, resets);
         }
     }
 
@@ -139,6 +140,17 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
         }
     }
 
+    // True while the store still holds exactly this credential.
+    bool Current(string digest)
+    {
+        try
+        {
+            using var secret = secrets.Read(secretName);
+            return secret is not null && secret.Digest() == digest;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
+
     void Note(TransportFault fault) { lock (state) lastFault = fault; }
 
     public async Task<IReadOnlyList<InboundEvent>> ReceiveAsync(CancellationToken cancellation)
@@ -153,13 +165,23 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
             // The worker asks again only after handling the previous batch: that batch is now safe to confirm.
             if (pending is long next)
             {
-                try { cursor.Advance(next); }
+                try
+                {
+                    if (pendingReset) cursor.Reseat(next);
+                    else cursor.Advance(next);
+                }
                 catch (Exception e) when (e is not OutOfMemoryException) { throw new ChannelTransportException(TransportFault.StateUnavailable); }
-                pending = null;
+                pending = null; pendingReset = false;
             }
             bool confirmed = verified == digest || await VerifyAsync(credential, cancellation).ConfigureAwait(false);
             lock (state) pollCount++;
-            var result = await PollAsync(credential, cursor.Offset, cancellation).ConfigureAwait(false);
+            PollResult result;
+            // A provider body the parser did not anticipate is a malformed response, never a raw exception.
+            try { result = await PollAsync(credential, cursor.Offset, cancellation).ConfigureAwait(false); }
+            catch (InvalidOperationException) { throw new ChannelTransportException(TransportFault.Malformed); }
+            // Revoked or rotated while the poll was in flight: nothing from it is delivered or confirmed.
+            if (!Current(digest)) throw new ChannelTransportException(TransportFault.CredentialUnavailable);
+            if (result.Reset) { pendingReset = true; lock (state) resets++; }
             if (result.Next is long position && position != cursor.Offset) pending = position;
             if (confirmed || result.IdentityConfirmed) verified = digest;
             lock (state) { eventCount += result.Events.Count; lastPoll = clock.GetUtcNow(); lastFault = TransportFault.None; }
@@ -181,7 +203,8 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
             // Only through an account whose identity a poll has confirmed for this exact credential.
             if (verified != digest) throw new ChannelTransportException(TransportFault.IdentityMismatch);
             if (!sends.TryAcquire()) throw new ChannelTransportException(TransportFault.RateLimited);
-            await DeliverAsync(credential, text, cancellation).ConfigureAwait(false);
+            try { await DeliverAsync(credential, text, cancellation).ConfigureAwait(false); }
+            catch (InvalidOperationException) { throw new ChannelTransportException(TransportFault.UncertainDelivery); }
             lock (state) { sent++; lastFault = TransportFault.None; }
         }
         catch (ChannelTransportException e) { lock (state) sendFailures++; Note(e.Fault); throw; }
