@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Poe.Artifacts;
@@ -33,11 +34,10 @@ internal sealed class SyntheticReport
 
     string ResourceId => "artifact." + reference.ArtifactId.ToString("N");
 
-    internal static SyntheticReport Publish(string directory, Caller owner, Guid project, Guid room, Guid turn, string answer)
+    internal static SyntheticReport Publish(string directory, Caller owner, ArtifactOrigin origin, string answer)
     {
         if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 4096 || SecretScan.Matches(answer))
             throw new ContractException(ErrorCode.Denied);
-        var origin = new ArtifactOrigin(project, room, turn, ArtifactKind.Report);
         using var db = Open(directory, create: true);
         var store = new ArtifactStore(db, (caller, recorded, action, _) =>
             caller == owner && recorded == origin && action == ArtifactAction.Publish);
@@ -81,6 +81,7 @@ internal sealed class SyntheticReport
                 var item = new FileInfo(file);
                 if ((File.GetAttributes(file) & FileAttributes.Directory) != 0) throw new IOException("Unexpected artifact store directory.");
                 RoomsPilot.CheckPrivate(item);
+                RequireSingleLink(file);
             }
             catch (FileNotFoundException) { }
         }
@@ -98,4 +99,33 @@ internal sealed class SyntheticReport
         try { db.Open(); return db; }
         catch { db.Dispose(); throw; }
     }
+
+    static void RequireSingleLink(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var file = OperatorFile.OpenRead(path, FileShare.ReadWrite | FileShare.Delete);
+            return;
+        }
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Synthetic reports require Windows or Linux.");
+        const int CurrentDirectory = -100, NoFollow = 0x100;
+        const uint TypeAndLinks = 0x5;
+        const int TypeMask = 0xf000, Regular = 0x8000;
+        if (Statx(CurrentDirectory, path, NoFollow, TypeAndLinks, out var data) != 0 ||
+            (data.Mask & TypeAndLinks) != TypeAndLinks || (data.Mode & TypeMask) != Regular || data.Links != 1)
+            throw new UnauthorizedAccessException("Unsafe artifact store file.");
+    }
+
+    // Linux statx has a fixed 256-byte layout across architectures.
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    struct FileStatus
+    {
+        [FieldOffset(0)] public uint Mask;
+        [FieldOffset(16)] public uint Links;
+        [FieldOffset(28)] public ushort Mode;
+    }
+
+    [DllImport("libc", EntryPoint = "statx")]
+    static extern int Statx(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, out FileStatus data);
 }

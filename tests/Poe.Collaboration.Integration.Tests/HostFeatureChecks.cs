@@ -76,6 +76,11 @@ internal static class HostFeatureChecks
             Check(Read(",\"ConfigVersion\":2,\"Features\":{}").Features == new RoomsPilot.FeatureOptions(), "an empty v2 feature object requests no extensions");
             Check(Read(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true}").Features?.SyntheticRoom == true,
                 "the protected v2 configuration opts into the synthetic workspace");
+            var seat = new RoomsPilot.SeatOptions("codex", Guid.NewGuid(), Guid.NewGuid(), "fixture-model",
+                "S-1-5-21-100-200-300-1001", @"C:\Fixture\codex.exe", new string('a', 64));
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
+                e => e.Message == "The synthetic room requires a configuration without live seats.",
+                "the protected configuration refuses a synthetic room combined with a live seat");
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"AdditionalProviders\":true}",
                 e => e.Message == unavailable, "the synthetic host refuses additional provider activation");
             var off = Read(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":false,\"AdditionalProviders\":false}");

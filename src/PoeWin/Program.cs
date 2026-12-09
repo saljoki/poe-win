@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
@@ -325,8 +326,24 @@ internal static class RoomsPilot
         using var certificates = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         certificates.Open(OpenFlags.ReadOnly);
         using var server = FindServerCertificate(certificates.Certificates, options.ServerCertificate);
-        await using var host = await BuildAsync(options, server, Path.Combine(root, "data"), seats);
+        await using var host = await BuildForServiceAsync(options, server, Path.Combine(root, "data"), seats);
         return await RunMonitoredAsync(host, host.Services.GetRequiredService<PilotPump>());
+    }
+
+    static async Task<WebApplication> BuildForServiceAsync(Options options, X509Certificate2 server, string data,
+        IReadOnlyList<SeatActivation> seats)
+    {
+        if (options.Features?.SyntheticRoom != true) return await BuildAsync(options, server, data, seats);
+        // Before the web host starts, forward a console stop to the active synthetic claim.
+        using var stop = new CancellationTokenSource();
+        void OnStop(object? sender, ConsoleCancelEventArgs args)
+        {
+            args.Cancel = true;
+            stop.Cancel();
+        }
+        Console.CancelKeyPress += OnStop;
+        try { return await BuildAsync(options, server, data, seats, syntheticCancellation: stop.Token); }
+        finally { Console.CancelKeyPress -= OnStop; }
     }
 
     internal static Options ReadOptions(FileInfo file)
@@ -590,7 +607,8 @@ internal static class RoomsPilot
     }
 
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
-        IReadOnlyList<SeatActivation>? seats = null)
+        IReadOnlyList<SeatActivation>? seats = null, SyntheticWorkspaceHooks? syntheticHooks = null,
+        CancellationToken syntheticCancellation = default, IServer? listenerOverride = null)
     {
         Validate(options);
         seats ??= [];
@@ -627,6 +645,7 @@ internal static class RoomsPilot
                 ClientCertificateValidation = (peer, _, _) => OperatorConsole.Authorized(peer, options.OperatorCertificate)
             }));
         });
+        if (listenerOverride is not null) builder.Services.AddSingleton(listenerOverride);
         builder.Services.AddSingleton<IRoomStore>(_ => OpenRoomStore(data));
         // With one seat the second participant is the first synthetic one (decision 21).
         var synthetic = Ids.Take(2 - seats.Count).ToArray();
@@ -652,7 +671,7 @@ internal static class RoomsPilot
         builder.Services.AddSingleton<PilotPump>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
         if (options.Features?.SyntheticRoom == true)
-            builder.Services.AddSingleton<IWorkspaceProvider>(_ => new SyntheticWorkspace(actor));
+            builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks));
         var app = builder.Build();
         try
         {
@@ -662,7 +681,10 @@ internal static class RoomsPilot
             app.MapRooms(origin, engine, Authenticate);
             if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
             {
-                await workspace.StartAsync(origin, options.Features!.Artifacts ? data : null, CancellationToken.None);
+                syntheticCancellation.ThrowIfCancellationRequested();
+                // Publication completes before RunMonitoredAsync can start the listener.
+                if (options.Features!.Artifacts) workspace.PublishReport(data);
+                syntheticCancellation.ThrowIfCancellationRequested();
                 app.MapWorkspace(origin, workspace, Authenticate);
                 Console.WriteLine(workspace.ReadSynthesis(actor));
             }

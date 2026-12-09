@@ -1,24 +1,31 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
+using PoeWin;
 
 internal static class SyntheticWorkspaceChecks
 {
+    const string ReportFile = "synthetic-reports.sqlite";
+
+    static void Check(bool condition, string text)
+    {
+        if (!condition) throw new InvalidOperationException("FAIL " + text);
+        Console.WriteLine("PASS " + text);
+    }
+
     internal static async Task Run(X509Certificate2 server, X509Certificate2 peer, X509Certificate2 stranger, bool loopback)
     {
-        static void Check(bool condition, string text)
-        {
-            if (!condition) throw new InvalidOperationException(text);
-            Console.WriteLine("PASS " + text);
-        }
-
         var path = Integration.PrivateDirectory();
         try
         {
@@ -31,7 +38,11 @@ internal static class SyntheticWorkspaceChecks
             }
             var config = new RoomsPilot.Options(true, port, server.GetCertHashString(HashAlgorithmName.SHA256),
                 peer.GetCertHashString(HashAlgorithmName.SHA256), ConfigVersion: 2, Features: new(SyntheticRoom: true));
-            await CheckReport(config, server, peer, loopback);
+            await SyntheticFaultChecks.Run(config, server);
+            var reports = config with { Features = new(SyntheticRoom: true, Artifacts: true) };
+            await CheckRefusedPublication(reports, server);
+            await CheckReport(reports, server, peer, loopback);
+            await CheckReportDirectoryLink(new Uri($"https://127.0.0.1:{port}/"));
             await using var host = await RoomsPilot.BuildAsync(config, server, path);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
             var actor = host.Services.GetRequiredService<Caller>();
@@ -62,7 +73,7 @@ internal static class SyntheticWorkspaceChecks
                 throw new InvalidOperationException("workspace accepted an unsupported approval");
             }
             catch (ContractException error) when (error.Code == ErrorCode.Denied) { }
-            Check(!File.Exists(Path.Combine(path, "synthetic-reports.sqlite")), "artifact opt-out never creates a report database");
+            Check(!File.Exists(Path.Combine(path, ReportFile)), "artifact opt-out never creates a report database");
             if (!loopback) return;
             var origin = new Uri($"https://127.0.0.1:{port}/");
             await host.StartAsync();
@@ -92,8 +103,13 @@ internal static class SyntheticWorkspaceChecks
         var path = Integration.PrivateDirectory();
         try
         {
-            var dbPath = Path.Combine(path, "synthetic-reports.sqlite");
-            await using var host = await RoomsPilot.BuildAsync(config with { Features = new(SyntheticRoom: true, Artifacts: true) }, server, path);
+            var dbPath = Path.Combine(path, ReportFile);
+            Exception? readError = null;
+            Guid settledTurn = Guid.Empty;
+            var hooks = new SyntheticWorkspaceHooks(
+                AfterSettlement: (state, _, _) => settledTurn = state.Items[^1].Item.ItemId,
+                BeforeReportRead: () => { if (readError is not null) throw readError; });
+            await using var host = await RoomsPilot.BuildAsync(config, server, path, syntheticHooks: hooks);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
             var actor = host.Services.GetRequiredService<Caller>();
             using var client = loopback ? Integration.Client(new Uri($"https://127.0.0.1:{config.Port}/"), server, peer) : null;
@@ -107,10 +123,9 @@ internal static class SyntheticWorkspaceChecks
             async Task Withheld(string description)
             {
                 var next = await Read();
-                if (next.Engineering.Enabled || !next.Engineering.Artifacts.IsEmpty || next.Rooms.Single().ArtifactCount != 0 ||
-                    !next.Engineering.DisabledReason.Contains("could not be verified", StringComparison.Ordinal))
-                    throw new InvalidOperationException("The workspace retained unverified report data.");
-                Console.WriteLine("PASS " + description);
+                Check(!next.Engineering.Enabled && !next.Surfaces.Single(s => s.Id == WorkspaceSurfaces.Engineering).Enabled &&
+                    next.Engineering.Artifacts.IsEmpty && next.Rooms.Single().ArtifactCount == 0 &&
+                    next.Engineering.DisabledReason == "The local report is unavailable or could not be verified.", description);
             }
             var snapshot = await Read();
             var room = snapshot.Rooms.Single();
@@ -120,16 +135,39 @@ internal static class SyntheticWorkspaceChecks
                 report.ContentDigest != Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(report.Title))))
                 throw new InvalidOperationException("The workspace did not show the scoped, verified synthesis.");
             Console.WriteLine("PASS scoped artifact contains the actual digest-verified synthetic synthesis");
+
+            readError = new ArgumentException("private-report-read-detail");
+            await Withheld("an unexpected report read error clears the card and count with a fixed reason");
             try
             {
                 await workspace.GetOverviewAsync(new(Guid.NewGuid()), default);
                 throw new InvalidOperationException("Foreign caller read the report.");
             }
             catch (ContractException e) when (e.Code == ErrorCode.Unauthorized) { }
+            readError = new OperationCanceledException();
+            try
+            {
+                await workspace.GetOverviewAsync(actor, default);
+                throw new InvalidOperationException("Report verification swallowed cancellation.");
+            }
+            catch (OperationCanceledException) { Console.WriteLine("PASS report verification preserves cancellation"); }
+            readError = null;
+            Check((await Read()).Engineering.Artifacts.Single().ContentDigest == report.ContentDigest,
+                "report verification resumes after a transient read error");
+
+            var alias = Path.Combine(path, "report-hard-link");
+            CreateHardLink(alias, dbPath);
+            await Withheld("a valid report database with an extra hard link is withheld");
+            File.Delete(alias);
+            Check((await Read()).Engineering.Artifacts.Single().ContentDigest == report.ContentDigest,
+                "the same report verifies once its extra hard link is removed");
 
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
             db.Open();
             using var change = db.CreateCommand();
+            change.CommandText = "SELECT turn FROM artifacts";
+            Check(settledTurn != Guid.Empty && change.ExecuteScalar() as string == settledTurn.ToString("D"),
+                "the persisted report origin is the settled C15 synthesis turn");
             change.CommandText = "UPDATE artifacts SET content=X'41'";
             if (change.ExecuteNonQuery() != 1) throw new InvalidOperationException("Missing persisted report.");
             await Withheld("the next successful overview clears a report with corrupt bytes");
@@ -142,15 +180,130 @@ internal static class SyntheticWorkspaceChecks
             if (File.Exists(dbPath)) throw new InvalidOperationException("Reading a missing report created an empty database.");
             if (!OperatingSystem.IsWindows())
             {
-                var outside = Path.Combine(path, "foreign-report");
-                File.WriteAllText(outside, "sentinel");
-                File.CreateSymbolicLink(dbPath, outside);
+                var target = Path.Combine(path, "foreign-report");
+                File.WriteAllText(target, "sentinel");
+                File.CreateSymbolicLink(dbPath, target);
                 await Withheld("a linked report database produces a withheld overview");
-                if (File.ReadAllText(outside) != "sentinel") throw new InvalidOperationException("Linked report target changed.");
+                if (File.ReadAllText(target) != "sentinel") throw new InvalidOperationException("Linked report target changed.");
             }
             if (loopback) await host.StopAsync();
         }
         finally { Directory.Delete(path, true); }
     }
 
+    static async Task CheckRefusedPublication(RoomsPilot.Options config, X509Certificate2 server)
+    {
+        var path = Integration.PrivateDirectory();
+        try
+        {
+            var listener = new ListenerProbe();
+            bool settled = false;
+            var hooks = new SyntheticWorkspaceHooks(
+                Decorate: adapter => new OversizedReportAdapter(adapter),
+                AfterSettlement: (state, _, _) => settled = state.Items.Count == 4 && state.Items[^1].Status == TurnStatus.Success);
+            using var output = new StringWriter();
+            var stdout = Console.Out;
+            bool denied = false;
+            try
+            {
+                Console.SetOut(output);
+                await using var host = await RoomsPilot.BuildAsync(config, server, path, syntheticHooks: hooks,
+                    listenerOverride: listener);
+            }
+            catch (ContractException error) when (error.Code == ErrorCode.Denied) { denied = true; }
+            finally { Console.SetOut(stdout); }
+            Check(settled && denied && !listener.Started && !File.Exists(Path.Combine(path, ReportFile)) &&
+                !output.ToString().Contains(new string('λ', 32), StringComparison.Ordinal),
+                "publication refuses a settled oversized synthesis before starting the listener or storing the report");
+        }
+        finally { Directory.Delete(path, true); }
+    }
+
+    // Observe the same server-start boundary as Kestrel without binding an actual socket.
+    sealed class ListenerProbe : IServer
+    {
+        public bool Started { get; private set; }
+        public IFeatureCollection Features { get; } = new FeatureCollection();
+
+        public Task StartAsync<TContext>(IHttpApplication<TContext> application, CancellationToken cancellationToken) where TContext : notnull
+        {
+            Started = true;
+            throw new InvalidOperationException("The listener started before report publication.");
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    sealed class OversizedReportAdapter(IProviderAdapter inner) : IProviderAdapter
+    {
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => inner.DiscoverAsync(ct);
+        public Task<ProviderHealth> HealthAsync(CancellationToken ct) => inner.HealthAsync(ct);
+
+        public Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct) => request.Purpose == TurnPurpose.Synthesis
+            ? Task.FromResult(new TurnResult(TurnStatus.Success, new string('λ', 2049), null, null, []))
+            : inner.InvokeAsync(request, ct);
+    }
+
+    static async Task CheckReportDirectoryLink(Uri origin)
+    {
+        var root = Integration.PrivateDirectory();
+        var data = Integration.PrivateDirectory();
+        try
+        {
+            var alias = Path.Combine(root, "alias");
+            Directory.CreateDirectory(alias);
+            var reportData = Path.Combine(alias, "data");
+            Directory.Move(data, reportData);
+            var actor = new Caller(Guid.NewGuid());
+            var workspace = await SyntheticWorkspace.StartAsync(actor, origin, default);
+            workspace.PublishReport(reportData);
+            var digest = (await workspace.GetOverviewAsync(actor, default)).Engineering.Artifacts.Single().ContentDigest;
+            var target = Path.Combine(root, "target");
+            Directory.Move(alias, target);
+            if (OperatingSystem.IsWindows())
+            {
+                var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"))
+                {
+                    WorkingDirectory = root, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                foreach (var arg in new[] { "/d", "/c", "mklink", "/J", "alias", "target" }) start.ArgumentList.Add(arg);
+                using var command = Process.Start(start) ?? throw new IOException("Could not launch the junction fixture.");
+                await command.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                if (command.ExitCode != 0) throw new IOException("Could not create the report directory junction.");
+            }
+            else Directory.CreateSymbolicLink(alias, target);
+            try
+            {
+                if (!File.GetAttributes(alias).HasFlag(FileAttributes.ReparsePoint) ||
+                    !File.Exists(Path.Combine(reportData, ReportFile)))
+                    throw new InvalidOperationException("The linked report directory fixture is invalid.");
+                var withheld = await workspace.GetOverviewAsync(actor, default);
+                Check(!withheld.Engineering.Enabled && withheld.Engineering.Artifacts.IsEmpty && withheld.Rooms.Single().ArtifactCount == 0,
+                    OperatingSystem.IsWindows() ? "a Windows junction in the report database's parent path withholds its card"
+                        : "a symlink in the report database's parent path withholds its card");
+            }
+            finally { Directory.Delete(alias); }
+            Directory.Move(target, alias);
+            Check((await workspace.GetOverviewAsync(actor, default)).Engineering.Artifacts.Single().ContentDigest == digest,
+                "the original report verifies after restoring its actual directory");
+        }
+        finally
+        {
+            if (Directory.Exists(data)) Directory.Delete(data, true);
+            Directory.Delete(root, true);
+        }
+    }
+
+    static void CreateHardLink(string link, string target)
+    {
+        bool created = OperatingSystem.IsWindows() ? CreateHardLinkW(link, target, IntPtr.Zero) : Link(target, link) == 0;
+        if (!created) throw new IOException("Could not create the report hard link.");
+    }
+
+    [DllImport("kernel32", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern bool CreateHardLinkW(string link, string target, IntPtr security);
+
+    [DllImport("libc", EntryPoint = "link")]
+    static extern int Link([MarshalAs(UnmanagedType.LPUTF8Str)] string target, [MarshalAs(UnmanagedType.LPUTF8Str)] string link);
 }
