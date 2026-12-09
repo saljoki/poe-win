@@ -121,9 +121,32 @@ public sealed class PersonalMemoryStore : IDisposable
         using (var pragma = Connection.CreateCommand())
         {
             pragma.CommandText = isFileBacked
-                ? "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;"
-                : "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;";
+                ? "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;"
+                : "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;";
             pragma.ExecuteNonQuery();
+        }
+
+        // Verify critical durability and wipe pragmas took effect (fail closed if overridden or unsupported).
+        long ReadPragmaInt(string name)
+        {
+            using var check = Connection.CreateCommand();
+            check.CommandText = $"PRAGMA {name};";
+            return Convert.ToInt64(check.ExecuteScalar());
+        }
+
+        if (ReadPragmaInt("secure_delete") != 1)
+            throw new InvalidOperationException("Personal memory requires SQLite secure_delete=ON.");
+        if (ReadPragmaInt("synchronous") != 3)
+            throw new InvalidOperationException("Personal memory requires SQLite synchronous=EXTRA.");
+        if (ReadPragmaInt("foreign_keys") != 1)
+            throw new InvalidOperationException("Personal memory requires SQLite foreign_keys=ON.");
+        if (isFileBacked)
+        {
+            using var modeCheck = Connection.CreateCommand();
+            modeCheck.CommandText = "PRAGMA journal_mode;";
+            string? journalMode = modeCheck.ExecuteScalar()?.ToString();
+            if (!string.Equals(journalMode, "delete", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Personal memory requires SQLite journal_mode=DELETE.");
         }
 
         using var tx = Connection.BeginTransaction();
@@ -176,6 +199,7 @@ public sealed class PersonalMemoryStore : IDisposable
                 CREATE INDEX idx_personal_notes_owner_topic ON personal_notes(owner_operator_id, topic_key);
 
                 CREATE VIRTUAL TABLE personal_words USING fts5(title, body, topic_key);
+                INSERT INTO personal_words(personal_words, rank) VALUES('secure-delete', 1);
 
                 CREATE TRIGGER add_personal_words AFTER INSERT ON personal_notes BEGIN
                     INSERT INTO personal_words(rowid, title, body, topic_key)
@@ -227,6 +251,12 @@ public sealed class PersonalMemoryStore : IDisposable
         else if (version != SchemaVersion || owner != ApplicationId)
         {
             throw new InvalidOperationException("Unsupported or unrelated personal memory database schema.");
+        }
+        else
+        {
+            // Ensure FTS5 secure-delete is enabled even on pre-existing v1 stores.
+            cmd.CommandText = "INSERT INTO personal_words(personal_words, rank) VALUES('secure-delete', 1);";
+            cmd.ExecuteNonQuery();
         }
 
         tx.Commit();

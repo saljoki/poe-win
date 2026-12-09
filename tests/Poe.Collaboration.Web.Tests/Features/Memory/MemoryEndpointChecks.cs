@@ -76,7 +76,8 @@ public static class MemoryEndpointChecks
     static async Task<(WebApplication App, Uri Origin, HttpClient Client)> StartHostAsync(
         IMemoryManagementService service,
         Func<HttpContext, ValueTask<Caller?>> auth,
-        MemoryFeatureOptions? options = null)
+        MemoryFeatureOptions? options = null,
+        Action<HttpContext>? mutateContext = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -102,6 +103,14 @@ public static class MemoryEndpointChecks
         builder2.Logging.ClearProviders();
         builder2.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, boundOrigin.Port));
         var app2 = builder2.Build();
+        if (mutateContext is not null)
+        {
+            app2.Use(async (ctx, next) =>
+            {
+                mutateContext(ctx);
+                await next();
+            });
+        }
         app2.MapMemoryFeature(boundOrigin, service, auth, options);
         await app2.StartAsync();
 
@@ -156,11 +165,13 @@ public static class MemoryEndpointChecks
     {
         var op = new Caller(Guid.NewGuid());
         Caller? currentCaller = null;
+        Action<HttpContext>? contextOverride = null;
         var svc = new InMemoryManagementFixture(op);
         var (app, origin, client) = await StartHostAsync(
             svc,
             _ => ValueTask.FromResult(currentCaller),
-            new MemoryFeatureOptions(Enabled: true));
+            new MemoryFeatureOptions(Enabled: true),
+            mutateContext: ctx => contextOverride?.Invoke(ctx));
         try
         {
             // Unauthenticated -> 401
@@ -173,8 +184,25 @@ public static class MemoryEndpointChecks
             var sysResp = await client.GetAsync(MemoryEndpoints.MemoryApiPrefix + "/state");
             Assert(sysResp.StatusCode == HttpStatusCode.Unauthorized, "System caller must be 401");
 
+            // Guid.Empty caller -> 401 (kills Guid.Empty caller mutant)
+            currentCaller = new Caller(Guid.Empty);
+            var emptyResp = await client.GetAsync(MemoryEndpoints.MemoryApiPrefix + "/state");
+            Assert(emptyResp.StatusCode == HttpStatusCode.Unauthorized, "Guid.Empty caller must be 401");
+
             // Authenticated operator
             currentCaller = op;
+
+            // Non-loopback peer -> 403 (kills loopback peer check mutant)
+            contextOverride = ctx => ctx.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.5");
+            var nonLoopbackResp = await client.GetAsync(MemoryEndpoints.MemoryApiPrefix + "/state");
+            contextOverride = null;
+            Assert(nonLoopbackResp.StatusCode == HttpStatusCode.Forbidden, "Non-loopback RemoteIpAddress must be 403");
+
+            // Wrong scheme -> 403 (kills scheme check mutant)
+            contextOverride = ctx => ctx.Request.Scheme = "https";
+            var badSchemeResp = await client.GetAsync(MemoryEndpoints.MemoryApiPrefix + "/state");
+            contextOverride = null;
+            Assert(badSchemeResp.StatusCode == HttpStatusCode.Forbidden, "Mismatched request scheme must be 403");
 
             // Wrong Host -> 403
             var badHost = new HttpRequestMessage(HttpMethod.Get, MemoryEndpoints.MemoryApiPrefix + "/state");
@@ -195,6 +223,13 @@ public static class MemoryEndpointChecks
             noCsrfDel.Headers.Add("X-Poe-Confirm-Delete", "1");
             Assert((await client.SendAsync(noCsrfDel)).StatusCode == HttpStatusCode.Forbidden, "DELETE without Origin/CSRF must be 403");
 
+            // Wrong X-Poe-Operator value (present but != "1") -> 403 (kills X-Poe-Operator value mutant)
+            var badOperatorHeader = JsonReq(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/consent", origin,
+                new { schemaVersion = 1, data = new { idempotencyKey = Guid.NewGuid().ToString("D"), granted = true } }, withCsrf: false);
+            badOperatorHeader.Headers.Add("Origin", origin.GetLeftPart(UriPartial.Authority));
+            badOperatorHeader.Headers.Add("X-Poe-Operator", "0");
+            Assert((await client.SendAsync(badOperatorHeader)).StatusCode == HttpStatusCode.Forbidden, "POST with X-Poe-Operator != 1 must be 403");
+
             // Cross-origin Origin header -> 403
             var badOrigin = JsonReq(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/consent", origin,
                 new { schemaVersion = 1, data = new { idempotencyKey = Guid.NewGuid().ToString("D"), granted = true } }, withCsrf: false);
@@ -205,6 +240,11 @@ public static class MemoryEndpointChecks
             // DELETE without X-Poe-Confirm-Delete: 1 -> 403
             var unconfirmedDel = JsonReq(HttpMethod.Delete, $"{MemoryEndpoints.MemoryApiPrefix}/notes/{Guid.NewGuid():D}?expectedVersion=1", origin);
             Assert((await client.SendAsync(unconfirmedDel)).StatusCode == HttpStatusCode.Forbidden, "DELETE without X-Poe-Confirm-Delete must be 403");
+
+            // DELETE with wrong X-Poe-Confirm-Delete value (present but != "1") -> 403 (kills X-Poe-Confirm-Delete value mutant)
+            var badConfirmDel = JsonReq(HttpMethod.Delete, $"{MemoryEndpoints.MemoryApiPrefix}/notes/{Guid.NewGuid():D}?expectedVersion=1", origin);
+            badConfirmDel.Headers.Add("X-Poe-Confirm-Delete", "0");
+            Assert((await client.SendAsync(badConfirmDel)).StatusCode == HttpStatusCode.Forbidden, "DELETE with X-Poe-Confirm-Delete != 1 must be 403");
 
             // Non-JSON content-type -> 400
             var plainText = new HttpRequestMessage(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/consent");
@@ -271,11 +311,17 @@ public static class MemoryEndpointChecks
             new MemoryFeatureOptions(Enabled: true));
         try
         {
+            // Grant consent first so endpoint-level guards (not fixture consent refusal!) are exercised and verified via CallCount.
+            var grantResp = await client.SendAsync(JsonReq(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/consent", origin,
+                new { schemaVersion = 1, data = new { idempotencyKey = Guid.NewGuid().ToString("D"), granted = true } }));
+            Assert(grantResp.StatusCode == HttpStatusCode.OK, "Consent grant must succeed before isolation checks");
+            int baselineCalls = svc.CallCount;
+
             // Invalid scope query -> 400
             Assert((await client.GetAsync(MemoryEndpoints.MemoryApiPrefix + "/notes?scope=all")).StatusCode == HttpStatusCode.BadRequest,
                 "Merged/unknown scope query must be 400");
 
-            // Attempt creating personal note into project scope -> 403
+            // Attempt creating personal note into project scope -> 403 at endpoint (kills scope != personal mutant)
             var projCreate = JsonReq(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/notes", origin, new
             {
                 schemaVersion = 1,
@@ -296,8 +342,9 @@ public static class MemoryEndpointChecks
                 }
             });
             Assert((await client.SendAsync(projCreate)).StatusCode == HttpStatusCode.Forbidden, "Creating note in project scope must be 403");
+            Assert(svc.CallCount == baselineCalls, "Project-scope create must be refused before reaching backing service");
 
-            // Attempt external-account ingestion -> 403
+            // Attempt external-account ingestion -> 403 at endpoint (kills externalAccountSource mutant)
             var extIngest = JsonReq(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/notes", origin, new
             {
                 schemaVersion = 1,
@@ -319,11 +366,60 @@ public static class MemoryEndpointChecks
                 }
             });
             Assert((await client.SendAsync(extIngest)).StatusCode == HttpStatusCode.Forbidden, "Connected-account ingestion must be 403");
+            Assert(svc.CallCount == baselineCalls, "External-account create must be refused before reaching backing service");
+
+            // Attempt create with explicitOperatorApproval = false -> 400 at endpoint (kills explicitOperatorApproval mutant)
+            var unapprovedCreate = JsonReq(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/notes", origin, new
+            {
+                schemaVersion = 1,
+                data = new
+                {
+                    idempotencyKey = Guid.NewGuid().ToString("D"),
+                    noteId = Guid.NewGuid().ToString("D"),
+                    scope = "personal",
+                    kind = "note",
+                    title = "Unapproved",
+                    body = "Must fail",
+                    classification = "private",
+                    validUntil = "2026-07-01",
+                    retainUntil = "2026-09-01",
+                    disclosureMode = "localOnly",
+                    provenanceKind = "operatorDirect",
+                    explicitOperatorApproval = false
+                }
+            });
+            Assert((await client.SendAsync(unapprovedCreate)).StatusCode == HttpStatusCode.BadRequest, "explicitOperatorApproval=false must be 400");
+            Assert(svc.CallCount == baselineCalls, "Unapproved create must be refused before reaching backing service");
+
+            // Attempt create with unknown JSON property -> 400 at endpoint (kills unknown-key on create mutant)
+            var unknownKeyCreate = JsonReq(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/notes", origin, new
+            {
+                schemaVersion = 1,
+                data = new
+                {
+                    idempotencyKey = Guid.NewGuid().ToString("D"),
+                    noteId = Guid.NewGuid().ToString("D"),
+                    scope = "personal",
+                    kind = "note",
+                    title = "Unknown",
+                    body = "Must fail",
+                    classification = "private",
+                    validUntil = "2026-07-01",
+                    retainUntil = "2026-09-01",
+                    disclosureMode = "localOnly",
+                    provenanceKind = "operatorDirect",
+                    explicitOperatorApproval = true,
+                    rogueField = "nope"
+                }
+            });
+            Assert((await client.SendAsync(unknownKeyCreate)).StatusCode == HttpStatusCode.BadRequest, "Unknown JSON key on create must be 400");
+            Assert(svc.CallCount == baselineCalls, "Unknown-key create must be refused before reaching backing service");
 
             // Attempt project export via personal export endpoint -> 403
             var projExport = JsonReq(HttpMethod.Post, MemoryEndpoints.MemoryApiPrefix + "/export", origin,
                 new { schemaVersion = 1, data = new { scope = "project" } });
             Assert((await client.SendAsync(projExport)).StatusCode == HttpStatusCode.Forbidden, "Project export via personal export route must be 403");
+            Assert(svc.CallCount == baselineCalls, "Project export must be refused before reaching backing service");
         }
         finally
         {

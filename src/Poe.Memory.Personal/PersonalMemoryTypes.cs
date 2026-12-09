@@ -344,7 +344,7 @@ internal static class PersonalValidation
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
     static readonly Regex CredentialRegex = new(
-        @"\b(?:(?:gh[pousr]_|github_pat_|sk-ant-|sk-|xai-)[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|\b(?:access_token|refresh_token|id_token|client_secret|api_key|aws_secret_access_key)\s*[""']?\s*[:=]|\bauthorization\s*:\s*bearer\s+[A-Za-z0-9._~+/=-]{8,}",
+        @"(?:^|[^A-Za-z0-9-])(?:(?:gh[pousr]_|github_pat_|glpat-|sk-ant-|sk_live_|sk_test_|sk-|xai-)[A-Za-z0-9_-]{16,}|(?:hf_|npm_)[A-Za-z0-9]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|(?:^|[^A-Za-z0-9])(?:password|passwd|client_secret|api_key|access_token|refresh_token|id_token|aws_secret_access_key|token)\s*[""']?\s*[:=]\s*[""']?[^\s""']{6,}|(?:^|[^A-Za-z0-9])bearer\s+[A-Za-z0-9._~+/=-]{12,}",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking);
 
     public static void ValidateTitle(string value) => ValidateBoundedUtf8(value, 200);
@@ -363,8 +363,26 @@ internal static class PersonalValidation
             throw new ContractException(ErrorCode.Unauthorized);
     }
 
+    static string StripZeroWidth(string text)
+    {
+        foreach (char c in text)
+        {
+            if (c is '\u200B' or '\u200C' or '\u200D' or '\uFEFF' or '\u2060' or '\u00AD')
+            {
+                var sb = new StringBuilder(text.Length);
+                foreach (char ch in text)
+                {
+                    if (ch is not ('\u200B' or '\u200C' or '\u200D' or '\uFEFF' or '\u2060' or '\u00AD'))
+                        sb.Append(ch);
+                }
+                return sb.ToString();
+            }
+        }
+        return text;
+    }
+
     public static bool ContainsCredentialLike(string? text) =>
-        !string.IsNullOrEmpty(text) && CredentialRegex.IsMatch(text);
+        !string.IsNullOrEmpty(text) && CredentialRegex.IsMatch(StripZeroWidth(text));
 
     public static bool ContainsCredentialInNote(PersonalNoteRecord note) =>
         ContainsCredentialLike(note.Title) ||

@@ -1,5 +1,8 @@
 using System.Collections.Immutable;
 using System.Net;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -31,6 +34,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("C28PolicyEnforcementAndPostLoopBudgetInvariantWithManyConflicts", () => { C28PolicyEnforcementAndPostLoopBudgetInvariantWithManyConflicts(); return Task.CompletedTask; }),
     ("ExportExcludesRetiredAndOtherOwners", () => { ExportExcludesRetiredAndOtherOwners(); return Task.CompletedTask; }),
     ("PrivateStorageGuardSymlinksPermissionsAndProjectAliasing", () => { PrivateStorageGuardSymlinksPermissionsAndProjectAliasing(); return Task.CompletedTask; }),
+    ("SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit", () => { SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit(); return Task.CompletedTask; }),
     ("EndToEndHttpWithRealPersonalStoreAndC14ProjectMemory", EndToEndHttpWithRealPersonalStoreAndC14ProjectMemoryAsync),
 };
 
@@ -239,13 +243,28 @@ static void OperatorConsentRequiredAndRevocationRevokesDisclosures()
     var packet = Wire.Decode<PersonalRecallPacket>(packetBytes);
     Assert(packet.Items.Count == 1 && packet.Items[0].NoteId == note.NoteId, "Expected recall while consented");
 
-    // Revoke consent -> writes AND recall immediately fail closed, AND active provider disclosures are revoked!
+    // Create two conflicting notes before revoking consent so ResolveConflict-without-consent can be verified too
+    var cNote1 = store.CreateNote(op, MakeProposal(op, now, "Theme conflict A", "Conflict option A", topicKey: "pref.theme"));
+    var cNote2 = store.CreateNote(op, MakeProposal(op, now, "Theme conflict B", "Conflict option B", topicKey: "pref.theme"));
+
+    // Revoke consent -> writes, conflict resolution, allowing disclosures, AND recall immediately fail closed!
     var revoked = store.RevokeConsent(op);
     Assert(!revoked.Granted && revoked.Revision == 2, "Consent should be revoked rev 2");
     Assert(store.ListProviderDisclosures(op).All(d => !d.Allowed), "RevokeConsent must atomically revoke active provider disclosures");
 
     AssertContractError(ErrorCode.Denied, () => store.RecallForAgent(recallReq, engine), "Recall after consent revoke");
     AssertContractError(ErrorCode.Denied, () => store.CreateNote(op, MakeProposal(op, now, "T2", "Body2")), "Create after consent revoke");
+    AssertContractError(ErrorCode.Denied, () => store.UpdateNote(op, new PersonalNoteUpdate(
+        note.NoteId, note.Version, "Updated while revoked", "Should fail",
+        Classification.Private, note.ValidUntil, note.RetainUntil)), "UpdateNote after consent revoke");
+    Assert(store.InspectNote(op, note.NoteId)!.Version == 1, "Failed UpdateNote must leave version unchanged");
+    AssertContractError(ErrorCode.Denied, () => store.ResolveConflict(op, new ConflictResolutionRequest(
+        cNote1.NoteId, cNote1.Version, [new SupersededNoteVersion(cNote2.NoteId, cNote2.Version)], "Should fail")),
+        "ResolveConflict after consent revoke");
+    Assert(store.InspectNote(op, cNote1.NoteId)!.ConflictState == ConflictState.Conflicting, "Failed ResolveConflict must leave conflict state unchanged");
+    AssertContractError(ErrorCode.Denied, () => store.SetProviderDisclosure(op, new(providerId, true, Classification.Private,
+        [PersonalNoteKind.Note], DateOnly.FromDateTime(now.UtcDateTime).AddDays(30))),
+        "SetProviderDisclosure(allowed: true) after consent revoke");
 
     // Re-granting consent MUST NOT silently re-enable previously allowed providers!
     store.GrantConsent(op);
@@ -257,7 +276,7 @@ static void OperatorConsentRequiredAndRevocationRevokesDisclosures()
     var inspected = store.InspectNote(op, note.NoteId);
     Assert(inspected is not null && inspected.NoteId == note.NoteId, "Owner can still inspect after revoking consent");
     var exported = store.Export(op);
-    Assert(exported.Notes.Length == 1 && !exported.Consent.Granted, "Owner can still export after revoking consent");
+    Assert(exported.Notes.Length == 3 && !exported.Consent.Granted, "Owner can still export after revoking consent");
     store.DeleteNote(op, note.NoteId, note.Version);
     Assert(store.InspectNote(op, note.NoteId) is null, "Owner can delete own note even while consent revoked");
 }
@@ -265,8 +284,10 @@ static void OperatorConsentRequiredAndRevocationRevokesDisclosures()
 static void CrossOperatorIsolationAndSystemCallerRefused()
 {
     var now = FixedClock();
+    var today = DateOnly.FromDateTime(now.UtcDateTime);
     var opA = new Caller(Guid.NewGuid());
     var opB = new Caller(Guid.NewGuid());
+    var providerId = Guid.NewGuid();
     var systemCaller = new Caller(Message.SystemSenderId);
 
     using var store = new PersonalMemoryStore(":memory:", new PersonalMemoryFeatureOptions(Enabled: true), () => now);
@@ -275,16 +296,39 @@ static void CrossOperatorIsolationAndSystemCallerRefused()
 
     store.GrantConsent(opA);
     store.GrantConsent(opB);
-    var noteA = store.CreateNote(opA, MakeProposal(opA, now, "Alpha secret preference", "Only for operator A", topicKey: "pref.alpha"));
+    store.SetProviderDisclosure(opA, new(providerId, true, Classification.Private, [PersonalNoteKind.Note], today.AddDays(30)));
+    store.SetProviderDisclosure(opB, new(providerId, true, Classification.Private, [PersonalNoteKind.Note], today.AddDays(30)));
+
+    var noteA = store.CreateNote(opA, MakeProposal(opA, now, "Alpha secret preference", "Only for operator A sharedrecallword",
+        topicKey: "pref.alpha", disclosureMode: PersonalDisclosureMode.ApprovedProvidersOnly));
 
     Assert(store.InspectNote(opB, noteA.NoteId) is null, "Op B cannot inspect Op A note");
-    Assert(store.SearchNotes(opB, "Alpha").IsEmpty, "Op B cannot search Op A note");
+    Assert(store.SearchNotes(opB, "Alpha").IsEmpty, "Op B cannot FTS-search Op A note");
+    Assert(store.SearchNotes(opB, query: null).IsEmpty, "Op B list-mode SearchNotes(null) must not return Op A notes");
+    Assert(store.SearchNotes(opB, query: "").IsEmpty, "Op B list-mode SearchNotes(\"\") must not return Op A notes");
     Assert(store.Export(opB).Notes.IsEmpty, "Op B export cannot contain Op A note");
+
+    // Two-owner RecallForAgent isolation: Op B with full consent/disclosure/grant must NOT recall Op A's ApprovedProvidersOnly note!
+    var (engineB, _, pinB, digestB, projB, roomB, turnB, polVerB) = CreatePolicyFixture(opB, providerId, now);
+    var packetB = Wire.Decode<PersonalRecallPacket>(store.RecallForAgent(
+        new PersonalRecallRequest(opB, projB, roomB, turnB, Classification.Private, polVerB,
+            pinB, digestB, 1, [PolicyCapabilities.MemoryPersonalRead], "personal.default", "sharedrecallword", 4096),
+        engineB));
+    Assert(packetB.Items.Count == 0, "Op B RecallForAgent must never return Op A's note");
 
     AssertContractError(ErrorCode.Conflict, () => store.DeleteNote(opB, noteA.NoteId, noteA.Version), "Op B cannot delete Op A note");
     AssertContractError(ErrorCode.Conflict, () => store.UpdateNote(opB, new PersonalNoteUpdate(
         noteA.NoteId, noteA.Version, "Hijack", "Hijack", Classification.Private, noteA.ValidUntil, noteA.RetainUntil)),
         "Op B cannot update Op A note");
+
+    // Cross-owner ResolveConflict supersede attack: Op B owns a note on the same topicKey and tries to supersede Op A's note!
+    var noteB = store.CreateNote(opB, MakeProposal(opB, now, "Op B note on same topic", "Owned by Op B", topicKey: "pref.alpha"));
+    AssertContractError(ErrorCode.Conflict, () => store.ResolveConflict(opB, new ConflictResolutionRequest(
+        noteB.NoteId, noteB.Version, [new SupersededNoteVersion(noteA.NoteId, noteA.Version)], "Cross-owner hijack")),
+        "Op B cannot supersede Op A's note via ResolveConflict");
+    var noteAAfter = store.InspectNote(opA, noteA.NoteId);
+    Assert(noteAAfter is not null && noteAAfter.SupersededByNoteId is null && noteAAfter.Version == 1,
+        "Op A's note must remain untouched after cross-owner ResolveConflict attempt");
 }
 
 static void ZeroPersonalToProjectBleedAndC14Interop()
@@ -498,6 +542,14 @@ static void RetentionValidityAndExactExpireCount()
     store.SetProviderDisclosure(op, new(providerId, true, Classification.Private, [PersonalNoteKind.Note],
         DateOnly.FromDateTime(currentTime.UtcDateTime).AddDays(60)));
 
+    // CreateNote with ValidUntil == today or < today must be rejected (kills ValidUntil <= today mutant)
+    AssertContractError(ErrorCode.InvalidInput,
+        () => store.CreateNote(op, MakeProposal(op, currentTime, "Zero valid", "Expires today", validDays: 0, retainDays: 5)),
+        "CreateNote with ValidUntil == today must fail");
+    AssertContractError(ErrorCode.InvalidInput,
+        () => store.CreateNote(op, MakeProposal(op, currentTime, "Past valid", "Expired yesterday", validDays: -1, retainDays: 5)),
+        "CreateNote with ValidUntil < today must fail");
+
     var note1 = store.CreateNote(op, MakeProposal(op, currentTime, "Short term 1", "Temporary context note one",
         disclosureMode: PersonalDisclosureMode.ApprovedProvidersOnly, validDays: 2, retainDays: 5));
     var note2 = store.CreateNote(op, MakeProposal(op, currentTime, "Short term 2", "Temporary context note two",
@@ -515,7 +567,12 @@ static void RetentionValidityAndExactExpireCount()
         engine));
     Assert(packet.Items.Count == 0, "Stale notes past ValidUntil must not be recalled");
 
+    // Advance past RetainUntil WITHOUT calling Expire() -> list-mode SearchNotes(null) must already exclude expired rows!
     currentTime = FixedClock(2026, 6, 7);
+    var listBeforeExpire = store.SearchNotes(op, query: null);
+    Assert(listBeforeExpire.Length == 1 && listBeforeExpire[0].NoteId == longNote.NoteId,
+        $"List-mode SearchNotes must hide notes past RetainUntil even before Expire() runs; got {listBeforeExpire.Length}");
+
     int expiredCount = store.Expire();
     Assert(expiredCount == 2, $"Expected exact Expire() count == 2 (not 2*N), got {expiredCount}");
     Assert(store.InspectNote(op, note1.NoteId) is null && store.InspectNote(op, note2.NoteId) is null, "Expired notes must be removed");
@@ -528,12 +585,15 @@ static void RetentionValidityAndExactExpireCount()
 static void CredentialScreeningAccuracyAndFullNoteDefenseInDepth()
 {
     var now = FixedClock();
+    var today = DateOnly.FromDateTime(now.UtcDateTime);
     var op = new Caller(Guid.NewGuid());
+    var providerId = Guid.NewGuid();
     string tempDb = Path.Combine(Path.GetTempPath(), $"poe-c29-cred-{Guid.NewGuid():N}.sqlite");
     try
     {
         using var store = new PersonalMemoryStore(tempDb, new PersonalMemoryFeatureOptions(Enabled: true), () => now);
         store.GrantConsent(op);
+        store.SetProviderDisclosure(op, new(providerId, true, Classification.Private, [PersonalNoteKind.Note], today.AddDays(30)));
 
         // Harmless engineering terminology without assignment delimiter MUST be allowed (no false positive!)
         var benign = store.CreateNote(op, MakeProposal(op, now, "Auth checklist", "Rotate api_key weekly and review refresh_token rotation policy."));
@@ -542,12 +602,21 @@ static void CredentialScreeningAccuracyAndFullNoteDefenseInDepth()
         string[] secrets =
         [
             "ghp_1234567890abcdef1234567890abcdef1234",
+            "X_ghp_1234567890abcdef1234567890abcdef1234",
+            "ghp_\u200B1234567890abcdef1234567890abcdef1234",
+            "glpat-1234567890abcdef1234",
+            "hf_1234567890abcdefghij1234",
+            "npm_1234567890abcdefghij1234",
+            "sk_live_1234567890abcdef1234",
             "sk-ant-api03-1234567890abcdef1234567890",
             "ASIA1234567890ABCDEF",
             "xoxb-1234567890-abcdef123456",
             "-----BEGIN RSA PRIVATE KEY-----\nMIIE...",
             "access_token = supersecretvalue12345",
             "api_key: supersecretvalue12345",
+            "password: supersecretpassword",
+            "token=mysecretvalue12345",
+            "Bearer abcdef1234567890",
             "Authorization: Bearer abcdef1234567890",
             "AIzaSyD-123456789012345678901234567890123"
         ];
@@ -555,12 +624,34 @@ static void CredentialScreeningAccuracyAndFullNoteDefenseInDepth()
         {
             AssertContractError(ErrorCode.Denied,
                 () => store.CreateNote(op, MakeProposal(op, now, "Note", $"Do not store {secret}")),
-                $"Secret body rejected: {secret[..8]}");
+                $"Secret body rejected: {secret[..Math.Min(12, secret.Length)]}");
         }
 
-        // Tamper TopicKey and ResolutionReason directly in SQLite -> defense-in-depth hides them on inspect/search/export!
+        // UpdateNote must reject credentials in title/body (kills UpdateNote RejectCredentials mutant)
+        AssertContractError(ErrorCode.Denied, () => store.UpdateNote(op, new PersonalNoteUpdate(
+            benign.NoteId, benign.Version, "Auth checklist", "Leaked ghp_1234567890abcdef1234567890abcdef1234",
+            Classification.Private, benign.ValidUntil, benign.RetainUntil)),
+            "UpdateNote must reject credential-shaped body");
+
+        // ResolveConflict must reject credentials in Reason and UpdatedWinningBody (kills ResolveConflict RejectCredentials mutant)
+        var cf1 = store.CreateNote(op, MakeProposal(op, now, "Cred conflict 1", "Option one", topicKey: "pref.credtest"));
+        var cf2 = store.CreateNote(op, MakeProposal(op, now, "Cred conflict 2", "Option two", topicKey: "pref.credtest"));
+        AssertContractError(ErrorCode.Denied, () => store.ResolveConflict(op, new ConflictResolutionRequest(
+            cf1.NoteId, cf1.Version, [new SupersededNoteVersion(cf2.NoteId, cf2.Version)],
+            "Reason with ghp_1234567890abcdef1234567890abcdef1234")),
+            "ResolveConflict must reject credential-shaped Reason");
+        AssertContractError(ErrorCode.Denied, () => store.ResolveConflict(op, new ConflictResolutionRequest(
+            cf1.NoteId, cf1.Version, [new SupersededNoteVersion(cf2.NoteId, cf2.Version)],
+            "Safe reason", "Updated body with sk_live_1234567890abcdef1234")),
+            "ResolveConflict must reject credential-shaped UpdatedWinningBody");
+        store.DeleteNote(op, cf1.NoteId, cf1.Version);
+        store.DeleteNote(op, cf2.NoteId, cf2.Version);
+
+        // Tamper TopicKey, ResolutionReason, AND ApprovedProvidersOnly body directly in SQLite -> defense-in-depth hides them on inspect/search/export/recall!
         var clean1 = store.CreateNote(op, MakeProposal(op, now, "Clean title 1", "Clean safe text 1"));
         var clean2 = store.CreateNote(op, MakeProposal(op, now, "Clean title 2", "Clean safe text 2"));
+        var recallTamper = store.CreateNote(op, MakeProposal(op, now, "Recall tamper note", "Clean recallcredmarker text",
+            disclosureMode: PersonalDisclosureMode.ApprovedProvidersOnly));
         using (var rawConn = new SqliteConnection($"Data Source={tempDb};Pooling=false"))
         {
             rawConn.Open();
@@ -573,11 +664,24 @@ static void CredentialScreeningAccuracyAndFullNoteDefenseInDepth()
             tamper2.CommandText = "UPDATE personal_notes SET resolution_reason = 'api_key=leakedsecret12345' WHERE id = $id";
             tamper2.Parameters.AddWithValue("$id", clean2.NoteId.ToString("D"));
             tamper2.ExecuteNonQuery();
+
+            using var tamper3 = rawConn.CreateCommand();
+            tamper3.CommandText = "UPDATE personal_notes SET body = 'recallcredmarker ghp_1234567890abcdef1234567890abcdef1234' WHERE id = $id";
+            tamper3.Parameters.AddWithValue("$id", recallTamper.NoteId.ToString("D"));
+            tamper3.ExecuteNonQuery();
         }
         Assert(store.InspectNote(op, clean1.NoteId) is null, "Tampered credential topicKey hidden from inspect");
         Assert(store.InspectNote(op, clean2.NoteId) is null, "Tampered credential resolutionReason hidden from inspect");
         Assert(store.Export(op).Notes.Length == 1 && store.Export(op).Notes[0].NoteId == benign.NoteId,
-            "Tampered topicKey and resolutionReason rows must be hidden from export");
+            "Tampered topicKey, resolutionReason, and body rows must be hidden from export");
+
+        // RecallForAgent must withhold the DB-tampered credential row (kills recall-time ContainsCredentialInNote mutant)
+        var (engine, _, pin, digest, projectId, roomId, turnId, polVer) = CreatePolicyFixture(op, providerId, now);
+        var recalled = Wire.Decode<PersonalRecallPacket>(store.RecallForAgent(
+            new PersonalRecallRequest(op, projectId, roomId, turnId, Classification.Private, polVer,
+                pin, digest, 1, [PolicyCapabilities.MemoryPersonalRead], "personal.default", "recallcredmarker", 4096),
+            engine));
+        Assert(recalled.Items.Count == 0, "RecallForAgent must withhold note containing DB-tampered credential");
     }
     finally
     {
@@ -680,6 +784,11 @@ static void ProviderDisclosureKindsExpiryAndInstantRevocation()
     // Default deny before disclosure rule
     AssertContractError(ErrorCode.Denied, () => store.RecallForAgent(reqA, engineA), "Default deny without provider disclosure");
 
+    // Explicitly saved Allowed=false rule with future expiry and non-empty kinds MUST still deny recall (kills !disclosureRule.Allowed mutant)
+    store.SetProviderDisclosure(op, new(providerA, false, Classification.Private, [PersonalNoteKind.Note], today.AddDays(10)));
+    AssertContractError(ErrorCode.Denied, () => store.RecallForAgent(reqA, engineA),
+        "Saved Allowed=false disclosure rule with future expiry and kinds must deny recall");
+
     // Allow provider A up to NonSensitive for Note ONLY -> excludes LocalOnly, Decision (disallowed kind), and Private
     store.SetProviderDisclosure(op, new(providerA, true, Classification.NonSensitive, [PersonalNoteKind.Note], today.AddDays(5)));
     var packetA = Wire.Decode<PersonalRecallPacket>(store.RecallForAgent(reqA, engineA));
@@ -704,7 +813,7 @@ static void ProviderDisclosureKindsExpiryAndInstantRevocation()
     Assert(packetB.Items.Count == 0, "Provider B must not receive provider-A-restricted note");
 
     var revokedA = store.RevokeProviderDisclosure(op, providerA);
-    Assert(!revokedA.Allowed && revokedA.Revision == 2, "Provider A disclosure must be revoked");
+    Assert(!revokedA.Allowed && revokedA.Revision == 3, "Provider A disclosure must be revoked");
     AssertContractError(ErrorCode.Denied, () => store.RecallForAgent(reqA, engineA), "Revoked provider A denied immediately");
 
     int count = store.RevokeAllProviderDisclosures(op);
@@ -739,6 +848,13 @@ static void C28PolicyEnforcementAndPostLoopBudgetInvariantWithManyConflicts()
     ], false, 0)).Length;
 
     var valid = CreatePolicyFixture(op, providerId, clock);
+
+    // BudgetBytes upper bound enforced (kills BudgetBytes > ContextBytes mutant)
+    AssertContractError(ErrorCode.InvalidInput, () => store.RecallForAgent(
+        new PersonalRecallRequest(op, valid.ProjectId, valid.RoomId, valid.TurnId, Classification.Private, valid.PolicyVersion,
+            valid.Pin, valid.Digest, 1, [PolicyCapabilities.MemoryPersonalRead], "personal.default", "budgetword", RoomLimits.Pilot.ContextBytes + 1),
+        valid.Engine), "RecallForAgent BudgetBytes above ContextBytes must fail");
+
     // Budget equals exact 1-item size with withheld=0 -> post-loop check MUST trim item so total <= BudgetBytes!
     var tightBytes = store.RecallForAgent(
         new PersonalRecallRequest(op, valid.ProjectId, valid.RoomId, valid.TurnId, Classification.Private, valid.PolicyVersion,
@@ -828,22 +944,144 @@ static void PrivateStorageGuardSymlinksPermissionsAndProjectAliasing()
         try { PersonalStorageGuard.RequireSeparateDirectories("relative/personal", projectDir); } catch (ArgumentException) { threwRelative = true; }
         Assert(threwRelative, "Relative path in RequireSeparateDirectories must be rejected");
 
-        if (!OperatingSystem.IsWindows())
+        // Relative path in ClaimPrivateDirectory must be rejected directly (kills ClaimPrivateDirectory absolute-path mutant)
+        bool threwClaimRelative = false;
+        try { using var _ = PersonalStorageGuard.ClaimPrivateDirectory("relative/personal"); } catch (ArgumentException) { threwClaimRelative = true; }
+        Assert(threwClaimRelative, "Relative path in ClaimPrivateDirectory must be rejected");
+
+        // OpenPrivateDirectory itself must call RequireSeparateDirectories (kills OpenPrivateDirectory separation mutant)
+        bool threwOpenOverlap = false;
+        try { using var s = PersonalMemoryStore.OpenPrivateDirectory(projectDir, new PersonalMemoryFeatureOptions(Enabled: false), projectDir); }
+        catch (ArgumentException) { threwOpenOverlap = true; }
+        Assert(threwOpenOverlap, "OpenPrivateDirectory must refuse overlapping personal and project directories");
+
+        if (OperatingSystem.IsWindows())
+        {
+            CheckWindowsAclGuard(root, personalDir, projectDir);
+        }
+        else
         {
             CheckUnixPermissionsAndSymlink(root, personalDir, projectDir);
         }
 
+        // 1. C14 PME1 database refused
         string c14Db = Path.Combine(projectDir, "project-memory.sqlite");
         using (var pm = new ProjectMemory(c14Db)) { }
         bool threwSchema = false;
         try { using var bad = new PersonalMemoryStore(c14Db, new PersonalMemoryFeatureOptions(Enabled: true)); }
         catch (InvalidOperationException) { threwSchema = true; }
         Assert(threwSchema, "Opening C14 PME1 database as PersonalMemoryStore must fail");
+
+        // 2. Right user_version (1) + wrong application_id refused (kills owner != ApplicationId mutant)
+        string wrongAppIdDb = Path.Combine(projectDir, "wrong-appid.sqlite");
+        using (var raw = new SqliteConnection($"Data Source={wrongAppIdDb};Pooling=false"))
+        {
+            raw.Open();
+            using var c = raw.CreateCommand();
+            c.CommandText = "CREATE TABLE dummy(x INTEGER); PRAGMA user_version = 1; PRAGMA application_id = 123456;";
+            c.ExecuteNonQuery();
+        }
+        bool threwWrongAppId = false;
+        try { using var bad = new PersonalMemoryStore(wrongAppIdDb, new PersonalMemoryFeatureOptions(Enabled: true)); }
+        catch (InvalidOperationException) { threwWrongAppId = true; }
+        Assert(threwWrongAppId, "Database with right user_version but wrong application_id must fail");
+
+        // 3. Right application_id (0x504d5031) + wrong user_version (2) refused (kills version != SchemaVersion mutant)
+        string wrongVerDb = Path.Combine(projectDir, "wrong-version.sqlite");
+        using (var raw = new SqliteConnection($"Data Source={wrongVerDb};Pooling=false"))
+        {
+            raw.Open();
+            using var c = raw.CreateCommand();
+            c.CommandText = "CREATE TABLE dummy(x INTEGER); PRAGMA application_id = 1347244081; PRAGMA user_version = 2;";
+            c.ExecuteNonQuery();
+        }
+        bool threwWrongVer = false;
+        try { using var bad = new PersonalMemoryStore(wrongVerDb, new PersonalMemoryFeatureOptions(Enabled: true)); }
+        catch (InvalidOperationException) { threwWrongVer = true; }
+        Assert(threwWrongVer, "Database with right application_id but wrong user_version must fail");
     }
     finally
     {
         try { Directory.Delete(root, recursive: true); } catch { }
     }
+}
+
+static void PreparePrivateDirectory(string path)
+{
+    Directory.CreateDirectory(path);
+    if (OperatingSystem.IsWindows())
+    {
+        SetPrivateWindowsAcl(path);
+    }
+    else
+    {
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+}
+
+static void SetPrivateWindowsAcl(string directory)
+{
+    if (!OperatingSystem.IsWindows()) return;
+    var dir = new DirectoryInfo(directory);
+    using var identity = WindowsIdentity.GetCurrent();
+    var user = identity.User ?? throw new InvalidOperationException("Current Windows user SID unavailable.");
+    var security = new DirectorySecurity();
+    security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+    security.AddAccessRule(new FileSystemAccessRule(
+        user,
+        FileSystemRights.FullControl,
+        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+        PropagationFlags.None,
+        AccessControlType.Allow));
+    dir.SetAccessControl(security);
+}
+
+static void CheckWindowsAclGuard(string root, string personalDir, string projectDir)
+{
+    if (!OperatingSystem.IsWindows()) return;
+    // 1. Protected ACL allowing only current user succeeds
+    SetPrivateWindowsAcl(personalDir);
+    using (var s = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir))
+    {
+        Assert(s.IsEnabled, "Protected Windows ACL directory should open cleanly");
+    }
+
+    // 2. Sidecar directory placed at personal-memory.sqlite-shm refused (kills sidecar attribute check mutant)
+    string shmDir = Path.Combine(personalDir, PersonalStorageGuard.DatabaseFileName + "-shm");
+    Directory.CreateDirectory(shmDir);
+    bool refusedSidecarDir = false;
+    try { using var s = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir); }
+    catch (UnauthorizedAccessException) { refusedSidecarDir = true; }
+    finally { Directory.Delete(shmDir); }
+    Assert(refusedSidecarDir, "Directory at SQLite sidecar path must be refused on Windows");
+
+    // 3. Unprotected/inherited ACL refused
+    var dirInfo = new DirectoryInfo(personalDir);
+    var inherited = dirInfo.GetAccessControl();
+    inherited.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+    dirInfo.SetAccessControl(inherited);
+    bool refusedInherited = false;
+    try { using var s = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir); }
+    catch (UnauthorizedAccessException) { refusedInherited = true; }
+    Assert(refusedInherited, "Unprotected/inherited Windows ACL directory must be refused");
+
+    // 4. Protected ACL containing a foreign Allow ACE (Everyone / WorldSid) refused
+    SetPrivateWindowsAcl(personalDir);
+    var foreignAcl = dirInfo.GetAccessControl();
+    foreignAcl.AddAccessRule(new FileSystemAccessRule(
+        new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+        FileSystemRights.ReadAndExecute,
+        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+        PropagationFlags.None,
+        AccessControlType.Allow));
+    dirInfo.SetAccessControl(foreignAcl);
+    bool refusedForeign = false;
+    try { using var s = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir); }
+    catch (UnauthorizedAccessException) { refusedForeign = true; }
+    Assert(refusedForeign, "Protected Windows ACL with foreign Everyone ACE must be refused");
+
+    // Restore clean ACL for directory cleanup
+    SetPrivateWindowsAcl(personalDir);
 }
 
 static void CheckUnixPermissionsAndSymlink(string root, string personalDir, string projectDir)
@@ -871,6 +1109,37 @@ static void CheckUnixPermissionsAndSymlink(string root, string personalDir, stri
     Assert(refusedFilePerm, "World/group-readable DB file inside 0700 dir must be refused");
     File.SetUnixFileMode(dbFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
+    // Sidecar dangling symlink (-wal) refused (kills sidecar LinkTarget check mutant)
+    string walSymlink = Path.Combine(personalDir, PersonalStorageGuard.DatabaseFileName + "-wal");
+    File.CreateSymbolicLink(walSymlink, Path.Combine(root, "does-not-exist-wal"));
+    bool refusedWalLink = false;
+    try { using var s = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir); }
+    catch (UnauthorizedAccessException) { refusedWalLink = true; }
+    finally { File.Delete(walSymlink); }
+    Assert(refusedWalLink, "Dangling symlink at SQLite -wal sidecar must be refused");
+
+    // Sidecar live symlink (-journal) refused
+    string journalTarget = Path.Combine(root, "journal-target");
+    File.WriteAllText(journalTarget, "x");
+    File.SetUnixFileMode(journalTarget, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    string journalSymlink = Path.Combine(personalDir, PersonalStorageGuard.DatabaseFileName + "-journal");
+    File.CreateSymbolicLink(journalSymlink, journalTarget);
+    bool refusedJournalLink = false;
+    try { using var s = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir); }
+    catch (UnauthorizedAccessException) { refusedJournalLink = true; }
+    finally { File.Delete(journalSymlink); }
+    Assert(refusedJournalLink, "Live symlink at SQLite -journal sidecar must be refused");
+
+    // Sidecar real directory (-shm, LinkTarget == null) refused (kills sidecar attribute check mutant)
+    string shmDir = Path.Combine(personalDir, PersonalStorageGuard.DatabaseFileName + "-shm");
+    Directory.CreateDirectory(shmDir);
+    File.SetUnixFileMode(shmDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    bool refusedShmDir = false;
+    try { using var s = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir); }
+    catch (UnauthorizedAccessException) { refusedShmDir = true; }
+    finally { Directory.Delete(shmDir); }
+    Assert(refusedShmDir, "Directory at SQLite -shm sidecar must be refused");
+
     // Symlinked projectDirectory pointing to personalDir MUST be rejected by RequireSeparateDirectories!
     string projectAlias = Path.Combine(root, "project-alias-to-personal");
     Directory.CreateSymbolicLink(projectAlias, personalDir);
@@ -896,6 +1165,81 @@ static void CheckUnixPermissionsAndSymlink(string root, string personalDir, stri
     try { using var s = PersonalMemoryStore.OpenPrivateDirectory(danglingDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir); }
     catch (UnauthorizedAccessException) { refusedDangling = true; }
     Assert(refusedDangling, "Dangling symlink DB file must be refused");
+}
+
+static void SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit()
+{
+    var clock = FixedClock(2026, 6, 1);
+    var op = new Caller(Guid.NewGuid());
+    string root = Path.Combine(Path.GetTempPath(), $"poe-c29-wipe-{Guid.NewGuid():N}");
+    string personalDir = Path.Combine(root, "personal");
+    string projectDir = Path.Combine(root, "project");
+    Directory.CreateDirectory(projectDir);
+    PreparePrivateDirectory(personalDir);
+
+    static bool FileContainsAscii(string filePath, string token)
+    {
+        if (!File.Exists(filePath)) return false;
+        byte[] bytes = File.ReadAllBytes(filePath);
+        byte[] needle = Encoding.UTF8.GetBytes(token);
+        byte[] lowerNeedle = Encoding.UTF8.GetBytes(token.ToLowerInvariant());
+        return bytes.AsSpan().IndexOf(needle) >= 0 || bytes.AsSpan().IndexOf(lowerNeedle) >= 0;
+    }
+
+    string dbPath = Path.Combine(personalDir, PersonalStorageGuard.DatabaseFileName);
+
+    void AssertWipedFromDisk(params string[] markers)
+    {
+        foreach (var suffix in new[] { "", "-journal", "-wal", "-shm" })
+        {
+            string path = dbPath + suffix;
+            foreach (var marker in markers)
+            {
+                Assert(!FileContainsAscii(path, marker),
+                    $"Marker '{marker}' still found on disk in '{Path.GetFileName(path)}' after wipe!");
+            }
+        }
+    }
+
+    try
+    {
+        // 1. DeleteNote wipes title, body, topic_key, and FTS5 terms on disk
+        using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
+        {
+            store.GrantConsent(op);
+            var n = store.CreateNote(op, MakeProposal(op, clock,
+                "QQTITLEFORGETME01", "Sensitive note QQBODYFORGETME01 with unique term", topicKey: "qqtopicforget01"));
+            store.DeleteNote(op, n.NoteId, n.Version);
+        }
+        AssertWipedFromDisk("QQTITLEFORGETME01", "QQBODYFORGETME01", "qqtopicforget01");
+
+        // 2. Expire() wipes expired title, body, topic_key, and FTS5 terms on disk
+        using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
+        {
+            store.CreateNote(op, MakeProposal(op, clock,
+                "QQTITLEEXPIRE02", "Expiring note QQBODYEXPIRE02 payload", topicKey: "qqtopicexpire02",
+                validDays: 2, retainDays: 4));
+            clock = FixedClock(2026, 6, 10);
+            int expired = store.Expire();
+            Assert(expired == 1, $"Expected 1 expired note, got {expired}");
+        }
+        AssertWipedFromDisk("QQTITLEEXPIRE02", "QQBODYEXPIRE02", "qqtopicexpire02");
+
+        // 3. UpdateNote wipes old title, old body, and old FTS5 segment terms on disk
+        using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
+        {
+            var n = store.CreateNote(op, MakeProposal(op, clock,
+                "QQTITLEOLDEDIT03", "Previous body QQBODYOLDEDIT03 term", topicKey: "qqtopicold03"));
+            store.UpdateNote(op, new PersonalNoteUpdate(
+                n.NoteId, n.Version, "Replacement Title 03", "Replacement Body 03",
+                Classification.Private, n.ValidUntil, n.RetainUntil, "qqtopicnew03"));
+        }
+        AssertWipedFromDisk("QQTITLEOLDEDIT03", "QQBODYOLDEDIT03", "qqtopicold03");
+    }
+    finally
+    {
+        try { Directory.Delete(root, recursive: true); } catch { }
+    }
 }
 
 static async Task EndToEndHttpWithRealPersonalStoreAndC14ProjectMemoryAsync()
