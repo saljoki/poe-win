@@ -29,6 +29,7 @@ internal static class SyntheticWorkspaceChecks
             }
             var config = new RoomsPilot.Options(true, port, server.GetCertHashString(HashAlgorithmName.SHA256),
                 peer.GetCertHashString(HashAlgorithmName.SHA256), ConfigVersion: 2, Features: new(SyntheticRoom: true));
+            await SyntheticFaultChecks.Run(config, server);
             await using var host = await RoomsPilot.BuildAsync(config, server, path);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
             var actor = host.Services.GetRequiredService<Caller>();

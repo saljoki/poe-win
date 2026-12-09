@@ -79,6 +79,15 @@ internal static class Integration
 
     internal static async Task Main(string[] args)
     {
+        if (args is ["--synthetic-workspace"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await HostFeatureChecks.Run(server, peer, false);
+            await SyntheticWorkspaceChecks.Run(server, peer, stranger, false);
+            return;
+        }
         if (args.Length != 0 && !args.SequenceEqual(["--offline-scheduler"])) throw new ArgumentException("Unknown integration test option.");
         string data = PrivateDirectory();
         try { await Run(data,args.Length!=0); }
