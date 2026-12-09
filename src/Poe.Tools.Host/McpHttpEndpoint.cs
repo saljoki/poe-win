@@ -53,7 +53,7 @@ public sealed class McpHttpEndpoint
         new(status, "application/json", null, null, JsonSerializer.SerializeToUtf8Bytes(new { jsonrpc = "2.0", id, error = new { code, message } }));
 
     static string? Bearer(string? header) =>
-        header is { Length: > 7 } && header.StartsWith("Bearer ", StringComparison.Ordinal) && header.IndexOf(' ', 7) < 0 ? header[7..] : null;
+        header is { Length: > 7 } && header.StartsWith("Bearer ", StringComparison.Ordinal) ? header[7..] : null;
 
     static bool Json(string? contentType)
     {
