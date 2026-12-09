@@ -27,10 +27,11 @@ public sealed class ConnectorGateway
     readonly ISecretVaultGateway secretVault;
     readonly TimeProvider clock;
 
-    readonly Dictionary<string, ConnectorDescriptor> catalog = new(StringComparer.Ordinal);
+    sealed record CatalogEntry(ConnectorDescriptor Descriptor, OwnerConnectorConfirmation? Confirmation);
+
+    readonly Dictionary<string, CatalogEntry> catalog = new(StringComparer.Ordinal);
     readonly Dictionary<Guid, ConnectorEntitlementRecord> entitlements = new();
     readonly Dictionary<Guid, ConnectorGrant> grants = new();
-    readonly HashSet<Guid> consumedExportApprovalIds = [];
     readonly List<ConnectorAuditEntry> auditLog = [];
     long nextAuditSequence = 1;
     long nextGrantRevision = 1;
@@ -56,7 +57,7 @@ public sealed class ConnectorGateway
 
         // Seed only the single initial owner-approved read-only connector in the catalog.
         DefaultConnectorCatalog.GitHubReadOnlyMetadata.Validate();
-        catalog[DefaultConnectorCatalog.GitHubMetadataConnectorId] = DefaultConnectorCatalog.GitHubReadOnlyMetadata;
+        catalog[DefaultConnectorCatalog.GitHubMetadataConnectorId] = new(DefaultConnectorCatalog.GitHubReadOnlyMetadata, Confirmation: null);
     }
 
     public bool IsEnabled => options.Enabled;
@@ -68,7 +69,7 @@ public sealed class ConnectorGateway
 
         lock (gate)
         {
-            return catalog.Values.OrderBy(d => d.ConnectorId, StringComparer.Ordinal).ToImmutableArray();
+            return catalog.Values.Select(e => e.Descriptor).OrderBy(d => d.ConnectorId, StringComparer.Ordinal).ToImmutableArray();
         }
     }
 
@@ -121,10 +122,14 @@ public sealed class ConnectorGateway
         if (ConnectorSanitizer.ContainsSecretOrVault(ownerConfirmation.DecisionReference, secretVault))
             return RecordAuditAndReturn("connector.register", descriptor.ConnectorId, null, caller.ActorId, ConnectorStatus.Denied, "connector.secret_in_input");
 
+        var now = clock.GetUtcNow();
+        string expectedDigest = descriptor.ComputeDigest();
         if (!string.Equals(ownerConfirmation.ConnectorId, descriptor.ConnectorId, StringComparison.Ordinal) ||
+            !FixedTimeHexEquals(ownerConfirmation.DescriptorDigest, expectedDigest) ||
             ownerConfirmation.OwnerActorId != caller.ActorId ||
             !ownerActorIds.Contains(ownerConfirmation.OwnerActorId) ||
-            ownerConfirmation.ConfirmedUtc > clock.GetUtcNow())
+            ownerConfirmation.ConfirmedUtc > now ||
+            ownerConfirmation.ExpiresUtc <= now)
         {
             return RecordAuditAndReturn("connector.register", descriptor.ConnectorId, null, caller.ActorId, ConnectorStatus.Denied, "connector.owner_confirmation_mismatch");
         }
@@ -134,8 +139,46 @@ public sealed class ConnectorGateway
             if (catalog.ContainsKey(descriptor.ConnectorId))
                 return RecordAuditLocked("connector.register", descriptor.ConnectorId, null, caller.ActorId, ConnectorStatus.Denied, "connector.already_registered");
 
-            catalog[descriptor.ConnectorId] = descriptor;
+            catalog[descriptor.ConnectorId] = new(descriptor, ownerConfirmation);
             return RecordAuditLocked("connector.register", descriptor.ConnectorId, null, caller.ActorId, ConnectorStatus.Success, "connector.registered");
+        }
+    }
+
+    /// <summary>
+    /// Immediately revokes a registered connector (aligned with C22 ConnectorRegistry.Revoke) and cascades
+    /// revocation to all active grants bound to it. Open to any authorized owner.
+    /// </summary>
+    public ConnectorResult RevokeConnector(Caller caller, string connectorId, string reason)
+    {
+        if (!options.Enabled)
+            return RecordAuditAndReturn("connector.revoke", connectorId ?? "unknown", null, caller?.ActorId, ConnectorStatus.Denied, "connector.disabled");
+
+        if (!IsAuthorizedOwner(caller, projectId: null))
+            return RecordAuditAndReturn("connector.revoke", connectorId ?? "unknown", null, caller?.ActorId, ConnectorStatus.Unauthorized, "connector.caller_unauthorized");
+
+        if (!PolicyCode.IsValid(connectorId))
+            return RecordAuditAndReturn("connector.revoke", "unknown", null, caller.ActorId, ConnectorStatus.Denied, "connector.unknown_connector");
+
+        string safeReason = SanitizeShortReason(reason, "owner_revoked");
+        var now = clock.GetUtcNow();
+
+        lock (gate)
+        {
+            if (!catalog.Remove(connectorId))
+                return RecordAuditLocked("connector.revoke", connectorId, null, caller.ActorId, ConnectorStatus.Denied, "connector.unknown_connector");
+
+            foreach (var grant in grants.Values.Where(g => string.Equals(g.ConnectorId, connectorId, StringComparison.Ordinal) && !g.Revoked).ToArray())
+            {
+                grants[grant.GrantId] = grant with
+                {
+                    Revoked = true,
+                    RevokedUtc = now,
+                    RevocationReason = $"connector_revoked:{safeReason}",
+                    Revision = nextGrantRevision++
+                };
+            }
+
+            return RecordAuditLocked("connector.revoke", connectorId, null, caller.ActorId, ConnectorStatus.Success, "connector.revoked");
         }
     }
 
@@ -184,8 +227,9 @@ public sealed class ConnectorGateway
             if (entitlements.Count >= options.MaxActiveEntitlements)
                 return (RecordAuditLocked("entitlement.record", connectorId, projectId, ownerCaller.ActorId, ConnectorStatus.Denied, "connector.entitlement_capacity_exceeded"), null);
 
-            if (!catalog.TryGetValue(connectorId, out var descriptor) || !descriptor.OwnerConfirmed)
+            if (!catalog.TryGetValue(connectorId, out var entry) || !entry.Descriptor.OwnerConfirmed)
                 return (RecordAuditLocked("entitlement.record", connectorId, projectId, ownerCaller.ActorId, ConnectorStatus.Denied, "connector.unknown_connector"), null);
+            var descriptor = entry.Descriptor;
 
             if (approvedScopes.IsDefaultOrEmpty)
                 return (RecordAuditLocked("entitlement.record", connectorId, projectId, ownerCaller.ActorId, ConnectorStatus.Denied, "connector.scopes_empty"), null);
@@ -237,7 +281,7 @@ public sealed class ConnectorGateway
             if (!entitlements.TryGetValue(entitlementId, out var existing))
                 return RecordAuditLocked("entitlement.revoke", "unknown", null, caller.ActorId, ConnectorStatus.Denied, "connector.entitlement_not_found");
 
-            if (existing.OwnerActorId != caller.ActorId || !IsAuthorizedOwner(caller, existing.ProjectId))
+            if (!IsAuthorizedOwner(caller, existing.ProjectId))
                 return RecordAuditLocked("entitlement.revoke", existing.ConnectorId, existing.ProjectId, caller.ActorId, ConnectorStatus.Unauthorized, "connector.entitlement_owner_mismatch");
 
             if (!existing.Revoked)
@@ -294,7 +338,7 @@ public sealed class ConnectorGateway
             return (RecordAuditAndReturn("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.grant_expiry_invalid"), null);
         }
 
-        if (request.AllowedRepositories.IsDefaultOrEmpty || request.AllowedRepositories.Length > 32)
+        if (request.AllowedRepositories.IsDefaultOrEmpty || request.AllowedRepositories.Length > ConnectorFeatureOptions.MaxSourcesPerConnector)
             return (RecordAuditAndReturn("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.repositories_invalid"), null);
 
         var canonicalRepos = ImmutableArray.CreateBuilder<string>();
@@ -322,11 +366,21 @@ public sealed class ConnectorGateway
             if (grants.Count >= options.MaxActiveGrants)
                 return (RecordAuditLocked("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.grant_capacity_exceeded"), null);
 
-            if (!catalog.TryGetValue(request.ConnectorId, out var descriptor) || !descriptor.OwnerConfirmed || !descriptor.ReadOnlyOnly)
+            if (!catalog.TryGetValue(request.ConnectorId, out var entry) || !entry.Descriptor.OwnerConfirmed || !entry.Descriptor.ReadOnlyOnly)
                 return (RecordAuditLocked("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.unknown_connector"), null);
+            var descriptor = entry.Descriptor;
+
+            if (entry.Confirmation is { } conf && conf.ExpiresUtc <= now)
+                return (RecordAuditLocked("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.owner_confirmation_expired"), null);
 
             if (request.MaxClassification > descriptor.MaxClassification)
                 return (RecordAuditLocked("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.classification_exceeds_descriptor"), null);
+
+            foreach (var repo in canonicalRepos)
+            {
+                if (!descriptor.AllowedSources.Contains(repo, StringComparer.Ordinal))
+                    return (RecordAuditLocked("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.source_not_in_descriptor"), null);
+            }
 
             foreach (var scope in canonicalScopes)
             {
@@ -390,11 +444,10 @@ public sealed class ConnectorGateway
             if (!grants.TryGetValue(grantId, out var existing))
                 return RecordAuditLocked("grant.revoke", "unknown", null, caller.ActorId, ConnectorStatus.Denied, "connector.grant_not_found");
 
-            bool isEntitlementOwner = entitlements.TryGetValue(existing.EntitlementId, out var ent) &&
-                                      ent.OwnerActorId == caller.ActorId;
-            bool authorizedForProject = IsAuthorizedOperator(caller, existing.ProjectId);
+            bool isOwnerForProject = IsAuthorizedOwner(caller, existing.ProjectId);
+            bool isIssuerForProject = IsAuthorizedOperator(caller, existing.ProjectId) && existing.GrantedByActorId == caller.ActorId;
 
-            if (!authorizedForProject || (existing.GrantedByActorId != caller.ActorId && !isEntitlementOwner))
+            if (!isOwnerForProject && !isIssuerForProject)
                 return RecordAuditLocked("grant.revoke", existing.ConnectorId, existing.ProjectId, caller.ActorId, ConnectorStatus.Unauthorized, "connector.grant_owner_mismatch");
 
             if (!existing.Revoked)
@@ -497,17 +550,29 @@ public sealed class ConnectorGateway
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.classification_denied");
 
         ConnectorDescriptor descriptor;
+        OwnerConnectorConfirmation? confirmation;
         Guid matchedGrantId;
         var preCheckNow = clock.GetUtcNow();
         lock (gate)
         {
-            if (!catalog.TryGetValue(request.ConnectorId, out var foundDescriptor) ||
-                !foundDescriptor.OwnerConfirmed ||
-                !foundDescriptor.ReadOnlyOnly)
+            if (!catalog.TryGetValue(request.ConnectorId, out var entry) ||
+                !entry.Descriptor.OwnerConfirmed ||
+                !entry.Descriptor.ReadOnlyOnly)
             {
                 return RecordAuditLocked("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.unknown_connector");
             }
-            descriptor = foundDescriptor;
+            descriptor = entry.Descriptor;
+            confirmation = entry.Confirmation;
+
+            // B3: Owner-registered connectors are bound to one room and a UTC expiry (aligned with C22).
+            if (confirmation is not null &&
+                (confirmation.RoomId != request.RoomId || confirmation.ExpiresUtc <= preCheckNow))
+            {
+                return RecordAuditLocked("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.owner_confirmation_invalid");
+            }
+
+            if (!descriptor.AllowedSources.Contains(canonicalRepo, StringComparer.Ordinal))
+                return RecordAuditLocked("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.source_not_in_descriptor");
 
             if (!descriptor.AllowedResources.Contains(request.Resource, StringComparer.Ordinal))
                 return RecordAuditLocked("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.resource_not_allowed");
@@ -554,66 +619,17 @@ public sealed class ConnectorGateway
             RequestedEffect: ToolEffect.Read,
             IdempotencyKey: request.IdempotencyKey);
 
-        var toolEval = policyEngine.AuthorizeTool(new ToolAuthorizationRequest(
-            Caller: caller,
-            ProjectId: request.ProjectId,
-            RoomId: request.RoomId,
-            TurnId: request.TurnId,
-            ExpectedRoomVersion: request.ExpectedRoomVersion,
-            CurrentRoomVersion: request.CurrentRoomVersion,
-            Classification: request.RoomClassification,
-            PolicyVersion: request.PolicyVersion,
-            AgentPin: request.AgentPin,
-            ExpectedAgentIdentityDigest: request.ExpectedAgentIdentityDigest,
-            ExpectedEnrollmentRevision: request.ExpectedEnrollmentRevision,
-            ConfiguredFeatures: request.ConfiguredFeatures,
-            ToolRequest: toolReq,
-            ToolCallsUsedInTurn: request.ToolCallsUsedInTurn,
-            MaxToolCallsInTurn: request.MaxToolCallsInTurn,
-            BudgetMaxToolCalls: request.BudgetMaxToolCalls,
-            InitiatedByUntrustedText: request.InitiatedByUntrustedText,
-            HasUnknownUsage: request.HasUnknownUsage,
-            WriteApproval: null,
-            RuntimeAdvertisement: request.RuntimeAdvertisement));
-
-        if (!toolEval.IsPermitted)
-        {
-            return RecordAuditAndReturn(
-                "connector.query", request.ConnectorId, request.ProjectId, caller.ActorId,
-                MapPolicyOutcome(toolEval.Outcome), toolEval.ReasonCode);
-        }
-
         bool effectiveFromProvider = request.FromProviderProcess || callerBinding.Role == PrincipalRole.RoomAgent;
-        var egressEval = policyEngine.AuthorizeEgress(new EgressAuthorizationRequest(
-            Caller: caller,
-            ProjectId: request.ProjectId,
-            RoomId: request.RoomId,
-            TurnId: request.TurnId,
-            PolicyVersion: request.PolicyVersion,
-            Classification: request.RoomClassification,
-            AgentPin: request.AgentPin,
-            ExpectedAgentIdentityDigest: request.ExpectedAgentIdentityDigest,
-            ExpectedEnrollmentRevision: request.ExpectedEnrollmentRevision,
-            ConfiguredFeatures: request.ConfiguredFeatures,
-            DestinationId: descriptor.DestinationId,
-            FromProviderProcess: effectiveFromProvider,
-            ActiveRoomsOnHost: request.ActiveRoomsOnHost,
-            ActiveTurnsOnSeat: request.ActiveTurnsOnSeat,
-            RuntimeAdvertisement: request.RuntimeAdvertisement));
-
-        if (!egressEval.IsPermitted)
+        var prePolicy = EvaluateC28ReadPolicy(caller, request, descriptor, toolReq, effectiveFromProvider);
+        if (!prePolicy.Permitted)
         {
-            return RecordAuditAndReturn(
-                "connector.query", request.ConnectorId, request.ProjectId, caller.ActorId,
-                MapPolicyOutcome(egressEval.Outcome), egressEval.ReasonCode);
+            return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, prePolicy.Status, prePolicy.Reason);
         }
 
-        // H5.1: Reject grant-revision drift between AuthorizeTool and AuthorizeEgress.
-        if (toolEval.GrantRevision < 1 || egressEval.GrantRevision != toolEval.GrantRevision)
-            return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.StaleRevision, "connector.policy_grant_revision_drift");
+        long preGrantRevision = prePolicy.GrantRevision;
 
-        // Re-check C32 grant & entitlement immediately before transport dispatch.
-        if (!IsGrantAndEntitlementLive(matchedGrantId, clock.GetUtcNow()))
+        // Re-check connector registration, confirmation expiry, C32 grant & entitlement immediately before transport dispatch.
+        if (!IsConnectorAndGrantLive(descriptor.ConnectorId, request.RoomId, matchedGrantId, clock.GetUtcNow()))
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.grant_revoked");
 
         // Construct canonical HTTPS URI strictly inside descriptor's AllowedHost and AllowedPathPrefix.
@@ -665,10 +681,17 @@ public sealed class ConnectorGateway
         if (rawResponse is null)
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Unknown, "connector.empty_transport_response");
 
-        // Post-transport TOCTOU guard: re-verify that the exact grant AND backing entitlement were not revoked or expired in flight.
+        // Post-transport TOCTOU guard: re-verify C32 connector/confirmation/grant/entitlement AND re-evaluate BOTH C28
+        // AuthorizeTool and AuthorizeEgress (matching preGrantRevision) so revocation in flight releases nothing (B4).
         var postCheckNow = clock.GetUtcNow();
-        if (!IsGrantAndEntitlementLive(matchedGrantId, postCheckNow))
+        if (!IsConnectorAndGrantLive(descriptor.ConnectorId, request.RoomId, matchedGrantId, postCheckNow))
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.grant_revoked_in_flight");
+
+        var postPolicy = EvaluateC28ReadPolicy(caller, request, descriptor, toolReq, effectiveFromProvider);
+        if (!postPolicy.Permitted)
+            return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.policy_revoked_in_flight");
+        if (postPolicy.GrantRevision != preGrantRevision)
+            return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.StaleRevision, "connector.policy_grant_revision_drift");
 
         // Verify actual transport destination strictly matched HTTPS + AllowedHost + expected path (blocks redirects/SSRF).
         if (!string.Equals(rawResponse.ActualScheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
@@ -687,12 +710,8 @@ public sealed class ConnectorGateway
                 >= 500 => ConnectorStatus.NetworkFailed,
                 _ => ConnectorStatus.Denied
             };
-            string safeDiag = rawResponse.ErrorCode is not null &&
-                              PolicyCode.IsValid(rawResponse.ErrorCode) &&
-                              !ConnectorSanitizer.ContainsSecretOrVault(rawResponse.ErrorCode, secretVault)
-                ? rawResponse.ErrorCode
-                : $"connector.upstream_http_{rawResponse.HttpStatusCode}";
-
+            // Never surface upstream ErrorCode strings verbatim in diagnostics or audit.
+            string safeDiag = $"connector.upstream_http_{rawResponse.HttpStatusCode}";
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, mappedStatus, safeDiag);
         }
 
@@ -709,6 +728,10 @@ public sealed class ConnectorGateway
         {
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.invalid_utf8");
         }
+
+        // B5: Enforce item-count bound against request.PageSize on JSON arrays / "items" arrays.
+        if (ExceedsItemBound(decodedText, request.PageSize))
+            return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.item_count_exceeded");
 
         // H3 & H2: Sanitize FIRST (stripping \r, control/format/bidi/Tag runes), then screen BOTH raw and sanitized views!
         string sanitizedBody = ConnectorSanitizer.SanitizeUntrustedText(decodedText);
@@ -780,246 +803,111 @@ public sealed class ConnectorGateway
     }
 
     /// <summary>
-    /// Controlled external data export path. Requires feature enabled, owner-bound export destination
-    /// on the connector descriptor, live ConnectorGrant + entitlement, explicit single-use operator
-    /// ApprovalRecord verified by C28 AuthorizeExport, SHA-256 content match, zero secrets, linked
-    /// timeout, and post-transport destination + receipt verification.
+    /// Deny-only gate for external writes/exports (B1/B2). Initial C32 scope (#128) is strictly read-only;
+    /// write/export connectors require a separate owner decision, durable single-use approval storage,
+    /// non-read connector kind/scopes, and Unknown post-dispatch uncertainty semantics.
     /// </summary>
-    public async Task<ConnectorExportResult> ExportAsync(
+    public Task<ConnectorExportResult> ExportAsync(
         Caller caller,
         ConnectorExportRequest request,
         CancellationToken cancellationToken = default)
     {
-        if (!options.Enabled)
-        {
-            RecordAuditAndReturn("connector.export", request?.ConnectorId ?? "unknown", request?.StoredOrigin?.ProjectId, caller?.ActorId, ConnectorStatus.Denied, "connector.disabled");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.disabled");
-        }
+        string diag = options.Enabled ? "connector.writes_excluded_in_v1" : "connector.disabled";
+        RecordAuditAndReturn("connector.export", request?.ConnectorId ?? "unknown", request?.StoredOrigin?.ProjectId, caller?.ActorId, ConnectorStatus.Denied, diag);
+        return Task.FromResult(new ConnectorExportResult(ConnectorStatus.Denied, diag));
+    }
 
-        if (transport.IsLiveTransport && !options.AllowLiveConnectors)
-        {
-            RecordAuditAndReturn("connector.export", request?.ConnectorId ?? "unknown", request?.StoredOrigin?.ProjectId, caller?.ActorId, ConnectorStatus.Denied, "connector.live_disabled");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.live_disabled");
-        }
-
-        if (request is null || request.RequestId == Guid.Empty || request.StoredOrigin is null ||
-            request.RequestedOrigin is null || request.AgentPin is null || request.PayloadUtf8 is null ||
-            !PolicyCode.IsValid(request.ConnectorId) || !PolicyCode.IsValid(request.DestinationId))
-        {
-            RecordAuditAndReturn("connector.export", request?.ConnectorId ?? "unknown", request?.StoredOrigin?.ProjectId, caller?.ActorId, ConnectorStatus.Denied, "connector.export_request_invalid");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.export_request_invalid");
-        }
-
-        if (!IsAuthorizedOperator(caller, request.StoredOrigin.ProjectId))
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller?.ActorId, ConnectorStatus.Unauthorized, "connector.caller_unauthorized");
-            return new ConnectorExportResult(ConnectorStatus.Unauthorized, "connector.caller_unauthorized");
-        }
-
-        if (request.StoredOrigin.Classification == Classification.Restricted)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.classification_denied");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.classification_denied");
-        }
-
-        byte[] payloadBytes = Encoding.UTF8.GetBytes(request.PayloadUtf8);
-        if (payloadBytes.Length == 0 || payloadBytes.Length > options.MaxOutputBytes)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.export_size_invalid");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.export_size_invalid");
-        }
-
-        string actualSha = Convert.ToHexStringLower(SHA256.HashData(payloadBytes));
-        if (!string.Equals(actualSha, request.StoredOrigin.Sha256, StringComparison.Ordinal))
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.export_digest_mismatch");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.export_digest_mismatch");
-        }
-
-        // Never export secrets or vault credentials even if approved.
-        string sanitizedExport = ConnectorSanitizer.SanitizeUntrustedText(request.PayloadUtf8);
-        if (ConnectorSanitizer.ContainsSecretOrVault(request.PayloadUtf8, secretVault) ||
-            ConnectorSanitizer.ContainsSecretOrVault(sanitizedExport, secretVault))
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.secret_in_export_blocked");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.secret_in_export_blocked");
-        }
-
-        ConnectorDescriptor descriptor;
-        Guid matchedGrantId;
-        var preCheckNow = clock.GetUtcNow();
-        lock (gate)
-        {
-            if (!catalog.TryGetValue(request.ConnectorId, out var foundDescriptor) || !foundDescriptor.OwnerConfirmed)
-            {
-                RecordAuditLocked("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.unknown_connector");
-                return new ConnectorExportResult(ConnectorStatus.Denied, "connector.unknown_connector");
-            }
-            descriptor = foundDescriptor;
-
-            // C2: Connector must explicitly bind this export DestinationId and cover the artifact classification.
-            if (descriptor.AllowedExportDestinationIds.IsDefaultOrEmpty ||
-                !descriptor.AllowedExportDestinationIds.Contains(request.DestinationId, StringComparer.Ordinal))
-            {
-                RecordAuditLocked("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.export_destination_not_bound");
-                return new ConnectorExportResult(ConnectorStatus.Denied, "connector.export_destination_not_bound");
-            }
-
-            if (request.StoredOrigin.Classification > descriptor.MaxClassification)
-            {
-                RecordAuditLocked("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.classification_exceeds_descriptor");
-                return new ConnectorExportResult(ConnectorStatus.Denied, "connector.classification_exceeds_descriptor");
-            }
-
-            // C3: Require a live ConnectorGrant (plus active backing entitlement) bound to project/provider/agent.
-            var exportGrant = grants.Values.FirstOrDefault(g =>
-                string.Equals(g.ConnectorId, request.ConnectorId, StringComparison.Ordinal) &&
-                g.ProjectId == request.StoredOrigin.ProjectId &&
-                g.ProviderId == request.AgentPin.ProviderId &&
-                g.AgentId == request.AgentPin.AgentId &&
-                g.IsLive(preCheckNow) &&
-                request.StoredOrigin.Classification <= g.MaxClassification &&
-                entitlements.TryGetValue(g.EntitlementId, out var ent) &&
-                ent.IsActive(preCheckNow));
-
-            if (exportGrant is null)
-            {
-                RecordAuditLocked("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.export_grant_missing");
-                return new ConnectorExportResult(ConnectorStatus.Denied, "connector.export_grant_missing");
-            }
-
-            matchedGrantId = exportGrant.GrantId;
-        }
-
-        // Enforce C28 AuthorizeExport (requires explicit ApprovalRecord, ExternalExport destination, ArtifactsExport grant).
-        var exportEval = policyEngine.AuthorizeExport(new ExportAuthorizationRequest(
+    (bool Permitted, ConnectorStatus Status, string Reason, long GrantRevision) EvaluateC28ReadPolicy(
+        Caller caller,
+        ConnectorQueryRequest request,
+        ConnectorDescriptor descriptor,
+        ToolRequest toolReq,
+        bool effectiveFromProvider)
+    {
+        var toolEval = policyEngine.AuthorizeTool(new ToolAuthorizationRequest(
             Caller: caller,
+            ProjectId: request.ProjectId,
+            RoomId: request.RoomId,
+            TurnId: request.TurnId,
             ExpectedRoomVersion: request.ExpectedRoomVersion,
             CurrentRoomVersion: request.CurrentRoomVersion,
+            Classification: request.RoomClassification,
             PolicyVersion: request.PolicyVersion,
             AgentPin: request.AgentPin,
             ExpectedAgentIdentityDigest: request.ExpectedAgentIdentityDigest,
             ExpectedEnrollmentRevision: request.ExpectedEnrollmentRevision,
             ConfiguredFeatures: request.ConfiguredFeatures,
-            StoredOrigin: request.StoredOrigin,
-            RequestedOrigin: request.RequestedOrigin,
-            DestinationId: request.DestinationId,
-            ExportApproval: request.ExportApproval,
+            ToolRequest: toolReq,
+            ToolCallsUsedInTurn: request.ToolCallsUsedInTurn,
+            MaxToolCallsInTurn: request.MaxToolCallsInTurn,
+            BudgetMaxToolCalls: request.BudgetMaxToolCalls,
+            InitiatedByUntrustedText: request.InitiatedByUntrustedText,
+            HasUnknownUsage: request.HasUnknownUsage,
+            WriteApproval: null,
             RuntimeAdvertisement: request.RuntimeAdvertisement));
 
-        if (!exportEval.IsPermitted)
-        {
-            var mapped = MapPolicyOutcome(exportEval.Outcome);
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, mapped, exportEval.ReasonCode);
-            return new ConnectorExportResult(mapped, exportEval.ReasonCode);
-        }
+        if (!toolEval.IsPermitted)
+            return (false, MapPolicyOutcome(toolEval.Outcome), toolEval.ReasonCode, toolEval.GrantRevision);
 
-        // C1 & C3: Atomically re-verify grant/entitlement liveness AND consume single-use ApprovalRecord.DecisionId before dispatch!
-        Guid decisionId = request.ExportApproval!.DecisionId;
-        lock (gate)
-        {
-            var dispatchNow = clock.GetUtcNow();
-            if (!IsGrantAndEntitlementLiveLocked(matchedGrantId, dispatchNow))
-            {
-                RecordAuditLocked("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.grant_revoked");
-                return new ConnectorExportResult(ConnectorStatus.Denied, "connector.grant_revoked");
-            }
+        var egressEval = policyEngine.AuthorizeEgress(new EgressAuthorizationRequest(
+            Caller: caller,
+            ProjectId: request.ProjectId,
+            RoomId: request.RoomId,
+            TurnId: request.TurnId,
+            PolicyVersion: request.PolicyVersion,
+            Classification: request.RoomClassification,
+            AgentPin: request.AgentPin,
+            ExpectedAgentIdentityDigest: request.ExpectedAgentIdentityDigest,
+            ExpectedEnrollmentRevision: request.ExpectedEnrollmentRevision,
+            ConfiguredFeatures: request.ConfiguredFeatures,
+            DestinationId: descriptor.DestinationId,
+            FromProviderProcess: effectiveFromProvider,
+            ActiveRoomsOnHost: request.ActiveRoomsOnHost,
+            ActiveTurnsOnSeat: request.ActiveTurnsOnSeat,
+            RuntimeAdvertisement: request.RuntimeAdvertisement));
 
-            if (!consumedExportApprovalIds.Add(decisionId))
-            {
-                RecordAuditLocked("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.approval_already_used");
-                return new ConnectorExportResult(ConnectorStatus.Denied, "connector.approval_already_used");
-            }
-        }
+        if (!egressEval.IsPermitted)
+            return (false, MapPolicyOutcome(egressEval.Outcome), egressEval.ReasonCode, egressEval.GrantRevision);
 
-        string expectedExportPath = $"/exports/{request.StoredOrigin.ArtifactId:D}";
-        var exportUri = new Uri($"https://{descriptor.AllowedHost}{expectedExportPath}");
+        if (toolEval.GrantRevision < 1 || egressEval.GrantRevision != toolEval.GrantRevision)
+            return (false, ConnectorStatus.StaleRevision, "connector.policy_grant_revision_drift", toolEval.GrantRevision);
 
-        RawExportTransportResponse rawExport;
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(options.EffectiveTimeout);
+        return (true, ConnectorStatus.Success, "policy.permitted", toolEval.GrantRevision);
+    }
 
+    static bool ExceedsItemBound(string decodedText, int maxItems)
+    {
+        if (string.IsNullOrEmpty(decodedText) || (decodedText[0] != '{' && decodedText[0] != '['))
+            return false;
         try
         {
-            rawExport = await transport.ExecuteExportAsync(
-                new GatewayExportTransportRequest(
-                    request.RequestId,
-                    descriptor.ConnectorId,
-                    request.StoredOrigin.ProjectId,
-                    request.DestinationId,
-                    descriptor.AllowedHost,
-                    exportUri,
-                    request.StoredOrigin.ArtifactId,
-                    actualSha,
-                    request.PayloadUtf8),
-                secretVault,
-                timeoutCts.Token).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(decodedText, new JsonDocumentOptions { MaxDepth = 32 });
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
+                return root.GetArrayLength() > maxItems;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("items", out var itemsEl) &&
+                itemsEl.ValueKind == JsonValueKind.Array)
+                return itemsEl.GetArrayLength() > maxItems;
         }
-        catch (TimeoutException)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Timeout, "connector.export_timeout");
-            return new ConnectorExportResult(ConnectorStatus.Timeout, "connector.export_timeout");
-        }
-        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Timeout, "connector.export_timeout");
-            return new ConnectorExportResult(ConnectorStatus.Timeout, "connector.export_timeout");
-        }
-        catch (OperationCanceledException)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.cancelled");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.cancelled");
-        }
-        catch (HttpRequestException)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.NetworkFailed, "connector.export_network_failed");
-            return new ConnectorExportResult(ConnectorStatus.NetworkFailed, "connector.export_network_failed");
-        }
-        catch (Exception)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Unknown, "connector.export_fault");
-            return new ConnectorExportResult(ConnectorStatus.Unknown, "connector.export_fault");
-        }
+        catch (JsonException) { }
+        return false;
+    }
 
-        if (rawExport is null)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Unknown, "connector.export_empty_response");
-            return new ConnectorExportResult(ConnectorStatus.Unknown, "connector.export_empty_response");
-        }
+    static bool FixedTimeHexEquals(string a, string b) =>
+        a.Length == b.Length &&
+        CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(a), Encoding.ASCII.GetBytes(b));
 
-        // C3 post-transport TOCTOU check.
-        if (!IsGrantAndEntitlementLive(matchedGrantId, clock.GetUtcNow()))
+    bool IsConnectorAndGrantLive(string connectorId, Guid roomId, Guid grantId, DateTimeOffset now)
+    {
+        lock (gate)
         {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.grant_revoked_in_flight");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.grant_revoked_in_flight");
+            if (!catalog.TryGetValue(connectorId, out var entry) || !entry.Descriptor.OwnerConfirmed)
+                return false;
+            if (entry.Confirmation is { } conf && (conf.RoomId != roomId || conf.ExpiresUtc <= now))
+                return false;
+            return IsGrantAndEntitlementLiveLocked(grantId, now);
         }
-
-        // C2 post-transport destination verification.
-        if (!string.Equals(rawExport.ActualScheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(rawExport.ActualHost, descriptor.AllowedHost, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(rawExport.ActualPath, expectedExportPath, StringComparison.OrdinalIgnoreCase))
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.unauthorized_destination");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.unauthorized_destination");
-        }
-
-        if (!rawExport.Succeeded)
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.NetworkFailed, "connector.export_upstream_failed");
-            return new ConnectorExportResult(ConnectorStatus.NetworkFailed, "connector.export_upstream_failed");
-        }
-
-        // H1: Validate and screen ReceiptId before surfacing to caller.
-        if (string.IsNullOrWhiteSpace(rawExport.ReceiptId) ||
-            !ConnectorValidation.IsValidCursor(rawExport.ReceiptId) ||
-            ConnectorSanitizer.ContainsSecretOrVault(rawExport.ReceiptId, secretVault))
-        {
-            RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.export_receipt_invalid");
-            return new ConnectorExportResult(ConnectorStatus.Denied, "connector.export_receipt_invalid");
-        }
-
-        RecordAuditAndReturn("connector.export", request.ConnectorId, request.StoredOrigin.ProjectId, caller.ActorId, ConnectorStatus.Success, "connector.export_succeeded");
-        return new ConnectorExportResult(ConnectorStatus.Success, "connector.export_succeeded", rawExport.ReceiptId, actualSha);
     }
 
     bool IsAuthorizedOwner(Caller? caller, Guid? projectId)

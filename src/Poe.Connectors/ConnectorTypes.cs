@@ -76,7 +76,7 @@ public sealed record ConnectorPrincipalPolicy(
 public sealed record ConnectorFeatureOptions(
     bool Enabled = false,
     bool AllowLiveConnectors = false,
-    int MaxPageSize = 25,
+    int MaxPageSize = 20,
     int MaxOutputBytes = 16 * 1024,
     int MaxRawTransportBytes = 64 * 1024,
     int MaxGrantHours = 24,
@@ -88,7 +88,8 @@ public sealed record ConnectorFeatureOptions(
     ImmutableArray<string> AdditionalForbiddenRepositories = default)
 {
     public const int AbsoluteMinOutputBytes = 2048;
-    public const int AbsoluteMaxPageSize = 50;
+    public const int AbsoluteMaxPageSize = 20;
+    public const int MaxSourcesPerConnector = 8;
     public const int AbsoluteMaxOutputBytes = 32 * 1024;
     public const int AbsoluteMaxRawTransportBytes = 128 * 1024;
     public const int AbsoluteMaxGrantHours = 168;
@@ -141,9 +142,12 @@ public sealed record ConnectorDescriptor(
     ImmutableArray<string> LeastPrivilegeScopes,
     ImmutableArray<string> AllowedResources,
     bool OwnerConfirmed,
-    ImmutableArray<string> AllowedExportDestinationIds = default)
+    ImmutableArray<string> AllowedSources = default)
 {
     public const int MaxConnectorIdLength = 96;
+
+    static readonly ImmutableHashSet<string> BroadSourceSegments =
+        ImmutableHashSet.Create(StringComparer.OrdinalIgnoreCase, "all", "any", "everything", "account", "inbox", "me", "default", "global");
 
     public void Validate()
     {
@@ -178,6 +182,23 @@ public sealed record ConnectorDescriptor(
                 throw new ContractException(ErrorCode.InvalidInput);
         }
 
+        // Exact allowlisted sources aligned with C22 ConnectorDescriptor (1..8 exact sources, no broad names or forbidden targets).
+        if (AllowedSources.IsDefaultOrEmpty || AllowedSources.Length > ConnectorFeatureOptions.MaxSourcesPerConnector)
+            throw new ContractException(ErrorCode.InvalidInput);
+        var seenSources = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var src in AllowedSources)
+        {
+            if (!ConnectorValidation.TryCanonicalizeRepository(src, out var canonical) ||
+                !string.Equals(src, canonical, StringComparison.Ordinal) ||
+                ConnectorValidation.IsForbiddenRepository(canonical, default))
+                throw new ContractException(ErrorCode.InvalidInput);
+            string[] parts = canonical.Split('/');
+            if (BroadSourceSegments.Contains(parts[0]) || BroadSourceSegments.Contains(parts[1]))
+                throw new ContractException(ErrorCode.InvalidInput);
+            if (!seenSources.Add(canonical))
+                throw new ContractException(ErrorCode.InvalidInput);
+        }
+
         // Enforce per-Kind structural invariants (H6).
         switch (Kind)
         {
@@ -205,35 +226,68 @@ public sealed record ConnectorDescriptor(
             default:
                 throw new ContractException(ErrorCode.InvalidInput);
         }
+    }
 
-        if (!AllowedExportDestinationIds.IsDefault)
+    /// <summary>
+    /// Deterministic lowercase SHA-256 digest over EVERY security-relevant field of this descriptor
+    /// (host, path prefix, kind, auth, destination, classification, sorted scopes, sorted resources, sorted sources).
+    /// Owner confirmation binds to this exact digest.
+    /// </summary>
+    public string ComputeDigest()
+    {
+        var sortedScopes = LeastPrivilegeScopes.IsDefault
+            ? Array.Empty<string>()
+            : LeastPrivilegeScopes.Distinct(StringComparer.Ordinal).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var sortedResources = AllowedResources.IsDefault
+            ? Array.Empty<string>()
+            : AllowedResources.Distinct(StringComparer.Ordinal).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var sortedSources = AllowedSources.IsDefault
+            ? Array.Empty<string>()
+            : AllowedSources.Distinct(StringComparer.Ordinal).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+
+        return PolicyDigest.Of("connector-descriptor.v1", new
         {
-            if (AllowedExportDestinationIds.Length > 4)
-                throw new ContractException(ErrorCode.InvalidInput);
-            foreach (var dest in AllowedExportDestinationIds)
-            {
-                PolicyCode.Validate(dest);
-                if (string.Equals(dest, DestinationId, StringComparison.Ordinal))
-                    throw new ContractException(ErrorCode.InvalidInput);
-            }
-        }
+            ConnectorId,
+            DisplayName,
+            Kind = Kind.ToString(),
+            AuthKind = AuthKind.ToString(),
+            DestinationId,
+            AllowedHost,
+            AllowedPathPrefix,
+            ReadOnlyOnly,
+            MaxClassification = MaxClassification.ToString(),
+            LeastPrivilegeScopes = sortedScopes,
+            AllowedResources = sortedResources,
+            AllowedSources = sortedSources
+        });
     }
 }
 
+/// <summary>
+/// Explicit owner confirmation bound to an exact <see cref="ConnectorDescriptor.ComputeDigest"/>,
+/// a single room (<see cref="RoomId"/>), and a UTC expiry (<see cref="ExpiresUtc"/>), aligned with C22 ConnectorApproval.
+/// </summary>
 public sealed record OwnerConnectorConfirmation(
     Guid ConfirmationId,
     string ConnectorId,
+    string DescriptorDigest,
+    Guid RoomId,
     Guid OwnerActorId,
     string DecisionReference,
-    DateTimeOffset ConfirmedUtc)
+    DateTimeOffset ConfirmedUtc,
+    DateTimeOffset ExpiresUtc)
 {
     public void Validate()
     {
-        if (ConfirmationId == Guid.Empty || OwnerActorId == Guid.Empty || OwnerActorId == Message.SystemSenderId)
+        if (ConfirmationId == Guid.Empty || RoomId == Guid.Empty ||
+            OwnerActorId == Guid.Empty || OwnerActorId == Message.SystemSenderId)
             throw new ContractException(ErrorCode.InvalidInput);
         PolicyCode.Validate(ConnectorId);
+        PolicyDigest.ValidateHex(DescriptorDigest);
         ConnectorValidation.ValidateSingleLineText(DecisionReference, 4, 240);
-        if (ConfirmedUtc == default || ConfirmedUtc.Offset != TimeSpan.Zero)
+        if (ConfirmedUtc == default || ConfirmedUtc.Offset != TimeSpan.Zero ||
+            ExpiresUtc == default || ExpiresUtc.Offset != TimeSpan.Zero ||
+            ExpiresUtc <= ConfirmedUtc)
             throw new ContractException(ErrorCode.InvalidInput);
     }
 }
@@ -413,7 +467,7 @@ public static class DefaultConnectorCatalog
     public const string GitHubMetadataDestinationId = "github.api.metadata";
     public const string GitHubApiHost = "api.github.com";
 
-    // Initial approved connector is strictly read-only with empty AllowedExportDestinationIds.
+    // Initial approved connector is strictly read-only and pinned to the single approved repository source.
     public static readonly ConnectorDescriptor GitHubReadOnlyMetadata = new(
         ConnectorId: GitHubMetadataConnectorId,
         DisplayName: "GitHub Read-Only Metadata",
@@ -427,7 +481,7 @@ public static class DefaultConnectorCatalog
         LeastPrivilegeScopes: ["metadata:read", "issues:read", "pull_requests:read", "releases:read"],
         AllowedResources: ["metadata", "issues", "pulls", "releases"],
         OwnerConfirmed: true,
-        AllowedExportDestinationIds: []);
+        AllowedSources: ["saljoki/poe-win"]);
 }
 
 public static partial class ConnectorValidation
@@ -653,6 +707,10 @@ public static partial class ConnectorSanitizer
         if (ContainsSecretSingleView(text))
             return true;
 
+        string stripped = StripFormatRunes(text);
+        if (!ReferenceEquals(stripped, text) && ContainsSecretSingleView(stripped))
+            return true;
+
         // Also inspect URL-decoded view and JSON-unescaped string values (H2).
         string urlDecoded = TryUrlDecode(text);
         if (!ReferenceEquals(urlDecoded, text) && ContainsSecretSingleView(urlDecoded))
@@ -661,6 +719,9 @@ public static partial class ConnectorSanitizer
         foreach (var jsonStr in ExtractJsonStrings(text))
         {
             if (ContainsSecretSingleView(jsonStr))
+                return true;
+            string strippedJson = StripFormatRunes(jsonStr);
+            if (!ReferenceEquals(strippedJson, jsonStr) && ContainsSecretSingleView(strippedJson))
                 return true;
             string decodedJsonStr = TryUrlDecode(jsonStr);
             if (!ReferenceEquals(decodedJsonStr, jsonStr) && ContainsSecretSingleView(decodedJsonStr))
@@ -676,6 +737,10 @@ public static partial class ConnectorSanitizer
         if (ContainsSecret(text) || vault.ContainsVaultSecret(text))
             return true;
 
+        string stripped = StripFormatRunes(text);
+        if (!ReferenceEquals(stripped, text) && vault.ContainsVaultSecret(stripped))
+            return true;
+
         string urlDecoded = TryUrlDecode(text);
         if (!ReferenceEquals(urlDecoded, text) && vault.ContainsVaultSecret(urlDecoded))
             return true;
@@ -684,12 +749,36 @@ public static partial class ConnectorSanitizer
         {
             if (vault.ContainsVaultSecret(jsonStr))
                 return true;
+            string strippedJson = StripFormatRunes(jsonStr);
+            if (!ReferenceEquals(strippedJson, jsonStr) && vault.ContainsVaultSecret(strippedJson))
+                return true;
             string decodedJsonStr = TryUrlDecode(jsonStr);
             if (!ReferenceEquals(decodedJsonStr, jsonStr) && vault.ContainsVaultSecret(decodedJsonStr))
                 return true;
         }
 
         return false;
+    }
+
+    static string StripFormatRunes(string text)
+    {
+        bool any = false;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (ConnectorValidation.IsDisallowedControlOrFormatRune(rune))
+            {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return text;
+        var sb = new StringBuilder(text.Length);
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (!ConnectorValidation.IsDisallowedControlOrFormatRune(rune))
+                sb.Append(rune.ToString());
+        }
+        return sb.ToString();
     }
 
     static bool ContainsSecretSingleView(string text) =>

@@ -9,5 +9,6 @@
   <ItemGroup>
     <ProjectReference Include="..\Poe.Contracts\Poe.Contracts.csproj" />
     <ProjectReference Include="..\Poe.Policy\Poe.Policy.csproj" />
+    <ProjectReference Include="..\Poe.Collaboration.Channels\Poe.Collaboration.Channels.csproj" />
   </ItemGroup>
 </Project>
