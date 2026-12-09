@@ -663,6 +663,111 @@ static string HexDigest(char fill) => new(fill, 64);
         localPeerTarget, localPeerTarget.ComputeIdentityDigest(), localPeerTarget.EnrollmentRevision,
         [localDelegator.AgentId, localPeerTarget.AgentId], delCfg, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2)).IsPermitted,
         "delegation: LocalOperatorOwned permitted to delegate to another LocalOperatorOwned peer");
+
+    // PR #168 Blocker B1: verify CheckBillingForCell kills mutants B03 (Tool), B04 (Memory), B05 (Session),
+    // B06 (Export), and B08 (Delegation delegator), plus Restricted matrix AllowsPaidApiOptIn=false enforcement.
+    {
+        var b1Fx = new FixturePolicyService(PolicyProfile.V2BoundedExtension);
+        var b1Room = Guid.NewGuid();
+        var b1Turn = Guid.NewGuid();
+        var b1ArtifactId = Guid.NewGuid();
+        var b1SessionId = Guid.NewGuid();
+        var b1Caps = PolicyCapabilities.Canonical([
+            PolicyCapabilities.TurnStructured,
+            PolicyCapabilities.ToolsRead,
+            PolicyCapabilities.MemoryProjectRead,
+            PolicyCapabilities.SessionResume,
+            PolicyCapabilities.ArtifactsExport,
+            PolicyCapabilities.Delegation,
+            PolicyCapabilities.NetworkEgress
+        ]);
+        var b1ControlPin = FixturePolicyService.CreateSyntheticPin(billing: BillingMode.Fixture, advertised: b1Caps);
+        var b1UnapprovedPaidPin = b1ControlPin with { Billing = BillingMode.ExplicitPaidApi, PaidApiExplicitOptIn = false };
+        var b1OptedInPaidPin = b1ControlPin with { Billing = BillingMode.ExplicitPaidApi, PaidApiExplicitOptIn = true };
+        var b1TargetPin = FixturePolicyService.CreateSyntheticPin(billing: BillingMode.Fixture, advertised: [PolicyCapabilities.TurnStructured]);
+
+        b1Fx.Grants.Issue(new GrantScope(b1Room, b1Turn, b1ControlPin.AgentId), b1Caps,
+            [
+                new ResourceScope(ResourceKind.Tool, "repo.read", ResourceEffect.Read, b1Fx.ProjectId),
+                new ResourceScope(ResourceKind.MemoryProject, "proj.notes", ResourceEffect.Read, b1Fx.ProjectId),
+                new ResourceScope(ResourceKind.Artifact, b1ArtifactId.ToString("D"), ResourceEffect.Export, b1Fx.ProjectId),
+                new ResourceScope(ResourceKind.Destination, FixturePolicyService.ManagedOllamaGatewayDestination, ResourceEffect.Export)
+            ],
+            FixturePolicyService.DefaultPolicyVersion, b1Fx.Clock.UtcNow.AddMinutes(10));
+
+        var b1ToolReq = new ToolRequest("repo.read", b1Room, b1ControlPin.AgentId, b1Turn,
+            ImmutableDictionary<string, string>.Empty, ToolEffect.Read, Guid.NewGuid());
+        var b1SessionHandle = new SessionBinding(b1SessionId, b1Room, b1ControlPin.AgentId, 1, b1Fx.Clock.UtcNow.AddMinutes(10));
+        var b1Origin = new ExportOrigin(b1Fx.ProjectId, b1Room, b1Turn, b1ArtifactId, new string('c', 64), Classification.NonSensitive);
+        long b1GrantRev = b1Fx.Grants.CurrentRevision(b1Room, b1ControlPin.AgentId);
+
+        ToolAuthorizationRequest MakeToolReq(AgentPolicyPin p, Classification cls) => new(
+            b1Fx.Operator, b1Fx.ProjectId, b1Room, b1Turn, 1, 1, cls, FixturePolicyService.DefaultPolicyVersion,
+            p, p.ComputeIdentityDigest(), p.EnrollmentRevision, b1Caps, b1ToolReq, 0, 2, 2, false);
+        MemoryAuthorizationRequest MakeMemoryReq(AgentPolicyPin p, Classification cls) => new(
+            b1Fx.Operator, b1Fx.ProjectId, b1Room, b1Turn, cls, FixturePolicyService.DefaultPolicyVersion,
+            p, p.ComputeIdentityDigest(), p.EnrollmentRevision, b1Caps, ResourceKind.MemoryProject, "proj.notes", ResourceEffect.Read, b1Fx.ProjectId, null);
+        SessionAuthorizationRequest MakeSessionReq(AgentPolicyPin p) => new(
+            b1Fx.Operator, b1Fx.ProjectId, b1Room, b1Turn, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+            p, p.ComputeIdentityDigest(), p.EnrollmentRevision, b1Caps, b1SessionHandle, 1);
+        ExportAuthorizationRequest MakeExportReq(AgentPolicyPin p)
+        {
+            var subj = new ApprovalSubject(b1Room, b1Turn, p.ComputeIdentityDigest(),
+                b1Origin.ComputeRequestDigest(FixturePolicyService.ApprovedExternalExportDestination),
+                FixturePolicyService.DefaultPolicyVersion, b1GrantRev, p.EnrollmentRevision, 1);
+            return new(b1Fx.Operator, 1, 1, FixturePolicyService.DefaultPolicyVersion,
+                p, p.ComputeIdentityDigest(), p.EnrollmentRevision, b1Caps, b1Origin, b1Origin,
+                FixturePolicyService.ApprovedExternalExportDestination, b1Fx.Approve(subj, TimeSpan.FromMinutes(10)));
+        }
+        DelegationAuthorizationRequest MakeDelegationReq(AgentPolicyPin p) => new(
+            b1Fx.Operator, b1Fx.ProjectId, b1Room, b1Turn, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion,
+            p, p.ComputeIdentityDigest(), p.EnrollmentRevision,
+            b1TargetPin, b1TargetPin.ComputeIdentityDigest(), b1TargetPin.EnrollmentRevision,
+            [p.AgentId, b1TargetPin.AgentId], b1Caps, [PolicyCapabilities.TurnStructured], 0, 2, 0, 2);
+
+        // Positive controls: Fixture billing passes all 5 sites.
+        Check(b1Fx.Engine.AuthorizeTool(MakeToolReq(b1ControlPin, Classification.NonSensitive)).IsPermitted,
+            "B03 control: Fixture billing permitted on AuthorizeTool");
+        Check(b1Fx.Engine.AuthorizeMemory(MakeMemoryReq(b1ControlPin, Classification.NonSensitive)).IsPermitted,
+            "B04 control: Fixture billing permitted on AuthorizeMemory");
+        Check(b1Fx.Engine.AuthorizeSession(MakeSessionReq(b1ControlPin)).IsPermitted,
+            "B05 control: Fixture billing permitted on AuthorizeSession");
+        Check(b1Fx.Engine.AuthorizeExport(MakeExportReq(b1ControlPin)).IsPermitted,
+            "B06 control: Fixture billing permitted on AuthorizeExport");
+        Check(b1Fx.Engine.AuthorizeDelegation(MakeDelegationReq(b1ControlPin)).IsPermitted,
+            "B08 control: Fixture billing permitted on AuthorizeDelegation (delegator)");
+
+        // Negative checks: unapproved ExplicitPaidApi (PaidApiExplicitOptIn=false) denied at all 5 sites!
+        ExpectOutcome(b1Fx.Engine.AuthorizeTool(MakeToolReq(b1UnapprovedPaidPin, Classification.NonSensitive)),
+            PolicyOutcome.Denied, "policy.paid_route_unapproved",
+            "B03: unapproved ExplicitPaidApi denied on AuthorizeTool");
+        ExpectOutcome(b1Fx.Engine.AuthorizeMemory(MakeMemoryReq(b1UnapprovedPaidPin, Classification.NonSensitive)),
+            PolicyOutcome.Denied, "policy.paid_route_unapproved",
+            "B04: unapproved ExplicitPaidApi denied on AuthorizeMemory");
+        ExpectOutcome(b1Fx.Engine.AuthorizeSession(MakeSessionReq(b1UnapprovedPaidPin)),
+            PolicyOutcome.Denied, "policy.paid_route_unapproved",
+            "B05: unapproved ExplicitPaidApi denied on AuthorizeSession");
+        ExpectOutcome(b1Fx.Engine.AuthorizeExport(MakeExportReq(b1UnapprovedPaidPin)),
+            PolicyOutcome.Denied, "policy.paid_route_unapproved",
+            "B06: unapproved ExplicitPaidApi denied on AuthorizeExport");
+        ExpectOutcome(b1Fx.Engine.AuthorizeDelegation(MakeDelegationReq(b1UnapprovedPaidPin)),
+            PolicyOutcome.Denied, "policy.paid_route_unapproved",
+            "B08: unapproved ExplicitPaidApi delegator denied on AuthorizeDelegation");
+
+        // Matrix half: Restricted room (AllowsPaidApiOptIn=false) denies ExplicitPaidApi even with PaidApiExplicitOptIn=true!
+        ExpectOutcome(b1Fx.Engine.AuthorizeTool(MakeToolReq(b1OptedInPaidPin, Classification.Restricted)),
+            PolicyOutcome.Denied, "policy.paid_route_unapproved",
+            "B03 matrix: Restricted room denies ExplicitPaidApi even with PaidApiExplicitOptIn=true on AuthorizeTool");
+        ExpectOutcome(b1Fx.Engine.AuthorizeMemory(MakeMemoryReq(b1OptedInPaidPin, Classification.Restricted)),
+            PolicyOutcome.Denied, "policy.paid_route_unapproved",
+            "B04 matrix: Restricted room denies ExplicitPaidApi even with PaidApiExplicitOptIn=true on AuthorizeMemory");
+        ExpectOutcome(b1Fx.Engine.AuthorizeEgress(new EgressAuthorizationRequest(
+            b1Fx.Operator, b1Fx.ProjectId, b1Room, b1Turn, FixturePolicyService.DefaultPolicyVersion,
+            Classification.Restricted, b1OptedInPaidPin, b1OptedInPaidPin.ComputeIdentityDigest(), b1OptedInPaidPin.EnrollmentRevision,
+            b1Caps, FixturePolicyService.ManagedOllamaGatewayDestination, FromProviderProcess: true)),
+            PolicyOutcome.Denied, "policy.paid_route_unapproved",
+            "B07 matrix: Restricted room denies ExplicitPaidApi even with PaidApiExplicitOptIn=true on AuthorizeEgress");
+    }
 }
 
 // =========================================================================

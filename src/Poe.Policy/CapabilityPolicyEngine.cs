@@ -670,7 +670,7 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (!destinations.TryGetValue(request.DestinationId, out var rule))
             return Deny("policy.egress_destination_unknown");
 
-        // B1 residual: derive FromProviderProcess from the principal — a RoomAgent is ALWAYS a provider process.
+        // RoomAgent is always treated as a provider process (selecting ExternalExport denial codes).
         bool effectiveFromProviderProcess = request.FromProviderProcess || binding.Role == PrincipalRole.RoomAgent;
         var destCheck = CheckDestinationRule(rule, request.Classification, request.AgentPin.Isolation,
             effectiveFromProviderProcess, allowExportSink: false);
@@ -822,9 +822,6 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
 
         if (pin.Terms != TermsAttestation.Permitted)
             return Deny("policy.provider_terms_unverified");
-
-        if (pin.Billing == BillingMode.LocalOperatorOwned && pin.PaidApiExplicitOptIn)
-            return Deny("policy.local_billing_paid_optin_conflict");
 
         if (runtimeAdvertisement is not null)
         {
