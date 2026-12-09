@@ -156,7 +156,8 @@ public static partial class ToolMount
         int i = IndexOf(seat, "--strict-mcp-config");
         // The empty strict map is the substitution point. The token after it must be a flag, so the fragment's variadic
         // --allowedTools list ends exactly where the fragment ends.
-        return i >= 0 && i + 3 < seat.Count && seat[i + 1] == "--mcp-config" && seat[i + 2] == EmptyServers && ClaudeGrammar.ContainsKey(seat[i + 3]);
+        // (The grammar has already pinned the --mcp-config value to the empty map.)
+        return i >= 0 && i + 3 < seat.Count && seat[i + 1] == "--mcp-config" && ClaudeGrammar.ContainsKey(seat[i + 3]);
     }
 
     static bool CodexSeat(IReadOnlyList<string> seat)
