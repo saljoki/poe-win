@@ -40,6 +40,7 @@ internal static class ConcurrencyEngineChecks
     sealed class CompletionFault(SqliteRoomStore store, bool afterCommit) : IRoomStore
     {
         internal Guid RoomId;
+        internal Guid UnreadableRoom;
         internal readonly List<(Guid Turn, Guid? Message, TurnResult Result)> Attempts = [];
         public async Task<Room> CompleteAsync(Guid roomId, Guid turnId, TurnResult result, MessageWrite? message, CancellationToken ct)
         {
@@ -52,7 +53,8 @@ internal static class ConcurrencyEngineChecks
         }
         public Task<Room> CreateAsync(Caller c, CreateRoom i, Room r, CancellationToken ct) => store.CreateAsync(c,i,r,ct);
         public Task<Inventory<Room>> ListAsync(Guid? id, int limit, CancellationToken ct) => store.ListAsync(id,limit,ct);
-        public Task<Room> GetAsync(Guid id, CancellationToken ct) => store.GetAsync(id,ct);
+        public Task<Room> GetAsync(Guid id, CancellationToken ct) => id == UnreadableRoom
+            ? throw new Microsoft.Data.Sqlite.SqliteException("fixture read failed", 10) : store.GetAsync(id,ct);
         public Task<Room> AppendAsync(Guid id, long version, MutationIdentity m, ImmutableArray<EventWrite> e, CancellationToken ct) => store.AppendAsync(id,version,m,e,ct);
         public Task<Page<RoomEvent>> ReadAsync(Guid id, long after, int limit, CancellationToken ct) => store.ReadAsync(id,after,limit,ct);
         public Task<TurnClaim> ClaimAsync(TurnRequest request, long version, CancellationToken ct) => store.ClaimAsync(request,version,ct);
@@ -65,15 +67,15 @@ internal static class ConcurrencyEngineChecks
 
     internal static async Task Run(Action<bool,string> check)
     {
-        foreach (bool afterCommit in new[] { false, true })
+        foreach (var (afterCommit, batchFault) in new[] { (false, false), (true, false), (false, true) })
         {
             var directory = FixtureDirectory.Create();
-            try { await RunPair(directory.FullName, afterCommit, check); }
+            try { await RunPair(directory.FullName, afterCommit, batchFault, check); }
             finally { directory.Delete(true); }
         }
     }
 
-    static async Task RunPair(string directory, bool afterCommit, Action<bool,string> check)
+    static async Task RunPair(string directory, bool afterCommit, bool batchFault, Action<bool,string> check)
     {
         var caller = new Caller(Guid.NewGuid());
         var pins = Enumerable.Range(0,6).Select(_ => new FixtureSeat(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid())).ToImmutableArray();
@@ -118,6 +120,38 @@ internal static class ConcurrencyEngineChecks
         var a = await Start("first room brief",0);
         var b = await Start("second room brief",2);
         fault.RoomId = a.RoomId;
+        if (batchFault)
+        {
+            // Start only A, then observe that its task has finished without polling away its receipt.
+            check(await engine.StepFixtureBatchAsync(caller,[a.RoomId],default)==1,
+                "the batch starts a turn whose completion write will fail");
+            await seats[0].Entered.Task.WaitAsync(Bound);
+            var drained = engine.DrainFixtureTurnsAsync(caller,default);
+            seats[0].Finish.SetResult(new(TurnStatus.Unknown,null,null,"fixture.uncertain",[]));
+            // This settles only the task barrier. The next poll remains responsible for surfacing the stored failure.
+            try { await drained.WaitAsync(Bound); throw new Exception("expected a completion-write failure"); }
+            catch (IOException) { }
+            fault.UnreadableRoom = b.RoomId;
+            try
+            {
+                await engine.StepFixtureBatchAsync(caller,[b.RoomId],default);
+                throw new Exception("a poll lost one or both fixture errors");
+            }
+            catch (AggregateException e)
+            {
+                check(e.InnerExceptions.Count==2 && e.InnerExceptions.OfType<IOException>().Count()==1 &&
+                    e.InnerExceptions.OfType<Microsoft.Data.Sqlite.SqliteException>().Single().SqliteErrorCode==10,
+                    "a later SQLite fault cannot mask an earlier background settlement failure");
+            }
+            fault.UnreadableRoom=Guid.Empty;
+            check(fault.Attempts.Count==3 && fault.Attempts.Distinct().Count()==1,
+                "the poll retries the exact omitted completion once before reporting both errors");
+            seats[2].Finish.SetResult(Success("healthy room"));
+            check(await engine.StepFixtureBatchAsync(caller,[b.RoomId],default)==1,
+                "a healthy room still dispatches after the polling errors were observed");
+            await engine.DrainFixtureTurnsAsync(caller,default).WaitAsync(Bound);
+            return;
+        }
         var aStep = engine.StepAsync(caller,a.RoomId,default);
         var aRequest = await seats[0].Entered.Task.WaitAsync(Bound);
         var bStep = engine.StepAsync(caller,b.RoomId,default);

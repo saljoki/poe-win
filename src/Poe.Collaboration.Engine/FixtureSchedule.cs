@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.ExceptionServices;
 using Poe.Contracts;
 
 namespace Poe.Collaboration.Engine;
@@ -18,7 +19,7 @@ public sealed partial class RoomService
             || roomIds.Distinct().Count() != roomIds.Length)
             throw new ContractException(ErrorCode.InvalidInput);
 
-        var observed = new List<Task>();
+        var failures = new List<Exception>();
         int dispatched = 0;
         await gate.WaitAsync(cancellation);
         try
@@ -26,14 +27,15 @@ public sealed partial class RoomService
             foreach (var (room, task) in fixtureWork.Where(entry => entry.Value.IsCompleted).ToArray())
             {
                 fixtureWork.Remove(room);
-                observed.Add(task);
+                if (task.Exception is { } error) failures.AddRange(error.InnerExceptions);
+                else if (task.IsCanceled) failures.Add(new TaskCanceledException(task));
             }
 
             // A paused room may leave the inventory after its completion commits but before the reply arrives.
             foreach (var receipt in pendingCompletions.Values.Where(p => !roomIds.Contains(p.RoomId)).ToArray())
             {
                 try { await PersistCompletion(receipt); }
-                catch (Exception ex) when (ex is IOException or ContractException) { observed.Add(Task.FromException(ex)); }
+                catch (Exception ex) when (ex is IOException or ContractException) { failures.Add(ex); }
             }
 
             // Order relative to the last dispatch, including when that room has since left the inventory.
@@ -46,7 +48,7 @@ public sealed partial class RoomService
                 try { turn = await Prepare(room, cancellation); }
                 catch (Exception ex) when (ex is IOException or ContractException)
                 {
-                    observed.Add(Task.FromException(ex));
+                    failures.Add(ex);
                     continue;
                 }
                 if (turn is null) continue;
@@ -57,14 +59,16 @@ public sealed partial class RoomService
                 dispatched++;
             }
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            observed.Add(Task.FromCanceled(cancellation));
+            // A new store error or cancellation must not mask a previously settled turn's write failure.
+            failures.Add(ex);
         }
         finally { gate.Release(); }
 
         // A fault in one room is visible to the caller after independent rooms have had a chance to run.
-        await Task.WhenAll(observed);
+        if (failures.Count == 1) ExceptionDispatchInfo.Throw(failures[0]);
+        if (failures.Count > 1) throw new AggregateException(failures);
         return dispatched;
     }
 
@@ -77,6 +81,7 @@ public sealed partial class RoomService
         await gate.WaitAsync(cancellation);
         try { running = Task.WhenAll(fixtureWork.Values); }
         finally { gate.Release(); }
-        await running.WaitAsync(cancellation);
+        try { await running.WaitAsync(cancellation); }
+        catch when (running.Exception is { InnerExceptions.Count: > 1 } errors) { throw errors; }
     }
 }
