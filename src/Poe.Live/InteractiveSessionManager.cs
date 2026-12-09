@@ -205,11 +205,13 @@ public sealed class InteractiveSessionManager
         AdapterLaunchResult result;
         try
         {
-            result = await adapter.LaunchAsync(new AdapterLaunchContext(sessionId, request.Binding, expiresUtc), cancellation);
+            result = await RunBoundedAsync(
+                ct => adapter.LaunchAsync(new AdapterLaunchContext(sessionId, request.Binding, expiresUtc), ct),
+                cancellation);
             if (result is null)
                 throw new InvalidOperationException("Adapter returned null launch result.");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             lock (gate)
             {
@@ -220,6 +222,18 @@ public sealed class InteractiveSessionManager
                 session.StatusNote = "launch.cancelled_cleanup_unverified";
             }
             throw;
+        }
+        catch (TimeoutException)
+        {
+            lock (gate)
+            {
+                session.State = InteractiveSessionState.Unknown;
+                session.NativeHandle = null;
+                session.Revision++;
+                session.UpdatedUtc = UtcNow();
+                session.StatusNote = "launch.timeout_cleanup_unverified";
+            }
+            throw new ContractException(ErrorCode.Unavailable);
         }
         catch (ContractException)
         {
@@ -267,7 +281,7 @@ public sealed class InteractiveSessionManager
                     session.UpdatedUtc = UtcNow();
                     session.StatusNote = !validEndpoint
                         ? "launch.forbidden_endpoint"
-                        : LiveValidation.SanitizeNote(result.Diagnostic, "launch.failed");
+                        : LiveValidation.SanitizeNote(result.Diagnostic, "launch.failed", result.NativeHandle);
                 }
             }
             throw new ContractException(!validEndpoint ? ErrorCode.Denied : ErrorCode.Unavailable);
@@ -340,13 +354,27 @@ public sealed class InteractiveSessionManager
         AdapterProbeResult probe;
         try
         {
-            probe = await adapter.ProbeAsync(sessionId, handle, cancellation);
+            probe = await RunBoundedAsync(ct => adapter.ProbeAsync(sessionId, handle, ct), cancellation);
             if (probe is null)
                 throw new InvalidOperationException("Adapter returned null probe result.");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             throw;
+        }
+        catch (TimeoutException)
+        {
+            lock (gate)
+            {
+                if (session.Revision == observedRevision && session.State == InteractiveSessionState.Running)
+                {
+                    session.State = InteractiveSessionState.Unknown;
+                    session.Revision++;
+                    session.UpdatedUtc = UtcNow();
+                    session.StatusNote = "probe.timeout_unknown";
+                }
+                return ToDescriptor(session);
+            }
         }
         catch (Exception)
         {
@@ -474,19 +502,26 @@ public sealed class InteractiveSessionManager
         AdapterReconnectResult result;
         try
         {
-            result = await adapter.ReconnectAsync(request.SessionId, oldHandle, request.Binding, cancellation);
+            result = await RunBoundedAsync(
+                ct => adapter.ReconnectAsync(request.SessionId, oldHandle, request.Binding, ct),
+                cancellation);
             if (result is null)
                 throw new InvalidOperationException("Adapter returned null reconnect result.");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            // Attempt best-effort stop on oldHandle, but stay Unknown so any mid-reconnect rotated process cannot collide.
+            // Attempt bounded best-effort stop on oldHandle, but stay Unknown so any mid-reconnect rotated process cannot collide.
             await CleanupHandlesAsync(session, adapter, [oldHandle], "reconnect.cancelled", forceUnknown: true);
             throw;
         }
+        catch (TimeoutException)
+        {
+            await CleanupHandlesAsync(session, adapter, [oldHandle], "reconnect.timeout", forceUnknown: true);
+            throw new ContractException(ErrorCode.Unavailable);
+        }
         catch (Exception)
         {
-            // Attempt best-effort stop on oldHandle to avoid leaking it, while keeping Unknown to protect reservations.
+            // Attempt bounded best-effort stop on oldHandle to avoid leaking it, while keeping Unknown to protect reservations.
             await CleanupHandlesAsync(session, adapter, [oldHandle], "reconnect.fault", forceUnknown: true);
             throw new ContractException(ErrorCode.Unavailable);
         }
@@ -499,9 +534,12 @@ public sealed class InteractiveSessionManager
             var handlesToStop = validHandle && !string.Equals(result.NewNativeHandle, oldHandle, StringComparison.Ordinal)
                 ? new[] { result.NewNativeHandle!, oldHandle }
                 : new[] { oldHandle };
+            // Force Unknown ONLY if a new handle was claimed/returned in an invalid form (cleanup unverifiable).
+            // When !result.Succeeded and NewNativeHandle is null (e.g. session_gone), verified cleanup of oldHandle settles Faulted.
+            bool forceUnknown = !validHandle && (result.Succeeded || result.NewNativeHandle is not null);
             await CleanupHandlesAsync(session, adapter, handlesToStop,
                 !validEndpoint ? "reconnect.forbidden_endpoint" : "reconnect.failed",
-                forceUnknown: !validHandle);
+                forceUnknown: forceUnknown);
             throw new ContractException(!validEndpoint ? ErrorCode.Denied : ErrorCode.Unavailable);
         }
 
@@ -566,7 +604,8 @@ public sealed class InteractiveSessionManager
 
             if (session.NativeHandle is null)
             {
-                // Unknown with no known handle: cannot verify cleanup; keep Unknown and retain reservation.
+                // Unknown with no known handle: cannot verify cleanup via adapter; operator must call ReconcileUnknown
+                // after out-of-band verification (or restart the host).
                 return ToDescriptor(session);
             }
 
@@ -580,11 +619,13 @@ public sealed class InteractiveSessionManager
         AdapterStopResult stopResult;
         try
         {
-            stopResult = await adapter.StopAsync(request.SessionId, nativeHandle, request.Reason, cancellation);
+            stopResult = await RunBoundedAsync(
+                ct => adapter.StopAsync(request.SessionId, nativeHandle, request.Reason, ct),
+                cancellation);
             if (stopResult is null)
                 throw new InvalidOperationException("Adapter returned null stop result.");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             lock (gate)
             {
@@ -595,6 +636,17 @@ public sealed class InteractiveSessionManager
                 session.StatusNote = "stop.cancelled_cleanup_unverified";
             }
             throw;
+        }
+        catch (TimeoutException)
+        {
+            lock (gate)
+            {
+                session.State = InteractiveSessionState.Unknown;
+                session.Revision++;
+                session.UpdatedUtc = UtcNow();
+                session.StatusNote = "stop.timeout_cleanup_unverified";
+                return ToDescriptor(session);
+            }
         }
         catch (Exception)
         {
@@ -629,12 +681,62 @@ public sealed class InteractiveSessionManager
         }
     }
 
+    /// <summary>
+    /// Explicit owner-only reconciliation for a handle-less <see cref="InteractiveSessionState.Unknown"/> session
+    /// (for example after a cancelled or timed-out launch where no adapter handle was ever returned).
+    /// Transitions the session to <see cref="InteractiveSessionState.Faulted"/> and releases its reservations.
+    /// Refuses sessions that still hold an internal handle (use <see cref="StopAsync"/> to verify cleanup instead).
+    /// </summary>
+    public InteractiveSessionDescriptor ReconcileUnknown(InteractiveSessionReconcileRequest request)
+    {
+        RequireEnabled();
+        if (request is null) throw new ContractException(ErrorCode.InvalidInput);
+        LiveValidation.ValidateOperator(request.Caller);
+        if (request.SessionId == Guid.Empty || request.ExpectedRevision < 1 ||
+            string.IsNullOrWhiteSpace(request.VerificationNote) || request.VerificationNote.Length > 200 ||
+            request.VerificationNote.Any(char.IsControl))
+            throw new ContractException(ErrorCode.InvalidInput);
+
+        lock (gate)
+        {
+            RequireEnabled();
+            var session = RequireOwnedSessionLocked(request.Caller, request.SessionId);
+            if (session.Revision != request.ExpectedRevision)
+                throw new ContractException(ErrorCode.StaleRevision);
+            if (session.State != InteractiveSessionState.Unknown || session.NativeHandle is not null)
+                throw new ContractException(ErrorCode.InvalidState);
+
+            session.State = InteractiveSessionState.Faulted;
+            session.Revision++;
+            session.UpdatedUtc = UtcNow();
+            session.StatusNote = LiveValidation.SanitizeNote(request.VerificationNote, "reconciled.operator_verified");
+            return ToDescriptor(session);
+        }
+    }
+
+    async Task<T> RunBoundedAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken callerCancellation)
+    {
+        TimeSpan timeout = options.EffectiveAdapterTimeout;
+        using var opCts = CancellationTokenSource.CreateLinkedTokenSource(callerCancellation);
+        opCts.CancelAfter(timeout);
+        try
+        {
+            return await operation(opCts.Token).WaitAsync(timeout, clock, callerCancellation);
+        }
+        catch (OperationCanceledException) when (!callerCancellation.IsCancellationRequested && opCts.IsCancellationRequested)
+        {
+            throw new TimeoutException("Interactive session adapter call exceeded timeout.");
+        }
+    }
+
     async Task ReapExpiredSessionAsync(ManagedSession session, IInteractiveSessionAdapter adapter, string handle)
     {
         bool verified = false;
         try
         {
-            var res = await adapter.StopAsync(session.SessionId, handle, "session.expired", CancellationToken.None);
+            var res = await RunBoundedAsync(
+                ct => adapter.StopAsync(session.SessionId, handle, "session.expired", ct),
+                CancellationToken.None);
             verified = res is not null && res.CleanupVerified;
         }
         catch
@@ -674,7 +776,9 @@ public sealed class InteractiveSessionManager
             bool ok = false;
             try
             {
-                var stopRes = await adapter.StopAsync(session.SessionId, h, note, CancellationToken.None);
+                var stopRes = await RunBoundedAsync(
+                    ct => adapter.StopAsync(session.SessionId, h, note, ct),
+                    CancellationToken.None);
                 ok = stopRes is not null && stopRes.CleanupVerified;
             }
             catch
@@ -704,7 +808,6 @@ public sealed class InteractiveSessionManager
         if (binding.AgentId != pin.AgentId ||
             binding.ProviderId != pin.ProviderId ||
             !string.Equals(binding.ExecutionProfile, pin.ExecutionProfile, StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(pin.ProviderAccountRef) ||
             !string.Equals(pin.ProviderAccountRef, binding.ProviderAccountRef, StringComparison.Ordinal))
             throw new ContractException(ErrorCode.Denied);
     }
@@ -714,7 +817,9 @@ public sealed class InteractiveSessionManager
         if (pin.Billing == BillingMode.ExplicitPaidApi && !pin.PaidApiExplicitOptIn)
             throw new ContractException(ErrorCode.Denied);
 
-        if (adapter.IsRealProvider)
+        // Enforce the real official provider gate for EVERY protocol other than SyntheticFixture,
+        // never trusting an adapter's self-reported IsRealProvider == false to bypass real-interface gates.
+        if (adapter.IsRealProvider || adapter.Protocol != InteractiveProtocolKind.SyntheticFixture)
         {
             if (!options.AllowRealOfficialInterfaces ||
                 !adapter.SupportsOfficialInteractiveSession ||

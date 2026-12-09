@@ -45,15 +45,23 @@ public enum InteractiveEndpointKind
 public sealed record LiveFeatureOptions(
     bool Enabled = false,
     bool AllowRealOfficialInterfaces = false,
-    int MaxConcurrentSessions = 4)
+    int MaxConcurrentSessions = 4,
+    TimeSpan? AdapterOperationTimeout = null)
 {
+    public static readonly TimeSpan DefaultAdapterOperationTimeout = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan MaxAdapterOperationTimeout = TimeSpan.FromMinutes(5);
+
     public static LiveFeatureOptions Default { get; } = new(Enabled: false, AllowRealOfficialInterfaces: false, MaxConcurrentSessions: 4);
+
+    public TimeSpan EffectiveAdapterTimeout => AdapterOperationTimeout ?? DefaultAdapterOperationTimeout;
 
     public void Validate()
     {
         if (MaxConcurrentSessions is < 1 or > 16)
             throw new ContractException(ErrorCode.InvalidInput);
         if (!Enabled && AllowRealOfficialInterfaces)
+            throw new ContractException(ErrorCode.InvalidInput);
+        if (AdapterOperationTimeout is TimeSpan t && (t <= TimeSpan.Zero || t > MaxAdapterOperationTimeout))
             throw new ContractException(ErrorCode.InvalidInput);
     }
 }
@@ -115,6 +123,7 @@ public sealed record InteractiveSessionBinding(
 
 /// <summary>
 /// Explicit single-use operator approval bound by SHA-256 digest to a specific interactive session launch binding.
+/// C24/C27 hosts must mint this approval from a distinct operator confirmation step rather than automatically on behalf of a caller.
 /// </summary>
 public sealed record InteractiveSessionApproval(
     Guid ApprovalId,
@@ -195,6 +204,16 @@ public sealed record InteractiveSessionStopRequest(
     string Reason);
 
 /// <summary>
+/// Explicit owner-only reconciliation request for a handle-less <see cref="InteractiveSessionState.Unknown"/> session
+/// after the operator has verified out-of-band that no orphaned process remains.
+/// </summary>
+public sealed record InteractiveSessionReconcileRequest(
+    Caller Caller,
+    Guid SessionId,
+    long ExpectedRevision,
+    string VerificationNote);
+
+/// <summary>
 /// Safe operator-facing session inventory entry. Never contains native handles, credentials, or raw env vars.
 /// </summary>
 public sealed record InteractiveSessionDescriptor(
@@ -230,6 +249,8 @@ public sealed record LiveInventorySnapshot(
 
 internal static class LiveValidation
 {
+    const int MaxSymlinkHops = 32;
+
     static readonly Regex CredentialRegex = new(
         @"\b(?:(?:gh[pousr]_|github_pat_|sk-ant-|sk_live_|sk_test_|sk-|xai-|ya29\.)[A-Za-z0-9._-]{12,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|\b(?:access_token|refresh_token|id_token|client_secret|api_key|x-api-key|aws_secret_access_key|password|cookie|set-cookie)\s*[""']?\s*[:=]|\bauthorization\s*:\s*(?:bearer|basic)\s+\S{6,}|\bbearer\s+[A-Za-z0-9._~+/=-]{16,}",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking);
@@ -276,7 +297,7 @@ internal static class LiveValidation
                 throw new ContractException(ErrorCode.InvalidInput);
         }
 
-        // Verify canonicalization resolves cleanly without dangling symlinks.
+        // Verify canonicalization resolves cleanly without dangling symlinks, symlink loops, or root aliasing.
         string canonical = CanonicalizeWorkspacePath(workspacePath);
         string? canonicalRoot = Path.GetPathRoot(canonical);
         if (canonicalRoot is not null && string.Equals(canonical, Path.TrimEndingDirectorySeparator(canonicalRoot),
@@ -284,37 +305,88 @@ internal static class LiveValidation
             throw new ContractException(ErrorCode.InvalidInput);
     }
 
+    /// <summary>
+    /// Iteratively resolves EVERY path component from the filesystem root until no symlink or reparse point
+    /// remains, rejecting dangling symlinks, UNC/device targets, and symlink cycles beyond <see cref="MaxSymlinkHops"/>.
+    /// </summary>
     public static string CanonicalizeWorkspacePath(string workspacePath)
     {
-        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspacePath));
-        var current = new DirectoryInfo(full);
-        var trailingSegments = new Stack<string>();
-        while (current is not null && !current.Exists)
+        string candidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspacePath));
+        int hops = 0;
+
+        while (true)
         {
-            // Also check if the leaf itself is a dangling symlink!
-            if (current.LinkTarget is not null)
+            if (candidate.StartsWith(@"\\", StringComparison.Ordinal) ||
+                candidate.StartsWith("//", StringComparison.Ordinal))
                 throw new ContractException(ErrorCode.Denied);
-            trailingSegments.Push(current.Name);
-            current = current.Parent;
-        }
-        if (current is null) return full;
 
-        var resolvedParts = new Stack<string>();
-        for (var walk = current; walk is not null; walk = walk.Parent)
-        {
-            if ((walk.Attributes & FileAttributes.ReparsePoint) != 0)
+            string? root = Path.GetPathRoot(candidate);
+            if (string.IsNullOrEmpty(root))
+                throw new ContractException(ErrorCode.InvalidInput);
+
+            string rest = candidate[root.Length..];
+            string[] segments = rest.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+            string built = root;
+            bool expanded = false;
+
+            for (int i = 0; i < segments.Length; i++)
             {
-                var target = walk.ResolveLinkTarget(returnFinalTarget: true)
-                    ?? throw new ContractException(ErrorCode.Denied);
-                string basePath = target.FullName;
-                while (resolvedParts.Count > 0) basePath = Path.Combine(basePath, resolvedParts.Pop());
-                while (trailingSegments.Count > 0) basePath = Path.Combine(basePath, trailingSegments.Pop());
-                return Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath));
-            }
-            if (walk.Parent is not null) resolvedParts.Push(walk.Name);
-        }
+                string next = Path.Combine(built, segments[i]);
+                var dirInfo = new DirectoryInfo(next);
+                string? linkTarget = dirInfo.LinkTarget;
+                bool isReparse = linkTarget is not null;
+                if (!isReparse)
+                {
+                    try
+                    {
+                        var attrs = File.GetAttributes(next);
+                        if ((attrs & FileAttributes.ReparsePoint) != 0)
+                            isReparse = true;
+                    }
+                    catch (FileNotFoundException) { }
+                    catch (DirectoryNotFoundException) { }
+                }
 
-        return full;
+                if (isReparse)
+                {
+                    if (++hops > MaxSymlinkHops)
+                        throw new ContractException(ErrorCode.Denied);
+
+                    string targetPath;
+                    if (linkTarget is not null)
+                    {
+                        targetPath = Path.IsPathRooted(linkTarget)
+                            ? linkTarget
+                            : Path.Combine(built, linkTarget);
+                    }
+                    else
+                    {
+                        var resolved = dirInfo.ResolveLinkTarget(returnFinalTarget: false)
+                            ?? throw new ContractException(ErrorCode.Denied);
+                        targetPath = resolved.FullName;
+                    }
+
+                    targetPath = Path.GetFullPath(targetPath);
+
+                    // Reject dangling symlinks (target neither exists nor is itself another link to resolve).
+                    if (!Directory.Exists(targetPath) && !File.Exists(targetPath) && new DirectoryInfo(targetPath).LinkTarget is null)
+                        throw new ContractException(ErrorCode.Denied);
+
+                    string rebuilt = targetPath;
+                    for (int j = i + 1; j < segments.Length; j++)
+                        rebuilt = Path.Combine(rebuilt, segments[j]);
+
+                    candidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rebuilt));
+                    expanded = true;
+                    break;
+                }
+
+                built = next;
+            }
+
+            if (!expanded)
+                return Path.TrimEndingDirectorySeparator(Path.GetFullPath(built));
+        }
     }
 
     public static bool PathsOverlap(string canonicalA, string canonicalB)
@@ -345,7 +417,10 @@ internal static class LiveValidation
         if (CredentialRegex.IsMatch(trimmed)) return "redacted";
         foreach (var forbidden in forbiddenHandles)
         {
-            if (!string.IsNullOrEmpty(forbidden) && trimmed.Contains(forbidden, StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(forbidden)) continue;
+            if (trimmed.Contains(forbidden, StringComparison.OrdinalIgnoreCase))
+                return "redacted";
+            if (forbidden.Length > 32 && trimmed.Contains(forbidden[..32], StringComparison.OrdinalIgnoreCase))
                 return "redacted";
         }
         return trimmed.Length > 200 ? trimmed[..200] : trimmed;

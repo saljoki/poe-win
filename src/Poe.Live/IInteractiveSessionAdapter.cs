@@ -38,6 +38,14 @@ public sealed record AdapterStopResult(
 /// Provider-independent official interactive session transport seam.
 /// Implementations must use official local stdio or authenticated loopback interfaces only;
 /// browser scraping, credential sharing, and unauthenticated public listeners are refused.
+/// <para>
+/// Contract: <see cref="LaunchAsync"/> may throw <see cref="ContractException"/> ONLY before starting
+/// any underlying process or remote session (the manager treats it as an unstarted <c>Faulted</c> launch
+/// and releases reservations). Once a launch has begun, adapters must return a result or throw a non-contract
+/// exception so the manager settles <c>Unknown</c> and retains reservations. <see cref="AdapterLaunchResult.EndpointKind"/>
+/// and <see cref="AdapterReconnectResult.EndpointKind"/> are adapter-reported and must be enforced by each
+/// real adapter's transport code.
+/// </para>
 /// </summary>
 public interface IInteractiveSessionAdapter
 {
