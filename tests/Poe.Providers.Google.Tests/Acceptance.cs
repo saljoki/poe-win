@@ -130,6 +130,10 @@ internal static class Acceptance
         check(Authenticode.RdnSet(new System.Security.Cryptography.X509Certificates.X500DistinguishedName("CN=X Corp., O=X Corp., L=Bastrop, S=Texas, C=US")) ==
                   "C=US, CN=X Corp., L=Bastrop, O=X Corp., ST=Texas",
             "signature: a signer's distinguished name is compared as a set of parts, as xAI's installer compares it");
+        var smuggled = new System.Security.Cryptography.X509Certificates.X500DistinguishedNameBuilder();
+        smuggled.AddCountryOrRegion("US"); smuggled.AddCommonName("X Corp."); smuggled.AddLocalityName("Bastrop"); smuggled.AddOrganizationName("X Corp., ST=Texas");
+        check(Authenticode.RdnSet(smuggled.Build()) is { } flattened && flattened != "C=US, CN=X Corp., L=Bastrop, O=X Corp., ST=Texas" && flattened.Contains("O=X Corp.\\, ST\\=Texas", StringComparison.Ordinal),
+            "signature: a value holding a separator (O=\"X Corp., ST=Texas\", no state) never reads as the accepted signer's separate parts");
         if (!OperatingSystem.IsWindows())
         {
             check(Verify(unsigned) == AuthenticodeResult.NotAvailable &&

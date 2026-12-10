@@ -321,7 +321,7 @@ try
               Invoke(new AntigravityAdapter(agent, Approved, ordinary, clock, cleanEnds), Turn(agent, "r")) is { Status: TurnStatus.Success },
             "usage hold: a completed turn records its end, so a reconstructed adapter is not held");
         var crashed = new TestHold();
-        crashed.Pending.Add(Guid.NewGuid());
+        crashed.Pending[Guid.NewGuid()] = Guid.NewGuid();
         var afterCrash = new FixtureLauncher(prompt, root, "success");
         Check(Invoke(new AntigravityAdapter(agent, Approved, afterCrash, clock, crashed), Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && afterCrash.Lines.Count == 0,
             "usage hold: a launch an earlier process began and never ended (a crash) holds the seat until recovery");
@@ -336,6 +336,32 @@ try
             cancelSlow.Cancel();
             Check(first.GetAwaiter().GetResult() is { Status: TurnStatus.Cancelled } && hangingHold.Pending.Count == 0,
                 "usage hold: a cancelled launch records its end");
+        }
+        // Codex's race: a hold commits after the adapter's first read and before the admission. Admission is atomic, so
+        // nothing launches.
+        var raced = new TestHold();
+        raced.BeforeAdmit = () => raced.Held = true;
+        var racing = new FixtureLauncher(prompt, root, "success");
+        Check(Invoke(new AntigravityAdapter(agent, Approved, racing, clock, raced), Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
+              racing.Lines.Count == 0 && raced.Pending.Count == 0,
+            "usage hold: a hold committed between the first read and the admission stops the turn with zero launches");
+        var foreign = new TestHold();
+        foreign.BeforeAdmit = () => foreign.Pending[Guid.NewGuid()] = Guid.NewGuid();
+        Check(Invoke(new AntigravityAdapter(agent, Approved, racing, clock, foreign), Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && racing.Lines.Count == 0,
+            "usage hold: another adapter's unended launch recorded before the admission stops the turn with zero launches");
+        // The admission write takes time: the deadline is recomputed and cancellation rechecked before the launcher.
+        var slowWrite = new TestHold();
+        slowWrite.BeforeAdmit = () => clock.Advance(TimeSpan.FromMinutes(10));
+        Check(Invoke(new AntigravityAdapter(agent, Approved, racing, clock, slowWrite), Turn(agent, "r", deadline: TimeSpan.FromMinutes(5))) is { Status: TurnStatus.TimedOut } &&
+              racing.Lines.Count == 0 && slowWrite.Pending.Count == 0,
+            "usage hold: a turn whose deadline passed during the admission write times out with zero launches, and its end is recorded");
+        using (var duringAdmit = new CancellationTokenSource())
+        {
+            var cancelling = new TestHold();
+            cancelling.BeforeAdmit = duringAdmit.Cancel;
+            Check(Invoke(new AntigravityAdapter(agent, Approved, racing, clock, cancelling), Turn(agent, "r"), duringAdmit.Token) is { Status: TurnStatus.Cancelled } &&
+                  racing.Lines.Count == 0 && cancelling.Pending.Count == 0,
+                "usage hold: a turn cancelled during the admission write launches nothing, and its end is recorded");
         }
         var signin = new FixtureLauncher(prompt, root, "signin-before-init");
         var unheld = new AntigravityAdapter(agent, Approved, signin, clock);
@@ -461,9 +487,19 @@ namespace GoogleProviderChecks
     internal sealed class TestHold : IAntigravityUsageHold
     {
         public bool Held, FailRead, FailBegin, FailEnd;
-        public readonly HashSet<Guid> Pending = [];
-        public AntigravityUsageHoldState Read() => FailRead ? throw new IOException("store unreadable") : new(Held, [.. Pending]);
-        public void Begin(Guid launch) { if (FailBegin) throw new IOException("store unwritable"); Pending.Add(launch); }
+        public readonly Dictionary<Guid, Guid> Pending = [];
+        // Runs inside the admission transaction, before its decision: models another turn's result committing meanwhile.
+        public Action? BeforeAdmit;
+        public AntigravityUsageHoldState Read() => FailRead ? throw new IOException("store unreadable") : new(Held, [.. Pending.Select(p => new AntigravityPendingLaunch(p.Key, p.Value))]);
+        public AntigravityUsageAdmission TryBegin(Guid owner, Guid launch)
+        {
+            BeforeAdmit?.Invoke();
+            if (FailBegin) throw new IOException("store unwritable");
+            if (Held) return AntigravityUsageAdmission.Held;
+            if (Pending.Values.Any(o => o != owner)) return AntigravityUsageAdmission.ForeignLaunch;
+            Pending[launch] = owner;
+            return AntigravityUsageAdmission.Admitted;
+        }
         public void End(Guid launch, bool usageLimited) { if (FailEnd) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
         // The host's recovery after operator review: clears the hold and every unended launch.
         public void Recover() { Held = false; Pending.Clear(); FailEnd = false; }

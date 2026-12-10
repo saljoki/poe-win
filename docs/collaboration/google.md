@@ -8,7 +8,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 321 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 326 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
 | One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
@@ -88,7 +88,7 @@ What the client can prove, and what it cannot:
 
 **Reviewed attestation.** The enrollment record is the operator's attestation. `NoPaidRouteVerified` is true only when the exact bytes parsed from the operator file hash to `AntigravityApprovals.Current.EnrollmentRecordSha256`, set by a reviewed commit after a reviewer has compared the record with the operator's evidence (screenshots of the account's Plan and AI Credit Overages pages, the enrollment check output). A record changed in code after parsing, or built in code, is never the reviewed one. Adding pilot evidence changes the digest, so routine use needs a second review, and that review closes pilot eligibility at the same time.
 
-**Usage-limit hold.** The seat factories require the host's durable store (`IAntigravityUsageHold`: `Read()`, `Begin(launch)`, `End(launch, usageLimited)`); there is no default for the native route, and only the fixture route keeps it in memory. Every launch is recorded as begun before anything starts and as ended afterwards; a usage-limit stop's end also records the hold. If `Begin` fails nothing is launched (`antigravity.usage-hold-unavailable`). While the store records a hold, or a launch that is not one of this adapter's own in flight (an earlier adapter's launch whose end was never recorded: a failed write or a crash), or cannot be read, every turn in every room returns `UsageLimited` (`antigravity.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A failed `End` also latches the current instance. So a hold that could not be recorded keeps the seat blocked across reconstruction and restart. Only the host clears the hold and unended launches, after the operator has reviewed them and the plan's quota has reset. A sign-in stop does not hold.
+**Usage-limit hold.** The seat factories require the host's durable store (`IAntigravityUsageHold`: `Read()`, `TryBegin(owner, launch)`, `End(launch, usageLimited)`); there is no default for the native route, and only the fixture route keeps it in memory. Every launch is admitted by `TryBegin`, which in one store transaction refuses while a hold or another owner's unended launch is recorded, and otherwise records the launch as begun, before anything starts; after admission, cancellation and the deadline are checked again and the timeout is built from the time remaining then. Every launch is recorded as ended afterwards; a usage-limit stop's end also records the hold. If `TryBegin` refuses or fails nothing is launched (`antigravity.usage-hold-unavailable`). While the store records a hold, or a launch that is not one of this adapter's own in flight (an earlier adapter's launch whose end was never recorded: a failed write or a crash), or cannot be read, every turn in every room returns `UsageLimited` (`antigravity.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A failed `End` also latches the current instance. So a hold that could not be recorded keeps the seat blocked across reconstruction and restart. Only the host clears the hold and unended launches, after the operator has reviewed them and the plan's quota has reset. A sign-in stop does not hold.
 
 ## Permission: owner decision
 
@@ -207,7 +207,7 @@ Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collabor
    5. Start the process, write `plan.StdinLine` and a newline, close stdin, then dispose the plan.
    6. Return `await AntigravityTranscript.CaptureAsync(stdout, stderr, exit, turnDirectory, cancellation)`.
    7. Clean up the process tree. Return `Unknown` (`runtime.cleanup_unverified`) when you cannot establish that the process ended.
-6. **Usage hold store (required).** Implement `IAntigravityUsageHold` over durable storage outside any restorable volume: `Begin` and `End` must be durable before they return and throw otherwise; `Read` returns the hold and every launch begun but not ended, and throws if it cannot read them. At start-up, unended launches from an earlier process stay in the store and keep the seat held: show them to the operator, and clear them (with the hold) only on the operator's explicit recovery after the plan's quota has reset.
+6. **Usage hold store (required).** Implement `IAntigravityUsageHold` over durable storage outside any restorable volume: `TryBegin` must decide and record atomically (one transaction) and `End` must be durable, each before returning, throwing otherwise; `Read` returns the hold and every launch begun but not ended, and throws if it cannot read them. At start-up, unended launches from an earlier process stay in the store and keep the seat held: show them to the operator, and clear them (with the hold) only on the operator's explicit recovery after the plan's quota has reset.
 7. **Operator commands** (optional, read-only), as `PoeWin.exe` subcommands run by an administrator:
    - `AntigravityPinCandidate.Inspect(path, versionOutput, manifestBytes, now).ToJson()`;
    - `AntigravityEnrollmentCheck.Inspect(seatHome, seatAccountVariables).ToJson()`;
@@ -342,7 +342,7 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 321 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 326 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
 
 - parity with the overnight adapter on 49 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;

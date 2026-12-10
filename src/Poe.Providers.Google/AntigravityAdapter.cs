@@ -53,7 +53,8 @@ public sealed class AntigravityAdapter : IProviderAdapter
     // over the same store until the host recovers it. latched also stops this instance after a failed write.
     readonly IAntigravityUsageHold usageHold;
     int latched;
-    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> inFlight = new();
+    // This adapter instance's identity in the store: its own launches in flight never hold it.
+    readonly Guid owner = Guid.NewGuid();
 
     // Public callers get the fixture route only: the launcher is a test double and the profile is fixture.antigravity.
     // The fixture route may keep its hold in memory; the native factories below require the host's durable store.
@@ -150,7 +151,7 @@ public sealed class AntigravityAdapter : IProviderAdapter
             try
             {
                 var state = usageHold.Read();
-                return state is null || state.Held || state.Pending.Any(id => !inFlight.ContainsKey(id));
+                return state is null || state.Held || state.Pending.Any(p => p.Owner != owner);
             }
             catch (Exception) { return true; }
         }
@@ -171,16 +172,23 @@ public sealed class AntigravityAdapter : IProviderAdapter
             return Stop(TurnStatus.Denied, "room.export-not-approved");
         if (UsageHeld) return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold");
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled);
-        var remaining = request.DeadlineUtc - clock.GetUtcNow();
-        if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut);
-        // Recorded durably before anything starts; if it cannot be recorded, nothing is launched.
+        if (request.DeadlineUtc - clock.GetUtcNow() <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut);
+        // Admitted durably before anything starts, in one store transaction that refuses while the seat is held or another
+        // adapter's launch is unended (so a hold committed after the read above still stops this turn). If the store
+        // cannot answer, nothing is launched.
         var launch = Guid.NewGuid();
-        inFlight[launch] = 0;
-        try { usageHold.Begin(launch); }
-        catch (Exception) { inFlight.TryRemove(launch, out _); return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold-unavailable"); }
+        AntigravityUsageAdmission admission;
+        try { admission = usageHold.TryBegin(owner, launch); }
+        catch (Exception) { return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold-unavailable"); }
+        if (admission != AntigravityUsageAdmission.Admitted) return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold");
         bool limited = false;
         try
         {
+            // The admission write took time: cancellation and the deadline are checked again, and the timeout is built
+            // from the time remaining now, before the launcher is called.
+            if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled);
+            var remaining = request.DeadlineUtc - clock.GetUtcNow();
+            if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut);
             var limit = TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds);
             using var deadline = new CancellationTokenSource(remaining < limit ? remaining : limit, clock);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
@@ -201,7 +209,7 @@ public sealed class AntigravityAdapter : IProviderAdapter
         {
             // Recorded durably; a usage-limit stop also records the hold. If the end cannot be recorded, the launch stays
             // recorded as begun in the store (so every later adapter is held) and this instance latches held.
-            try { usageHold.End(launch, limited); inFlight.TryRemove(launch, out _); }
+            try { usageHold.End(launch, limited); }
             catch (Exception) { Volatile.Write(ref latched, 1); }
         }
     }
@@ -210,7 +218,7 @@ public sealed class AntigravityAdapter : IProviderAdapter
 }
 
 // The seat's usage-limit hold, kept by the host (C27) in durable storage that survives restarts and lies outside any
-// restorable volume. Begin records a launch before it starts; End records its end and, for a usage-limit stop, the hold.
+// restorable volume. TryBegin admits and records a launch before it starts, atomically with the hold check; End records its end and, for a usage-limit stop, the hold.
 // Each must be durable before it returns and must throw if it cannot be. Read reports the hold and every launch begun but
 // not ended, and must throw if it cannot read them. The adapter launches nothing while the store records a hold or an
 // unended launch of another adapter, or cannot be read. Only the host clears either, after the operator has reviewed the
@@ -218,19 +226,34 @@ public sealed class AntigravityAdapter : IProviderAdapter
 public interface IAntigravityUsageHold
 {
     AntigravityUsageHoldState Read();
-    void Begin(Guid launch);
+    // Atomically: refuses (Held, or ForeignLaunch for an unended launch recorded by another owner) or records the launch
+    // under this owner, durably, before returning Admitted. Throws if it cannot answer.
+    AntigravityUsageAdmission TryBegin(Guid owner, Guid launch);
     void End(Guid launch, bool usageLimited);
 }
 
-public sealed record AntigravityUsageHoldState(bool Held, IReadOnlyCollection<Guid> Pending);
+public enum AntigravityUsageAdmission { Admitted, Held, ForeignLaunch }
+
+public readonly record struct AntigravityPendingLaunch(Guid Launch, Guid Owner);
+
+public sealed record AntigravityUsageHoldState(bool Held, IReadOnlyCollection<AntigravityPendingLaunch> Pending);
 
 // The fixture route's hold: in memory, for offline use only.
 sealed class MemoryUsageHold : IAntigravityUsageHold
 {
     readonly object gate = new();
-    readonly HashSet<Guid> pending = [];
+    readonly Dictionary<Guid, Guid> pending = [];
     bool held;
-    public AntigravityUsageHoldState Read() { lock (gate) return new(held, [.. pending]); }
-    public void Begin(Guid launch) { lock (gate) pending.Add(launch); }
+    public AntigravityUsageHoldState Read() { lock (gate) return new(held, [.. pending.Select(p => new AntigravityPendingLaunch(p.Key, p.Value))]); }
+    public AntigravityUsageAdmission TryBegin(Guid owner, Guid launch)
+    {
+        lock (gate)
+        {
+            if (held) return AntigravityUsageAdmission.Held;
+            if (pending.Values.Any(o => o != owner)) return AntigravityUsageAdmission.ForeignLaunch;
+            pending[launch] = owner;
+            return AntigravityUsageAdmission.Admitted;
+        }
+    }
     public void End(Guid launch, bool usageLimited) { lock (gate) { pending.Remove(launch); held |= usageLimited; } }
 }
