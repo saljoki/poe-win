@@ -768,6 +768,35 @@ try
             Check(rreg.Find(ra2) is { State: SessionState.Unknown, OpenTurn: null } && StoredHandle(runnerDb, ra2) is null && StoredHandle(runnerDb, ra1) == rah,
                 "registry: that turn is settled Unknown, records nothing, and the other session keeps its conversation");
         }
+        // Antigravity 6258852860 B1: whatever C28 answers, the re-check and stop checks run before the fresh fallback too.
+        foreach (var (label, code, status, during2) in new (string, string?, TurnStatus, Func<Guid, CancellationTokenSource, bool>)[] {
+            ("revoked, C28 refusing", "session.revoked", TurnStatus.Denied, (id, _) => { rreg.Revoke(id); return false; }),
+            ("cancelled, C28 throwing OperationCanceledException", "session.stopped-before-launch", TurnStatus.Cancelled, (_, cts) => { cts.Cancel(); throw new OperationCanceledException(); }),
+            ("past its deadline, C28 refusing", "session.deadline-passed", TurnStatus.TimedOut, (_, _) => { clock.Advance(TimeSpan.FromMinutes(2)); return false; }) })
+        {
+            var (ag, agh) = await Opened();
+            int agt = rreg.Find(ag)!.Turns;
+            using var agc = new CancellationTokenSource();
+            var agr = new NativeSessionTurns(rreg, [claudeEnabled], _ => during2(ag, agc), clock);
+            var agf = new FakeNativeClient(claudeLike, Fault.IgnoresCancelledToken); agf.Next(new(true, agh, NativeScriptEnd.Success));
+            var agres = await agr.RunAsync(agf, rb, ag, Req() with { DeadlineUtc = clock.GetUtcNow().AddMinutes(1) }, agc.Token);
+            Check(agres.Status == status && agres.DiagnosticCode == code && agf.Observed.Launches == 0 && rreg.Find(ag) is { OpenTurn: null } agv && agv.Turns == agt,
+                "runner: a session " + label + " gets no fresh fallback: " + status + ", nothing launches, no turn spent");
+        }
+        // Antigravity 6258852860 B2: an empty or malformed handle on any outcome never throws, never redacts falsely, and settles the turn.
+        foreach (var status in new[] { TurnStatus.Failed, TurnStatus.Cancelled, TurnStatus.Unknown, TurnStatus.TimedOut, TurnStatus.Success })
+        {
+            var es = rreg.OpenSession(rb, policy);
+            TurnResult? er = null; Exception? ex2 = null;
+            try
+            {
+                (er, _) = await Go(es, new(true, Uh(), NativeScriptEnd.Success), fake: new FakeNativeClient(claudeLike) {
+                    Override = (_, _) => Task.FromResult<NativeTurnOutcome?>(new(new(status, status == TurnStatus.Success ? "ok" : null, null, "provider.timeout", ["some dissent"]), "")) });
+            }
+            catch (Exception thrown) { ex2 = thrown; }
+            Check(ex2 is null && er is { Status: TurnStatus.Unknown, DiagnosticCode: "session.handle-invalid" } && rreg.Find(es) is { OpenTurn: null, State: SessionState.Unknown },
+                "runner: an open ending " + status + " with an empty handle is Unknown, settled, and never throws");
+        }
         // B3 for the first, saved turn: a session revoked or closed while C28 answers is never opened.
         foreach (var (label, act) in new (string, Action<Guid>)[] { ("revoked", id => rreg.Revoke(id)), ("closed", id => rreg.Close(id)) })
         {

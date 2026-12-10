@@ -81,13 +81,8 @@ public sealed class NativeSessionTurns
                 authorizeResume(new(binding, request.TurnId, new SessionHandle(id, binding.RoomId, binding.AgentId, 1, view.ExpiresUtc)));
         }
         catch (Exception) { authorized = false; }
-        if (!authorized)
-        {
-            registry.ReleaseTurn(id, request.TurnId);
-            return await Stateless(adapter, request, cancellation);
-        }
-
-        // The session may have been revoked, closed, signed out or expired while C28 answered: re-read it now.
+        // Whatever C28 answered, the session may have been revoked, closed, signed out or expired meanwhile, and the
+        // caller may have stopped or run out of time: re-read and re-check now, before anything launches, fresh or not.
         if (registry.Recheck(id, binding, request.TurnId, plan.Handle) is { } changed)
         {
             registry.ReleaseTurn(id, request.TurnId);
@@ -97,6 +92,12 @@ public sealed class NativeSessionTurns
         {
             registry.ReleaseTurn(id, request.TurnId);
             return cancellation.IsCancellationRequested ? Stop(TurnStatus.Cancelled, "session.stopped-before-launch") : Stop(TurnStatus.TimedOut, "session.deadline-passed");
+        }
+        if (!authorized)
+        {
+            // Hand the turn back uncounted; if it is no longer ours to hand back, nothing runs.
+            if (!registry.ReleaseTurn(id, request.TurnId)) return Stop(TurnStatus.Denied, "session.turn-changed");
+            return await Stateless(adapter, request, cancellation);
         }
         return await Admitted(adapter, plan, id, request, declaration, cancellation);
     }
@@ -132,6 +133,12 @@ public sealed class NativeSessionTurns
             Settle(id, request.TurnId, TurnEnding.Unknown, null);
             return Stop(TurnStatus.Unknown, "session.handle-mismatch");
         }
+        // Any reported ID, whatever the ending, must be in the declared shape (an empty or malformed one is a broken adapter).
+        if (handle is not null && !declaration.Accepts(handle))
+        {
+            Settle(id, request.TurnId, TurnEnding.Unknown, null);
+            return Stop(TurnStatus.Unknown, "session.handle-invalid");
+        }
         // A successful Open or Resume must name the conversation the client actually used, in the declared shape. A
         // success without that confirmation cannot be tied to this session.
         if (result.Status == TurnStatus.Success && !declaration.Accepts(handle))
@@ -145,7 +152,7 @@ public sealed class NativeSessionTurns
             result = result with { DiagnosticCode = "session.diagnostic-redacted" };
         // Nor does an answer or a dissent: each occurrence is masked with as many '*', so the text stays the same length
         // and still validates.
-        string[] ids = [.. new[] { plan.Handle, handle }.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase)];
+        string[] ids = [.. new[] { plan.Handle, handle }.Where(h => !string.IsNullOrEmpty(h)).Select(h => h!).Distinct(StringComparer.OrdinalIgnoreCase)];
         string? Mask(string? text) => text is null ? null : ids.Aggregate(text, (t, h) => t.Replace(h, new string('*', h.Length), StringComparison.OrdinalIgnoreCase));
         if (result.Answer is not null || !result.Disagreements.IsDefaultOrEmpty)
             result = result with { Answer = Mask(result.Answer), Disagreements = result.Disagreements.IsDefault ? result.Disagreements : [.. result.Disagreements.Select(d => Mask(d)!)] };

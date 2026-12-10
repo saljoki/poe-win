@@ -95,13 +95,13 @@ public sealed record NativeTurnOutcome(TurnResult Result, [property: JsonIgnore]
 4. **C28, for every saved turn.** Before an `Open` (the turn that saves a conversation) and before every `Resume`, C28 is asked with `ResumeAuthorization`: the binding, this very turn's ID and the contract `SessionHandle` at revision 1.
    - On a refusal, a throw, or a turn no longer admitted, the admitted turn is handed back uncounted (`ReleaseTurn`): the session is exactly as it was, and no turn is spent.
    - The room then gets the v1 fresh, unsaved turn. This is how a read-only pilot room stays fresh.
-5. **Re-check, then launch.** After C28 answers, the session is read again (`Recheck`). It must still be InTurn with this turn, under the identical binding, unexpired, and hold the same recorded conversation.
+5. **Re-check, then launch.** After C28 answers, whether it permitted, refused or threw, and before any launch, including the fresh fallback, the session is read again (`Recheck`). It must still be InTurn with this turn, under the identical binding, unexpired, and hold the same recorded conversation.
    - Revoked, closed, signed out or expired meanwhile → Denied, and nothing launches.
    - A stop or deadline that arrived meanwhile → the turn is handed back uncounted.
 6. **Settle.**
    - An adapter that throws, or returns no outcome or a contract-invalid one → Unknown. This holds on the fresh path too.
    - A resume answered from another conversation, compared exactly (`session.handle-mismatch`) → Unknown.
-   - A success with no confirmed ID, or an ID in the wrong shape → Unknown.
+   - A success with no confirmed ID → Unknown. Any reported ID outside the declared shape, including an empty one, on any ending → Unknown (`session.handle-invalid`).
    - An `Open` whose ID another session already records, in any letter case (`session.handle-aliased`) → Unknown. The registry checks and records in one write transaction (`BEGIN IMMEDIATE`). So two first turns reporting the same ID, even through two connections to the same file, cannot both win. The schema is unchanged. The public `CompleteTurn` refuses the same case with `Conflict`, after settling the turn Unknown.
    - A stateless turn that reports a handle → Unknown.
    - Cancelled and TimedOut → interrupted. Unknown → Unknown. Any other non-success → Failed, which keeps the recorded conversation.
@@ -211,7 +211,7 @@ Offline success is not live acceptance. Do each step on the Windows host, on a *
 
 ## Tests
 
-`dotnet run --project tests/Poe.Sessions.Tests -c Release`: 188 checks with fakes and disposable SQLite files. Every check runs and is reported; any failure exits non-zero. Wire sizes are checked against an independent oracle (the contract's own serializer options), across a sweep of budgets and at the exact boundary.
+`dotnet run --project tests/Poe.Sessions.Tests -c Release`: 196 checks with fakes and disposable SQLite files. Every check runs and is reported; any failure exits non-zero. Wire sizes are checked against an independent oracle (the contract's own serializer options), across a sweep of budgets and at the exact boundary.
 
 - **Conformance kit:** runs in full against a reference UUID client, a reference opaque ACP client and a reference stateless client.
 - **The kit's own test:** 28 single-fault adapters (24 faults, some on several declarations), including the twelve from review 6250755886. Each must fail its **pinned** set of check IDs, so weakening or deleting any of those checks fails the self-test.
