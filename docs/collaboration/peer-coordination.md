@@ -59,19 +59,39 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
 - **Pause, resume and cancel.**
   - A pause or cancel recorded while a claim is open marks that claim interrupted, durably (folded from the log), so a resume or restart cannot un-interrupt it.
   - Only a stop the coordinator itself confirmed (the adapter observed cancellation) returns the item to the queue, because it committed nothing. A host stop (the caller's token) is confirmed the same way.
-  - If an interrupted agent finishes anyway (after a pause, cancel or host stop, the host stop judged after settlement has read the log), the claim settles once as Cancelled (`peer.interruptedLate`): its answer, dissent and intents are discarded, no seat can read them, and it is never run again (frozen Amendment 3, §10 points 1–2).
+  - If an interrupted agent finishes anyway (after a pause, cancel or host stop, the host stop judged after settlement has read the log), the claim settles once as Cancelled (`peer.interruptedLate`): its answer, dissent and intents are discarded, no seat can read them, and it is never run again (frozen Amendment 3, `docs/specs/rooms-contract-v1-amendments.md` §10 points 1–2).
   - Cancel settles the running turn as Cancelled and cancels the queue.
 - **Deadline.** Any UTC deadline is accepted. One timer waits at most ~24.8 days, so the deadline is re-armed in steps and the turn is cancelled only once the true deadline has passed; it is checked again at settlement. Checked before dispatch and again at settlement: an answer settled after the room deadline is recorded as TimedOut (`peer.lateSettlement`) without its answer or intents.
-- **Diagnostics.** An adapter diagnostic is evidence, never control. It is kept only if it is a well-formed code, carries no credential and avoids the coordinator's `engine.` and `peer.` prefixes; otherwise it becomes `provider.diagnostic`. An explicit Unknown keeps its screened diagnostic (Amendment 3).
+- **Diagnostics.** An adapter diagnostic is evidence, never control. It is kept only if it is a well-formed code, carries no credential and avoids the coordinator's `engine.` and `peer.` prefixes; otherwise it becomes `provider.diagnostic`. An explicit Unknown keeps its screened diagnostic (Amendment 3, `docs/specs/rooms-contract-v1-amendments.md` §10).
 - **Unknown.**
-  - An adapter's Unknown is kept as Unknown, carries no answer, dissent or intents, and pauses a running room. Its screened diagnostic is kept only when the envelope passes the same validation rule as every other outcome: an Unknown that also carried an answer, dissent or intents, or whose dissent or intent array is uninitialised rather than empty, is recorded as `provider.diagnostic` (Amendment 3, §10 point 1).
+  - An adapter's Unknown is kept as Unknown, carries no answer, dissent or intents, and pauses a running room. Its screened diagnostic is kept only when the envelope passes the same validation rule as every other outcome: an Unknown that also carried an answer, dissent or intents, or whose dissent or intent array is uninitialised rather than empty, is recorded as `provider.diagnostic` (Amendment 3, `docs/specs/rooms-contract-v1-amendments.md` §10 point 1).
   - It is never rewritten by a cancel or pause that arrived first, and never redispatched.
+- **Agent faults.** This is the `IPeerAgent` contract. Once `RunAsync` has been called, any exception other than the coordinator's own confirmed stop has an unknown effect.
+  - A **confirmed stop** is identified by token, not by timing. It is an `OperationCanceledException` that carries the token passed to `RunAsync`, after the coordinator has cancelled that token for a pause, cancel, host stop or the deadline. To confirm a stop, an agent lets that exception escape, for example with `cancellation.ThrowIfCancellationRequested()` or an API that was given the token. A stop requeues the item; the deadline records TimedOut.
+  - Everything else is an agent fault:
+    - a `ContractException` from the agent's own validation, for example a seat whose v1 `Validate()` refuses a malformed Unknown;
+    - any other exception;
+    - an `OperationCanceledException` that carries a different token, such as a provider HTTP timeout or a token the agent linked itself;
+    - an `OperationCanceledException` with our token before we cancelled it.
+
+    This holds even when a stop or the deadline is already pending as the exception escapes.
+  - An agent fault settles exactly once as Unknown, with the fixed diagnostic `provider.diagnostic`. That is the code Amendment 3 gives a malformed Unknown (`docs/specs/rooms-contract-v1-amendments.md`, §10 point 1).
+    - Nothing is published and the claim closes.
+    - A running room pauses (`peer.turnUnknown`). A room the operator paused or cancelled keeps the operator's state and reason.
+    - The item is never dispatched again.
+    - The exception is not rethrown and no claim is left open. Its type and message are never stored or published: only fixed codes are.
+  - Recording a throw as Unknown, which pauses the room, instead of Failed is a **C15 owner decision, not an Amendment 3 requirement**. Amendment 3 covers an adapter that *returns* Unknown, and keeps every other outcome as it was. The reason for the decision is that nobody knows what a provider that threw has committed.
+    - A deterministic adapter bug therefore pauses the room on every turn that reaches that seat, instead of failing one seat's turn and carrying on.
+    - The v1 `TurnPump` and the C18 mode strategies still record an adapter throw as `Failed / provider.failure`. C15 differs from both on purpose. Neither calls C15.
+  - A cancellation callback the agent registered on its token that throws, when the deadline, a pause or a cancel fires, does not replace the turn's outcome and does not fail the operator's pause or cancel. Every callback still runs; the exception is dropped unread and the turn settles from the agent's own result (Codex review of `ff11c1e`). A host stop is the caller's own source, so callback exceptions from it reach the caller.
+  - An `OutOfMemoryException` propagates, and the claim it leaves is recovered as `engine.recoveredUnknown`.
+  - A `ContractException` raised by the coordinator itself, such as an unavailable credential screen, is still rethrown with the claim open. The next step recovers that claim once as Unknown (`engine.recoveredUnknown`) without calling the agent again.
 - **Crash recovery.**
   - A claim, and a settlement together with the work it creates, are each one atomic append.
   - A claim left open by a crash is settled once as Unknown (`engine.recoveredUnknown`), in any room state, with no adapter call. A running room is paused by it; a paused or cancelled room keeps its state. It is never replayed.
 - **Dissent.** Disagreements stay on each settled answer. `PeerState.Unresolved(viewer)` returns them as that viewer may see them, so private dissent stays with its audience. Only a seat is a viewer.
 - **Budget at open.** The room's work budget must cover every seat's first assessment.
-- **Screening.** A credential in an answer, a disagreement or a request fails the turn or refuses the intent before anything is stored. Malformed outcomes and adapter crashes fail closed.
+- **Screening.** A credential in an answer, a disagreement or a request fails the turn or refuses the intent before anything is stored. Malformed outcomes fail closed as Failed; adapter crashes fail closed as Unknown (see Agent faults).
 - **Determinism.**
   - Item IDs and claim tokens are derived from the room, the parent item and the ordinal, so the same inputs give the same queue.
   - State is always folded from the log (`PeerState.Fold`).
@@ -91,3 +111,4 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
 - **Interrupted turns.** A confirmed stop is requeued on the assumption that the adapter's observed cancellation means no side effect was committed. Tools with side effects need C28's approval path before they are enabled here.
 - **Context.** Context is the newest 64 visible notes. A byte budget matching C26's context limits is applied when the v2 contract is integrated.
 - **Durability.** The in-memory log is a test double; real durability is C27's store.
+- **Agent faults share a code.** A thrown agent fault and a malformed returned Unknown are both recorded as `Unknown / provider.diagnostic`, so the record cannot tell them apart. No new reason is added (Amendment 3 point 7).
