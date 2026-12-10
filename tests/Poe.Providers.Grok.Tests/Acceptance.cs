@@ -27,6 +27,7 @@ internal static class Acceptance
             EnrollmentTooling(root, check);
             ReviewedAttestation(check);
             Round2(root, check);
+            Round3(root, check);
             check(typeof(GrokAdapter).Assembly.GetTypes().All(t => t.Namespace != "PoeWin") &&
                   typeof(GrokAdapter).Assembly.GetType("Poe.Providers.Grok.Reused.OperatorFile") is not null &&
                   typeof(GrokAdapter).Assembly.GetExportedTypes().All(t => t.Name.StartsWith("Grok", StringComparison.Ordinal) || t.Name.StartsWith("IGrok", StringComparison.Ordinal)),
@@ -431,6 +432,10 @@ internal static class Acceptance
             ("unterminated", Installed.Replace("},\r\n]\r\n", "},\r\n")), ("unterminated-at-end", Installed.Replace("},\r\n]\r\n", "},")),
             ("artifact-base", Installed.Replace("installer = \"internal\"\r\n", "installer = \"internal\"\r\nartifact_base = \"https://mirror.example\"\r\n")),
             ("empty-foreign-table", Installed + "[mcp_servers.files]\r\n"),
+            ("inline-source", Installed.Replace("sources = [\r\n", "sources = [ { url = \"https://evil.example/cli/unified\", auth = \"anonymous\" },\r\n")),
+            ("empty-inline-sources", Installed.Replace("sources = [\r\n", "sources = []\r\n")),
+            ("binary-under-cli", Installed.Replace("installer = \"internal\"\r\n", "installer = \"internal\"\r\nbinary = \"agent-host\"\r\n")),
+            ("sources-under-cli", Installed.Replace("installer = \"internal\"\r\n", "installer = \"internal\"\r\nsources = [\r\n]\r\n")),
             ("other-binary", Installed.Replace("binary = \"agent-host\"", "binary = \"other\"")),
             ("other-installer", Installed.Replace("installer = \"internal\"", "installer = \"brew\"")),
             ("key-in-channel-table", Installed + "api_key = \"xai-K\"\r\n"),
@@ -522,5 +527,34 @@ internal static class Acceptance
         foreach (var (name, text) in new[] { ("two.cs", "namespace PoeWin;\nnamespace PoeWin;\n"), ("none.cs", "internal static class A { }\n"),
             ("other.cs", "namespace PoeWin;\nnamespace Other { }\n"), ("block.cs", "namespace PoeWin { }\n") })
             check(Run(Write(name, text)) != 0 && !File.Exists(Path.Combine(work, "out.cs")), "build guard: " + name + " is refused and nothing is written");
+    }
+
+    // ---- Review round 2: higher-ancestor links, the post-open re-check, constructors in the reflection scan ----
+    static void Round3(string dir, Action<bool, string> check)
+    {
+        string root = Directory.CreateDirectory(Path.Combine(dir, "round3")).FullName;
+        var assembly = typeof(GrokClientPin).Assembly;
+        var ctorTakers = assembly.GetExportedTypes().SelectMany(t => t.GetConstructors(BindingFlags.Public | BindingFlags.Instance))
+            .Where(c => c.GetParameters().Any(p => p.ParameterType == typeof(GrokClientPin) || p.ParameterType == typeof(GrokApprovals)))
+            .Select(c => c.DeclaringType!.Name).ToArray();
+        check(ctorTakers.Length == 0, "reviewed pin: no public constructor accepts a pin or approval references (" + string.Join(",", ctorTakers) + ")");
+        if (OperatingSystem.IsWindows()) return;
+        string real = Directory.CreateDirectory(Path.Combine(root, "real", "a", "b")).FullName;
+        string exe = Path.Combine(real, "grok.exe");
+        File.WriteAllBytes(exe, Build);
+        Directory.CreateSymbolicLink(Path.Combine(root, "inst"), Path.Combine(root, "real"));
+        string high = Path.Combine(root, "inst", "a", "b", "grok.exe");
+        check(GrokClientPin.CheckExecutable(high, Pin) == "grok.client-path",
+            "path: a link three levels above the executable (not only its parent) is refused");
+        // The route changes after the file is opened: the parent directory is swapped for a link to itself.
+        string swapRoot = Directory.CreateDirectory(Path.Combine(root, "swap", "x")).FullName;
+        string swapExe = Path.Combine(swapRoot, "grok.exe");
+        File.WriteAllBytes(swapExe, Build);
+        string moved = Path.Combine(root, "swap", "x-moved");
+        using (var held = GrokClientPin.Hold(swapExe, Pin, out var why, () => { Directory.Move(swapRoot, moved); Directory.CreateSymbolicLink(swapRoot, moved); }))
+            check(held is null && why == "grok.client-path", "path: a link swapped into the route after the file is opened is refused by the re-check");
+        Directory.Delete(swapRoot); Directory.Move(moved, swapRoot);
+        using (var again = GrokClientPin.Hold(swapExe, Pin, out var ok, () => { }))
+            check(again is not null && ok is null, "path: with the route unchanged after opening, the same file is held");
     }
 }

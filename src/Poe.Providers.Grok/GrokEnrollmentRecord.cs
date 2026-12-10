@@ -186,7 +186,11 @@ public sealed partial record GrokClientPin(string Version, string Sha256, string
 
     // Opens the executable, checks it against the pin and returns the open handle, or null with a refusal code. The handle
     // denies write and delete sharing, which Windows enforces, so the checked file cannot be replaced while it is held.
-    internal static FileStream? Hold(string path, GrokClientPin? pin, out string? refusal)
+    internal static FileStream? Hold(string path, GrokClientPin? pin, out string? refusal) => Hold(path, pin, out refusal, null);
+
+    // afterOpen runs once the file is open and before the route to it is re-checked: an offline-check seam that changes the
+    // path's ancestors at exactly that moment. Production callers pass null.
+    internal static FileStream? Hold(string path, GrokClientPin? pin, out string? refusal, Action? afterOpen)
     {
         refusal = "grok.client-not-verified";
         if (pin is null || !pin.WellFormed()) return null;
@@ -197,6 +201,7 @@ public sealed partial record GrokClientPin(string Version, string Sha256, string
         try
         {
             stream = Reused.OperatorFile.OpenRead(path, FileShare.Read);
+            afterOpen?.Invoke();
             using var sha256 = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
             var buffer = new byte[81920];
             int read;

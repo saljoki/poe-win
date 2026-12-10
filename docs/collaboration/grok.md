@@ -199,7 +199,7 @@ dotnet run --project tests/Poe.Providers.Grok.Tests -c Release -- <command> …
 
 1. Create a dedicated local Windows account for the seat.
 2. Confirm that it defines no `XAI_*` or `GROK_*` variable and no proxy variable.
-3. As that account, install with xAI's official installer, `irm https://x.ai/cli/unified/install.ps1 | iex`. The installer verifies the download's SHA-256 and requires an Authenticode signature by X Corp.
+3. As that account, install from the **stable channel only** with xAI's official installer, `irm https://x.ai/cli/unified/install.ps1 | iex`, with `GROK_CHANNEL` unset or `stable` (never `alpha`: the profile check refuses the `unified-alpha` feed and table, so an alpha install cannot enroll). The installer verifies the download's SHA-256 and requires an Authenticode signature by X Corp.
 4. Run `grok login`, using the browser or `--device-auth`, with the owner's SuperGrok or X Premium+ account. Never set `XAI_API_KEY` and never copy `auth.json` from elsewhere.
 5. On grok.com/dashboard, under **Additional usage credits**:
    - turn off Extra Usage Credits and **Auto Top-up**;
@@ -281,7 +281,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 326 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 334 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;
