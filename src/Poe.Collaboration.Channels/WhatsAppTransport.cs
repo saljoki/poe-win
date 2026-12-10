@@ -110,6 +110,7 @@ public sealed class WhatsAppRoomsTransport : RoomsTransport
         // Always an explicit offset: an offset-less poll re-resolves the head and can miss messages (manual section 2).
         long from = offset ?? 0;
         var uri = new Uri(string.Create(CultureInfo.InvariantCulture, $"{Endpoint}/updates?offset={from}&limit={BatchLimit}&timeout={PollSeconds}"));
+        Recheck(key);
         using var request = Authorized(new HttpRequestMessage(HttpMethod.Get, uri), key);
         var reply = await ChannelHttp.Exchange(http, request, MaxPollBytes, Deadline(TimeSpan.FromSeconds(PollSeconds + 15)), cancellation, delivery: false).ConfigureAwait(false);
         if (reply.Status == 204) { Interlocked.Exchange(ref throttled, 0); return new([], offset, false); }
@@ -172,6 +173,7 @@ public sealed class WhatsAppRoomsTransport : RoomsTransport
         });
         for (int attempt = 0; ; attempt++)
         {
+            Recheck(key);
             using var request = Authorized(ChannelHttp.Json(HttpMethod.Post, new Uri(Endpoint + "/messages"), body), key);
             var reply = await ChannelHttp.Exchange(http, request, MaxReplyBytes, Deadline(TimeSpan.FromSeconds(30)), cancellation, delivery: true).ConfigureAwait(false);
             if (reply.Status == 200)

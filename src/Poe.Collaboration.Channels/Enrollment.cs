@@ -199,6 +199,8 @@ public static class ChannelEnrollment
                     if (TelegramRoomsTransport.Direct(update) is not { } d || !Matches(challenge, d.Text) ||
                         d.Date < challenge.IssuedUtc.ToUnixTimeSeconds() - RoomChannel.MaxSkewSeconds || d.Date > challenge.ExpiresUtc.ToUnixTimeSeconds()) continue;
                     if (d.Sender == bot || reserved.Holds(null, ChannelHttp.Invariant(d.Sender))) return new(EnrollmentStatus.Refused, "creator-invalid");
+                    // The code may have expired while the response or receipt was outstanding.
+                    if (Remaining(challenge, session.Clock) <= TimeSpan.Zero) return new(EnrollmentStatus.Expired, "expired");
                     if (!challenge.Spend()) return new(EnrollmentStatus.Refused, "challenge-used");
                     var record = new ChannelEnrollmentRecord(ChatChannel.Telegram, account, ChannelHttp.Invariant(bot), ChannelHttp.Invariant(d.Sender),
                         session.Clock.GetUtcNow(), id + 1);
@@ -266,6 +268,8 @@ public static class ChannelEnrollment
                     if (confirmed.Status == 403) continue;
                     if (Rejected(confirmed)) return new(EnrollmentStatus.CredentialRejected, "credential-rejected");
                     if (confirmed.Status != 200 || !Succeeded(confirmed.Body)) return new(EnrollmentStatus.Unavailable, "creator-unconfirmed");
+                    // The code may have expired while the response or receipt was outstanding.
+                    if (Remaining(challenge, session.Clock) <= TimeSpan.Zero) return new(EnrollmentStatus.Expired, "expired");
                     if (!challenge.Spend()) return new(EnrollmentStatus.Refused, "challenge-used");
                     var record = new ChannelEnrollmentRecord(ChatChannel.WhatsApp, account, agent, creator, session.Clock.GetUtcNow(), next);
                     return Seed(cursorPath, ChatChannel.WhatsApp, account, record);

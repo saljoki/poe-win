@@ -83,9 +83,12 @@ internal sealed class MemorySecrets : IChannelSecretStore
     public int Reads;
     public bool Fail;
     public Exception? FailWith;
+    // Called with the read count before each read: lets a check change the store between two reads with no await between.
+    public Action<int>? OnRead;
     public ChannelSecret? Read(ChannelSecretName name)
     {
         Reads++;
+        OnRead?.Invoke(Reads);
         if (FailWith is { } e) throw e;
         if (Fail) throw new IOException("synthetic secret store outage");
         lock (values) return values.TryGetValue(name.Name, out var v) ? new ChannelSecret(v) : null;

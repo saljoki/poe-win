@@ -86,6 +86,7 @@ public sealed class TelegramRoomsTransport : RoomsTransport
 
     private protected override async Task<bool> VerifyAsync(string token, CancellationToken cancellation)
     {
+        Recheck(token);
         using var request = ChannelHttp.Json(HttpMethod.Post, Method(token, "getMe"), "{}"u8.ToArray());
         var reply = await ChannelHttp.Exchange(http, request, MaxReplyBytes, Deadline(TimeSpan.FromSeconds(15)), cancellation, delivery: false).ConfigureAwait(false);
         if (reply.Status != 200) throw Failure(reply, token, delivery: false);
@@ -100,6 +101,7 @@ public sealed class TelegramRoomsTransport : RoomsTransport
     {
         var query = new Dictionary<string, object> { ["limit"] = BatchLimit, ["timeout"] = PollSeconds, ["allowed_updates"] = new[] { "message" } };
         if (offset is long from) query["offset"] = from;
+        Recheck(token);
         using var request = ChannelHttp.Json(HttpMethod.Post, Method(token, "getUpdates"), JsonSerializer.SerializeToUtf8Bytes(query));
         var reply = await ChannelHttp.Exchange(http, request, MaxPollBytes, Deadline(TimeSpan.FromSeconds(PollSeconds + 15)), cancellation, delivery: false).ConfigureAwait(false);
         if (reply.Status != 200) throw Failure(reply, token, delivery: false);
@@ -170,6 +172,7 @@ public sealed class TelegramRoomsTransport : RoomsTransport
         });
         for (int attempt = 0; ; attempt++)
         {
+            Recheck(token);
             using var request = ChannelHttp.Json(HttpMethod.Post, Method(token, "sendMessage"), body);
             var reply = await ChannelHttp.Exchange(http, request, MaxReplyBytes, Deadline(TimeSpan.FromSeconds(30)), cancellation, delivery: true).ConfigureAwait(false);
             if (reply.Status == 200)

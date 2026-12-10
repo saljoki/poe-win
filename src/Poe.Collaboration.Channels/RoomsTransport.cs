@@ -31,7 +31,9 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
     readonly object state = new();
     long? pending;
     bool pendingReset;
-    string? rejected, verified;
+    string? verified;
+    // Every credential the provider rejected during this enrollment. Only a new enrollment (a new transport) clears it.
+    readonly HashSet<string> rejected = new(StringComparer.Ordinal);
     DateTimeOffset cooldownUntil;
     TransportFault cooldownFault, lastFault;
     DateTimeOffset? lastPoll;
@@ -102,7 +104,7 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
     // The provider rejected this credential: never present it again. A different credential clears this.
     private protected ChannelTransportException Reject(string credential)
     {
-        lock (state) rejected = Digest(credential);
+        lock (state) rejected.Add(Digest(credential));
         return new(TransportFault.CredentialRejected);
     }
 
@@ -135,9 +137,21 @@ public abstract class RoomsTransport : IChannelTransport, IDisposable
                 throw new ChannelTransportException(refused == "identity" ? TransportFault.IdentityMismatch : TransportFault.CredentialUnavailable);
             string digest = secret.Digest();
             lock (state)
-                if (rejected == digest) throw new ChannelTransportException(TransportFault.CredentialRejected);
+                if (rejected.Contains(digest)) throw new ChannelTransportException(TransportFault.CredentialRejected);
             return (value, digest);
         }
+    }
+
+    // Immediately before every outbound request, including a retry: the transport is open, no cooldown is running, this
+    // credential was never rejected and the store still holds exactly it. Otherwise the operation ends without a request
+    // under either the old or the new credential.
+    private protected void Recheck(string credential)
+    {
+        Gate();
+        string digest = Digest(credential);
+        lock (state)
+            if (rejected.Contains(digest)) throw new ChannelTransportException(TransportFault.CredentialRejected);
+        if (!Current(digest)) throw new ChannelTransportException(TransportFault.CredentialUnavailable);
     }
 
     // True while the store still holds exactly this credential.
