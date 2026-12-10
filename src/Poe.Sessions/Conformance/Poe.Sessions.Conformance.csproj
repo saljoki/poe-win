@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Test-only conformance kit for C19 session adapters. Referenced by test projects, never by a host: it hands
+       deliberately malformed Resume plans (flags, names, paths) to the adapter it is given, over a fake transport. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Poe.Sessions.csproj" />
+    <ProjectReference Include="../../Poe.Contracts/Poe.Contracts.csproj" />
+  </ItemGroup>
+</Project>
