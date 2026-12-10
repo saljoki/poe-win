@@ -445,7 +445,6 @@ internal static partial class TransportChecks
                 check(await Fault(() => t.ReceiveAsync(default)) is null, lane + ": polling continues after the restart");
                 clock.Now += 1;
             }
-            // A restart does not open replay: the same message again is refused by the worker's per-message claim.
             t.Dispose();
             using (var again = new TelegramRoomsTransport(options, secrets, http, clock))
                 check(again.Offset == 51, lane + ": the re-seated position is durable");

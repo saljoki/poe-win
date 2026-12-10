@@ -123,6 +123,20 @@ internal static partial class TransportChecks
             await t.ReceiveAsync(default);
             check(t.Offset == before, lane + ": and its position is never confirmed");
 
+            // ---- Rotation while a poll is in flight: the batch belongs to the old credential and is dropped
+            http.Clear();
+            var rotating = new TaskCompletionSource<HttpResponseMessage>();
+            http.On("getUpdates", _ => rotating.Task);
+            long? beforeRotation = t.Offset;
+            var rotated = t.ReceiveAsync(default);
+            secrets.Put(tgOptions.Secret, TgOther);
+            rotating.SetResult(FakeHttp.Response(200, Tg.Ok(tg.Update(id++, Creator, "/room status"))));
+            check(await Fault(() => rotated) == TransportFault.CredentialUnavailable, lane + ": an event fetched while the credential was rotated is dropped");
+            secrets.Put(tgOptions.Secret, TgToken);
+            http.On("getUpdates", 200, Tg.Ok());
+            await t.ReceiveAsync(default);
+            check(t.Offset == beforeRotation, lane + ": and its position is never confirmed");
+
             // ---- 404 retires the Telegram token
             http.Clear();
             http.On("getUpdates", 404, Tg.Error(404));
@@ -216,7 +230,16 @@ internal static partial class TransportChecks
             http.On("updates", 400, "[]");
             check((await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", ChannelEnrollment.Challenge(clock), Path.Combine(dir, "z.cursor"), secrets, none, http,
                       clock: clock)).Status == EnrollmentStatus.Unavailable, lane + ": a 400 body that is not an object maps to a fixed code");
-            check((await BindWa(none, c => [Code(c)], (200, "{\"success\":true}"))).Status == EnrollmentStatus.Bound, lane + ": the confirmed creator binds");
+            http.Clear();
+            var once = ChannelEnrollment.Challenge(clock);
+            http.On("updates", 200, Code(once.Code)).On("statuses", 200, "{\"success\":true}");
+            check((await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", once, Path.Combine(dir, "once1.cursor"), secrets, none, http, clock: clock)).Status ==
+                  EnrollmentStatus.Bound, lane + ": the confirmed creator binds");
+            http.Clear();
+            http.On("updates", 200, Code(once.Code)).On("statuses", 200, "{\"success\":true}");
+            var reused = await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", once, Path.Combine(dir, "once2.cursor"), secrets, none, http, clock: clock);
+            check(reused.Reason == "challenge-used", lane + ": a spent WhatsApp code binds nothing again");
+            check(http.Requests.Count == 0 && !File.Exists(Path.Combine(dir, "once2.cursor")), lane + ": and is refused before any request or cursor");
 
             // ---- Revocation never deletes through a link
             if (!OperatingSystem.IsWindows())
