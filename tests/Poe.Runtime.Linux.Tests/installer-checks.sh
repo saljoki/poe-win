@@ -33,7 +33,9 @@ fail() { printf 'FAIL %s\n' "$1"; exit 1; }
 # ---------------------------------------------------------------- namespace setup (runs inside unshare)
 
 setup() {
-    W=$(mktemp -d /tmp/.poe-installer-check.XXXXXXXX)
+    # Scratch lives in a tmpfs private to this namespace, so a killed scenario leaves nothing on the machine.
+    mount -t tmpfs none /mnt
+    W=/mnt
     for d in usr etc var run opt; do
         mkdir -p "$W/$d/u" "$W/$d/w"
         mount -t overlay overlay -o "lowerdir=/$d,upperdir=$W/$d/u,workdir=$W/$d/w" "/$d"
@@ -60,6 +62,8 @@ setup() {
     # Readable by every account, so the non-root refusals are the installers' own (a checkout may be private).
     install -m 0644 "$installers/install.sh" "$installers/install-host.sh" /opt/poe-check-installers
     installers=/opt/poe-check-installers
+    # Nothing a scenario writes to /tmp (markers, link targets) reaches the real /tmp.
+    mount -t tmpfs none /tmp
     printf '#!/bin/sh\necho worker A\n' > "$pay/worker-a"
     printf '#!/bin/sh\necho worker B\n' > "$pay/worker-b"
     # The self-check payload proves how the installer runs it: as poe-rooms only, no supplementary groups,
@@ -103,6 +107,14 @@ snapshot() {
         fi
     done
     getent passwd poe-rooms || echo 'no poe-rooms account'
+    sha256sum /etc/passwd /etc/group /etc/shadow /etc/gshadow 2>/dev/null
+    leftovers
+}
+
+# Staging and temporary files either installer may create; none may survive any run.
+leftovers() {
+    find "$dest" /etc/apparmor.d /run -maxdepth 1 \( -name '.worker.*' -o -name '.host.*' -o -name '.poe-rooms-linux.*' \
+        -o -name '.poe-rooms-install.*' -o -name '.poe-rooms-host.*' \) -print 2>/dev/null | sort || true
 }
 
 # Bounded, so a mutant that blocks (for example writing into a pipe) fails instead of hanging.
@@ -129,6 +141,7 @@ refuses_late() {
     shift 2
     if "$@" > "$W/out" 2> "$W/err"; then fail "$description (accepted)"; fi
     [[ $(tail -n 1 "$W/err") == "$message" ]] || fail "$description: expected '$message', got '$(tail -n 1 "$W/err")'"
+    [[ -z $(leftovers) ]] || fail "$description: left staging files: $(leftovers | tr '\n' ' ')"
     pass "$description"
 }
 
@@ -373,6 +386,43 @@ s_worker_launcher_start() {
     refuses_late 'Launcher socket did not start' 'install.sh reports a launcher socket that does not start' worker "$pay/worker-a"
 }
 
+s_worker_staged_copy() {
+    local a
+    a=$(sum "$pay/worker-a")
+    cp "$pay/worker-a" "$W/worker-a"
+    mv /usr/bin/install /usr/bin/install.real
+    # The staged copy differs from the payload the digest names: the digest is checked on the staged bytes.
+    stub /usr/bin/install 'last=${!#}; /usr/bin/install.real "$@" || exit; if [[ $last == /run/.poe-rooms-install.*/worker ]]; then cat /opt/poe-check/worker-b > "$last"; fi'
+    refuses 'Published worker digest mismatch' 'install.sh checks the digest of the staged copy, not of the payload path' worker "$pay/worker-a" "$a"
+    # The payload changes after it was staged and verified: the installed worker is the verified staged copy.
+    stub /usr/bin/install 'last=${!#}; /usr/bin/install.real "$@" || exit; if [[ $last == /run/.poe-rooms-install.*/worker ]]; then stat -c %u:%g:%a "${last%/*}" "$last" > /run/poe-check/stage; cat /opt/poe-check/worker-b > /opt/poe-check/worker-a; fi'
+    succeeds "$worker_ok" 'install.sh installs when the payload changes after staging' worker "$pay/worker-a" "$a"
+    cmp -s "$W/worker-a" "$dest/worker" || fail 'install.sh installs the verified staged copy, not the payload path read again'
+    pass 'install.sh installs the verified staged copy, not the payload path read again'
+    [[ $(tr '\n' ' ' < "$ctl/stage") == '0:0:700 0:0:600 ' ]] || fail 'install.sh stages in a root-only directory'
+    pass 'install.sh stages in a root-only directory'
+    truncate -s $((512 * 1024 * 1024 + 1)) "$pay/worker-big"
+    chmod 0755 "$pay/worker-big"
+    : > "$ctl/staged"
+    stub /usr/bin/install 'last=${!#}; [[ $last != /run/.poe-rooms-install.*/worker ]] || echo "$last" >> /run/poe-check/staged; exec /usr/bin/install.real "$@"'
+    refuses 'Published worker is larger than 512 MiB' 'install.sh refuses an oversized worker' worker "$pay/worker-big"
+    [[ ! -s $ctl/staged ]] || fail 'install.sh refuses an oversized worker before copying it into tmpfs'
+    pass 'install.sh refuses an oversized worker before copying it into tmpfs'
+    mv -f /usr/bin/install.real /usr/bin/install
+}
+
+s_worker_policy_failure() {
+    printf 'Y\n' > /sys/module/apparmor/parameters/enabled
+    mkdir -p /etc/apparmor.d
+    : > "$ctl/parser-fails"
+    refuses_late 'AppArmor policy did not load' 'install.sh reports a policy the kernel refuses' worker "$pay/worker-a"
+    [[ ! -e $dest/worker && ! -e $profile && ! -e $sysusers && -z $(getent passwd poe-rooms) && $(find "$dest" -mindepth 1 | wc -l) == 1 ]] ||
+        fail 'install.sh policy failure leaves only its empty installer-owned directory'
+    pass 'install.sh policy failure leaves only its empty installer-owned directory'
+    rm "$ctl/parser-fails"
+    install_worker 'install.sh installs on the rerun after a policy failure'
+}
+
 s_worker_apparmor() {
     install_worker 'install.sh installs a release first with AppArmor disabled'
     printf 'Y\n' > /sys/module/apparmor/parameters/enabled
@@ -592,10 +642,13 @@ s_host_verification() {
 # ---------------------------------------------------------------- driver
 
 if [[ ${1:-} == --scenario ]]; then
+    # setup shadows /usr, /etc, /var, /run, /opt and /tmp: only ever inside the driver's private mount namespace.
+    [[ ${POE_INSTALLER_CHECK_NAMESPACE:-} == 1 && $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]] ||
+        { echo 'Refusing --scenario outside the private mount namespace the driver creates' >&2; exit 2; }
     installers=$POE_INSTALLERS
     scenario=$2
+    trap 'rm -f -- /tmp/.poe-check-once' EXIT
     setup
-    trap 'rm -rf -- "$W" /tmp/.poe-check-once' EXIT
     "$scenario"
     printf 'SCENARIO-PASSED %s %d\n' "$scenario" "$passed"
     exit 0
@@ -607,7 +660,7 @@ installers=$(realpath -e -- "${1:-$here/../../install/linux}")
 total=0
 count=0
 for scenario in $(declare -F | awk '$3 ~ /^s_/ { print $3 }'); do
-    log=$(POE_INSTALLERS=$installers unshare --mount --propagation private bash "${BASH_SOURCE[0]}" --scenario "$scenario" 2>&1) || {
+    log=$(POE_INSTALLERS=$installers POE_INSTALLER_CHECK_NAMESPACE=1 unshare --mount --propagation private bash "${BASH_SOURCE[0]}" --scenario "$scenario" 2>&1) || {
         printf '%s\n' "$log"
         printf 'FAIL installer scenario %s\n' "$scenario"
         exit 1

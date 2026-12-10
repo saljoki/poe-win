@@ -122,13 +122,19 @@ if [[ $apparmor == true && -e $profile ]]; then
     [[ -f $profile && $(stat -c '%u:%g:%a' "$profile") == '0:0:644' ]] && cmp -s -- "$stage/policy" "$profile" ||
         die 'Existing AppArmor policy differs; inspect it before reinstalling'
 fi
-# Verify the bytes that will be installed before changing anything.
+# Verify the bytes that will be installed before changing anything. The staged copy lives in tmpfs, so bound it first;
+# a payload that grows while it is copied is caught by the second check.
+max_worker=$((512 * 1024 * 1024))
+(( $(stat -c '%s' -- "$1") <= max_worker )) || die 'Published worker is larger than 512 MiB'
 install -o root -g root -m 0600 -- "$1" "$stage/worker"
+(( $(stat -c '%s' -- "$stage/worker") <= max_worker )) || die 'Published worker is larger than 512 MiB'
 if [[ -n $digest ]]; then
     actual=$(sha256sum -- "$stage/worker")
     [[ ${actual%% *} == "$digest" ]] || die 'Published worker digest mismatch'
 fi
-# Every refusal is above this line. Each rename replaces one complete file. Unprivileged workers never write to either parent.
+# Every pre-change refusal is above this line. A later failure (policy load, account or socket) leaves at most the
+# installer-owned directory and the files already renamed into place; a rerun of the same release accepts them.
+# Each rename replaces one complete file. Unprivileged workers never write to either parent.
 if [[ ! -e $dest ]]; then
     install -d -o root -g root -m 0755 "$dest"
     install -m 0644 /dev/null "$dest/.owned-v1"
@@ -140,7 +146,7 @@ install -o root -g root -m 0600 -- "$stage/worker" "$tmp"
 if [[ $apparmor == true ]]; then
     ptmp=$(mktemp /etc/apparmor.d/.poe-rooms-linux.XXXXXXXX)
     install -m 0644 -- "$stage/policy" "$ptmp"
-    apparmor_parser -r "$ptmp"
+    apparmor_parser -r "$ptmp" || die 'AppArmor policy did not load'
     mv -fT -- "$ptmp" "$profile"
 fi
 chmod 0755 "$tmp"

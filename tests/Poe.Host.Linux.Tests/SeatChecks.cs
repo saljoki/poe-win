@@ -62,6 +62,7 @@ internal static partial class HostChecks
 
     static void SeatLogin()
     {
+        SeatRealReaders();
         // The shipped build: no provider can be signed in.
         Check(!SeatApprovals.LoginRouteEnabled && SeatApprovals.OwnerDecisions.IsEmpty && SeatApprovals.ClientPins.IsEmpty,
             "seat login: the official route is off and no owner decision or client pin is recorded");
@@ -126,6 +127,8 @@ internal static partial class HostChecks
         SeatRefuses(f => f.Record = SeatFixture.RecordJson() + new string(' ', 4096), "record is missing or invalid", "seat login: refuses a record over 4 KiB");
         SeatRefuses(f => f.Record = "{\"SchemaVersion\":1,\"Provider\":\"claude-code\",\"OwnerDecision\":\"" + Decision + "\",\"DecidedUtc\":\"2026-12-08T00:00:00+00:00\"}",
             "record is missing or invalid", "seat login: refuses a record without its pin");
+        SeatRefuses(f => f.Record = SeatFixture.RecordJson().Replace("\"Provider\":\"claude-code\",", "\"Provider\":\"claude-code\",\"Provider\":\"claude-code\",", StringComparison.Ordinal),
+            "record is missing or invalid", "seat login: refuses a record with a duplicated member");
         SeatRefuses(f => f.Record = SeatFixture.RecordJson(provider: "codex-cli"), "does not repeat", "seat login: refuses a record for another provider");
         SeatRefuses(f => f.Record = SeatFixture.RecordJson(decision: Decision + "1"), "does not repeat", "seat login: refuses a record naming another decision");
         SeatRefuses(f => f.Record = SeatFixture.RecordJson(pin: new string('b', 64)), "does not repeat", "seat login: refuses a record naming another pin");
@@ -170,6 +173,8 @@ internal static partial class HostChecks
         SeatRefuses(f => f.Entries["/var/lib/poe-rooms-seats"] = new(EntryKind.Link, 0, 0x1ed, 1), "seat root and its ancestors", "seat login: refuses a linked seat root");
         SeatRefuses(f => f.Entries[home] = new(EntryKind.Directory, SeatHostUid, 0x1c0, 2), "seat home", "seat login: refuses a home owned by the host account");
         SeatRefuses(f => f.Entries[home] = new(EntryKind.Directory, SeatUid, 0x1e8, 2), "seat home", "seat login: refuses a group-readable home");
+        SeatRefuses(f => f.Entries[home] = new(EntryKind.Directory, SeatUid, 0x140, 2), "seat home", "seat login: refuses a home whose owner mode is not 0700");
+        SeatRefuses(f => f.Entries[home] = new(EntryKind.Directory, SeatUid, 0x5c0, 2), "seat home", "seat login: refuses a setgid or sticky home");
         SeatRefuses(f => f.Entries[home] = new(EntryKind.Link, SeatUid, 0x1c0, 1), "seat home", "seat login: refuses a linked home");
         SeatRefuses(f => f.Entries.Remove(home), "seat home", "seat login: refuses a missing home");
         SeatRefuses(f => f.Entries[dir] = new(EntryKind.Directory, SeatUid, 0x1e8, 2), "profile directory", "seat login: refuses a group-readable profile directory");
@@ -180,5 +185,26 @@ internal static partial class HostChecks
         SeatRefuses(f => f.Entries[file] = new(EntryKind.Link, SeatUid, 0x180, 1), "seat login file", "seat login: refuses a linked login file");
         SeatRefuses(f => f.Entries[file] = new(EntryKind.Directory, SeatUid, 0x180, 1), "seat login file", "seat login: refuses a directory in place of the login file");
         SeatRefuses(f => f.Entries[file] = new(EntryKind.Regular, SeatUid, 0x180, 2), "seat login file", "seat login: refuses a hard-linked login file");
+    }
+
+    // The production readers, against a real temporary tree: they read regular files only and never follow a link.
+    static void SeatRealReaders()
+    {
+        string dir = TempDirectory();
+        try
+        {
+            var machine = SeatMachine.Real(SeatHostUid, SeatHostGid);
+            string record = Path.Combine(dir, "record.json"), link = Path.Combine(dir, "link.json"), big = Path.Combine(dir, "big.json");
+            File.WriteAllText(record, SeatFixture.RecordJson());
+            File.CreateSymbolicLink(link, record);
+            File.WriteAllBytes(big, new byte[SeatLoginRecord.MaxBytes + 1]);
+            Check(System.Text.Encoding.UTF8.GetString(machine.ReadRecord(record)) == SeatFixture.RecordJson(), "seat login: the real record reader returns the file's bytes");
+            Check(machine.Sha256(record) == Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(record))),
+                "seat login: the real client hash is the file's SHA-256");
+            Refuses<UnauthorizedAccessException>(() => machine.ReadRecord(link), "seat login: the real record reader never follows a link");
+            Refuses<UnauthorizedAccessException>(() => machine.Sha256(link), "seat login: the real client hash never follows a link");
+            Refuses<InvalidDataException>(() => machine.ReadRecord(big), "seat login: the real record reader refuses more than 4 KiB");
+        }
+        finally { Directory.Delete(dir, recursive: true); }
     }
 }
