@@ -226,7 +226,7 @@ The owner runs `sudo /usr/lib/poe-rooms-linux/host --seat-login <claude-code|cod
 
    It is at most 4 KiB. Unknown, duplicate or missing members are refused, and the time must be UTC and not in the future. It must repeat the host-owned decision and pin exactly. A record cannot supply either one.
 5. **Client.** The client is a root-owned regular file, executable, with no setuid, setgid or sticky bit and one link. Nobody else can write to it or its ancestors. Its SHA-256 equals the pin.
-6. **Seat account.** There is exactly one passwd entry, as described in the principles above.
+6. **Seat account.** There is exactly one passwd entry, as described in the principles above. No other account, including another seat, may share its numeric UID, because the home and login file are protected by UID.
 7. **Layout.** The seat root, home, profile directories and any existing login file are checked as described in the principles above. The login file must be the seat's own regular file, mode 0600, with one link. A seat that is not yet signed in passes.
 8. **Route switch.** `SeatApprovals.LoginRouteEnabled` is `false`, so even a machine that passes every check is refused with "The official login route is disabled in this build."
 

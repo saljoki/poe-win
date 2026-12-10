@@ -153,6 +153,14 @@ internal static partial class HostChecks
         void Line(SeatFixture f, string line) { f.Passwd.RemoveAll(l => l.StartsWith("poe-seat-claude:", StringComparison.Ordinal)); f.Passwd.Add(line); }
         SeatRefuses(f => f.Passwd.RemoveAll(l => l.StartsWith("poe-seat-claude:", StringComparison.Ordinal)), "missing or duplicated", "seat login: refuses a missing seat account");
         SeatRefuses(f => f.Passwd.Add(seatLine), "missing or duplicated", "seat login: refuses a duplicated seat account");
+        // A 0700 home and a 0600 login isolate by numeric UID, so no other account may share the seat's UID.
+        SeatRefuses(f => f.Passwd.Add("poe-seat-codex:x:990:991:Poe seat:/var/lib/poe-rooms-seats/codex-cli:/usr/sbin/nologin"), "shares its UID",
+            "seat login: refuses a seat whose UID another seat account shares");
+        SeatRefuses(f => f.Passwd.Add("backup-tool:x:990:34:backup:/var/backups:/usr/sbin/nologin"), "shares its UID",
+            "seat login: refuses a seat whose UID an unrelated account shares");
+        var distinct = new SeatFixture();
+        distinct.Passwd.Add("poe-seat-codex:x:991:991:Poe seat:/var/lib/poe-rooms-seats/codex-cli:/usr/sbin/nologin");
+        Check(Seat(distinct).Permitted, "seat login: two seats with distinct UIDs are both allowed");
         SeatRefuses(f => Line(f, seatLine.Replace(":990:990:", ":0:990:", StringComparison.Ordinal)), "own unprivileged account", "seat login: refuses a root seat UID");
         SeatRefuses(f => Line(f, seatLine.Replace(":990:990:", ":990:0:", StringComparison.Ordinal)), "own unprivileged account", "seat login: refuses a root seat group");
         SeatRefuses(f => Line(f, seatLine.Replace(":990:990:", ":995:990:", StringComparison.Ordinal)), "own unprivileged account", "seat login: refuses the host's UID");
