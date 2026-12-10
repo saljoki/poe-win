@@ -141,7 +141,8 @@ public sealed partial record AntigravityPinCandidate(
     {
         if (text is null) return null;
         if (text.Length == 128 && text.All(char.IsAsciiHexDigit)) return Convert.FromHexString(text);
-        var buffer = new byte[66];
-        return text.Length == 88 && Convert.TryFromBase64String(text, buffer, out int written) && written == 64 ? buffer[..64] : null;
+        // Exactly the canonical base64 of 64 bytes: 86 base64 characters and "==" padding, nothing else.
+        if (!System.Text.RegularExpressions.Regex.IsMatch(text, @"\A[A-Za-z0-9+/]{86}==\z")) return null;
+        return Convert.FromBase64String(text);
     }
 }

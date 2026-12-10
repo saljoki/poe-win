@@ -8,7 +8,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 308 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 313 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
 | One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
@@ -239,7 +239,7 @@ dotnet run --project tests/Poe.Providers.Google.Tests -c Release -- <command> â€
 2. Confirm that the account's environment (System Properties > Environment Variables, user and system) defines none of the following:
    - `GEMINI_*`, `GOOGLE_*`, `AGY_*` or `ANTIGRAVITY_*`;
    - `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`.
-3. Install the official CLI as that account from Google's [installation page](https://antigravity.google/docs/cli/install).
+3. Install the official CLI as that account from Google's [installation page](https://antigravity.google/docs/cli/install), from the **stable release channel only** (no preview or nightly builds). The pin candidate must match Google's stable updater manifest (`windows_amd64.json`).
 4. Sign in interactively with `agy`, choosing the **personal Google account** browser sign-in. Do not choose "Use a Google Cloud project", an API key or ADC. Do not copy tokens or keyring entries from anywhere else.
 5. In the account's Antigravity app or web settings, set **Models > AI Credit Overages** to **Never**.
 6. Leave **Use AI Credits** (`useG1Credits`) off.
@@ -340,7 +340,7 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 308 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 313 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
 
 - parity with the overnight adapter on 49 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;

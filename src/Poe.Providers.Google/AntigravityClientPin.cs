@@ -31,7 +31,11 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
 
     // Opens the executable, checks it against the pin and returns the open handle, or null with a refusal code. The handle
     // denies write and delete sharing, which Windows enforces, so the checked file cannot be replaced while it is held.
-    internal static FileStream? Hold(string path, AntigravityClientPin? pin, out string? refusal)
+    internal static FileStream? Hold(string path, AntigravityClientPin? pin, out string? refusal) => Hold(path, pin, out refusal, null);
+
+    // afterOpen runs once the file is open and before the route to it is re-checked: an offline-check seam that changes the
+    // path's ancestors at exactly that moment. Production callers pass null.
+    internal static FileStream? Hold(string path, AntigravityClientPin? pin, out string? refusal, Action? afterOpen)
     {
         refusal = "antigravity.client-not-verified";
         if (pin is null || !pin.WellFormed()) return null;
@@ -44,6 +48,7 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
         {
             // The same handle-validated open the overnight adapter uses for operator files: a regular file, no link.
             stream = Reused.OperatorFile.OpenRead(path, FileShare.Read);
+            afterOpen?.Invoke();
             using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var sha512 = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
             var buffer = new byte[81920];
