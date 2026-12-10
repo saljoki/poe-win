@@ -181,6 +181,8 @@ public sealed class GrokLaunchPlan : IDisposable
     public string Home { get; }
     public string WorkingDirectory { get; }
     public IReadOnlyList<string> Arguments { get; }
+    // The reviewed pin's model: pass it to GrokAcp.RunAsync, which selects and verifies it before the prompt.
+    public string Model => pin.Model;
 
     internal GrokLaunchPlan(FileStream held, GrokClientPin pin, string executable, string home, string workingDirectory)
     {

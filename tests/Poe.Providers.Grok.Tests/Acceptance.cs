@@ -9,7 +9,7 @@ using Poe.Providers.Grok;
 internal static class Acceptance
 {
     static readonly byte[] Build = Encoding.ASCII.GetBytes("synthetic grok build 1.2.3");
-    static readonly GrokAuthenticodeResult XCorp = new("valid", "X Corp.", new string('B', 40));
+    static readonly GrokAuthenticodeResult XCorp = new("valid", "X Corp.", new string('B', 40), GrokPinCandidate.ExpectedSigner, true);
     const string Model = "grok-build-test";
     static GrokClientPin Pin => new("1.2.3", Convert.ToHexStringLower(SHA256.HashData(Build)), Model);
     static GrokApprovals Approvals => GrokApprovals.Current with { RuntimeReview = "https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002" };
@@ -220,6 +220,10 @@ internal static class Acceptance
         Refused(Inspect(exe, signature: new("invalid", null, null)), "candidate.signature-invalid", "a build whose signature does not verify");
         Refused(Inspect(exe, signature: GrokAuthenticodeResult.NotAvailable), "candidate.signature-not-available", "a candidate inspected where no signature can be checked");
         Refused(Inspect(exe, signature: new("valid", "X Corp. Holdings", "C")), "candidate.publisher-unexpected", "a signer other than X Corp.");
+        Refused(Inspect(exe, signature: XCorp with { Timestamped = false }), "candidate.signature-not-timestamped", "an untimestamped signature (the installer requires a timestamp)");
+        Refused(Inspect(exe, signature: XCorp with { Subject = "C=US, CN=X Corp., L=Austin, O=X Corp., ST=Texas" }), "candidate.signer-unexpected",
+            "a signer named X Corp. whose full distinguished name differs from the installer's accepted signer");
+        Refused(Inspect(exe, signature: XCorp with { Subject = null }), "candidate.signer-unexpected", "a signer whose distinguished name could not be read");
     }
 
     static void RealSignature(string root, Action<bool, string> check)
@@ -231,6 +235,9 @@ internal static class Acceptance
             using var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             return GrokAuthenticode.Verify(held, path);
         }
+        check(GrokAuthenticode.RdnSet(new System.Security.Cryptography.X509Certificates.X500DistinguishedName("CN=X Corp., O=X Corp., L=Bastrop, S=Texas, C=US")) ==
+                  "C=US, CN=X Corp., L=Bastrop, O=X Corp., ST=Texas",
+            "signature: a signer's distinguished name is compared as a set of parts, as xAI's installer compares it");
         if (!OperatingSystem.IsWindows())
         {
             check(Verify(unsigned) == GrokAuthenticodeResult.NotAvailable, "signature: outside Windows nothing is claimed, so no candidate is ready for review");
@@ -253,6 +260,13 @@ internal static class Acceptance
         }
         check(signed is { Status: "valid" } && signed.Publisher is { } publisher && publisher.Contains("Microsoft", StringComparison.Ordinal) && signed.Thumbprint is { Length: 40 },
             "signature: a Microsoft-signed file on the runner verifies offline on Windows, with its signer");
+#pragma warning disable SYSLIB0057 // Test-only cross-check against the certificate embedded in the file.
+        using (var embedded = new System.Security.Cryptography.X509Certificates.X509Certificate2(
+            System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(signedPath ?? candidates[0])))
+#pragma warning restore SYSLIB0057
+            check(signed is { Timestamped: true, Subject: { } subject } && subject.Contains("CN=Microsoft Corporation", StringComparison.Ordinal) &&
+                  signed.Thumbprint == embedded.Thumbprint && subject == GrokAuthenticode.RdnSet(embedded.SubjectName),
+                "signature: the signer, its thumbprint, subject and timestamp come from the same verification of the held file");
         signedPath ??= candidates[0];
         check(Verify(unsigned).Status == "unsigned", "signature: an unsigned file is reported unsigned");
         string tampered = Path.Combine(root, "tampered.dll");

@@ -29,6 +29,8 @@ public sealed partial record GrokPinCandidate(
     ImmutableArray<string> Refusals)
 {
     public const string ExpectedPublisher = "X Corp.";
+    // install.ps1 $acceptedSigners 'C=US, ST=Texas, L=Bastrop, O=X Corp., CN=X Corp.', as a sorted set (GrokAuthenticode.RdnSet).
+    public const string ExpectedSigner = "C=US, CN=X Corp., L=Bastrop, O=X Corp., ST=Texas";
     public const int MaxVersionOutput = 256, MaxPublishedBytes = 1024;
 
     public bool ReadyForReview => Refusals.IsEmpty;
@@ -40,7 +42,7 @@ public sealed partial record GrokPinCandidate(
 
     public string ToJson() => JsonSerializer.Serialize(new {
         kind = "grok-pin-candidate", ExecutablePath, Length, Version, Model, Sha256, PublishedSha256,
-        Signature = new { Signature.Status, Signature.Publisher, Signature.Thumbprint }, InspectedUtc, Refusals,
+        Signature = new { Signature.Status, Signature.Publisher, Signature.Thumbprint, Signature.Subject, Signature.Timestamped }, InspectedUtc, Refusals,
         ReadyForReview, PinSource = PinSource() }, Output);
 
     public static GrokPinCandidate Inspect(string executable, string versionOutput, string reportedModel, byte[]? publishedSha256, DateTimeOffset now) =>
@@ -85,6 +87,10 @@ public sealed partial record GrokPinCandidate(
             if (signature.Status == "not-available") refusals.Add("candidate.signature-not-available");
             else if (signature.Status != "valid") refusals.Add("candidate.signature-" + (signature.Status == "unsigned" ? "unsigned" : "invalid"));
             else if (signature.Publisher != ExpectedPublisher) refusals.Add("candidate.publisher-unexpected");
+            // As xAI's installer requires (Get-SignatureRefusal): the signature is timestamped and the signer's whole
+            // distinguished name, as a set, is exactly the accepted signer. Both read from the same verification.
+            else if (!signature.Timestamped) refusals.Add("candidate.signature-not-timestamped");
+            else if (signature.Subject != ExpectedSigner) refusals.Add("candidate.signer-unexpected");
 
             string hex = Convert.ToHexStringLower(hash);
             var candidate = new GrokPinCandidate(executable, length, version, model, hex, published, signature, now, refusals.ToImmutable());

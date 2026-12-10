@@ -1,6 +1,5 @@
 // The same offline Authenticode check as Poe.Providers.Google (C17C), under Grok-specific names so a file that imports
-// both namespaces is never ambiguous. Each provider package keeps its own copy in its own
-// namespace until a shared operator library exists (requested on #126); keep the two identical.
+// both namespaces is never ambiguous. Keep the two identical until a shared operator library exists (requested on #126).
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -9,8 +8,11 @@ namespace Poe.Providers.Grok;
 
 // The Authenticode signature of an executable, as Windows reports it, for the operator's pin candidate. Evidence for the
 // reviewer only: a pin is the file's hashes, and nothing at runtime trusts a publisher name in place of them.
-// Status is one of "valid", "unsigned", "invalid" or "not-available" (no WinVerifyTrust outside Windows).
-public sealed record GrokAuthenticodeResult(string Status, string? Publisher, string? Thumbprint)
+// Status is one of "valid", "unsigned", "invalid" or "not-available" (no WinVerifyTrust outside Windows). Publisher,
+// Thumbprint and Subject (the signer's distinguished name as a sorted set of TYPE=value parts) are read from the signer
+// of that same verification, on the same open handle the hashes were read from, before its state is closed; Timestamped
+// says whether that signature carries a timestamp countersignature.
+public sealed record GrokAuthenticodeResult(string Status, string? Publisher, string? Thumbprint, string? Subject = null, bool Timestamped = false)
 {
     public static readonly GrokAuthenticodeResult NotAvailable = new("not-available", null, null);
 }
@@ -22,20 +24,29 @@ internal static class GrokAuthenticode
     internal static GrokAuthenticodeResult Verify(FileStream held, string path)
     {
         if (!OperatingSystem.IsWindows()) return GrokAuthenticodeResult.NotAvailable;
-        int status = WinVerify(held, path);
-        if (status is NoSignature or SubjectFormUnknown or ProviderUnknown) return new("unsigned", null, null);
-        if (status != 0) return new("invalid", null, null);
-        try
+        var (status, signer, timestamped) = WinVerifySigner(held, path);
+        using (signer)
         {
-#pragma warning disable SYSLIB0057 // The signer certificate embedded in a signed file; WinVerifyTrust above verified it.
-            using var signer = new X509Certificate2(X509Certificate.CreateFromSignedFile(path));
-#pragma warning restore SYSLIB0057
-            return new("valid", signer.GetNameInfo(X509NameType.SimpleName, false), signer.Thumbprint);
+            if (status is NoSignature or SubjectFormUnknown or ProviderUnknown) return new("unsigned", null, null);
+            if (status != 0 || signer is null) return new("invalid", null, null);
+            return new("valid", signer.GetNameInfo(X509NameType.SimpleName, false), signer.Thumbprint, RdnSet(signer.SubjectName), timestamped);
         }
-        catch (Exception e) when (e is CryptographicException or IOException or UnauthorizedAccessException)
+    }
+
+    // The distinguished name as a sorted, comma-separated set of TYPE=value (C, ST, L, O, OU, CN, or the OID), so two names
+    // compare equal whatever their order, as xAI's installer compares its accepted signer.
+    internal static string? RdnSet(X500DistinguishedName name)
+    {
+        var parts = new List<string>();
+        foreach (var rdn in name.EnumerateRelativeDistinguishedNames())
         {
-            return new("invalid", null, null);
+            if (rdn.HasMultipleElements) return null;
+            string type = rdn.GetSingleElementType().Value switch {
+                "2.5.4.6" => "C", "2.5.4.8" => "ST", "2.5.4.7" => "L", "2.5.4.10" => "O", "2.5.4.11" => "OU", "2.5.4.3" => "CN", var oid => oid ?? "?" };
+            parts.Add(type + "=" + rdn.GetSingleElementValue());
         }
+        parts.Sort(StringComparer.Ordinal);
+        return string.Join(", ", parts);
     }
 
     const int NoSignature = unchecked((int)0x800B0100), SubjectFormUnknown = unchecked((int)0x800B0003), ProviderUnknown = unchecked((int)0x800B0001);
@@ -54,9 +65,19 @@ internal static class GrokAuthenticode
 
     [DllImport("wintrust.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref TrustData data);
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    static extern IntPtr WTHelperProvDataFromStateData(IntPtr stateData);
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    static extern IntPtr WTHelperGetProvSignerFromChain(IntPtr providerData, uint signer, [MarshalAs(UnmanagedType.Bool)] bool counterSigner, uint counterSignerIndex);
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    static extern IntPtr WTHelperGetProvCertFromChain(IntPtr signer, uint certificate);
 
     // The raw WinVerifyTrust result, for diagnostics in the offline checks.
-    internal static int WinVerify(FileStream held, string path)
+    internal static int WinVerify(FileStream held, string path) { var (status, signer, _) = WinVerifySigner(held, path); signer?.Dispose(); return status; }
+
+    // WinVerifyTrust on the held handle, and, while its state is still open, the leaf certificate of the signer it verified
+    // (CRYPT_PROVIDER_CERT.pCert of signer 0, certificate 0) and whether that signer has a countersignature (a timestamp).
+    static (int Status, X509Certificate2? Signer, bool Timestamped) WinVerifySigner(FileStream held, string path)
     {
         IntPtr pathText = Marshal.StringToCoTaskMemUni(path), fileInfo = IntPtr.Zero;
         bool added = false;
@@ -72,9 +93,28 @@ internal static class GrokAuthenticode
             var data = new TrustData { Size = (uint)Marshal.SizeOf<TrustData>(), UiChoice = 2, RevocationChecks = 0, UnionChoice = 1,
                 File = fileInfo, StateAction = 1, ProviderFlags = 0x10 | 0x1000 };
             int result = WinVerifyTrust(IntPtr.Zero, ref action, ref data);
-            data.StateAction = 2; // WTD_STATEACTION_CLOSE
-            WinVerifyTrust(IntPtr.Zero, ref action, ref data);
-            return result;
+            X509Certificate2? signer = null;
+            bool timestamped = false;
+            try
+            {
+                if (result == 0 && data.StateData != IntPtr.Zero)
+                {
+                    IntPtr provider = WTHelperProvDataFromStateData(data.StateData);
+                    IntPtr signerData = provider == IntPtr.Zero ? IntPtr.Zero : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+                    IntPtr leaf = signerData == IntPtr.Zero ? IntPtr.Zero : WTHelperGetProvCertFromChain(signerData, 0);
+                    // CRYPT_PROVIDER_CERT { DWORD cbStruct; PCCERT_CONTEXT pCert; ... }: pCert follows the size, pointer-aligned.
+                    IntPtr context = leaf == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(leaf, IntPtr.Size);
+                    if (context != IntPtr.Zero) signer = new X509Certificate2(context);
+                    timestamped = provider != IntPtr.Zero && WTHelperGetProvSignerFromChain(provider, 0, true, 0) != IntPtr.Zero;
+                }
+            }
+            catch (CryptographicException) { signer?.Dispose(); signer = null; }
+            finally
+            {
+                data.StateAction = 2; // WTD_STATEACTION_CLOSE
+                WinVerifyTrust(IntPtr.Zero, ref action, ref data);
+            }
+            return (result, signer, timestamped);
         }
         finally
         {

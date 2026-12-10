@@ -281,7 +281,11 @@ internal static class Forge
 
 internal sealed class TestHold : IGrokUsageHold
 {
-    public bool Held, FailRead, FailWrite;
-    public bool IsHeld() => FailRead ? throw new IOException("store unreadable") : Held;
-    public void Hold() { if (FailWrite) throw new IOException("store unwritable"); Held = true; }
+    public bool Held, FailRead, FailBegin, FailEnd;
+    public readonly HashSet<Guid> Pending = [];
+    public GrokUsageHoldState Read() => FailRead ? throw new IOException("store unreadable") : new(Held, [.. Pending]);
+    public void Begin(Guid launch) { if (FailBegin) throw new IOException("store unwritable"); Pending.Add(launch); }
+    public void End(Guid launch, bool usageLimited) { if (FailEnd) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
+    // The host's recovery after operator review: clears the hold and every unended launch.
+    public void Recover() { Held = false; Pending.Clear(); FailEnd = false; }
 }

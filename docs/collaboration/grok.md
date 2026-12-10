@@ -56,7 +56,7 @@ What the client can prove, and what it cannot:
 
 **Reviewed attestation.** `NoPaidRouteVerified` is true only when the exact bytes parsed from the operator file hash to `GrokApprovals.Current.EnrollmentRecordSha256`. That reference is set by a reviewed commit after a reviewer has compared the record with the operator's evidence: screenshots of the dashboard's usage and Additional usage credits sections, and the enrollment check output. A record changed in code after parsing, or built in code, is never the reviewed one. Adding pilot evidence changes the digest, so routine use needs a second review.
 
-**Usage-limit hold.** The seat factories require the host's durable hold store (`IGrokUsageHold`: `IsHeld()`, `Hold()`); there is no default for the native route, and only the fixture route may keep it in memory. The first `UsageLimited` result calls `Hold()`. While the store reports held, every turn in every room returns `UsageLimited` (`grok.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A store that cannot be read counts as held; if `Hold()` fails, that adapter instance latches held for its lifetime. Only the host clears the hold in its store, after the operator confirms the weekly reset. A sign-in stop does not hold.
+**Usage-limit hold.** The seat factories require the host's durable store (`IGrokUsageHold`: `Read()`, `Begin(launch)`, `End(launch, usageLimited)`); there is no default for the native route, and only the fixture route keeps it in memory. Every launch is recorded as begun before anything starts and as ended afterwards; a usage-limit stop's end also records the hold. If `Begin` fails nothing is launched (`grok.usage-hold-unavailable`). While the store records a hold, or a launch that is not one of this adapter's own in flight (an earlier adapter's launch whose end was never recorded: a failed write or a crash), or cannot be read, every turn in every room returns `UsageLimited` (`grok.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A failed `End` also latches the current instance. So a hold that could not be recorded keeps the seat blocked across reconstruction and restart. Only the host clears the hold and unended launches, after the operator has reviewed them and the weekly pool has reset. A sign-in stop does not hold.
 
 ## Permission: decided by the owner
 
@@ -90,7 +90,8 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 
 1. `initialize` with `protocolVersion` 1 and client capabilities that offer no file system and no terminal. Another protocol version is refused.
 2. `session/new` with the turn directory and **no MCP servers**. One fresh session per turn; its ID never leaves the transcript.
-3. `session/prompt` with the rendered room prompt as one text block. The answer is the concatenated `agent_message_chunk` text from `session/update`.
+3. **Model:** `session/new` must offer exactly one `model` config option. The client then selects the pinned model with `session/set_config_option` (`configId: "model"`), and the complete option list returned must report it as current. Otherwise the turn fails before any prompt is sent: `grok.setup.model-unverifiable` or `grok.setup.model-mismatch`. An earlier interactive `/model` observation is never relied on. [Session config options](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md#session-config-options)
+4. `session/prompt` with the rendered room prompt as one text block. The answer is the concatenated `agent_message_chunk` text from `session/update`.
 
 | Event | Outcome |
 | --- | --- |
@@ -172,9 +173,9 @@ Every public type is `Grok`-named, and the reused operator-file reader lives in 
    3. Build `ProcessStartInfo(plan.Executable)` with `plan.Arguments`, `plan.WorkingDirectory` and redirected stdin and stdout. Call `plan.ApplyEnvironment(start.Environment)`.
    4. Call `plan.Confirm()` immediately before `Process.Start`. A non-null result refuses.
    5. Start the process, then dispose the plan.
-   6. Return `await GrokAcp.RunAsync(child.StandardInput.BaseStream, child.StandardOutput.BaseStream, plan.WorkingDirectory, RoomPrompt.Render(request), cancellation)`.
+   6. Return `await GrokAcp.RunAsync(child.StandardInput.BaseStream, child.StandardOutput.BaseStream, plan.WorkingDirectory, RoomPrompt.Render(request), plan.Model, cancellation)`.
    7. Clean up the process tree. Return `Unknown` when you cannot establish that the process ended.
-6. **Usage hold store (required).** Implement `IGrokUsageHold` over durable storage outside any restorable volume: `Hold()` records the hold before returning, `IsHeld()` reads it, and an unreadable store must throw (the adapter then treats it as held). Surface `HealthAsync() == UsageLimited`, and clear the hold only on the operator's action after the weekly reset.
+6. **Usage hold store (required).** Implement `IGrokUsageHold` over durable storage outside any restorable volume: `Begin` and `End` must be durable before they return and throw otherwise; `Read` returns the hold and every launch begun but not ended, and throws if it cannot read them. At start-up, unended launches from an earlier process stay in the store and keep the seat held: show them to the operator, and clear them (with the hold) only on the operator's explicit recovery after the weekly pool has reset.
    **Executable path.** Pass the fully qualified, canonical path with no junction or symlink above it (the installer's `%USERPROFILE%\.grok\bin\grok.exe`); anything else is refused with `grok.client-path`, and the route is re-checked after the file is opened. Launch exactly `plan.Executable`.
 7. **Operator commands** (optional, read-only), as `PoeWin.exe` subcommands:
    - `GrokPinCandidate.Inspect(...)`;
@@ -219,7 +220,7 @@ dotnet run --project tests/Poe.Providers.Grok.Tests -c Release -- <command> …
    - the model is malformed;
    - a supplied published SHA-256 does not match;
    - the signature is unsigned or invalid;
-   - the signer is not **X Corp.**
+   - the signer is not **X Corp.**, the signature has no timestamp, or the signer's whole distinguished name is not the installer's accepted signer (`C=US, ST=Texas, L=Bastrop, O=X Corp., CN=X Corp.`, compared as a set). These are the checks `install.ps1` makes (`Get-SignatureRefusal`: Valid, timestamped, accepted signer). The candidate reads the signer, subject and timestamp from the same WinVerifyTrust verification of the same held handle whose hash it records, before that verification is closed.
 
 Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with the candidate JSON in the body. The pin is effective only once that PR merges. After any `grok update`, the launch check refuses with `grok.client-unrecognised` until this step is repeated.
 
@@ -281,7 +282,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 334 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 355 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;
