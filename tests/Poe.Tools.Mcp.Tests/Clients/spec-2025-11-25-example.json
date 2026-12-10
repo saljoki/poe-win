@@ -1,0 +1,16 @@
+{
+  "fixture": "spec-2025-11-25-example",
+  "client": "MCP specification example client",
+  "clientVersion": "1.0.0",
+  "provenance": "The initialize example in the 2025-11-25 lifecycle page, verbatim except the icon list. It exercises every client capability of that revision (sampling, form and URL elicitation, tasks).",
+  "sources": ["https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle#initialization"],
+  "transports": ["stdio", "http"],
+  "negotiation": "Legacy.",
+  "probe": null,
+  "capabilities": [
+    {"roots":{"listChanged":true},"sampling":{},"elicitation":{"form":{},"url":{}},"tasks":{"requests":{"elicitation":{"create":{}},"sampling":{"createMessage":{}}}}}
+  ],
+  "initialize": {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":null,
+    "clientInfo":{"name":"ExampleClient","title":"Example Client Display Name","version":"1.0.0","description":"An example MCP client application","websiteUrl":"https://example.com"}}},
+  "expectedVersion": "2025-11-25"
+}

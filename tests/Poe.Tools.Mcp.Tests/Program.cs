@@ -18,8 +18,9 @@ JsonElement Value(JsonElement? r)=>r??throw new Exception("Unexpected notificati
 int Error(JsonElement? r)=>Value(r).GetProperty("error").GetProperty("code").GetInt32();
 string Text(JsonElement? r)=>Value(r).GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
 Check(Error(await Rpc("tools/list",new {}))==-32002,"discovery waits for initialization");
-var init=Value(await Rpc("initialize",new {protocolVersion=McpPeer.Protocol,capabilities=new {},_meta=new {progressToken=9},clientInfo=new {name="offline",version="1",title="Fixture"}}));
-Check(init.TryGetProperty("result",out var initialization) && initialization.GetProperty("protocolVersion").GetString()==McpPeer.Protocol,"initialize accepts standard metadata");
+// These C07 checks pin 2025-06-18 semantics (argument errors are protocol errors); Negotiation.cs covers 2025-11-25.
+var init=Value(await Rpc("initialize",new {protocolVersion="2025-06-18",capabilities=new {},_meta=new {progressToken=9},clientInfo=new {name="offline",version="1",title="Fixture"}}));
+Check(init.TryGetProperty("result",out var initialization) && initialization.GetProperty("protocolVersion").GetString()=="2025-06-18","initialize accepts standard metadata");
 Check(Error(await Rpc("tools/list",new {}))==-32002,"discovery waits for initialized notification");
 Check(await Frame("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":{}}}""")==null,"initialized notification has no response");
 Check(await Frame("""{"jsonrpc":"2.0","method":"notifications/new","params":{"other":2}}""")==null,"unknown notification stays silent");
@@ -84,4 +85,5 @@ Check(await Frame("""{"jsonrpc":"2.0","method":"notifications/cancelled","params
 pendingRead.SetResult("finished");
 Check(Text(await survivor)=="finished" && f.Calls==priorReads+1,"cancelling a waiter preserves the independent waiter and shared receipt");
 await BrokerChecks.Run(Check);
+await Negotiation.Run(Check);
 Console.WriteLine($"{checks} MCP assertions passed.");

@@ -1,0 +1,24 @@
+{
+  "fixture": "claude-code-2.1.335",
+  "client": "Claude Code",
+  "clientVersion": "2.1.335",
+  "provenance": "Recorded shape, not a live capture: reconstructed from the strings of the pinned win32-x64 claude.exe (SHA-256 4aae08c238a535bc3671ef0d0745a18dafe5f237c008b33bbb48b7b27bfecd49, the NativeInvocation pin). Nothing was run. clientInfo, the legacy protocol version (the bundled SDK's latest, 2025-11-25) and the capability builders are taken from the binary; the request ids are illustrative.",
+  "sources": [
+    "https://code.claude.com/docs/en/mcp#mcp-client-runtimes",
+    "https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio#backward-compatibility",
+    "https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle#version-negotiation"
+  ],
+  "transports": ["stdio", "http"],
+  "negotiation": "MCP_PROTOCOL_NEGOTIATION unset: auto. HTTP and stdio servers are probed with server/discover (stdio in a disposable sibling process), then initialize on a legacy answer. MCP_PROTOCOL_NEGOTIATION=legacy skips the probe.",
+  "probe": {"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{
+    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientInfo":{"name":"claude-code","title":"Claude Code","version":"2.1.335","description":"Anthropic's agentic coding tool","websiteUrl":"https://claude.com/claude-code"},
+    "io.modelcontextprotocol/clientCapabilities":{"roots":{"listChanged":true},"elicitation":{}}}}},
+  "capabilities": [
+    {"roots":{"listChanged":true},"elicitation":{}},
+    {"roots":{"listChanged":true},"elicitation":{"form":{},"url":{}}}
+  ],
+  "initialize": {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":null,
+    "clientInfo":{"name":"claude-code","title":"Claude Code","version":"2.1.335","description":"Anthropic's agentic coding tool","websiteUrl":"https://claude.com/claude-code"}}},
+  "expectedVersion": "2025-11-25"
+}
