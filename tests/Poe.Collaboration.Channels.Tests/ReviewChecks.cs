@@ -5,6 +5,15 @@ using Poe.Collaboration.Channels;
 // Internal review 6258798381: checks that kill each surviving security mutant and cover the non-blocking findings.
 internal static partial class TransportChecks
 {
+    // The same complete element twice: only the count can make it malformed.
+    static string Twice(string json, string array)
+    {
+        var root = System.Text.Json.Nodes.JsonNode.Parse(json)!;
+        var target = array == "entry" ? root["entry"]!.AsArray() : root["entry"]![0]!["changes"]!.AsArray();
+        target.Add(target[0]!.DeepClone());
+        return root.ToJsonString();
+    }
+
     static async Task Review(Action<bool, string> check)
     {
         const string lane = "Review";
@@ -128,8 +137,9 @@ internal static partial class TransportChecks
             var w = new WhatsAppRoomsTransport(waOptions, secrets, http, clock);
             string ok = Wa.Ok(10, Agent);
             foreach (var (body, title) in new[] {
-                         (ok.Replace("\"entry\":[{", "\"entry\":[{\"id\":\"" + Agent + "\",\"changes\":[]},{"), "two entries"),
-                         (ok.Replace("\"changes\":[{", "\"changes\":[{\"field\":\"messages\",\"value\":{}},{"), "two changes"),
+                         (Twice(ok, "entry"), "two complete entries"),
+                         (Twice(ok, "changes"), "two complete changes"),
+                         (ok.Replace("\"changes\":[{\"field\":\"messages\",\"value\":{", "\"changes\":[5],\"x\":[{\"value\":{"), "a change that is not an object"),
                          (ok.Replace("\"messaging_product\":\"whatsapp\"", "\"messaging_product\":\"other\""), "another messaging product"),
                          (Wa.Ok(10, Agent, [.. Enumerable.Range(0, ChannelWorker.MaxBatch + 1).Select(i => wa.Message("user:" + WaCreator, "x", "wamid.B" + i))]), "more messages than the worker accepts") })
             {
