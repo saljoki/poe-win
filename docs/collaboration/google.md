@@ -8,7 +8,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 283 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 308 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
 | One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
@@ -88,7 +88,7 @@ What the client can prove, and what it cannot:
 
 **Reviewed attestation.** The enrollment record is the operator's attestation. `NoPaidRouteVerified` is true only when the exact bytes parsed from the operator file hash to `AntigravityApprovals.Current.EnrollmentRecordSha256`, set by a reviewed commit after a reviewer has compared the record with the operator's evidence (screenshots of the account's Plan and AI Credit Overages pages, the enrollment check output). A record changed in code after parsing, or built in code, is never the reviewed one. Adding pilot evidence changes the digest, so routine use needs a second review, and that review closes pilot eligibility at the same time.
 
-**Usage-limit hold.** The first `UsageLimited` result sets a hold on the seat's adapter. While it is set, every turn in every room returns `UsageLimited` (`antigravity.usage-hold`) without launching, and `HealthAsync` reports `UsageLimited`. A spent quota is therefore never probed again, so even a wrongly attested overage setting cannot turn retries into spend. Only the host releases the hold (`ReleaseUsageHold`), after the operator confirms the quota has reset; C27 persists it across restarts (`HoldUsage`). A sign-in stop does not hold.
+**Usage-limit hold.** The seat factories require the host's durable hold store (`IAntigravityUsageHold`: `IsHeld()`, `Hold()`); there is no default for the native route, and only the fixture route may keep it in memory. The first `UsageLimited` result calls `Hold()`. While the store reports held, every turn in every room returns `UsageLimited` (`antigravity.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A store that cannot be read counts as held; if `Hold()` fails, that adapter instance latches held for its lifetime. Only the host clears the hold in its store, after the operator confirms the quota has reset. A sign-in stop does not hold.
 
 ## Permission: owner decision
 
@@ -195,10 +195,10 @@ Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collabor
    - `PolicyStatus` from C28;
    - `Enabled = true` only when the feature code is on. Discovery still reports it disabled until every gate passes.
 4. **Adapter**, `IProviderAdapter`:
-   - routine: `AntigravityAdapter.ForWindowsSeat(registration, routine, roomPolicy, launcher, clock)`;
-   - pilot: `AntigravityAdapter.ForPilotSeat(registration, pilot, pilotRoomId, roomPolicy, launcher, clock)`. Record the pilot grant durably and consume it once;
+   - routine: `AntigravityAdapter.ForWindowsSeat(registration, routine, roomPolicy, launcher, clock, usageHold)`;
+   - pilot: `AntigravityAdapter.ForPilotSeat(registration, pilot, pilotRoomId, roomPolicy, launcher, clock, usageHold)`. Record the pilot grant durably and consume it once;
    - `roomPolicy` is `Func<Guid, AntigravityRoomPolicy?>` from C28's room classification. Return null for any room that is not non-sensitive and approved for export to Google;
-   - keep one adapter instance per seat for the life of the host process. The usage hold lives on it.
+   - `usageHold` is the seat's `IAntigravityUsageHold`, backed by durable host storage that survives restarts (required; null is refused).
 5. **Launcher** (`ITurnLauncher`), for each turn:
    1. Create a fresh, empty turn directory under the seat account's protected ACLs.
    2. Call `using var plan = AntigravityLaunch.Prepare(executable, seatHome, turnDirectory, RoomPrompt.Render(request), out var refusal);`. On null, return `Denied` with `refusal` as the diagnostic code and launch nothing.
@@ -207,7 +207,7 @@ Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collabor
    5. Start the process, write `plan.StdinLine` and a newline, close stdin, then dispose the plan.
    6. Return `await AntigravityTranscript.CaptureAsync(stdout, stderr, exit, turnDirectory, cancellation)`.
    7. Clean up the process tree. Return `Unknown` (`runtime.cleanup_unverified`) when you cannot establish that the process ended.
-6. **Usage hold.** Surface `HealthAsync() == UsageLimited` (or `adapter.UsageHeld`) to the operator. Persist the hold, and restore it at start with `adapter.HoldUsage()`. Call `adapter.ReleaseUsageHold()` only on the operator's explicit action after the plan's quota has reset.
+6. **Usage hold store (required).** Implement `IAntigravityUsageHold` over durable storage outside any restorable volume: `Hold()` records the hold before returning, `IsHeld()` reads it, and an unreadable store must throw (the adapter then treats it as held). Surface `HealthAsync() == UsageLimited` to the operator, and clear the hold only on the operator's explicit action after the plan's quota has reset.
 7. **Operator commands** (optional, read-only), as `PoeWin.exe` subcommands run by an administrator:
    - `AntigravityPinCandidate.Inspect(path, versionOutput, manifestBytes, now).ToJson()`;
    - `AntigravityEnrollmentCheck.Inspect(seatHome, seatAccountVariables).ToJson()`;
@@ -215,7 +215,8 @@ Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collabor
    - `AntigravityEnrollmentRecord.Load(path).Sha256`.
 
    Until C27 mounts them, the same calls run from the test project (Operator runbook).
-8. **Reviewed constants** change only in reviewed commits in this package: `AntigravityClientPin.Pinned`, `AntigravityApprovals.Current` (`RuntimeReview` after C27's seat review, then `EnrollmentRecordSha256`).
+8. **Executable path.** Pass the executable as a fully qualified, canonical path with no junction or symlink anywhere above it (for example `C:\Users\<seat>\AppData\Local\agy\bin\agy.exe`). The pin check, `Prepare` and `Confirm()` refuse anything else with `antigravity.client-path`, and re-check the route after opening the file; launch exactly `plan.Executable`.
+9. **Reviewed constants** change only in reviewed commits in this package: `AntigravityClientPin.Pinned`, `AntigravityApprovals.Current` (`RuntimeReview` after C27's seat review, then `EnrollmentRecordSha256`).
 
 Other packages:
 - **C28 (policy):** the provider terms and entitlement gate; non-sensitive rooms only; no paid fallback.
@@ -339,7 +340,7 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 283 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 308 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
 
 - parity with the overnight adapter on 49 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;
@@ -349,6 +350,7 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 - single-launch stops, the usage-limit hold, cancellation, the deadline and Unknown;
 - three peers over one shared context;
 - client pinning (self-update, manifest hash, links), the enrollment record (every item, pilot credits, strict parsing), the C27 handoff (pilot eligibility can never supply a routine seat, checked over every friend-visible member) and the per-launch plan's order and refusals;
-- the reviewed-pin mechanism (no public call takes a pin or approvals), the operator pin candidate, real Authenticode on Windows, the enrollment check and draft record, the reviewed billing attestation, and the overnight regression guard.
+- the executable path (fully qualified, canonical, no linked ancestor; relative, non-canonical and linked paths refused), the build step's namespace guard run through MSBuild on bad input, case-insensitive variable names, the record and manifest size bounds;
+- the reviewed-pin mechanism (no public call takes a pin or approvals, the pin and approvals types' own members included), the operator pin candidate, real Authenticode on Windows, the enrollment check and draft record, the reviewed billing attestation, and the overnight regression guard.
 
 No account, credential, network or real CLI is used.

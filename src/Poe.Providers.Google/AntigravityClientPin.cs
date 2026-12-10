@@ -20,7 +20,10 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
 
     // The CLI updates itself in the background, so the file must be checked immediately before every launch: a build that
     // no longer matches refuses until an operator re-verifies and the pin is reviewed. Returns null, or a fixed code.
-    public static string? CheckExecutable(string path, AntigravityClientPin? pin)
+    public static string? CheckExecutable(string path) => CheckExecutable(path, Pinned);
+
+    // Offline checks only, against a synthetic pin. C27 and operators use the overload above (the compiled-in pin).
+    internal static string? CheckExecutable(string path, AntigravityClientPin? pin)
     {
         using var held = Hold(path, pin, out var refusal);
         return refusal;
@@ -32,6 +35,10 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
     {
         refusal = "antigravity.client-not-verified";
         if (pin is null || !pin.WellFormed()) return null;
+        // The exact file to hash and launch: fully qualified, canonical and reached through no link, so the path cannot
+        // name a different file later (relative to another directory, or through a retargeted junction or symlink).
+        refusal = "antigravity.client-path";
+        if (!CanonicalUnlinked(path)) return null;
         FileStream? stream = null;
         try
         {
@@ -45,6 +52,8 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
             bool same = CryptographicOperations.FixedTimeEquals(Convert.FromHexString(pin.Sha256), sha256.GetHashAndReset()) &&
                 CryptographicOperations.FixedTimeEquals(Convert.FromHexString(pin.ManifestSha512), sha512.GetHashAndReset());
             if (!same) { refusal = "antigravity.client-unrecognised"; stream.Dispose(); return null; }
+            // The handle is open: re-check the route to it, so a link swapped in while the file was opened is caught.
+            if (!CanonicalUnlinked(path)) { refusal = "antigravity.client-path"; stream.Dispose(); return null; }
             refusal = null;
             return stream;
         }
@@ -54,5 +63,21 @@ public sealed record AntigravityClientPin(string Version, string Sha256, string 
             refusal = "antigravity.client-unreadable";
             return null;
         }
+    }
+
+    // Fully qualified (a drive-letter path on Windows), equal to its canonical form, and every ancestor a plain directory:
+    // no reparse point (junction, symlink, mount) anywhere above the file. The file itself is checked by OperatorFile.
+    internal static bool CanonicalUnlinked(string path)
+    {
+        try
+        {
+            if (!Path.IsPathFullyQualified(path) || Path.GetFullPath(path) != path || Path.EndsInDirectorySeparator(path)) return false;
+            if (OperatingSystem.IsWindows() && (path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\')) return false;
+            for (var dir = new DirectoryInfo(Path.GetDirectoryName(path)!); dir != null; dir = dir.Parent)
+                if ((File.GetAttributes(dir.FullName) & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != FileAttributes.Directory)
+                    return false;
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
     }
 }

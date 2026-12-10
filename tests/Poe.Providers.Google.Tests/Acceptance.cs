@@ -23,6 +23,7 @@ internal static class Acceptance
         EnrollmentTooling(dir, check);
         ReviewedAttestation(check);
         Overnight(dir, check);
+        Round2(dir, check);
     }
 
     static string Manifest(string version, string sha512) => "{\"version\":\"" + version + "\",\"url\":\"https://example.invalid/agy.exe\",\"sha512\":\"" + sha512 + "\"}";
@@ -41,8 +42,10 @@ internal static class Acceptance
         check(!record.EvaluatePilot(now).Eligible && !record.EvaluateRoutine(now).Permitted && record.EvaluatePilot(now).Items.VerifiedClientVersion is null,
             "reviewed pin: the C27 evaluation calls take no pin or approvals and use the compiled-in references");
         var assembly = typeof(AntigravityAdapter).Assembly;
-        var publicTakers = assembly.GetExportedTypes().Where(t => t != typeof(AntigravityClientPin) && t != typeof(AntigravityApprovals))
+        // Every exported type, the pin's and approvals' own included; only their record equality members are exempt.
+        var publicTakers = assembly.GetExportedTypes()
             .SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            .Where(m => m.Name is not ("Equals" or "op_Equality" or "op_Inequality"))
             .Where(m => m.GetParameters().Any(p => p.ParameterType == typeof(AntigravityClientPin) || p.ParameterType == typeof(AntigravityApprovals)))
             .Select(m => m.DeclaringType!.Name + "." + m.Name).ToArray();
         check(publicTakers.Length == 0, "reviewed pin: no public call accepts a pin or approval references from its caller (" + string.Join(",", publicTakers) + ")");
@@ -309,5 +312,115 @@ internal static class Acceptance
             check(before == rooms && (name is "clean" or "adc-off") == (rooms == "pass"),
                 $"overnight regression: the reused profile rules decide '{name}' exactly as the overnight copy does ({rooms})");
         }
+    }
+
+    // ---- Review round 2: executable path, check-only reports, case-insensitive names, caps, build guard ----
+    static void Round2(string dir, Action<bool, string> check)
+    {
+        string root = Directory.CreateDirectory(Path.Combine(dir, "round2")).FullName;
+        string real = Directory.CreateDirectory(Path.Combine(root, "real")).FullName;
+        string exe = Path.Combine(real, "agy.exe");
+        File.WriteAllBytes(exe, Build);
+        string home = Directory.CreateDirectory(Path.Combine(root, "home")).FullName;
+        string Turn(string name) => Directory.CreateDirectory(Path.Combine(root, "turn-" + name)).FullName;
+
+        check(AntigravityClientPin.CheckExecutable(exe, Pin) is null && AntigravityClientPin.CheckExecutable(exe) == "antigravity.client-not-verified",
+            "path: the canonical path passes against the pin; the public check uses the compiled-in pin (none)");
+        check(AntigravityClientPin.CheckExecutable(exe, Pin with { Sha256 = new string('0', 64) }) == "antigravity.client-unrecognised",
+            "pin: a build whose SHA-512 matches but SHA-256 does not is refused");
+        string cwd = Environment.CurrentDirectory;
+        try
+        {
+            Environment.CurrentDirectory = real;
+            check(AntigravityClientPin.CheckExecutable("agy.exe", Pin) == "antigravity.client-path" &&
+                  AntigravityLaunch.Prepare("agy.exe", home, Turn("relative"), "p", Pin, out var why) is null && why == "antigravity.client-path",
+                "path: a relative executable path is refused even when it names the pinned build in the current directory");
+        }
+        finally { Environment.CurrentDirectory = cwd; }
+        string loose = Path.Combine(root, "real", "..", "real", "agy.exe");
+        check(AntigravityClientPin.CheckExecutable(loose, Pin) == "antigravity.client-path" && AntigravityClientPin.CheckExecutable(real + Path.DirectorySeparatorChar, Pin) == "antigravity.client-path",
+            "path: a non-canonical path, or one ending in a separator, is refused");
+        using (var plan = AntigravityLaunch.Prepare(exe, home, Turn("canonical"), "p", Pin, out _))
+            check(plan is { Executable: var planned } && planned == exe, "path: the plan launches exactly the checked canonical path");
+        if (!OperatingSystem.IsWindows())
+        {
+            string other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
+            File.WriteAllBytes(Path.Combine(other, "agy.exe"), Build);
+            string inst = Path.Combine(root, "inst");
+            Directory.CreateSymbolicLink(inst, real);
+            string viaLink = Path.Combine(inst, "agy.exe");
+            check(AntigravityClientPin.CheckExecutable(viaLink, Pin) == "antigravity.client-path" &&
+                  AntigravityLaunch.Prepare(viaLink, home, Turn("linked"), "p", Pin, out var linkedWhy) is null && linkedWhy == "antigravity.client-path",
+                "path: an executable reached through a linked ancestor directory is refused (the link could be retargeted)");
+            var linkedCandidate = AntigravityPinCandidate.Inspect(viaLink, "2.0.1", Encoding.UTF8.GetBytes(Manifest("2.0.1", Convert.ToHexStringLower(SHA512.HashData(Build)))),
+                DateTimeOffset.UtcNow, (_, _) => Google);
+            check(linkedCandidate.Refusals.Contains("candidate.path-linked") && !linkedCandidate.ReadyForReview,
+                "candidate: an executable reached through a linked ancestor directory is refused");
+        }
+
+        // Names are matched without regard to case: a list-only name and a prefix-only name, both lower case.
+        var none = new Dictionary<string, string?>();
+        foreach (string name in new[] { "https_proxy", "all_proxy", "google_new_thing", "agy_other", "antigravity_x" })
+        {
+            var report = AntigravityEnrollmentCheck.Inspect(Directory.CreateDirectory(Path.Combine(root, "env-" + name)).FullName,
+                new Dictionary<string, string?> { [name] = "x" }, Pin);
+            check(report.Findings.Single(f => f.Item == "environment") is { State: "fail" } f && f.Detail == "remove: " + name,
+                "enrollment check: " + name + " in lower case is refused");
+        }
+        var badPin = Pin with { Sha256 = "ZZ" + Pin.Sha256[2..] };
+        var clean = AntigravityEnrollmentCheck.Inspect(Directory.CreateDirectory(Path.Combine(root, "seat")).FullName, none, Pin);
+        check(AntigravityEnrollmentCheck.Inspect(Directory.CreateDirectory(Path.Combine(root, "seat-bad")).FullName, none, badPin)
+                  .Findings.Single(f => f.Item == "client.pin").State == "fail" &&
+              AntigravityEnrollmentCheck.DraftRecord(clean, "google-ai-pro", "google-account", "never", DateTimeOffset.Parse("2026-12-08T12:00:00Z"), badPin, Approvals) is null,
+            "enrollment: a malformed pin fails the check and drafts nothing");
+        check(AntigravityEnrollmentCheck.DraftRecord(clean, "google-ai-pro", "google-account", "never", DateTimeOffset.Parse("2026-12-08T12:00:00Z"),
+                  Pin with { Version = "2.0.2" }, Approvals) is null,
+            "draft record: a check that ran against another pin drafts nothing");
+        check(typeof(AntigravityEnrollmentReport).GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).All(c => c.IsPrivate) &&
+              typeof(AntigravityEnrollmentReport).GetMethod("<Clone>$") is null,
+            "draft record: a report comes only from the check (private constructor, not a record, no `with` copies)");
+
+        bool refused;
+        string padded = Draft()[..^1] + new string(' ', AntigravityEnrollmentRecord.MaxBytes) + "}";
+        try { AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(padded)); refused = false; } catch (InvalidDataException) { refused = true; }
+        check(refused, "record: a valid record padded past 4096 bytes is refused");
+
+        string spaced = Convert.ToBase64String(SHA512.HashData(Build)).Insert(40, " ");
+        check(AntigravityPinCandidate.CheckManifest(Encoding.UTF8.GetBytes(Manifest("2.0.1", spaced)), "2.0.1", SHA512.HashData(Build)) == "invalid",
+            "candidate: a base64 digest that is not exactly 88 characters (here with a space) is refused");
+
+        BuildGuard(root, check);
+    }
+
+    // The csproj step that compiles the overnight sources into this package's namespace refuses a file that does not
+    // declare exactly one `namespace PoeWin;` line. Runs the real task through MSBuild on synthetic files.
+    static void BuildGuard(string root, Action<bool, string> check)
+    {
+        string? targets = null;
+        for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null && targets is null; d = d.Parent)
+            if (File.Exists(Path.Combine(d.FullName, "src", "Poe.Providers.Google", "ReusedOvernightSources.targets")))
+                targets = Path.Combine(d.FullName, "src", "Poe.Providers.Google", "ReusedOvernightSources.targets");
+        if (targets is null) { check(false, "build guard: ReusedOvernightSources.targets not found above the test binary"); return; }
+        string work = Directory.CreateDirectory(Path.Combine(root, "guard")).FullName;
+        string project = Path.Combine(work, "guard.proj");
+        File.WriteAllText(project, "<Project><Import Project=\"" + targets + "\" /><Target Name=\"Rewrite\">" +
+            "<RewriteReusedNamespace Source=\"$(Source)\" Destination=\"$(MSBuildProjectDirectory)/out.cs\" Namespace=\"Poe.Providers.Google.Reused\" /></Target></Project>");
+        int Run(string source)
+        {
+            File.Delete(Path.Combine(work, "out.cs"));
+            var start = new System.Diagnostics.ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (string a in new[] { "msbuild", project, "-nologo", "-v:q", "-nodeReuse:false", "-t:Rewrite", "-p:Source=" + source }) start.ArgumentList.Add(a);
+            using var process = System.Diagnostics.Process.Start(start)!;
+            process.StandardOutput.ReadToEnd(); process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+        string File1(string name, string text) { string p = Path.Combine(work, name); File.WriteAllText(p, text); return p; }
+        bool good = Run(File1("good.cs", "using System;\nnamespace PoeWin;\ninternal static class A { }\n")) == 0 &&
+            File.ReadAllText(Path.Combine(work, "out.cs")).Contains("namespace Poe.Providers.Google.Reused;\n", StringComparison.Ordinal);
+        check(good, "build guard: a file with one `namespace PoeWin;` line is rewritten to this package's namespace");
+        foreach (var (name, text) in new[] { ("two.cs", "namespace PoeWin;\nnamespace PoeWin;\n"), ("none.cs", "internal static class A { }\n"),
+            ("other.cs", "namespace PoeWin;\nnamespace Other { }\n"), ("block.cs", "namespace PoeWin { }\n") })
+            check(Run(File1(name, text)) != 0 && !File.Exists(Path.Combine(work, "out.cs")), "build guard: " + name + " is refused and nothing is written");
     }
 }

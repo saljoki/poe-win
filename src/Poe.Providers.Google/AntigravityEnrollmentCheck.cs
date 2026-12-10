@@ -8,8 +8,16 @@ namespace Poe.Providers.Google;
 // (AntigravityApprovals.EnrollmentRecordSha256). Code is a fixed string; Detail names only fixed entries or variable names.
 public sealed record EnrollmentFinding(string Item, string State, string Code, string Detail);
 
-public sealed record AntigravityEnrollmentReport(ImmutableArray<EnrollmentFinding> Findings)
+// Produced only by AntigravityEnrollmentCheck.Inspect: the constructor is private and the type is not a record, so a report
+// cannot be built or edited by hand, and DraftRecord drafts only from a real check.
+public sealed class AntigravityEnrollmentReport
 {
+    public ImmutableArray<EnrollmentFinding> Findings { get; }
+    // The reviewed pin version the check passed against, or null if it found none.
+    internal string? PinVersion { get; }
+    AntigravityEnrollmentReport(ImmutableArray<EnrollmentFinding> findings, string? pinVersion) { Findings = findings; PinVersion = pinVersion; }
+    internal static AntigravityEnrollmentReport FromCheck(ImmutableArray<EnrollmentFinding> findings, string? pinVersion) => new(findings, pinVersion);
+
     // No item failed. Attested items are still unproven; the route stays off until the record is reviewed.
     public bool NoFailures => Findings.All(f => f.State != "fail");
 
@@ -30,6 +38,8 @@ public static class AntigravityEnrollmentCheck
         "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GEMINI_BASE_URL", "GEMINI_HOME",
         "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
     // Any other variable with these prefixes is refused too: an undocumented override is not assumed harmless.
+    static readonly string[] Items = ["billing.login-method", "billing.overages", "billing.plan", "client.pin", "environment", "managed-config",
+        "profile.settings", "settings.credits", "tools"];
     public static readonly ImmutableArray<string> ForbiddenPrefixes = ["GEMINI_", "GOOGLE_", "AGY_", "ANTIGRAVITY_"];
 
     public static AntigravityEnrollmentReport Inspect(string home, IReadOnlyDictionary<string, string?> accountEnvironment) =>
@@ -85,7 +95,7 @@ public static class AntigravityEnrollmentCheck
             "creditOverages: never (account Settings > Models > AI Credit Overages)"));
         findings.Add(new("managed-config", "attest", "antigravity.attest-managed",
             "Google documents no managed or system settings file for the CLI; business accounts use an administrator's settings and are refused"));
-        return new(findings.ToImmutable());
+        return AntigravityEnrollmentReport.FromCheck(findings.ToImmutable(), pin is not null && pin.WellFormed() ? pin.Version : null);
     }
 
     static EnrollmentFinding Settings(string home)
@@ -126,7 +136,9 @@ public static class AntigravityEnrollmentCheck
         AntigravityClientPin? pin, AntigravityApprovals approvals)
     {
         ArgumentNullException.ThrowIfNull(report);
-        if (!report.NoFailures || pin is null || !pin.WellFormed() || approvals.OwnerDecision is null || recordedUtc.Offset != TimeSpan.Zero ||
+        // Drafts only from a full check with no failure that passed against this very pin.
+        if (!report.NoFailures || pin is null || !pin.WellFormed() || report.PinVersion != pin.Version ||
+            !report.Findings.Select(f => f.Item).Order(StringComparer.Ordinal).SequenceEqual(Items, StringComparer.Ordinal) || approvals.OwnerDecision is null || recordedUtc.Offset != TimeSpan.Zero ||
             plan is not ("google-ai-pro" or "google-ai-ultra") || loginMethod != "google-account" || creditOverages != "never")
             return null;
         return JsonSerializer.Serialize(new AntigravityEnrollmentRecord(AntigravityEnrollmentRecord.Version, recordedUtc, approvals.OwnerDecision, plan,

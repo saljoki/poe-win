@@ -220,7 +220,7 @@ try
         (new(true, true, true, "1.5.21", true), "antigravity.client-not-verified") };
     foreach (var (enrollment, code) in steps)
     {
-        var seat = AntigravityAdapter.ForWindowsSeat(native, Grant(enrollment), Approved, launcher, clock);
+        var seat = AntigravityAdapter.ForWindowsSeat(native, Grant(enrollment), Approved, launcher, clock, new TestHold());
         Check(Invoke(seat, Turn(native, "r")) is { Status: TurnStatus.Denied } refused && refused.DiagnosticCode == code &&
               !seat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && seat.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
             $"native route refused with {code}");
@@ -234,7 +234,7 @@ try
     Check(pilotOnly.Eligible && proven.Permitted && pilotOnly.Items == proven.Items,
         "handoff: pilot-only eligibility and a proven routine enrollment hold equal items (only the grant type tells them apart)");
     var fromPilotEvidence = evidence.PilotOnly.ReviewedRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
-    var pilotSeat = AntigravityAdapter.ForWindowsSeat(native, fromPilotEvidence, Approved, launcher, clock);
+    var pilotSeat = AntigravityAdapter.ForWindowsSeat(native, fromPilotEvidence, Approved, launcher, clock, new TestHold());
     Check(!fromPilotEvidence.Permitted && Invoke(pilotSeat, Turn(native, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "antigravity.paid-route-not-excluded" } &&
           !pilotSeat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled,
         "handoff: pilot-only evidence gives no routine seat, refused ahead of the client-pin gate so a future pin cannot open it");
@@ -249,7 +249,7 @@ try
         ((AntigravityRoute)99, AntigravityAdapter.NativeProfile, native), ((AntigravityRoute)99, AntigravityAdapter.FixtureProfile, agent),
         (AntigravityRoute.NativeSubscription, AntigravityAdapter.FixtureProfile, agent) })
     {
-        var odd = (AntigravityAdapter)ctor.Invoke([route, profileName, who, new AntigravityEnrollment(false, false, false, null, false), (Func<Guid, AntigravityRoomPolicy?>)Approved, launcher, clock]);
+        var odd = (AntigravityAdapter)ctor.Invoke([route, profileName, who, new AntigravityEnrollment(false, false, false, null, false), (Func<Guid, AntigravityRoomPolicy?>)Approved, launcher, clock, new TestHold()]);
         Check(Invoke(odd, Turn(who, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "provider.unsupported" } &&
               !odd.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && odd.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
             $"route {(int)route} with {profileName} is refused and discovered disabled");
@@ -264,34 +264,53 @@ try
         Check(stopped.Status == status && stops.Lines.Count == 1, $"{scenario}: {status} after exactly one launch, with no fallback");
     }
 
-    // Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it.
+    static bool Throws<T>(Action action) where T : Exception { try { action(); return false; } catch (T) { return true; } }
+    // Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it in
+    // its durable store. The native factories require that store; only the fixture route may keep it in memory.
     {
+        var store = new TestHold();
         var limited = new FixtureLauncher(prompt, root, "quota-after-init");
-        var held = new AntigravityAdapter(agent, Approved, limited, clock);
-        Check(Invoke(held, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && held.UsageHeld &&
+        var held = new AntigravityAdapter(agent, Approved, limited, clock, store);
+        Check(Invoke(held, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && store.Held && held.UsageHeld &&
               held.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
-            "usage hold: a usage-limit stop pauses the seat and health reports UsageLimited");
+            "usage hold: a usage-limit stop is recorded in the host's store and health reports UsageLimited");
         var again = Invoke(held, Turn(agent, "r"));
         Guid second = Guid.NewGuid();
         var otherRoom = Invoke(held, Turn(agent, "r", roomId: second, messages: [Said(owner, SenderKind.Operator, 1, "Another non-sensitive room.") with { RoomId = second }]));
         Check(again is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
               otherRoom is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && limited.Lines.Count == 1,
             "usage hold: later turns, in this room or another, are deferred as UsageLimited without launching (no probe of a spent quota)");
-        held.ReleaseUsageHold();
+        store.Held = false;
         Check(!held.UsageHeld && Invoke(held, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && limited.Lines.Count == 2,
-            "usage hold: only the host's release lets the next turn launch");
+            "usage hold: only the host's release in its store lets the next turn launch");
         var restored = new FixtureLauncher(prompt, root, "success");
-        var restart = new AntigravityAdapter(agent, Approved, restored, clock);
-        restart.HoldUsage();
+        var restart = new AntigravityAdapter(agent, Approved, restored, clock, new TestHold { Held = true });
         Check(Invoke(restart, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && restored.Lines.Count == 0,
-            "usage hold: a hold the host persisted and restored after a restart launches nothing");
+            "usage hold: a new adapter over a store that already holds (a restart) launches nothing");
+        var unreadable = new FixtureLauncher(prompt, root, "success");
+        var broken = new AntigravityAdapter(agent, Approved, unreadable, clock, new TestHold { FailRead = true });
+        Check(Invoke(broken, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && unreadable.Lines.Count == 0 &&
+              broken.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
+            "usage hold: a store that cannot be read counts as held, so nothing launches");
+        var unrecorded = new TestHold { FailWrite = true };
+        var limitedAgain = new FixtureLauncher(prompt, root, "quota-after-init");
+        var latching = new AntigravityAdapter(agent, Approved, limitedAgain, clock, unrecorded);
+        Check(Invoke(latching, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && !unrecorded.Held &&
+              Invoke(latching, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && limitedAgain.Lines.Count == 1,
+            "usage hold: if the store fails to record the hold, the adapter still never launches again");
         var signin = new FixtureLauncher(prompt, root, "signin-before-init");
         var unheld = new AntigravityAdapter(agent, Approved, signin, clock);
         Check(Invoke(unheld, Turn(agent, "r")) is { Status: TurnStatus.AuthRequired } && !unheld.UsageHeld && Invoke(unheld, Turn(agent, "r")) is { Status: TurnStatus.AuthRequired } &&
               signin.Lines.Count == 2, "usage hold: a sign-in stop is not a usage hold (re-signing in spends nothing)");
-        var disabled = new AntigravityAdapter(agent with { Enabled = false }, Approved, limited, clock);
+        var disabled = new AntigravityAdapter(agent with { Enabled = false }, Approved, limited, clock, new TestHold { Held = true });
         Check(Invoke(disabled, Turn(agent, "r")) is { Status: TurnStatus.Denied } && disabled.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
             "usage hold: a refused seat still reports Denied, ahead of any hold");
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        Check(new[] { "ForWindowsSeat", "ForPilotSeat" }.All(n => typeof(AntigravityAdapter).GetMethod(n, flags)!.GetParameters()
+                  .Single(p => p.ParameterType == typeof(IAntigravityUsageHold)) is { HasDefaultValue: false }) &&
+              Throws<ArgumentNullException>(() => AntigravityAdapter.ForWindowsSeat(agent with { ExecutionProfile = AntigravityAdapter.NativeProfile },
+                  Grant(new(true, true, true, null, true)), Approved, limited, clock, null!)),
+            "usage hold: the native seat factories require the host's store, with no default and no null");
     }
 
     // Cancellation, deadline and Unknown.
@@ -398,6 +417,13 @@ namespace GoogleProviderChecks
             return await AntigravityTranscript.CaptureAsync(new MemoryStream(run.Stdout), new MemoryStream(Encoding.UTF8.GetBytes(run.Stderr)),
                 Task.FromResult(run.Exit), cwd, cancellation);
         }
+    }
+
+    internal sealed class TestHold : IAntigravityUsageHold
+    {
+        public bool Held, FailRead, FailWrite;
+        public bool IsHeld() => FailRead ? throw new IOException("store unreadable") : Held;
+        public void Hold() { if (FailWrite) throw new IOException("store unwritable"); Held = true; }
     }
 
     internal sealed class HangingLauncher : ITurnLauncher
