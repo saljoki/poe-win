@@ -66,14 +66,34 @@ public sealed class McpHttpEndpoint
     // parameters. A range with a media parameter (profile, charset, ...) names another representation and does not match.
     // Among matching ranges the most specific decides (application/json, then application/*, then */*); a quality of 0
     // declines. A malformed or repeated quality makes the whole header unacceptable (fail closed). Parameters after q are
-    // accept extensions and are ignored.
+    // accept extensions and are ignored. Commas and semicolons inside quoted parameter values do not separate anything.
+    // Splits on a separator outside quoted strings (RFC 9110 §5.6.4, with backslash quoted pairs inside them). Null for an
+    // unterminated quoted string, which makes the header malformed.
+    static List<string>? SplitOutsideQuotes(string text, char separator)
+    {
+        var parts = new List<string>();
+        var current = new System.Text.StringBuilder();
+        bool quoted = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (quoted && c == '\\' && i + 1 < text.Length) { current.Append(c).Append(text[++i]); continue; }
+            if (c == '"') quoted = !quoted;
+            if (c == separator && !quoted) { parts.Add(current.ToString()); current.Clear(); continue; }
+            current.Append(c);
+        }
+        if (quoted) return null;
+        parts.Add(current.ToString());
+        return parts;
+    }
+
     static bool AcceptsJson(string? accept)
     {
-        if (accept is null) return false;
+        if (accept is null || SplitOutsideQuotes(accept, ',') is not { } ranges) return false;
         int best = -1; double quality = 0;
-        foreach (var range in accept.Split(','))
+        foreach (var range in ranges)
         {
-            var parts = range.Split(';');
+            if (SplitOutsideQuotes(range, ';') is not { } parts) return false;
             string media = parts[0].Trim().ToLowerInvariant();
             int specificity = media switch { "application/json" => 2, "application/*" => 1, "*/*" => 0, _ => -1 };
             double q = 1;

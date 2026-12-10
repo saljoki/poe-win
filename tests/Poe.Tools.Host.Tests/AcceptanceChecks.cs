@@ -157,7 +157,7 @@ internal static class AcceptanceChecks
         check((await endpoint.HandleAsync(Post(tokenA.Value, Init("2025-11-25", "x"), accept: "text/event-stream"))).Status == 406 &&
               (await endpoint.HandleAsync(Post(tokenA.Value, Init("2025-11-25", "x"), accept: null))).Status == 406, "an Accept that excludes JSON is refused");
         foreach (var declined in new[] { "application/json;q=0, text/event-stream", "application/json; q=0.000, */*;q=1", "*/*;q=0", "application/*;q=0, text/event-stream",
-            "*/*;q=1, application/json;q=0", "application/json;q=0, application/json;profile=example;q=1", "application/json;q=0;q=1", "application/json;q=1;q=1", "*/*;q=0, application/json;charset=utf-8;q=1", "application/json;q=x", "application/json;q=1.5", "application/json;q=-1", "text/event-stream, */*;q=0" })
+            "*/*;q=1, application/json;q=0", "application/json;q=0, application/json;profile=example;q=1", "text/plain;note=\"x,application/json,y\"", "text/plain;note=\"a;b\\\",application/json\"", "application/json;q=0;ext=\"a,*/*\"", "application/json;ext=\"open", "application/json;q=1;ext=\"open", "application/json;q=0;q=1", "application/json;q=1;q=1", "*/*;q=0, application/json;charset=utf-8;q=1", "application/json;q=x", "application/json;q=1.5", "application/json;q=-1", "text/event-stream, */*;q=0" })
             check((await endpoint.HandleAsync(Post(tokenA.Value, Init("2025-11-25", "x"), accept: declined))).Status == 406 && host.HttpSession(tokenA.Value, "x") is null,
                 "an Accept that declines JSON (or has a malformed quality) is refused before any session: " + declined);
         check((await endpoint.HandleAsync(Post(tokenA.Value, null, raw: new byte[McpHttpEndpoint.MaxBody + 1]))).Status == 413, "a body over 8 KiB is refused");
@@ -198,7 +198,7 @@ internal static class AcceptanceChecks
               (await endpoint.HandleAsync(Post(tokenA.Value, null, claude, "2025-11-25", raw: "{not json"u8.ToArray()))).Status == 400,
             "a batch, a response or invalid JSON is not accepted");
 
-        foreach (var acceptable in new[] { "application/json;q=0.5, text/event-stream;q=1", "text/event-stream, application/*;q=0.1", "*/*", "application/json;q=0, application/json;q=1", "application/json;profile=example;q=0, */*;q=1", "application/*;profile=x;q=0, application/*;q=0.2", "application/json;q=1;ext=1" })
+        foreach (var acceptable in new[] { "application/json;q=0.5, text/event-stream;q=1", "text/event-stream, application/*;q=0.1", "*/*", "application/json;q=0, application/json;q=1", "application/json;profile=example;q=0, */*;q=1", "application/*;profile=x;q=0, application/*;q=0.2", "application/json;q=1;ext=1", "application/json;q=1;ext=\"a;b\"", "text/plain;note=\"a;q=0\", application/json", "text/plain;note=\"a\\\"b\", application/json", "application/json;q=1;ext=\"a,b\"" })
         {
             var ok = await endpoint.HandleAsync(Post(tokenB.Value, Init("2025-11-25", "q"), accept: acceptable));
             bool opened = ok.Status == 200 && ok.SessionId is not null;
