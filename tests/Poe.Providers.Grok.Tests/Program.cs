@@ -435,6 +435,21 @@ Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no clie
         cancelSlow.Cancel();
         Check((await first).Status == TurnStatus.Cancelled && slowHold.Pending.Count == 0, "usage hold: a cancelled launch records its end");
     }
+    // Codex's case: the store commits the admission and loses its acknowledgement. Neither this adapter nor a
+    // reconstructed one launches until the host recovers the store.
+    var lostAck = new TestHold { LoseAdmitAckOnce = true };
+    var afterLostAck = new FakeLauncher();
+    var sameInstance = new GrokAdapter(registration, Both, afterLostAck, null, lostAck);
+    Check((await sameInstance.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold-unavailable" } &&
+          (await sameInstance.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && afterLostAck.Calls == 0 && lostAck.Pending.Count == 1,
+        "usage hold: an admission committed with a lost acknowledgement holds the same adapter (zero launches)");
+    var reconstructed = new GrokAdapter(registration, Both, afterLostAck, null, lostAck);
+    Check((await reconstructed.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && afterLostAck.Calls == 0 &&
+          await reconstructed.HealthAsync(default) == ProviderHealth.UsageLimited,
+        "usage hold: the unresolved admission also holds a reconstructed adapter (zero launches)");
+    lostAck.Recover();
+    Check((await reconstructed.InvokeAsync(Turn(registration), default)).Status == TurnStatus.Success && afterLostAck.Calls == 1 && lostAck.Pending.Count == 0,
+        "usage hold: after the host's explicit recovery the reconstructed seat launches again");
     // Codex's race: a hold commits after the first read and before the admission. Admission is atomic: zero launches.
     var raced = new TestHold();
     raced.BeforeAdmit = () => raced.Held = true;
