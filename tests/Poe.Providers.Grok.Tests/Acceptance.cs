@@ -26,9 +26,10 @@ internal static class Acceptance
             RealSignature(root, check);
             EnrollmentTooling(root, check);
             ReviewedAttestation(check);
+            Round2(root, check);
             check(typeof(GrokAdapter).Assembly.GetTypes().All(t => t.Namespace != "PoeWin") &&
                   typeof(GrokAdapter).Assembly.GetType("Poe.Providers.Grok.Reused.OperatorFile") is not null &&
-                  typeof(GrokAdapter).Assembly.GetExportedTypes().All(t => t.Name.StartsWith("Grok", StringComparison.Ordinal)),
+                  typeof(GrokAdapter).Assembly.GetExportedTypes().All(t => t.Name.StartsWith("Grok", StringComparison.Ordinal) || t.Name.StartsWith("IGrok", StringComparison.Ordinal)),
                 "namespaces: this package defines no PoeWin type, and every public type is Grok-named, so C27 can import it beside Antigravity's");
         }
         finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
@@ -57,8 +58,10 @@ internal static class Acceptance
         var now = DateTimeOffset.Parse("2026-12-09T00:00:00Z");
         check(!record.EvaluatePilot(now).Eligible && !record.EvaluateRoutine(now).NoPaidRouteVerified && record.EvaluatePilot(now).Items.VerifiedClientVersion is null,
             "reviewed pin: the C27 evaluation calls take no pin or approvals and use the compiled-in references");
-        var takers = typeof(GrokAdapter).Assembly.GetExportedTypes().Where(t => t != typeof(GrokClientPin) && t != typeof(GrokApprovals))
+        // Every exported type, the pin's and approvals' own included; only their record equality members are exempt.
+        var takers = typeof(GrokAdapter).Assembly.GetExportedTypes()
             .SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            .Where(m => m.Name is not ("Equals" or "op_Equality" or "op_Inequality"))
             .Where(m => m.GetParameters().Any(p => p.ParameterType == typeof(GrokClientPin) || p.ParameterType == typeof(GrokApprovals)))
             .Select(m => m.DeclaringType!.Name + "." + m.Name).ToArray();
         check(takers.Length == 0, "reviewed pin: no public call accepts a pin or approval references from its caller (" + string.Join(",", takers) + ")");
@@ -340,5 +343,184 @@ internal static class Acceptance
         check(built.Sha256 is null && !built.EvaluatePilot(Pin, bound, now).Eligible, "attestation: a record built in code is never reviewed");
         check(GrokApprovals.Current.EnrollmentRecordSha256 is null && !record.EvaluatePilot(Pin, GrokApprovals.Current with { RuntimeReview = Approvals.RuntimeReview }, now).Eligible,
             "attestation: no operator record has been reviewed yet, so the current references rule out no paid route");
+    }
+
+    // ---- Review round 2: executable path, the installer's real output, profile and turn-directory links, caps, factories ----
+    static void Round2(string root, Action<bool, string> check)
+    {
+        string r2 = Directory.CreateDirectory(Path.Combine(root, "round2")).FullName;
+        string real = Directory.CreateDirectory(Path.Combine(r2, "real")).FullName;
+        string exe = Path.Combine(real, "grok.exe");
+        File.WriteAllBytes(exe, Build);
+        string seat = Home(r2, "seat");
+        check(GrokClientPin.CheckExecutable(exe, Pin) is null && GrokClientPin.CheckExecutable(exe) == "grok.client-not-verified",
+            "path: the canonical path passes against the pin; the public check uses the compiled-in pin (none)");
+        string cwd = Environment.CurrentDirectory;
+        try
+        {
+            Environment.CurrentDirectory = real;
+            check(GrokClientPin.CheckExecutable("grok.exe", Pin) == "grok.client-path" &&
+                  GrokLaunch.Prepare("grok.exe", seat, Turn(seat), Pin, out var why) is null && why == "grok.client-path",
+                "path: a relative executable path is refused even when it names the pinned build in the current directory");
+        }
+        finally { Environment.CurrentDirectory = cwd; }
+        check(GrokClientPin.CheckExecutable(Path.Combine(r2, "real", "..", "real", "grok.exe"), Pin) == "grok.client-path" &&
+              GrokClientPin.CheckExecutable(real + Path.DirectorySeparatorChar, Pin) == "grok.client-path",
+            "path: a non-canonical path, or one ending in a separator, is refused");
+        using (var plan = GrokLaunch.Prepare(exe, seat, Turn(seat), Pin, out _)) check(plan?.Executable == exe, "path: the plan launches exactly the checked canonical path");
+        var loose = GrokPinCandidate.Inspect(Path.Combine(r2, "real", "..", "real", "grok.exe"), "1.2.3", Model, null, DateTimeOffset.UtcNow, (_, _) => XCorp);
+        check(loose.Refusals.Contains("candidate.path-not-absolute"), "candidate: a non-canonical path is refused");
+        if (!OperatingSystem.IsWindows())
+        {
+            string inst = Path.Combine(r2, "inst");
+            Directory.CreateSymbolicLink(inst, real);
+            string viaLink = Path.Combine(inst, "grok.exe");
+            check(GrokClientPin.CheckExecutable(viaLink, Pin) == "grok.client-path" &&
+                  GrokLaunch.Prepare(viaLink, seat, Turn(seat), Pin, out var linkedWhy) is null && linkedWhy == "grok.client-path" &&
+                  GrokPinCandidate.Inspect(viaLink, "1.2.3", Model, null, DateTimeOffset.UtcNow, (_, _) => XCorp).Refusals.Contains("candidate.path-linked"),
+                "path: an executable reached through a linked ancestor directory is refused by the pin, the launch and the candidate");
+            string target = Directory.CreateDirectory(Path.Combine(r2, "homes-real")).FullName;
+            string homes = Path.Combine(r2, "homes");
+            Directory.CreateSymbolicLink(homes, target);
+            string linkedHome = Path.Combine(homes, "seat");
+            Directory.CreateDirectory(Path.Combine(linkedHome, "turns", "t1"));
+            check(GrokProfile.Check(linkedHome, Path.Combine(linkedHome, "turns", "t1")) == "grok.profile.linked", "profile: a seat profile under a linked ancestor is refused");
+            string turnsReal = Directory.CreateDirectory(Path.Combine(r2, "turns-real", "t1")).FullName;
+            string linkedTurns = Home(r2, "linked-turns");
+            Directory.Delete(Path.Combine(linkedTurns, "turns"), true);
+            Directory.CreateSymbolicLink(Path.Combine(linkedTurns, "turns"), Path.GetDirectoryName(turnsReal)!);
+            check(GrokProfile.Check(linkedTurns, Path.Combine(linkedTurns, "turns", "t1")) == "grok.workspace.linked", "workspace: a turn directory under a linked ancestor is refused");
+            foreach (string file in new[] { "auth.json", "version.json", "channel-switch.json", "channel-switch.lock", ".config-init.lock", "channel-switch-public.exe" })
+            {
+                string linkedFile = Home(r2, "linkedfile-" + file, h => { string p = Path.Combine(h, ".grok", file); if (File.Exists(p)) File.Delete(p);
+                    string t = Path.Combine(r2, "target-" + file); File.WriteAllText(t, "x"); File.CreateSymbolicLink(p, t); });
+                check(GrokProfile.Check(linkedFile, Turn(linkedFile)) == "grok.profile." + file, "profile: a linked ." + "grok/" + file + " is refused");
+            }
+            foreach (string dir in new[] { "bin", "downloads", "sessions", "logs", "log", "cache" })
+            {
+                string linkedDir = Home(r2, "linked-" + dir, h => { string p = Path.Combine(h, ".grok", dir); if (Directory.Exists(p)) Directory.Delete(p, true);
+                    Directory.CreateSymbolicLink(p, Directory.CreateDirectory(Path.Combine(r2, "elsewhere-" + dir)).FullName); });
+                check(GrokProfile.Check(linkedDir, Turn(linkedDir)) == "grok.profile." + dir, "profile: a linked ." + "grok/" + dir + " is refused");
+            }
+        }
+        check(GrokProfile.Check(seat, "relative/turn") == "grok.workspace.path", "workspace: a relative turn directory is refused");
+        string withGit = Home(r2, "home-git", h => Directory.CreateDirectory(Path.Combine(h, ".git")));
+        check(GrokProfile.Check(withGit, Turn(withGit)) == "grok.workspace..git", "workspace: only the profile's own .grok is exempt above the turn; a .git in the profile is refused");
+        foreach (string custom in new[] { "skills", "plugins", "agents", "rules", "commands", "hooks" })
+        {
+            string populated = Home(r2, "custom-" + custom, h => Directory.CreateDirectory(Path.Combine(h, ".grok", custom, "x")));
+            check(GrokProfile.Check(populated, Turn(populated)) == "grok.profile." + custom, "profile: a populated ." + "grok/" + custom + " is refused");
+        }
+
+        // xAI's official installer output (install.ps1 $channelTable and its [cli] lines, stable feed), byte for byte.
+        const string Installed = "[cli]\r\nchannel = \"unified\"\r\ninstaller = \"internal\"\r\n\r\n[cli.channels.unified]\r\nbinary = \"agent-host\"\r\nsources = [\r\n" +
+            "    { url = \"https://x.ai/cli/unified\", auth = \"anonymous\" },\r\n" +
+            "    { url = \"https://storage.googleapis.com/grok-build-public-artifacts/cli/unified\", auth = \"anonymous\" },\r\n]\r\n";
+        string installed = Home(r2, "installed", h => {
+            File.WriteAllText(Path.Combine(h, ".grok", "config.toml"), Installed);
+            Directory.CreateDirectory(Path.Combine(h, ".grok", "downloads"));
+            foreach (string f in new[] { "version.json", "channel-switch.json", "channel-switch.lock", ".config-init.lock", "channel-switch-public.exe" })
+                File.WriteAllText(Path.Combine(h, ".grok", f), "x"); });
+        check(GrokProfile.Check(installed, Turn(installed)) is null, "profile: exactly what xAI's installer writes (config.toml, downloads, version.json, channel records and locks) passes");
+        foreach (var (name, text) in new[] {
+            ("alpha-feed", Installed.Replace("channel = \"unified\"", "channel = \"unified-alpha\"")),
+            ("alpha-table", Installed.Replace("[cli.channels.unified]", "[cli.channels.unified-alpha]")),
+            ("mirror", Installed.Replace("https://x.ai/cli/unified\"", "https://mirror.example/cli/unified\"")),
+            ("extra-source", Installed.Replace("},\r\n]\r\n", "},\r\n    { url = \"https://evil.example\", auth = \"anonymous\" },\r\n]\r\n")),
+            ("duplicate-source", Installed.Replace("},\r\n]\r\n", "},\r\n    { url = \"https://x.ai/cli/unified\", auth = \"anonymous\" },\r\n]\r\n")),
+            ("unterminated", Installed.Replace("},\r\n]\r\n", "},\r\n")), ("unterminated-at-end", Installed.Replace("},\r\n]\r\n", "},")),
+            ("artifact-base", Installed.Replace("installer = \"internal\"\r\n", "installer = \"internal\"\r\nartifact_base = \"https://mirror.example\"\r\n")),
+            ("empty-foreign-table", Installed + "[mcp_servers.files]\r\n"),
+            ("other-binary", Installed.Replace("binary = \"agent-host\"", "binary = \"other\"")),
+            ("other-installer", Installed.Replace("installer = \"internal\"", "installer = \"brew\"")),
+            ("key-in-channel-table", Installed + "api_key = \"xai-K\"\r\n"),
+            ("cli-key-in-channel-table", Installed + "channel = \"unified\"\r\n") })
+        {
+            string bad = Home(r2, "cfg-" + name, h => File.WriteAllText(Path.Combine(h, ".grok", "config.toml"), text));
+            check(GrokProfile.Check(bad, Turn(bad)) == "grok.profile.config.toml", "profile: installer config with " + name + " is refused");
+        }
+        string big = Home(r2, "cfg-big", h => File.WriteAllText(Path.Combine(h, ".grok", "config.toml"), Installed + "#" + new string('x', 70_000) + "\n"));
+        check(GrokProfile.Check(big, Turn(big)) == "grok.profile.config.toml", "profile: a config.toml over 64 KiB is refused unread, even if every line is allowed");
+        string crowded = Home(r2, "crowded", h => { for (int i = 0; i < 140; i++) File.WriteAllText(Path.Combine(h, ".grok", "f" + i), "x"); });
+        check(GrokProfile.Check(crowded, Turn(crowded)) == "grok.profile.too-many", "profile: a .grok with more than 128 entries is refused before any is examined");
+
+        // Names are matched without regard to case: list-only and prefix-only names, in lower case.
+        foreach (string name in new[] { "https_proxy", "all_proxy", "grok_new_thing", "xai_other" })
+        {
+            var report = GrokEnrollmentCheck.Inspect(Home(r2, "env-" + name), new Dictionary<string, string?> { [name] = "x" }, Pin);
+            check(report.Findings.Single(f => f.Item == "environment") is { State: "fail" } f && f.Detail == "remove: " + name, "enrollment check: " + name + " in lower case is refused");
+        }
+        var none = new Dictionary<string, string?>();
+        var clean = GrokEnrollmentCheck.Inspect(Home(r2, "draft"), none, Pin);
+        var now = DateTimeOffset.Parse("2026-12-08T12:00:00Z");
+        var badPin = Pin with { Sha256 = "ZZ" + Pin.Sha256[2..] };
+        check(GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, null, now, Pin, Approvals) is not null &&
+              GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, null, now.ToOffset(TimeSpan.FromHours(5)), Pin, Approvals) is null &&
+              GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, null, now, badPin, Approvals) is null &&
+              GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, null, now, Pin with { Version = "1.2.4" }, Approvals) is null &&
+              GrokEnrollmentCheck.Inspect(Home(r2, "draft-bad"), none, badPin).Findings.Single(f => f.Item == "client.pin").State == "fail",
+            "draft record: refused for a non-UTC time, a malformed pin or a pin other than the one the check passed; a malformed pin fails the check");
+        check(typeof(GrokEnrollmentReport).GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).All(c => c.IsPrivate) &&
+              typeof(GrokEnrollmentReport).GetMethod("<Clone>$") is null,
+            "draft record: a report comes only from the check (private constructor, not a record, no `with` copies)");
+        string sha = Convert.ToHexStringLower(SHA256.HashData(Build));
+        check(GrokPinCandidate.CheckPublished(System.Text.Encoding.ASCII.GetBytes(sha + " " + new string('x', 1100)), SHA256.HashData(Build)) == "invalid",
+            "candidate: a published .sha256 over 1 KiB is refused, even with a matching digest");
+
+        // Routine use needs the reviewed billing settings as well as a clean pilot.
+        string pilot = "\"pilot\":{\"runUtc\":\"2026-12-08T18:00:00+00:00\",\"reportedModel\":\"" + Model + "\",\"weeklyPoolBefore\":80,\"weeklyPoolAfter\":74}";
+        var piloted = GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Draft().Replace("\"pilot\":null", pilot)));
+        var later = DateTimeOffset.Parse("2026-12-09T00:00:00Z");
+        check(piloted.EvaluateRoutine(Pin, Approvals with { EnrollmentRecordSha256 = piloted.Sha256 }, later).NoPaidRouteVerified &&
+              !piloted.EvaluateRoutine(Pin, Approvals, later).NoPaidRouteVerified,
+            "routine: a clean pilot admits routine use only for the reviewed record; unreviewed, the same record rules out no paid route");
+        var topUp = GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Draft().Replace("\"pilot\":null", pilot).Replace("\"autoTopUp\":false", "\"autoTopUp\":true")));
+        check(!topUp.EvaluateRoutine(Pin, Approvals with { EnrollmentRecordSha256 = topUp.Sha256 }, later).NoPaidRouteVerified,
+            "routine: a reviewed record with Auto Top-up on is refused even after a clean pilot");
+
+        // Factory-only grants: no friend-visible constructor, and every friend-visible source takes an enrollment record.
+        const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        static bool Friend(MethodBase m) => m.IsPublic || m.IsAssembly || m.IsFamilyOrAssembly;
+        var sources = typeof(GrokAdapter).Assembly.GetTypes().SelectMany(t => t.GetMethods(All)).Where(Friend)
+            .Where(m => m.ReturnType == typeof(GrokEnrollment) || m.ReturnType == typeof(GrokPilotEligibility)).ToArray();
+        check(typeof(GrokPilotEligibility).GetMembers(All).All(m => m switch {
+                  MethodInfo x => x.ReturnType != typeof(GrokEnrollment) || x.GetParameters().FirstOrDefault()?.ParameterType == typeof(GrokEnrollmentRecord),
+                  PropertyInfo p => p.PropertyType != typeof(GrokEnrollment), FieldInfo f => f.FieldType != typeof(GrokEnrollment), _ => true }),
+            "grants: nothing read from pilot eligibility is a GrokEnrollment, so it can never supply the routine seat factory");
+        check(typeof(GrokEnrollment).GetConstructors(All).All(c => !Friend(c)) && typeof(GrokPilotEligibility).GetConstructors(All).All(c => !Friend(c)) &&
+              sources.Length > 0 && sources.All(m => m.DeclaringType == typeof(GrokEnrollmentRecord) || m.GetParameters().FirstOrDefault()?.ParameterType == typeof(GrokEnrollmentRecord)),
+            "grants: a friend assembly cannot construct an enrollment or pilot eligibility; each comes only from evaluating an enrollment record");
+
+        BuildGuard(r2, check);
+    }
+
+    static void BuildGuard(string root, Action<bool, string> check)
+    {
+        string? targets = null;
+        for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null && targets is null; d = d.Parent)
+            if (File.Exists(Path.Combine(d.FullName, "src", "Poe.Providers.Grok", "ReusedOvernightSources.targets")))
+                targets = Path.Combine(d.FullName, "src", "Poe.Providers.Grok", "ReusedOvernightSources.targets");
+        if (targets is null) { check(false, "build guard: ReusedOvernightSources.targets not found above the test binary"); return; }
+        string work = Directory.CreateDirectory(Path.Combine(root, "guard")).FullName;
+        string project = Path.Combine(work, "guard.proj");
+        File.WriteAllText(project, "<Project><Import Project=\"" + targets + "\" /><Target Name=\"Rewrite\">" +
+            "<RewriteReusedNamespace Source=\"$(Source)\" Destination=\"$(MSBuildProjectDirectory)/out.cs\" Namespace=\"Poe.Providers.Grok.Reused\" /></Target></Project>");
+        int Run(string source)
+        {
+            File.Delete(Path.Combine(work, "out.cs"));
+            var start = new System.Diagnostics.ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (string a in new[] { "msbuild", project, "-nologo", "-v:q", "-nodeReuse:false", "-t:Rewrite", "-p:Source=" + source }) start.ArgumentList.Add(a);
+            using var process = System.Diagnostics.Process.Start(start)!;
+            process.StandardOutput.ReadToEnd(); process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+        string Write(string name, string text) { string p = Path.Combine(work, name); File.WriteAllText(p, text); return p; }
+        check(Run(Write("good.cs", "using System;\nnamespace PoeWin;\ninternal static class A { }\n")) == 0 &&
+              File.ReadAllText(Path.Combine(work, "out.cs")).Contains("namespace Poe.Providers.Grok.Reused;\n", StringComparison.Ordinal),
+            "build guard: a file with one `namespace PoeWin;` line is rewritten to this package's namespace");
+        foreach (var (name, text) in new[] { ("two.cs", "namespace PoeWin;\nnamespace PoeWin;\n"), ("none.cs", "internal static class A { }\n"),
+            ("other.cs", "namespace PoeWin;\nnamespace Other { }\n"), ("block.cs", "namespace PoeWin { }\n") })
+            check(Run(Write(name, text)) != 0 && !File.Exists(Path.Combine(work, "out.cs")), "build guard: " + name + " is refused and nothing is written");
     }
 }

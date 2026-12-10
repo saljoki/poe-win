@@ -8,8 +8,16 @@ namespace Poe.Providers.Grok;
 // (GrokApprovals.EnrollmentRecordSha256). Code is a fixed string; Detail names only fixed entries or variable names.
 public sealed record GrokEnrollmentFinding(string Item, string State, string Code, string Detail);
 
-public sealed record GrokEnrollmentReport(ImmutableArray<GrokEnrollmentFinding> Findings)
+// Produced only by GrokEnrollmentCheck.Inspect: the constructor is private and the type is not a record, so a report cannot
+// be built or edited by hand, and DraftRecord drafts only from a real check.
+public sealed class GrokEnrollmentReport
 {
+    public ImmutableArray<GrokEnrollmentFinding> Findings { get; }
+    // The reviewed pin version the check passed against, or null if it found none.
+    internal string? PinVersion { get; }
+    GrokEnrollmentReport(ImmutableArray<GrokEnrollmentFinding> findings, string? pinVersion) { Findings = findings; PinVersion = pinVersion; }
+    internal static GrokEnrollmentReport FromCheck(ImmutableArray<GrokEnrollmentFinding> findings, string? pinVersion) => new(findings, pinVersion);
+
     public bool NoFailures => Findings.All(f => f.State != "fail");
 
     static readonly JsonSerializerOptions Output = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };
@@ -27,6 +35,8 @@ public static class GrokEnrollmentCheck
     public static readonly ImmutableArray<string> ForbiddenVariables = ["XAI_API_KEY", "GROK_HOME", "GROK_XAI_API_BASE_URL", "GROK_MODELS_BASE_URL",
         "GROK_MODELS_LIST_URL", "GROK_DEFAULT_MODEL", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
     // Any other variable with these prefixes is refused too: an undocumented override is not assumed harmless.
+    static readonly string[] Items = ["billing.additional-usage", "billing.login-method", "billing.plan", "client.pin", "environment", "managed-config",
+        "profile.settings", "sign-in", "tools"];
     public static readonly ImmutableArray<string> ForbiddenPrefixes = ["XAI_", "GROK_"];
 
     public static GrokEnrollmentReport Inspect(string home, IReadOnlyDictionary<string, string?> accountEnvironment) =>
@@ -71,7 +81,7 @@ public static class GrokEnrollmentCheck
             "grok.com/dashboard, Additional usage credits: extraUsageCredits false, autoTopUp false, prepaidCreditBalanceCents 0, additionalUsageLimitCents 0 or null"));
         findings.Add(new("managed-config", "attest", "grok.attest-managed",
             "xAI documents managed_config.toml and requirements.toml only at Unix paths; on Windows the operator attests none is deployed"));
-        return new(findings.ToImmutable());
+        return GrokEnrollmentReport.FromCheck(findings.ToImmutable(), pin is not null && pin.WellFormed() ? pin.Version : null);
     }
 
     // The enrollment record to save in the protected operator directory, for review. Returns null if anything failed, no pin
@@ -85,7 +95,9 @@ public static class GrokEnrollmentCheck
         long prepaidCreditBalanceCents, long? additionalUsageLimitCents, DateTimeOffset recordedUtc, GrokClientPin? pin, GrokApprovals approvals)
     {
         ArgumentNullException.ThrowIfNull(report);
-        if (!report.NoFailures || pin is null || !pin.WellFormed() || approvals.OwnerDecision is null || recordedUtc.Offset != TimeSpan.Zero ||
+        // Drafts only from a full check with no failure that passed against this very pin.
+        if (!report.NoFailures || pin is null || !pin.WellFormed() || report.PinVersion != pin.Version ||
+            !report.Findings.Select(f => f.Item).Order(StringComparer.Ordinal).SequenceEqual(Items, StringComparer.Ordinal) || approvals.OwnerDecision is null || recordedUtc.Offset != TimeSpan.Zero ||
             plan is not ("supergrok" or "x-premium-plus") || loginMethod != "grok-login" || extraUsageCredits || autoTopUp ||
             prepaidCreditBalanceCents != 0 || additionalUsageLimitCents is not (null or 0))
             return null;

@@ -55,9 +55,10 @@ public sealed partial record GrokPinCandidate(
         if (version is null) refusals.Add("candidate.version-unreadable");
         string? model = reportedModel is { } m && ModelShape().IsMatch(m) ? m : null;
         if (model is null) refusals.Add("candidate.model-unreadable");
-        if (!Path.IsPathFullyQualified(executable) || Path.GetFullPath(executable) != executable)
+        bool canonical = Path.IsPathFullyQualified(executable) && Path.GetFullPath(executable) == executable;
+        if (!canonical || !GrokClientPin.CanonicalUnlinked(executable))
         {
-            refusals.Add("candidate.path-not-absolute");
+            refusals.Add(canonical ? "candidate.path-linked" : "candidate.path-not-absolute");
             return new(executable, 0, version, model, "", "not-supplied", GrokAuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
         }
         FileStream held;

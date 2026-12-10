@@ -41,23 +41,26 @@ internal static class GrokProfile
         string grok = Path.Combine(home, ".grok");
         if (!Exists(grok)) return;
         if (!PlainDirectory(grok)) throw new Refusal("grok.profile..grok");
-        int count = 0;
+        // Bounded before anything is examined.
+        if (Directory.EnumerateFileSystemEntries(grok).Take(129).Count() > 128) throw new Refusal("grok.profile.too-many");
         foreach (string entry in Directory.EnumerateFileSystemEntries(grok))
         {
-            if (++count > 128) throw new Refusal("grok.profile.too-many");
             string name = Path.GetFileName(entry);
             switch (name)
             {
                 // The installer's binaries; the executable that runs is held and hash-checked against the reviewed pin.
-                case "bin" or "sessions" or "logs" or "log" or "cache":
+                // `downloads` is where xAI's installer keeps the fetched build before installing it.
+                case "bin" or "downloads" or "sessions" or "logs" or "log" or "cache":
                     if (!PlainDirectory(entry)) throw new Refusal("grok.profile." + name);
                     break;
                 // Customisation directories: allowed only empty.
                 case "skills" or "plugins" or "agents" or "rules" or "commands" or "hooks":
                     if (!PlainDirectory(entry) || Directory.EnumerateFileSystemEntries(entry).Any()) throw new Refusal("grok.profile." + name);
                     break;
-                // The `grok login` session (never read) and the installer's channel record.
-                case "auth.json" or "channel-switch.json":
+                // The `grok login` session (never read); the installer's and updater's channel record, the stock build it kept
+                // for `grok update --legacy-stable` (never launched: only the pinned file is) and their lock files; the
+                // CLI's version.json. Each a regular file, none read here.
+                case "auth.json" or "channel-switch.json" or "channel-switch-public.exe" or "channel-switch.lock" or ".config-init.lock" or "version.json":
                     if (!RegularFile(entry)) throw new Refusal("grok.profile." + name);
                     break;
                 case "config.toml":
@@ -70,8 +73,16 @@ internal static class GrokProfile
         }
     }
 
-    // A strict subset of TOML: blank lines, comments, a [cli] table and two of its keys. Anything else (a model with an API
-    // key or base URL, MCP servers, permission rules, remembered approvals, hooks) is refused without being interpreted.
+    // A strict subset of TOML: blank lines, whole-line comments, and exactly what xAI's official Windows installer writes
+    // (https://x.ai/cli/unified/install.ps1, $channelTable and the `[cli]` lines it records):
+    //   [cli]                                channel = "unified" (or "" / "stable"), installer = "internal"
+    //   [cli.channels.unified]               binary = "agent-host", sources = [ the two official feed entries ]
+    // plus `auto_update = false` under [cli]. Anything else (another channel or feed, an artifact mirror, a model with an
+    // API key or base URL, MCP servers, permission rules, remembered approvals, hooks) is refused without being interpreted.
+    static readonly string[] OfficialSources = [
+        "{ url = \"https://x.ai/cli/unified\", auth = \"anonymous\" },",
+        "{ url = \"https://storage.googleapis.com/grok-build-public-artifacts/cli/unified\", auth = \"anonymous\" },"];
+
     internal static void CheckConfig(string path)
     {
         if (!RegularFile(path)) throw new Refusal("grok.profile.config.toml");
@@ -84,20 +95,38 @@ internal static class GrokProfile
         catch (DecoderFallbackException) { throw new Refusal("grok.profile.config.toml"); }
         string? table = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var sources = new HashSet<string>(StringComparer.Ordinal);
+        bool inSources = false;
         foreach (string raw in text.Split('\n'))
         {
             string line = raw.TrimEnd('\r').Trim(' ', '\t');
+            if (inSources)
+            {
+                if (line == "]") { inSources = false; continue; }
+                if (!OfficialSources.Contains(line, StringComparer.Ordinal) || !sources.Add(line)) throw new Refusal("grok.profile.config.toml");
+                continue;
+            }
             if (line.Length == 0 || line[0] == '#') continue;
-            if (line == "[cli]") { if (!seen.Add("[cli]")) throw new Refusal("grok.profile.config.toml"); table = "cli"; continue; }
+            if (line is "[cli]" or "[cli.channels.unified]")
+            {
+                if (!seen.Add(line)) throw new Refusal("grok.profile.config.toml");
+                table = line;
+                continue;
+            }
             int equals = line.IndexOf('=');
-            if (table != "cli" || equals < 0) throw new Refusal("grok.profile.config.toml");
+            if (table is null || equals < 0) throw new Refusal("grok.profile.config.toml");
             string key = line[..equals].Trim(' ', '\t'), value = line[(equals + 1)..].Trim(' ', '\t');
-            bool allowed = key switch {
-                "auto_update" => value == "false",
-                "channel" => value is "\"\"" or "\"stable\"",
+            bool allowed = (table, key) switch {
+                ("[cli]", "auto_update") => value == "false",
+                ("[cli]", "channel") => value is "\"\"" or "\"stable\"" or "\"unified\"",
+                ("[cli]", "installer") => value == "\"internal\"",
+                ("[cli.channels.unified]", "binary") => value == "\"agent-host\"",
+                ("[cli.channels.unified]", "sources") => value == "[",
                 _ => false };
-            if (!allowed || !seen.Add(key)) throw new Refusal("grok.profile.config.toml");
+            if (!allowed || !seen.Add(table + key)) throw new Refusal("grok.profile.config.toml");
+            if (key == "sources") inSources = true;
         }
+        if (inSources) throw new Refusal("grok.profile.config.toml");
     }
 
     // A fresh, empty turn directory with nothing above it that Grok or its compatibility scanners would load, except the

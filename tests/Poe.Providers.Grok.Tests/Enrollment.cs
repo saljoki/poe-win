@@ -42,7 +42,7 @@ internal static class Enrollment
         var now = DateTimeOffset.Parse("2026-12-09T00:00:00Z");
         string Fill(string json) => json.Replace("VERSION", pin.Version).Replace("SHA256", pin.Sha256);
         GrokEnrollmentRecord Rec(string json) => GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(json)));
-        GrokEnrollment Pilot(string json, GrokClientPin? against = null, GrokApprovals? with = null) =>
+        GrokSeatItems Pilot(string json, GrokClientPin? against = null, GrokApprovals? with = null) =>
             Rec(json).ReviewedPilot(against ?? pin, with ?? approvals, now).Items;
         GrokEnrollment Routine(string json, GrokClientPin? against = null, GrokApprovals? with = null) =>
             Rec(json).ReviewedRoutine(against ?? pin, with ?? approvals, now);
@@ -156,10 +156,10 @@ internal static class Enrollment
 
         var eligibility = Rec(Json()).ReviewedPilot(pin, approvals, now);
         check(eligibility.Eligible && !Rec(Json(Good)).ReviewedPilot(pin, approvals, now).Eligible, "pilot: eligible once; with pilot evidence no second pilot is authorised");
-        foreach (var (items, name) in new[] { (new GrokEnrollment(false, true, true, "1.0.92", true), "permission"),
-            (new GrokEnrollment(true, false, true, "1.0.92", true), "subscription login"), (new GrokEnrollment(true, true, false, "1.0.92", true), "no paid route"),
-            (new GrokEnrollment(true, true, true, null, true), "a verified client"), (new GrokEnrollment(true, true, true, "1.0.92", false), "containment") })
-            check(!new GrokPilotEligibility(items).Eligible, "pilot: eligibility needs " + name);
+        foreach (var (items, name) in new[] { (Forge.Enrollment(false, true, true, "1.0.92", true), "permission"),
+            (Forge.Enrollment(true, false, true, "1.0.92", true), "subscription login"), (Forge.Enrollment(true, true, false, "1.0.92", true), "no paid route"),
+            (Forge.Enrollment(true, true, true, null, true), "a verified client"), (Forge.Enrollment(true, true, true, "1.0.92", false), "containment") })
+            check(!Forge.Pilot(items).Eligible, "pilot: eligibility needs " + name);
         check(!Rec(Json()).ReviewedPilot(GrokClientPin.Pinned, current, now).Eligible, "pilot: under the current references no pilot is eligible");
 
         // ---- Types: an enrollment is not forgeable outside the package; pilot and routine do not mix ----
@@ -224,18 +224,18 @@ internal static class Enrollment
             new([], false, null), DateTimeOffset.UtcNow.AddMinutes(5), []);
         var launcher = new FakeLauncher();
 
-        var currentRoutine = GrokAdapter.ForWindowsSeat(native, Rec(Json(Good)).ReviewedRoutine(GrokClientPin.Pinned, current, now), Both, launcher, null);
-        var currentPilot = GrokAdapter.ForPilotSeat(native, Rec(Json()).ReviewedPilot(GrokClientPin.Pinned, current, now), pilotRoom, Both, launcher, null);
+        var currentRoutine = GrokAdapter.ForWindowsSeat(native, Rec(Json(Good)).ReviewedRoutine(GrokClientPin.Pinned, current, now), Both, launcher, null, new TestHold());
+        var currentPilot = GrokAdapter.ForPilotSeat(native, Rec(Json()).ReviewedPilot(GrokClientPin.Pinned, current, now), pilotRoom, Both, launcher, null, new TestHold());
         check((await currentRoutine.InvokeAsync(Turn(pilotRoom), default)).Status == TurnStatus.Denied && !(await currentRoutine.DiscoverAsync(default)).Enabled &&
               (await currentPilot.InvokeAsync(Turn(pilotRoom), default)).DiagnosticCode == "grok.client-not-verified" &&
               await currentPilot.HealthAsync(default) == ProviderHealth.Denied && launcher.Calls == 0,
             "seat: under the current references neither the routine nor the pilot seat takes a turn");
 
-        var pilotSeat = GrokAdapter.ForPilotSeat(native, eligibility, pilotRoom, Both, launcher, null);
+        var pilotSeat = GrokAdapter.ForPilotSeat(native, eligibility, pilotRoom, Both, launcher, null, new TestHold());
         var bound = (Func<Guid, GrokRoomPolicy?>)typeof(GrokAdapter).GetField("roomPolicy", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(pilotSeat)!;
         check(bound(pilotRoom)?.RoomId == pilotRoom && bound(otherRoom) is null, "seat: the pilot seat serves only its one pilot room, even where another room is approved");
-        check(Throws<ContractException>(() => GrokAdapter.ForPilotSeat(native, eligibility, Guid.Empty, Both, launcher, null)) &&
-              Throws<ArgumentNullException>(() => GrokAdapter.ForPilotSeat(native, null!, pilotRoom, Both, launcher, null)),
+        check(Throws<ContractException>(() => GrokAdapter.ForPilotSeat(native, eligibility, Guid.Empty, Both, launcher, null, new TestHold())) &&
+              Throws<ArgumentNullException>(() => GrokAdapter.ForPilotSeat(native, null!, pilotRoom, Both, launcher, null, new TestHold())),
             "seat: the pilot seat needs eligibility and a named room");
     }
 
@@ -266,4 +266,22 @@ internal static class Reviewed
         record.EvaluatePilot(pin, approvals with { EnrollmentRecordSha256 = record.Sha256 }, now);
     internal static GrokEnrollment ReviewedRoutine(this GrokEnrollmentRecord record, GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now) =>
         record.EvaluateRoutine(pin, approvals with { EnrollmentRecordSha256 = record.Sha256 }, now);
+}
+
+// Builds enrollment items and pilot eligibility through their private constructors, for the refusal checks only: a friend
+// assembly has no constructor or factory to do this (checked in Acceptance).
+internal static class Forge
+{
+    internal static GrokEnrollment Enrollment(bool permission, bool subscription, bool noPaidRoute, string? client, bool containment) =>
+        (GrokEnrollment)typeof(GrokEnrollment).GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single()
+            .Invoke([permission, subscription, noPaidRoute, client, containment]);
+    internal static GrokPilotEligibility Pilot(GrokEnrollment items) =>
+        (GrokPilotEligibility)typeof(GrokPilotEligibility).GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single().Invoke([items.Items]);
+}
+
+internal sealed class TestHold : IGrokUsageHold
+{
+    public bool Held, FailRead, FailWrite;
+    public bool IsHeld() => FailRead ? throw new IOException("store unreadable") : Held;
+    public void Hold() { if (FailWrite) throw new IOException("store unwritable"); Held = true; }
 }

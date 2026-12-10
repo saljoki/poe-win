@@ -308,44 +308,59 @@ Check((await fixture.InvokeAsync(Turn(registration, Guid.NewGuid()), default)).D
     "an unapproved room or another mode never reaches the CLI");
 var native = registration with { ExecutionProfile = GrokAdapter.NativeProfile };
 foreach (var (e, code) in new (GrokEnrollment, string)[] {
-    (new(false, true, true, "1.0.92", true), "grok.permission-not-established"), (new(true, false, true, "1.0.92", true), "grok.subscription-login-not-verified"),
-    (new(true, true, false, "1.0.92", true), "grok.paid-route-not-excluded"), (new(true, true, true, "1.0.92", true), "grok.client-not-verified") })
+    (Forge.Enrollment(false, true, true, "1.0.92", true), "grok.permission-not-established"), (Forge.Enrollment(true, false, true, "1.0.92", true), "grok.subscription-login-not-verified"),
+    (Forge.Enrollment(true, true, false, "1.0.92", true), "grok.paid-route-not-excluded"), (Forge.Enrollment(true, true, true, "1.0.92", true), "grok.client-not-verified") })
 {
-    var seat = GrokAdapter.ForWindowsSeat(native, e, Approved, launcher, null);
+    var seat = GrokAdapter.ForWindowsSeat(native, e, Approved, launcher, null, new TestHold());
     Check((await seat.InvokeAsync(Turn(native), default)).DiagnosticCode == code && !(await seat.DiscoverAsync(default)).Enabled &&
           await seat.HealthAsync(default) == ProviderHealth.Denied, "native route refused: " + code);
 }
 Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no client is verified, so no native turn can reach a launcher");
 
-// ---- Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it ----
+// ---- Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it
+// in its durable store. The native factories require that store; only the fixture route may keep it in memory. ----
 {
     var second = Guid.NewGuid();
     GrokRoomPolicy? Both(Guid id) => id == room || id == second ? new(id, true, true) : null;
+    var store = new TestHold();
     var limited = new FakeLauncher { Status = TurnStatus.UsageLimited };
-    var held = new GrokAdapter(registration, Both, limited);
-    Check((await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-limit" } && held.UsageHeld &&
-          await held.HealthAsync(default) == ProviderHealth.UsageLimited, "usage hold: a usage-limit stop pauses the seat and health reports UsageLimited");
+    var held = new GrokAdapter(registration, Both, limited, null, store);
+    Check((await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-limit" } && store.Held && held.UsageHeld &&
+          await held.HealthAsync(default) == ProviderHealth.UsageLimited, "usage hold: a usage-limit stop is recorded in the host's store and health reports UsageLimited");
     limited.Status = TurnStatus.Success;
     Check((await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } &&
           (await held.InvokeAsync(Turn(registration, second), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } && limited.Calls == 1,
         "usage hold: later turns, in this room or another, are deferred as UsageLimited without launching (no probe of a spent pool)");
-    held.ReleaseUsageHold();
+    store.Held = false;
     Check(!held.UsageHeld && (await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.Success } && limited.Calls == 2,
-        "usage hold: only the host's release lets the next turn launch");
+        "usage hold: only the host's release in its store lets the next turn launch");
     var restored = new FakeLauncher();
-    var restart = new GrokAdapter(registration, Both, restored);
-    restart.HoldUsage();
-    Check((await restart.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && restored.Calls == 0,
-        "usage hold: a hold the host persisted and restored after a restart launches nothing");
+    Check((await new GrokAdapter(registration, Both, restored, null, new TestHold { Held = true }).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } &&
+          restored.Calls == 0, "usage hold: a new adapter over a store that already holds (a restart) launches nothing");
+    var broken = new GrokAdapter(registration, Both, restored, null, new TestHold { FailRead = true });
+    Check((await broken.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && restored.Calls == 0 &&
+          await broken.HealthAsync(default) == ProviderHealth.UsageLimited, "usage hold: a store that cannot be read counts as held, so nothing launches");
+    var unrecorded = new TestHold { FailWrite = true };
+    var limitedAgain = new FakeLauncher { Status = TurnStatus.UsageLimited };
+    var latching = new GrokAdapter(registration, Both, limitedAgain, null, unrecorded);
+    Check((await latching.InvokeAsync(Turn(registration), default)).Status == TurnStatus.UsageLimited && !unrecorded.Held &&
+          (await latching.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && limitedAgain.Calls == 1,
+        "usage hold: if the store fails to record the hold, the adapter still never launches again");
     var signin = new FakeLauncher { Status = TurnStatus.AuthRequired };
     var unheld = new GrokAdapter(registration, Both, signin);
     Check((await unheld.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.AuthRequired } && !unheld.UsageHeld &&
           (await unheld.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.AuthRequired } && signin.Calls == 2,
         "usage hold: a sign-in stop is not a usage hold");
-    var disabled = new GrokAdapter(registration with { Enabled = false }, Both, limited);
-    disabled.HoldUsage();
+    var disabled = new GrokAdapter(registration with { Enabled = false }, Both, limited, null, new TestHold { Held = true });
     Check(await disabled.HealthAsync(default) == ProviderHealth.Denied && (await disabled.InvokeAsync(Turn(registration), default)).Status == TurnStatus.Denied,
         "usage hold: a refused seat still reports Denied, ahead of any hold");
+    var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+    bool nullRefused;
+    try { GrokAdapter.ForWindowsSeat(native, Forge.Enrollment(true, true, true, null, true), Both, limited, null, null!); nullRefused = false; }
+    catch (ArgumentNullException) { nullRefused = true; }
+    Check(nullRefused && new[] { "ForWindowsSeat", "ForPilotSeat" }.All(n => typeof(GrokAdapter).GetMethod(n, flags)!.GetParameters()
+              .Single(p => p.ParameterType == typeof(IGrokUsageHold)) is { HasDefaultValue: false }),
+        "usage hold: the native seat factories require the host's store, with no default and no null");
 }
 
 // ---- Enrollment evidence (Enrollment.cs) and acceptance tooling (Acceptance.cs) ----

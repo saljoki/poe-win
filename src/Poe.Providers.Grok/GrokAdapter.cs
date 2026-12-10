@@ -21,11 +21,22 @@ public sealed class GrokEnrollment
     // C28 policy and the C27 seat runtime's isolation for this provider have each passed their own approved review.
     public bool ContainmentVerified { get; }
 
-    internal GrokEnrollment(bool permissionEstablished, bool subscriptionLoginVerified, bool noPaidRouteVerified, string? verifiedClientVersion, bool containmentVerified)
+    // Private: an enrollment comes only from evaluating an enrollment record (Routine, or Pilot inside pilot eligibility), so
+    // a friend assembly cannot build one with chosen items.
+    GrokEnrollment(bool permissionEstablished, bool subscriptionLoginVerified, bool noPaidRouteVerified, string? verifiedClientVersion, bool containmentVerified)
     {
         PermissionEstablished = permissionEstablished; SubscriptionLoginVerified = subscriptionLoginVerified;
         NoPaidRouteVerified = noPaidRouteVerified; VerifiedClientVersion = verifiedClientVersion; ContainmentVerified = containmentVerified;
     }
+
+    internal static GrokEnrollment Routine(GrokEnrollmentRecord record, GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var i = record.RoutineItems(pin, approvals, now);
+        return new(i.Permission, i.Subscription, i.NoPaidRoute, i.Client, i.Containment);
+    }
+
+    internal GrokSeatItems Items => new(PermissionEstablished, SubscriptionLoginVerified, NoPaidRouteVerified, VerifiedClientVersion, ContainmentVerified);
 
     public override string ToString() => $"GrokEnrollment {{ PermissionEstablished = {PermissionEstablished}, SubscriptionLoginVerified = {SubscriptionLoginVerified}, " +
         $"NoPaidRouteVerified = {NoPaidRouteVerified}, VerifiedClientVersion = {VerifiedClientVersion}, ContainmentVerified = {ContainmentVerified} }}";
@@ -43,42 +54,54 @@ public sealed class GrokAdapter : IProviderAdapter
 
     readonly bool native;
     readonly AgentRegistration registration;
-    readonly GrokEnrollment enrollment;
+    // Null on the fixture route only; the native factories require one.
+    readonly GrokSeatItems? enrollment;
     readonly Func<Guid, GrokRoomPolicy?> roomPolicy;
     readonly ITurnLauncher launcher;
     readonly TimeProvider clock;
-    // Set by the first UsageLimited outcome and cleared only by the host (ReleaseUsageHold). While set, no room's turn is
-    // launched: a spent weekly pool is never probed again, so a wrong billing attestation cannot turn a retry into spend.
-    int usageHold;
+    // The seat's durable usage-limit hold (see IGrokUsageHold), plus a latch for this instance if the store fails to record
+    // a new hold. While either is set, no room's turn is launched.
+    readonly IGrokUsageHold usageHold;
+    int latched;
 
     // Public callers get the fixture route only.
-    public GrokAdapter(AgentRegistration registration, Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock = null)
-        : this(false, registration, new(true, true, true, null, true), roomPolicy, launcher, clock) { }
+    // The fixture route may keep its hold in memory; the native factories below require the host's durable store.
+    public GrokAdapter(AgentRegistration registration, Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock = null,
+        IGrokUsageHold? usageHold = null)
+        : this(false, registration, null, roomPolicy, launcher, clock, usageHold ?? new MemoryUsageHold()) { }
 
     // For the Windows composition root (C27) only: always the native route, gated on every enrollment item.
     internal static GrokAdapter ForWindowsSeat(AgentRegistration registration, GrokEnrollment enrollment, Func<Guid, GrokRoomPolicy?> roomPolicy,
-        ITurnLauncher launcher, TimeProvider? clock) => new(true, registration, enrollment, roomPolicy, launcher, clock);
+        ITurnLauncher launcher, TimeProvider? clock, IGrokUsageHold usageHold)
+    {
+        ArgumentNullException.ThrowIfNull(enrollment);
+        ArgumentNullException.ThrowIfNull(usageHold);
+        return new(true, registration, enrollment.Items, roomPolicy, launcher, clock, usageHold);
+    }
 
     // For C27 only: the one-time operator pilot. Takes pilot eligibility (never a routine enrollment) and serves exactly
     // the one approved pilot room; every other room is refused. C27 records the grant durably and consumes it once.
     internal static GrokAdapter ForPilotSeat(AgentRegistration registration, GrokPilotEligibility eligibility, Guid pilotRoom,
-        Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock)
+        Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock, IGrokUsageHold usageHold)
     {
         ArgumentNullException.ThrowIfNull(eligibility);
         ArgumentNullException.ThrowIfNull(roomPolicy);
+        ArgumentNullException.ThrowIfNull(usageHold);
         if (pilotRoom == Guid.Empty) throw new ContractException(ErrorCode.InvalidInput);
-        return new(true, registration, eligibility.Items, room => room == pilotRoom ? roomPolicy(room) : null, launcher, clock);
+        return new(true, registration, eligibility.Items, room => room == pilotRoom ? roomPolicy(room) : null, launcher, clock, usageHold);
     }
 
-    GrokAdapter(bool native, AgentRegistration registration, GrokEnrollment enrollment, Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher, TimeProvider? clock)
+    GrokAdapter(bool native, AgentRegistration registration, GrokSeatItems? enrollment, Func<Guid, GrokRoomPolicy?> roomPolicy, ITurnLauncher launcher,
+        TimeProvider? clock, IGrokUsageHold usageHold)
     {
         if (registration == null) throw new ContractException(ErrorCode.InvalidInput);
         registration.Validate();
         this.native = native; this.registration = registration;
-        this.enrollment = enrollment ?? throw new ArgumentNullException(nameof(enrollment));
+        this.enrollment = native ? enrollment ?? throw new ArgumentNullException(nameof(enrollment)) : null;
         this.roomPolicy = roomPolicy ?? throw new ArgumentNullException(nameof(roomPolicy));
         this.launcher = launcher ?? throw new ArgumentNullException(nameof(launcher));
         this.clock = clock ?? TimeProvider.System;
+        this.usageHold = usageHold ?? throw new ArgumentNullException(nameof(usageHold));
     }
 
     internal string? Refusal()
@@ -87,11 +110,12 @@ public sealed class GrokAdapter : IProviderAdapter
             return "grok.enable-explicitly";
         if (native)
         {
-            if (!enrollment.PermissionEstablished) return "grok.permission-not-established";
-            if (!enrollment.SubscriptionLoginVerified) return "grok.subscription-login-not-verified";
-            if (!enrollment.NoPaidRouteVerified) return "grok.paid-route-not-excluded";
-            if (enrollment.VerifiedClientVersion == null || enrollment.VerifiedClientVersion != VerifiedClientVersion) return "grok.client-not-verified";
-            if (!enrollment.ContainmentVerified) return "grok.containment-not-verified";
+            if (enrollment is not { } items) return "grok.enrollment-missing";
+            if (!items.PermissionEstablished) return "grok.permission-not-established";
+            if (!items.SubscriptionLoginVerified) return "grok.subscription-login-not-verified";
+            if (!items.NoPaidRouteVerified) return "grok.paid-route-not-excluded";
+            if (items.VerifiedClientVersion == null || items.VerifiedClientVersion != VerifiedClientVersion) return "grok.client-not-verified";
+            if (!items.ContainmentVerified) return "grok.containment-not-verified";
         }
         return null;
     }
@@ -104,11 +128,24 @@ public sealed class GrokAdapter : IProviderAdapter
     public Task<ProviderHealth> HealthAsync(CancellationToken cancellation)
     { cancellation.ThrowIfCancellationRequested(); return Task.FromResult(Refusal() != null ? ProviderHealth.Denied : UsageHeld ? ProviderHealth.UsageLimited : ProviderHealth.Ready); }
 
-    // For C27: whether this seat is paused after a usage-limit stop; the release it calls only after the weekly pool has
-    // reset (the operator's action); and the restore it calls at start for a hold it persisted. Nothing here releases it.
-    internal bool UsageHeld => Volatile.Read(ref usageHold) != 0;
-    internal void ReleaseUsageHold() => Volatile.Write(ref usageHold, 0);
-    internal void HoldUsage() => Volatile.Write(ref usageHold, 1);
+    // Whether this seat is paused after a usage-limit stop: this instance's latch or the durable store. A store that cannot
+    // be read counts as held. Only the host releases a hold, in its own store, after the weekly reset.
+    internal bool UsageHeld
+    {
+        get
+        {
+            if (Volatile.Read(ref latched) != 0) return true;
+            try { return usageHold.IsHeld(); }
+            catch (Exception) { return true; }
+        }
+    }
+
+    // Recorded durably by the host. If the store cannot record it, this instance latches held for its lifetime.
+    void SetHold()
+    {
+        try { usageHold.Hold(); }
+        catch (Exception) { Volatile.Write(ref latched, 1); }
+    }
 
     public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken cancellation)
     {
@@ -132,7 +169,7 @@ public sealed class GrokAdapter : IProviderAdapter
         {
             var result = await launcher.LaunchAsync(Effective, request, stop.Token);
             result.Validate();
-            if (result.Status == TurnStatus.UsageLimited) Volatile.Write(ref usageHold, 1);
+            if (result.Status == TurnStatus.UsageLimited) SetHold();
             if (result.Status == TurnStatus.Unknown) return result;   // Kept whatever fired meanwhile (Amendment 3).
             stop.Token.ThrowIfCancellationRequested();
             return result;
@@ -142,4 +179,26 @@ public sealed class GrokAdapter : IProviderAdapter
     }
 
     static TurnResult Stop(TurnStatus status, string? code = null) => new(status, null, null, code, []);
+}
+
+// The seat's usage-limit hold, kept by the host (C27) in durable storage that survives restarts. Hold() must record the
+// hold before returning; IsHeld() reports it. Only the host clears it, after the operator confirms the weekly pool has
+// reset. An exception from either call is treated as held. The native seat factories require one; there is no default.
+// The five enrollment items as the seat factories pass them to the adapter. Pilot eligibility holds these rather than a
+// GrokEnrollment, so nothing read from pilot eligibility is accepted by the routine seat factory.
+internal readonly record struct GrokSeatItems(bool PermissionEstablished, bool SubscriptionLoginVerified, bool NoPaidRouteVerified,
+    string? VerifiedClientVersion, bool ContainmentVerified);
+
+public interface IGrokUsageHold
+{
+    bool IsHeld();
+    void Hold();
+}
+
+// The fixture route's hold: in memory, for offline use only.
+sealed class MemoryUsageHold : IGrokUsageHold
+{
+    int held;
+    public bool IsHeld() => Volatile.Read(ref held) != 0;
+    public void Hold() => Volatile.Write(ref held, 1);
 }

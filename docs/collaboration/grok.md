@@ -25,7 +25,7 @@ This package makes xAI's Grok Build CLI a Rooms participant through its Agent Cl
 
 ## First-party evidence (checked 2026-12-07)
 
-- **Interfaces.** Grok Build runs as a terminal UI, headlessly (`grok -p … --output-format plain|json|streaming-json`), or as an ACP agent over JSON-RPC on stdin/stdout with `grok agent stdio`. xAI's docs advise `--no-auto-update` for headless and ACP use in scripts. [Headless & scripting](https://docs.grok.com/build/cli/headless-scripting) · [CLI reference](https://docs.grok.com/build/cli/reference) · [ACP lifecycle (xai-org/grok-build)](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md)
+- **Interfaces.** Grok Build runs as a terminal UI, headlessly (`grok -p … --output-format plain|json|streaming-json`), or as an ACP agent over JSON-RPC on stdin/stdout with `grok agent stdio`. xAI's docs advise `--no-auto-update` for headless and ACP use in scripts. [Headless & scripting](https://docs.x.ai/build/cli/headless-scripting) · [CLI reference](https://docs.x.ai/build/cli/reference) · [ACP lifecycle (xai-org/grok-build)](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md)
 - **Orchestration.** xAI's launch post says ACP support is for building "your own bots and agent orchestration apps". [Launch](https://x.ai/news/grok-build-cli)
 - **Plans and usage.** Grok Build is offered to SuperGrok and X Premium+ subscribers. Paid usage is one shared weekly pool across Grok products; when it runs out, paid features pause until the reset unless the account buys Extra Usage Credits or enables Auto Top Up. [Usage limits](https://docs.x.ai/x-subscription/usage-limits) · [Consumer terms](https://x.ai/legal/terms-of-service)
 - **Permissions persist.** Answering a permission prompt with "allow always" lets later sessions in the same folder use that tool without asking, so a client must never choose it. [Permissions and safety](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/22-permissions-and-safety.md)
@@ -33,18 +33,18 @@ This package makes xAI's Grok Build CLI a Rooms participant through its Agent Cl
 ## Billing safeguards (fail closed)
 
 First-party sources, rechecked 2026-12-08:
-- [Usage limits](https://docs.grok.com/x-subscription/usage-limits): each paid seat gets a weekly pool for eligible first-party usage, shared across Grok surfaces. "After a seat uses up its included weekly usage, any further first-party usage is Additional Usage." Usage and the next reset are shown in the account's live usage view.
-- [Extra usage](https://docs.grok.com/x-subscription/extra-usage): "Additional Usage is paid from prepaid top-up credit." Auto Top-up "only runs after you enable it" and charges the saved payment method when the balance drops below a threshold. Usage, prepaid credit, Auto Top-up and spending controls are on grok.com/dashboard.
-- [Spending caps](https://docs.grok.com/x-subscription/spending-caps.md): Additional Usage stops when the prepaid balance is empty or the monthly additional usage limit is reached; "a hard stop requires a monthly additional usage limit". Settings: "Additional usage credits" on grok.com/dashboard. The page does not say how a limit of zero behaves.
+- [Usage limits](https://docs.x.ai/x-subscription/usage-limits): each paid seat gets a weekly pool for eligible first-party usage, shared across Grok surfaces. "After a seat uses up its included weekly usage, any further first-party usage is Additional Usage." Usage and the next reset are shown in the account's live usage view.
+- [Extra usage](https://docs.x.ai/x-subscription/extra-usage): "Additional Usage is paid from prepaid top-up credit." Auto Top-up "only runs after you enable it" and charges the saved payment method when the balance drops below a threshold. Usage, prepaid credit, Auto Top-up and spending controls are on grok.com/dashboard.
+- [Spending caps](https://docs.x.ai/x-subscription/spending-caps.md): Additional Usage stops when the prepaid balance is empty or the monthly additional usage limit is reached; "a hard stop requires a monthly additional usage limit". Settings: "Additional usage credits" on grok.com/dashboard. The page does not say how a limit of zero behaves.
 - [Authentication](https://github.com/xai-org/grok-build/blob/master/crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md): `grok login` caches a session in `~/.grok/auth.json`; `XAI_API_KEY` (pay-per-token API) is used when no session exists, and a per-model `api_key`/`env_key` in `config.toml` outranks the session.
-- [Settings reference](https://docs.grok.com/build/settings/reference): `GROK_HOME` (default `~/.grok`), `config.toml`, project `.grok/config.toml` (MCP servers, plugins, permissions), `GROK_XAI_API_BASE_URL`, `GROK_MODELS_BASE_URL`, `GROK_DISABLE_AUTOUPDATER`, `remember_tool_approvals`, and the Claude and Cursor compatibility scanners.
-- [Enterprise](https://docs.grok.com/build/enterprise): managed `managed_config.toml` and `requirements.toml`, documented at Unix paths only.
+- [Settings reference](https://docs.x.ai/build/settings/reference): `GROK_HOME` (default `~/.grok`), `config.toml`, project `.grok/config.toml` (MCP servers, plugins, permissions), `GROK_XAI_API_BASE_URL`, `GROK_MODELS_BASE_URL`, `GROK_DISABLE_AUTOUPDATER`, `remember_tool_approvals`, and the Claude and Cursor compatibility scanners.
+- [Enterprise](https://docs.x.ai/build/enterprise): managed `managed_config.toml` and `requirements.toml`, documented at Unix paths only.
 
 What the client can prove, and what it cannot:
 
 | Item | Proof | If not proven |
 | --- | --- | --- |
-| API key in the CLI configuration, MCP servers, permission rules, remembered approvals | Deny-by-default `config.toml` check (only `[cli]` `channel` and `auto_update = false`), before every turn | Refused |
+| API key in the CLI configuration, MCP servers, permission rules, remembered approvals | Deny-by-default `config.toml` check (only what xAI's installer writes, plus `auto_update = false`), before every turn | Refused |
 | `XAI_API_KEY`, `GROK_HOME`, endpoint, model and proxy variables | Dropped from every child; the enrollment check fails while the seat account defines any | Refused |
 | Compatibility-scanner files (`.claude`, `.claude.json`, `.cursor`, `.agents`, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, `GROK.md`) | Refused in the profile and above the turn directory | Refused |
 | A `grok login` session exists | `auth.json` is a regular file (never opened) | Enrollment fails |
@@ -56,11 +56,7 @@ What the client can prove, and what it cannot:
 
 **Reviewed attestation.** `NoPaidRouteVerified` is true only when the exact bytes parsed from the operator file hash to `GrokApprovals.Current.EnrollmentRecordSha256`. That reference is set by a reviewed commit after a reviewer has compared the record with the operator's evidence: screenshots of the dashboard's usage and Additional usage credits sections, and the enrollment check output. A record changed in code after parsing, or built in code, is never the reviewed one. Adding pilot evidence changes the digest, so routine use needs a second review.
 
-**Usage-limit hold.** The first `UsageLimited` result sets a hold on the seat's adapter. While it is set:
-- every turn in every room returns `UsageLimited` (`grok.usage-hold`) without launching;
-- `HealthAsync` reports `UsageLimited`.
-
-Only the host releases the hold (`ReleaseUsageHold`), after the operator confirms the weekly reset. C27 persists the hold across restarts (`HoldUsage`). A sign-in stop does not hold.
+**Usage-limit hold.** The seat factories require the host's durable hold store (`IGrokUsageHold`: `IsHeld()`, `Hold()`); there is no default for the native route, and only the fixture route may keep it in memory. The first `UsageLimited` result calls `Hold()`. While the store reports held, every turn in every room returns `UsageLimited` (`grok.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A store that cannot be read counts as held; if `Hold()` fails, that adapter instance latches held for its lifetime. Only the host clears the hold in its store, after the operator confirms the weekly reset. A sign-in stop does not hold.
 
 ## Permission: decided by the owner
 
@@ -85,7 +81,7 @@ Launch: `grok --no-auto-update agent stdio`, never `--always-approve`. The envir
 Before launch, `GrokLaunch.Prepare` checks three things in order:
 1. The executable is held open and hash-checked against the reviewed pin. The official installer puts it in `%USERPROFILE%\.grok\bin`, and `grok update` replaces it in place.
 2. The seat profile passes the `GrokProfile` checks:
-   - `.grok` may hold only `bin`, `sessions`, `logs`, `log` and `cache`; `auth.json` and `channel-switch.json` as regular files; the `config.toml` subset; and empty `skills`, `plugins`, `agents`, `rules`, `commands` and `hooks`;
+   - `.grok` may hold only: the directories `bin`, `downloads`, `sessions`, `logs`, `log` and `cache` (no links); the regular files `auth.json` (never opened), `channel-switch.json`, `channel-switch-public.exe` (never launched), `channel-switch.lock`, `.config-init.lock` and `version.json`; `config.toml` as xAI's installer writes it (`[cli]` `channel = "unified"` (or `""`/`"stable"`), `installer = "internal"`, optional `auto_update = false`; `[cli.channels.unified]` `binary = "agent-host"` and `sources` holding exactly the two official feed entries); and empty `skills`, `plugins`, `agents`, `rules`, `commands` and `hooks`. At most 128 entries, counted before any is examined;
    - everything else is refused by name, including `managed_config.toml`, `requirements.toml` and `mcp_credentials.json`;
    - no compatibility-scanner files.
 3. The turn directory is fresh and empty, with no `.git`, `.grok`, compatibility file or project instructions above it.
@@ -147,7 +143,7 @@ Evaluation is split, and C27 calls only `EvaluatePilot(now)` and `EvaluateRoutin
 
 Everything C27 calls is in `Poe.Providers.Grok`. `Poe.Runtime.Windows.Collaboration` is a friend assembly, so it reaches the `internal` members named here. It must not call any other internal member. In particular:
 - the overloads that take a pin or approvals exist only for the offline checks;
-- C27 never constructs a `GrokEnrollment` or `GrokPilotEligibility` itself.
+- C27 cannot construct a `GrokEnrollment` or `GrokPilotEligibility`: both constructors are private and each comes only from evaluating an enrollment record; pilot eligibility exposes no `GrokEnrollment`, so it can never supply the routine seat factory.
 
 Every public type is `Grok`-named, and the reused operator-file reader lives in `Poe.Providers.Grok.Reused`. So a file that imports both this package and `Poe.Providers.Google` is never ambiguous.
 
@@ -166,10 +162,10 @@ Every public type is `Grok`-named, and the reused operator-file reader lives in 
    - `PolicyStatus` from C28;
    - `Enabled = true` only when the feature code is on.
 4. **Adapter**, `IProviderAdapter`:
-   - routine: `GrokAdapter.ForWindowsSeat(registration, routine, roomPolicy, launcher, clock)`;
-   - pilot: `GrokAdapter.ForPilotSeat(registration, pilot, pilotRoomId, roomPolicy, launcher, clock)`. Record the pilot grant durably and consume it once;
+   - routine: `GrokAdapter.ForWindowsSeat(registration, routine, roomPolicy, launcher, clock, usageHold)`;
+   - pilot: `GrokAdapter.ForPilotSeat(registration, pilot, pilotRoomId, roomPolicy, launcher, clock, usageHold)`. Record the pilot grant durably and consume it once;
    - `roomPolicy` is `Func<Guid, GrokRoomPolicy?>` from C28. Return null for any room that is not non-sensitive and approved for export to xAI;
-   - keep one adapter instance per seat for the life of the host process.
+   - `usageHold` is the seat's `IGrokUsageHold`, backed by durable host storage that survives restarts (required; null is refused).
 5. **Launcher** (`ITurnLauncher`), for each turn:
    1. Create a fresh, empty turn directory under the seat account's protected ACLs, outside any repository.
    2. Call `using var plan = GrokLaunch.Prepare(executable, seatHome, turnDirectory, out var refusal);`. On null, return `Denied` with `refusal` and launch nothing.
@@ -178,7 +174,8 @@ Every public type is `Grok`-named, and the reused operator-file reader lives in 
    5. Start the process, then dispose the plan.
    6. Return `await GrokAcp.RunAsync(child.StandardInput.BaseStream, child.StandardOutput.BaseStream, plan.WorkingDirectory, RoomPrompt.Render(request), cancellation)`.
    7. Clean up the process tree. Return `Unknown` when you cannot establish that the process ended.
-6. **Usage hold.** Surface `HealthAsync() == UsageLimited` (or `adapter.UsageHeld`). Persist the hold, and restore it at start with `adapter.HoldUsage()`. Call `adapter.ReleaseUsageHold()` only on the operator's action after the weekly reset.
+6. **Usage hold store (required).** Implement `IGrokUsageHold` over durable storage outside any restorable volume: `Hold()` records the hold before returning, `IsHeld()` reads it, and an unreadable store must throw (the adapter then treats it as held). Surface `HealthAsync() == UsageLimited`, and clear the hold only on the operator's action after the weekly reset.
+   **Executable path.** Pass the fully qualified, canonical path with no junction or symlink above it (the installer's `%USERPROFILE%\.grok\bin\grok.exe`); anything else is refused with `grok.client-path`, and the route is re-checked after the file is opened. Launch exactly `plan.Executable`.
 7. **Operator commands** (optional, read-only), as `PoeWin.exe` subcommands:
    - `GrokPinCandidate.Inspect(...)`;
    - `GrokEnrollmentCheck.Inspect(...)`;
@@ -284,11 +281,12 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 263 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 326 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;
 - the enrollment record (schema 2), the host references, the reviewed attestation, pilot versus routine evaluation and the seat factories;
+- the executable path (relative, non-canonical, linked ancestors refused), the installer's real output accepted and every variation refused, linked profile and turn ancestors, caps, factory-only grants, the build step's namespace guard run through MSBuild;
 - the pin check, the seat profile and turn directory, the per-launch plan, the operator pin candidate, the enrollment check and the draft record.
 
 No CLI, account, key or network is used.

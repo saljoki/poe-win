@@ -118,7 +118,10 @@ public sealed record GrokEnrollmentRecord(
     // Routine use: the only result the routine seat factory (ForWindowsSeat) accepts. It needs a completed pilot that ran
     // between this record and now, reported the pinned model and stayed inside the included weekly pool. The overloads
     // taking a pin and approvals are for the offline checks only.
-    internal GrokEnrollment EvaluateRoutine(GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now)
+    internal GrokEnrollment EvaluateRoutine(GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now) =>
+        GrokEnrollment.Routine(this, pin, approvals, now);
+
+    internal (bool Permission, bool Subscription, bool NoPaidRoute, string? Client, bool Containment) RoutineItems(GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now)
     {
         var c = Common(pin, approvals, now);
         // Percent of the weekly pool remaining. It may fall during the pilot but must not rise (a top-up or a reset makes the
@@ -126,24 +129,34 @@ public sealed record GrokEnrollmentRecord(
         bool pilotClean = Pilot is { } p && p.RunUtc >= RecordedUtc && p.RunUtc <= now &&
             p.WeeklyPoolBefore <= 100 && p.WeeklyPoolAfter > 0 && p.WeeklyPoolAfter <= p.WeeklyPoolBefore &&
             pin is not null && p.ReportedModel == pin.Model;
-        return new(c.Permission, c.Subscription, c.Settings && pilotClean, c.Client, c.Containment);
+        return (c.Permission, c.Subscription, c.Settings && pilotClean, c.Client, c.Containment);
     }
 
     // Pilot use: eligibility for the first operator-approved pilot only, while no pilot evidence exists. It is a distinct
     // type that the routine factory cannot take; the pilot seat factory binds it to one approved room, and C27 must record
     // the pilot grant durably and consume it once (grok.md, Integration requirements).
-    internal GrokPilotEligibility EvaluatePilot(GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now)
+    internal GrokPilotEligibility EvaluatePilot(GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now) =>
+        GrokPilotEligibility.Evaluate(this, pin, approvals, now);
+
+    internal (bool Permission, bool Subscription, bool NoPaidRoute, string? Client, bool Containment) PilotItems(GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now)
     {
         var c = Common(pin, approvals, now);
-        return new(new(c.Permission, c.Subscription, c.Settings && Pilot is null, c.Client, c.Containment));
+        return (c.Permission, c.Subscription, c.Settings && Pilot is null, c.Client, c.Containment);
     }
 }
 
-// Eligibility to run the one-time operator pilot. Constructed only by EvaluatePilot; it is not a GrokEnrollment.
+// Eligibility to run the one-time operator pilot. Its constructor is private: it comes only from pilot evaluation of an
+// enrollment record, and it is not a GrokEnrollment, so the routine seat factory cannot take it.
 public sealed class GrokPilotEligibility
 {
-    internal GrokEnrollment Items { get; }
-    internal GrokPilotEligibility(GrokEnrollment items) => Items = items;
+    internal GrokSeatItems Items { get; }
+    GrokPilotEligibility(GrokSeatItems items) => Items = items;
+    internal static GrokPilotEligibility Evaluate(GrokEnrollmentRecord record, GrokClientPin? pin, GrokApprovals approvals, DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var i = record.PilotItems(pin, approvals, now);
+        return new(new GrokSeatItems(i.Permission, i.Subscription, i.NoPaidRoute, i.Client, i.Containment));
+    }
     public bool Eligible => Items is { PermissionEstablished: true, SubscriptionLoginVerified: true, NoPaidRouteVerified: true, ContainmentVerified: true } &&
         Items.VerifiedClientVersion is not null;
     public override string ToString() => $"GrokPilotEligibility {{ Eligible = {Eligible} }}";
@@ -162,7 +175,10 @@ public sealed partial record GrokClientPin(string Version, string Sha256, string
 
     // The executable is checked immediately before every launch: a build that no longer matches (the installer and
     // `grok update` replace it in place under the seat profile) refuses until an operator re-verifies and the pin is reviewed.
-    public static string? CheckExecutable(string path, GrokClientPin? pin)
+    public static string? CheckExecutable(string path) => CheckExecutable(path, Pinned);
+
+    // Offline checks only, against a synthetic pin. C27 and operators use the overload above (the compiled-in pin).
+    internal static string? CheckExecutable(string path, GrokClientPin? pin)
     {
         using var held = Hold(path, pin, out var refusal);
         return refusal;
@@ -174,6 +190,9 @@ public sealed partial record GrokClientPin(string Version, string Sha256, string
     {
         refusal = "grok.client-not-verified";
         if (pin is null || !pin.WellFormed()) return null;
+        // The exact file to hash and launch: fully qualified, canonical and reached through no link.
+        refusal = "grok.client-path";
+        if (!CanonicalUnlinked(path)) return null;
         FileStream? stream = null;
         try
         {
@@ -184,6 +203,8 @@ public sealed partial record GrokClientPin(string Version, string Sha256, string
             while ((read = stream.Read(buffer, 0, buffer.Length)) > 0) sha256.AppendData(buffer, 0, read);
             if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(Convert.FromHexString(pin.Sha256), sha256.GetHashAndReset()))
             { refusal = "grok.client-unrecognised"; stream.Dispose(); return null; }
+            // The handle is open: re-check the route to it, so a link swapped in while the file was opened is caught.
+            if (!CanonicalUnlinked(path)) { refusal = "grok.client-path"; stream.Dispose(); return null; }
             refusal = null;
             return stream;
         }
@@ -193,6 +214,22 @@ public sealed partial record GrokClientPin(string Version, string Sha256, string
             refusal = "grok.client-unreadable";
             return null;
         }
+    }
+
+    // Fully qualified (a drive-letter path on Windows), equal to its canonical form, and every ancestor a plain directory:
+    // no reparse point (junction, symlink, mount) anywhere above the file. The file itself is checked by OperatorFile.
+    internal static bool CanonicalUnlinked(string path)
+    {
+        try
+        {
+            if (!Path.IsPathFullyQualified(path) || Path.GetFullPath(path) != path || Path.EndsInDirectorySeparator(path)) return false;
+            if (OperatingSystem.IsWindows() && (path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\')) return false;
+            for (var dir = new DirectoryInfo(Path.GetDirectoryName(path)!); dir != null; dir = dir.Parent)
+                if ((File.GetAttributes(dir.FullName) & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != FileAttributes.Directory)
+                    return false;
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
     }
 
     [GeneratedRegex(@"\A[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z")] private static partial Regex VersionShape();
