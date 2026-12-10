@@ -158,6 +158,16 @@ internal static partial class HostChecks
             "seat login: refuses a seat whose UID another seat account shares");
         SeatRefuses(f => f.Passwd.Add("backup-tool:x:990:34:backup:/var/backups:/usr/sbin/nologin"), "shares its UID",
             "seat login: refuses a seat whose UID an unrelated account shares");
+        SeatRefuses(f => f.Passwd.Add("backup-tool:x:0990:34:backup:/var/backups:/usr/sbin/nologin"), "shares its UID",
+            "seat login: refuses a UID shared through a leading-zero spelling (glibc reads 0990 as 990)");
+        SeatRefuses(f => f.Passwd.Add("backup-tool:x:99O:34:backup:/var/backups:/usr/sbin/nologin"), "unreadable passwd entry",
+            "seat login: refuses when another passwd entry has a malformed UID");
+        SeatRefuses(f => f.Passwd.Add("backup-tool:x:4294967296:34:backup:/var/backups:/usr/sbin/nologin"), "unreadable passwd entry",
+            "seat login: refuses when another passwd entry has an overflowing UID");
+        SeatRefuses(f => f.Passwd.Add("short:x:5"), "unreadable passwd entry", "seat login: refuses when another passwd entry is truncated");
+        var padded = new SeatFixture();
+        padded.Passwd.Add("backup-tool:x:0991:34:backup:/var/backups:/usr/sbin/nologin");
+        Check(Seat(padded).Permitted, "seat login: a distinct UID spelt with a leading zero is allowed");
         var distinct = new SeatFixture();
         distinct.Passwd.Add("poe-seat-codex:x:991:991:Poe seat:/var/lib/poe-rooms-seats/codex-cli:/usr/sbin/nologin");
         Check(Seat(distinct).Permitted, "seat login: two seats with distinct UIDs are both allowed");

@@ -166,9 +166,14 @@ internal static class SeatLoginGate
         if (uid == 0 || gid == 0 || uid == machine.HostUid || gid == machine.HostGid || uid is >= DynamicFirst and <= DynamicLast)
             throw new InvalidDataException("The seat account " + spec.Account + " must be its own unprivileged account.");
         // Homes and login files isolate by numeric UID: any other account with the same UID could read the login.
-        string uidText = uid.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        if (machine.Passwd.Select(l => l.Split(':')).Any(f => f.Length >= 3 && f[0] != spec.Account && f[2] == uidText))
-            throw new InvalidDataException("The seat account " + spec.Account + " shares its UID with another account.");
+        // Compare numbers, as the C library does (it reads 0990 as 990); an entry whose UID cannot be read fails closed.
+        foreach (var f in machine.Passwd.Where(l => l.Length != 0).Select(l => l.Split(':')))
+        {
+            if (f.Length != 7 || !uint.TryParse(f[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out uint other))
+                throw new InvalidDataException("The seat account " + spec.Account + " cannot be checked: unreadable passwd entry.");
+            if (f[0] != spec.Account && other == uid)
+                throw new InvalidDataException("The seat account " + spec.Account + " shares its UID with another account.");
+        }
         if (account.Shell != "/usr/sbin/nologin" || account.Home != spec.Home)
             throw new InvalidDataException("The seat account " + spec.Account + " needs a no-login shell and the home " + spec.Home + ".");
         string? hostGroup = machine.Group.Select(l => l.Split(':')).Where(f => f.Length == 4 &&
