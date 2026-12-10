@@ -83,6 +83,7 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
   - Recording a throw as Unknown, which pauses the room, instead of Failed is a **C15 owner decision, not an Amendment 3 requirement**. Amendment 3 covers an adapter that *returns* Unknown, and keeps every other outcome as it was. The reason for the decision is that nobody knows what a provider that threw has committed.
     - A deterministic adapter bug therefore pauses the room on every turn that reaches that seat, instead of failing one seat's turn and carrying on.
     - The v1 `TurnPump` and the C18 mode strategies still record an adapter throw as `Failed / provider.failure`. C15 differs from both on purpose. Neither calls C15.
+  - A cancellation callback the agent registered on its token that throws, when the deadline, a pause or a cancel fires, does not replace the turn's outcome and does not fail the operator's pause or cancel. Every callback still runs; the exception is dropped unread and the turn settles from the agent's own result (Codex review of `ff11c1e`). A host stop is the caller's own source, so callback exceptions from it reach the caller.
   - An `OutOfMemoryException` propagates, and the claim it leaves is recovered as `engine.recoveredUnknown`.
   - A `ContractException` raised by the coordinator itself, such as an unavailable credential screen, is still rethrown with the claim open. The next step recovers that claim once as Unknown (`engine.recoveredUnknown`) without calling the agent again.
 - **Crash recovery.**

@@ -410,6 +410,45 @@ internal static class PeerChecks
         check(pf.Agents[A].Seen.Count == 0 && (await pf.Events()).Count(e => e.Kind == PeerEventKind.Settled && e.ItemId == pfItem) == 1,
             "peer: after resume that item is never dispatched");
 
+        // Codex review of ff11c1e: an agent's cancellation callback that throws must not replace the outcome. The callback
+        // faults the agent's task and then throws during its own cleanup, when the deadline, a pause or a host stop cancels
+        // the token. The turn still settles once as Unknown / provider.diagnostic before any recovery, the stop's caller
+        // (the coordinator's own pause) is not failed by it, and a later step cannot replay the claim.
+        foreach (var stopKind in new[] { "deadline", "pause", "host stop" })
+        {
+            using var host = new CancellationTokenSource();
+            var clock = new SteppedClock();
+            Exception? stopThrew = null;
+            var r = await Fault((w, ct) =>
+                {
+                    var tcs = new TaskCompletionSource<PeerOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    ct.Register(() => { tcs.TrySetException(new InvalidOperationException(Leak)); throw new InvalidOperationException("cleanup " + Leak); });
+                    return tcs.Task;
+                },
+                async h =>
+                {
+                    try
+                    {
+                        if (stopKind == "deadline") await Task.Run(() => clock.Advance(TimeSpan.FromHours(2)));
+                        else if (stopKind == "pause") await h.Coordinator.PauseAsync(h.Room.RoomId, default);
+                        else await host.CancelAsync();
+                    }
+                    catch (Exception e) { stopThrew = e; }
+                }, host, clock);
+            // The log as it stands before any further step: exactly one settlement, and no open claim left for recovery.
+            var before = r.Events;
+            bool roomOk = stopKind == "pause" ? r.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.Operator } : PausedUnknown(r.State);
+            check(SettledOnceUnknown(r) && roomOk && !Persisted(before).Contains(Secret) && !Persisted(before).Contains("cleanup"),
+                "peer: an agent cancellation callback that throws on the " + stopKind + " still settles the turn once as Unknown / provider.diagnostic");
+            // Host cancellation is the caller's own source: its callbacks' exceptions are the caller's to see.
+            check(stopKind == "host stop" || stopThrew is null, "peer: an agent cancellation callback that throws does not fail the coordinator's " + stopKind);
+            r.H.Coordinator = r.H.NewCoordinator();
+            await r.H.Coordinator.StepAsync(r.H.Room.RoomId, default);
+            var after = await r.H.Events();
+            check(after.Length == before.Length && r.H.Calls.Count(c => c.Agent == A) == 1 && !after.Any(e => e.Reason == PeerReasons.RecoveredUnknown),
+                "peer: after a throwing cancellation callback on the " + stopKind + ", a later step records nothing and cannot replay the claim");
+        }
+
         // 7. A ContractException raised by the coordinator itself (here an unavailable credential screen after a Success) is
         // not an agent outcome: it is rethrown with the claim open, and the next step recovers it once as Unknown.
         var screen = new Harness();

@@ -90,7 +90,7 @@ public sealed class PeerCoordinator
             if (!allowed) throw new ContractException(ErrorCode.InvalidState);
             await log.AppendAsync(roomId, state.Version, [New(kind) with { Reason = PeerReasons.Operator }], ct);
             // The in-flight turn settles through its own path; it sees the new state when it does.
-            if (active is { } turn && turn.Room == roomId) await turn.Stop.CancelAsync();
+            if (active is { } turn && turn.Room == roomId) await Cancel(turn.Stop);
             return await Load(roomId, ct);
         }
         finally { gate.Release(); }
@@ -232,9 +232,20 @@ public sealed class PeerCoordinator
         {
             for (var remaining = deadline - clock.GetUtcNow(); remaining > TimeSpan.Zero; remaining = deadline - clock.GetUtcNow())
                 await Task.Delay(remaining < MaxTimerWait ? remaining : MaxTimerWait, clock, disarm);
-            await timeout.CancelAsync();
+            await Cancel(timeout);
         }
         catch (OperationCanceledException) when (disarm.IsCancellationRequested) { }
+    }
+
+    // Cancels one of the coordinator's own sources. Cancelling runs every callback registered on the turn's token,
+    // including the agent's; a callback that throws is the agent's fault, and the turn already records it through its
+    // outcome. It must not fault the deadline task (which would replace that outcome and leave the claim open) or the
+    // operator's pause or cancel, which is already durable. Every callback still runs; only the aggregate is dropped,
+    // unread, so none of its text is kept.
+    static async Task Cancel(CancellationTokenSource source)
+    {
+        try { await source.CancelAsync(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 
     // A confirmed stop is the cancellation the coordinator asked for, identified by token: an OperationCanceledException
