@@ -62,8 +62,31 @@ public sealed class McpHttpEndpoint
         return string.Equals(media, "application/json", StringComparison.OrdinalIgnoreCase);
     }
 
-    static bool AcceptsJson(string? accept) => accept is not null && accept.Split(',').Select(a => a.Split(';')[0].Trim())
-        .Any(a => string.Equals(a, "application/json", StringComparison.OrdinalIgnoreCase) || a is "application/*" or "*/*");
+    // RFC 9110 §12.5.1: the most specific range that matches application/json decides, and a quality of 0 declines it.
+    // A malformed quality value makes the whole header unacceptable (fail closed).
+    static bool AcceptsJson(string? accept)
+    {
+        if (accept is null) return false;
+        int best = -1; double quality = 0;
+        foreach (var range in accept.Split(','))
+        {
+            var parts = range.Split(';');
+            string media = parts[0].Trim().ToLowerInvariant();
+            int specificity = media switch { "application/json" => 2, "application/*" => 1, "*/*" => 0, _ => -1 };
+            double q = 1;
+            foreach (var parameter in parts.Skip(1))
+            {
+                var pair = parameter.Split('=', 2);
+                if (!string.Equals(pair[0].Trim(), "q", StringComparison.OrdinalIgnoreCase)) continue;
+                string value = pair.Length == 2 ? pair[1].Trim() : "";
+                if (!System.Text.RegularExpressions.Regex.IsMatch(value, @"\A(0(\.[0-9]{0,3})?|1(\.0{0,3})?)\z")) return false;
+                q = double.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            // Among equally specific ranges, the highest quality wins.
+            if (specificity > best || (specificity == best && specificity >= 0 && q > quality)) { if (specificity >= 0) { best = specificity; quality = q; } }
+        }
+        return best >= 0 && quality > 0;
+    }
 
     // What kind of JSON-RPC message the body is, read without acting on it: initialize request, other request, notification,
     // or something else (a response, an array, invalid JSON). Unparseable bodies are left to the peer when a session exists.

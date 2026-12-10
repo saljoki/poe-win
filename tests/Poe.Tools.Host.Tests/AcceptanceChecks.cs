@@ -156,6 +156,10 @@ internal static class AcceptanceChecks
               (await endpoint.HandleAsync(Post(tokenA.Value, Init("2025-11-25", "x"), contentType: "application/json-seq"))).Status == 415, "a non-JSON content type is refused");
         check((await endpoint.HandleAsync(Post(tokenA.Value, Init("2025-11-25", "x"), accept: "text/event-stream"))).Status == 406 &&
               (await endpoint.HandleAsync(Post(tokenA.Value, Init("2025-11-25", "x"), accept: null))).Status == 406, "an Accept that excludes JSON is refused");
+        foreach (var declined in new[] { "application/json;q=0, text/event-stream", "application/json; q=0.000, */*;q=1", "*/*;q=0", "application/*;q=0, text/event-stream",
+            "*/*;q=1, application/json;q=0", "application/json;q=x", "application/json;q=1.5", "application/json;q=-1", "text/event-stream, */*;q=0" })
+            check((await endpoint.HandleAsync(Post(tokenA.Value, Init("2025-11-25", "x"), accept: declined))).Status == 406 && host.HttpSession(tokenA.Value, "x") is null,
+                "an Accept that declines JSON (or has a malformed quality) is refused before any session: " + declined);
         check((await endpoint.HandleAsync(Post(tokenA.Value, null, raw: new byte[McpHttpEndpoint.MaxBody + 1]))).Status == 413, "a body over 8 KiB is refused");
         check(source.Calls == reads && host.HttpSession(tokenA.Value, "x") is null, "transport refusals read nothing and open no session");
 
@@ -193,6 +197,14 @@ internal static class AcceptanceChecks
               (await endpoint.HandleAsync(Post(tokenA.Value, null, claude, "2025-11-25", raw: "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}"u8.ToArray()))).Status == 400 &&
               (await endpoint.HandleAsync(Post(tokenA.Value, null, claude, "2025-11-25", raw: "{not json"u8.ToArray()))).Status == 400,
             "a batch, a response or invalid JSON is not accepted");
+
+        foreach (var acceptable in new[] { "application/json;q=0.5, text/event-stream;q=1", "text/event-stream, application/*;q=0.1", "*/*", "application/json;q=0, application/json;q=1" })
+        {
+            var ok = await endpoint.HandleAsync(Post(tokenB.Value, Init("2025-11-25", "q"), accept: acceptable));
+            bool opened = ok.Status == 200 && ok.SessionId is not null;
+            if (opened) host.DropHttpSession(tokenB.Value, ok.SessionId!);
+            check(opened, "an Accept that takes JSON at a nonzero quality is served: " + acceptable);
+        }
 
         // ---- Cross-room and confused deputy ----
         string Text(McpHttpResponse r) => Body(r).GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
@@ -490,6 +502,12 @@ internal static class AcceptanceChecks
             ("a pinned -c replaced by a duplicate", CSeat(a => { a[a.IndexOf("agents.enabled=false")] = "cloud.skills.enabled=false"; return a; })), ("apps enabled", CSeat(a => { int i = a.IndexOf("apps"); a.RemoveRange(i - 1, 2); return a; })),
             ("no trailing -", CSeat(a => a.SkipLast(1).ToList())), ("a first argument other than exec", CSeat(a => { a[0] = "review"; return a; })), ("two models", CSeat(a => { a.InsertRange(1, ["-m", "a", "--model", "b"]); return a; })) })
             check(X(CodexArgs(), seat) == "mount.seat", "a Codex seat vector outside the pinned grammar is refused: " + name);
+        foreach (var feature in new[] { "apps", "multi_agent", "unified_exec", "shell_tool", "view_image", "goals", "image_generation", "hooks", "sleep_tool", "plugins", "code_mode_host" })
+        {
+            var seat = CSeat(a => { int i = a.IndexOf(feature); a.RemoveRange(i - 1, 2); return a; });
+            var fin = CodexArgs(); int j = fin.IndexOf(feature); fin.RemoveRange(j - 1, 2);
+            check(X(fin, seat) == "mount.seat", "a seat and final vector that both omit --disable " + feature + " are refused");
+        }
         check(ToolMount.Check(ToolClient.Codex, CodexSeat, SeatEnv(ToolClient.Codex), CodexArgs(), new Dictionary<string, string?>(CodexEnv()) { ["CODEX_HOME"] = @"C:\x" }, url, token, tools) == "mount.environment" &&
               ToolMount.Check(ToolClient.Codex, CodexSeat, SeatEnv(ToolClient.Claude), CodexArgs(), CodexEnv(), url, token, tools) == "mount.seat-environment",
             "the Codex environment is the Codex seat environment plus the token, nothing else");

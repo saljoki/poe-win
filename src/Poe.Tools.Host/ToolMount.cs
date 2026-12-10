@@ -123,6 +123,10 @@ public static partial class ToolMount
     static readonly HashSet<string> CodexOverrides = new(StringComparer.Ordinal) {
         "web_search=\"disabled\"", "tools.experimental_request_user_input.enabled=false", "cloud.skills.enabled=false", "agents.enabled=false" };
 
+    // Every feature the pinned NativeInvocation vector disables (Codex 0.173.0); a seat must disable all of them.
+    static readonly HashSet<string?> CodexDisables = new(StringComparer.Ordinal) {
+        "apps", "multi_agent", "unified_exec", "shell_tool", "view_image", "goals", "image_generation", "hooks", "sleep_tool", "plugins", "code_mode_host" };
+
     static readonly Dictionary<string, Flag> CodexGrammar = new(StringComparer.Ordinal) {
         ["--strict-config"] = new(0, _ => true), ["--json"] = new(0, _ => true), ["--ephemeral"] = new(0, _ => true),
         ["--skip-git-repo-check"] = new(0, _ => true), ["--sandbox"] = new(1, v => v == "read-only"),
@@ -166,7 +170,7 @@ public static partial class ToolMount
         if (Parse(seat, 1, seat.Count - 1, CodexGrammar) is not { } parsed) return false;
         if (parsed.Count(p => p.Flag is "-m" or "--model") > 1) return false;
         var disabled = parsed.Where(p => p.Flag == "--disable").Select(p => p.Value).ToHashSet(StringComparer.Ordinal);
-        return disabled.Contains("plugins") && disabled.Contains("apps") && parsed.Count(p => p.Flag == "-c") == CodexOverrides.Count &&
+        return CodexDisables.IsSubsetOf(disabled) && parsed.Count(p => p.Flag == "-c") == CodexOverrides.Count &&
             parsed.Where(p => p.Flag == "-c").Select(p => p.Value).Distinct(StringComparer.Ordinal).Count() == CodexOverrides.Count;
     }
 

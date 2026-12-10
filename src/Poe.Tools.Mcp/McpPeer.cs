@@ -123,15 +123,15 @@ public sealed class McpPeer(ReadGateway gateway)
                 return Success(new {tools});
             }
             if (method!="tools/call") return Error(-32601,"Method not found");
-            if (!Params(args,["name","arguments"]) || !String(args,"name")) return Error(-32602,"Invalid parameters");
+            // `arguments` is optional in the schema; a missing one reaches tool input validation below.
+            if (!Params(args,["name"],"arguments") || !String(args,"name")) return Error(-32602,"Invalid parameters");
             string tool=args.GetProperty("name").GetString()!;
             if (!ReadGateway.Parameters.TryGetValue(tool,out var parameter)) return Error(-32602,"Tool unavailable");
             // 2025-11-25 (SEP-1303): input validation errors are tool execution errors, so the model can correct itself.
             // 2025-06-18 keeps them as protocol errors. An unknown tool is a protocol error in both.
             bool toolErrors=NegotiatedVersion=="2025-11-25";
             JsonElement Invalid()=>toolErrors?Success(new {isError=true,content=new[]{new {type="text",text="read.invalid"}}}):Error(-32602,"Invalid arguments");
-            var input=args.GetProperty("arguments");
-            if (!Shape(input,[parameter]) || !String(input,parameter)) { if (toolErrors) gateway.Audit(tool,"read.invalid"); return Invalid(); }
+            if (!args.TryGetProperty("arguments",out var input) || !Shape(input,[parameter]) || !String(input,parameter)) { if (toolErrors) gateway.Audit(tool,"read.invalid"); return Invalid(); }
             var request=gateway.Bind(tool,parameter,input.GetProperty(parameter).GetString()!);
             using var stop=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             string key=IdKey(rpcId);

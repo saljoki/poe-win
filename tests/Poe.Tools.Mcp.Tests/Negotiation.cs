@@ -84,6 +84,16 @@ internal static class Negotiation
                         : Code(bad) == -32602,
                     label + ": an argument error is " + (client.Expected == "2025-11-25" ? "a tool execution error (SEP-1303)" : "a protocol error"));
                 check(f.Calls == calls && Code(await Rpc(f, "tools/call", new { name = "shell", arguments = new { } })) == -32602, label + ": an unknown tool is a protocol error and nothing runs");
+                var omitted = await Rpc(f, "tools/call", new { name = "fixture_read" });
+                check(client.Expected == "2025-11-25"
+                        ? omitted!.Value.GetProperty("result").GetProperty("isError").GetBoolean() && omitted.Value.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString() == "read.invalid"
+                        : Code(omitted) == -32602,
+                    label + ": omitted arguments are " + (client.Expected == "2025-11-25" ? "a tool execution error" : "a protocol error"));
+                var notObject = await Rpc(f, "tools/call", new { name = "fixture_read", arguments = "notes/readme.txt" });
+                check(client.Expected == "2025-11-25"
+                        ? notObject!.Value.GetProperty("result").GetProperty("isError").GetBoolean()
+                        : Code(notObject) == -32602, label + ": a non-object arguments member is " + (client.Expected == "2025-11-25" ? "a tool execution error" : "a protocol error"));
+                check(f.Calls == calls && Code(await Rpc(f, "tools/call", new { arguments = new { path = "x" } })) == -32602, label + ": a call without a tool name is a protocol error and nothing runs");
             }
 
         {
