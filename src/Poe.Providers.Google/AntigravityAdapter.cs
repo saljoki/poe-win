@@ -179,8 +179,10 @@ public sealed class AntigravityAdapter : IProviderAdapter
         var launch = Guid.NewGuid();
         AntigravityUsageAdmission admission;
         try { admission = usageHold.TryBegin(owner, launch); }
-        catch (Exception) { return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold-unavailable"); }
-        if (admission != AntigravityUsageAdmission.Admitted) return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold");
+        // The outcome is unknown: the store may have committed the admission before failing to acknowledge it. This
+        // instance latches held, and a reconstructed adapter sees the unended launch under this owner as foreign.
+        catch (Exception) { Volatile.Write(ref latched, 1); return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold-unavailable"); }
+        if (admission != AntigravityUsageAdmission.Admitted) { return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold"); }
         bool limited = false;
         try
         {

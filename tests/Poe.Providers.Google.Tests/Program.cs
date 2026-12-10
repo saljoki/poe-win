@@ -337,6 +337,21 @@ try
             Check(first.GetAwaiter().GetResult() is { Status: TurnStatus.Cancelled } && hangingHold.Pending.Count == 0,
                 "usage hold: a cancelled launch records its end");
         }
+        // Codex's case: the store commits the admission and loses its acknowledgement. Neither this adapter nor a
+        // reconstructed one launches until the host recovers the store.
+        var lostAck = new TestHold { LoseAdmitAckOnce = true };
+        var afterLostAck = new FixtureLauncher(prompt, root, "success");
+        var sameInstance = new AntigravityAdapter(agent, Approved, afterLostAck, clock, lostAck);
+        Check(Invoke(sameInstance, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold-unavailable" } &&
+              Invoke(sameInstance, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && afterLostAck.Lines.Count == 0 && lostAck.Pending.Count == 1,
+            "usage hold: an admission committed with a lost acknowledgement holds the same adapter (zero launches)");
+        var reconstructed = new AntigravityAdapter(agent, Approved, afterLostAck, clock, lostAck);
+        Check(Invoke(reconstructed, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && afterLostAck.Lines.Count == 0 &&
+              reconstructed.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
+            "usage hold: the unresolved admission also holds a reconstructed adapter (zero launches)");
+        lostAck.Recover();
+        Check(Invoke(reconstructed, Turn(agent, "r")) is { Status: TurnStatus.Success } && afterLostAck.Lines.Count == 1 && lostAck.Pending.Count == 0,
+            "usage hold: after the host's explicit recovery the reconstructed seat launches again");
         // Codex's race: a hold commits after the adapter's first read and before the admission. Admission is atomic, so
         // nothing launches.
         var raced = new TestHold();
@@ -486,7 +501,7 @@ namespace GoogleProviderChecks
 
     internal sealed class TestHold : IAntigravityUsageHold
     {
-        public bool Held, FailRead, FailBegin, FailEnd;
+        public bool Held, FailRead, FailBegin, FailEnd, LoseAdmitAckOnce;
         public readonly Dictionary<Guid, Guid> Pending = [];
         // Runs inside the admission transaction, before its decision: models another turn's result committing meanwhile.
         public Action? BeforeAdmit;
@@ -498,6 +513,8 @@ namespace GoogleProviderChecks
             if (Held) return AntigravityUsageAdmission.Held;
             if (Pending.Values.Any(o => o != owner)) return AntigravityUsageAdmission.ForeignLaunch;
             Pending[launch] = owner;
+            // Committed, but the acknowledgement is lost on its way back to the adapter.
+            if (LoseAdmitAckOnce) { LoseAdmitAckOnce = false; throw new IOException("commit acknowledgement lost"); }
             return AntigravityUsageAdmission.Admitted;
         }
         public void End(Guid launch, bool usageLimited) { if (FailEnd) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
