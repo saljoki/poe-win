@@ -417,7 +417,7 @@ Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no clie
     Check((await new GrokAdapter(registration, Both, unbegun, null, noBegin).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold-unavailable" } &&
           unbegun.Calls == 0, "usage hold: if the launch cannot be recorded as begun, nothing is launched");
     var crashed = new TestHold();
-    crashed.Pending.Add(Guid.NewGuid());
+    crashed.Pending[Guid.NewGuid()] = Guid.NewGuid();
     Check((await new GrokAdapter(registration, Both, unbegun, null, crashed).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } &&
           unbegun.Calls == 0, "usage hold: a launch an earlier process began and never ended (a crash) holds the seat until recovery");
     var cleanEnds = new TestHold();
@@ -434,6 +434,29 @@ Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no clie
         Check(slowHold.Pending.Count == 1 && !concurrent.UsageHeld, "usage hold: this adapter's own launch in flight does not hold it");
         cancelSlow.Cancel();
         Check((await first).Status == TurnStatus.Cancelled && slowHold.Pending.Count == 0, "usage hold: a cancelled launch records its end");
+    }
+    // Codex's race: a hold commits after the first read and before the admission. Admission is atomic: zero launches.
+    var raced = new TestHold();
+    raced.BeforeAdmit = () => raced.Held = true;
+    var racing = new FakeLauncher();
+    Check((await new GrokAdapter(registration, Both, racing, null, raced).InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } &&
+          racing.Calls == 0 && raced.Pending.Count == 0, "usage hold: a hold committed between the first read and the admission stops the turn with zero launches");
+    var foreignLaunch = new TestHold();
+    foreignLaunch.BeforeAdmit = () => foreignLaunch.Pending[Guid.NewGuid()] = Guid.NewGuid();
+    Check((await new GrokAdapter(registration, Both, racing, null, foreignLaunch).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && racing.Calls == 0,
+        "usage hold: another adapter's unended launch recorded before the admission stops the turn with zero launches");
+    var manual = new ManualClock(DateTimeOffset.UtcNow);
+    var slowWrite = new TestHold();
+    slowWrite.BeforeAdmit = () => manual.Now += TimeSpan.FromMinutes(10);
+    Check((await new GrokAdapter(registration, Both, racing, manual, slowWrite).InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.TimedOut } &&
+          racing.Calls == 0 && slowWrite.Pending.Count == 0,
+        "usage hold: a turn whose deadline passed during the admission write times out with zero launches, and its end is recorded");
+    using (var late = new CancellationTokenSource())
+    {
+        var cancelling = new TestHold();
+        cancelling.BeforeAdmit = late.Cancel;
+        Check((await new GrokAdapter(registration, Both, racing, null, cancelling).InvokeAsync(Turn(registration), late.Token)) is { Status: TurnStatus.Cancelled } &&
+              racing.Calls == 0 && cancelling.Pending.Count == 0, "usage hold: a turn cancelled during the admission write launches nothing, and its end is recorded");
     }
     var signin = new FakeLauncher { Status = TurnStatus.AuthRequired };
     var unheld = new GrokAdapter(registration, Both, signin);
@@ -510,4 +533,10 @@ sealed class HangingLauncher : ITurnLauncher
         await Task.Delay(Timeout.Infinite, cancellation);
         throw new InvalidOperationException("unreachable");
     }
+}
+
+sealed class ManualClock(DateTimeOffset start) : TimeProvider
+{
+    public DateTimeOffset Now = start;
+    public override DateTimeOffset GetUtcNow() => Now;
 }

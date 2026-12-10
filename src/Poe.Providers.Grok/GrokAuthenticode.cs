@@ -43,10 +43,25 @@ internal static class GrokAuthenticode
             if (rdn.HasMultipleElements) return null;
             string type = rdn.GetSingleElementType().Value switch {
                 "2.5.4.6" => "C", "2.5.4.8" => "ST", "2.5.4.7" => "L", "2.5.4.10" => "O", "2.5.4.11" => "OU", "2.5.4.3" => "CN", var oid => oid ?? "?" };
-            parts.Add(type + "=" + rdn.GetSingleElementValue());
+            parts.Add(type + "=" + Escape(rdn.GetSingleElementValue() ?? ""));
         }
         parts.Sort(StringComparer.Ordinal);
         return string.Join(", ", parts);
+    }
+
+    // RFC 4514 escaping of an attribute value, so a value holding a separator ("X Corp., ST=Texas") can never read as two
+    // parts: the joined set stays an exact structural comparison of type/value pairs.
+    static string Escape(string value)
+    {
+        var text = new System.Text.StringBuilder(value.Length);
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c is ',' or '+' or '"' or '\\' or '<' or '>' or ';' or '=' || (c is ' ' or '#' && i == 0) || (c == ' ' && i == value.Length - 1))
+                text.Append('\\');
+            if (char.IsControl(c)) text.Append('\\').Append(((int)c).ToString("x2")); else text.Append(c);
+        }
+        return text.ToString();
     }
 
     const int NoSignature = unchecked((int)0x800B0100), SubjectFormUnknown = unchecked((int)0x800B0003), ProviderUnknown = unchecked((int)0x800B0001);
