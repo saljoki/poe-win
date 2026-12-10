@@ -62,8 +62,11 @@ public sealed class McpHttpEndpoint
         return string.Equals(media, "application/json", StringComparison.OrdinalIgnoreCase);
     }
 
-    // RFC 9110 §12.5.1: the most specific range that matches application/json decides, and a quality of 0 declines it.
-    // A malformed quality value makes the whole header unacceptable (fail closed).
+    // RFC 9110 §12.5.1, matched against the representation actually sent: bare application/json, with no media
+    // parameters. A range with a media parameter (profile, charset, ...) names another representation and does not match.
+    // Among matching ranges the most specific decides (application/json, then application/*, then */*); a quality of 0
+    // declines. A malformed or repeated quality makes the whole header unacceptable (fail closed). Parameters after q are
+    // accept extensions and are ignored.
     static bool AcceptsJson(string? accept)
     {
         if (accept is null) return false;
@@ -74,16 +77,23 @@ public sealed class McpHttpEndpoint
             string media = parts[0].Trim().ToLowerInvariant();
             int specificity = media switch { "application/json" => 2, "application/*" => 1, "*/*" => 0, _ => -1 };
             double q = 1;
+            bool weighted = false, parameterised = false;
             foreach (var parameter in parts.Skip(1))
             {
                 var pair = parameter.Split('=', 2);
-                if (!string.Equals(pair[0].Trim(), "q", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.Equals(pair[0].Trim(), "q", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!weighted) parameterised = true;
+                    continue;
+                }
                 string value = pair.Length == 2 ? pair[1].Trim() : "";
-                if (!System.Text.RegularExpressions.Regex.IsMatch(value, @"\A(0(\.[0-9]{0,3})?|1(\.0{0,3})?)\z")) return false;
+                if (weighted || !System.Text.RegularExpressions.Regex.IsMatch(value, @"\A(0(\.[0-9]{0,3})?|1(\.0{0,3})?)\z")) return false;
+                weighted = true;
                 q = double.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
             }
+            if (specificity < 0 || parameterised) continue;
             // Among equally specific ranges, the highest quality wins.
-            if (specificity > best || (specificity == best && specificity >= 0 && q > quality)) { if (specificity >= 0) { best = specificity; quality = q; } }
+            if (specificity > best || (specificity == best && q > quality)) { best = specificity; quality = q; }
         }
         return best >= 0 && quality > 0;
     }
