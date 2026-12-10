@@ -48,10 +48,12 @@ public sealed class AntigravityAdapter : IProviderAdapter
     readonly ITurnLauncher launcher;
     readonly TimeProvider clock;
     readonly string profile;
-    // The seat's durable usage-limit hold (see IAntigravityUsageHold), plus a latch for this instance if the store fails
-    // to record a new hold. While either is set, no room's turn is launched.
+    // The seat's durable usage-limit hold (see IAntigravityUsageHold). Every launch is recorded as begun before it starts and as ended
+    // after; a launch that was never recorded as ended (a failed write, or a crash) keeps the seat held for every adapter
+    // over the same store until the host recovers it. latched also stops this instance after a failed write.
     readonly IAntigravityUsageHold usageHold;
     int latched;
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> inFlight = new();
 
     // Public callers get the fixture route only: the launcher is a test double and the profile is fixture.antigravity.
     // The fixture route may keep its hold in memory; the native factories below require the host's durable store.
@@ -137,22 +139,21 @@ public sealed class AntigravityAdapter : IProviderAdapter
 
     // Whether this seat is paused after a usage-limit stop: this instance's latch or the durable store. A store that cannot
     // be read counts as held, so an unknown state never launches. Only the host releases a hold, in its own store.
+    // Held when the store records a hold, when it records a launch that is not one of this instance's own in-flight
+    // launches (an earlier adapter's launch whose end was never recorded), when this instance failed to record an end, or
+    // when the store cannot be read. Only the host clears a hold or an unended launch, after operator recovery.
     internal bool UsageHeld
     {
         get
         {
             if (Volatile.Read(ref latched) != 0) return true;
-            try { return usageHold.IsHeld(); }
+            try
+            {
+                var state = usageHold.Read();
+                return state is null || state.Held || state.Pending.Any(id => !inFlight.ContainsKey(id));
+            }
             catch (Exception) { return true; }
         }
-    }
-
-    // Recorded durably by the host. If the store cannot record it, this instance latches held for its lifetime, so it never
-    // launches again; a store that later reads as not held cannot undo a hold it failed to record.
-    void SetHold()
-    {
-        try { usageHold.Hold(); }
-        catch (Exception) { Volatile.Write(ref latched, 1); }
     }
 
     public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken cancellation)
@@ -170,41 +171,66 @@ public sealed class AntigravityAdapter : IProviderAdapter
             return Stop(TurnStatus.Denied, "room.export-not-approved");
         if (UsageHeld) return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold");
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled);
-        TimeSpan remaining = request.DeadlineUtc - clock.GetUtcNow();
+        var remaining = request.DeadlineUtc - clock.GetUtcNow();
         if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut);
-        var limit = TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds);
-        using var deadline = new CancellationTokenSource(remaining < limit ? remaining : limit, clock);
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
+        // Recorded durably before anything starts; if it cannot be recorded, nothing is launched.
+        var launch = Guid.NewGuid();
+        inFlight[launch] = 0;
+        try { usageHold.Begin(launch); }
+        catch (Exception) { inFlight.TryRemove(launch, out _); return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold-unavailable"); }
+        bool limited = false;
         try
         {
-            var result = await launcher.LaunchAsync(Effective, request, stop.Token);
-            result.Validate();
-            if (result.Status == TurnStatus.UsageLimited) SetHold();
-            // An Unknown outcome is kept as it is, whatever fired meanwhile (Amendment 3).
-            if (result.Status == TurnStatus.Unknown) return result;
-            stop.Token.ThrowIfCancellationRequested();
-            return result;
+            var limit = TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds);
+            using var deadline = new CancellationTokenSource(remaining < limit ? remaining : limit, clock);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
+            try
+            {
+                var result = await launcher.LaunchAsync(Effective, request, stop.Token);
+                result.Validate();
+                limited = result.Status == TurnStatus.UsageLimited;
+                // An Unknown outcome is kept as it is, whatever fired meanwhile (Amendment 3).
+                if (result.Status == TurnStatus.Unknown) return result;
+                stop.Token.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            { return Stop(cancellation.IsCancellationRequested ? TurnStatus.Cancelled : TurnStatus.TimedOut); }
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
-        { return Stop(cancellation.IsCancellationRequested ? TurnStatus.Cancelled : TurnStatus.TimedOut); }
+        finally
+        {
+            // Recorded durably; a usage-limit stop also records the hold. If the end cannot be recorded, the launch stays
+            // recorded as begun in the store (so every later adapter is held) and this instance latches held.
+            try { usageHold.End(launch, limited); inFlight.TryRemove(launch, out _); }
+            catch (Exception) { Volatile.Write(ref latched, 1); }
+        }
     }
 
     static TurnResult Stop(TurnStatus status, string? code = null) => new(status, null, null, code, []);
 }
 
-// The seat's usage-limit hold, kept by the host (C27) in durable storage that survives restarts. Hold() must record the
-// hold before returning; IsHeld() reports it. Only the host clears it, after the operator confirms the plan's quota has
-// reset. An exception from either call is treated as held. The native seat factories require one; there is no default.
+// The seat's usage-limit hold, kept by the host (C27) in durable storage that survives restarts and lies outside any
+// restorable volume. Begin records a launch before it starts; End records its end and, for a usage-limit stop, the hold.
+// Each must be durable before it returns and must throw if it cannot be. Read reports the hold and every launch begun but
+// not ended, and must throw if it cannot read them. The adapter launches nothing while the store records a hold or an
+// unended launch of another adapter, or cannot be read. Only the host clears either, after the operator has reviewed the
+// unended launches and the plan's quota has reset. The native seat factories require a store; there is no default.
 public interface IAntigravityUsageHold
 {
-    bool IsHeld();
-    void Hold();
+    AntigravityUsageHoldState Read();
+    void Begin(Guid launch);
+    void End(Guid launch, bool usageLimited);
 }
+
+public sealed record AntigravityUsageHoldState(bool Held, IReadOnlyCollection<Guid> Pending);
 
 // The fixture route's hold: in memory, for offline use only.
 sealed class MemoryUsageHold : IAntigravityUsageHold
 {
-    int held;
-    public bool IsHeld() => Volatile.Read(ref held) != 0;
-    public void Hold() => Volatile.Write(ref held, 1);
+    readonly object gate = new();
+    readonly HashSet<Guid> pending = [];
+    bool held;
+    public AntigravityUsageHoldState Read() { lock (gate) return new(held, [.. pending]); }
+    public void Begin(Guid launch) { lock (gate) pending.Add(launch); }
+    public void End(Guid launch, bool usageLimited) { lock (gate) { pending.Remove(launch); held |= usageLimited; } }
 }

@@ -127,6 +127,9 @@ internal static class Acceptance
             using var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             return Authenticode.Verify(held, path);
         }
+        check(Authenticode.RdnSet(new System.Security.Cryptography.X509Certificates.X500DistinguishedName("CN=X Corp., O=X Corp., L=Bastrop, S=Texas, C=US")) ==
+                  "C=US, CN=X Corp., L=Bastrop, O=X Corp., ST=Texas",
+            "signature: a signer's distinguished name is compared as a set of parts, as xAI's installer compares it");
         if (!OperatingSystem.IsWindows())
         {
             check(Verify(unsigned) == AuthenticodeResult.NotAvailable &&
@@ -151,6 +154,13 @@ internal static class Acceptance
         }
         check(signed is { Status: "valid" } && signed.Publisher is { } publisher && publisher.Contains("Microsoft", StringComparison.Ordinal) && signed.Thumbprint is { Length: 40 },
             "signature: a Microsoft-signed file on the runner verifies offline on Windows, with its signer");
+#pragma warning disable SYSLIB0057 // Test-only cross-check against the certificate embedded in the file.
+        using (var embedded = new System.Security.Cryptography.X509Certificates.X509Certificate2(
+            System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(signedPath ?? candidates[0])))
+#pragma warning restore SYSLIB0057
+            check(signed is { Timestamped: true, Subject: { } subject } && subject.Contains("CN=Microsoft Corporation", StringComparison.Ordinal) &&
+                  signed.Thumbprint == embedded.Thumbprint && subject == Authenticode.RdnSet(embedded.SubjectName),
+                "signature: the signer, its thumbprint, subject and timestamp come from the same verification of the held file");
         signedPath ??= candidates[0];
         check(Verify(unsigned).Status == "unsigned", "signature: an unsigned file is reported unsigned");
         string tampered = Path.Combine(dir, "tampered.dll");

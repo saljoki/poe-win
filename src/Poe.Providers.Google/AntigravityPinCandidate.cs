@@ -45,7 +45,7 @@ public sealed partial record AntigravityPinCandidate(
     // The candidate for the review PR. It holds no credential: a path, hashes, a version and a signer name.
     public string ToJson() => JsonSerializer.Serialize(new {
         kind = "antigravity-pin-candidate", ExecutablePath, Length, Version, Sha256, Sha512, Manifest,
-        Signature = new { Signature.Status, Signature.Publisher, Signature.Thumbprint }, InspectedUtc, Refusals,
+        Signature = new { Signature.Status, Signature.Publisher, Signature.Thumbprint, Signature.Subject, Signature.Timestamped }, InspectedUtc, Refusals,
         ReadyForReview, PinSource = PinSource() }, Output);
 
     public static AntigravityPinCandidate Inspect(string executable, string versionOutput, byte[]? manifest, DateTimeOffset now) =>

@@ -280,7 +280,7 @@ try
         Check(again is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
               otherRoom is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && limited.Lines.Count == 1,
             "usage hold: later turns, in this room or another, are deferred as UsageLimited without launching (no probe of a spent quota)");
-        store.Held = false;
+        store.Recover();
         Check(!held.UsageHeld && Invoke(held, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && limited.Lines.Count == 2,
             "usage hold: only the host's release in its store lets the next turn launch");
         var restored = new FixtureLauncher(prompt, root, "success");
@@ -292,12 +292,51 @@ try
         Check(Invoke(broken, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && unreadable.Lines.Count == 0 &&
               broken.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
             "usage hold: a store that cannot be read counts as held, so nothing launches");
-        var unrecorded = new TestHold { FailWrite = true };
+        var unrecorded = new TestHold { FailEnd = true };
         var limitedAgain = new FixtureLauncher(prompt, root, "quota-after-init");
         var latching = new AntigravityAdapter(agent, Approved, limitedAgain, clock, unrecorded);
         Check(Invoke(latching, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && !unrecorded.Held &&
               Invoke(latching, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && limitedAgain.Lines.Count == 1,
             "usage hold: if the store fails to record the hold, the adapter still never launches again");
+        // Codex's reproduction: the end of that launch was never recorded, so a new adapter over the same store (a restart)
+        // must not launch either, until the host recovers the store.
+        var successAfterRestart = new FixtureLauncher(prompt, root, "success");
+        var rebuilt = new AntigravityAdapter(agent, Approved, successAfterRestart, clock, unrecorded);
+        Check(unrecorded.Pending.Count == 1 && Invoke(rebuilt, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
+              Invoke(rebuilt, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && successAfterRestart.Lines.Count == 0 &&
+              rebuilt.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
+            "usage hold: after a failed hold write, a reconstructed adapter over the same store launches nothing (zero launches)");
+        unrecorded.Recover();
+        Check(Invoke(rebuilt, Turn(agent, "r")) is { Status: TurnStatus.Success } && successAfterRestart.Lines.Count == 1,
+            "usage hold: only the host's explicit recovery of the store lets the reconstructed seat launch again");
+        var unbegun = new FixtureLauncher(prompt, root, "success");
+        var noBegin = new TestHold { FailBegin = true };
+        Check(Invoke(new AntigravityAdapter(agent, Approved, unbegun, clock, noBegin), Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold-unavailable" } &&
+              unbegun.Lines.Count == 0 && noBegin.Pending.Count == 0,
+            "usage hold: if the launch cannot be recorded as begun, nothing is launched");
+        var cleanEnds = new TestHold();
+        var ordinary = new FixtureLauncher(prompt, root, "success");
+        var normal = new AntigravityAdapter(agent, Approved, ordinary, clock, cleanEnds);
+        Check(Invoke(normal, Turn(agent, "r")) is { Status: TurnStatus.Success } && cleanEnds.Pending.Count == 0 && !cleanEnds.Held &&
+              Invoke(new AntigravityAdapter(agent, Approved, ordinary, clock, cleanEnds), Turn(agent, "r")) is { Status: TurnStatus.Success },
+            "usage hold: a completed turn records its end, so a reconstructed adapter is not held");
+        var crashed = new TestHold();
+        crashed.Pending.Add(Guid.NewGuid());
+        var afterCrash = new FixtureLauncher(prompt, root, "success");
+        Check(Invoke(new AntigravityAdapter(agent, Approved, afterCrash, clock, crashed), Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && afterCrash.Lines.Count == 0,
+            "usage hold: a launch an earlier process began and never ended (a crash) holds the seat until recovery");
+        var hangingHold = new TestHold();
+        var slow = new HangingLauncher();
+        var concurrent = new AntigravityAdapter(agent, Approved, slow, clock, hangingHold);
+        using (var cancelSlow = new CancellationTokenSource())
+        {
+            var first = concurrent.InvokeAsync(Turn(agent, "r"), cancelSlow.Token);
+            slow.Started.Task.GetAwaiter().GetResult();
+            Check(hangingHold.Pending.Count == 1 && !concurrent.UsageHeld, "usage hold: this adapter's own launch in flight does not hold it");
+            cancelSlow.Cancel();
+            Check(first.GetAwaiter().GetResult() is { Status: TurnStatus.Cancelled } && hangingHold.Pending.Count == 0,
+                "usage hold: a cancelled launch records its end");
+        }
         var signin = new FixtureLauncher(prompt, root, "signin-before-init");
         var unheld = new AntigravityAdapter(agent, Approved, signin, clock);
         Check(Invoke(unheld, Turn(agent, "r")) is { Status: TurnStatus.AuthRequired } && !unheld.UsageHeld && Invoke(unheld, Turn(agent, "r")) is { Status: TurnStatus.AuthRequired } &&
@@ -421,9 +460,13 @@ namespace GoogleProviderChecks
 
     internal sealed class TestHold : IAntigravityUsageHold
     {
-        public bool Held, FailRead, FailWrite;
-        public bool IsHeld() => FailRead ? throw new IOException("store unreadable") : Held;
-        public void Hold() { if (FailWrite) throw new IOException("store unwritable"); Held = true; }
+        public bool Held, FailRead, FailBegin, FailEnd;
+        public readonly HashSet<Guid> Pending = [];
+        public AntigravityUsageHoldState Read() => FailRead ? throw new IOException("store unreadable") : new(Held, [.. Pending]);
+        public void Begin(Guid launch) { if (FailBegin) throw new IOException("store unwritable"); Pending.Add(launch); }
+        public void End(Guid launch, bool usageLimited) { if (FailEnd) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
+        // The host's recovery after operator review: clears the hold and every unended launch.
+        public void Recover() { Held = false; Pending.Clear(); FailEnd = false; }
     }
 
     internal sealed class HangingLauncher : ITurnLauncher
