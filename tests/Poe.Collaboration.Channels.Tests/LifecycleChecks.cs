@@ -148,3 +148,80 @@ internal static partial class TransportChecks
         finally { Directory.Delete(dir, true); }
     }
 }
+
+// Codex review 6284836025: the enrollment credential is pinned for the whole binding.
+internal static partial class TransportChecks
+{
+    static async Task EnrollmentPinning(Action<bool, string> check)
+    {
+        const string lane = "Lifecycle/enrollment";
+        string dir = Directory.CreateTempSubdirectory("poe-c22-pin-").FullName;
+        try
+        {
+            var clock = new ManualClock();
+            var http = new FakeHttp();
+            var secrets = new MemorySecrets();
+            var tg = new Tg(clock);
+            var wa = new Wa(clock);
+            var tgName = new ChannelSecretName(ChatChannel.Telegram, "rooms-telegram");
+            var waName = new ChannelSecretName(ChatChannel.WhatsApp, "rooms-whatsapp");
+            foreach (var (change, title) in new (Action, string)[] { (() => secrets.Delete(tgName), "deleted"), (() => secrets.Put(tgName, TgOther), "rotated") })
+            {
+                secrets.Put(tgName, TgToken);
+                var c = ChannelEnrollment.Challenge(clock);
+                http.Clear();
+                http.On("getMe", 200, Tg.Me()).On("getUpdates", _ =>
+                {
+                    change();
+                    return Task.FromResult(FakeHttp.Response(200, Tg.Ok(tg.Update(1, Creator, c.Code))));
+                });
+                string cursor = Path.Combine(dir, "tg-" + title + ".cursor");
+                var outcome = await ChannelEnrollment.BindTelegramAsync("rooms-telegram", c, cursor, secrets, ReservedLanes.None, http, clock: clock);
+                check(outcome is { Status: EnrollmentStatus.Refused, Reason: "credential-changed", Record: null } && !File.Exists(cursor),
+                    $"{lane}: a Telegram credential {title} during the poll binds nothing and seeds no cursor");
+                secrets.Put(tgName, TgToken);
+                c = ChannelEnrollment.Challenge(clock);
+                http.Clear();
+                http.On("getMe", _ => { change(); return Task.FromResult(FakeHttp.Response(200, Tg.Me())); });
+                http.On("getUpdates", 200, Tg.Ok(tg.Update(2, Creator, c.Code)));
+                outcome = await ChannelEnrollment.BindTelegramAsync("rooms-telegram", c, cursor, secrets, ReservedLanes.None, http, clock: clock);
+                check(outcome.Reason == "credential-changed" && http.Count("getUpdates") == 0 && !File.Exists(cursor),
+                    $"{lane}: a Telegram credential {title} during getMe sends no poll");
+            }
+            foreach (var (change, title) in new (Action, string)[] { (() => secrets.Delete(waName), "deleted"), (() => secrets.Put(waName, WaOther), "rotated") })
+            {
+                secrets.Put(waName, WaKey);
+                var c = ChannelEnrollment.Challenge(clock);
+                http.Clear();
+                http.On("updates", _ =>
+                {
+                    change();
+                    return Task.FromResult(FakeHttp.Response(200, Wa.Ok(5, Agent, wa.Message("user:" + WaCreator, c.Code, "wamid.P1"))));
+                });
+                http.On("statuses", 200, "{\"success\":true}");
+                string cursor = Path.Combine(dir, "wa-poll-" + title + ".cursor");
+                var outcome = await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", c, cursor, secrets, ReservedLanes.None, http, clock: clock);
+                check(outcome is { Status: EnrollmentStatus.Refused, Reason: "credential-changed", Record: null } && http.Count("statuses") == 0 && !File.Exists(cursor),
+                    $"{lane}: a WhatsApp key {title} during the poll sends no receipt and seeds no cursor");
+                secrets.Put(waName, WaKey);
+                c = ChannelEnrollment.Challenge(clock);
+                http.Clear();
+                http.On("updates", _ => { change(); return Task.FromResult(FakeHttp.Response(204, "")); });
+                http.On("updates", 200, Wa.Ok(5, Agent, wa.Message("user:" + WaCreator, c.Code, "wamid.P3")));
+                outcome = await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", c, Path.Combine(dir, "wa-empty-" + title + ".cursor"), secrets, ReservedLanes.None,
+                    http, clock: clock);
+                check(outcome.Reason == "credential-changed" && http.Count("updates") == 1, $"{lane}: a WhatsApp key {title} during an empty poll sends no further poll");
+                secrets.Put(waName, WaKey);
+                c = ChannelEnrollment.Challenge(clock);
+                http.Clear();
+                http.On("updates", 200, Wa.Ok(5, Agent, wa.Message("user:" + WaCreator, c.Code, "wamid.P2")));
+                http.On("statuses", _ => { change(); return Task.FromResult(FakeHttp.Response(200, "{\"success\":true}")); });
+                cursor = Path.Combine(dir, "wa-receipt-" + title + ".cursor");
+                outcome = await ChannelEnrollment.BindWhatsAppAsync("rooms-whatsapp", c, cursor, secrets, ReservedLanes.None, http, clock: clock);
+                check(outcome is { Status: EnrollmentStatus.Refused, Reason: "credential-changed", Record: null } && !File.Exists(cursor) &&
+                      ChannelEnrollment.Challenge(clock) is not null, $"{lane}: a WhatsApp key {title} during receipt confirmation binds nothing and seeds no cursor");
+            }
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+}

@@ -115,6 +115,22 @@ public static class ChannelEnrollment
         public void Dispose() => Http.Dispose();
     }
 
+    // The enrollment credential is pinned at entry: before every later provider request, and again before the challenge is
+    // spent and the cursor seeded, the store must still hold exactly that credential. Deletion or rotation ends binding.
+    static void Pinned(IChannelSecretStore store, ChannelSecretName name, string? digest)
+    {
+        bool same;
+        try
+        {
+            using var secret = store.Read(name);
+            same = secret is not null && digest is not null && secret.Digest() == digest;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { same = false; }
+        if (!same) throw new CredentialChanged();
+    }
+
+    sealed class CredentialChanged : Exception;
+
     static string? Read(IChannelSecretStore store, ChannelSecretName name, out string? digest)
     {
         digest = null;
@@ -169,6 +185,7 @@ public static class ChannelEnrollment
         Uri Method(string method) => new(TelegramRoomsTransport.Endpoint + "/bot" + token + "/" + method);
         async Task<JsonElement> Call(string method, object body, int seconds)
         {
+            Pinned(store, name, digest);
             using var request = ChannelHttp.Json(HttpMethod.Post, Method(method), JsonSerializer.SerializeToUtf8Bytes(body));
             var reply = await ChannelHttp.Exchange(session.Http, request, TelegramRoomsTransport.MaxPollBytes, TimeSpan.FromSeconds(seconds + 15), cancellation, false);
             if (reply.Status is 401 or 404) throw new ChannelTransportException(TransportFault.CredentialRejected);
@@ -201,6 +218,7 @@ public static class ChannelEnrollment
                     if (d.Sender == bot || reserved.Holds(null, ChannelHttp.Invariant(d.Sender))) return new(EnrollmentStatus.Refused, "creator-invalid");
                     // The code may have expired while the response or receipt was outstanding.
                     if (Remaining(challenge, session.Clock) <= TimeSpan.Zero) return new(EnrollmentStatus.Expired, "expired");
+                    Pinned(store, name, digest);
                     if (!challenge.Spend()) return new(EnrollmentStatus.Refused, "challenge-used");
                     var record = new ChannelEnrollmentRecord(ChatChannel.Telegram, account, ChannelHttp.Invariant(bot), ChannelHttp.Invariant(d.Sender),
                         session.Clock.GetUtcNow(), id + 1);
@@ -210,6 +228,7 @@ public static class ChannelEnrollment
             return new(EnrollmentStatus.Expired, "expired");
         }
         catch (ChannelTransportException e) { return Fault(e); }
+        catch (CredentialChanged) { return new(EnrollmentStatus.Refused, "credential-changed"); }
         catch (InvalidOperationException) { return new(EnrollmentStatus.Unavailable, "provider-unavailable"); }
     }
 
@@ -235,6 +254,7 @@ public static class ChannelEnrollment
             while (Remaining(challenge, session.Clock) > TimeSpan.Zero)
             {
                 int seconds = (int)Math.Clamp(Remaining(challenge, session.Clock).TotalSeconds, 1, RoomsTransport.PollSeconds);
+                Pinned(store, name, digest);
                 using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(string.Create(CultureInfo.InvariantCulture,
                     $"{WhatsAppRoomsTransport.Endpoint}/updates?offset={offset}&limit={RoomsTransport.BatchLimit}&timeout={seconds}")));
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
@@ -261,6 +281,7 @@ public static class ChannelEnrollment
                         at < challenge.IssuedUtc.ToUnixTimeSeconds() - RoomChannel.MaxSkewSeconds || at > challenge.ExpiresUtc.ToUnixTimeSeconds()) continue;
                     if (WhatsAppRoomsTransport.ParticipantDigits(d.From) is not { } creator) return new(EnrollmentStatus.Refused, "creator-unsupported");
                     // Provider confirmation: a read receipt succeeds only for a message the agent's creator sent.
+                    Pinned(store, name, digest);
                     using var receipt = ChannelHttp.Json(HttpMethod.Post, new Uri(WhatsAppRoomsTransport.Endpoint + "/statuses"),
                         JsonSerializer.SerializeToUtf8Bytes(new { messaging_product = WhatsAppRoomsTransport.Product, status = "read", message_id = d.Id }));
                     receipt.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
@@ -270,6 +291,7 @@ public static class ChannelEnrollment
                     if (confirmed.Status != 200 || !Succeeded(confirmed.Body)) return new(EnrollmentStatus.Unavailable, "creator-unconfirmed");
                     // The code may have expired while the response or receipt was outstanding.
                     if (Remaining(challenge, session.Clock) <= TimeSpan.Zero) return new(EnrollmentStatus.Expired, "expired");
+                    Pinned(store, name, digest);
                     if (!challenge.Spend()) return new(EnrollmentStatus.Refused, "challenge-used");
                     var record = new ChannelEnrollmentRecord(ChatChannel.WhatsApp, account, agent, creator, session.Clock.GetUtcNow(), next);
                     return Seed(cursorPath, ChatChannel.WhatsApp, account, record);
@@ -279,6 +301,7 @@ public static class ChannelEnrollment
             return new(EnrollmentStatus.Expired, "expired");
         }
         catch (ChannelTransportException e) { return Fault(e); }
+        catch (CredentialChanged) { return new(EnrollmentStatus.Refused, "credential-changed"); }
         catch (InvalidOperationException) { return new(EnrollmentStatus.Unavailable, "provider-unavailable"); }
     }
 

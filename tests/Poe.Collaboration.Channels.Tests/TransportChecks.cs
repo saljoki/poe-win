@@ -38,6 +38,7 @@ internal static partial class TransportChecks
         await Mounted(check);
         await Review(check);
         await Lifecycle(check);
+        await EnrollmentPinning(check);
         string tdir = Directory.CreateTempSubdirectory("poe-c22-telemetry-").FullName;
         try { await TelemetryChecks.Run(check, TgToken, new MemorySecrets(), tdir); } finally { Directory.Delete(tdir, true); }
         Leakage(check);
