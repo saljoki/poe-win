@@ -352,6 +352,42 @@ try
         lostAck.Recover();
         Check(Invoke(reconstructed, Turn(agent, "r")) is { Status: TurnStatus.Success } && afterLostAck.Lines.Count == 1 && lostAck.Pending.Count == 0,
             "usage hold: after the host's explicit recovery the reconstructed seat launches again");
+        // Codex's overlapping case on one adapter: turn B is inside its admission (which will commit and lose its
+        // acknowledgement) while turn A, past its first hold check, waits to be admitted. B latches the adapter; A must then
+        // be refused, with zero launches, even though the store would accept the reservation under the same owner.
+        {
+            var overlapping = new TestHold { LoseAdmitAckOnce = true };
+            var inside = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+            int calls = 0;
+            overlapping.BeforeAdmit = () => { if (Interlocked.Increment(ref calls) == 1) { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); } };
+            var both = new FixtureLauncher(prompt, root, "success");
+            var shared = new AntigravityAdapter(agent, Approved, both, clock, overlapping);
+            var b = Task.Run(() => Invoke(shared, Turn(agent, "r")));
+            inside.Wait(TimeSpan.FromSeconds(10));
+            var a = Task.Run(() => Invoke(shared, Turn(agent, "r")));
+            Thread.Sleep(200);
+            bool aWaited = !a.IsCompleted;
+            release.Set();
+            var bResult = b.GetAwaiter().GetResult(); var aResult = a.GetAwaiter().GetResult();
+            Check(aWaited && bResult is { DiagnosticCode: "antigravity.usage-hold-unavailable" } && aResult is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
+                  both.Lines.Count == 0 && overlapping.Pending.Count == 1 && calls == 1,
+                "usage hold: a turn waiting while another turn's admission becomes uncertain is refused with zero launches (one adapter, two turns)");
+            overlapping.Recover();
+            Check(Invoke(new AntigravityAdapter(agent, Approved, both, clock, overlapping), Turn(agent, "r")) is { Status: TurnStatus.Success } && both.Lines.Count == 1,
+                "usage hold: after recovery a reconstructed seat launches again");
+        }
+        // The admission write takes most of the turn's time: the launch timeout is built from what remains afterwards.
+        {
+            var slowAdmit = new TestHold();
+            slowAdmit.BeforeAdmit = () => clock.Advance(TimeSpan.FromMinutes(4));
+            var hangs = new HangingLauncher();
+            var pending = new AntigravityAdapter(agent, Approved, hangs, clock, slowAdmit).InvokeAsync(Turn(agent, "r", deadline: TimeSpan.FromMinutes(5)), default);
+            hangs.Started.Task.GetAwaiter().GetResult();
+            clock.Advance(TimeSpan.FromSeconds(61));
+            bool done = Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult() == pending;
+            Check(done && pending.GetAwaiter().GetResult() is { Status: TurnStatus.TimedOut } && slowAdmit.Pending.Count == 0,
+                "deadline: after a slow admission write the turn times out at its own deadline, not one computed before the write");
+        }
         // Codex's race: a hold commits after the adapter's first read and before the admission. Admission is atomic, so
         // nothing launches.
         var raced = new TestHold();
