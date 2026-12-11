@@ -450,6 +450,39 @@ Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no clie
     lostAck.Recover();
     Check((await reconstructed.InvokeAsync(Turn(registration), default)).Status == TurnStatus.Success && afterLostAck.Calls == 1 && lostAck.Pending.Count == 0,
         "usage hold: after the host's explicit recovery the reconstructed seat launches again");
+    // Codex's End race: turn 1 stops UsageLimited and its End fails while turn 2 is inside its admission. End and its failure
+    // latch take the admission gate, so turn 1's completion waits for turn 2's decision; afterwards no turn launches.
+    {
+        var endRace = new TestHold { FailQuotaEnd = true };
+        var gated = new GatedLauncher();
+        var shared = new GrokAdapter(registration, Both, gated, null, endRace);
+        var turn1 = shared.InvokeAsync(Turn(registration), default);
+        await gated.FirstStarted.Task;
+        var inside = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+        endRace.BeforeAdmit = () => { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); };
+        var turn2 = Task.Run(() => shared.InvokeAsync(Turn(registration), default));
+        inside.Wait(TimeSpan.FromSeconds(10));
+        gated.ReleaseFirst.SetResult();
+        bool turn1Waited = await Task.WhenAny(turn1, Task.Delay(300)) != turn1;
+        endRace.BeforeAdmit = null;
+        release.Set();
+        var r2 = await turn2; var r1 = await turn1;
+        Check(turn1Waited && r1.Status == TurnStatus.UsageLimited && r2.Status == TurnStatus.Success && gated.Calls == 2 && shared.UsageHeld &&
+              (await shared.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && gated.Calls == 2,
+            "usage hold: a failed End waits for an admission already deciding, then holds the seat; no later turn launches");
+        var endFirst = new TestHold { FailQuotaEnd = true };
+        var gated2 = new GatedLauncher();
+        var seat = new GrokAdapter(registration, Both, gated2, null, endFirst);
+        var first = seat.InvokeAsync(Turn(registration), default);
+        await gated2.FirstStarted.Task;
+        gated2.ReleaseFirst.SetResult();
+        Check((await first).Status == TurnStatus.UsageLimited && await seat.HealthAsync(default) == ProviderHealth.UsageLimited &&
+              (await seat.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && gated2.Calls == 1 && endFirst.Pending.Count == 1,
+            "usage hold: a quota stop whose End fails prevents every later reservation from launching (one launch in total)");
+        Check(LatchAudit.LatchTouchers(typeof(GrokAdapter), writesOnly: false).SequenceEqual(["GrokAdapter.Latch", "GrokAdapter.get_UsageHeld"]) &&
+              LatchAudit.LatchTouchers(typeof(GrokAdapter), writesOnly: true).SequenceEqual(["GrokAdapter.Latch"]),
+            "usage hold audit: only Latch writes the latch and only UsageHeld reads it, both under the admission gate");
+    }
     // Codex's overlapping case on one adapter: B's admission commits and loses its acknowledgement while A waits to be
     // admitted. A must be refused with zero launches.
     {
@@ -587,4 +620,47 @@ sealed class ManualClock(DateTimeOffset start) : TimeProvider
 {
     public DateTimeOffset Now = start;
     public override DateTimeOffset GetUtcNow() => Now;
+}
+
+// First launch waits for ReleaseFirst and then stops UsageLimited; later launches succeed at once.
+sealed class GatedLauncher : ITurnLauncher
+{
+    public int Calls;
+    public TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseFirst { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+    {
+        if (Interlocked.Increment(ref Calls) == 1)
+        {
+            FirstStarted.TrySetResult();
+            await ReleaseFirst.Task;
+            return new TurnResult(TurnStatus.UsageLimited, null, null, "grok.usage-limit", []);
+        }
+        return new TurnResult(TurnStatus.Success, "fixture answer", null, null, []);
+    }
+}
+
+// Audit: the latch field is touched by exactly two members, the UsageHeld getter (the one reader) and Latch (the one
+// writer), both under the admission gate. Scans the IL of the adapter and its compiler-generated types for
+// ldfld/ldflda/stfld of the field.
+static class LatchAudit
+{
+    internal static string[] LatchTouchers(Type adapter, bool writesOnly)
+    {
+        var field = adapter.GetField("latched", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var token = BitConverter.GetBytes(field.MetadataToken);
+        const System.Reflection.BindingFlags All = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+        var found = new List<string>();
+        foreach (var method in adapter.Assembly.GetTypes().Where(t => t == adapter || t.DeclaringType == adapter)
+                     .SelectMany(t => t.GetMethods(All).Cast<System.Reflection.MethodBase>().Concat(t.GetConstructors(All))))
+        {
+            var il = method.GetMethodBody()?.GetILAsByteArray();
+            if (il is null) continue;
+            for (int i = 0; i + 4 < il.Length; i++)
+                if ((writesOnly ? il[i] is 0x7C or 0x7D : il[i] is 0x7B or 0x7C or 0x7D) && il.AsSpan(i + 1, 4).SequenceEqual(token))
+                { found.Add(method.DeclaringType!.Name + "." + method.Name); break; }
+        }
+        return [.. found.Distinct().Order(StringComparer.Ordinal)];
+    }
 }

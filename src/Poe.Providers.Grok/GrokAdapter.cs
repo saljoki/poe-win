@@ -136,17 +136,33 @@ public sealed class GrokAdapter : IProviderAdapter
     // Held when the store records a hold, when it records a launch that is not one of this instance's own in-flight
     // launches (an earlier adapter's launch whose end was never recorded), when this instance failed to record an end, or
     // when the store cannot be read. Only the host clears a hold or an unended launch, after operator recovery.
+    // The latch and the store are read, and the latch written, only under admitGate: UsageHeld is the one reader and
+    // Latch the one writer (checked by the offline audit), so admission, a failed End and a failed admission always see
+    // each other in a single order. Store calls made under the gate are the admission and End; the provider call is not.
     internal bool UsageHeld
     {
         get
         {
-            if (Volatile.Read(ref latched) != 0) return true;
-            try
+            lock (admitGate)
             {
-                var state = usageHold.Read();
-                return state is null || state.Held || state.Pending.Any(p => p.Owner != owner);
+                if (latched != 0) return true;
+                try
+                {
+                    var state = usageHold.Read();
+                    return state is null || state.Held || state.Pending.Any(p => p.Owner != owner);
+                }
+                catch (Exception) { return true; }
             }
-            catch (Exception) { return true; }
+        }
+    }
+
+    // Held for this instance's lifetime: a store write whose outcome is unknown leaves the seat blocked locally, and the
+    // unended launch it may have left blocks every other adapter over the store.
+    void Latch()
+    {
+        lock (admitGate)
+        {
+            latched = 1;
         }
     }
 
@@ -178,7 +194,7 @@ public sealed class GrokAdapter : IProviderAdapter
             try { admission = usageHold.TryBegin(owner, launch); }
             // The outcome is unknown: the store may have committed the admission before failing to acknowledge it. This
             // instance latches held, and a reconstructed adapter sees the unended launch under this owner as foreign.
-            catch (Exception) { Volatile.Write(ref latched, 1); return Stop(TurnStatus.UsageLimited, "grok.usage-hold-unavailable"); }
+            catch (Exception) { Latch(); return Stop(TurnStatus.UsageLimited, "grok.usage-hold-unavailable"); }
         }
         if (admission != GrokUsageAdmission.Admitted) { return Stop(TurnStatus.UsageLimited, "grok.usage-hold"); }
         bool limited = false;
@@ -209,8 +225,12 @@ public sealed class GrokAdapter : IProviderAdapter
         {
             // Recorded durably; a usage-limit stop also records the hold. If the end cannot be recorded, the launch stays
             // recorded as begun in the store (so every later adapter is held) and this instance latches held.
-            try { usageHold.End(launch, limited); }
-            catch (Exception) { Volatile.Write(ref latched, 1); }
+            // Under the same gate as admission, so no admission decides between this End and its failure latch.
+            lock (admitGate)
+            {
+                try { usageHold.End(launch, limited); }
+                catch (Exception) { Latch(); }
+            }
         }
     }
 

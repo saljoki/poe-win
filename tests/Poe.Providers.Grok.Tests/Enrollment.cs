@@ -281,7 +281,7 @@ internal static class Forge
 
 internal sealed class TestHold : IGrokUsageHold
 {
-    public bool Held, FailRead, FailBegin, FailEnd, LoseAdmitAckOnce;
+    public bool Held, FailRead, FailBegin, FailEnd, LoseAdmitAckOnce, FailQuotaEnd;
     public readonly Dictionary<Guid, Guid> Pending = [];
     // Runs inside the admission transaction, before its decision: models another turn's result committing meanwhile.
     public Action? BeforeAdmit;
@@ -297,7 +297,7 @@ internal sealed class TestHold : IGrokUsageHold
         if (LoseAdmitAckOnce) { LoseAdmitAckOnce = false; throw new IOException("commit acknowledgement lost"); }
         return GrokUsageAdmission.Admitted;
     }
-    public void End(Guid launch, bool usageLimited) { if (FailEnd) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
+    public void End(Guid launch, bool usageLimited) { if (FailEnd || FailQuotaEnd && usageLimited) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
     // The host's recovery after operator review: clears the hold and every unended launch.
     public void Recover() { Held = false; Pending.Clear(); FailEnd = false; }
 }
