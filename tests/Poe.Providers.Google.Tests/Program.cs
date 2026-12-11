@@ -352,6 +352,41 @@ try
         lostAck.Recover();
         Check(Invoke(reconstructed, Turn(agent, "r")) is { Status: TurnStatus.Success } && afterLostAck.Lines.Count == 1 && lostAck.Pending.Count == 0,
             "usage hold: after the host's explicit recovery the reconstructed seat launches again");
+        // Codex's End race: turn 1 runs and stops UsageLimited, and its End fails; turn 2 is inside its admission. End and its
+        // failure latch take the same gate as admission, so they cannot interleave: turn 1's completion waits for turn 2's
+        // admission decision, and once turn 1's End has failed no later turn launches.
+        {
+            var endRace = new TestHold { FailQuotaEnd = true };
+            var gated = new GatedLauncher();
+            var shared = new AntigravityAdapter(agent, Approved, gated, clock, endRace);
+            var turn1 = shared.InvokeAsync(Turn(agent, "r"), default);
+            gated.FirstStarted.Task.GetAwaiter().GetResult();
+            var inside = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+            endRace.BeforeAdmit = () => { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); };
+            var turn2 = Task.Run(() => Invoke(shared, Turn(agent, "r")));
+            inside.Wait(TimeSpan.FromSeconds(10));
+            gated.ReleaseFirst.SetResult();
+            bool turn1Waited = !turn1.Wait(TimeSpan.FromMilliseconds(300));
+            endRace.BeforeAdmit = null;
+            release.Set();
+            var r2 = turn2.GetAwaiter().GetResult(); var r1 = turn1.GetAwaiter().GetResult();
+            Check(turn1Waited && r1.Status == TurnStatus.UsageLimited && r2.Status == TurnStatus.Success && gated.Calls == 2 && shared.UsageHeld &&
+                  Invoke(shared, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && gated.Calls == 2,
+                "usage hold: a failed End waits for an admission already deciding, then holds the seat; no later turn launches");
+            // The other order (Codex's fixture): turn 1's End fails first; a turn arriving afterwards is refused.
+            var endFirst = new TestHold { FailQuotaEnd = true };
+            var gated2 = new GatedLauncher();
+            var seat = new AntigravityAdapter(agent, Approved, gated2, clock, endFirst);
+            var first = seat.InvokeAsync(Turn(agent, "r"), default);
+            gated2.FirstStarted.Task.GetAwaiter().GetResult();
+            gated2.ReleaseFirst.SetResult();
+            Check(first.GetAwaiter().GetResult().Status == TurnStatus.UsageLimited && seat.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited &&
+                  Invoke(seat, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && gated2.Calls == 1 && endFirst.Pending.Count == 1,
+                "usage hold: a quota stop whose End fails prevents every later reservation from launching (one launch in total)");
+            Check(LatchAudit.LatchTouchers(typeof(AntigravityAdapter), writesOnly: false).SequenceEqual(["AntigravityAdapter.Latch", "AntigravityAdapter.get_UsageHeld"]) &&
+                  LatchAudit.LatchTouchers(typeof(AntigravityAdapter), writesOnly: true).SequenceEqual(["AntigravityAdapter.Latch"]),
+                "usage hold audit: only Latch writes the latch and only UsageHeld reads it, both under the admission gate");
+        }
         // Codex's overlapping case on one adapter: turn B is inside its admission (which will commit and lose its
         // acknowledgement) while turn A, past its first hold check, waits to be admitted. B latches the adapter; A must then
         // be refused, with zero launches, even though the store would accept the reservation under the same owner.
@@ -537,7 +572,7 @@ namespace GoogleProviderChecks
 
     internal sealed class TestHold : IAntigravityUsageHold
     {
-        public bool Held, FailRead, FailBegin, FailEnd, LoseAdmitAckOnce;
+        public bool Held, FailRead, FailBegin, FailEnd, LoseAdmitAckOnce, FailQuotaEnd;
         public readonly Dictionary<Guid, Guid> Pending = [];
         // Runs inside the admission transaction, before its decision: models another turn's result committing meanwhile.
         public Action? BeforeAdmit;
@@ -553,9 +588,53 @@ namespace GoogleProviderChecks
             if (LoseAdmitAckOnce) { LoseAdmitAckOnce = false; throw new IOException("commit acknowledgement lost"); }
             return AntigravityUsageAdmission.Admitted;
         }
-        public void End(Guid launch, bool usageLimited) { if (FailEnd) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
+        public void End(Guid launch, bool usageLimited) { if (FailEnd || FailQuotaEnd && usageLimited) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
         // The host's recovery after operator review: clears the hold and every unended launch.
         public void Recover() { Held = false; Pending.Clear(); FailEnd = false; }
+    }
+
+
+    internal static class LatchAudit
+    {
+        // Audit: the latch field is touched by exactly two members, the UsageHeld getter (the one reader) and Latch (the one
+        // writer), and both take admitGate; every other path (failed admission, failed End) goes through Latch. Scans the
+        // IL of the adapter and its compiler-generated types (the async state machine) for ldfld/ldflda/stfld of the field.
+        internal static string[] LatchTouchers(Type adapter, bool writesOnly)
+        {
+            var field = adapter.GetField("latched", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var token = BitConverter.GetBytes(field.MetadataToken);
+            var types = adapter.Assembly.GetTypes().Where(t => t == adapter || t.DeclaringType == adapter);
+            const System.Reflection.BindingFlags All = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+            var found = new List<string>();
+            foreach (var method in types.SelectMany(t => t.GetMethods(All).Cast<System.Reflection.MethodBase>().Concat(t.GetConstructors(All))))
+            {
+                var il = method.GetMethodBody()?.GetILAsByteArray();
+                if (il is null) continue;
+                for (int i = 0; i + 4 < il.Length; i++)
+                    if ((writesOnly ? il[i] is 0x7C or 0x7D : il[i] is 0x7B or 0x7C or 0x7D) && il.AsSpan(i + 1, 4).SequenceEqual(token))
+                    { found.Add(method.DeclaringType!.Name + "." + method.Name); break; }
+            }
+            return [.. found.Distinct().Order(StringComparer.Ordinal)];
+        }
+    }
+
+    // First launch waits for ReleaseFirst and then stops UsageLimited; later launches succeed at once.
+    internal sealed class GatedLauncher : ITurnLauncher
+    {
+        public int Calls;
+        public TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseFirst { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+        {
+            if (Interlocked.Increment(ref Calls) == 1)
+            {
+                FirstStarted.TrySetResult();
+                await ReleaseFirst.Task;
+                return new TurnResult(TurnStatus.UsageLimited, null, null, "antigravity.limit", []);
+            }
+            return new TurnResult(TurnStatus.Success, "fixture answer", null, null, []);
+        }
     }
 
     internal sealed class HangingLauncher : ITurnLauncher
