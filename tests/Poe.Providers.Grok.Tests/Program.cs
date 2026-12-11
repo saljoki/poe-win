@@ -450,6 +450,39 @@ Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no clie
     lostAck.Recover();
     Check((await reconstructed.InvokeAsync(Turn(registration), default)).Status == TurnStatus.Success && afterLostAck.Calls == 1 && lostAck.Pending.Count == 0,
         "usage hold: after the host's explicit recovery the reconstructed seat launches again");
+    // Codex's overlapping case on one adapter: B's admission commits and loses its acknowledgement while A waits to be
+    // admitted. A must be refused with zero launches.
+    {
+        var overlapping = new TestHold { LoseAdmitAckOnce = true };
+        var inside = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+        int calls = 0;
+        overlapping.BeforeAdmit = () => { if (Interlocked.Increment(ref calls) == 1) { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); } };
+        var both = new FakeLauncher();
+        var shared = new GrokAdapter(registration, Both, both, null, overlapping);
+        var b = Task.Run(() => shared.InvokeAsync(Turn(registration), default));
+        inside.Wait(TimeSpan.FromSeconds(10));
+        var a = Task.Run(() => shared.InvokeAsync(Turn(registration), default));
+        await Task.Delay(200);
+        bool aWaited = !a.IsCompleted;
+        release.Set();
+        var bResult = await b; var aResult = await a;
+        Check(aWaited && bResult is { DiagnosticCode: "grok.usage-hold-unavailable" } && aResult is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } &&
+              both.Calls == 0 && overlapping.Pending.Count == 1 && calls == 1,
+            "usage hold: a turn waiting while another turn's admission becomes uncertain is refused with zero launches (one adapter, two turns)");
+    }
+    // Inline finding at GrokAdapter.cs:185: the launch timeout is built from the time remaining after the admission write.
+    {
+        var slowAdmit = new TestHold();
+        slowAdmit.BeforeAdmit = () => Thread.Sleep(1500);
+        var hangs = new HangingLauncher();
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var pending = new GrokAdapter(registration, Both, hangs, null, slowAdmit).InvokeAsync(
+            new(room, Guid.NewGuid(), registration.AgentId, 1, TurnPurpose.InitialAssessment, RoomMode.Roundtable, "critic", new([], false, null),
+                DateTimeOffset.UtcNow.AddSeconds(2), []), default);
+        var outcome = await pending.WaitAsync(TimeSpan.FromSeconds(10)).ContinueWith(t => t.IsCompletedSuccessfully ? t.Result : new TurnResult(TurnStatus.Unknown, null, null, "test.hung", []));
+        Check(outcome.Status == TurnStatus.TimedOut && timer.Elapsed < TimeSpan.FromSeconds(2.8) && slowAdmit.Pending.Count == 0,
+            "deadline: after a slow admission write the turn times out at its own deadline (about 2 s after start), not 2 s after the write (3.5 s)");
+    }
     // Codex's race: a hold commits after the first read and before the admission. Admission is atomic: zero launches.
     var raced = new TestHold();
     raced.BeforeAdmit = () => raced.Held = true;

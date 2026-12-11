@@ -65,6 +65,7 @@ public sealed class GrokAdapter : IProviderAdapter
     int latched;
     // This adapter instance's identity in the store: its own launches in flight never hold it.
     readonly Guid owner = Guid.NewGuid();
+    readonly object admitGate = new();
 
     // Public callers get the fixture route only.
     // The fixture route may keep its hold in memory; the native factories below require the host's durable store.
@@ -168,10 +169,17 @@ public sealed class GrokAdapter : IProviderAdapter
         // cannot answer, nothing is launched.
         var launch = Guid.NewGuid();
         GrokUsageAdmission admission;
-        try { admission = usageHold.TryBegin(owner, launch); }
-        // The outcome is unknown: the store may have committed the admission before failing to acknowledge it. This
-        // instance latches held, and a reconstructed adapter sees the unended launch under this owner as foreign.
-        catch (Exception) { Volatile.Write(ref latched, 1); return Stop(TurnStatus.UsageLimited, "grok.usage-hold-unavailable"); }
+        // The hold check, the admission and the latch on an uncertain admission happen under one lock per adapter, so a
+        // concurrent turn can never be admitted after another turn's admission became uncertain (its reservation under
+        // this owner would otherwise look like this adapter's own). Admitted turns still run concurrently.
+        lock (admitGate)
+        {
+            if (UsageHeld) return Stop(TurnStatus.UsageLimited, "grok.usage-hold");
+            try { admission = usageHold.TryBegin(owner, launch); }
+            // The outcome is unknown: the store may have committed the admission before failing to acknowledge it. This
+            // instance latches held, and a reconstructed adapter sees the unended launch under this owner as foreign.
+            catch (Exception) { Volatile.Write(ref latched, 1); return Stop(TurnStatus.UsageLimited, "grok.usage-hold-unavailable"); }
+        }
         if (admission != GrokUsageAdmission.Admitted) { return Stop(TurnStatus.UsageLimited, "grok.usage-hold"); }
         bool limited = false;
         try
