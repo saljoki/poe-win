@@ -46,7 +46,7 @@ internal static class Enrollment
         AntigravityEnrollment Eval(string json, AntigravityClientPin? against = null, bool routine = false, AntigravityApprovals? with = null)
         {
             var record = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(json, pin)));
-            return routine ? record.EvaluateRoutine(against ?? pin, with ?? approvals, now).Items : record.EvaluatePilot(against ?? pin, with ?? approvals, now).Items;
+            return routine ? record.ReviewedRoutine(against ?? pin, with ?? approvals, now).Items : record.ReviewedPilot(against ?? pin, with ?? approvals, now).Items;
         }
 
         // ---- Pin ----
@@ -77,7 +77,7 @@ internal static class Enrollment
         check(full is { PermissionEstablished: true, SubscriptionLoginVerified: true, NoPaidRouteVerified: true, ContainmentVerified: true } &&
               full.VerifiedClientVersion == "1.9.3", "enrollment: complete evidence establishes every item");
         check(Eval(Json()).VerifiedClientVersion is not null && Eval(Json(), pin with { Version = "1.9.4" }).VerifiedClientVersion is null &&
-              AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin))).EvaluatePilot(null, approvals, now).Items.VerifiedClientVersion is null,
+              AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin))).ReviewedPilot(null, approvals, now).Items.VerifiedClientVersion is null,
             "enrollment: the recorded client must equal the reviewed pin; with no pin nothing is verified");
 
         void Item(string field, string value, Func<AntigravityEnrollment, bool> off, string name)
@@ -85,7 +85,7 @@ internal static class Enrollment
             string json = Fill(Json(), pin);
             int start = json.IndexOf("\"" + field + "\":", StringComparison.Ordinal) + field.Length + 3;
             int end = json.IndexOfAny([',', '}'], start);
-            var result = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(json[..start] + value + json[end..])).EvaluatePilot(pin, approvals, now).Items;
+            var result = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(json[..start] + value + json[end..])).ReviewedPilot(pin, approvals, now).Items;
             check(off(result), "enrollment: " + name);
         }
         Item("permissionDecision", "\"https://github.com/saljoki/poe/issues/115#issuecomment-1\"", e => !e.PermissionEstablished, "a decision link outside poe-win #115 is not permission");
@@ -106,11 +106,11 @@ internal static class Enrollment
         Item("runtimeReview", "\"https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234\"", e => !e.ContainmentVerified,
             "the C28 review cannot stand in for the C27 runtime approval");
         string both = Fill(Json(), pin).Replace("https://github.com/saljoki/poe-win/pull/126#pullrequestreview-7000000002", approvals.PolicyReview!);
-        check(!AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(both)).EvaluatePilot(pin, approvals with { RuntimeReview = approvals.PolicyReview }, now).Items.ContainmentVerified,
+        check(!AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(both)).ReviewedPilot(pin, approvals with { RuntimeReview = approvals.PolicyReview }, now).Items.ContainmentVerified,
             "one review is never accepted for both roles, even if the host references were misconfigured that way");
         check(AntigravityApprovals.Current.OwnerDecision == "https://github.com/saljoki/poe-win/issues/115#issuecomment-7473403159" &&
               AntigravityApprovals.Current.RuntimeReview is null &&
-              !AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin))).EvaluatePilot(pin, AntigravityApprovals.Current, now).Items.ContainmentVerified,
+              !AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin))).ReviewedPilot(pin, AntigravityApprovals.Current, now).Items.ContainmentVerified,
             "the host-owned approvals bind the exact owner decision; with no C27 runtime approval yet, containment stays off");
 
         // Pilot versus routine use.
@@ -122,14 +122,14 @@ internal static class Enrollment
         check(Eval(Json(pilot: good), routine: true).NoPaidRouteVerified && !Eval(Json(pilot: good)).NoPaidRouteVerified,
             "enrollment: a clean pilot admits routine use and closes the one-off pilot admission");
         var pilotRecord = AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(), pin)));
-        var eligibility = pilotRecord.EvaluatePilot(pin, approvals, now);
+        var eligibility = pilotRecord.ReviewedPilot(pin, approvals, now);
         check(eligibility.Eligible && !typeof(AntigravityRoutineEnrollment).IsAssignableFrom(typeof(AntigravityPilotEligibility)) &&
               typeof(AntigravityAdapter).GetMethod("ForWindowsSeat", BindingFlags.NonPublic | BindingFlags.Static)!
                   .GetParameters().Single(p => p.Name == "enrollment").ParameterType == typeof(AntigravityRoutineEnrollment),
             "enrollment: pilot eligibility is its own type; the routine seat factory takes only a routine grant");
-        check(!pilotRecord.EvaluateRoutine(pin, approvals, now).Permitted && !pilotRecord.EvaluateRoutine(pin, approvals, now).Items.NoPaidRouteVerified,
+        check(!pilotRecord.ReviewedRoutine(pin, approvals, now).Permitted && !pilotRecord.ReviewedRoutine(pin, approvals, now).Items.NoPaidRouteVerified,
             "enrollment: the same record without pilot evidence never yields a routine enrollment");
-        check(!AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(pilot: good), pin))).EvaluatePilot(pin, approvals, now).Eligible,
+        check(!AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(Fill(Json(pilot: good), pin))).ReviewedPilot(pin, approvals, now).Eligible,
             "enrollment: once pilot evidence exists no second pilot is authorised");
         Handoff(check);
         string yearOne = Json(pilot: P("0001-01-01T00:00:00+00:00", "gemini-4-neon-high", 500, 500)).Replace("2026-12-07T18:00:00+00:00", "0001-01-01T00:00:00+00:00");
@@ -164,7 +164,7 @@ internal static class Enrollment
         }
         string recordFile = Path.Combine(dir, "antigravity-enrollment.json");
         File.WriteAllText(recordFile, Fill(Json(), pin));
-        check(AntigravityEnrollmentRecord.Load(recordFile).EvaluatePilot(pin, approvals, now).Items.VerifiedClientVersion == "1.9.3", "enrollment: the operator file loads through the protected reader");
+        check(AntigravityEnrollmentRecord.Load(recordFile).ReviewedPilot(pin, approvals, now).Items.VerifiedClientVersion == "1.9.3", "enrollment: the operator file loads through the protected reader");
 
         // ---- Launch plan (the C27 seam) ----
         string home = Directory.CreateDirectory(Path.Combine(dir, "home")).FullName;
@@ -269,4 +269,14 @@ internal static class Enrollment
                 .All(m => m.GetParameters().All(p => p.ParameterType != typeof(AntigravityEnrollment))),
             "handoff: no friend-visible seat factory accepts a bare enrollment view, from pilot eligibility or built by hand");
     }
+}
+
+// The existing checks evaluate each record as if a reviewer had bound exactly that record; the review binding itself is
+// checked separately (Acceptance). Synthetic references only.
+internal static class Reviewed
+{
+    internal static AntigravityPilotEligibility ReviewedPilot(this AntigravityEnrollmentRecord record, AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now) =>
+        record.EvaluatePilot(pin, approvals with { EnrollmentRecordSha256 = record.Sha256 }, now);
+    internal static AntigravityRoutineEnrollment ReviewedRoutine(this AntigravityEnrollmentRecord record, AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now) =>
+        record.EvaluateRoutine(pin, approvals with { EnrollmentRecordSha256 = record.Sha256 }, now);
 }
