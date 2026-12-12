@@ -232,7 +232,8 @@ public sealed partial class SqliteRoomStore
             seat, AlphaAccount(config, seat)) != 0;
 
     // Keep the old seat (0) and account (1) rows so a rollback still enforces every
-    // hold. Additional account rows distinguish a usage limit (2) from sign-in (3).
+    // hold. Reason rows are ordered by precedence: usage (2), sign-in (3),
+    // uncertain execution (4). An older usage stop must never hide an Unknown.
     static void AlphaRecordHold(Queries q, AlphaRoomCreate config, PeerState state, PeerEvent entry)
     {
         if (entry is not { Kind: PeerEventKind.Settled, ItemId: { } itemId,
@@ -245,14 +246,16 @@ public sealed partial class SqliteRoomStore
             q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(2,$1)", account);
         if (entry.Status == TurnStatus.AuthRequired)
             q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(3,$1)", account);
+        if (entry.Status == TurnStatus.Unknown)
+            q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(4,$1)", account);
     }
 
     internal Task<TurnStatus?> AlphaAccountHoldAsync(Guid account, CancellationToken ct) => Transaction<TurnStatus?>(ct, false, q =>
-        q.Number("SELECT coalesce(max(kind),0) FROM alpha_quarantine WHERE id=$1 AND kind BETWEEN 1 AND 3", account) switch
+        q.Number("SELECT coalesce(max(kind),0) FROM alpha_quarantine WHERE id=$1 AND kind BETWEEN 1 AND 4", account) switch
         {
             3 => TurnStatus.AuthRequired,
             2 => TurnStatus.UsageLimited,
-            1 => TurnStatus.Unknown,
+            1 or 4 => TurnStatus.Unknown,
             _ => null
         });
 

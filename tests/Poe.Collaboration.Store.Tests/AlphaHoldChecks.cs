@@ -7,7 +7,7 @@ internal static partial class Program
     static async Task AlphaAccountHolds()
     {
         await AlphaIncompleteHistory();
-        foreach (var status in new[] { TurnStatus.AuthRequired, TurnStatus.UsageLimited })
+        foreach (var status in new[] { TurnStatus.AuthRequired, TurnStatus.UsageLimited, TurnStatus.Unknown })
         {
             var dir = FixtureDirectory.Create();
             var input = AlphaInput(2);
@@ -41,7 +41,16 @@ internal static partial class Program
                 }
 
                 // Simulate the older build's complete history with no usage or auth index.
-                using (var raw = Raw(dir.FullName)) Sql(raw, "DELETE FROM alpha_quarantine");
+                using (var raw = Raw(dir.FullName))
+                {
+                    if (status == TurnStatus.Unknown)
+                    {
+                        // History may include an earlier auth stop on the same account.
+                        Sql(raw, "INSERT INTO alpha_quarantine SELECT 3,id FROM alpha_quarantine WHERE kind=1");
+                        Sql(raw, "DELETE FROM alpha_quarantine WHERE kind=4");
+                    }
+                    else Sql(raw, "DELETE FROM alpha_quarantine");
+                }
                 using (var db = new SqliteRoomStore(dir.FullName))
                 {
                     var service = Alpha(db, (_, _) => throw new Exception("unexpected dispatch"));
