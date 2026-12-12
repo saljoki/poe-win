@@ -154,7 +154,7 @@ Write-Host "PASS independent source snapshots produced the same ZIP SHA-256 $($f
             foreach ($name in $fixtureFiles) { [IO.File]::WriteAllText((Join-Path $publish $name), 'fixture') }
         }
     }
-    foreach ($fixtureFiles in @(@('PoeWin.exe','PoeWin.dll'), @('PoeWin.exe','PoeWin.runtimeconfig.json'), @('PoeWin.dll'))) {
+    foreach ($fixtureFiles in @(@('PoeWin.exe','PoeWin.dll'), @('PoeWin.exe','PoeWin.runtimeconfig.json'), @())) {
         Assert-Rejected { & $build @buildArguments -OutputDirectory $invalid } 'The installer requires a single-file Windows payload.'
     }
 }
@@ -206,6 +206,7 @@ Assert-FixtureRejected {
 } 'Candidate executable SHA-256 mismatch.'
 Assert-FixtureRejected { param($manifest, $entries) $entries['README.md'] = 'tampered readme' } 'Candidate file SHA-256 mismatch.'
 Assert-FixtureRejected { param($manifest, $entries) $entries.Add('install/Extra.ps1', 'extra file') } 'Candidate files do not match the manifest.'
+Assert-FixtureRejected { param($manifest, $entries) $entries.Remove('README.md') } 'Candidate files do not match the manifest.'
 Assert-FixtureRejected {
     param($manifest, $entries)
     $entries.Remove('README.md')

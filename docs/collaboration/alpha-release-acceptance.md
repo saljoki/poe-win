@@ -27,6 +27,13 @@ $out = Join-Path ([IO.Path]::GetTempPath()) ('poe-alpha-' + [guid]::NewGuid())
 
 This compares the ZIP and executable digests across two builds. The second build uses a separate checkout with tracked, staged and untracked edits, CRLF conversion and a local export rule. The checks also cover incorrect digests, revision, version, SDK, manifest schema and runtime, extra or missing files, and cleanup after refusal. The archive and checksum are in `first/`, with a checked extraction in `verified/`. For an offline build with a populated NuGet cache, provide `-NuGetConfig` pointing at the offline NuGet configuration for both restores.
 
+When an integrated change adds or changes a package or project reference, regenerate the Windows locks with the packaging SDK and review their changes before building the merged candidate.
+
+```powershell
+$targets = (Resolve-Path "$checks/AlphaReleaseLocks/Restore.targets").ProviderPath
+dotnet restore src/PoeWin/PoeWin.csproj -r win-x64 --force-evaluate "-p:CustomAfterMicrosoftCommonTargets=$targets"
+```
+
 In the **Rooms integration** workflow, use the **Verified Windows x64 candidate** section of a successful manual run for the reviewed commit. Match the `Source revision` and `Candidate version` to the review record and take the expected digest from the `ZIP SHA-256` line. A pull-request run packages GitHub's test merge commit. For an owner-supplied local build, obtain the expected ZIP digest independently from the reviewed build record. The sidecar travels with the ZIP for convenience. Run the verifier from the matching reviewed checkout in PowerShell 7 before opening the bundle. It checks the ZIP digest, expected revision and version, exact file set and per-file SHA-256 before making the extraction available.
 
 ```powershell

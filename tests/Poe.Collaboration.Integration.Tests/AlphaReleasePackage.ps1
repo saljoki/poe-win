@@ -66,7 +66,7 @@ function Copy-CommitSource([string]$Repository, [string]$Commit, [string]$Destin
 }
 
 $repository = Split-Path (Split-Path $PSScriptRoot)
-$commit = & git -C $repository --no-replace-objects rev-parse --verify "$Revision^{commit}"
+$commit = & git -C $repository --no-replace-objects rev-parse --quiet --verify "$Revision^{commit}"
 if ($LASTEXITCODE -ne 0 -or $commit -cne $Revision) { throw 'Supply the full SHA of a commit in this checkout.' }
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $archiveName = "PoeWin-$Version-candidate-win-x64-$Revision.zip"
