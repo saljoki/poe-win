@@ -8,6 +8,8 @@
   <ItemGroup>
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
+    <!-- A02: the Antigravity seat reuses the #164 adapter (its internal ForWindowsSeat is visible to this assembly). -->
+    <ProjectReference Include="../Poe.Providers.Google/Poe.Providers.Google.csproj" />
     <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration.Tests" />
     <!-- The rooms-seat worker entry and the enrolment record reader. -->
     <InternalsVisibleTo Include="PoeWin" />
