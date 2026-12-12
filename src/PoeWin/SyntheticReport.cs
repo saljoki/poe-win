@@ -102,7 +102,7 @@ internal sealed class SyntheticReport
         catch { db.Dispose(); throw; }
     }
 
-    static void RequireSingleLink(string path)
+    internal static void RequireSingleLink(string path)
     {
         if (OperatingSystem.IsWindows())
         {
