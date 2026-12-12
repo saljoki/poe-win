@@ -51,10 +51,23 @@ export function parseStatus(availability, agents) {
     modes: availability.modes, agents };
 }
 
-// The UI's own gate, applied on top of the server's: a seat is offered only when every signal agrees.
+// The UI's own gate, applied on top of the server's: a seat is offered only when every signal agrees, and any
+// reason code (authRequired, usageHeld, …) blocks it even if the other fields claim it is available.
 export function canSelect(agent) {
   return agent.selectable === true && agent.enrollment === 'enrolled' && agent.eligibility === 'eligible' &&
-    agent.authorization === 'permitted' && agent.quota === 'available';
+    agent.authorization === 'permitted' && agent.quota === 'available' && agent.reason === null;
+}
+
+// A room paused by a non-success turn settlement cannot advance: the host may still list resume (or steer), but the
+// next claim is refused. Only cancel is offered for it, whatever allowedActions says.
+export const STUCK_REASONS = new Set(['peer.turnUnknown', 'engine.recoveredUnknown', 'peer.usageLimited', 'peer.authRequired',
+  'provider.failure', 'engine.invalidOutcome', 'engine.policyDenied', 'peer.dispatchDenied']);
+// Settlements that say something about the seats themselves: the seats stay unselectable in this session even if
+// the catalog still reports them available.
+export const SEAT_HOLD_REASONS = new Set(['peer.usageLimited', 'peer.authRequired']);
+export function actionsOf(room) {
+  if (room.state === 'paused' && STUCK_REASONS.has(room.reason)) return room.allowedActions.filter(a => a === 'cancel');
+  return room.allowedActions;
 }
 
 export function parseRoom(r, expectedId = null, agents = []) {
@@ -192,7 +205,9 @@ export const REASON_TEXT = {
   'peer.deadline': 'the room deadline was reached', 'peer.budget': 'the room budget is used up', 'budget.exhausted': 'the room budget is used up',
   'peer.quiescent': 'the discussion finished', 'engine.policyDenied': 'policy refused a turn', 'provider.failure': 'a provider turn failed',
   'peer.authRequired': 'a seat needs its provider sign-in renewed on this PC', 'peer.usageLimited': 'a provider usage limit was reached; there is no paid fallback',
-  'peer.dispatchDenied': 'the host refused to dispatch a turn'
+  'peer.dispatchDenied': 'the host refused to dispatch a turn',
+  stuck: 'A turn did not settle successfully, so this room can only be cancelled.',
+  seatHeld: 'A recent room paused on this seat with a usage limit or sign-in problem; it is not offered until the host is restarted after the owner clears it.'
 };
 export const KIND_TEXT = { assessment: 'Independent assessment', peerRequest: 'Peer question', peerReply: 'Peer reply', synthesis: 'Synthesis', steer: 'Steer' };
 export const ACTION_TEXT = { start: 'Start', pause: 'Pause', resume: 'Resume', cancel: 'Cancel' };

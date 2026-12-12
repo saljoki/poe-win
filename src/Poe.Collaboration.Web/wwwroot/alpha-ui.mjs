@@ -5,7 +5,7 @@
 import { ApiError, validId } from './api.mjs';
 import {
   ACTION_TEXT, AUTHORIZATION_TEXT, AlphaAttempts, AlphaFeed, CLOSED, ELIGIBILITY_TEXT, ENROLLMENT_TEXT, KIND_TEXT, LIMITS, NATIVE_TEXT,
-  QUOTA_TEXT, REASON_TEXT, RUNTIME_TAG, RUNTIME_TEXT, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, humanize,
+  QUOTA_TEXT, REASON_TEXT, RUNTIME_TAG, RUNTIME_TEXT, SEAT_HOLD_REASONS, STUCK_REASONS, actionsOf, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, humanize,
   parseRoom, parseRoomList, parseStatus, utf8Bytes
 } from './alpha.mjs';
 
@@ -41,6 +41,10 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function notice(message) { el('notice').textContent = message; el('notice').hidden = !message; }
   function fresh(id) { return { id, room: null, feed: new AlphaFeed(), rows: [], count: 0 }; }
   const agentOf = id => status?.agents.find(a => same(a.id, id)) ?? null;
+  // Seats of any room seen paused on a usage limit or sign-in failure, kept for this page session (fail closed:
+  // a later cancel of that room does not clear it).
+  const heldSeats = new Set();
+  const selectable = a => canSelect(a) && !heldSeats.has(a.id.toLowerCase());
 
   // Remove every piece of protected content from the page and from memory. Selection is kept only as an id, so a
   // later valid response reloads the room from the start of its transcript.
@@ -81,8 +85,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       QUOTA_TEXT[a.quota]].join(' · ');
   }
   function guidance(a) {
-    if (canSelect(a)) return '';
-    const codes = [a.reason, a.enrollment === 'eligible' ? 'enrollmentRequired' : null, a.quota === 'held' ? 'usageHeld' : null].filter(Boolean);
+    if (selectable(a)) return '';
+    const codes = [heldSeats.has(a.id.toLowerCase()) ? 'seatHeld' : null, a.reason, a.enrollment === 'eligible' ? 'enrollmentRequired' : null, a.quota === 'held' ? 'usageHeld' : null].filter(Boolean);
     return codes.length ? [...new Set(codes)].map(c => fixed(REASON_TEXT, c)).join(' ') : 'Not available to take a seat now.';
   }
   function renderRoster() {
@@ -146,15 +150,17 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-state').textContent = humanize(room.state); el('room-state').hidden = false;
     const lines = [];
     if (room.reason && ['paused', 'failed', 'cancelled'].includes(room.state)) lines.push(humanize(room.state) + ': ' + fixed(REASON_TEXT, room.reason) + '.');
+    if (room.state === 'paused' && STUCK_REASONS.has(room.reason)) lines.push(REASON_TEXT.stuck);
     for (const p of room.participants) {
       const a = agentOf(p.agentId);
       if (a?.quota === 'held') lines.push('Usage hold on ' + seatName(room, p.agentId) + '. The room cannot resume until the owner clears it; there is no paid fallback.');
-      else if (a && !canSelect(a) && !CLOSED.includes(room.state)) lines.push(seatName(room, p.agentId) + ' is not ready: ' + guidance(a));
+      else if (a && !selectable(a) && !CLOSED.includes(room.state)) lines.push(seatName(room, p.agentId) + ' is not ready: ' + guidance(a));
     }
     el('room-hold').textContent = lines.join(' ');
     el('room-hold').hidden = !lines.length;
 
-    el('actions').replaceChildren(...['start', 'resume', 'pause', 'cancel'].filter(a => room.allowedActions.includes(a)).map(action => {
+    const actions = actionsOf(room);
+    el('actions').replaceChildren(...['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)).map(action => {
       const button = node('button', ACTION_TEXT[action]); button.type = 'button';
       if (action === 'start' || action === 'resume') button.className = 'primary';
       button.onclick = () => { void change(commandPath(room.id, action), {}, room); };
@@ -162,8 +168,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     }));
 
     el('brief-text').textContent = room.brief || 'No brief yet.';
-    el('edit-brief').hidden = !room.allowedActions.includes('editBrief') || !el('brief-form').hidden;
-    if (!room.allowedActions.includes('editBrief')) el('brief-form').hidden = true;
+    el('edit-brief').hidden = !actions.includes('editBrief') || !el('brief-form').hidden;
+    if (!actions.includes('editBrief')) el('brief-form').hidden = true;
 
     el('participants').replaceChildren(...room.participants.map(p => {
       const li = node('li', p.role);
@@ -198,12 +204,12 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     }));
     el('count').textContent = view.count === 1 ? '1 message' : view.count + ' messages';
     el('messages-note').textContent = !view.rows.length ? 'No messages yet.' : view.count > view.rows.length ? 'Showing the latest ' + view.rows.length + ' messages.' : '';
-    el('compose-state').textContent = CLOSED.includes(room.state) ? 'Conversation closed' : room.allowedActions.includes('steer') ? '' : 'Steering is unavailable in this state';
+    el('compose-state').textContent = CLOSED.includes(room.state) ? 'Conversation closed' : actions.includes('steer') ? '' : 'Steering is unavailable in this state';
     toggle();
   }
   function toggle() {
     const room = selected?.room;
-    const steer = !pending && Boolean(room?.allowedActions.includes('steer'));
+    const steer = !pending && Boolean(room && actionsOf(room).includes('steer'));
     el('compose').querySelectorAll('button,textarea').forEach(n => { n.disabled = !steer; });
     el('actions').querySelectorAll('button').forEach(n => { n.disabled = pending; });
     el('brief-form').querySelectorAll('button,textarea').forEach(n => { n.disabled = pending; });
@@ -227,6 +233,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         catch (error) { if (error instanceof ApiError && error.code === 'notFound') missing = true; else throw error; }
         if (room) transcript = await view.feed.read(alphaRoomPath(view.id) + '/messages', room, read);
       }
+      for (const r of [...list, ...(room ? [room] : [])])
+        if (r.state === 'paused' && SEAT_HOLD_REASONS.has(r.reason)) r.participants.forEach(p => heldSeats.add(p.agentId.toLowerCase()));
       status = nextStatus;
       if (!active) activate();
       rooms = list;
@@ -263,6 +271,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       // A command receipt must move the room past the revision it was sent against; anything else is stale.
       if (room && updated.revision <= body.expectedRevision) throw new ApiError('invalidResponse');
       attempts.settle(signature);
+      if (updated.state === 'paused' && SEAT_HOLD_REASONS.has(updated.reason)) updated.participants.forEach(p => heldSeats.add(p.agentId.toLowerCase()));
       notice(''); if (form) form.textContent = '';
       if (room) { if (view === selected && view?.room && updated.revision >= view.room.revision) { view.room = updated; renderRoom(view); } }
       else select(updated.id);
@@ -293,7 +302,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const chosen = new Map([...el('agent-options').querySelectorAll('input[type=checkbox]:checked')]
       .map(n => [n.value, n.closest('div').querySelector('.participant-role').value]));
     el('agent-options').replaceChildren(...status.agents.map(a => {
-      const ok = canSelect(a);
+      const ok = selectable(a);
       const wrap = node('div', '', 'agent-option'); wrap.dataset.selectable = String(ok);
       const choice = document.createElement('input'); choice.type = 'checkbox'; choice.value = a.id; choice.disabled = !ok;
       choice.id = 'seat-' + a.id;
@@ -307,7 +316,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       wrap.append(name, role, describe);
       return wrap;
     }));
-    const usable = status.agents.filter(canSelect).length;
+    const usable = status.agents.filter(selectable).length;
     el('create-error').textContent = usable < LIMITS.seatsMin
       ? 'At least ' + LIMITS.seatsMin + ' enrolled, eligible agents are needed. See the setup guidance beside each agent.' : '';
   }
@@ -326,7 +335,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const seats = [...el('agent-options').querySelectorAll('input[type=checkbox]:checked')].map(input => ({
       agent: agentOf(input.value), role: input.closest('div').querySelector('.participant-role').value.trim() }));
     if (seats.length < LIMITS.seatsMin || seats.length > LIMITS.seatsMax) return error('Choose ' + LIMITS.seatsMin + ' to ' + LIMITS.seatsMax + ' participants.');
-    if (seats.some(s => !s.agent || !canSelect(s.agent))) { renderAgentOptions(); return error('An agent is no longer available. Review the participants and try again.'); }
+    if (seats.some(s => !s.agent || !selectable(s.agent))) { renderAgentOptions(); return error('An agent is no longer available. Review the participants and try again.'); }
     if (seats.some(s => !s.role)) return error('Enter a role for each participant.');
     if (seats.some(s => utf8Bytes(s.role) > LIMITS.roleBytes)) return error('Each role must fit in ' + LIMITS.roleBytes + ' UTF-8 bytes.');
     const title = el('title').value.trim(), brief = el('brief').value.trim(), deadlineMinutes = el('deadline').valueAsNumber;

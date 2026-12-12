@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
 import {
-  AlphaAttempts, AlphaFeed, REASON_TEXT, alphaPrefix, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, parseMessage, parseRoom,
+  AlphaAttempts, AlphaFeed, REASON_TEXT, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, parseMessage, parseRoom,
   parseRoomList, parseStatus
 } from '../../src/Poe.Collaboration.Web/wwwroot/alpha.mjs';
 import { AGENTS, alphaPath, alphaService, syntheticCatalog } from './alpha-fake.mjs';
@@ -49,7 +49,7 @@ test('seat gate: only enrolled, eligible, authorized, quota-available, selectabl
   const catalog = syntheticCatalog();
   assert.deepEqual(catalog.filter(canSelect).map(a => a.id), [AGENTS.a, AGENTS.b, AGENTS.c]);
   for (const change of [a => { a.selectable = false; }, a => { a.enrollment = 'eligible'; }, a => { a.eligibility = 'blocked'; },
-    a => { a.authorization = 'unverified'; }, a => { a.quota = 'held'; }]) {
+    a => { a.authorization = 'unverified'; }, a => { a.quota = 'held'; }, a => { a.reason = 'authRequired'; }, a => { a.reason = 'usageHeld'; }]) {
     const a = clone(catalog[0]); change(a); assert.equal(canSelect(a), false);
   }
 });
@@ -180,4 +180,12 @@ test('mock A01 routes: shapes parse, replay, conflict, stale revision, blocked s
   const transcript = await feed.read('/rooms/' + key + '/messages', started, async path => json(await call('GET', path)));
   assert.deepEqual(transcript.rows.map(m => m.kind), ['assessment', 'assessment', 'peerRequest', 'peerReply', 'synthesis']);
   assert.equal((await handle(new Request(origin + alphaPath + '/availability'), false)).status, 401);
+});
+
+test('a room paused by a non-success settlement offers only cancel, whatever the host lists', () => {
+  const r = room(); r.state = 'paused'; r.allowedActions = ['steer', 'cancel', 'resume'];
+  for (const reason of ['peer.turnUnknown', 'engine.recoveredUnknown', 'peer.usageLimited', 'peer.authRequired', 'provider.failure',
+    'engine.invalidOutcome', 'engine.policyDenied', 'peer.dispatchDenied']) { r.reason = reason; assert.deepEqual(actionsOf(r), ['cancel']); }
+  for (const reason of ['peer.operator', 'peer.hostStopped', null]) { r.reason = reason; assert.deepEqual(actionsOf(r), ['steer', 'cancel', 'resume']); }
+  const running = room(); running.reason = 'peer.usageLimited'; assert.deepEqual(actionsOf(running), running.allowedActions);
 });

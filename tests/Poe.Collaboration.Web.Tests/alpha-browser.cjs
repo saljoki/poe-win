@@ -197,6 +197,17 @@ const shots = process.env.ALPHA_SHOTS;
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel']);
       assert.match(await page.locator('#participants').innerText(), /Reviewer fixture · fixture-reviewer · Synthetic · Enrolled · Not eligible now · Authorization unverified · Usage hold/);
       await shot(page, 'narrow-07-usage-hold');
+      await page.getByRole('button', { name: 'New room' }).click();
+      assert.ok(await page.getByRole('checkbox', { name: 'Reviewer fixture' }).isDisabled(), 'held seat not offered again');
+      await page.getByRole('button', { name: 'Close' }).click();
+      await close();
+      pass('usage hold pauses the room, names the seat, offers no Resume and withholds the seat');
+    }
+    {
+      const { page, close } = await open(390);
+      await createRoom(page, { title: 'Active', brief: 'Keeps the host busy.', seats: two });
+      await start(page).click();
+      await page.locator('#room-state').getByText('Running').waitFor();
       // A second room cannot start while one is active: Start is not offered.
       await createRoom(page, { title: 'Second', brief: 'Another.', seats: [['Planner fixture', 'A'], ['Observer fixture', 'B']] });
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel']);
@@ -209,7 +220,32 @@ const shots = process.env.ALPHA_SHOTS;
       await page.getByRole('button', { name: 'Save brief' }).click();
       await page.locator('#notice').getByText('The brief must be 1 to 4096 UTF-8 bytes.').waitFor();
       await close();
-      pass('usage hold, busy host, policy refusal and size feedback');
+      pass('busy host, policy refusal and size feedback');
+    }
+
+    // 4b. Host defect (#184 review): after a UsageLimited/AuthRequired settlement the host still lists resume and the
+    // catalog still says the seats are available. Only Cancel is offered, and those seats are not offered again.
+    for (const holdReason of ['peer.usageLimited', 'peer.authRequired']) {
+      const { page, instance, close } = await open(1280, { holdAt: 1, agentStaysAvailable: true, holdReason });
+      await createRoom(page, { title: 'Stuck', brief: 'Check settlement handling.', seats: two });
+      await start(page).click();
+      await tick(page, 3);
+      await page.locator('#room-hold').getByText('can only be cancelled', { exact: false }).waitFor();
+      const id = new URL(page.url()).hash.slice(1);
+      const host = await page.evaluate(async u => (await (await fetch(u)).json()).data, instance.origin + '/api/v2/collaboration/rooms/' + id);
+      assert.ok(host.allowedActions.includes('resume') && host.allowedActions.includes('steer'), 'fixture reproduces the host listing resume');
+      assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel']);
+      assert.ok(await page.locator('#compose textarea').isDisabled());
+      if (holdReason === 'peer.usageLimited') await shot(page, 'desktop-07b-settlement-cancel-only');
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await page.locator('#room-state').getByText('Cancelled').waitFor();
+      await page.getByRole('button', { name: 'New room' }).click();
+      assert.ok(await page.getByRole('checkbox', { name: 'Planner fixture' }).isDisabled());
+      assert.ok(await page.getByRole('checkbox', { name: 'Reviewer fixture' }).isDisabled());
+      assert.ok(await page.getByRole('checkbox', { name: 'Observer fixture' }).isEnabled());
+      assert.match(await page.locator('#seat-help-' + AGENTS.b).innerText(), /usage limit or sign-in problem/);
+      await close();
+      pass('non-success settlement (' + holdReason + '): cancel only, seats withheld despite the catalog');
     }
 
     // 5. Authorization loss, malformed data, 503 and transport loss withhold every protected item; recovery reloads.

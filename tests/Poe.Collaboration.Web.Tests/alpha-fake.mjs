@@ -68,8 +68,9 @@ export function alphaService(options = {}) {
     const seat = r.participants[i];
     const a = catalogue(seat.agentId);
     if (options.holdAt === r.at && a) {
-      Object.assign(a, { quota: 'held', selectable: false, eligibility: 'blocked', authorization: 'unverified', reason: 'usageHeld' });
-      pause(r, 'peer.usageLimited'); return;
+      // agentStaysAvailable mirrors the #184 defect: the catalog keeps the seat available and resume stays listed.
+      if (!options.agentStaysAvailable) Object.assign(a, { quota: 'held', selectable: false, eligibility: 'blocked', authorization: 'unverified', reason: 'usageHeld' });
+      pause(r, options.holdReason ?? 'peer.usageLimited'); return;
     }
     r.at++;
     if (kind === 'assessment') post(r, 'assessment', seat.agentId, null, seat.role + ' independent assessment of the brief.');

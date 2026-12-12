@@ -43,6 +43,11 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
 5. **Pause / Resume / Cancel** as allowed. A paused, failed or cancelled room shows its reason, for example "the host
    stopped; check the transcript before resuming". A seat on a usage hold is named. Resume is not offered while a seat
    is not ready, and there is no paid fallback.
+   After a non-success turn settlement (`peer.turnUnknown`, `engine.recoveredUnknown`, `peer.usageLimited`,
+   `peer.authRequired`, `provider.failure`, and the other policy or outcome refusals), the dashboard offers **only
+   Cancel** and no steering. It does this even if the host still lists resume, because the next claim would be refused.
+   After `peer.usageLimited` or `peer.authRequired`, that room's seats stay unselectable for the rest of the page
+   session, even if `/agents` still reports them available. Any agent `reason` code also blocks selection.
 6. **Outcome.** The synthesis, plus disagreements with the seat that holds each one.
 7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
    back paused. Selecting it reopens its brief, transcript and outcome.
