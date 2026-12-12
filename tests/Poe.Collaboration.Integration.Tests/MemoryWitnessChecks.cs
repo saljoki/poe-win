@@ -16,6 +16,7 @@ internal static partial class MemoryWitnessChecks
 
     sealed class Store : HttpMessageHandler
     {
+        public Uri ExpectedEndpoint = Endpoint;
         public string? Bytes = Initial;
         public string Tag = "\"a\"";
         public bool Race, LosePut, Chunked, Disposed;
@@ -30,7 +31,7 @@ internal static partial class MemoryWitnessChecks
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Requests++;
-            if (request.RequestUri != Endpoint || request.Headers.Authorization?.ToString() != "Bearer fixture" ||
+            if (request.RequestUri != ExpectedEndpoint || request.Headers.Authorization?.ToString() != "Bearer fixture" ||
                 !request.Headers.Contains("x-ms-date") || !request.Headers.Contains("x-ms-version"))
                 throw new InvalidOperationException("unexpected fixture target or credential");
             if (request.Method == HttpMethod.Get)

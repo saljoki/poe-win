@@ -17,6 +17,11 @@ try {
     $null = New-Item -ItemType Directory -Path $isolated
     $exe = Join-Path $isolated 'PoeWin.exe'
     Copy-Item -LiteralPath (Join-Path $Payload 'PoeWin.exe') -Destination $exe
+    $usage = & $exe rooms-memory provision extra 2>&1
+    if ($LASTEXITCODE -ne 2 -or "$usage" -notmatch 'Usage: PoeWin rooms-memory provision' -or (Test-Path $root)) {
+        throw 'Unexpected arguments must refuse before memory provisioning.'
+    }
+    Write-Host 'PASS rooms-memory provision rejects extra arguments before accessing Rooms state'
     $disabled = & $exe rooms
     if ($LASTEXITCODE -ne 0 -or $disabled -ne 'Rooms pilot disabled.' -or (Test-Path $root)) {
         throw 'Feature-off package changed state or failed.'

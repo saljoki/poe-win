@@ -206,7 +206,19 @@ internal static partial class MemoryWitnessChecks
         {
             MakePrivateDirectory(content);
             MakePrivateDirectory(control);
+            var seat = new RoomsPilot.SeatOptions("codex", Guid.NewGuid(), Guid.NewGuid(), "fixture-model",
+                "S-1-5-21-100-200-300-1001", @"C:\Fixture\codex.exe", new string('a', 64));
+            WritePrivateJson(pilot, config with { Seats = [seat] });
+            await RefuseMemoryOperation<InvalidDataException>(() => RoomsPilot.ProvisionProjectMemoryAsync(root, operations),
+                "provision refuses project memory with a live seat before enrollment",
+                "Project memory maintenance requires a configuration without live seats.");
+            Check(!Directory.EnumerateFileSystemEntries(content).Any() && !Directory.EnumerateFileSystemEntries(control).Any()
+                && !Directory.Exists(Path.Combine(root, "data")), "seat refusal opens no store");
             WritePrivateJson(pilot, config with { Features = null });
+            foreach (FileSystemInfo item in new FileSystemInfo[] { new DirectoryInfo(root), new FileInfo(pilot) })
+                MemoryDeploymentChecks.ShareForCheck(item, () =>
+                    RefuseMemoryOperation<UnauthorizedAccessException>(() => RoomsPilot.ProvisionProjectMemoryAsync(root, operations),
+                        $"provision refuses shared {item.Name} before feature validation").GetAwaiter().GetResult());
             WriteEnrollment();
             await RefuseMemoryOperation<InvalidDataException>(() => RoomsPilot.ProvisionProjectMemoryAsync(root, operations), "explicit provision requires the protected ProjectMemory switch");
             WritePrivateJson(pilot, config with { Features = new(ProjectMemory: true, Tools: true) });

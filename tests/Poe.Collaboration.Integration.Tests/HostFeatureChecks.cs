@@ -83,6 +83,9 @@ internal static class HostFeatureChecks
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
                 e => e.Message == "The synthetic room requires a configuration without live seats.",
                 "the protected configuration refuses a synthetic room combined with a live seat");
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
+                e => e.Message == "Project memory maintenance requires a configuration without live seats.",
+                "the protected configuration refuses project memory combined with a live seat");
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"AdditionalProviders\":true}",
                 e => e.Message == unavailable, "the synthetic host refuses additional provider activation");
             var off = Read(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":false,\"AdditionalProviders\":false}");

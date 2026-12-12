@@ -53,7 +53,7 @@ internal static class MemoryDeploymentChecks
         return directory;
     }
 
-    static void ShareForCheck(FileSystemInfo item, Action check)
+    internal static void ShareForCheck(FileSystemInfo item, Action check)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -132,6 +132,14 @@ internal static class MemoryDeploymentChecks
         var control = PrivateChild(controlPath);
         Write(valid.PadRight(4096));
         var deployment = Read();
+        var previous = Environment.CurrentDirectory;
+        try
+        {
+            Environment.CurrentDirectory = root;
+            Refuses<InvalidDataException>(() => ProjectMemoryDeployment.Read("."), "relative root refuses even with valid enrollment");
+        }
+        finally { Environment.CurrentDirectory = previous; }
+        VmStorageCredentialChecks.CheckHostSelector(deployment);
         Check(deployment.VmId == Guid.Parse(VmId) && deployment.Lineage == Guid.Parse(Lineage) && deployment.Slot == Guid.Parse(Slot) &&
             deployment.Account == "fixturestorage" && deployment.Container == "memory-fixture" &&
             deployment.ContentDirectory == contentPath && deployment.ControlDirectory == controlPath,

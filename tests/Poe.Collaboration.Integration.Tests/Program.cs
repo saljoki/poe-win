@@ -79,6 +79,18 @@ internal static class Integration
 
     internal static async Task Main(string[] args)
     {
+        if (args is ["--enrollment-crash"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await MemoryWitnessChecks.EnrollmentCrashAsync(server, peer);
+            return;
+        }
+        if (args is ["--enrollment-child", var id, var stop])
+        {
+            await MemoryWitnessChecks.EnrollmentChildAsync(Guid.ParseExact(id, "N"), stop);
+            return;
+        }
         if (args is ["--synthetic-workspace"])
         {
             using var server = Certificate(true);

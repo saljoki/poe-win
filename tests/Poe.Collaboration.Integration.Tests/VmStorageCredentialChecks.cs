@@ -61,6 +61,20 @@ internal static class VmStorageCredentialChecks
         throw new InvalidOperationException("Expected refusal: " + name);
     }
 
+    internal static void CheckHostSelector(ProjectMemoryDeployment deployment)
+    {
+        // Inspect the actual factory without contacting IMDS or Storage.
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var factoryType = typeof(Func<ProjectMemoryDeployment, AzureBlobMemoryWitness>);
+        var factory = typeof(ProjectMemoryOperations).GetFields(flags).Single(f => f.FieldType == factoryType);
+        var open = (Func<ProjectMemoryDeployment, AzureBlobMemoryWitness>)factory.GetValue(ProjectMemoryOperations.AzureVm)!;
+        using var witness = open(deployment);
+        var token = (Delegate)typeof(AzureBlobMemoryWitness).GetField("getAccessToken", flags)!.GetValue(witness)!;
+        var endpoint = typeof(AzureBlobMemoryWitness.VmStorageCredential).GetField("tokenEndpoint", flags)!;
+        Check(((Uri)endpoint.GetValue(token.Target)!).Query.EndsWith("&object_id=" + deployment.SystemAssignedPrincipalId.ToString("D"),
+            StringComparison.Ordinal), "host requests the enrollment principal rather than the VM ID");
+    }
+
     internal static void Run()
     {
         const string scope = AzureBlobMemoryWitness.TokenScope;
