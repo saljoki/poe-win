@@ -51,7 +51,8 @@ public static class RoomsEndpoints
         foreach (var (path,file,mime) in new[]{
             ("/collaboration/","index.html","text/html"),("/collaboration/rooms.js","rooms.js","text/javascript"),
             ("/collaboration/api.mjs","api.mjs","text/javascript"),("/collaboration/rooms.css","rooms.css","text/css"),
-            ("/collaboration/workspace.mjs","workspace.mjs","text/javascript"),("/collaboration/surfaces.mjs","surfaces.mjs","text/javascript")})
+            ("/collaboration/workspace.mjs","workspace.mjs","text/javascript"),("/collaboration/surfaces.mjs","surfaces.mjs","text/javascript"),
+            ("/collaboration/alpha.mjs","alpha.mjs","text/javascript"),("/collaboration/alpha-ui.mjs","alpha-ui.mjs","text/javascript")})
         {
             group.MapGet(path,() => Results.Stream(typeof(RoomsEndpoints).Assembly.GetManifestResourceStream("Rooms/"+file)!,mime+"; charset=utf-8"));
         }
