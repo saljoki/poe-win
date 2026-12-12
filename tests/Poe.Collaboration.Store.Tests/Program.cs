@@ -6,7 +6,7 @@ using Microsoft.Data.Sqlite;
 using Poe.Collaboration.Store;
 using Poe.Contracts;
 
-internal static class Program
+internal static partial class Program
 {
     static readonly CancellationToken None = default;
     static readonly Caller Operator = new(Guid.NewGuid());
@@ -172,6 +172,12 @@ internal static class Program
                 return (db.AppendAsync(room.RoomId, room.Version, mutation, [.. writes], None).Result, mutation);
             }, r => Request(r), Answer, Text, Check);
             UpgradeFormatOne();
+            FixtureAdmissions();
+            AdmissionGuardChecks();
+            FixtureConcurrencyRecovery();
+            FixtureScheduleChecks();
+            SerialServiceUsesOneSlot();
+            ConcurrencyEngineChecks.Run(Check).GetAwaiter().GetResult();
         }
         finally { dir.Delete(true); }
         Console.WriteLine($"{passed} store checks passed"); return 0;

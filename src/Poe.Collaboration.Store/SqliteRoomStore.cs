@@ -20,7 +20,11 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
     private bool disposed;
 
     public SqliteRoomStore(string privateDirectory, TimeProvider? timeProvider = null)
+        : this(privateDirectory, timeProvider, null) { }
+
+    private SqliteRoomStore(string privateDirectory, TimeProvider? timeProvider, FixtureConcurrencyLimits? limits)
     {
+        fixtureLimits = limits;
         clock = timeProvider ?? TimeProvider.System;
         if (!Path.IsPathFullyQualified(privateDirectory)) throw new ArgumentException("An absolute Rooms directory is required");
         var dir = new DirectoryInfo(privateDirectory);
@@ -94,8 +98,10 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
                     q.Execute($"PRAGMA user_version={Format}");
                     break;
                 case Format: break;
+                case 3 when fixtureLimits != null: break;
                 default: throw new ContractException(ErrorCode.UnsupportedVersion);
             }
+            if (fixtureLimits != null) InitializeFixtureAdmission(q, fixtureLimits);
             tx.Commit();
             using var journal = db.CreateCommand(); journal.CommandText = "PRAGMA journal_mode=WAL";
             if (!Equals(journal.ExecuteScalar(), "wal")) throw new ContractException(ErrorCode.Unavailable);
@@ -272,14 +278,22 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
         {
             var action = state.Reason switch { RoomReasons.OperatorStart => RoomAction.Start, RoomReasons.OperatorPause => RoomAction.Pause, _ => RoomAction.Cancel };
             bool messages = q.Number("SELECT EXISTS(SELECT 1 FROM events WHERE room=$1 AND message IS NOT NULL)", room.RoomId) != 0;
-            bool busy = q.Number("SELECT EXISTS(SELECT 1 FROM rooms WHERE id!=$1 AND holds=1)", room.RoomId) != 0;
+            bool busy = fixtureLimits is null
+                ? q.Number("SELECT EXISTS(SELECT 1 FROM rooms WHERE id!=$1 AND holds=1)", room.RoomId) != 0
+                : !HasFixtureGrant(q, room.RoomId);
             RoomTransitions.ApplyOperator(room.State, action, messages, busy);
             if (room.State == RoomState.Draft && action == RoomAction.Start) CheckBrief(q, room);
         }
         else RoomTransitions.ApplySystem(room.State, state.Reason);
         if (!RoomTransitions.HoldsSlot(state.State))
             q.Execute("UPDATE turns SET interrupted=1 WHERE room=$1 AND disposition=$2", room.RoomId, (int)ClaimDisposition.Acquired);
-        return Record(q, room, new(room.RoomId, room.Version + 1, clock.GetUtcNow(), EventKind.StateChanged, null, state.State, null, state.Reason));
+        var changed = Record(q, room, new(room.RoomId, room.Version + 1, clock.GetUtcNow(), EventKind.StateChanged, null, state.State, null, state.Reason));
+        if (fixtureLimits != null && !RoomTransitions.HoldsSlot(changed.State))
+        {
+            q.Execute("UPDATE fixture_admissions SET state=2 WHERE room=$1", room.RoomId);
+            ReleaseDrainedFixtureRoom(q, room.RoomId);
+        }
+        return changed;
     }
     private Room Post(Queries q, Room room, MessageWrite write)
     {
