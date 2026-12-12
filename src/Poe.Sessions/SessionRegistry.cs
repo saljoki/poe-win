@@ -37,7 +37,7 @@ public enum TurnEnding { Success, Failed, Cancelled, Unknown }
 // session cannot resume, its policy allows an unrelated fresh turn instead, nothing is recorded and there is nothing to
 // settle here. Refused means no turn at all.
 public enum TurnStartKind { Resume, Fresh, Refused, FreshFallback }
-public sealed record TurnStart(TurnStartKind Kind, string? NativeHandle, string Code)
+public sealed record TurnStart(TurnStartKind Kind, [property: System.Text.Json.Serialization.JsonIgnore] string? NativeHandle, string Code)
 {
     // The native handle must never appear in logs or results.
     public override string ToString() => $"TurnStart {{ Kind = {Kind}, Code = {Code} }}";
@@ -194,15 +194,37 @@ public sealed class SessionRegistry : IDisposable
     /// </summary>
     public void CompleteTurn(Guid sessionId, Guid turnId, TurnEnding ending, string? nativeHandle)
     {
+        // A conversation another session records is never recorded again: the turn is settled Unknown and Conflict thrown.
+        if (SettleTurn(sessionId, turnId, ending, nativeHandle) != Settlement.Settled) throw new ContractException(ErrorCode.Conflict);
+    }
+
+    internal enum Settlement { Settled, Aliased, Conflict }
+
+    /// <summary>
+    /// Settles the admitted turn in one write transaction (BEGIN IMMEDIATE), so the check that no other session records
+    /// this conversation and the recording itself are atomic, across threads and across processes sharing the file. A
+    /// successful turn reporting a conversation another session already holds (in any letter case) settles Unknown
+    /// instead: Aliased. A turn that is no longer the session's open turn settles nothing: Conflict.
+    /// </summary>
+    internal Settlement SettleTurn(Guid sessionId, Guid turnId, TurnEnding ending, string? nativeHandle)
+    {
         if (nativeHandle is not null && (nativeHandle.Length is 0 or > 256 || nativeHandle.Any(char.IsControl))) throw new ContractException(ErrorCode.InvalidInput);
         lock (gate)
         {
+            using var tx = connection.BeginTransaction(deferred: false);
+            bool aliased = false;
+            if (ending == TurnEnding.Success && nativeHandle is not null)
+            {
+                using var held = Cmd(connection, "SELECT count(*) FROM sessions WHERE native_handle = $h COLLATE NOCASE AND session_id <> $id", tx);
+                held.Parameters.AddWithValue("$h", nativeHandle); held.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+                aliased = Convert.ToInt64(held.ExecuteScalar()) > 0;
+            }
             using var update = Cmd(connection, """
                 UPDATE sessions SET state = $state, open_turn = NULL, turns = turns + 1,
                     native_handle = CASE WHEN $state <> 1 THEN NULL WHEN $success = 1 AND native_handle IS NULL THEN $handle ELSE native_handle END
                 WHERE session_id = $id AND state = 2 AND open_turn = $turn AND (native_handle IS NULL OR $state <> 1 OR $handle IS NULL OR native_handle = $handle)
-                """);
-            var state = ending switch {
+                """, tx);
+            var state = aliased ? SessionState.Unknown : ending switch {
                 TurnEnding.Success => SessionState.Active, TurnEnding.Failed => SessionState.Active,
                 TurnEnding.Cancelled => SessionState.Interrupted, _ => SessionState.Unknown };
             update.Parameters.AddWithValue("$state", (int)state);
@@ -210,7 +232,49 @@ public sealed class SessionRegistry : IDisposable
             update.Parameters.AddWithValue("$handle", (object?)nativeHandle ?? DBNull.Value);
             update.Parameters.AddWithValue("$id", sessionId.ToString("D"));
             update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
-            if (update.ExecuteNonQuery() != 1) throw new ContractException(ErrorCode.Conflict);
+            int rows = update.ExecuteNonQuery();
+            tx.Commit();
+            return rows != 1 ? Settlement.Conflict : aliased ? Settlement.Aliased : Settlement.Settled;
+        }
+    }
+
+    /// <summary>
+    /// Hands back an admitted turn that never launched (C28 refused, the caller stopped, the deadline passed). The session
+    /// returns to exactly how it was: no turn is counted and the recorded conversation is kept. Only the admitted turn of
+    /// an InTurn session can be released.
+    /// </summary>
+    internal bool ReleaseTurn(Guid sessionId, Guid turnId)
+    {
+        lock (gate)
+        {
+            using var update = Cmd(connection, "UPDATE sessions SET state = 1, open_turn = NULL WHERE session_id = $id AND state = 2 AND open_turn = $turn");
+            update.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
+            return update.ExecuteNonQuery() == 1;
+        }
+    }
+
+    /// <summary>
+    /// Re-reads an admitted turn immediately before launch: the session must still be InTurn with this very turn, under
+    /// the identical binding, unexpired, and hold the same recorded conversation (or none). Returns a refusal code or null.
+    /// </summary>
+    internal string? Recheck(Guid sessionId, SessionBinding binding, Guid turnId, string? expectedHandle)
+    {
+        var now = clock.GetUtcNow();
+        lock (gate)
+        {
+            using var q = Cmd(connection, "SELECT fingerprint, native_handle, state, open_turn, expires_utc FROM sessions WHERE session_id = $id");
+            q.Parameters.AddWithValue("$id", sessionId.ToString("D"));
+            using var r = q.ExecuteReader();
+            if (!r.Read()) return "session.unknown";
+            if (!CryptographicOperations.FixedTimeEquals(Convert.FromHexString(r.GetString(0)), Convert.FromHexString(binding.Fingerprint())))
+                return "session.binding-mismatch";
+            var state = (SessionState)r.GetInt32(2);
+            if (state != SessionState.InTurn || r.IsDBNull(3) || r.GetString(3) != turnId.ToString("D"))
+                return state switch { SessionState.Revoked => "session.revoked", SessionState.Closed => "session.closed", _ => "session.turn-changed" };
+            if (now >= P(r.GetString(4))) return "session.expired";
+            string? handle = r.IsDBNull(1) ? null : r.GetString(1);
+            return string.Equals(handle, expectedHandle, StringComparison.Ordinal) ? null : "session.turn-changed";
         }
     }
 

@@ -26,6 +26,13 @@ jobs:
             dotnet run --project $project.FullName -c Release
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Run collaboration mode strategies and turn-boundary checks
+        run: dotnet run --project tests/Poe.Collaboration.Engine.Tests/Modes/Poe.Collaboration.Engine.Modes.Tests.csproj -c Release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run Rooms and unified workspace client tests
+        run: node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs
       - name: Recover project memory across 150 interrupted writes
         run: dotnet run --project tests/Poe.Memory.Host.Tests --no-build -c Release -- --crash-stress
       - name: Reopen the Rooms store across a rollback and forward upgrade

@@ -47,9 +47,9 @@ public static class AntigravityInvocation
     // route), gcp and customModelsConfig, and requires useG1Credits and allowNonWorkspaceAccess to be false if present.
     public static string? CheckProfile(string home, string workspace)
     {
-        try { PoeWin.AntigravityProfile.Check(home); }
+        try { Reused.AntigravityProfile.Check(home); }
         catch (Exception e) when (Refused(e)) { return "antigravity.profile" + Entry(e); }
-        try { PoeWin.AntigravityProfile.CheckWorkspace(workspace, home); }
+        try { Reused.AntigravityProfile.CheckWorkspace(workspace, home); }
         catch (Exception e) when (Refused(e)) { return "antigravity.workspace" + Entry(e); }
         return null;
     }
@@ -57,6 +57,6 @@ public static class AntigravityInvocation
     static bool Refused(Exception e) => e is IOException or InvalidDataException or JsonException or UnauthorizedAccessException;
 
     // The entry the overnight check names, when it is a plain relative name that fits a diagnostic code.
-    static string Entry(Exception e) => PoeWin.AntigravityProfile.RefusedEntry(e) is { Length: > 0 and <= 64 } entry &&
+    static string Entry(Exception e) => Reused.AntigravityProfile.RefusedEntry(e) is { Length: > 0 and <= 64 } entry &&
         entry.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_') ? "." + entry : "";
 }

@@ -61,7 +61,7 @@ public sealed class FixturePolicyService
                 new DestinationRule(ApprovedPrivateProviderDestination, DestinationKind.ExternalProvider, Classification.Private, RequiresEgressIsolation: true, Approved: true),
                 new DestinationRule(ApprovedExternalExportDestination, DestinationKind.ExternalExport, Classification.Private, RequiresEgressIsolation: true, Approved: true),
                 new DestinationRule(LoopbackHostApiDestination, DestinationKind.LocalLoopbackHostApi, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: false),
-                // Approved: true trap rules prove FromProviderProcess local-boundary denial works independently of Approved (M11).
+                // Approved: true trap rules prove unconditional all-caller loopback denial works independently of Approved.
                 new DestinationRule(ApprovedLoopbackHostApiTrapDestination, DestinationKind.LocalLoopbackHostApi, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: true),
                 new DestinationRule(RawOllamaDestination, DestinationKind.LocalRawOllama, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: false),
                 new DestinationRule(ApprovedRawOllamaTrapDestination, DestinationKind.LocalRawOllama, Classification.NonSensitive, RequiresEgressIsolation: false, Approved: true),

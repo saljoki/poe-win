@@ -16,6 +16,9 @@
   <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /></ItemGroup>
   <ItemGroup><InternalsVisibleTo Include="Poe.Collaboration.Integration.Tests" /></ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="../Poe.AgentRegistry/Poe.AgentRegistry.csproj" />
+    <ProjectReference Include="../Poe.Policy/Poe.Policy.csproj" />
+    <ProjectReference Include="../Poe.Usage/Poe.Usage.csproj" />
     <ProjectReference Include="../Poe.Memory.Host/Poe.Memory.Host.csproj" />
     <ProjectReference Include="../Poe.Collaboration.Engine/Poe.Collaboration.Engine.csproj" />
     <ProjectReference Include="../Poe.Collaboration.Store/Poe.Collaboration.Store.csproj" />

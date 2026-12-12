@@ -134,6 +134,55 @@ internal static class HostDrill
         return room;
     }
 
+    static async Task<byte[]> Post<T>(HttpClient http, string path, T body) where T : IContract
+    {
+        using var content = new ByteArrayContent(Wire.Encode(body));
+        content.Headers.ContentType = new("application/json");
+        using var response = await http.PostAsync(path, content);
+        if (!response.IsSuccessStatusCode) throw new InvalidOperationException("FAIL " + path + " " + response.StatusCode);
+        return await response.Content.ReadAsByteArrayAsync();
+    }
+
+    // End to end through every installed piece: the operator pauses a room over the authenticated API while the
+    // Linux participant's turn is held in the launcher's own unit. The host's engine cancels the turn, the host's
+    // LauncherClient half-closes, the root launcher kills the turn cgroup and returns the settled outcome, and the
+    // room records Cancelled (never Unknown) and pauses.
+    static async Task PausedRoom(HttpClient http, AgentRegistration[] agents)
+    {
+        var linux = agents.Single(a => a.ExecutionProfile == "fixture.linux");
+        var synthetic = agents.Single(a => a.ExecutionProfile == "fixture.synthetic");
+        const string rooms = RoomApi.Prefix + "/rooms";
+        var room = Wire.Decode<Room>(await Post(http, rooms, new CreateRoom(Guid.NewGuid(), null, "Held turn", RoomMode.Roundtable,
+            [new(linux.AgentId, "Author"), new(synthetic.AgentId, "Reviewer")], RoomLimits.Pilot, Classification.NonSensitive)));
+        string path = rooms + "/" + room.RoomId;
+        room = Wire.Decode<Room>(await Post(http, path + "/messages", new PostMessage(room.Version, Guid.NewGuid(), [], MessageKind.Question, null, "Held drill brief.")));
+        HeldTurn.Slow(true);
+        try
+        {
+            var before = HeldTurn.Existing();
+            var started = Wire.Decode<Room>(await Post(http, path + "/start", new RoomCommand(room.Version, Guid.NewGuid())));
+            var held = await HeldTurn.WaitPinnedAndFreeze(before, Task.Delay(Timeout.Infinite), TimeSpan.FromSeconds(240));
+            var timer = Stopwatch.StartNew();
+            var current = Wire.Decode<Room>(await http.GetByteArrayAsync(path));
+            Check(current.State == RoomState.Running, "room is running while its Linux turn is held");
+            await Post(http, path + "/pause", new RoomCommand(current.Version, Guid.NewGuid()));
+            RoomEvent[] events;
+            do
+            {
+                await Task.Delay(250);
+                events = [.. Wire.Decode<Page<RoomEvent>>(await http.GetByteArrayAsync(path + "/events")).Items];
+            } while (!events.Any(e => e.Kind == EventKind.TurnCompleted && e.Turn?.AgentId == linux.AgentId) && timer.Elapsed < TimeSpan.FromSeconds(60));
+            var completed = events.Where(e => e.Kind == EventKind.TurnCompleted && e.Turn?.AgentId == linux.AgentId).ToArray();
+            Check(completed.Length == 1 && completed[0].Turn!.Status == TurnStatus.Cancelled && !events.Any(e => e.Turn?.Status == TurnStatus.Unknown),
+                "operator pause over the API settles the held Linux turn as Cancelled through host, launcher and unit (" +
+                timer.Elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " s)");
+            Check(Wire.Decode<Room>(await http.GetByteArrayAsync(path)).State == RoomState.Paused, "paused room stays paused after the turn settles");
+            await NativeDrill.WaitGone(held.Nonce, held.Members);
+            Check(started.State == RoomState.Running, "the held room had started");
+        }
+        finally { HeldTurn.Slow(false); }
+    }
+
     internal static async Task FirstBoot()
     {
         Check(Run("/usr/bin/systemctl", "start", "poe-rooms-host.service").StartsWith("0:", StringComparison.Ordinal), "host service started");
@@ -149,6 +198,7 @@ internal static class HostDrill
             try { using var res = await other.GetAsync(RoomApi.Prefix + "/rooms"); Check(!res.IsSuccessStatusCode, "installed host refuses an unauthenticated client"); }
             catch (HttpRequestException) { Check(true, "installed host refuses an unauthenticated client during TLS"); }
         }
+        await PausedRoom(http, agents);
         var room = await RunRoom(http, agents, "First boot");
         File.WriteAllLines(Drill + "/host-room", [room.RoomId.ToString("D"), room.Version.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
     }

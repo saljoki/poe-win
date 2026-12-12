@@ -76,9 +76,30 @@ public sealed record PeerNote(Guid ItemId, PeerWorkKind Kind, Guid From, Guid To
 public sealed record PeerWork(Guid RoomId, WorkItem Item, string Brief, ImmutableArray<PeerNote> Context, DateTimeOffset DeadlineUtc,
     ImmutableArray<string> EffectiveCapabilities);
 
+/// <summary>One seat's agent. The coordinator calls it only for work it has claimed, one call at a time per coordinator.</summary>
 public interface IPeerAgent
 {
     Guid AgentId { get; }
+
+    /// <summary>Answer one claimed work item.</summary>
+    /// <remarks>
+    /// <para>Report the result as a <see cref="PeerOutcome"/>. Return <see cref="TurnStatus.Unknown"/> when the agent cannot
+    /// tell whether its provider is still running or committed anything; that turn is kept as Unknown and pauses the room.</para>
+    /// <para>To confirm a stop, let the <see cref="OperationCanceledException"/> that carries <paramref name="cancellation"/>
+    /// itself escape once it is cancelled, for example via <c>cancellation.ThrowIfCancellationRequested()</c> or an API given
+    /// this token. The coordinator recognises a stop by that token, not by timing. Only that confirmed stop returns the item
+    /// to the queue (or records TimedOut when the deadline caused it).</para>
+    /// <para>Any other exception, once the call has started, is an outcome of unknown effect, even if a stop or the deadline
+    /// is pending when it escapes. That includes a <see cref="Poe.Contracts.ContractException"/> from the agent's own
+    /// validation (for example a provider adapter refusing malformed launcher output), and an
+    /// <see cref="OperationCanceledException"/> carrying any other token (the agent's own timeout, or a token it linked
+    /// itself) or carrying this token before the coordinator cancelled it. The coordinator settles the claim once as
+    /// Unknown with the fixed diagnostic <c>provider.diagnostic</c>, closes it, pauses a running room and never dispatches
+    /// the item again. The exception is not rethrown, and its type and message are never stored or published. Recording a
+    /// throw as Unknown rather than Failed is a C15 decision (see docs/collaboration/peer-coordination.md); Amendment 3 in
+    /// docs/specs/rooms-contract-v1-amendments.md supplies only the diagnostic code. Only an
+    /// <see cref="OutOfMemoryException"/> propagates; the claim it leaves is recovered as Unknown on the next step.</para>
+    /// </remarks>
     Task<PeerOutcome> RunAsync(PeerWork work, CancellationToken cancellation);
 }
 

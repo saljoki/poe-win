@@ -90,8 +90,7 @@ public sealed class ProjectMemoryHost : IDisposable
                 foreach (var revision in currentSources()) revision.Apply(store);
             });
             host = new ProjectMemoryHost(store, lease, controlLease, authority, freshness, checkpoint, time);
-            host.StartMaintenance(abandoning, mode.HasValue && checkpoint.Generation == 0);
-            if (mode.HasValue) host.ConfirmReadableCheckpoint();
+            host.StartMaintenance(abandoning, mode.HasValue);
             return host;
         }
         catch
@@ -260,14 +259,18 @@ public sealed class ProjectMemoryHost : IDisposable
 
     void ConfirmCommit() => Transition(checkpoint.Committed());
 
-    void StartMaintenance(bool abandoning, bool claimGenesis)
+    void StartMaintenance(bool abandoning, bool enrolled)
     {
         lock (gate)
         {
             if (checkpoint.Phase == MemoryCheckpointPhase.Pending)
                 Transition(abandoning ? checkpoint.Abandoned() : checkpoint.Committed());
-            Maintain(force: true, claimGenesis: claimGenesis);
+            Maintain(force: true, claimGenesis: enrolled && checkpoint.Generation == 0);
             maintenance = clock.CreateTimer(_ => ScheduledMaintenance(), null, UntilMidnight(), TimeSpan.FromDays(1));
+            if (enrolled) ConfirmReadableCheckpoint();
+            // Replay, recovery and the final witness read can span a change to trusted UTC.
+            if (DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime) < store.HostDay)
+                throw new InvalidOperationException("Trusted clock precedes the last project memory retention sweep");
         }
     }
 

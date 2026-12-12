@@ -7,4 +7,6 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../../src/Poe.Tools.Mcp/Poe.Tools.Mcp.csproj" /></ItemGroup>
+  <!-- Versioned recorded-shape fixtures of the official MCP clients' handshakes (C16). -->
+  <ItemGroup><EmbeddedResource Include="Clients/*.json" LogicalName="Clients/%(Filename)%(Extension)" /></ItemGroup>
 </Project>

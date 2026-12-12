@@ -1,0 +1,23 @@
+{
+  "fixture": "grok-build-2bdd1d6",
+  "client": "Grok Build",
+  "clientVersion": "unpinned (source at commit 2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8)",
+  "provenance": "Recorded shape, not a live capture: reconstructed from xai-org/grok-build crates/codegen/xai-grok-mcp/src/servers.rs (make_client_info, probe_modern). No Grok client is pinned (GrokClientPin.Pinned is null), so the version string is illustrative. In Rooms, Grok receives its MCP servers through ACP session/new.",
+  "sources": [
+    "https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-mcp/src/servers.rs",
+    "https://agentclientprotocol.com/protocol/session-setup"
+  ],
+  "transports": ["stdio", "http"],
+  "negotiation": "Probes server/discover (preferring 2026-07-28), then initialize 2025-11-25 on a fresh transport when the server answers as a legacy server.",
+  "probe": {"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{
+    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientInfo":{"name":"grok-shell-poe","version":"0.0.0-unpinned"},
+    "io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}},
+  "capabilities": [
+    {"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}},
+    {"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}},"elicitation":{"form":{"schemaValidation":true},"url":{}}}
+  ],
+  "initialize": {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":null,
+    "clientInfo":{"name":"grok-shell-poe","version":"0.0.0-unpinned"}}},
+  "expectedVersion": "2025-11-25"
+}
