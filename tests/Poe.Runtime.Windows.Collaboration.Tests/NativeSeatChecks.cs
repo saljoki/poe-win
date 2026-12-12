@@ -253,6 +253,13 @@ internal static class NativeSeatChecks
         store.End(Guid.NewGuid(), false);
         check(store.Read().Held, "hold: a later ordinary end never clears the hold");
         string path = Path.Combine(dir, "claude-" + SeatSid + ".hold.json");
+        // The key's public constructor bypasses Create: Open validates and normalises it again.
+        check(SeatUsageHoldFile.Open(dir, new SeatHoldKey(NativeSeatProvider.Claude, SeatSid.ToLowerInvariant())).Read().Held,
+            "hold: a key built with a lower-case SID opens the same record, not a second, clear one");
+        Refuses<ArgumentException>(() => SeatUsageHoldFile.Open(dir, new SeatHoldKey(NativeSeatProvider.Claude, "..\\..\\x")),
+            "hold: a key built with a path-like account is refused");
+        Refuses<IOException>(() => SeatUsageHoldFile.Initialize(dir, new SeatHoldKey(NativeSeatProvider.Claude, SeatSid.ToLowerInvariant())),
+            "hold: a lower-case key cannot initialise a second record for the same account");
         check(File.Exists(path), "hold: one record per provider and account");
 
         // Owner clearance rules: each case changes one field of an otherwise valid clearance.
@@ -369,8 +376,9 @@ internal static class NativeSeatChecks
     {
         public int Begins, Ends;
         public Action? OnBegin;
+        public SeatUsageAdmission Admission = SeatUsageAdmission.Admitted;
         public SeatUsageHoldState Read() => readThrows ? throw new IOException("read") : state!;
-        public SeatUsageAdmission TryBegin(Guid owner, Guid launch) { Begins++; OnBegin?.Invoke(); return beginThrows ? throw new IOException("begin") : SeatUsageAdmission.Admitted; }
+        public SeatUsageAdmission TryBegin(Guid owner, Guid launch) { Begins++; OnBegin?.Invoke(); return beginThrows ? throw new IOException("begin") : Admission; }
         public void End(Guid launch, bool usageLimited) { Ends++; if (endThrows) throw new IOException("end"); }
     }
 
@@ -420,6 +428,15 @@ internal static class NativeSeatChecks
             var store = new FaultyStore(false, false, false, state);
             var r = await NativeSeats.ForCheck(a, broker.Run, store).InvokeAsync(Turn(a.Seat.AgentId), default);
             check(r.Status == TurnStatus.UsageLimited && broker.Calls == 0 && store.Begins == 0, "store: a " + name + " record admits nothing");
+        }
+        // A hold or another owner's launch committed between the read and the admission still stops the turn.
+        foreach (var (admission, code) in new[] { (SeatUsageAdmission.Held, NativeSeats.HoldCode), (SeatUsageAdmission.ForeignLaunch, NativeSeats.UnendedCode) })
+        {
+            var broker = new Broker((_, _) => Task.FromResult(R(TurnStatus.Success, null, "ok")));
+            var store = new FaultyStore(false, false, false, clear) { Admission = admission };
+            var r = await NativeSeats.ForCheck(a, broker.Run, store).InvokeAsync(Turn(a.Seat.AgentId), default);
+            check(r.Status == TurnStatus.UsageLimited && r.DiagnosticCode == code && broker.Calls == 0 && store.Ends == 0,
+                "store: an admission refused as " + admission + " after a clear read launches nothing");
         }
         // The admission write takes time: cancellation and the deadline are checked again before launch.
         {
