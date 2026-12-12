@@ -10,8 +10,63 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+function Copy-CommitSource([string]$Repository, [string]$Commit, [string]$Destination) {
+    $tree = & git -C $Repository --no-replace-objects ls-tree -r --full-tree $Commit
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the candidate source tree.' }
+    $start = [Diagnostics.ProcessStartInfo]::new('git')
+    foreach ($argument in @('-C', $Repository, '--no-replace-objects', 'cat-file', '--batch')) {
+        $start.ArgumentList.Add($argument)
+    }
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+    $git = [Diagnostics.Process]::Start($start)
+    try {
+        # Read raw blob bytes so local Git configuration and attributes cannot change the snapshot.
+        $stream = $git.StandardOutput.BaseStream
+        $buffer = [byte[]]::new(65536)
+        foreach ($entry in $tree) {
+            if ($entry -cnotmatch '\A100(?:644|755) blob ([0-9a-f]{40})\t((?:[A-Za-z0-9._-]*[A-Za-z0-9_-]/)*[A-Za-z0-9._-]*[A-Za-z0-9_-])\z') {
+                throw 'Candidate source tree contains an unsupported file or path.'
+            }
+            $oid = $Matches[1]
+            $relative = $Matches[2]
+            $git.StandardInput.WriteLine($oid)
+            $git.StandardInput.Flush()
+            $header = [Text.StringBuilder]::new()
+            while (($byte = $stream.ReadByte()) -ne 10) {
+                if ($byte -lt 0 -or $header.Length -ge 80) { throw 'Could not read the candidate source blob header.' }
+                [void]$header.Append([char]$byte)
+            }
+            if ($header.ToString() -cnotmatch "\A$oid blob ([0-9]+)\z") {
+                throw 'Could not read the candidate source blob.'
+            }
+            $remaining = [long]$Matches[1]
+            $path = Join-Path $Destination $relative
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+            $file = [IO.File]::Open($path, 'CreateNew')
+            try {
+                while ($remaining -gt 0) {
+                    $read = $stream.Read($buffer, 0, [int][Math]::Min($buffer.Length, $remaining))
+                    if ($read -eq 0) { throw 'Candidate source blob ended early.' }
+                    $file.Write($buffer, 0, $read)
+                    $remaining -= $read
+                }
+            } finally { $file.Dispose() }
+            if ($stream.ReadByte() -ne 10) { throw 'Invalid candidate source blob terminator.' }
+        }
+        $git.StandardInput.Close()
+        $git.WaitForExit()
+        if ($git.ExitCode -ne 0) { throw 'Could not copy the candidate source tree.' }
+    } finally {
+        if (!$git.HasExited) { $git.Kill() }
+        $git.Dispose()
+    }
+}
+
 $repository = Split-Path (Split-Path $PSScriptRoot)
-$commit = & git -C $repository rev-parse --verify "$Revision^{commit}"
+$commit = & git -C $repository --no-replace-objects rev-parse --verify "$Revision^{commit}"
 if ($LASTEXITCODE -ne 0 -or $commit -cne $Revision) { throw 'Supply the full SHA of a commit in this checkout.' }
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $archiveName = "PoeWin-$Version-candidate-win-x64-$Revision.zip"
@@ -25,10 +80,7 @@ if ($NuGetConfig) { $NuGetConfig = (Resolve-Path -LiteralPath $NuGetConfig).Prov
 $scratch = [IO.Directory]::CreateTempSubdirectory('poe-alpha-').FullName
 try {
     $source = Join-Path $scratch 'source'
-    $sourceZip = Join-Path $scratch 'source.zip'
-    & git -C $repository archive --format=zip --output=$sourceZip $Revision
-    if ($LASTEXITCODE -ne 0) { throw 'Could not archive the candidate source commit.' }
-    [IO.Compression.ZipFile]::ExtractToDirectory($sourceZip, $source)
+    Copy-CommitSource $repository $Revision $source
 
     # The detached source snapshot excludes local changes and all previous build outputs.
     $sdkPin = @{ sdk = @{ version = $SdkVersion; rollForward = 'disable'; allowPrerelease = $false } }
@@ -39,6 +91,8 @@ try {
     [IO.File]::WriteAllText($globalJson, ($sdkPin | ConvertTo-Json -Compress))
     $published = Join-Path $scratch 'publish'
     $project = 'src/PoeWin/PoeWin.csproj'
+    $lockTargets = Join-Path $source 'tests/Poe.Collaboration.Integration.Tests/AlphaReleaseLocks/Restore.targets'
+    if (!(Test-Path -LiteralPath $lockTargets -PathType Leaf)) { throw 'Candidate source is missing its Windows restore lock configuration.' }
     Push-Location -LiteralPath $source
     try {
         $actualSdk = & dotnet --version
@@ -47,7 +101,8 @@ try {
         }
         $restoreConfig = @()
         if ($NuGetConfig) { $restoreConfig = @('--configfile', $NuGetConfig) }
-        & dotnet restore $project -r win-x64 -m:1 --disable-build-servers @restoreConfig | Out-Host
+        & dotnet restore $project -r win-x64 --locked-mode "-p:CustomAfterMicrosoftCommonTargets=$lockTargets" `
+            -m:1 --disable-build-servers @restoreConfig | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'Candidate restore failed.' }
         & dotnet publish $project -c Release -r win-x64 --no-restore -m:1 --disable-build-servers -o $published `
             '-p:ContinuousIntegrationBuild=true' "-p:PathMap=$source=/_/" "-p:SourceRevisionId=$Revision" | Out-Host
@@ -60,24 +115,9 @@ try {
         (Test-Path -LiteralPath (Join-Path $published 'PoeWin.runtimeconfig.json'))) {
         throw 'The installer requires a single-file Windows payload.'
     }
-    $payloadHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-    $releaseManifest = [ordered]@{
-        schemaVersion = 1
-        version = $Version
-        status = 'candidate'
-        revision = $Revision
-        runtime = 'win-x64'
-        sdkVersion = $SdkVersion
-        packagingPowerShell = $PSVersionTable.PSVersion.ToString()
-        payloadSha256 = $payloadHash
-    }
-    $manifestPath = Join-Path $scratch 'release.json'
-    [IO.File]::WriteAllText($manifestPath, ($releaseManifest | ConvertTo-Json -Compress) + "`n")
-
     $files = @{
         'README.md' = Join-Path $source 'README.md'
         'payload/PoeWin.exe' = $exe
-        'release.json' = $manifestPath
     }
     foreach ($file in Get-ChildItem -LiteralPath (Join-Path $source 'install') -File) {
         if ($file.Extension -in @('.ps1','.cs')) { $files.Add("install/$($file.Name)", $file.FullName) }
@@ -89,6 +129,26 @@ try {
         $relative = [IO.Path]::GetRelativePath($source, $file.FullName).Replace('\','/')
         $files.Add($relative, $file.FullName)
     }
+    $paths = [string[]]@($files.Keys)
+    [Array]::Sort($paths, [StringComparer]::Ordinal)
+    $hashes = [ordered]@{}
+    foreach ($path in $paths) {
+        $hashes.Add($path, (Get-FileHash -LiteralPath $files[$path] -Algorithm SHA256).Hash.ToLowerInvariant())
+    }
+    $payloadHash = $hashes['payload/PoeWin.exe']
+    $releaseManifest = [ordered]@{
+        schemaVersion = 1
+        version = $Version
+        status = 'candidate'
+        revision = $Revision
+        runtime = 'win-x64'
+        sdkVersion = $SdkVersion
+        payloadSha256 = $payloadHash
+        files = $hashes
+    }
+    $manifestPath = Join-Path $scratch 'release.json'
+    [IO.File]::WriteAllText($manifestPath, ($releaseManifest | ConvertTo-Json -Depth 3 -Compress) + "`n")
+    $files.Add('release.json', $manifestPath)
     $paths = [string[]]@($files.Keys)
     [Array]::Sort($paths, [StringComparer]::Ordinal)
     $stagedArchive = Join-Path $scratch $archiveName

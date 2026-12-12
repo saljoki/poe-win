@@ -11,7 +11,7 @@ on:
 permissions:
   contents: read
 env:
-  ALPHA_RELEASE_SDK: 10.0.100
+  ALPHA_RELEASE_SDK: '10.0.115'
 jobs:
   pilot:
     strategy:
@@ -97,14 +97,27 @@ jobs:
           $os = Get-CimInstance Win32_OperatingSystem
           Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); PowerShell $($PSVersionTable.PSVersion); $revision"
           $out = Join-Path $env:RUNNER_TEMP 'poe-alpha-package'
-          ./tests/Poe.Collaboration.Integration.Tests/AlphaReleasePackageChecks.ps1 -Revision $revision `
+          $package = ./tests/Poe.Collaboration.Integration.Tests/AlphaReleasePackageChecks.ps1 -Revision $revision `
             -Version $env:CANDIDATE_VERSION -SdkVersion $env:ALPHA_RELEASE_SDK -OutputDirectory $out
+          @(
+            '## Verified Windows x64 candidate'
+            "Event: $env:GITHUB_EVENT_NAME"
+            "Source revision: $revision"
+            "Candidate version: $env:CANDIDATE_VERSION"
+            ".NET SDK: $env:ALPHA_RELEASE_SDK"
+            "PowerShell: $($PSVersionTable.PSVersion)"
+            "ZIP SHA-256: $($package.Sha256)"
+            "Executable SHA-256: $($package.PayloadSha256)"
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - name: Run the packaged Rooms and ordinary-account fixtures
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           ./tests/PackageDrillChecks.ps1
           ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload (Join-Path $env:RUNNER_TEMP 'poe-alpha-package/verified/payload')
+      - name: Verify the installed executable digest on a clean runner
+        shell: powershell
+        run: ./tests/Poe.Collaboration.Integration.Tests/AlphaReleaseInstallChecks.ps1 -Bundle (Join-Path $env:RUNNER_TEMP 'poe-alpha-package/verified')
   windows-seats:
     runs-on: windows-2025
     timeout-minutes: 90

@@ -17,6 +17,8 @@ on:
         default: windows-2025
 permissions:
   contents: read
+env:
+  ALPHA_RELEASE_SDK: '10.0.115'
 jobs:
   portable:
     runs-on: ubuntu-latest
@@ -53,7 +55,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: ${{ inputs.runner == 'windows-2025' && '10.0.100' || '10.0.x' }}
+          dotnet-version: ${{ inputs.runner == 'windows-2025' && env.ALPHA_RELEASE_SDK || '10.0.x' }}
       - name: Verify ledger and state recovery
         run: dotnet run --project tests/PoeWin.Tests -c Release
       - name: Stage the verified candidate and offline fixture scripts
@@ -67,7 +69,7 @@ jobs:
           Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); PowerShell $($PSVersionTable.PSVersion); $revision"
           $out = Join-Path $env:RUNNER_TEMP 'poe-alpha-native'
           $package = ./tests/Poe.Collaboration.Integration.Tests/AlphaReleasePackage.ps1 -Revision $revision `
-            -Version 0.1-preview -SdkVersion 10.0.100 -OutputDirectory $out
+            -Version 0.1-preview -SdkVersion $env:ALPHA_RELEASE_SDK -OutputDirectory $out
           $bundle = Join-Path $out 'verified'
           ./tests/Poe.Collaboration.Integration.Tests/AlphaReleaseVerify.ps1 -Archive $package.Archive `
             -Sha256 $package.Sha256 -Revision $revision -Version 0.1-preview -Destination $bundle | Out-Null

@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <NuGetLockFilePath>$(MSBuildThisFileDirectory)$(MSBuildProjectName).lock.json</NuGetLockFilePath>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <Target Name="RequireAlphaReleaseLock" BeforeTargets="CollectPackageReferences" Condition="'$(RestoreLockedMode)' == 'true'">
+    <Error Condition="!Exists('$(NuGetLockFilePath)')" Text="Missing Windows candidate package lock for $(MSBuildProjectName)." />
+  </Target>
+</Project>

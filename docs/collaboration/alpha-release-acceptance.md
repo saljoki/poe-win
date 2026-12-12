@@ -14,7 +14,7 @@ The G0 revision is `f555f73f16f70a5b7038e95d83d140e7c1002413`. Record results ag
 
 ## Build and verify the candidate
 
-Use the full merged SHA after the A01–A05 reviews. Run from its matching checkout with PowerShell 7.4 or later and the exact .NET SDK used in CI. Use the same OS, PowerShell, SDK and restored package inputs for the reproducibility check. The packager builds a detached source snapshot, uses fixed ZIP metadata and includes the self-contained executable, Windows installer scripts, chat modules and Markdown documentation. `release.json` records the version, source SHA, tools and executable SHA-256. Keep both the ZIP and its adjacent `.sha256` file for review. CI builds and verifies them in runner temp storage.
+Use the full merged SHA after the A01–A05 reviews. Run from its matching checkout with PowerShell 7.4 or later and the exact .NET SDK used in CI. Use the same OS, PowerShell and SDK versions when comparing with a hosted rebuild. The packager reads source files directly from the commit's Git objects, restores the Windows dependency graph in locked mode and uses fixed ZIP metadata. `release.json` records the version, source SHA, SDK version and SHA-256 of every bundled file except itself. Keep both the ZIP and its adjacent `.sha256` file for review. CI keeps the package in runner temp storage and records its digests in the run summary.
 
 ```powershell
 $revision = git rev-parse HEAD
@@ -22,24 +22,25 @@ $version = '0.1-preview'
 $checks = './tests/Poe.Collaboration.Integration.Tests'
 $out = Join-Path ([IO.Path]::GetTempPath()) ('poe-alpha-' + [guid]::NewGuid())
 & "$checks/AlphaReleasePackageChecks.ps1" -Revision $revision -Version $version `
-    -SdkVersion 10.0.100 -OutputDirectory $out
+    -SdkVersion 10.0.115 -OutputDirectory $out
 ```
 
-This builds twice in separate source directories and compares both SHA-256 values. It also checks refusal of a wrong checksum, revision, version or executable, and preservation of existing outputs. The archive and checksum are in `first/`, with a checked extraction in `verified/`. For an offline build with a populated NuGet cache, provide `-NuGetConfig` pointing at the offline NuGet configuration to use for both restores.
+This compares the ZIP and executable digests across two builds. The second build uses a separate checkout with tracked, staged and untracked edits, CRLF conversion and a local export rule. The checks also cover incorrect digests, revision, version, SDK, manifest schema and runtime, extra or missing files, and cleanup after refusal. The archive and checksum are in `first/`, with a checked extraction in `verified/`. For an offline build with a populated NuGet cache, provide `-NuGetConfig` pointing at the offline NuGet configuration for both restores.
 
-Independently retrieve the expected ZIP digest and source revision from the reviewed evidence, then verify the received ZIP before installation. The verifier checks the ZIP digest, expected revision and version, manifest and executable digest before making the extraction available.
+In the **Rooms integration** workflow, use the **Verified Windows x64 candidate** section of a successful manual run for the reviewed commit. Match the `Source revision` and `Candidate version` to the review record and take the expected digest from the `ZIP SHA-256` line. A pull-request run packages GitHub's test merge commit. For an owner-supplied local build, obtain the expected ZIP digest independently from the reviewed build record. The sidecar travels with the ZIP for convenience. Run the verifier from the matching reviewed checkout in PowerShell 7 before opening the bundle. It checks the ZIP digest, expected revision and version, exact file set and per-file SHA-256 before making the extraction available.
 
 ```powershell
-& "$checks/AlphaReleaseVerify.ps1" -Archive $archive -Sha256 $expectedSha256 `
+$release = & "$checks/AlphaReleaseVerify.ps1" -Archive $archive -Sha256 $expectedSha256 `
     -Revision $expectedRevision -Version $version -Destination $newDirectory
+$payloadSha256 = $release.payloadSha256
 ```
 
 ## Offline Windows 11 Pro journey
 
-Use a disposable Windows 11 Pro x64 VM on NTFS, the verified bundle, a compatible previous trusted package and the reviewed onboarding instructions. Record the OS build, exact source SHA, ZIP digest and executable digest. Keep the VM isolated from external provider and publishing services. Run the Windows installation command from elevated x64 Windows PowerShell.
+Use a disposable Windows 11 Pro x64 VM on NTFS, the verified bundle, a compatible previous trusted package and the reviewed onboarding instructions. Record the OS build, exact source SHA, ZIP digest and executable digest. Keep the VM isolated from external provider and publishing services. In elevated x64 Windows PowerShell, use the verified bundle path and the executable digest returned by the verifier.
 
 ```powershell
-& "$newDirectory/install/Install.ps1" -Payload "$newDirectory/payload" -OnDemand
+& "$newDirectory/install/Install.ps1" -Payload "$newDirectory/payload" -ExpectedSha256 $payloadSha256 -OnDemand
 ```
 
 1. Verify Rooms starts disabled on a fresh install and that relaunch leaves the existing configuration and state intact. Verify that a second install preserves the installation identity, worker SID and ledger. Record the Rooms package and native fixture job results for the ordinary account, Task Scheduler, Overnight, Live and WhatsApp. Use the verified package with the local stand-ins to check the expected behavior of those lanes with Rooms disabled.
