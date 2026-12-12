@@ -361,7 +361,7 @@ internal static class AlphaHostChecks
             await ExpectCode(ErrorCode.Denied, () => host.CreateAsync(owner, Guid.NewGuid(), draft.Room.Title,
                 draft.Room.Brief, draft.Room.Participants, draft.Room.DeadlineMinutes, default));
             await ExpectCode(ErrorCode.InvalidInput, () => host.CreateAsync(owner, Guid.NewGuid(), draft.Room.Title,
-                draft.Room.Brief, [.. draft.Room.Participants.Where(p => agents.Any(a => a.Id == p.AgentId && a.Selectable))], 0, default));
+                draft.Room.Brief, draft.Room.Participants, 0, default));
             Check(agents.Count(a => a.Selectable) == 2 && calls == 0, "alpha blocks a stale draft and identifies its disabled seat");
         }
         finally { Directory.Delete(data, true); }
