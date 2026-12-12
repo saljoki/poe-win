@@ -58,7 +58,7 @@ export async function demo(options={}) {
       const chunks=[];let n=0;
       for await (const part of req) {n+=part.length;if (n>1048576) {res.writeHead(413,headers).end();return;} chunks.push(part);}
       const request=new Request(url,{method:req.method,headers:req.headers,body:n?Buffer.concat(chunks):undefined});
-      const response=options.alpha && url.pathname.startsWith('/api/v1/collaboration/alpha/') ? await options.alpha(request,auth) : await handle(request,auth);
+      const response=options.alpha && url.pathname.startsWith('/api/v2/collaboration/') ? await options.alpha(request,auth) : await handle(request,auth);
       res.writeHead(response.status,{...headers,'Content-Type':'application/json'}).end(await response.text());
     } catch { if (!res.headersSent) res.writeHead(400);res.end(); }
   });

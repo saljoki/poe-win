@@ -1,156 +1,183 @@
-// A04 alpha client guards: strict validation, envelope handling, feed atomicity, idempotency and the seat gate.
+// A04 alpha client guards against the A01 contract: strict validation, envelope handling, feed atomicity,
+// idempotency and the seat gate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
 import {
-  AlphaAttempts, AlphaFeed, SETUP_TEXT, alphaRequest, alphaRoomPath, canSelect, fixed, parseEvent, parseMessage, parseRoom, parseStatus
+  AlphaAttempts, AlphaFeed, REASON_TEXT, alphaPrefix, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, parseMessage, parseRoom,
+  parseRoomList, parseStatus
 } from '../../src/Poe.Collaboration.Web/wwwroot/alpha.mjs';
-import { AGENTS, alphaService, nativeAgents } from './alpha-fake.mjs';
+import { AGENTS, alphaPath, alphaService, syntheticCatalog } from './alpha-fake.mjs';
 
 const ROOM = '62000000-0000-4000-8000-000000000001';
-const SYSTEM = '7a1e4d2c-0b9f-4c6e-9d3a-5e8f1b2c3d4e';
 const clone = v => structuredClone(v);
 const invalid = fn => assert.throws(fn, e => e instanceof ApiError && e.code === 'invalidResponse');
-const limits = { maxRounds: 2, maxTurns: 5, turnTimeoutSeconds: 60, roomTimeoutSeconds: 600, contextBytes: 65536 };
-function status() {
-  return { enabled: true, runtime: 'native', activeRoomId: null, maxActiveRooms: 1, seats: { min: 2, max: 3 }, briefMaxBytes: 8192, titleMaxBytes: 256,
-    roleMaxBytes: 128, limits: { defaults: { ...limits }, max: { ...limits } }, modes: [{ code: 'roundtable', version: 1, label: 'Roundtable', available: true, reason: null }],
-    agents: nativeAgents() };
-}
+const availability = () => ({ mode: 'synthetic', native: { state: 'disabled', reason: 'runtimeNotEnabled' }, modes: ['roundtable'] });
 function room() {
-  return { roomId: ROOM, title: 'T', mode: { code: 'roundtable', version: 1 }, runtime: 'native', state: 'running', version: 4,
-    createdUtc: '2026-12-12T10:00:00Z', updatedUtc: '2026-12-12T10:01:00Z', seatCount: 2, brief: 'B', limits: { ...limits },
-    seats: [{ agentId: AGENTS.claude, role: 'A', displayName: 'Claude', provider: 'claudeCode', runtime: 'native', health: 'ready', turnStatus: null },
-      { agentId: AGENTS.codex, role: 'B', displayName: 'Codex', provider: 'codex', runtime: 'native', health: 'ready', turnStatus: 'success' }],
-    progress: { completedRounds: 1, completedTurns: 2 }, usage: { state: 'partial', inputTokens: 1, outputTokens: null }, hold: null, error: null,
-    outcome: { synthesis: null, disagreements: [{ text: 'x', agentIds: [AGENTS.codex] }] }, allowedActions: ['pause', 'cancel', 'steer'] };
+  return { id: ROOM, title: 'T', mode: 'roundtable', execution: 'synthetic', state: 'running', reason: null, allowedActions: ['steer', 'pause', 'cancel'],
+    brief: 'B', deadlineUtc: '2026-12-12T11:00:00Z', revision: 4, participants: [{ agentId: AGENTS.a, role: 'A' }, { agentId: AGENTS.b, role: 'B' }],
+    synthesis: null, disagreements: [{ agentId: AGENTS.b, text: 'x' }], updatedAtUtc: '2026-12-12T10:01:00Z' };
 }
-function message(sequence, extra = {}) {
-  return { messageId: '72000000-0000-4000-8000-' + String(sequence).padStart(12, '0'), roomId: ROOM, sequence, senderKind: 'agent', senderId: AGENTS.claude,
-    recipientIds: [], kind: 'proposal', replyTo: null, turnId: null, createdUtc: '2026-12-12T10:00:00Z', content: 'hi', artifacts: [], provenance: 'fixture',
-    visibility: 'room', round: 1, phase: 'assessment', ...extra };
-}
+const message = (sequence, extra = {}) => ({ sequence, kind: 'assessment', agentId: AGENTS.a, toAgentId: null, text: 'hi', atUtc: '2026-12-12T10:00:00Z', ...extra });
 
-test('status: valid shape passes and every protected field is checked', () => {
-  parseStatus(status());
-  const breaks = [
-    s => { s.enabled = false; }, s => { s.runtime = 'cloud'; }, s => { s.activeRoomId = 'x'; }, s => { s.seats.max = 1; },
-    s => { s.limits.max.turnTimeoutSeconds = 900; }, s => { s.modes = []; }, s => { s.modes[0].available = 'yes'; },
-    s => { s.agents[0].displayName = ''; }, s => { s.agents[0].provider = 'openai'; }, s => { s.agents[0].enrollment = 'pending'; },
-    s => { s.agents[0].health = 'fine'; }, s => { s.agents[0].selectable = 1; }, s => { s.agents[0].setup = 'Bad Code'; },
-    s => { s.agents[1].agentId = s.agents[0].agentId; }, s => { s.agents[0].runtime = 'synthetic'; },
-    s => { s.agents[0].usage.state = 'exact'; }, s => { s.agents[0].usage.hold = { code: 'x', untilUtc: 'never' }; }, s => { s.agents.length = 65; s.agents.fill(s.agents[0]); },
-    s => { delete s.agents[0].usage; }, s => { s.agents[0].blockedReason = '<script>'; }
-  ];
-  for (const change of breaks) { const s = status(); change(s); invalid(() => parseStatus(s)); }
+test('the client and fixture use the A01 base path and discovery route', () => {
+  assert.equal(alphaPrefix, '/api/v2/collaboration');
+  assert.equal(alphaPath, alphaPrefix);
+  assert.equal(commandPath(ROOM, 'editBrief'), '/rooms/' + ROOM + '/edit-brief');
+  assert.throws(() => commandPath(ROOM, 'delete'), e => e.code === 'invalidInput');
+  assert.throws(() => alphaRoomPath('../agents'), e => e.code === 'invalidInput');
 });
 
-test('seat gate: only enrolled, ready, unheld, selectable, mode-capable agents', () => {
-  const [ready, , eligible, disabled] = nativeAgents();
-  assert.equal(canSelect(ready, 'roundtable'), true);
-  assert.equal(canSelect(eligible, 'roundtable'), false);
-  assert.equal(canSelect(disabled, 'roundtable'), false);
-  for (const change of [a => { a.selectable = false; }, a => { a.enrollment = 'eligible'; }, a => { a.health = 'usageLimited'; },
-    a => { a.usage.hold = { code: 'usageHold', untilUtc: null }; }, a => { a.modes = ['debate']; }]) {
-    const a = clone(ready); change(a); assert.equal(canSelect(a, 'roundtable'), false);
+test('status: availability and catalog are checked field by field', () => {
+  parseStatus(availability(), syntheticCatalog());
+  const breaks = [
+    [s => { s.mode = 'cloud'; }], [s => { s.native = null; }], [s => { s.native.state = 'Off Now'; }], [s => { s.modes = []; }], [s => { s.modes = ['roundtable', 'roundtable']; }],
+    [null, a => { a[0].id = 'x'; }], [null, a => { a[1].id = a[0].id; }], [null, a => { a[0].displayName = ''; }], [null, a => { a[0].mode = 'cloud'; }],
+    [null, a => { a[0].enrollment = 'pending'; }], [null, a => { a[0].eligibility = 'maybe'; }], [null, a => { a[0].authorization = 'yes'; }],
+    [null, a => { a[0].quota = 'plenty'; }], [null, a => { a[0].reason = '<script>'; }], [null, a => { a[0].selectable = 1; }],
+    [null, a => { a[0].mode = 'native'; }], [null, a => { a.length = 101; a.fill(a[0]); }], [null, a => { delete a[0].quota; }]
+  ];
+  for (const [changeAvailability, changeAgents] of breaks) {
+    const s = availability(), a = clone(syntheticCatalog());
+    changeAvailability?.(s); changeAgents?.(a);
+    invalid(() => parseStatus(s, a));
+  }
+  const mixed = availability(); mixed.mode = 'mixed'; const agents = clone(syntheticCatalog()); agents[0].mode = 'native'; parseStatus(mixed, agents);
+});
+
+test('seat gate: only enrolled, eligible, authorized, quota-available, selectable agents', () => {
+  const catalog = syntheticCatalog();
+  assert.deepEqual(catalog.filter(canSelect).map(a => a.id), [AGENTS.a, AGENTS.b, AGENTS.c]);
+  for (const change of [a => { a.selectable = false; }, a => { a.enrollment = 'eligible'; }, a => { a.eligibility = 'blocked'; },
+    a => { a.authorization = 'unverified'; }, a => { a.quota = 'held'; }]) {
+    const a = clone(catalog[0]); change(a); assert.equal(canSelect(a), false);
   }
 });
 
-test('room: invariants that stop a mislabelled or impossible room', () => {
-  parseRoom(room(), ROOM);
+test('room: invariants that stop a mislabelled, misattributed or impossible room', () => {
+  parseRoom(room(), ROOM, syntheticCatalog());
   invalid(() => parseRoom(room(), '62000000-0000-4000-8000-000000000002'));
   const breaks = [
-    r => { r.runtime = 'synthetic'; }, r => { r.seats[0].runtime = 'synthetic'; }, r => { r.seats[0].provider = 'synthetic'; },
-    r => { r.seatCount = 3; }, r => { r.seats[1].agentId = r.seats[0].agentId; }, r => { r.state = 'completed'; },
-    r => { r.allowedActions = ['launch']; }, r => { r.allowedActions = ['pause', 'pause']; }, r => { r.hold = { code: 'usageHold', agentId: AGENTS.antigravity }; },
-    r => { r.outcome.disagreements[0].agentIds = [AGENTS.antigravity]; }, r => { r.progress.completedTurns = 99; }, r => { r.brief = 5; },
-    r => { r.usage.inputTokens = -1; }, r => { r.error = { code: 'Some Text' }; }, r => { r.version = 0; }, r => { r.seats[0].turnStatus = 'ok'; },
-    r => { r.outcome.synthesis = { messageId: 'x', content: 'y' }; }, r => { r.limits.turnTimeoutSeconds = 700; }
+    r => { r.execution = 'native'; }, r => { r.participants.push(r.participants[0]); }, r => { r.participants.length = 1; },
+    r => { r.state = 'completed'; }, r => { r.allowedActions = ['launch']; }, r => { r.allowedActions = ['pause', 'pause']; },
+    r => { r.disagreements[0].agentId = AGENTS.c; }, r => { r.revision = 0; }, r => { r.brief = 'x'.repeat(4097); }, r => { r.title = ''; },
+    r => { r.reason = 'Paused By Host'; }, r => { r.deadlineUtc = 'soon'; }, r => { r.synthesis = 5; }, r => { r.participants[0].role = ''; },
+    r => { delete r.updatedAtUtc; }, r => { r.mode = 'Round Table'; }
   ];
-  for (const change of breaks) { const r = room(); change(r); invalid(() => parseRoom(r, ROOM)); }
-  const mixed = room(); mixed.seats[1].runtime = 'synthetic'; mixed.seats[1].provider = 'synthetic'; mixed.runtime = 'mixed'; parseRoom(mixed, ROOM);
+  for (const change of breaks) { const r = room(); change(r); invalid(() => parseRoom(r, ROOM, syntheticCatalog())); }
   const done = room(); done.state = 'completed'; done.allowedActions = []; parseRoom(done, ROOM);
+  const draft = room(); draft.state = 'draft'; draft.deadlineUtc = null; draft.brief = ''; parseRoom(draft, ROOM);
+  invalid(() => parseRoomList([room(), room()]));
+  invalid(() => parseRoomList({ items: [] }));
 });
 
-test('messages and events: room binding, sender and phase checks', () => {
-  parseMessage(message(1), ROOM);
-  for (const extra of [{ roomId: AGENTS.claude }, { senderKind: 'system' }, { phase: 'chat' }, { kind: 'shout' }, { content: '' }, { round: 9 },
-    { recipientIds: [AGENTS.claude, AGENTS.claude] }, { createdUtc: 'yesterday' }])
-    invalid(() => parseMessage(message(1, extra), ROOM));
-  parseMessage(message(1, { senderKind: 'system', senderId: SYSTEM }), ROOM);
-  parseEvent({ roomId: ROOM, sequence: 1, createdUtc: '2026-12-12T10:00:00Z', kind: 'stateChanged', state: 'paused', reason: 'hostStopped', turn: null, message: null }, ROOM);
-  invalid(() => parseEvent({ roomId: ROOM, sequence: 1, createdUtc: '2026-12-12T10:00:00Z', kind: 'stateChanged', state: 'paused', reason: 'Host Stopped', turn: null }, ROOM));
+test('messages: seat binding, operator-only steering and authored answers', () => {
+  const r = room();
+  parseMessage(message(1), r);
+  parseMessage(message(2, { kind: 'steer', agentId: null }), r);
+  parseMessage(message(3, { kind: 'peerRequest', agentId: null, toAgentId: AGENTS.b }), r);
+  for (const extra of [{ agentId: AGENTS.c }, { toAgentId: AGENTS.c }, { kind: 'steer' }, { kind: 'synthesis', agentId: null }, { kind: 'chat' },
+    { text: '' }, { atUtc: 'yesterday' }, { sequence: 0 }])
+    invalid(() => parseMessage(message(1, extra), r));
 });
 
-test('feed: a page applies whole or not at all and the cursor never moves back', async () => {
-  const feed = new AlphaFeed(parseMessage), rows = [];
-  const page = data => async () => data;
-  await feed.read('/m', ROOM, r => rows.push(r), page({ items: [message(1), message(2)], nextCursor: 3 }));
-  assert.equal(rows.length, 2); assert.equal(feed.after, 3);
-  for (const bad of [{ items: [message(4), message(4)], nextCursor: 5 }, { items: [message(4), { ...message(5), roomId: AGENTS.codex }], nextCursor: 5 },
-    { items: [message(2)], nextCursor: 3 }, { items: [], nextCursor: 2 }, { items: [message(9)], nextCursor: 8 }, { items: 'x', nextCursor: 9 }]) {
-    await assert.rejects(feed.read('/m', ROOM, r => rows.push(r), page(bad)), e => e.code === 'invalidResponse');
-    assert.equal(rows.length, 2); assert.equal(feed.after, 3);
+test('feed: follows nextAfter, applies all pages or none, never moves back', async () => {
+  const r = room();
+  const pages = data => { let i = 0; return async () => data[i++]; };
+  const full = Array.from({ length: 100 }, (_, i) => message(i + 1));
+  const feed = new AlphaFeed();
+  const result = await feed.read('/m', r, pages([{ items: full, nextAfter: 100 }, { items: [message(105)], nextAfter: null }]));
+  assert.equal(result.rows.length, 101); assert.equal(result.after, 105); assert.equal(feed.after, 0);
+  feed.after = result.after;
+  for (const bad of [
+    [{ items: [message(106), message(106)], nextAfter: null }], [{ items: [message(104)], nextAfter: null }],
+    [{ items: [message(106)], nextAfter: 106 }], [{ items: full.map(m => ({ ...m, sequence: m.sequence + 105 })), nextAfter: 999 }],
+    [{ items: full.map(m => ({ ...m, sequence: m.sequence + 105 })), nextAfter: 205 }, { items: [{ ...message(300), agentId: AGENTS.c }], nextAfter: null }],
+    [{ items: 'x', nextAfter: null }], [{ items: [], nextAfter: 105 }]]) {
+    await assert.rejects(feed.read('/m', r, pages(bad)), e => e.code === 'invalidResponse');
+    assert.equal(feed.after, 105);
   }
+  const shifted = n => full.map(m => ({ ...m, sequence: m.sequence + n }));
+  // A short page that claims more, or a cursor that is not the last row, is refused even when the next page is valid.
+  for (const bad of [[{ items: [message(106)], nextAfter: 106 }, { items: [message(107)], nextAfter: null }],
+    [{ items: shifted(105), nextAfter: 210 }, { items: [], nextAfter: null }]]) {
+    await assert.rejects(feed.read('/m', r, pages(bad)), e => e.code === 'invalidResponse');
+    assert.equal(feed.after, 105);
+  }
+  // A cycle reads a bounded number of pages.
+  const three = [{ items: shifted(105), nextAfter: 205 }, { items: shifted(205), nextAfter: 305 }, { items: [message(306)], nextAfter: null }];
+  await assert.rejects(feed.read('/m', r, pages(three), 2), e => e.code === 'invalidResponse');
+  assert.equal((await feed.read('/m', r, pages(three), 3)).after, 306);
 });
 
-test('request: feature detection, envelopes, error codes and operator headers', async () => {
-  const respond = (status, body) => async (url, options) => { respond.last = { url, options }; return new Response(body === undefined ? '' : JSON.stringify(body), { status }); };
-  assert.equal(await alphaRequest('/status', undefined, respond(404)), null);
+test('request: discovery 404, envelopes, error codes and operator headers', async () => {
+  let last;
+  const respond = (status, body) => async (url, options) => { last = { url, options }; return new Response(body === undefined ? '' : JSON.stringify(body), { status }); };
+  assert.equal(await alphaRequest('/availability', undefined, respond(404)), null);
+  assert.equal(last.url, '/api/v2/collaboration/availability');
   await assert.rejects(alphaRequest('/rooms', undefined, respond(404)), e => e.code === 'invalidResponse');
-  await assert.rejects(alphaRequest('/status', undefined, respond(401)), e => e.code === 'unauthorized');
-  await assert.rejects(alphaRequest('/status', undefined, respond(200, { schemaVersion: 2, data: {} })), e => e.code === 'invalidResponse');
-  await assert.rejects(alphaRequest('/status', undefined, respond(200, { schemaVersion: 1, data: [] })), e => e.code === 'invalidResponse');
-  await assert.rejects(alphaRequest('/status', undefined, respond(500, { schemaVersion: 1, data: { code: 'toString' } })), e => e.code === 'invalidResponse');
-  await assert.rejects(alphaRequest('/rooms', {}, respond(403, { schemaVersion: 1, data: { code: 'denied' } })), e => e.code === 'denied' && /key or token/.test(e.message));
-  const fetcher = respond(200, { schemaVersion: 1, data: { ok: 1 } });
-  await alphaRequest('/rooms/x/start', { a: 1 }, fetcher);
-  assert.equal(respond.last.options.headers['X-Poe-Operator'], '1');
-  assert.equal(respond.last.options.redirect, 'error');
-  assert.deepEqual(JSON.parse(respond.last.options.body), { schemaVersion: 1, data: { a: 1 } });
-  assert.throws(() => alphaRoomPath('../status'), e => e.code === 'invalidInput');
+  await assert.rejects(alphaRequest('/availability', undefined, respond(401)), e => e.code === 'unauthorized');
+  await assert.rejects(alphaRequest('/availability', undefined, respond(200, { schemaVersion: 2, data: {} })), e => e.code === 'invalidResponse');
+  await assert.rejects(alphaRequest('/agents', undefined, respond(200, { schemaVersion: 1, data: null })), e => e.code === 'invalidResponse');
+  assert.deepEqual(await alphaRequest('/agents', undefined, respond(200, { schemaVersion: 1, data: [] })), []);
+  await assert.rejects(alphaRequest('/availability', undefined, respond(500, { schemaVersion: 1, data: { code: 'toString' } })), e => e.code === 'invalidResponse');
+  await assert.rejects(alphaRequest('/rooms', {}, respond(403, { schemaVersion: 1, data: { code: 'denied', message: 'Denied' } })),
+    e => e.code === 'denied' && /key or token/.test(e.message));
+  await alphaRequest('/rooms/x/start', { a: 1 }, respond(200, { schemaVersion: 1, data: { ok: 1 } }));
+  assert.equal(last.options.headers['X-Poe-Operator'], '1');
+  assert.equal(last.options.redirect, 'error');
+  assert.deepEqual(JSON.parse(last.options.body), { schemaVersion: 1, data: { a: 1 } });
 });
 
 test('attempts: one key per unresolved attempt; kept only across ambiguous outcomes', () => {
   let n = 0; const attempts = new AlphaAttempts(() => 'k' + (++n));
-  const a = attempts.body('/p', { x: 1 }, 3);
-  assert.equal(attempts.body('/p', { x: 1 }, 3).body.idempotencyKey, 'k1');
-  assert.equal(attempts.body('/p', { x: 1 }, 4).body.idempotencyKey, 'k2');
+  const a = attempts.body('/p', { text: 'x' }, 3);
+  assert.deepEqual(a.body, { idempotencyKey: 'k1', expectedRevision: 3, text: 'x' });
+  assert.equal(attempts.body('/p', { text: 'x' }, 3).body.idempotencyKey, 'k1');
+  assert.equal(attempts.body('/p', { text: 'x' }, 4).body.idempotencyKey, 'k2');
+  assert.deepEqual(Object.keys(attempts.body('/rooms', { title: 't' }).body), ['idempotencyKey', 'title']);
   attempts.settle(a.signature, new ApiError('unavailable'));
-  assert.equal(attempts.body('/p', { x: 1 }, 3).body.idempotencyKey, 'k1');
+  assert.equal(attempts.body('/p', { text: 'x' }, 3).body.idempotencyKey, 'k1');
   attempts.settle(a.signature, new TypeError('network'));
-  assert.equal(attempts.body('/p', { x: 1 }, 3).body.idempotencyKey, 'k1');
+  assert.equal(attempts.body('/p', { text: 'x' }, 3).body.idempotencyKey, 'k1');
   attempts.settle(a.signature, new ApiError('invalidResponse'));
-  assert.equal(attempts.body('/p', { x: 1 }, 3).body.idempotencyKey, 'k1');
+  assert.equal(attempts.body('/p', { text: 'x' }, 3).body.idempotencyKey, 'k1');
   attempts.settle(a.signature, new ApiError('conflict'));
-  assert.equal(attempts.body('/p', { x: 1 }, 3).body.idempotencyKey, 'k3');
+  assert.equal(attempts.body('/p', { text: 'x' }, 3).body.idempotencyKey, 'k4');
   attempts.settle(a.signature);
-  assert.equal(attempts.body('/p', { x: 1 }, 3).body.idempotencyKey, 'k4');
+  assert.equal(attempts.body('/p', { text: 'x' }, 3).body.idempotencyKey, 'k5');
 });
 
 test('labels: unknown codes never select fixed guidance text', () => {
-  assert.equal(fixed(SETUP_TEXT, 'toString'), 'To string');
-  assert.equal(fixed(SETUP_TEXT, 'signInRequired'), SETUP_TEXT.signInRequired);
+  assert.equal(fixed(REASON_TEXT, 'toString'), 'To string');
+  assert.equal(fixed(REASON_TEXT, 'peer.hostStopped'), REASON_TEXT['peer.hostStopped']);
 });
 
-test('mock A01 routes: replay, conflict, stale version, ineligible seat and secret refusal', async () => {
+test('mock A01 routes: shapes parse, replay, conflict, stale revision, blocked seat, secret refusal, paging', async () => {
   const handle = alphaService({});
   const origin = 'http://127.0.0.1:1';
-  const call = (method, path, data) => handle(new Request(origin + '/api/v1/collaboration/alpha' + path, { method,
-    headers: { Origin: origin, 'X-Poe-Operator': '1', 'Content-Type': 'application/json' }, body: data && JSON.stringify({ schemaVersion: 1, data }) }), true);
+  const call = async (method, path, data) => (await handle(new Request(origin + alphaPath + path, { method,
+    headers: { Origin: origin, 'X-Poe-Operator': '1', 'Content-Type': 'application/json' }, body: data && JSON.stringify({ schemaVersion: 1, data }) }), true));
+  const json = async r => (await r.json()).data;
+  const status = parseStatus(await json(await call('GET', '/availability')), await json(await call('GET', '/agents')));
   const key = '82000000-0000-4000-8000-000000000001';
-  const create = { idempotencyKey: key, title: 'T', mode: { code: 'roundtable', version: 1 }, brief: 'B', limits, classification: 'nonSensitive',
-    seats: [{ agentId: AGENTS.claude, role: 'A', expectedEnrollmentRevision: 3 }, { agentId: AGENTS.codex, role: 'B', expectedEnrollmentRevision: 2 }] };
-  const first = await (await call('POST', '/rooms', create)).json();
-  const again = await (await call('POST', '/rooms', create)).json();
-  assert.deepEqual(first, again);
+  const create = { idempotencyKey: key, title: 'T', brief: 'B', mode: 'roundtable', deadlineMinutes: 5,
+    participants: [{ agentId: AGENTS.a, role: 'A' }, { agentId: AGENTS.b, role: 'B' }] };
+  const first = await call('POST', '/rooms', create);
+  assert.equal(first.status, 201);
+  const view = parseRoom(await json(first), key, status.agents);
+  assert.deepEqual(parseRoom(await json(await call('POST', '/rooms', create)), key), view);
   assert.equal((await call('POST', '/rooms', { ...create, title: 'U' })).status, 409);
-  parseRoom(first.data, first.data.roomId);
-  const id = first.data.roomId;
-  assert.equal((await call('POST', '/rooms/' + id + '/start', { idempotencyKey: '82000000-0000-4000-8000-000000000002', expectedVersion: 99 })).status, 409);
-  for (const seat of [AGENTS.antigravity, AGENTS.disabled])
-    assert.equal((await call('POST', '/rooms', { ...create, idempotencyKey: '82000000-0000-4000-8000-00000000000' + (seat === AGENTS.disabled ? '3' : '4'),
-      seats: [create.seats[0], { agentId: seat, role: 'X', expectedEnrollmentRevision: seat === AGENTS.disabled ? 1 : 0 }] })).status, 403);
+  assert.equal((await call('POST', '/rooms/' + key + '/start', { idempotencyKey: '82000000-0000-4000-8000-000000000002', expectedRevision: 99 })).status, 409);
+  for (const [n, seat] of [[3, AGENTS.disabled], [4, AGENTS.held]])
+    assert.equal((await call('POST', '/rooms', { ...create, idempotencyKey: '82000000-0000-4000-8000-00000000000' + n,
+      participants: [create.participants[0], { agentId: seat, role: 'X' }] })).status, 403);
   assert.equal((await call('POST', '/rooms', { ...create, idempotencyKey: '82000000-0000-4000-8000-000000000005', brief: 'token sk-abcdefghij' })).status, 403);
-  assert.equal((await handle(new Request(origin + '/api/v1/collaboration/alpha/status'), false)).status, 401);
+  const started = parseRoom(await json(await call('POST', '/rooms/' + key + '/start', { idempotencyKey: '82000000-0000-4000-8000-000000000006', expectedRevision: view.revision })), key);
+  assert.ok(started.revision > view.revision && started.deadlineUtc);
+  for (let i = 0; i < 6; i++) parseRoom(await json(await call('GET', '/rooms/' + key)), key, status.agents);
+  const feed = new AlphaFeed();
+  const transcript = await feed.read('/rooms/' + key + '/messages', started, async path => json(await call('GET', path)));
+  assert.deepEqual(transcript.rows.map(m => m.kind), ['assessment', 'assessment', 'peerRequest', 'peerReply', 'synthesis']);
+  assert.equal((await handle(new Request(origin + alphaPath + '/availability'), false)).status, 401);
 });

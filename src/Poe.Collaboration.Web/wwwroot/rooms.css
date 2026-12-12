@@ -620,7 +620,7 @@ legend {
 
 /* A04 alpha dashboard: shown only when the host mounts the alpha routes. */
 body:not([data-alpha=on]) [data-alpha-only] { display:none; }
-[data-alpha=on] #workspace-summary { display:none; }
+[data-alpha=on] #workspace-summary, [data-alpha=on] [data-v1-only] { display:none; }
 .alpha-banner { margin:0 0 1rem; padding:.6rem .8rem; border:1px solid var(--line); border-left:4px solid var(--green); border-radius:.4rem; }
 .alpha-banner[data-runtime=synthetic], .alpha-banner[data-runtime=mixed] { border-left-color:#8a5a00; background:#fff8e6; }
 .room-hold { margin:0 0 1rem; padding:.6rem .8rem; border-radius:.4rem; background:var(--amber); color:var(--ink); }

@@ -5,66 +5,94 @@ no redesign: the same rail, Collaborate panel, conversation, details column and 
 
 ## When it is active
 
-On load the page asks `GET /api/v1/collaboration/alpha/status`.
+On load the page asks `GET /api/v2/collaboration/availability`. That is the A01 host contract in
+[alpha-host.md](alpha-host.md) (#174/#184).
 
 | Answer | Dashboard |
 |---|---|
-| 404 (route not mapped: feature off) | The unchanged v1 Rooms controller runs. No alpha text, brief field or controls appear. |
-| Valid `AlphaStatus` | The alpha controller takes over the Collaborate panel. The v1 workspace summary card is hidden. |
-| 401, 403, 503, transport loss or a malformed answer | Nothing protected is shown; it keeps asking every 3 s. v1 controls are parked until the host answers. |
+| 404 (feature off: route not mapped) | The unchanged v1 Rooms controller runs. No alpha text, brief field or controls appear. |
+| A valid availability answer | The alpha controller takes over the Collaborate panel. The v1 workspace summary, budget fields and activity list are hidden. |
+| 401, 403, 503, transport loss or a malformed answer | Nothing protected is shown. The page keeps asking every 3 s, and v1 controls are parked until the host answers. |
 
-The route shapes are specified on #174/#177 (comment "A04 → A01 route request"). The client side is in
-`src/Poe.Collaboration.Web/wwwroot/alpha.mjs` (validators, envelope client, idempotency, fixed text) and
-`alpha-ui.mjs` (DOM controller). Field names are checked strictly. If A01 changes a name, only `alpha.mjs` and the
-fixture change.
+The client is in `src/Poe.Collaboration.Web/wwwroot/alpha.mjs` (validators, envelope client, idempotency, fixed
+text) and `alpha-ui.mjs` (DOM controller). They use:
+
+- `GET /availability`, `GET /agents`, `GET /rooms`, `GET /rooms/{id}`
+- `GET /rooms/{id}/messages?after&limit=100`, following `nextAfter` until it is null
+- `POST /rooms`
+- `POST /rooms/{id}/{edit-brief|start|steer|pause|resume|cancel}`
+
+All requests use the `{schemaVersion:1,data}` envelope, the exact origin and `X-Poe-Operator: 1`. Field names are
+checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, rather than falling back to v1.
 
 ## Operator workflow
 
-1. **Agents on this host.** Every agent the host reports, labelled with provider, `Native` or `Synthetic`, and
-   `Enrolled`, `Eligible, not enrolled` or `Disabled`, its health (ready, sign-in required, usage limit and so on), any
-   usage hold, and setup guidance. Guidance is fixed text chosen by code. Enrolment and sign-in happen outside the
-   browser (see the alpha onboarding guide). The page has no credential field and shows no token.
-2. **New room.** Name, mode, brief, 2–3 participants with roles, and a budget limited by the host's maxima. Modes
-   that are not available are listed as disabled with their reason. An agent can be ticked only if the host marks it
-   `selectable` **and** it is enrolled, ready, has no usage hold and supports the mode. This is checked again at
-   submit against the latest status. The browser never sends an ineligible seat.
-3. **Draft.** The brief can be edited (`editBrief`). Only the controls in the room's `allowedActions` are shown.
-4. **Running.** Independent assessments and peer discussion appear with attribution: role, seat name, a
-   `Native`/`Synthetic` tag, phase and round. The operator steers with a message to everyone or to one seat.
-5. **Pause / Resume / Cancel** as allowed. A usage hold pauses the room with a banner naming the seat, and Resume is
-   not offered. There is no paid fallback.
-6. **Outcome.** The synthesis, plus unresolved disagreements with the seats that hold them.
-7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, running rooms come
-   back paused. Selecting one reopens its brief, transcript and activity.
+1. **Agents on this host.** Each agent is listed with model, `Synthetic` or `Native`, enrolment (`Enrolled`,
+   `Eligible, not enrolled`, `Disabled`), eligibility, authorization and quota. If it cannot take a seat, fixed
+   guidance text is shown, chosen by the host's reason code. Enrolment and sign-in happen outside the browser (see the
+   alpha onboarding guide). The page has no credential field and shows no token.
+2. **New room.** Name, mode (only the modes the host reports), brief, 2–3 participants with roles, and a deadline of
+   1–60 minutes after start. A seat can be ticked only if the host reports it `selectable` **and** it is enrolled,
+   eligible, authorized and has quota available. This is checked again at submit against the latest catalog. The
+   browser never sends an ineligible seat.
+3. **Draft.** The brief can be edited (`editBrief` → `/edit-brief`). Only the controls in `allowedActions` are
+   shown. Start is absent while another room is active.
+4. **Running.** Independent assessments, peer questions and replies, and the synthesis appear in sequence order. Each
+   is attributed to role, seat name and a `Synthetic`/`Native` tag; engine prompts are marked "Room engine". The
+   operator steers with a message to the room.
+5. **Pause / Resume / Cancel** as allowed. A paused, failed or cancelled room shows its reason, for example "the host
+   stopped; check the transcript before resuming". A seat on a usage hold is named. Resume is not offered while a seat
+   is not ready, and there is no paid fallback.
+6. **Outcome.** The synthesis, plus disagreements with the seat that holds each one.
+7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
+   back paused. Selecting it reopens its brief, transcript and outcome.
 
-The banner at the top always states the host runtime: synthetic exercise, native agents, or mixed.
+The banner always states the host runtime (synthetic, native or mixed). When native providers are off, it gives the
+host's reason.
 
 ## Safety behaviour
 
 - All text is set with `textContent`. The CSP stays `script-src 'self'; style-src 'self'`.
-- **Validate, then render.** Each 3-second cycle reads status, the room list, the selected room and its feeds, and
-  validates all of them before anything is drawn. A feed page is applied whole or not at all.
-- **Withhold on failure.** On 401, 403, 503, transport loss, a malformed answer, or a POST receipt that does not move
-  the room forward, the page clears and forgets every room title, brief, message, roster entry and outcome. It keeps
-  only the selected room id, so a later valid answer reloads that room from the start. If the feature disappears
-  (status 404 under a running alpha page), the page withholds everything and does not fall back to v1.
-- **Idempotency.** There is one key per (route, fields, expected version). The key is reused only after an ambiguous
-  outcome (transport loss, `unavailable`, malformed reply). Any definite answer retires it. A second click while a
-  request is pending is ignored.
-- **Feedback.** Refusals show fixed text: `hostBusy`, `staleVersion` (then a refresh), `invalidState`, `denied` (with
-  the key/token hint for brief, title and steer text) and `tooLarge`.
+- **Validate, then render.** Each 3-second cycle reads and validates availability, catalog, room list, the selected
+  room and its new transcript pages before anything is drawn. Transcript pages are applied all together or not at
+  all, and the cursor never moves back.
+- **Consistency checks.** Several mismatches count as malformed answers: a synthetic host listing a native agent (or
+  the reverse), a room whose execution disagrees with its seats' catalog entries, a message or disagreement attributed
+  to a non-seat, a steer with an author, or an answer without one.
+- **Withhold on failure.** On 401, 403, 503, transport loss, a malformed answer, or a command receipt whose revision
+  does not pass the revision it was sent against, the page clears and forgets every room title, brief, message,
+  catalog entry and outcome. It keeps only the selected room id, so a later valid answer reloads that room from
+  `after=0`. If the feature disappears under a running alpha page (404), the page withholds everything and does not
+  fall back to v1.
+- **Idempotency.** A request's UUID key and its exact data stay together until a definite answer arrives. After an
+  ambiguous outcome (transport loss, `unavailable`, malformed reply), a retry resends the same body. A changed command
+  or a new revision gets a new key. A second submission while a request is pending is ignored.
+- **409.** On `staleVersion`, `conflict` or `invalidState`, the page refreshes and shows "The room changed. Review the
+  refreshed room before acting again." It never retries on its own. `hostBusy`, `denied` (with the key/token hint for
+  title, brief and steer text) and `tooLarge` get fixed messages.
+
+A running room's revision advances with every turn, so a command sent against the last 3-second view can meet 409
+while turns are quick. The operator then acts again on the refreshed view.
 
 ## Tests
 
 ```bash
 node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs   # includes alpha.test.mjs
 dotnet run --project tests/Poe.Collaboration.Web.Tests -c Release                                                   # asset serving
-node tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs        # Chromium + installed Playwright; ALPHA_SHOTS=<dir> saves screenshots
+node tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs        # Chromium + installed Playwright, mock A01; ALPHA_SHOTS=<dir> saves screenshots
 node tests/Poe.Collaboration.Web.Tests/browser.cjs              # v1 regression
 node tests/Poe.Collaboration.Web.Tests/workspace-browser.mjs    # C24 regression
+# Against a real A01 host started with Features.AlphaRoom (opt-in; never in CI):
+ALPHA_HOST=https://127.0.0.1:<port> ALPHA_CLIENT_PFX=<operator .pfx> ALPHA_CLIENT_PASS=<password> ALPHA_STATE=<file> \
+  [ALPHA_CONTROLS=1] node tests/Poe.Collaboration.Web.Tests/alpha-host-browser.cjs              # then restart the host and
+ALPHA_PHASE=reopen ... node tests/Poe.Collaboration.Web.Tests/alpha-host-browser.cjs             # reopen the same rooms
 ```
 
-`alpha-fake.mjs` mocks the A01 routes in memory: synthetic, deterministic, with no model or network calls. It
-enforces operator headers, exact bodies, receipt replay and conflict, stale versions, one active room, ineligible-seat
-and secret-text refusal, usage holds and restart recovery. A green fixture is not live acceptance. The native
-two-seat and three-seat proofs remain owner gates under #173.
+`alpha-fake.mjs` mocks the A01 routes in memory. It is synthetic and deterministic, with no model or network calls,
+and has the same paths, envelopes, view fields, paging and command bodies as #184. It enforces operator headers,
+exact bodies, receipt replay and conflict, stale revisions, one active room, and refusal of disabled or held seats
+and of secret-like text. It also simulates usage holds and restart recovery. `alpha-host-browser.cjs` drives the real
+host over mTLS. It fails if the dashboard does not discover the alpha routes. `ALPHA_CONTROLS=1` requires steering,
+pause and resume, which needs turns slow enough to act between them.
+
+A green fixture is not live acceptance. The native two-seat and three-seat proofs remain owner gates under #173.

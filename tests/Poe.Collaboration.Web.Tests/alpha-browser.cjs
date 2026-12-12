@@ -1,5 +1,5 @@
-// A04 alpha dashboard browser acceptance against the mock A01 routes (alpha-fake.mjs). Installed Playwright and
-// Chromium only; no downloads, no network beyond the loopback fixture. Screenshots go to $ALPHA_SHOTS when set.
+// A04 alpha dashboard browser acceptance against the mock A01 routes (alpha-fake.mjs, shapes of #184). Installed
+// Playwright and Chromium only; no downloads, no network beyond the loopback fixture. Screenshots go to $ALPHA_SHOTS.
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
@@ -41,8 +41,9 @@ const shots = process.env.ALPHA_SHOTS;
     assert.equal(await page.locator('#messages img, #brief-text img, #room-list img, #disagreements img, #alpha-agents img, main b, #room-list b').count(), 0);
     assert.equal(await page.evaluate(() => document.body.dataset.injected), undefined);
   };
+  const start = page => page.getByRole('button', { name: 'Start', exact: true });
 
-  async function createRoom(page, { title, brief, seats }) {
+  async function createRoom(page, { title, brief, seats, deadline }) {
     await page.getByRole('button', { name: 'New room' }).click();
     await page.getByLabel('Room name').fill(title);
     await page.getByLabel('Brief', { exact: true }).fill(brief);
@@ -50,196 +51,211 @@ const shots = process.env.ALPHA_SHOTS;
       await page.getByRole('checkbox', { name }).check();
       await page.getByRole('textbox', { name: 'Room role for ' + name }).fill(role);
     }
+    if (deadline) await page.getByLabel('Deadline (minutes after start)').fill(String(deadline));
     await page.getByRole('button', { name: 'Create room' }).click();
     await page.getByRole('heading', { name: title, level: 1 }).waitFor();
   }
+  const two = [['Planner fixture', 'Planner'], ['Reviewer fixture', 'Reviewer']];
 
   try {
-    // 1. Native two-seat journey at narrow and desktop widths: labels, create, brief edit, start, steer, pause/resume, synthesis.
+    // 1. Two-seat journey at narrow and desktop widths: labels, create, brief edit, start, steer, pause/resume, synthesis.
     for (const width of [390, 1280]) {
       const { page, posts, close } = await open(width);
       const tag = width === 390 ? 'narrow' : 'desktop';
-      assert.equal(await page.locator('#alpha-banner').innerText(), 'Native agents: real subscription-signed-in providers on this PC.');
+      assert.match(await page.locator('#alpha-banner').innerText(),
+        /^Synthetic exercise: built-in fixture agents, no model calls and no subscription usage\. Native providers are off on this host: the native runtime is not enabled/);
       const roster = await page.locator('#alpha-agents').innerText();
-      assert.match(roster, /Claude Code seat\nClaude Code · Native · Enrolled · Ready/);
-      assert.match(roster, /Antigravity · Native · Eligible, not enrolled · Sign-in required/);
-      assert.match(roster, /Codex spare seat\nCodex · Native · Disabled/);
-      assert.match(roster, /enrolment is not done in the browser/);
+      assert.match(roster, /Planner fixture\nfixture-planner · Synthetic · Enrolled · Eligible · Authorized · Quota available/);
+      assert.match(roster, /Spare fixture\n.*Disabled · Not eligible now · Not authorized[\s\S]*not in the browser/);
+      assert.match(roster, /Signed-out fixture[\s\S]*Poe never asks for or shows credentials here/);
+      assert.match(roster, /Held fixture[\s\S]*Usage hold[\s\S]*does not fall back to paid usage/);
       assert.ok(await page.locator('#workspace-summary').isHidden(), 'v1 workspace summary hidden in alpha');
       await noOverflow(page); await shot(page, tag + '-01-roster');
 
       await page.getByRole('button', { name: 'New room' }).click();
-      assert.ok(await page.getByRole('checkbox', { name: 'Antigravity seat' }).isDisabled());
-      assert.ok(await page.getByRole('checkbox', { name: 'Codex spare seat' }).isDisabled());
-      assert.ok(await page.locator('#mode option[value=debate]').isDisabled());
-      assert.match(await page.locator('#mode option[value=debate]').innerText(), /unavailable/);
+      for (const blocked of ['Spare fixture', 'Signed-out fixture', 'Held fixture']) assert.ok(await page.getByRole('checkbox', { name: blocked }).isDisabled());
+      assert.deepEqual(await page.locator('#mode option').allInnerTexts(), ['Roundtable']);
+      assert.ok(await page.locator('#budget-fields').isHidden());
       await shot(page, tag + '-02-create-dialog');
       await page.getByRole('button', { name: 'Close' }).click();
 
-      await createRoom(page, { title: 'Release risk ' + xss, brief: 'Assess the release plan. ' + xss, seats: [['Claude Code seat', 'Planner'], ['Codex seat', 'Reviewer']] });
+      await createRoom(page, { title: 'Release risk ' + xss, brief: 'Assess the release plan. ' + xss, seats: two, deadline: 15 });
+      const created = posts.find(p => p.url.endsWith('/api/v2/collaboration/rooms')).body;
+      assert.deepEqual(Object.keys(created.data).sort(), ['brief', 'deadlineMinutes', 'idempotencyKey', 'mode', 'participants', 'title']);
+      assert.equal(created.data.deadlineMinutes, 15);
       assert.equal(await page.locator('#room-state').innerText(), 'Draft');
-      assert.equal(await page.locator('#room-mode').textContent(), 'Roundtable · Native');
+      assert.equal(await page.locator('#room-mode').textContent(), 'Roundtable · Synthetic');
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Start', 'Cancel']);
       assert.match(await page.locator('#brief-text').innerText(), /Assess the release plan\. <img/);
+      assert.match(await page.locator('#budget').innerText(), /Deadline\s*Set when the room starts[\s\S]*Token usage\s*Not reported by this host/);
       assert.ok(await page.locator('#compose textarea').isDisabled(), 'no steering before start');
+      assert.ok(await page.locator('#recipient-field').isHidden());
       await shot(page, tag + '-03-draft');
 
       await page.getByRole('button', { name: 'Edit brief' }).click();
       await page.getByLabel('Room brief').fill('Assess the release plan and its rollback.');
       await page.getByRole('button', { name: 'Save brief' }).click();
       await page.locator('#brief-text').getByText('Assess the release plan and its rollback.').waitFor();
+      const edit = posts.find(p => p.url.endsWith('/edit-brief')).body.data;
+      assert.deepEqual(Object.keys(edit), ['idempotencyKey', 'expectedRevision', 'text']);
 
-      await page.getByRole('button', { name: 'Start', exact: true }).click();
+      await start(page).click();
       await page.locator('#room-state').getByText('Running').waitFor();
+      assert.deepEqual(posts.find(p => p.url.endsWith('/start')).body.data.text, undefined);
       assert.ok(!(await page.locator('#edit-brief').isVisible()), 'brief locked once running');
       await tick(page, 2);
       await page.locator('#messages article').filter({ hasText: 'Planner independent assessment' }).waitFor();
-      const first = await page.locator('#messages article').filter({ hasText: 'Planner independent assessment' }).innerText();
-      assert.match(first, /Planner \(Claude Code seat\)[\s\S]*Native[\s\S]*Independent assessment · Round 1/);
+      assert.match(await page.locator('#messages article').filter({ hasText: 'Planner independent assessment' }).innerText(),
+        /Planner \(Planner fixture\)[\s\S]*Synthetic[\s\S]*Independent assessment/);
 
-      await page.getByLabel('Send to').selectOption({ label: 'Reviewer' });
       await page.getByRole('textbox', { name: 'Steering message' }).fill('Focus on rollback ' + xss);
       await page.getByRole('button', { name: 'Send steer' }).click();
       await page.locator('#messages article').filter({ hasText: 'Focus on rollback' }).waitFor();
-      assert.match(await page.locator('#messages article').filter({ hasText: 'Focus on rollback' }).innerText(), /Operator[\s\S]*to Reviewer \(Codex seat\)[\s\S]*Steer/);
+      assert.match(await page.locator('#messages article').filter({ hasText: 'Focus on rollback' }).innerText(), /^Operator[\s\S]*Steer/);
       await shot(page, tag + '-04-running-steer');
 
       await page.getByRole('button', { name: 'Pause' }).click();
       await page.locator('#room-state').getByText('Paused').waitFor();
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Resume', 'Cancel']);
+      assert.match(await page.locator('#room-hold').innerText(), /^Paused: by the operator\.$/);
       await page.getByRole('button', { name: 'Resume' }).click();
       await page.locator('#room-state').getByText('Running').waitFor();
       await tick(page, 5);
       await page.locator('#room-state').getByText('Completed').waitFor();
+      assert.match(await page.locator('#messages article[data-kind=peerRequest]').innerText(), /Reviewer \(Reviewer fixture\)[\s\S]*to Planner \(Planner fixture\)[\s\S]*Peer question/);
+      assert.match(await page.locator('#messages article[data-kind=peerReply]').innerText(), /Planner \(Planner fixture\)[\s\S]*to Reviewer \(Reviewer fixture\)/);
       assert.match(await page.locator('#synthesis').innerText(), /^Synthesis: Planner, Reviewer/);
-      assert.match(await page.locator('#disagreements').innerText(), /Whether superseded sources are kept <b>in full<\/b>\.\s*Held by Reviewer \(Codex seat\)/);
+      assert.match(await page.locator('#disagreements').innerText(), /Whether superseded sources are kept <b>in full<\/b>\.\s*Held by Reviewer \(Reviewer fixture\)/);
       assert.equal(await page.locator('#actions button').count(), 0);
       assert.ok(await page.locator('#compose textarea').isDisabled());
-      assert.match(await page.locator('#budget').innerText(), /Turns\s*4 \/ 7[\s\S]*Input tokens\s*400 reported · partial/);
       await noInjection(page); await noOverflow(page);
       await shot(page, tag + '-05-synthesis');
-      // Every POST carried an idempotency key and the operator headers were enforced by the fixture.
+      // Every write carried a fresh UUID key; every command carried the revision it was sent against.
       assert.ok(posts.every(p => /^[0-9a-f-]{36}$/.test(p.body.data.idempotencyKey)));
+      assert.ok(posts.filter(p => !p.url.endsWith('/rooms')).every(p => Number.isSafeInteger(p.body.data.expectedRevision)));
       await close();
-      pass('native two-seat journey: labels, create, brief edit, start, steer, pause/resume, synthesis, XSS at ' + width + 'px');
+      pass('two-seat journey: labels, create, brief edit, start, steer, pause/resume, peer dialogue, synthesis, XSS at ' + width + 'px');
     }
 
-    // 2. Synthetic three-seat room is labelled synthetic everywhere; mixed host is labelled mixed.
+    // 2. Three-seat room and its controls; a native host is labelled native.
     {
-      const { page, close } = await open(1280, { runtime: 'synthetic' });
-      assert.match(await page.locator('#alpha-banner').innerText(), /^Synthetic exercise: built-in fixture agents, no model calls/);
-      await createRoom(page, { title: 'Three fixtures', brief: 'Compare three options.',
-        seats: [['Planner fixture', 'Planner'], ['Reviewer fixture', 'Reviewer'], ['Observer fixture', 'Observer']] });
-      assert.equal(await page.locator('#room-mode').textContent(), 'Roundtable · Synthetic');
+      const { page, close } = await open(1280);
+      await createRoom(page, { title: 'Three fixtures', brief: 'Compare three options.', seats: [...two, ['Observer fixture', 'Observer']] });
       assert.equal(await page.locator('#participants li').count(), 3);
-      assert.match(await page.locator('#participants').innerText(), /Synthetic fixture · Synthetic/);
-      await page.getByRole('button', { name: 'Start', exact: true }).click();
-      await tick(page, 8);
+      await start(page).click();
+      await tick(page, 7);
       await page.locator('#room-state').getByText('Completed').waitFor();
-      assert.equal(await page.locator('#messages article .tag-synthetic').count(), 7);
+      assert.equal(await page.locator('#messages article .tag-synthetic').count(), 6);
+      assert.equal(await page.locator('#messages article[data-kind=assessment]').count(), 3);
       await tick(page);
       await page.locator('#room-list').getByText('Completed · Synthetic · 3 agents').waitFor();
-      await shot(page, 'desktop-06-synthetic-three');
+      await shot(page, 'desktop-06-three-seats');
       await close();
-      const mixed = await open(390, { runtime: 'mixed' });
-      assert.match(await mixed.page.locator('#alpha-banner').innerText(), /^Mixed room/);
-      await mixed.close();
-      pass('synthetic three-seat room and mixed host labelled; 3-agent controls complete');
+      const nativeAgents = fake.syntheticCatalog().map(a => ({ ...a, mode: 'native', modelId: 'native-model' }));
+      const native = await open(390, { execution: 'native', agents: nativeAgents });
+      assert.equal(await native.page.locator('#alpha-banner').innerText(), 'Native agents: real subscription-signed-in providers on this PC.');
+      assert.match(await native.page.locator('#alpha-agents').innerText(), /native-model · Native · Enrolled/);
+      await native.close();
+      pass('three-seat room completes; native host labelled native');
     }
 
-    // 3. Disabled or newly ineligible provider cannot start a room; the server is never asked.
+    // 3. Disabled or newly ineligible agents cannot start a room; the server is never asked.
     {
       const { page, posts, close } = await open(1280);
       await page.getByRole('button', { name: 'New room' }).click();
       await page.evaluate(id => { const c = document.getElementById('seat-' + id); c.disabled = false; c.checked = true;
         const r = c.closest('div').querySelector('.participant-role'); r.hidden = false; r.disabled = false; r.value = 'Forced'; }, AGENTS.disabled);
-      await page.getByRole('checkbox', { name: 'Claude Code seat' }).check();
-      await page.getByRole('textbox', { name: 'Room role for Claude Code seat' }).fill('Planner');
+      await page.getByRole('checkbox', { name: 'Planner fixture' }).check();
+      await page.getByRole('textbox', { name: 'Room role for Planner fixture' }).fill('Planner');
       await page.getByLabel('Room name').fill('Forced'); await page.getByLabel('Brief', { exact: true }).fill('x');
       await page.getByRole('button', { name: 'Create room' }).click();
       await page.locator('#create-error').getByText('An agent is no longer available.', { exact: false }).waitFor();
-      // The Codex seat loses its sign-in while the dialog is open.
-      await page.getByRole('checkbox', { name: 'Codex seat' }).check();
-      await page.getByRole('textbox', { name: 'Room role for Codex seat' }).fill('Reviewer');
-      await page.route('**/alpha/status', async route => {
+      await page.getByRole('checkbox', { name: 'Reviewer fixture' }).check();
+      await page.getByRole('textbox', { name: 'Room role for Reviewer fixture' }).fill('Reviewer');
+      // The Reviewer loses its authorization while the dialog is open.
+      await page.route('**/api/v2/collaboration/agents', async route => {
         const r = await route.fetch(), b = await r.json();
-        b.data.agents.find(a => a.agentId === AGENTS.codex).health = 'authRequired';
+        Object.assign(b.data.find(a => a.id === AGENTS.b), { authorization: 'unverified', eligibility: 'blocked', reason: 'authRequired', selectable: false });
         await route.fulfill({ response: r, json: b });
       });
-      await tick(page);
-      await page.waitForTimeout(200);
+      await tick(page); await page.waitForTimeout(200);
       await page.getByRole('button', { name: 'Create room' }).click();
       await page.locator('#create-error').getByText('An agent is no longer available.', { exact: false }).waitFor();
-      assert.equal(posts.filter(p => p.url.endsWith('/alpha/rooms')).length, 0);
+      assert.equal(posts.filter(p => p.url.endsWith('/rooms')).length, 0);
       await close();
-      pass('disabled and newly unready providers cannot start a room and no create request is sent');
+      pass('disabled and newly unready agents cannot start a room and no create request is sent');
     }
 
-    // 4. Quota hold: room pauses with an explicit hold, no resume, seat shows the limit; denial and conflict feedback.
+    // 4. Usage hold: the room pauses, the seat is named, there is no Resume; busy host and policy refusal feedback.
     {
-      const { page, close } = await open(390, { holds: new Map([[AGENTS.codex, 'usageHold']]) });
-      await createRoom(page, { title: 'Quota', brief: 'Check quota handling.', seats: [['Claude Code seat', 'Planner'], ['Codex seat', 'Reviewer']] });
-      await page.getByRole('button', { name: 'Start', exact: true }).click();
+      const { page, close } = await open(390, { holdAt: 1 });
+      await createRoom(page, { title: 'Quota', brief: 'Check quota handling.', seats: two });
+      await start(page).click();
       await tick(page, 3);
-      await page.locator('#room-hold').getByText('Usage hold', { exact: false }).waitFor();
-      assert.match(await page.locator('#room-hold').innerText(), /no paid fallback\. Seat: Reviewer \(Codex seat\)\./);
+      await page.locator('#room-hold').getByText('Usage hold on Reviewer (Reviewer fixture)', { exact: false }).waitFor();
+      assert.match(await page.locator('#room-hold').innerText(), /^Paused: a provider usage limit was reached; there is no paid fallback\./);
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel']);
-      assert.match(await page.locator('#participants').innerText(), /Usage limit reached · Last turn: Usage limit reached/);
-      assert.match(await page.locator('#events').innerText(), /Usage limit reached · Quota exhausted/);
-      await shot(page, 'narrow-07-quota-hold');
-      // A second room cannot start while one is active.
-      await createRoom(page, { title: 'Second', brief: 'Another.', seats: [['Claude Code seat', 'A'], ['Codex seat', 'B']] });
-      await page.getByRole('button', { name: 'Start', exact: true }).click();
-      await page.locator('#notice').getByText('Another room is using the host.', { exact: false }).waitFor();
+      assert.match(await page.locator('#participants').innerText(), /Reviewer fixture · fixture-reviewer · Synthetic · Enrolled · Not eligible now · Authorization unverified · Usage hold/);
+      await shot(page, 'narrow-07-usage-hold');
+      // A second room cannot start while one is active: Start is not offered.
+      await createRoom(page, { title: 'Second', brief: 'Another.', seats: [['Planner fixture', 'A'], ['Observer fixture', 'B']] });
+      assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel']);
       // A brief carrying a token is refused by policy and the text-entry hint is shown.
       await page.getByRole('button', { name: 'Edit brief' }).click();
       await page.getByLabel('Room brief').fill('use sk-abcdefghijkl');
       await page.getByRole('button', { name: 'Save brief' }).click();
       await page.locator('#notice').getByText('If the text contains a key or token', { exact: false }).waitFor();
-      await page.getByLabel('Room brief').fill('Plain brief.');
+      await page.getByLabel('Room brief').fill('é'.repeat(2049)); // 2049 characters, 4098 UTF-8 bytes
+      await page.getByRole('button', { name: 'Save brief' }).click();
+      await page.locator('#notice').getByText('The brief must be 1 to 4096 UTF-8 bytes.').waitFor();
       await close();
-      pass('quota hold, host busy and policy refusal feedback');
+      pass('usage hold, busy host, policy refusal and size feedback');
     }
 
     // 5. Authorization loss, malformed data, 503 and transport loss withhold every protected item; recovery reloads.
-    for (const failure of ['401', 'malformedRoom', 'malformedMessage', '503', 'abort', 'staleReceipt', 'featureRemoved']) {
+    for (const failure of ['401', 'malformedRoom', 'malformedMessage', 'wrongExecution', 'roomExecution', '503', 'abort', 'staleReceipt', 'featureRemoved']) {
       const { page, close } = await open(1280);
-      await createRoom(page, { title: 'Protected title', brief: 'Protected brief text', seats: [['Claude Code seat', 'Planner'], ['Codex seat', 'Reviewer']] });
-      await page.getByRole('button', { name: 'Start', exact: true }).click();
+      await createRoom(page, { title: 'Protected title', brief: 'Protected brief text', seats: two });
+      await start(page).click();
       await tick(page, 2);
       await page.locator('#messages').getByText('Planner independent assessment', { exact: false }).waitFor();
       const handler = async route => {
         const url = route.request().url();
-        if (failure === '401') return route.fulfill({ status: 401, json: { schemaVersion: 1, data: { code: 'unauthorized', detail: 'x' } } });
-        if (failure === '503') return route.fulfill({ status: 503, json: { schemaVersion: 1, data: { code: 'unavailable', detail: 'x' } } });
+        if (failure === '401') return route.fulfill({ status: 401, json: { schemaVersion: 1, data: { code: 'unauthorized', message: 'x' } } });
+        if (failure === '503') return route.fulfill({ status: 503, json: { schemaVersion: 1, data: { code: 'unavailable', message: 'x' } } });
         if (failure === 'abort') return route.abort();
-        if (failure === 'featureRemoved') return url.endsWith('/status') ? route.fulfill({ status: 404, body: '' }) : route.continue();
+        if (failure === 'featureRemoved') return url.endsWith('/availability') ? route.fulfill({ status: 404, body: '' }) : route.continue();
         const r = await route.fetch(), b = await r.json();
-        if (failure === 'malformedRoom' && /\/rooms\/[0-9a-f-]{36}$/.test(new URL(url).pathname)) b.data.seats[0].runtime = 'synthetic';
-        if (failure === 'malformedMessage' && url.includes('/messages?')) b.data = { items: [{ roomId: 'bad', sequence: 0 }], nextCursor: 999 };
+        if (failure === 'malformedRoom' && /\/rooms\/[0-9a-f-]{36}$/.test(new URL(url).pathname)) b.data.participants[0].agentId = AGENTS.c;
+        if (failure === 'malformedMessage' && url.includes('/messages?')) b.data = { items: [{ sequence: 0 }], nextAfter: null };
+        if (failure === 'wrongExecution' && url.endsWith('/agents')) b.data.forEach(a => { a.mode = 'native'; });
+        // A mixed host may list a native agent, but a room that says it is synthetic may not seat one.
+        if (failure === 'roomExecution' && url.endsWith('/availability')) b.data.mode = 'mixed';
+        if (failure === 'roomExecution' && url.endsWith('/agents')) b.data.find(a => a.id === AGENTS.a).mode = 'native';
+        if (failure === 'roomExecution' && url.endsWith('/rooms')) b.data = []; // only the single-room read can catch it
         return route.fulfill({ response: r, json: b });
       };
       if (failure === 'staleReceipt') {
-        await page.route('**/alpha/rooms/*/pause', async route => {
-          const r = await route.fetch(), b = await r.json(); b.data.version = 1; await route.fulfill({ response: r, json: b });
+        await page.route('**/rooms/*/pause', async route => {
+          const r = await route.fetch(), b = await r.json(); b.data.revision = 1; await route.fulfill({ response: r, json: b });
         });
         await page.getByRole('button', { name: 'Pause' }).click();
       } else {
-        await page.route('**/api/v1/collaboration/alpha/**', handler);
+        await page.route('**/api/v2/collaboration/**', handler);
         await tick(page);
       }
-      await page.locator('#notice').getByText(/hidden until|Nothing is shown/).waitFor();
+      await page.locator('#notice').getByText(/hidden until/).waitFor();
       const body = await page.locator('main').innerText() + await page.locator('#room-list').innerText();
-      for (const secret of ['Protected title', 'Protected brief text', 'Planner independent assessment', 'Claude Code seat'])
+      for (const secret of ['Protected title', 'Protected brief text', 'Planner independent assessment', 'Planner fixture'])
         assert.ok(!body.includes(secret), failure + ' leaked ' + secret);
       assert.equal(await page.locator('#messages article').count(), 0);
       if (failure === '401') await shot(page, 'desktop-08-withheld-unauthorized');
       if (!['featureRemoved', 'staleReceipt'].includes(failure)) {
-        await page.unroute('**/api/v1/collaboration/alpha/**');
+        await page.unroute('**/api/v2/collaboration/**');
         // Nothing read before the loss is reused: the transcript is read again from the start after recovery.
-        await page.route('**/alpha/rooms/*/messages?*', async route => {
+        await page.route('**/rooms/*/messages?*', async route => {
           const r = await route.fetch(), b = await r.json();
-          for (const m of b.data.items) m.content = m.content.replace('Planner independent assessment', 'Reloaded assessment');
+          for (const m of b.data.items) m.text = m.text.replace('Planner independent assessment', 'Reloaded assessment');
           await route.fulfill({ response: r, json: b });
         });
         await tick(page);
@@ -251,50 +267,56 @@ const shots = process.env.ALPHA_SHOTS;
       pass('withholds protected data and recovers: ' + failure);
     }
 
-    // 6. Idempotency: an ambiguous failure retries with the same key; a definite answer does not reuse it.
+    // 6. Idempotency: an ambiguous failure retries with the same key; one request per submission.
     {
       const { page, posts, close } = await open(1280);
-      await createRoom(page, { title: 'Retry', brief: 'Retry brief.', seats: [['Claude Code seat', 'A'], ['Codex seat', 'B']] });
-      await page.route('**/alpha/rooms/*/start', route => route.abort(), { times: 1 });
-      await page.getByRole('button', { name: 'Start', exact: true }).click();
+      await createRoom(page, { title: 'Retry', brief: 'Retry brief.', seats: two });
+      await page.route('**/rooms/*/start', route => route.abort(), { times: 1 });
+      await start(page).click();
       await page.locator('#notice').getByText('Connection interrupted', { exact: false }).waitFor();
       await tick(page);
       await page.getByRole('heading', { name: 'Retry', level: 1 }).waitFor();
-      await page.getByRole('button', { name: 'Start', exact: true }).click();
+      await start(page).click();
       await page.locator('#room-state').getByText('Running').waitFor();
       const starts = posts.filter(p => p.url.endsWith('/start'));
       assert.equal(starts.length, 2);
-      assert.equal(starts[0].body.data.idempotencyKey, starts[1].body.data.idempotencyKey);
-      // Two submissions of the steer form in one task send one request.
+      assert.deepEqual(starts[0].body, starts[1].body);
+      // Let the post-start refresh land first: the mock advances the revision on each read, as real turns do.
+      await page.locator('#messages article').first().waitFor();
+      await page.waitForTimeout(300);
       await page.getByRole('textbox', { name: 'Steering message' }).fill('Once only');
       await page.evaluate(() => { const f = document.getElementById('compose'); f.requestSubmit(); f.requestSubmit(); });
       await page.locator('#messages').getByText('Once only').waitFor();
       assert.equal(posts.filter(p => p.url.endsWith('/steer')).length, 1);
-      // Double activation while a request is in flight sends one request.
-      await page.route('**/alpha/rooms/*/pause', async route => { await new Promise(r => setTimeout(r, 300)); await route.continue(); });
+      await page.route('**/rooms/*/pause', async route => { await new Promise(r => setTimeout(r, 300)); await route.continue(); });
       await page.getByRole('button', { name: 'Pause' }).dblclick();
       await page.locator('#room-state').getByText('Paused').waitFor();
       assert.equal(posts.filter(p => p.url.endsWith('/pause')).length, 1);
+      // A stale revision gets a refresh and a prompt, not a silent retry.
+      await page.route('**/rooms/*/resume', route => route.fulfill({ status: 409, json: { schemaVersion: 1, data: { code: 'staleVersion', message: 'x' } } }), { times: 1 });
+      await page.getByRole('button', { name: 'Resume' }).click();
+      await page.locator('#notice').getByText('The room changed. Review the refreshed room before acting again.').waitFor();
+      assert.equal(posts.filter(p => p.url.endsWith('/resume')).length, 1);
       await close();
-      pass('idempotent retry after transport loss and no duplicate submit');
+      pass('idempotent retry after transport loss, single-flight writes, stale revision prompt');
     }
 
     // 7. History survives a host restart; a running room comes back paused with its transcript.
     {
       const store = fake.newStore();
       let s = await open(1280, { store });
-      await createRoom(s.page, { title: 'Survives restart', brief: 'Keep this.', seats: [['Claude Code seat', 'A'], ['Codex seat', 'B']] });
-      await s.page.getByRole('button', { name: 'Start', exact: true }).click();
+      await createRoom(s.page, { title: 'Survives restart', brief: 'Keep this.', seats: [['Planner fixture', 'A'], ['Reviewer fixture', 'B']] });
+      await start(s.page).click();
       await tick(s.page, 2);
       await s.page.locator('#messages').getByText('A independent assessment', { exact: false }).waitFor();
       await s.close();
       s = await open(390, { store });
       await s.page.locator('#room-list').getByText('Survives restart').waitFor();
-      assert.match(await s.page.locator('#room-list').textContent(), /Paused · Native · 2 agents/);
+      assert.match(await s.page.locator('#room-list').textContent(), /Paused · Synthetic · 2 agents/);
       await s.page.locator('#room-list').getByText('Survives restart').click();
       await s.page.locator('#messages').getByText('A independent assessment', { exact: false }).waitFor();
       assert.equal(await s.page.locator('#brief-text').innerText(), 'Keep this.');
-      assert.match(await s.page.locator('#events').innerText(), /Paused · Host stopped/);
+      assert.match(await s.page.locator('#room-hold').innerText(), /^Paused: the host stopped; check the transcript before resuming\./);
       assert.deepEqual(await s.page.locator('#actions button').allInnerTexts(), ['Resume', 'Cancel']);
       await shot(s.page, 'narrow-09-history-after-restart');
       await s.close();
@@ -310,16 +332,16 @@ const shots = process.env.ALPHA_SHOTS;
       await page.keyboard.type('Keyboard room');
       await page.keyboard.press('Tab'); // mode
       await page.keyboard.press('Tab'); await page.keyboard.type('Brief by keyboard.');
-      await page.keyboard.press('Tab'); await page.keyboard.press('Space'); // Claude checkbox
+      await page.keyboard.press('Tab'); await page.keyboard.press('Space');
       await page.keyboard.press('Tab'); await page.keyboard.type('Planner');
-      await page.keyboard.press('Tab'); await page.keyboard.press('Space'); // Codex checkbox
+      await page.keyboard.press('Tab'); await page.keyboard.press('Space');
       await page.keyboard.press('Tab'); await page.keyboard.type('Reviewer');
-      // Disabled seats are skipped by Tab; the next stop is the budget.
-      await page.keyboard.press('Tab');
-      assert.equal(await page.evaluate(() => document.activeElement.id), 'rounds');
+      await page.keyboard.press('Tab'); // Observer checkbox, left unticked; its role field is disabled
+      await page.keyboard.press('Tab'); // blocked seats are skipped
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'deadline');
       await page.keyboard.press('Enter');
       await page.getByRole('heading', { name: 'Keyboard room', level: 1 }).waitFor();
-      await page.getByRole('button', { name: 'Start', exact: true }).focus();
+      await start(page).focus();
       await page.keyboard.press('Enter');
       await page.locator('#room-state').getByText('Running').waitFor();
       await page.getByRole('button', { name: 'New room' }).focus(); await page.keyboard.press('Enter');
@@ -329,7 +351,7 @@ const shots = process.env.ALPHA_SHOTS;
       pass('keyboard-only create and control');
     }
 
-    // 9. Feature off: the host does not mount /alpha, so the v1 dashboard runs unchanged.
+    // 9. Feature off: the host does not mount /api/v2/collaboration, so the v1 dashboard runs unchanged.
     {
       const instance = await demo();
       const page = await browser.newPage({ viewport: { width: 1280, height: 850 } });
@@ -339,9 +361,12 @@ const shots = process.env.ALPHA_SHOTS;
       assert.ok(await page.locator('#alpha-banner').isHidden());
       assert.ok(await page.locator('#brief-section').isHidden());
       assert.ok(await page.getByLabel('Message type').isVisible());
+      assert.ok(await page.getByLabel('Send to').isVisible());
       assert.equal(await page.evaluate(() => document.body.dataset.alpha), undefined);
       await page.getByRole('button', { name: 'New room' }).click();
       assert.ok(await page.locator('#brief-field').isHidden());
+      assert.ok(await page.locator('#deadline-field').isHidden());
+      assert.ok(await page.locator('#budget-fields').isVisible());
       assert.deepEqual(errors, []);
       await page.close(); await instance.close();
       pass('feature off: v1 dashboard unchanged');
