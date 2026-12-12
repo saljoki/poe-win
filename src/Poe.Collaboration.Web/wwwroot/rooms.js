@@ -1,5 +1,6 @@
 import { ApiError, Feed, inventory, request, reasonLabel, roomPath, validId } from './api.mjs';
 import { initWorkspace } from './workspace.mjs';
+import { bootAlpha } from './alpha-ui.mjs';
 
 const el = id => document.getElementById(id);
 const text = (name, value, css) => {
@@ -19,7 +20,8 @@ let rooms = [], agents = [], selected = null, pending = false, listStamp = '', b
 let autoSelect = true;
 let roomPages=1, agentPages=1;
 const attempts=new Map();
-const workspace = initWorkspace({ getSelectedRoomId: () => selected?.id ?? null });
+let alpha = null, v1Active = false;
+const workspace = initWorkspace({ getSelectedRoomId: () => alpha?.active ? alpha.selectedId : selected?.id ?? null });
 const closed = state => ['completed','cancelled','failed'].includes(state);
 const agent = id => agents.find(a => a.agentId === id);
 function fresh(id) {
@@ -248,6 +250,12 @@ el('create').onsubmit=async event=>{
     el('create-dialog').close(); el('create').reset();
   }
 };
-window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if (validId(id)) select(id); else if (!id) showList();});
-void refresh();
-setInterval(()=>{if(!document.hidden){ void refresh(); void workspace?.refreshOverview(); }},3000);
+window.addEventListener('hashchange',()=>{if (!v1Active) return;const id=location.hash.slice(1);if (validId(id)) select(id); else if (!id) showList();});
+// The v1 controller runs only when the host does not mount the alpha routes (GET /alpha/status is 404).
+function startV1() {
+  if (v1Active) return;
+  v1Active=true; void refresh();
+  setInterval(()=>{if(!document.hidden) void refresh();},3000);
+}
+setInterval(()=>{if(!document.hidden) void workspace?.refreshOverview();},3000);
+alpha=await bootAlpha({workspace,startV1});
