@@ -238,7 +238,10 @@ internal static class SyntheticWorkspaceChecks
             {
                 string side = dbPath + suffix;
                 string target = Path.Combine(path, "sidecar-target");
-                File.WriteAllText(target, "sentinel");
+                // SQLite itself rejects a non-empty rollback journal on read-only open.
+                // Use an empty journal so only the sidecar guard can withhold the report.
+                var content = suffix == "-journal" ? string.Empty : "sentinel";
+                File.WriteAllText(target, content);
                 if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite);
                 CreateHardLink(side, target);
                 try { await Withheld("a hard-linked " + suffix + " side file withholds the card"); }
@@ -251,8 +254,20 @@ internal static class SyntheticWorkspaceChecks
                     finally { File.Delete(side); }
                     await Restored(suffix);
                 }
-                Check(File.ReadAllText(target) == "sentinel", suffix + " target remains untouched");
+                Check(File.ReadAllText(target) == content, suffix + " target remains untouched");
                 File.Delete(target);
+            }
+            // A hash alone cannot distinguish ReadOnly from an idle ReadWrite connection.
+            var open = typeof(SyntheticReport).GetMethod("Open",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            using (var read = (SqliteConnection)open.Invoke(null, [path, false])!)
+            {
+                using var probe = read.CreateCommand();
+                probe.CommandText = "CREATE TABLE must_be_read_only (id INTEGER)";
+                bool refused = false;
+                try { probe.ExecuteNonQuery(); }
+                catch (SqliteException ex) when (ex.SqliteErrorCode == 8) { refused = true; }
+                Check(refused, "report read connection refuses writes with SQLITE_READONLY");
             }
             var initialHash = SHA256.HashData(File.ReadAllBytes(dbPath));
             clock.Now = clock.Now.AddDays(1).AddMilliseconds(-1);
