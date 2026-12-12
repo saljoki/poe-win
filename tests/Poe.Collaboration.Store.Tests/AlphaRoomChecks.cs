@@ -14,6 +14,7 @@ internal static partial class Program
         await AlphaAccountHolds();
         await AlphaLateAndConfirmedStops();
         await AlphaCommandBoundaries();
+        await VerifyAlphaGuards();
     }
 
     static AlphaRoomCreate AlphaInput(int seats) => new(Guid.NewGuid(), "Fixture room",
