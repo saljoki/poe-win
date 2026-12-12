@@ -15,6 +15,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
     readonly TimeProvider clock;
     readonly Func<AlphaRoomCreate, PeerState, PeerSchedule?> schedule;
     readonly Func<Caller, AlphaRoomCreate, CancellationToken, Task>? authorizeStart;
+    readonly Func<PeerState, bool>? cancelOnly;
     readonly SemaphoreSlim operations = new(1, 1);
     bool attached;
     bool recovered;
@@ -22,7 +23,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
 
     public AlphaRoomService(SqliteRoomStore store, IPeerPolicy policy, Func<Caller, AlphaRoomCreate, IEnumerable<IPeerAgent>> bindAgents,
         Func<string, bool> containsCredential, TimeProvider? clock = null, Func<AlphaRoomCreate, PeerState, PeerSchedule?>? schedule = null,
-        Func<Caller, AlphaRoomCreate, CancellationToken, Task>? authorizeStart = null)
+        Func<Caller, AlphaRoomCreate, CancellationToken, Task>? authorizeStart = null, Func<PeerState, bool>? cancelOnly = null)
     {
         this.store = store ?? throw new ArgumentNullException(nameof(store));
         this.policy = policy ?? throw new ArgumentNullException(nameof(policy));
@@ -31,6 +32,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
         this.clock = clock ?? TimeProvider.System;
         this.schedule = schedule ?? Roundtable;
         this.authorizeStart = authorizeStart;
+        this.cancelOnly = cancelOnly;
     }
 
     public async Task RecoverAsync(CancellationToken ct)
@@ -78,11 +80,14 @@ public sealed class AlphaRoomService : IAlphaRoomService
         return await store.AlphaGetAsync(actor, roomId, ct);
     }
 
-    public async Task<bool> IsQuarantinedAsync(Guid accountId, CancellationToken ct)
+    public async Task<bool> IsQuarantinedAsync(Guid accountId, CancellationToken ct) =>
+        await GetHoldAsync(accountId, ct) is not null;
+
+    public async Task<TurnStatus?> GetHoldAsync(Guid accountId, CancellationToken ct)
     {
         Require(accountId != Guid.Empty);
         await RecoverAsync(ct);
-        return await store.AlphaAccountQuarantinedAsync(accountId, ct);
+        return await store.AlphaAccountHoldAsync(accountId, ct);
     }
 
     public async Task<AlphaRoomSnapshot> CommandAsync(Caller owner, Guid roomId, long expectedVersion, Guid idempotencyKey,
@@ -101,11 +106,14 @@ public sealed class AlphaRoomService : IAlphaRoomService
         await operations.WaitAsync(ct);
         try
         {
-            if (command is AlphaRoomCommand.Start or AlphaRoomCommand.Resume)
+            bool starting = command is AlphaRoomCommand.Start or AlphaRoomCommand.Resume;
+            if (starting || (cancelOnly is not null && command is AlphaRoomCommand.Steer or AlphaRoomCommand.Pause))
             {
                 var check = await store.AlphaCheckCommandAsync(actor, roomId, expectedVersion, idempotencyKey, command, note, ct);
                 if (check.Replay) return check.Snapshot;
-                if (authorizeStart is not null) await authorizeStart(owner, check.Snapshot.Room, ct);
+                if (command != AlphaRoomCommand.Start && cancelOnly?.Invoke(check.Snapshot.State) == true)
+                    throw new ContractException(ErrorCode.Denied);
+                if (starting && authorizeStart is not null) await authorizeStart(owner, check.Snapshot.Room, ct);
             }
 
             Task<(AlphaRoomSnapshot Snapshot, bool Changed)> Commit(CancellationToken token) =>
