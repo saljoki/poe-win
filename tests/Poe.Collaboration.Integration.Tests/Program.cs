@@ -79,6 +79,18 @@ internal static class Integration
 
     internal static async Task Main(string[] args)
     {
+        if (args is ["--enrollment-crash"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await MemoryWitnessChecks.EnrollmentCrashAsync(server, peer);
+            return;
+        }
+        if (args is ["--enrollment-child", var id, var stop])
+        {
+            await MemoryWitnessChecks.EnrollmentChildAsync(Guid.ParseExact(id, "N"), stop);
+            return;
+        }
         if (args is ["--ollama-admission"])
         {
             RoomsPilot.SelectHostSqlite();
@@ -331,6 +343,8 @@ internal static class Integration
         await CheckStoreRecovery(server,peer);
         OllamaAdmissionChecks.Run();
         MemoryWitnessChecks.Run();
+        await MemoryDeploymentChecks.Run();
+        await MemoryWitnessChecks.RunMemoryOperationsAsync(server, peer);
         await MemoryWitnessDeadlineChecks.Run();
         await CheckHostShutdown(server,peer,false);
         await CheckHostShutdown(server,peer,true);

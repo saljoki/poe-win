@@ -16,6 +16,7 @@ internal static partial class MemoryWitnessChecks
 
     sealed class Store : HttpMessageHandler
     {
+        public Uri ExpectedEndpoint = Endpoint;
         public string? Bytes = Initial;
         public string Tag = "\"a\"";
         public bool Race, LosePut, Chunked, Disposed;
@@ -30,7 +31,7 @@ internal static partial class MemoryWitnessChecks
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Requests++;
-            if (request.RequestUri != Endpoint || request.Headers.Authorization?.ToString() != "Bearer fixture" ||
+            if (request.RequestUri != ExpectedEndpoint || request.Headers.Authorization?.ToString() != "Bearer fixture" ||
                 !request.Headers.Contains("x-ms-date") || !request.Headers.Contains("x-ms-version"))
                 throw new InvalidOperationException("unexpected fixture target or credential");
             if (request.Method == HttpMethod.Get)
@@ -120,7 +121,7 @@ internal static partial class MemoryWitnessChecks
     {
         using var handler = AzureBlobMemoryWitness.PrivateTransport();
         Check(!handler.AllowAutoRedirect && !handler.UseProxy && !handler.UseCookies, "the production handler disables redirects, proxies and cookies");
-        using var production = AzureBlobMemoryWitness.ForAzureVm("poefixture", "witness-check", Slot);
+        using var production = AzureBlobMemoryWitness.ForAzureVm("poefixture", "witness-check", Slot, VmStorageCredentialChecks.PrincipalId);
         var witnessType = typeof(AzureBlobMemoryWitness);
         var blobClient = witnessType.GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
             .Single(field => field.FieldType == typeof(HttpClient));
@@ -173,13 +174,14 @@ internal static partial class MemoryWitnessChecks
         using var client = new HttpClient(new CallbackHandler((request, _) =>
         {
             correctRequest = request.Method == HttpMethod.Get && request.Headers.GetValues("Metadata").Single() == "true" &&
-                request.RequestUri!.AbsoluteUri == "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F";
+                request.RequestUri!.AbsoluteUri == "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F" +
+                    "&object_id=" + VmStorageCredentialChecks.PrincipalId.ToString("D");
             var json = $$"""{"resource":"{{resource}}","token_type":"{{kind}}","access_token":"fixture"}""";
             return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(json) });
         }));
-        var credential = new AzureBlobMemoryWitness.VmStorageCredential(client, TimeProvider.System);
+        var credential = new AzureBlobMemoryWitness.VmStorageCredential(client, TimeProvider.System, VmStorageCredentialChecks.PrincipalId);
         string Get() => credential.GetAsync(AzureBlobMemoryWitness.TokenScope, default).GetAwaiter().GetResult();
-        Check(Get() == "fixture" && correctRequest, "VM identity requests the Storage resource only at the fixed metadata endpoint");
+        Check(Get() == "fixture" && correctRequest, "VM identity selects the enrolled principal and Storage resource at the fixed metadata endpoint");
         correctRequest = false;
         Refused(() => credential.GetAsync("other", default).GetAwaiter().GetResult(), "VM identity rejects an unenrolled credential scope");
         Check(!correctRequest, "unsupported scope sends no metadata request");

@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "Unsupported Rooms feature combination. Only SyntheticRoom can be enabled.";
+        const string unavailable = "Unsupported Rooms feature combination. Enable only SyntheticRoom or project memory maintenance.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -57,7 +57,9 @@ internal static class HostFeatureChecks
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"unknown\":false}", e => e.Path == "$.Features.unknown", "unknown feature name refused even when false");
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"Tools\":true,\"Tools\":false}", e => e.Message.Contains("duplicate", StringComparison.OrdinalIgnoreCase) && e.Message.Contains("Tools", StringComparison.Ordinal), "duplicate feature switch refused");
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"Tools\":\"true\"}", e => e.Path == "$.Features.Tools" && e.InnerException is InvalidOperationException, "string in place of boolean switch refused");
-            foreach (var feature in new[] { "AgentRegistry", "ProjectMemory", "Tools", "AdditionalProviders",
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true,\"SyntheticRoom\":true}",
+                e => e.Message == unavailable, "project memory and the synthetic exercise cannot be enabled together");
+            foreach (var feature in new[] { "AgentRegistry", "Tools", "AdditionalProviders",
                          "LiveSessions", "Engineering", "Channels", "Artifacts" })
                 Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"" + feature + "\":true}", e => e.Message == unavailable, "unmounted " + feature + " refused");
 
@@ -81,6 +83,9 @@ internal static class HostFeatureChecks
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
                 e => e.Message == "The synthetic room requires a configuration without live seats.",
                 "the protected configuration refuses a synthetic room combined with a live seat");
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
+                e => e.Message == "Project memory maintenance requires a configuration without live seats.",
+                "the protected configuration refuses project memory combined with a live seat");
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"AdditionalProviders\":true}",
                 e => e.Message == unavailable, "the synthetic host refuses additional provider activation");
             var off = Read(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":false,\"AdditionalProviders\":false}");

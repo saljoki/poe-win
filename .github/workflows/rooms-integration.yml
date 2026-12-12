@@ -33,6 +33,11 @@ jobs:
           node-version: 22
       - name: Run Rooms and unified workspace client tests
         run: node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs
+      - name: Verify the offline project memory genesis document
+        shell: pwsh
+        run: ./tests/Poe.Memory.Host.Tests/CheckpointDocument.ps1
+      - name: Recover interrupted operator enrollment
+        run: dotnet run --project tests/Poe.Collaboration.Integration.Tests --no-build -c Release -- --enrollment-crash
       - name: Recover project memory across 150 interrupted writes
         run: dotnet run --project tests/Poe.Memory.Host.Tests --no-build -c Release -- --crash-stress
       - name: Reopen the Rooms store across a rollback and forward upgrade
