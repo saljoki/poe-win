@@ -563,7 +563,38 @@ static async Task WorkspaceIsolationBlocksNestedSymlinkUncRootAndCaseAliasedAcco
             await AssertContractErrorAsync(ErrorCode.Conflict,
                 () => mgrChain.LaunchAsync(Build(Guid.NewGuid(), "acct.relative", Path.Combine(l1, "l2", "child"))),
                 "a relative link in a middle component resolves from its containing directory");
+            Directory.CreateDirectory(Path.Combine(other, "ws"));
+            foreach (var target in new[] { Path.Combine(link, "..", "ws"), Path.Combine("other", "link", "..", "ws") })
+            {
+                string alias = Path.Combine(tempRoot, Path.IsPathRooted(target) ? "abs-parent" : "rel-parent");
+                Directory.CreateSymbolicLink(alias, target);
+                Assert(new DirectoryInfo(alias).LinkTarget == target, "fixture preserves parent traversal in link target");
+                await AssertContractErrorAsync(ErrorCode.InvalidInput,
+                    () => mgrChain.LaunchAsync(Build(Guid.NewGuid(), "acct.target", alias)),
+                    "parent traversal inside link target must refuse before adapter dispatch");
+            }
             await mgrChain.StopAsync(new InteractiveSessionStopRequest(op, sReal.SessionId, sReal.Revision, "done"));
+
+            string? launchPath = null, reconnectPath = null;
+            var capture = new SyntheticInteractiveAdapter
+            {
+                OnLaunch = (ctx, _) =>
+                {
+                    launchPath = ctx.Binding.WorkspacePath;
+                    return Task.FromResult(new AdapterLaunchResult(true, "capture", InteractiveEndpointKind.LoopbackAuthenticated, "ok"));
+                },
+                OnReconnect = (_, handle, binding, _) =>
+                {
+                    reconnectPath = binding.WorkspacePath;
+                    return Task.FromResult(new AdapterReconnectResult(true, handle, InteractiveEndpointKind.LoopbackAuthenticated, "ok"));
+                }
+            };
+            var isolated = new InteractiveSessionManager(engine, [capture], new LiveFeatureOptions(Enabled: true), clock);
+            var request = Build(Guid.NewGuid(), "acct.capture", aliasThroughL1);
+            var active = await isolated.LaunchAsync(request);
+            await isolated.ReconnectAsync(new(op, active.SessionId, active.Revision, request.Binding, request.TurnId,
+                Classification.Private, polVer, request.AgentPin, request.AgentPin.ComputeIdentityDigest(), 1, [PolicyCapabilities.SessionResume]));
+            Assert(launchPath == realWs && reconnectPath == realWs, "launch and reconnect receive the canonical workspace");
 
             // B5 dangling symlink refusal
             string danglingWs = Path.Combine(tempRoot, "dangling-ws");
@@ -999,6 +1030,33 @@ static async Task AdmissionAndLateLaunchAsync()
     Assert(await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5)) == "late-handle", "late native handle stopped");
     Assert(SpinWait.SpinUntil(() => mgr.Inspect(op, current.SessionId)?.State == InteractiveSessionState.Faulted,
         TimeSpan.FromSeconds(5)), "verified late cleanup releases the reservation");
+
+    var cancelledResult = new TaskCompletionSource<AdapterLaunchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var cleanupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var finishCleanup = new TaskCompletionSource<AdapterStopResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var ignoring = new SyntheticInteractiveAdapter
+    {
+        OnLaunch = (_, _) => cancelledResult.Task,
+        OnStop = (_, _, _, _) => { cleanupStarted.SetResult(); return finishCleanup.Task; }
+    };
+    var cancelled = new InteractiveSessionManager(fx.Engine, [ignoring], new LiveFeatureOptions(Enabled: true), fx.Clock);
+    using var cancel = new CancellationTokenSource();
+    var pending = cancelled.LaunchAsync(req, cancel.Token);
+    cancel.Cancel();
+    try { await pending; throw new Exception("caller cancellation expected"); }
+    catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+    var held = cancelled.GetInventory(op).Sessions.Single();
+    Assert(held.State == InteractiveSessionState.Unknown, "caller cancellation reserves the unknown launch");
+    void AssertHeld() => AssertContractError(ErrorCode.InvalidState,
+        () => cancelled.ReconcileUnknown(new(op, held.SessionId, held.Revision, "verified")),
+        "cancelled launch must stay reserved until late cleanup completes");
+    AssertHeld();
+    cancelledResult.SetResult(new(true, "late-cancel", InteractiveEndpointKind.LoopbackAuthenticated, "ok"));
+    await cleanupStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    AssertHeld();
+    finishCleanup.SetResult(new(true, "stopped"));
+    Assert(SpinWait.SpinUntil(() => cancelled.Inspect(op, held.SessionId)?.State == InteractiveSessionState.Faulted,
+        TimeSpan.FromSeconds(5)), "cancelled launch releases its reservation only after verified cleanup");
 
     foreach (var outcome in new[] { "no-handle", "invalid-handle", "timeout" })
     {

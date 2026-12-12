@@ -47,3 +47,5 @@ This document describes the C25 provider-independent interactive session manager
 ### Session recovery requirements
 
 Reject raw dot and parent components before lexical path normalization. Pass the reserved canonical workspace to launch and reconnect. A timed-out or cancelled launch keeps its reservation while a result is outstanding. The host observes a late result and stops a returned handle. Failed cleanup keeps the handle for a stop retry. C24 must require explicit operator confirmation of independent cleanup before reconciling a handle-less Unknown session. Public status uses host-controlled codes only. Provider diagnostics and verification prose are never forwarded.
+
+Adapters must complete launch after cancellation and report any native handle created. If an adapter never completes, only a host restart can clear the in-memory reservation. First fence the adapter and independently verify that any orphan has stopped. A restart alone cannot verify cleanup.

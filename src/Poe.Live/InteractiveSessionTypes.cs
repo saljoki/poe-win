@@ -414,8 +414,7 @@ internal static class LiveValidation
     }
 
     /// <summary>
-    /// Screens the FULL raw diagnostic string for control chars, credentials, AND any forbidden opaque
-    /// native handles BEFORE truncating safe text to 200 characters (prevents truncation-bypass leaks).
+    /// Screen the diagnostic for sensitive values and emit only redacted or a host-owned fallback code.
     /// </summary>
     public static string SanitizeNote(string? note, string fallback, params string?[] forbiddenHandles)
     {

@@ -53,6 +53,7 @@ public interface IInteractiveSessionAdapter
     bool IsRealProvider { get; }
     bool SupportsOfficialInteractiveSession { get; }
 
+    /// <summary>Launch must complete after cancellation. Report any handle created so the host can stop it.</summary>
     Task<AdapterLaunchResult> LaunchAsync(AdapterLaunchContext context, CancellationToken cancellation);
     Task<AdapterProbeResult> ProbeAsync(Guid sessionId, string nativeHandle, CancellationToken cancellation);
     Task<AdapterReconnectResult> ReconnectAsync(Guid sessionId, string nativeHandle, InteractiveSessionBinding binding, CancellationToken cancellation);
