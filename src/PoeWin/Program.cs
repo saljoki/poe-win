@@ -291,7 +291,7 @@ internal static class RoomsPilot
     // remain the responsibility of the reviewed component and policy implementation.
     internal sealed record FeatureOptions(bool AgentRegistry = false, bool ProjectMemory = false,
         bool Tools = false, bool AdditionalProviders = false, bool LiveSessions = false,
-        bool Engineering = false, bool Channels = false, bool Artifacts = false);
+        bool Engineering = false, bool Channels = false, bool Artifacts = false, bool SyntheticRoom = false);
 
     internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate,
         SeatOptions[]? Seats = null, int ConfigVersion = 1, FeatureOptions? Features = null);
@@ -325,8 +325,24 @@ internal static class RoomsPilot
         using var certificates = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         certificates.Open(OpenFlags.ReadOnly);
         using var server = FindServerCertificate(certificates.Certificates, options.ServerCertificate);
-        await using var host = await BuildAsync(options, server, Path.Combine(root, "data"), seats);
+        await using var host = await BuildForServiceAsync(options, server, Path.Combine(root, "data"), seats);
         return await RunMonitoredAsync(host, host.Services.GetRequiredService<PilotPump>());
+    }
+
+    static async Task<WebApplication> BuildForServiceAsync(Options options, X509Certificate2 server, string data,
+        IReadOnlyList<SeatActivation> seats)
+    {
+        if (options.Features?.SyntheticRoom != true) return await BuildAsync(options, server, data, seats);
+        // Before the web host starts, forward a console stop to the active synthetic claim.
+        using var stop = new CancellationTokenSource();
+        void OnStop(object? sender, ConsoleCancelEventArgs args)
+        {
+            args.Cancel = true;
+            stop.Cancel();
+        }
+        Console.CancelKeyPress += OnStop;
+        try { return await BuildAsync(options, server, data, seats, syntheticCancellation: stop.Token); }
+        finally { Console.CancelKeyPress -= OnStop; }
     }
 
     internal static Options ReadOptions(FileInfo file)
@@ -496,10 +512,10 @@ internal static class RoomsPilot
         if (options.Features is null) return;
         if (options.ConfigVersion == 1)
             throw new InvalidDataException("Rooms Features requires ConfigVersion 2.");
-        // No Phase 2 component is mounted yet. Checking the entire record keeps a newly
-        // added switch off until its startup and authorization checks are implemented.
-        if (options.Features != new FeatureOptions())
-            throw new InvalidDataException("This Rooms host has no Phase 2 extensions installed. Set all Features to false.");
+        if (options.Features.SyntheticRoom && options.Seats is { Length: > 0 })
+            throw new InvalidDataException("The synthetic room requires a configuration without live seats.");
+        if (options.Features with { SyntheticRoom = false } != new FeatureOptions())
+            throw new InvalidDataException("Unsupported Rooms feature combination. Only SyntheticRoom can be enabled.");
     }
 
     static void Validate(Options options)
@@ -588,7 +604,8 @@ internal static class RoomsPilot
     }
 
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
-        IReadOnlyList<SeatActivation>? seats = null)
+        IReadOnlyList<SeatActivation>? seats = null, SyntheticWorkspaceHooks? syntheticHooks = null,
+        CancellationToken syntheticCancellation = default)
     {
         Validate(options);
         seats ??= [];
@@ -649,12 +666,21 @@ internal static class RoomsPilot
         builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
         builder.Services.AddSingleton<PilotPump>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
+        if (options.Features?.SyntheticRoom == true)
+            builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks));
         var app = builder.Build();
         try
         {
             var engine = app.Services.GetRequiredService<RoomService>();
-            app.MapRooms(origin, engine, ctx =>
-                ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null));
+            ValueTask<Caller?> Authenticate(Microsoft.AspNetCore.Http.HttpContext ctx) =>
+                ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null);
+            app.MapRooms(origin, engine, Authenticate);
+            if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
+            {
+                app.MapWorkspace(origin, workspace, Authenticate);
+                syntheticCancellation.ThrowIfCancellationRequested();
+                Console.WriteLine(workspace.ReadSynthesis(actor));
+            }
             return app;
         }
         catch { await app.DisposeAsync(); throw; }

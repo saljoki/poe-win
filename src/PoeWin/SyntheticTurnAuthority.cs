@@ -1,0 +1,146 @@
+using System.Collections.Immutable;
+using Poe.AgentRegistry;
+using Poe.Contracts;
+using Poe.Contracts.V2;
+using Poe.Policy;
+using Poe.Usage;
+
+namespace PoeWin;
+
+// Host-owned admission for one in-process synthetic room. An item can be requeued, but each
+// claim token identifies exactly one attempt and therefore exactly one C30 reservation.
+internal sealed class SyntheticTurnAuthority
+{
+    internal static readonly ImmutableArray<string> Capabilities =
+        PolicyCapabilities.Canonical([PolicyCapabilities.ParticipantsN, PolicyCapabilities.TurnStructured]);
+    const int Ceiling = 256;
+    const int ProviderBudget = Ceiling * 2;
+
+    sealed record SeatAdmission(string IdentityDigest, long EnrollmentRevision, Guid GrantId, long GrantRevision, UsageScope Scope);
+
+    readonly Caller owner;
+    readonly RoomSpec spec;
+    readonly AgentInventory registry;
+    readonly UsageLedger usage;
+    readonly IGrantAuthority grants;
+    readonly CapabilityPolicyEngine policy;
+    readonly TimeProvider clock;
+    readonly ImmutableArray<AgentSelection> selections;
+    readonly ImmutableArray<Guid> providers;
+    readonly Dictionary<Guid, SeatAdmission> seats = [];
+    readonly Dictionary<Guid, UsageScope> outstanding = [];
+
+    internal SyntheticTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
+        IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants,
+        DateTimeOffset deadline, TimeProvider clock)
+    {
+        this.owner = owner;
+        this.spec = spec;
+        this.registry = registry;
+        this.usage = usage;
+        this.grants = grants;
+        this.clock = clock;
+        var project = spec.ProjectId ?? throw Denied();
+        policy = new(new(PolicyProfile.V2BoundedExtension, spec.PolicyVersion, owner.ActorId,
+            [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)], []), grants, clock);
+        selections = [.. spec.Seats.Select(s => new AgentSelection(new(s.AgentId, s.Role),
+            s.ExpectedEnrollmentRevision, [Capability.StructuredResponse]))];
+        var entries = enrolled.ToDictionary(item => item.Entry.AgentId);
+        if (entries.Count != selections.Length) throw Denied();
+        usage.SetBudget(project, BudgetDimension.Room, spec.RoomId, Ceiling * spec.Limits.MaxTurns);
+        foreach (var selection in selections)
+        {
+            var id = selection.Participant.AgentId;
+            if (!entries.TryGetValue(id, out var agent) || agent.Pin.AgentId != id ||
+                agent.Entry.ProviderId != agent.Pin.ProviderId || agent.Entry.Revision != selection.ExpectedRevision)
+                throw Denied();
+            var expectedPin = PolicyPin(agent.Pin, agent.Entry.Revision);
+            var grant = grants.Issue(new(spec.RoomId, null, id), Capabilities, [], spec.PolicyVersion, deadline);
+            var scope = new UsageScope(project, spec.RoomId, agent.Pin.ProviderId);
+            seats.Add(id, new(expectedPin.ComputeIdentityDigest(), agent.Entry.Revision, grant.GrantId, grant.Revision, scope));
+            usage.SetBudget(project, BudgetDimension.Provider, scope.Provider, ProviderBudget);
+        }
+        providers = [.. seats.Values.Select(s => s.Scope.Provider).Distinct()];
+    }
+
+    static AgentPolicyPin PolicyPin(AgentRegistration registration, long revision)
+    {
+        if (registration.ExecutionProfile != "fixture.synthetic" || registration.Capabilities.IsDefault ||
+            !registration.Capabilities.Contains(Capability.StructuredResponse)) throw Denied();
+        return new(registration.AgentId, registration.ProviderId, null, registration.ModelId,
+            registration.ExecutionProfile, Capabilities, revision, registration.Enabled, registration.PolicyStatus,
+            TermsAttestation.Permitted, BillingMode.Fixture, false, IsolationTier.ReadOnlyPilotSeat, false, []);
+    }
+
+    internal static long RegistryWatermark(AgentInventory registry, Caller owner)
+    {
+        long latest = 0;
+        while (true)
+        {
+            var page = registry.ReadAudit(owner, latest, RoomApi.MaxPageSize);
+            if (page.Count == 0) return latest;
+            latest = page[^1].Sequence;
+            if (page.Count < RoomApi.MaxPageSize) return latest;
+        }
+    }
+
+    internal async Task ReserveAsync(Guid agentId, Guid turnId, Guid attemptToken, long expectedRoomVersion,
+        Func<long> currentRoomVersion, CancellationToken cancellation)
+    {
+        bool reserved = false;
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (attemptToken == Guid.Empty || !seats.TryGetValue(agentId, out var seat)) throw Denied();
+            await registry.PrepareRosterAsync(owner, spec.RoomId, selections, cancellation);
+            var current = await registry.InspectAsync(owner, agentId, cancellation);
+            if (current.Health != ProviderHealth.Ready) throw Denied();
+            var pin = PolicyPin(current.Registration, current.Entry.Revision);
+            var scope = seat.Scope;
+            var roomUse = usage.Totals(scope.Project, BudgetDimension.Room, scope.Room);
+            var providerUse = usage.Totals(scope.Project, BudgetDimension.Provider, scope.Provider);
+            var decision = policy.AuthorizeTurn(new(owner, scope.Project, scope.Room, turnId, expectedRoomVersion,
+                currentRoomVersion(), RoomMode.Roundtable, spec.Classification, spec.PolicyVersion, seats.Count, 1, 1,
+                spec.RegistryRevision, RegistryWatermark(registry, owner), pin, seat.IdentityDigest, seat.EnrollmentRevision,
+                providers, Capabilities, Capabilities, new(Ceiling * spec.Limits.MaxTurns, (long)roomUse.BudgetConsumed,
+                    ProviderBudget, (long)providerUse.BudgetConsumed, Ceiling, Ceiling, 0, spec.Limits.TurnTimeoutSeconds,
+                    roomUse.UnavailableTurns != 0)));
+            if (!decision.IsPermitted || decision.GrantRevision != seat.GrantRevision ||
+                grants.CurrentRevision(scope.Room, agentId) != seat.GrantRevision) throw Denied();
+            cancellation.ThrowIfCancellationRequested();
+            lock (outstanding)
+            {
+                if (usage.Reserve(attemptToken, scope, Ceiling) != Admission.Granted) throw Denied();
+                outstanding.Add(attemptToken, scope);
+                reserved = true;
+            }
+            // The registry, grant and quota use independent stores. A change concurrent with
+            // the quota write must withhold the adapter and close the reservation.
+            var live = grants.GetActiveSnapshot(new(scope.Room, turnId, agentId), clock.GetUtcNow());
+            if (expectedRoomVersion != currentRoomVersion() || spec.RegistryRevision != RegistryWatermark(registry, owner) ||
+                live.GrantRevision != seat.GrantRevision || !live.Grants.Any(g => g.GrantId == seat.GrantId)) throw Denied();
+            cancellation.ThrowIfCancellationRequested();
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (reserved) Settle(attemptToken, null);
+            cancellation.ThrowIfCancellationRequested();
+            throw Denied();
+        }
+    }
+
+    internal void Settle(Guid attemptToken, TokenUsage? evidence)
+    {
+        lock (outstanding)
+        {
+            // A denied claim never reserved. A recovered or interrupted claim may already
+            // have closed before its provider returned; late evidence cannot change its receipt.
+            if (!outstanding.TryGetValue(attemptToken, out var scope)) return;
+            try { usage.SettleVendorUsage(attemptToken, scope, evidence); }
+            catch (ContractException) { usage.SettleVendorUsage(attemptToken, scope, null); }
+            outstanding.Remove(attemptToken);
+        }
+    }
+
+    static ContractException Denied() => new(ErrorCode.Denied);
+}
