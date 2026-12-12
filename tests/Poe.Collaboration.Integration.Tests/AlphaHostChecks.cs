@@ -2,13 +2,24 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Poe.AgentRegistry;
+using Poe.Collaboration.Engine;
 using Poe.Collaboration.Engine.Peer;
 using Poe.Contracts;
+using Poe.Contracts.V2;
+using Poe.Policy;
+using Poe.Providers;
 using Poe.Usage;
 using PoeWin;
 
@@ -19,6 +30,8 @@ internal static class AlphaHostChecks
 
     internal static async Task Run(X509Certificate2 server, X509Certificate2 peer, X509Certificate2 stranger, bool listener)
     {
+        CheckConfiguration(server, peer);
+        await CheckRequestBoundaryAsync(server, peer, stranger);
         await CheckAdmissionAsync(server, peer, "stale grant", (turn, _) =>
         {
             turn.Grants.RevokeScope(turn.Work.RoomId, turn.Work.Item.To);
@@ -34,10 +47,26 @@ internal static class AlphaHostChecks
             var room = await host.Rooms.GetAsync(turn.Owner, turn.Work.RoomId, default);
             await Command(host, turn.Owner, room, AlphaRoomCommand.Steer, "Update the focus.");
         });
+        await CheckPostReservationAsync();
+        await CheckQueuedDispatchAsync(server, peer, "private assessment", PeerReasons.PolicyDenied,
+            item => item with { Visibility = PeerVisibility.Recipients, Audience = [item.To] });
+        await CheckQueuedDispatchAsync(server, peer, "work kind outside the scheduled slot", "host.slot_refused",
+            item => item with { Kind = PeerWorkKind.Question });
         await CheckRosterAsync(server, peer);
         await CheckDeadlineAsync(server, peer);
-        await CheckCancelLateAsync(server, peer);
-        await CheckUnknownAsync(server, peer);
+        await CheckLateResultAsync(server, peer);
+        await CheckInterruptedResultAsync(server, peer, AlphaRoomCommand.Cancel);
+        await CheckInterruptedResultAsync(server, peer, AlphaRoomCommand.Pause);
+        await CheckHeldSeatAsync(server, peer, "Unknown", TurnStatus.Unknown);
+        await CheckHeldSeatAsync(server, peer, "adapter fault", TurnStatus.Unknown,
+            _ => throw new InvalidOperationException("Fixture adapter fault"));
+        await CheckHeldSeatAsync(server, peer, "invalid result", TurnStatus.Unknown,
+            _ => new(TurnStatus.Success, "Invalid usage must withhold this answer.", new(-1, 0), null, []));
+        await CheckHeldSeatAsync(server, peer, "provider-routed reply", TurnStatus.Unknown,
+            request => new(TurnStatus.Success, "Routing must withhold this answer.", new(2, 3), null, [],
+                new(MessageKind.Question, [request.AgentId], null)));
+        await CheckHeldSeatAsync(server, peer, "UsageLimited", TurnStatus.UsageLimited);
+        await CheckHeldSeatAsync(server, peer, "AuthRequired", TurnStatus.AuthRequired);
         await CheckStorageLinksAsync(server, peer);
         if (listener) await CheckHttpAsync(server, peer, stranger);
     }
@@ -45,6 +74,149 @@ internal static class AlphaHostChecks
     static RoomsPilot.Options Options(X509Certificate2 server, X509Certificate2 peer, int port = 8741) =>
         new(true, port, server.GetCertHashString(HashAlgorithmName.SHA256), peer.GetCertHashString(HashAlgorithmName.SHA256),
             ConfigVersion: 2, Features: new(AlphaRoom: true));
+
+    static void CheckConfiguration(X509Certificate2 server, X509Certificate2 peer)
+    {
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            var file = new FileInfo(Path.Combine(data, "pilot.json"));
+            var options = Options(server, peer);
+            RoomsPilot.Options Read(RoomsPilot.Options submitted)
+            {
+                File.WriteAllText(file.FullName, JsonSerializer.Serialize(submitted));
+                return RoomsPilot.ReadOptions(file);
+            }
+            void Refuse(RoomsPilot.Options submitted, string reason)
+            {
+                try { Read(submitted); }
+                catch (InvalidDataException e) when (e.Message.Contains(reason, StringComparison.Ordinal)) { return; }
+                throw new InvalidOperationException($"Expected Alpha configuration refusal for {reason}.");
+            }
+            var seat = new RoomsPilot.SeatOptions("codex", Guid.NewGuid(), Guid.NewGuid(), "fixture-model",
+                "S-1-5-21-100-200-300-1001", @"C:\Fixture\codex.exe", new string('a', 64));
+            Refuse(options with { ConfigVersion = 1 }, "requires ConfigVersion 2");
+            Refuse(options with { Seats = [seat] }, "without live seats");
+            foreach (var other in new RoomsPilot.FeatureOptions[]
+            {
+                new(AgentRegistry: true), new(ProjectMemory: true), new(Tools: true), new(AdditionalProviders: true),
+                new(LiveSessions: true), new(Engineering: true), new(Channels: true), new(Artifacts: true), new(SyntheticRoom: true)
+            })
+                Refuse(options with { Features = other with { AlphaRoom = true } }, "AlphaRoom must be enabled alone");
+            Check(Read(options).Features == new RoomsPilot.FeatureOptions(AlphaRoom: true),
+                "alpha protected configuration requires version 2, no live seats, and exclusive activation");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    static async Task CheckRequestBoundaryAsync(X509Certificate2 server, X509Certificate2 peer, X509Certificate2 stranger)
+    {
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            var listener = new InMemoryServer();
+            await using var app = await RoomsPilot.BuildAsync(Options(server, peer), server, data, listenerOverride: listener);
+            await app.StartAsync();
+            var owner = app.Services.GetRequiredService<Caller>();
+            var host = app.Services.GetRequiredService<AlphaRooms>();
+            var engine = app.Services.GetRequiredService<RoomService>();
+            var agents = await host.AgentsAsync(owner, default);
+            var create = new CreateRequest(Guid.NewGuid(), "Request boundary", "Compare fixture designs.", "roundtable",
+                [.. agents.Take(2).Select(a => new Participant(a.Id, "Review"))], 1);
+            var valid = JsonSerializer.Serialize(new { schemaVersion = 1, data = create }, Json);
+            const string availability = Prefix + "/availability";
+            const string authority = "127.0.0.1:8741";
+            const string origin = "https://" + authority;
+
+            async Task<byte[]> Send(string path, int expected, string check, byte[]? body = null,
+                IPAddress? remote = null, string requestHost = authority, string scheme = "https",
+                string? requestOrigin = origin, string? control = "1", bool authenticated = true,
+                string contentType = "application/json", bool streamed = false)
+            {
+                var http = new DefaultHttpContext();
+                http.Connection.RemoteIpAddress = remote ?? IPAddress.Loopback;
+                http.Connection.ClientCertificate = authenticated ? peer : stranger;
+                http.Request.Method = body is null ? "GET" : "POST";
+                http.Request.Scheme = scheme;
+                http.Request.Host = new(requestHost);
+                http.Request.Path = path;
+                if (requestOrigin != null) http.Request.Headers.Origin = requestOrigin;
+                if (control != null) http.Request.Headers["X-Poe-Operator"] = control;
+                using var input = body is null ? null : new MemoryStream(body);
+                if (input is not null)
+                {
+                    http.Request.Body = input;
+                    if (!streamed) http.Request.ContentLength = input.Length;
+                    http.Request.ContentType = contentType;
+                }
+                using var response = new MemoryStream();
+                http.Response.Body = response;
+                await listener.Dispatch(http.Features);
+                Check(http.Response.StatusCode == expected, $"alpha {check} (expected HTTP {expected}, got {http.Response.StatusCode})");
+                return response.ToArray();
+            }
+
+            byte[] Utf8(string value) => Encoding.UTF8.GetBytes(value);
+            await Send(availability, 200, "accepts an authenticated same-host GET without Origin", requestOrigin: null);
+            await Send(availability, 401, "rejects the wrong operator", authenticated: false);
+            await Send(availability, 403, "rejects a non-loopback peer", remote: IPAddress.Parse("192.0.2.10"));
+            await Send(availability, 403, "rejects an unexpected Host", requestHost: "localhost:8741");
+            await Send(availability, 403, "rejects an HTTP request", scheme: "http");
+            await Send(Rooms, 403, "requires Origin on writes", Utf8(valid), requestOrigin: null);
+            await Send(Rooms, 403, "requires operator intent on writes", Utf8(valid), control: null);
+            await Send(Rooms, 400, "requires JSON content type", Utf8(valid), contentType: "text/plain");
+            await Send(Rooms, 413, "bounds a streamed body without Content-Length", Utf8(new string(' ', 65536) + valid), streamed: true);
+            await Send(Rooms, 400, "rejects unsupported envelope versions",
+                JsonSerializer.SerializeToUtf8Bytes(new { schemaVersion = 2, data = create }, Json));
+            await Send(Rooms, 400, "rejects unsupported room modes",
+                JsonSerializer.SerializeToUtf8Bytes(new { schemaVersion = 1, data = create with { Mode = "debate" } }, Json));
+            await Send(Rooms, 400, "rejects unknown JSON properties", Utf8(valid.Insert(1, "\"unexpected\":true,")));
+            await Send(Rooms, 400, "rejects duplicate JSON properties in a valid request", Utf8(valid.Insert(1, "\"schemaVersion\":1,")));
+            Check((await host.Rooms.ListAsync(owner, default)).IsEmpty, "alpha rejected requests produce no rooms");
+
+            string legacyRooms = RoomApi.Prefix + "/rooms";
+            var legacy = new CreateRoom(Guid.NewGuid(), null, "Valid legacy room", RoomMode.Roundtable,
+                [.. RoomsPilot.SyntheticIds.Select(a => new Participant(a.Agent, "Legacy role"))], RoomLimits.Pilot, Classification.NonSensitive);
+            await Send(legacyRooms, 403, "blocks legacy creation with valid v1 seats", Wire.Encode(legacy));
+            var draft = await engine.CreateRoomAsync(owner, legacy, default);
+            string path = $"{legacyRooms}/{draft.RoomId:D}";
+            var detail = Wire.Decode<Room>(await Send(path, 200, "keeps legacy history readable"));
+            Check(detail.RoomId == draft.RoomId && detail.Version == draft.Version, "alpha returns the existing v1 draft");
+            var command = new RoomCommand(draft.Version, Guid.NewGuid());
+            var note = new PostMessage(draft.Version, Guid.NewGuid(), [], MessageKind.Question, null, "A valid legacy brief.");
+            await Send(path + "/cancel", 403, "blocks a valid legacy command", Wire.Encode(command));
+            await Send(path + "/messages", 403, "blocks a valid legacy message", Wire.Encode(note));
+            var updated = await engine.PostMessageAsync(owner, draft.RoomId, note, default);
+            var cancelled = await engine.CommandAsync(owner, draft.RoomId, RoomAction.Cancel,
+                command with { ExpectedVersion = updated.Version }, default);
+            Check(updated.Version == draft.Version + 1 && cancelled.State == RoomState.Cancelled,
+                "alpha legacy probes would have applied on the writable v1 service");
+            await app.StopAsync();
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    sealed class InMemoryServer : IServer
+    {
+        public IFeatureCollection Features { get; } = new FeatureCollection();
+        public Func<IFeatureCollection, Task> Dispatch { get; private set; } = null!;
+
+        public Task StartAsync<TContext>(IHttpApplication<TContext> application, CancellationToken cancellationToken) where TContext : notnull
+        {
+            Dispatch = async features =>
+            {
+                var context = application.CreateContext(features);
+                Exception? error = null;
+                try { await application.ProcessRequestAsync(context); }
+                catch (Exception e) { error = e; throw; }
+                finally { application.DisposeContext(context, error); }
+            };
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public void Dispose() { }
+    }
 
     static Task<AlphaRoomSnapshot> Command(AlphaRooms host, Caller owner, AlphaRoomSnapshot room, AlphaRoomCommand command,
         string? note = null) => host.Rooms.CommandAsync(owner, room.Room.RoomId, room.State.Version, Guid.NewGuid(), command, note, default);
@@ -80,6 +252,82 @@ internal static class AlphaHostChecks
         finally { Directory.Delete(data, true); }
     }
 
+    static async Task CheckPostReservationAsync()
+    {
+        using var registryDb = new SqliteConnection("Data Source=:memory:");
+        using var usageDb = new SqliteConnection("Data Source=:memory:");
+        registryDb.Open();
+        usageDb.Open();
+        var enrollments = new Dictionary<Guid, HostEnrollment>();
+        var owner = new Caller(Guid.NewGuid());
+        var registry = new AgentInventory(registryDb, owner.ActorId, id => enrollments.GetValueOrDefault(id), _ => false);
+        var selected = new List<(InventoryEntry Entry, AgentRegistration Pin)>();
+        foreach (int _ in Enumerable.Range(0, 2))
+        {
+            Guid id = Guid.NewGuid();
+            var adapter = NativeAdapter.CreateSynthetic(id, Guid.NewGuid());
+            var pin = await adapter.DiscoverAsync(default);
+            enrollments.Add(id, new(pin, adapter));
+            var enrollment = await registry.EnrollAsync(owner, id, default);
+            selected.Add((await registry.SetEnabledAsync(owner, id, enrollment.Revision, true, default), pin));
+        }
+        var clock = new MutableClock();
+        Guid room = Guid.NewGuid();
+        var spec = new RoomSpec(room, room, "Reservation boundary", StrategyRef.Roundtable,
+            [.. selected.Select(s => new Seat(s.Entry.AgentId, "Evaluate", s.Entry.Revision))],
+            new(2, 5, 45, 60, 65536), Classification.NonSensitive, "host.alpha.fixture",
+            SyntheticTurnAuthority.RegistryWatermark(registry, owner), SyntheticTurnAuthority.Capabilities);
+        var usage = new UsageLedger(usageDb);
+        var authority = new SyntheticTurnAuthority(owner, spec, registry, usage, selected, new InMemoryGrantAuthority(),
+            clock.GetUtcNow().AddMinutes(1), clock);
+        const long version = 5;
+        bool staleAfterReservation = false;
+        await ExpectCode(ErrorCode.Denied, () => authority.ReserveAsync(selected[0].Entry.AgentId, Guid.NewGuid(), Guid.NewGuid(), version,
+            () =>
+            {
+                staleAfterReservation = usage.Totals(room, BudgetDimension.Room, room).OpenReservations == 1;
+                return staleAfterReservation ? version + 1 : version;
+            }, default));
+        Check(staleAfterReservation && usage.Totals(room, BudgetDimension.Room, room) is { OpenReservations: 0, UnavailableTurns: 1 },
+            "alpha denies a room revision that changes after reservation and settles the unused attempt");
+    }
+
+    static async Task CheckQueuedDispatchAsync(X509Certificate2 server, X509Certificate2 peer, string guard, string diagnostic,
+        Func<WorkItem, WorkItem> change)
+    {
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            int calls = 0;
+            var hooks = new AlphaHostHooks(a => new Observer(a, (request, ct) =>
+            {
+                calls++;
+                return a.InvokeAsync(request, ct);
+            }));
+            await using var app = await RoomsPilot.BuildAsync(Options(server, peer), server, data, alphaHooks: hooks);
+            var host = app.Services.GetRequiredService<AlphaRooms>();
+            var owner = app.Services.GetRequiredService<Caller>();
+            var room = await Command(host, owner, await Create(host, owner), AlphaRoomCommand.Start);
+            var enqueued = room.Events.First(e => e.Kind == PeerEventKind.Enqueued);
+            // Simulate an inconsistent queue in this disposable database. Operators cannot edit these immutable events.
+            using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(data, "rooms.sqlite"), Pooling = false }.ToString()))
+            {
+                db.Open();
+                using var sql = db.CreateCommand();
+                sql.CommandText = "DROP TRIGGER alpha_events_update; UPDATE alpha_events SET data=$data WHERE room=$room AND seq=$seq";
+                sql.Parameters.AddWithValue("$data", JsonSerializer.SerializeToUtf8Bytes(enqueued with { Item = change(enqueued.Item!) }));
+                sql.Parameters.AddWithValue("$room", room.Room.RoomId.ToString("D"));
+                sql.Parameters.AddWithValue("$seq", enqueued.Sequence);
+                Check(sql.ExecuteNonQuery() == 1, "alpha fixture changed one queued item");
+            }
+            await host.Rooms.StepAsync(owner, room.Room.RoomId, default);
+            var stopped = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
+            Check(calls == 0 && stopped.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.Denied } rejected &&
+                rejected.Reason == diagnostic, $"alpha refuses {guard} before adapter contact");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
     static async Task CheckRosterAsync(X509Certificate2 server, X509Certificate2 peer)
     {
         string data = Integration.PrivateDirectory();
@@ -110,6 +358,10 @@ internal static class AlphaHostChecks
             await Command(host, owner, paused, AlphaRoomCommand.Cancel);
             await ExpectCode(ErrorCode.Denied, () => Command(host, owner, staleDraft, AlphaRoomCommand.Start));
             var agents = await host.AgentsAsync(owner, default);
+            await ExpectCode(ErrorCode.Denied, () => host.CreateAsync(owner, Guid.NewGuid(), draft.Room.Title,
+                draft.Room.Brief, draft.Room.Participants, draft.Room.DeadlineMinutes, default));
+            await ExpectCode(ErrorCode.InvalidInput, () => host.CreateAsync(owner, Guid.NewGuid(), draft.Room.Title,
+                draft.Room.Brief, [.. draft.Room.Participants.Where(p => agents.Any(a => a.Id == p.AgentId && a.Selectable))], 0, default));
             Check(agents.Count(a => a.Selectable) == 2 && calls == 0, "alpha blocks a stale draft and identifies its disabled seat");
         }
         finally { Directory.Delete(data, true); }
@@ -148,7 +400,40 @@ internal static class AlphaHostChecks
         finally { Directory.Delete(data, true); }
     }
 
-    static async Task CheckCancelLateAsync(X509Certificate2 server, X509Certificate2 peer)
+    static async Task CheckLateResultAsync(X509Certificate2 server, X509Certificate2 peer)
+    {
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            var clock = new MutableClock();
+            UsageLedger? ledger = null;
+            var hooks = new AlphaHostHooks(a => new Observer(a, (request, _) =>
+            {
+                clock.Advance(request.DeadlineUtc - clock.GetUtcNow());
+                return Task.FromResult(new TurnResult(TurnStatus.Success, "This late answer must be withheld.", new(2, 3), null, []));
+            }), (turn, _) =>
+            {
+                ledger = turn.Usage;
+                return Task.CompletedTask;
+            }, clock);
+            await using var app = await RoomsPilot.BuildAsync(Options(server, peer), server, data, alphaHooks: hooks);
+            var host = app.Services.GetRequiredService<AlphaRooms>();
+            var owner = app.Services.GetRequiredService<Caller>();
+            var active = await Command(host, owner, await Create(host, owner), AlphaRoomCommand.Start);
+            var id = active.Room.RoomId;
+            await host.Rooms.StepAsync(owner, id, default);
+            var stopped = await host.Rooms.GetAsync(owner, id, default);
+            var usage = ledger!.Totals(id, BudgetDimension.Room, id);
+            Check(clock.GetUtcNow() < active.Room.Budget.DeadlineUtc &&
+                stopped.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.TimedOut, Answer: null },
+                "alpha withholds a result at the turn deadline before the room deadline");
+            Check(usage is { OpenReservations: 0, UnavailableTurns: 0 } && usage.ReportedTokens == 5,
+                "alpha closes the claim's reservation with reported usage even when the answer is withheld");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    static async Task CheckInterruptedResultAsync(X509Certificate2 server, X509Certificate2 peer, AlphaRoomCommand interrupt)
     {
         string data = Integration.PrivateDirectory();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -168,29 +453,40 @@ internal static class AlphaHostChecks
             var step = host.Rooms.StepAsync(owner, room.Room.RoomId, default);
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             room = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
-            await Command(host, owner, room, AlphaRoomCommand.Cancel);
+            await Command(host, owner, room, interrupt);
             release.TrySetResult();
             await step.WaitAsync(TimeSpan.FromSeconds(10));
             var stopped = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
-            Check(stopped.State.State == PeerRoomState.Cancelled && stopped.State.OpenClaim is null &&
+            Check(stopped.State.State == (interrupt == AlphaRoomCommand.Cancel ? PeerRoomState.Cancelled : PeerRoomState.Paused) &&
+                stopped.State.OpenClaim is null &&
                 stopped.Events.Count(e => e.Kind == PeerEventKind.Claimed) == 1 &&
                 stopped.Events.All(e => e.Answer == null) && !await host.Rooms.StepAsync(owner, room.Room.RoomId, default),
-                "alpha Cancel stops dispatch and withholds the late result");
+                $"alpha {interrupt} stops dispatch and withholds the late result");
+            if (interrupt == AlphaRoomCommand.Pause)
+            {
+                await ExpectCode(ErrorCode.Denied, () => Command(host, owner, stopped, AlphaRoomCommand.Resume));
+                await ExpectCode(ErrorCode.Denied, () => Command(host, owner, stopped, AlphaRoomCommand.Steer, "Try a new focus."));
+                Check((await host.AllowedActionsAsync(stopped, default, null)).SequenceEqual(["cancel"]),
+                    "alpha an unconfirmed late stop leaves only Cancel, even for an operator-paused room");
+            }
         }
         finally { release.TrySetResult(); Directory.Delete(data, true); }
     }
 
-    static async Task CheckUnknownAsync(X509Certificate2 server, X509Certificate2 peer)
+    static async Task CheckHeldSeatAsync(X509Certificate2 server, X509Certificate2 peer, string label, TurnStatus status,
+        Func<TurnRequest, TurnResult>? result = null)
     {
         string data = Integration.PrivateDirectory();
         try
         {
             Guid roomId;
             int calls = 0;
-            var hooks = new AlphaHostHooks(a => new Observer(a, (_, _) =>
+            Guid heldAgent = Guid.Empty;
+            var hooks = new AlphaHostHooks(a => new Observer(a, (request, _) =>
             {
                 Interlocked.Increment(ref calls);
-                return Task.FromResult(new TurnResult(TurnStatus.Unknown, null, null, "fixture.uncertain", []));
+                heldAgent = request.AgentId;
+                return Task.FromResult(result is null ? new TurnResult(status, null, null, "fixture.stop", []) : result(request));
             }));
             await using (var app = await RoomsPilot.BuildAsync(Options(server, peer), server, data, alphaHooks: hooks))
             {
@@ -198,7 +494,15 @@ internal static class AlphaHostChecks
                 var owner = app.Services.GetRequiredService<Caller>();
                 var started = await Command(host, owner, await Create(host, owner), AlphaRoomCommand.Start);
                 roomId = started.Room.RoomId;
+                var waiting = await Create(host, owner);
                 await host.Rooms.StepAsync(owner, roomId, default);
+                var stopped = await host.Rooms.GetAsync(owner, roomId, default);
+                await ExpectCode(ErrorCode.Denied, () => Command(host, owner, stopped, AlphaRoomCommand.Resume));
+                await ExpectCode(ErrorCode.Denied, () => Command(host, owner, stopped, AlphaRoomCommand.Steer, "Try a new focus."));
+                Check((await host.AllowedActionsAsync(stopped, default, null)).SequenceEqual(["cancel"]),
+                    $"alpha {label} failure offers only Cancel");
+                await Command(host, owner, stopped, AlphaRoomCommand.Cancel);
+                await ExpectCode(ErrorCode.Denied, () => Command(host, owner, waiting, AlphaRoomCommand.Start));
             }
 
             await using (var app = await RoomsPilot.BuildAsync(Options(server, peer), server, data, alphaHooks: hooks))
@@ -206,17 +510,25 @@ internal static class AlphaHostChecks
                 var host = app.Services.GetRequiredService<AlphaRooms>();
                 var owner = app.Services.GetRequiredService<Caller>();
                 var room = await host.Rooms.GetAsync(owner, roomId, default);
-                await ExpectCode(ErrorCode.Denied, () => Command(host, owner, room, AlphaRoomCommand.Resume));
                 await ExpectCode(ErrorCode.Denied, () => host.CreateAsync(owner, Guid.NewGuid(), room.Room.Title,
                     room.Room.Brief, room.Room.Participants, room.Room.DeadlineMinutes, default));
                 var original = await host.CreateAsync(owner, roomId, room.Room.Title, room.Room.Brief,
                     room.Room.Participants, room.Room.DeadlineMinutes, default);
                 var agents = await host.AgentsAsync(owner, default);
+                var blocked = agents.Single(a => a.Id == heldAgent);
+                var expected = status switch
+                {
+                    TurnStatus.AuthRequired => (Reason: "authRequired", Quota: "unverified", Authorization: "denied"),
+                    TurnStatus.UsageLimited => (Reason: "usageHeld", Quota: "held", Authorization: "unverified"),
+                    _ => (Reason: PeerReasons.TurnUnknown, Quota: "held", Authorization: "unverified")
+                };
                 Check(!await host.Rooms.StepAsync(owner, roomId, default) && calls == 1 &&
                     original.State.State == PeerRoomState.Draft && original.State.Version == 1 &&
-                    room.State.StateReason == PeerReasons.TurnUnknown && room.Events.Count(e => e.Status == TurnStatus.Unknown) == 1 &&
-                    agents.Count(a => a.Quota == "held" && !a.Selectable) == 1,
-                    "alpha Unknown remains one settlement after restart, cannot resume or reuse its account");
+                    room.State.State == PeerRoomState.Cancelled &&
+                    room.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Answer: null } settlement && settlement.Status == status &&
+                    !blocked.Selectable && blocked.Eligibility == "blocked" && (blocked.Reason, blocked.Quota, blocked.Authorization) == expected &&
+                    agents.Count(a => a.Selectable) == 2,
+                    $"alpha {label} keeps its account unavailable after cancellation and restart without blocking healthy seats");
             }
         }
         finally { Directory.Delete(data, true); }
@@ -224,32 +536,54 @@ internal static class AlphaHostChecks
 
     static async Task CheckStorageLinksAsync(X509Certificate2 server, X509Certificate2 peer)
     {
-        if (!OperatingSystem.IsLinux()) return;
         string data = Integration.PrivateDirectory();
         try
         {
-            var target = Path.Combine(data, "target");
-            using (var file = new FileStream(target, new FileStreamOptions
+            foreach (var name in new[] { "alpha-registry.sqlite", "alpha-usage.sqlite" })
             {
-                Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-            }))
-                file.WriteByte(42);
-            var database = Path.Combine(data, "alpha-registry.sqlite");
-            Check(Link(target, database) == 0, "created fixture hard link");
-            await ExpectLinkRejection(server, peer, data);
-            File.Delete(database);
-            File.CreateSymbolicLink(database + "-journal", target);
-            await ExpectLinkRejection(server, peer, data);
-            Check(File.ReadAllBytes(target).SequenceEqual(new byte[] { 42 }), "alpha rejects linked database and side file without changing target");
+                // Use a side file so SQLite cannot mistake the fixture bytes for a corrupt database
+                // and pass the permission assertion for the wrong reason.
+                string side = Path.Combine(data, name + "-journal");
+                File.WriteAllBytes(side, [42]);
+                if (OperatingSystem.IsWindows())
+                {
+                    var file = new FileInfo(side);
+                    var acl = file.GetAccessControl();
+                    acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                        FileSystemRights.Read, AccessControlType.Allow));
+                    file.SetAccessControl(acl);
+                }
+                else File.SetUnixFileMode(side, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
+                await ExpectStorageRejection(server, peer, data);
+                Check(File.ReadAllBytes(side).SequenceEqual(new byte[] { 42 }), $"alpha rejects shared {name} side files");
+                File.Delete(side);
+            }
+
+            if (OperatingSystem.IsLinux())
+            {
+                var target = Path.Combine(data, "target");
+                using (var file = new FileStream(target, new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                }))
+                    file.WriteByte(42);
+                var database = Path.Combine(data, "alpha-registry.sqlite-wal");
+                Check(Link(target, database) == 0, "created fixture hard link");
+                await ExpectStorageRejection(server, peer, data);
+                File.Delete(database);
+                File.CreateSymbolicLink(database, target);
+                await ExpectStorageRejection(server, peer, data);
+                Check(File.ReadAllBytes(target).SequenceEqual(new byte[] { 42 }), "alpha rejects hard and symbolic links without changing their target");
+            }
         }
         finally { Directory.Delete(data, true); }
     }
 
-    static async Task ExpectLinkRejection(X509Certificate2 server, X509Certificate2 peer, string data)
+    static async Task ExpectStorageRejection(X509Certificate2 server, X509Certificate2 peer, string data)
     {
         try { await using var app = await RoomsPilot.BuildAsync(Options(server, peer), server, data); }
         catch (UnauthorizedAccessException) { return; }
-        throw new InvalidOperationException("Alpha accepted linked storage.");
+        throw new InvalidOperationException("Alpha accepted unsafe storage.");
     }
 
     [DllImport("libc", EntryPoint = "link")]
@@ -319,10 +653,6 @@ internal static class AlphaHostChecks
                 await Raw(http, Rooms, new string(' ', 65537), HttpStatusCode.RequestEntityTooLarge);
                 await Raw(http, Rooms, """{"schemaVersion":1,"data":{}}""", HttpStatusCode.Forbidden, wrongOrigin: true);
                 await Raw(http, Rooms, """{"schemaVersion":1,"data":{}}""", HttpStatusCode.Forbidden, duplicateHeader: true);
-                var legacy = Wire.Encode(new CreateRoom(Guid.NewGuid(), null, "Legacy room", RoomMode.Roundtable,
-                    [.. registered[..2]], RoomLimits.Pilot, Classification.NonSensitive));
-                await Raw(http, RoomApi.Prefix + "/rooms", Encoding.UTF8.GetString(legacy), HttpStatusCode.Forbidden);
-
                 var draft = await Post(http, Rooms, create, HttpStatusCode.Created);
                 string path = Rooms + "/" + Text(draft, "id");
                 Check(Text(draft, "state") == "draft" && draft.GetProperty("deadlineUtc").ValueKind == JsonValueKind.Null &&
@@ -466,8 +796,8 @@ internal static class AlphaHostChecks
 
     sealed class MutableClock : TimeProvider
     {
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        public override DateTimeOffset GetUtcNow() => now;
-        internal void Advance(TimeSpan delta) => now += delta;
+        long utcTicks = DateTimeOffset.UtcNow.UtcTicks;
+        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref utcTicks), TimeSpan.Zero);
+        internal void Advance(TimeSpan delta) => Interlocked.Add(ref utcTicks, delta.Ticks);
     }
 }

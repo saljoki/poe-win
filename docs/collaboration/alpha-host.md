@@ -41,6 +41,8 @@ Use JSON with the exact origin and `X-Poe-Operator: 1` for every POST. Requests 
 
 Choose agents only when the server reports `selectable` and the agent is enrolled, eligible and authorized with quota available. Use the returned `allowedActions` for the controls. The action `editBrief` maps to the URL suffix `edit-brief`. Always read the latest state after an uncertain response. A revision can advance during a turn.
 
+A pause between turns or a confirmed stop that returns a turn to the queue can allow resume. Once a turn has a final unsuccessful settlement, an active room can only be cancelled. A settled quota limit, sign-in failure or unknown outcome holds the affected account across cancellation and host restart. The catalog reports `usageHeld`, `authRequired` or `peer.turnUnknown`, and the host refuses to start or create a room that uses that account. The synthetic profile has no hold-clear command.
+
 Keep a request's key and original data together until the response arrives. If a response is lost, retry that exact request. A changed command needs a new key and a fresh revision. On HTTP 409 refresh the room and ask the operator before acting again. On authentication loss, malformed data or an unavailable host, clear protected views. Render returned text as plain text. A missing endpoint means the feature is unavailable.
 
 ## Activation gates

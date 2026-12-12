@@ -106,6 +106,14 @@ internal static class Integration
             await SyntheticWorkspaceChecks.Run(server, peer, stranger, false);
             return;
         }
+        if (args is ["--alpha-host"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await AlphaHostChecks.Run(server, peer, stranger, false);
+            return;
+        }
         if (args.Length != 0 && !args.SequenceEqual(["--offline-scheduler"])) throw new ArgumentException("Unknown integration test option.");
         string data = PrivateDirectory();
         try { await Run(data,args.Length!=0); }

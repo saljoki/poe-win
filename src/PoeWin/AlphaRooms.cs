@@ -54,7 +54,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         this.data = data;
         this.hooks = hooks;
         clock = hooks?.Clock ?? TimeProvider.System;
-        service = new(store, new FixturePolicy(), Bind, SecretScan.Matches, clock, Schedule, AuthorizeStartAsync);
+        service = new(store, new FixturePolicy(), Bind, SecretScan.Matches, clock, Schedule, AuthorizeStartAsync,
+            cancelOnly: HasUnsuccessfulSettlement);
     }
 
     internal async Task InitializeAsync(CancellationToken ct)
@@ -166,20 +167,27 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         foreach (var entry in entries)
         {
             if (!seats.TryGetValue(entry.AgentId, out var seat)) continue;
-            var held = await service.IsQuarantinedAsync(entry.ProviderId, ct);
+            var hold = await service.GetHoldAsync(entry.ProviderId, ct);
             AgentStatus? observed = null;
-            if (entry.Enabled && !held)
+            if (entry.Enabled && hold is null)
             {
                 try { observed = await registry.InspectAsync(owner, entry.AgentId, ct); }
                 catch (ContractException) { }
             }
+            var health = hold switch
+            {
+                TurnStatus.UsageLimited => ProviderHealth.UsageLimited,
+                TurnStatus.AuthRequired => ProviderHealth.AuthRequired,
+                TurnStatus.Unknown => ProviderHealth.Unknown,
+                _ => observed?.Health
+            };
             bool eligible = observed is { Health: ProviderHealth.Ready, Registration.Enabled: true, Registration.PolicyStatus: Entitlement.Permitted };
-            var authorization = eligible ? "permitted" : !entry.Enabled || observed?.Health == ProviderHealth.Denied
+            var authorization = eligible ? "permitted" : !entry.Enabled || health is ProviderHealth.Denied or ProviderHealth.AuthRequired
                 ? "denied" : "unverified";
-            bool quotaHeld = held || observed?.Health == ProviderHealth.UsageLimited;
+            bool quotaHeld = hold == TurnStatus.Unknown || health == ProviderHealth.UsageLimited;
             var quota = quotaHeld ? "held" : eligible ? "available" : "unverified";
-            var reason = quotaHeld ? "usageHeld" : !entry.Enabled ? "disabled" : eligible ? null :
-                observed?.Health == ProviderHealth.AuthRequired ? "authRequired" : "unavailable";
+            var reason = !entry.Enabled ? "disabled" : hold == TurnStatus.Unknown ? PeerReasons.TurnUnknown : quotaHeld ? "usageHeld" :
+                eligible ? null : health == ProviderHealth.AuthRequired ? "authRequired" : "unavailable";
             result.Add(new(entry.AgentId, entry.ProviderId, seat.Name, seat.Enrollment.Approved.ModelId, "synthetic",
                 entry.Enabled ? "enrolled" : "disabled", eligible ? "eligible" : "blocked", authorization, quota, reason, eligible));
         }
@@ -194,6 +202,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     internal async Task<string[]> AllowedActionsAsync(AlphaRoomSnapshot room, CancellationToken ct, bool? active)
     {
         var state = room.State;
+        if (state.State is PeerRoomState.Running or PeerRoomState.Paused && HasUnsuccessfulSettlement(state)) return ["cancel"];
         if (state.State == PeerRoomState.Running) return ["steer", "pause", "cancel"];
         if (state.State is not (PeerRoomState.Draft or PeerRoomState.Paused)) return [];
         string[] controls = state.State == PeerRoomState.Draft ? ["editBrief", "cancel"] : ["steer", "cancel"];
@@ -250,6 +259,9 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     internal void ForgetAdmission(Guid roomId) => admissions.TryRemove(roomId, out _);
 
     internal Task PauseForHostStopAsync(CancellationToken ct) => service.PauseForHostStopAsync(ct);
+
+    static bool HasUnsuccessfulSettlement(PeerState state) =>
+        state.Items.Any(i => i.State == PeerItemState.Settled && i.Status != TurnStatus.Success);
 
     static Slot? NextSlot(RoomSpec spec, PeerState state)
     {
