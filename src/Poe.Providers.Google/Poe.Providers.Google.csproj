@@ -9,12 +9,19 @@
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
   </ItemGroup>
-  <!-- Reused unchanged from the merged overnight adapter (#31, #83, #87). These files are compiled in, not copied:
-       an overnight change to the profile rules applies here too. -->
+  <!-- Reused unchanged from the merged overnight adapter (#31, #83, #87). These files are compiled in, not copied: an
+       overnight change to the profile rules applies here too. They are compiled into this package's own namespace,
+       Poe.Providers.Google.Reused, instead of PoeWin, so this assembly defines no internal PoeWin.* type. Otherwise a friend
+       assembly (the C27 composition root) that references this package together with the Grok package, or that compiles the
+       overnight files itself, sees the same internal type twice and fails to build (CS0433 / CS0436). Only the file-scoped
+       namespace line is rewritten, and the build fails unless each file declares exactly that line once. -->
   <ItemGroup>
-    <Compile Include="../PoeWin/AntigravityProfile.cs" Link="Reused/AntigravityProfile.cs" />
-    <Compile Include="../PoeWin/OperatorFile.cs" Link="Reused/OperatorFile.cs" />
+    <ReusedOvernightSource Include="../PoeWin/AntigravityProfile.cs;../PoeWin/OperatorFile.cs" />
   </ItemGroup>
+  <PropertyGroup>
+    <ReusedOvernightNamespace>Poe.Providers.Google.Reused</ReusedOvernightNamespace>
+  </PropertyGroup>
+  <Import Project="ReusedOvernightSources.targets" />
   <ItemGroup>
     <InternalsVisibleTo Include="Poe.Providers.Google.Tests" />
     <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />

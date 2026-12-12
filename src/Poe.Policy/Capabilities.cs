@@ -104,7 +104,11 @@ public enum BillingMode
 {
     Fixture = 0,
     Subscription = 1,
-    ExplicitPaidApi = 2
+    ExplicitPaidApi = 2,
+    // Operator-owned, exclusively local inference with no vendor charge (e.g. brokered Ollama).
+    // Still subject to per-turn/room/provider resource limits (BudgetSnapshot), model/license
+    // terms attestation, zero cloud/paid fallback, and LocalManagedOllamaGateway-only egress.
+    LocalOperatorOwned = 3
 }
 
 public enum TermsAttestation
@@ -133,7 +137,8 @@ public sealed record CapabilityMatrixCell(
     int MaxParticipants,
     bool AllowsPaidApiOptIn,
     bool RequiresFilesystemQuotaForWrite,
-    ImmutableArray<string> CeilingCapabilities);
+    ImmutableArray<string> CeilingCapabilities,
+    bool AllowsLocalOperatorOwned = false);
 
 // Declarative, fail-closed capability matrix separating the read-only pilot from bounded v2 extensions.
 public static class CapabilityMatrix
@@ -179,7 +184,8 @@ public static class CapabilityMatrix
                 MaxParticipants: 2,
                 AllowsPaidApiOptIn: false,
                 RequiresFilesystemQuotaForWrite: true,
-                CeilingCapabilities: PolicyCapabilities.ReadOnlyPilotAllowed),
+                CeilingCapabilities: PolicyCapabilities.ReadOnlyPilotAllowed,
+                AllowsLocalOperatorOwned: false),
 
             // Read-only pilot never permits Private or Restricted rooms.
             (PolicyProfile.ReadOnlyPilot, Classification.Private) => null,
@@ -195,7 +201,8 @@ public static class CapabilityMatrix
                 MaxParticipants: 8,
                 AllowsPaidApiOptIn: true,
                 RequiresFilesystemQuotaForWrite: true,
-                CeilingCapabilities: NonSensitiveV2Capabilities),
+                CeilingCapabilities: NonSensitiveV2Capabilities,
+                AllowsLocalOperatorOwned: true),
 
             // Private rooms require per-(room, agent) isolation with OS egress filtering.
             (PolicyProfile.V2BoundedExtension, Classification.Private) => new(
@@ -206,7 +213,8 @@ public static class CapabilityMatrix
                 MaxParticipants: 8,
                 AllowsPaidApiOptIn: true,
                 RequiresFilesystemQuotaForWrite: true,
-                CeilingCapabilities: PrivateV2Capabilities),
+                CeilingCapabilities: PrivateV2Capabilities,
+                AllowsLocalOperatorOwned: true),
 
             // Restricted rooms require per-pair egress-filtered isolation and narrow capability ceiling.
             (PolicyProfile.V2BoundedExtension, Classification.Restricted) => new(
@@ -217,7 +225,8 @@ public static class CapabilityMatrix
                 MaxParticipants: 4,
                 AllowsPaidApiOptIn: false,
                 RequiresFilesystemQuotaForWrite: true,
-                CeilingCapabilities: RestrictedV2Capabilities),
+                CeilingCapabilities: RestrictedV2Capabilities,
+                AllowsLocalOperatorOwned: true),
 
             _ => null
         };

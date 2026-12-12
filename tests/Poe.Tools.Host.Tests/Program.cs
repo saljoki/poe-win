@@ -385,6 +385,7 @@ try
     try { SqliteReceiptStore.Open("receipts.db").Dispose(); relative = false; } catch (ContractException) { relative = true; }
     Check(relative, "a relative store path is refused");
 
+    await AcceptanceChecks.Run(Check, root);
     Console.WriteLine($"{passes} tool host checks passed");
 }
 finally

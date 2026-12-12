@@ -16,7 +16,7 @@ internal sealed class WitnessedProjectMemory : IDisposable
 
     internal static WitnessedProjectMemory? Start(bool enabled, string contentDirectory, string controlDirectory,
         Func<IEnumerable<MemoryRevision>> currentSources, IMemoryAuthority authority,
-        Func<AzureBlobMemoryWitness> openEnrolledWitness, TimeProvider trustedClock)
+        Func<AzureBlobMemoryWitness> openEnrolledWitness, TimeProvider trustedClock, Guid enrolledLineage, MemoryOpenMode mode)
     {
         if (!enabled) return null;
         ArgumentNullException.ThrowIfNull(trustedClock);
@@ -24,7 +24,8 @@ internal sealed class WitnessedProjectMemory : IDisposable
         var witness = openEnrolledWitness();
         try
         {
-            var host = ProjectMemoryHost.Start(true, contentDirectory, controlDirectory, currentSources, authority, witness, trustedClock);
+            var host = ProjectMemoryHost.Start(true, contentDirectory, controlDirectory, currentSources, authority,
+                witness, trustedClock, enrolledLineage, mode);
             return new(witness, host!);
         }
         catch

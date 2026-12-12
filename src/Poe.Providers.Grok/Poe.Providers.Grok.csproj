@@ -9,10 +9,19 @@
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
   </ItemGroup>
-  <!-- Reused unchanged from the merged overnight adapter: the protected operator-file reader (regular file, no link). -->
+  <!-- Reused unchanged from the merged overnight adapter: the protected operator-file reader (regular file, no link). It is
+       compiled in, not copied, but into this package's own namespace, Poe.Providers.Grok.Reused, instead of PoeWin, so this
+       assembly defines no internal PoeWin.* type. Otherwise a friend assembly (the C27 composition root) that references this
+       package together with the Antigravity package, or compiles the overnight file itself, sees the same internal type twice
+       and fails to build (CS0433 / CS0436). Only the file-scoped namespace line is rewritten, and the build fails unless the
+       file declares exactly that line once. -->
   <ItemGroup>
-    <Compile Include="../PoeWin/OperatorFile.cs" Link="Reused/OperatorFile.cs" />
+    <ReusedOvernightSource Include="../PoeWin/OperatorFile.cs" />
   </ItemGroup>
+  <PropertyGroup>
+    <ReusedOvernightNamespace>Poe.Providers.Grok.Reused</ReusedOvernightNamespace>
+  </PropertyGroup>
+  <Import Project="ReusedOvernightSources.targets" />
   <ItemGroup>
     <InternalsVisibleTo Include="Poe.Providers.Grok.Tests" />
     <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />

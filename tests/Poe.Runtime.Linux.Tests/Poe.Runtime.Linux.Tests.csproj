@@ -6,9 +6,12 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- The native drill runs the host's real LauncherClient; the drill is published self-contained, the host project is not. -->
+    <ValidateExecutableReferencesMatchSelfContained>false</ValidateExecutableReferencesMatchSelfContained>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Poe.Runtime.Linux/Poe.Runtime.Linux.csproj" />
     <ProjectReference Include="../../src/Poe.Collaboration.Store/Poe.Collaboration.Store.csproj" />
+    <ProjectReference Include="../../src/Poe.Host.Linux/Poe.Host.Linux.csproj" />
   </ItemGroup>
 </Project>

@@ -29,7 +29,7 @@ public sealed partial class ProjectMemory : IDisposable
 
     public ProjectMemory(string dataSource,Func<DateOnly>? utcDay=null) : this(dataSource, utcDay, false) { }
 
-    internal ProjectMemory(string dataSource, Func<DateOnly>? utcDay, bool hostControlled)
+    internal ProjectMemory(string dataSource, Func<DateOnly>? utcDay, bool hostControlled, bool requireBinding = false)
     {
         this.utcDay=utcDay??(()=>DateOnly.FromDateTime(DateTime.UtcNow));
         db=new(new SqliteConnectionStringBuilder { DataSource=dataSource,Pooling=false }.ToString());
@@ -46,6 +46,8 @@ public sealed partial class ProjectMemory : IDisposable
             }
             if (!hostControlled && Number("SELECT count(*) FROM sqlite_schema WHERE name='host_binding'")!=0)
                 throw new InvalidOperationException("Open a host-controlled memory database through ProjectMemoryHost");
+            if (requireBinding && Number("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='host_binding'") != 1)
+                throw new InvalidOperationException("Reopening project memory requires an enrolled content database");
             var version=Number("PRAGMA user_version");
             var owner=Number("PRAGMA application_id");
             if (version==0 && owner==0 && Number("SELECT count(*) FROM sqlite_schema")==0)
@@ -343,7 +345,7 @@ public sealed partial class ProjectMemory : IDisposable
         foreach (var key in approvals.Where(g=>g.Value.Note==id).Select(g=>g.Key).ToArray()) approvals.Remove(key);
     }
     public void Expire() => Expire(utcDay());
-    internal void Expire(DateOnly day, long? verifiedGeneration = null)
+    internal void Expire(DateOnly day, long? verifiedGeneration = null, bool claimGenesis = false)
     {
         using var tx=db.BeginTransaction();
         int today=day.DayNumber;
@@ -353,7 +355,7 @@ public sealed partial class ProjectMemory : IDisposable
         if (noteControlsBound)
         {
             ExpireAbsentNotes(tx,today);
-            RecordSweptDay(tx,today,verifiedGeneration ?? throw new InvalidOperationException("Host checkpoint required"));
+            RecordSweptDay(tx,today,verifiedGeneration ?? throw new InvalidOperationException("Host checkpoint required"),claimGenesis);
         }
         CommitNotes(tx,allowUnchanged:true);
         foreach (var key in approvals.Where(g=>g.Value.Expiry<=today).Select(g=>g.Key).ToArray()) approvals.Remove(key);

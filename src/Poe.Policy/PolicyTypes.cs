@@ -567,9 +567,9 @@ public sealed record ExportAuthorizationRequest(
     ApprovalRecord? ExportApproval,
     RuntimeCapabilityAdvertisement? RuntimeAdvertisement = null);
 
-// B1: Egress is bound to (ProjectId, RoomId, TurnId, AgentPin, PolicyVersion), resolved against
+// B1 + #108: Egress is bound to (ProjectId, RoomId, TurnId, AgentPin, PolicyVersion), resolved against
 // CapabilityMatrix, requires a live network.egress grant naming DestinationId, and denies
-// provider processes from targeting ExternalExport or local loopback/raw-Ollama destinations.
+// ExternalExport, LocalLoopbackHostApi, and LocalRawOllama for every caller regardless of principal or flag.
 public sealed record EgressAuthorizationRequest(
     Caller Caller,
     Guid? ProjectId,

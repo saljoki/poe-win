@@ -601,11 +601,21 @@ internal static class WorkerChecks
         finally { try { Directory.Delete(root, true); } catch (IOException) { } }
     }
 
-    // The worker assembly has no network client and no dependency on the existing alert or Claude chat host.
+    // The assembly has no socket, websocket or process surface and no dependency on the existing alert or Claude chat host.
+    // Its only network client is the HTTP path of the two Rooms transports (C22 operational); the worker, bridge, host,
+    // store and connector registry hold no HTTP type at all.
     static void Regression(Action<bool, string> check)
     {
         string[] references = [.. typeof(ChannelWorker).Assembly.GetReferencedAssemblies().Select(a => a.Name ?? "")];
-        check(!references.Any(r => r is "System.Net.Http" or "System.Net.Sockets" or "System.Net.WebSockets" or "PoeWin" or "System.Diagnostics.Process"),
-            "Regression/C22: channel assembly references no network client, process launcher or existing chat/alert host");
+        check(!references.Any(r => r is "System.Net.Sockets" or "System.Net.WebSockets" or "PoeWin" or "System.Diagnostics.Process"),
+            "Regression/C22: channel assembly references no socket, websocket, process launcher or existing chat/alert host");
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.NonPublic;
+        bool Http(Type t) => t.Namespace == "System.Net.Http" || t.Assembly.GetName().Name == "System.Net.Http";
+        check(new[] { typeof(ChannelWorker), typeof(ChannelHost), typeof(RoomChannel), typeof(ChannelStore), typeof(ConnectorRegistry) }
+                .All(t => t.GetFields(flags).All(f => !Http(f.FieldType))),
+            "Regression/C22: the worker, bridge, host, store and connector registry hold no HTTP client");
+        var listeners = typeof(ChannelWorker).Assembly.GetTypes().Where(t => t.GetFields(flags).Any(f => f.FieldType.Name is "HttpListener" or "Socket" or "TcpListener"));
+        check(!listeners.Any(), "Regression/C22: nothing in the channel assembly listens for inbound connections");
     }
 }

@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Poe.Sessions/Poe.Sessions.csproj" />
+    <ProjectReference Include="../../src/Poe.Sessions/Conformance/Poe.Sessions.Conformance.csproj" />
     <ProjectReference Include="../../src/Poe.Contracts/Poe.Contracts.csproj" />
   </ItemGroup>
 </Project>
