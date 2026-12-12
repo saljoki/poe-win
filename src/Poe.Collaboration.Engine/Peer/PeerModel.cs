@@ -8,9 +8,9 @@ namespace Poe.Collaboration.Engine.Peer;
 // PeerRoom ~ RoomSpec seats, PeerWork ~ WorkRequest, PeerOutcome ~ WorkResult, capability codes ~ Capabilities.
 // Nothing here is on the wire yet and no route exposes it.
 
-public enum PeerWorkKind { Assessment, Question, ReviewRequest, Delegation }
+public enum PeerWorkKind { Assessment, Question, ReviewRequest, Delegation, Synthesis }
 public enum PeerVisibility { Room, Recipients }
-public enum PeerRoomState { Running, Paused, Cancelled, Completed }
+public enum PeerRoomState { Running, Paused, Cancelled, Completed, Draft }
 public enum IntentKind { Ask, RequestReview, Delegate }
 
 public sealed record PeerBudget(int MaxWorkItems, int MaxDepth, int MaxFanOut, int MaxDelegations, DateTimeOffset DeadlineUtc)
@@ -74,7 +74,8 @@ public sealed record PeerNote(Guid ItemId, PeerWorkKind Kind, Guid From, Guid To
 // Everything a dispatched agent receives. It holds no handle to the coordinator, the log or another agent, so an agent
 // can only answer; any further work goes back through the coordinator as an intent.
 public sealed record PeerWork(Guid RoomId, WorkItem Item, string Brief, ImmutableArray<PeerNote> Context, DateTimeOffset DeadlineUtc,
-    ImmutableArray<string> EffectiveCapabilities);
+    ImmutableArray<string> EffectiveCapabilities, Guid ClaimToken = default, long ClaimVersion = 0,
+    ImmutableArray<string> OperatorNotes = default);
 
 /// <summary>One seat's agent. The coordinator calls it only for work it has claimed, one call at a time per coordinator.</summary>
 public interface IPeerAgent
