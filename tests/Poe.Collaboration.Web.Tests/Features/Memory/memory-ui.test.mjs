@@ -1,0 +1,168 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+import {
+  MEMORY_API_PREFIX,
+  MemoryApiError,
+  MemoryMutationTracker,
+  isValidUuid,
+  memoryRequest
+} from '../../../../src/Poe.Collaboration.Web/Features/Memory/memory-ui.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const memoryUiSource = readFileSync(
+  path.resolve(__dirname, '../../../../src/Poe.Collaboration.Web/Features/Memory/memory-ui.mjs'),
+  'utf8'
+);
+
+test('memory-ui.mjs passes static XSS and external-origin security audit', () => {
+  const forbidden = [
+    /\binnerHTML\b/,
+    /\bouterHTML\b/,
+    /\binsertAdjacentHTML\b/,
+    /\bdocument\.write\b/,
+    /\beval\s*\(/,
+    /\bnew\s+Function\b/,
+    /\bjavascript:/i,
+    /https?:\/\//i,
+    /\bonclick\s*=/i,
+    /\bonerror\s*=/i
+  ];
+  for (const pattern of forbidden) {
+    assert.equal(pattern.test(memoryUiSource), false, `Forbidden pattern matched in memory-ui.mjs: ${pattern}`);
+  }
+});
+
+test('isValidUuid accepts v4 UUIDs and rejects empty/zero/malformed strings', () => {
+  assert.equal(isValidUuid('11111111-2222-3333-4444-555555555555'), true);
+  assert.equal(isValidUuid('00000000-0000-0000-0000-000000000000'), false);
+  assert.equal(isValidUuid('not-a-uuid'), false);
+  assert.equal(isValidUuid(null), false);
+});
+
+test('MemoryMutationTracker preserves one idempotency key across lost responses and blocks concurrent duplicates', async () => {
+  let seq = 0;
+  const tracker = new MemoryMutationTracker(() => `00000000-0000-4000-8000-00000000000${++seq}`);
+  const seenKeys = [];
+
+  // Attempt 1 fails with simulated dropped network response
+  await assert.rejects(
+    () => tracker.run('create:note-1', async key => {
+      seenKeys.push(key);
+      throw new Error('network lost');
+    }),
+    /network lost/
+  );
+
+  // Attempt 2 retries and MUST reuse the exact same idempotency key
+  let releaseInflight;
+  const inflight = tracker.run('create:note-1', async key => {
+    seenKeys.push(key);
+    await new Promise(r => { releaseInflight = r; });
+    return { ok: true };
+  });
+
+  // Concurrent duplicate call while in-flight MUST fail with conflict
+  await assert.rejects(
+    () => tracker.run('create:note-1', async () => ({ ok: false })),
+    err => err instanceof MemoryApiError && err.code === 'conflict'
+  );
+
+  releaseInflight();
+  const res = await inflight;
+  assert.deepEqual(res, { ok: true });
+  assert.equal(seenKeys.length, 2);
+  assert.equal(seenKeys[0], seenKeys[1], 'Lost-response retry must reuse exact original idempotency key');
+
+  // After successful settlement, a subsequent new operation gets a fresh key
+  let nextKey = null;
+  await tracker.run('create:note-1', async key => { nextKey = key; return { ok: true }; });
+  assert.notEqual(nextKey, seenKeys[0], 'New operation after settlement must generate fresh key');
+});
+
+test('memoryRequest attaches X-Poe-Operator on mutations, enforces schemaVersion 1, and rejects invalid envelopes', async () => {
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { schemaVersion: 1, data: { granted: true } };
+      }
+    };
+  };
+
+  const out = await memoryRequest('/consent', {
+    method: 'POST',
+    body: { idempotencyKey: '11111111-2222-3333-4444-555555555555', granted: true },
+    fetcher: fakeFetch
+  });
+  assert.deepEqual(out, { granted: true });
+  assert.equal(calls[0].url, MEMORY_API_PREFIX + '/consent');
+  assert.equal(calls[0].init.headers['X-Poe-Operator'], '1');
+  assert.equal(calls[0].init.credentials, 'same-origin');
+  assert.equal(calls[0].init.cache, 'no-store');
+  assert.equal(calls[0].init.redirect, 'error');
+
+  // Invalid schemaVersion rejected
+  await assert.rejects(
+    () => memoryRequest('/state', {
+      fetcher: async () => ({ ok: true, status: 200, async json() { return { schemaVersion: 2, data: {} }; } })
+    }),
+    err => err instanceof MemoryApiError && err.code === 'invalidResponse'
+  );
+});
+
+test('MemoryMutationTracker clears keys on definitive errors, retains on ambiguous errors, and guards runExclusive', async () => {
+  let seq = 0;
+  const tracker = new MemoryMutationTracker(() => `00000000-0000-4000-8000-0000000000${String(++seq).padStart(2, '0')}`);
+
+  let firstKey = null;
+  await assert.rejects(
+    () => tracker.run('op:definitive', async key => {
+      firstKey = key;
+      throw new MemoryApiError('invalidInput', 'bad field');
+    }),
+    err => err.code === 'invalidInput'
+  );
+
+  let secondKey = null;
+  await tracker.run('op:definitive', async key => {
+    secondKey = key;
+    return 'ok';
+  });
+  assert.notEqual(secondKey, firstKey, 'Definitive invalidInput error must clear idempotency key for next attempt');
+
+  let ambigKey1 = null;
+  let ambigKey2 = null;
+  await assert.rejects(
+    () => tracker.run('op:ambig', async key => {
+      ambigKey1 = key;
+      throw new MemoryApiError('invalidResponse', 'truncated');
+    }),
+    err => err.code === 'invalidResponse'
+  );
+  await tracker.run('op:ambig', async key => {
+    ambigKey2 = key;
+    return 'ok';
+  });
+  assert.equal(ambigKey1, ambigKey2, 'Ambiguous invalidResponse error must retain exact original idempotency key');
+
+  // runExclusive blocks concurrent duplicate PUT/DELETE
+  let release;
+  const p = tracker.runExclusive('edit:1', async () => {
+    await new Promise(r => { release = r; });
+    return 'done';
+  });
+  await assert.rejects(
+    () => tracker.runExclusive('edit:1', async () => 'dup'),
+    err => err instanceof MemoryApiError && err.code === 'conflict'
+  );
+  release();
+  assert.equal(await p, 'done');
+});
+

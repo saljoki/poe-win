@@ -91,6 +91,12 @@ internal static class Integration
             await MemoryWitnessChecks.EnrollmentChildAsync(Guid.ParseExact(id, "N"), stop);
             return;
         }
+        if (args is ["--ollama-admission"])
+        {
+            RoomsPilot.SelectHostSqlite();
+            OllamaAdmissionChecks.Run();
+            return;
+        }
         if (args is ["--synthetic-workspace"])
         {
             using var server = Certificate(true);
@@ -335,6 +341,7 @@ internal static class Integration
         try { RoomsPilot.FindServerCertificate(new X509Certificate2Collection(server), missingPin); throw new Exception("Absent certificate accepted"); }
         catch (InvalidDataException ex) { Check(ex.Message.Contains(missingPin, StringComparison.Ordinal), "absent pinned server certificate identifies the requested SHA-256"); }
         await CheckStoreRecovery(server,peer);
+        OllamaAdmissionChecks.Run();
         MemoryWitnessChecks.Run();
         await MemoryDeploymentChecks.Run();
         await MemoryWitnessChecks.RunMemoryOperationsAsync(server, peer);

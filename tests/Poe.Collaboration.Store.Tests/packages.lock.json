@@ -47,6 +47,12 @@
           "SQLitePCLRaw.core": "2.1.13"
         }
       },
+      "poe.collaboration.engine": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )"
+        }
+      },
       "poe.collaboration.store": {
         "type": "Project",
         "dependencies": {
