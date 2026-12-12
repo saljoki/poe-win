@@ -22,7 +22,7 @@ internal static class ConcurrencyEngineChecks
             [Capability.StructuredResponse], "fixture.synthetic", true, Entitlement.Permitted);
         internal AgentRegistration? Discovered;
         internal readonly TaskCompletionSource<TurnRequest> Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal readonly TaskCompletionSource Interrupted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<CancellationToken> Interrupted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<TurnResult> Finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Calls;
         public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => Task.FromResult(Discovered ?? Registration);
@@ -30,7 +30,7 @@ internal static class ConcurrencyEngineChecks
         public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct)
         {
             Interlocked.Increment(ref Calls);
-            using var registration = ct.Register(() => Interrupted.TrySetResult());
+            using var registration = ct.Register(() => Interrupted.TrySetResult(ct));
             Entered.TrySetResult(request);
             return await Finish.Task.WaitAsync(Bound);
         }
@@ -41,6 +41,7 @@ internal static class ConcurrencyEngineChecks
     {
         internal Guid RoomId;
         internal Guid UnreadableRoom;
+        internal Exception ReadError = new Microsoft.Data.Sqlite.SqliteException("fixture read failed", 10);
         internal readonly List<(Guid Turn, Guid? Message, TurnResult Result)> Attempts = [];
         public async Task<Room> CompleteAsync(Guid roomId, Guid turnId, TurnResult result, MessageWrite? message, CancellationToken ct)
         {
@@ -54,7 +55,7 @@ internal static class ConcurrencyEngineChecks
         public Task<Room> CreateAsync(Caller c, CreateRoom i, Room r, CancellationToken ct) => store.CreateAsync(c,i,r,ct);
         public Task<Inventory<Room>> ListAsync(Guid? id, int limit, CancellationToken ct) => store.ListAsync(id,limit,ct);
         public Task<Room> GetAsync(Guid id, CancellationToken ct) => id == UnreadableRoom
-            ? throw new Microsoft.Data.Sqlite.SqliteException("fixture read failed", 10) : store.GetAsync(id,ct);
+            ? throw ReadError : store.GetAsync(id,ct);
         public Task<Room> AppendAsync(Guid id, long version, MutationIdentity m, ImmutableArray<EventWrite> e, CancellationToken ct) => store.AppendAsync(id,version,m,e,ct);
         public Task<Page<RoomEvent>> ReadAsync(Guid id, long after, int limit, CancellationToken ct) => store.ReadAsync(id,after,limit,ct);
         public Task<TurnClaim> ClaimAsync(TurnRequest request, long version, CancellationToken ct) => store.ClaimAsync(request,version,ct);
@@ -71,6 +72,81 @@ internal static class ConcurrencyEngineChecks
         {
             var directory = FixtureDirectory.Create();
             try { await RunPair(directory.FullName, afterCommit, batchFault, check); }
+            finally { directory.Delete(true); }
+        }
+
+        await RunCancellationCases(check);
+    }
+
+    static async Task<Room> StartRoom(RoomService engine, SqliteRoomStore store, Caller caller, string title,
+        FixtureSeat first, FixtureSeat second)
+    {
+        var room = await engine.CreateRoomAsync(caller, new(Guid.NewGuid(), null, title, RoomMode.Roundtable,
+            [new(first.AgentId, "author"), new(second.AgentId, "reviewer")],
+            RoomLimits.Pilot with { MaxRounds = 1, MaxTurns = 2 }, Classification.NonSensitive), default);
+        room = await engine.PostMessageAsync(caller, room.RoomId,
+            new(room.Version, Guid.NewGuid(), [], MessageKind.Question, null, title), default);
+        var admission = await store.AdmitAsync(new(room.RoomId, [first.AgentId, second.AgentId], 1), default);
+        if (admission.Outcome != AdmissionOutcome.Admitted) throw new Exception("fixture admission failed: " + admission.Reason);
+        return await engine.CommandAsync(caller, room.RoomId, RoomAction.Start, new(room.Version, Guid.NewGuid()), default);
+    }
+
+    static async Task RunCancellationCases(Action<bool, string> check)
+    {
+        using var adapterStop = new CancellationTokenSource();
+        adapterStop.Cancel();
+        (string Name, bool OwnsToken, Action<TaskCompletionSource<TurnResult>, CancellationToken> Finish)[] cases =
+        [
+            ("tokenless OperationCanceledException", false, (reply, _) => reply.SetException(new OperationCanceledException())),
+            ("tokenless TaskCanceledException", false, (reply, _) => reply.SetException(new TaskCanceledException())),
+            ("cancelled completion source", false, (reply, _) => reply.SetCanceled()),
+            ("adapter-owned token", false, (reply, _) => reply.SetException(new OperationCanceledException(adapterStop.Token))),
+            ("dispatch token", true, (reply, token) => reply.SetCanceled(token))
+        ];
+        foreach (var (name, ownsToken, finish) in cases)
+        {
+            var directory = FixtureDirectory.Create();
+            try
+            {
+                var caller = new Caller(Guid.NewGuid());
+                FixtureSeat first = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+                FixtureSeat second = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+                var author = new Seat(first);
+                var reviewer = new Seat(second);
+                using var store = SqliteRoomStore.OpenForFixtureConcurrency(directory.FullName, new(2, 2, 2, 1, [first, second]));
+                var engine = RoomService.CreateForFixtureConcurrency(store, new FixturePolicy(),
+                    [(author.Registration, author), (reviewer.Registration, reviewer)],
+                    "fixture-v1", c => c == caller, _ => false, 2, store.IsFixtureSeatEnrolled);
+                var room = await StartRoom(engine, store, caller, "cancellation provenance", first, second);
+                check(await engine.StepFixtureBatchAsync(caller, [room.RoomId], default) == 1, name + " starts a fixture turn");
+                try
+                {
+                    var request = await author.Entered.Task.WaitAsync(Bound);
+                    room = await store.GetAsync(room.RoomId, default);
+                    await engine.CommandAsync(caller, room.RoomId, RoomAction.Pause, new(room.Version, Guid.NewGuid()), default);
+                    var dispatchToken = await author.Interrupted.Task.WaitAsync(Bound);
+                    finish(author.Finish, dispatchToken);
+                    await engine.DrainFixtureTurnsAsync(caller, default).WaitAsync(Bound);
+
+                    var events = (await store.ReadAsync(room.RoomId, 0, 100, default)).Items;
+                    var receipt = events.Single(e => e.Kind == EventKind.TurnCompleted).Turn!;
+                    check(receipt.TurnId == request.TurnId &&
+                        receipt.Status == (ownsToken ? TurnStatus.Cancelled : TurnStatus.Unknown) &&
+                        receipt.DiagnosticCode == (ownsToken ? null : "provider.diagnostic") &&
+                        events.All(e => e.Message?.SenderKind != SenderKind.Agent),
+                        name + " settles the paused turn with its verified status and no agent reply");
+                    var inventory = await store.ListFixtureRoomsAsync(default);
+                    var admission = await store.AdmitAsync(new(room.RoomId, [first.AgentId, second.AgentId], 1), default);
+                    check(inventory.Contains(room.RoomId) == !ownsToken &&
+                        admission.Outcome == (ownsToken ? AdmissionOutcome.Admitted : AdmissionOutcome.Refused),
+                        name + " releases capacity only with the dispatch token");
+                }
+                finally
+                {
+                    author.Finish.TrySetResult(new(TurnStatus.Unknown, null, null, "fixture.uncertain", []));
+                    await engine.DrainFixtureTurnsAsync(caller, default).WaitAsync(Bound);
+                }
+            }
             finally { directory.Delete(true); }
         }
     }
@@ -107,16 +183,7 @@ internal static class ConcurrencyEngineChecks
             check(first.Calls==0,"fixture concurrency requires an enabled, permitted, structured-only fixture.synthetic registration");
         }
 
-        async Task<Room> Start(string title, int first)
-        {
-            var room = await engine.CreateRoomAsync(caller, new(Guid.NewGuid(),null,title,RoomMode.Roundtable,
-                [new(pins[first].AgentId,"author"),new(pins[first+1].AgentId,"reviewer")],
-                RoomLimits.Pilot with {MaxRounds=1,MaxTurns=2},Classification.NonSensitive),default);
-            room = await engine.PostMessageAsync(caller,room.RoomId,new(room.Version,Guid.NewGuid(),[],MessageKind.Question,null,title),default);
-            var admission = await store.AdmitAsync(new(room.RoomId,[..room.Participants.Select(p=>p.AgentId)],1),default);
-            if (admission.Outcome != AdmissionOutcome.Admitted) throw new Exception("fixture admission failed: "+admission.Reason);
-            return await engine.CommandAsync(caller,room.RoomId,RoomAction.Start,new(room.Version,Guid.NewGuid()),default);
-        }
+        Task<Room> Start(string title, int first) => StartRoom(engine, store, caller, title, pins[first], pins[first + 1]);
         var a = await Start("first room brief",0);
         var b = await Start("second room brief",2);
         fault.RoomId = a.RoomId;
@@ -143,13 +210,29 @@ internal static class ConcurrencyEngineChecks
                     e.InnerExceptions.OfType<Microsoft.Data.Sqlite.SqliteException>().Single().SqliteErrorCode==10,
                     "a later SQLite fault cannot mask an earlier background settlement failure");
             }
-            fault.UnreadableRoom=Guid.Empty;
             check(fault.Attempts.Count==3 && fault.Attempts.Distinct().Count()==1,
                 "the poll retries the exact omitted completion once before reporting both errors");
-            seats[2].Finish.SetResult(Success("healthy room"));
-            check(await engine.StepFixtureBatchAsync(caller,[b.RoomId],default)==1,
-                "a healthy room still dispatches after the polling errors were observed");
+
+            var c = await Start("third room brief", 4);
+            // A was the last dispatch. Put the recoverable fault first in the next round's rotation.
+            var ordered = new[] { (RoomId: b.RoomId, Seat: seats[2]), (RoomId: c.RoomId, Seat: seats[4]) }
+                .OrderBy(entry => entry.RoomId.CompareTo(a.RoomId) <= 0).ThenBy(entry => entry.RoomId).ToArray();
+            fault.UnreadableRoom = ordered[0].RoomId;
+            var readError = new IOException("recoverable fixture read failed");
+            fault.ReadError = readError;
+            var healthy = ordered[1];
+            healthy.Seat.Finish.SetResult(Success("healthy room"));
+            try
+            {
+                await engine.StepFixtureBatchAsync(caller, [b.RoomId, c.RoomId], default);
+                throw new Exception("a recoverable fixture read error was not reported");
+            }
+            catch (IOException error) when (ReferenceEquals(error, readError)) { }
             await engine.DrainFixtureTurnsAsync(caller,default).WaitAsync(Bound);
+            var healthyLog = (await store.ReadAsync(healthy.RoomId, 0, 100, default)).Items;
+            check(healthyLog.Count(e => e.Kind == EventKind.TurnCompleted && e.Turn?.Status == TurnStatus.Success) == 1 &&
+                healthy.Seat.Calls == 1 && ordered[0].Seat.Calls == 0,
+                "a recoverable read fault in the first room leaves the next healthy room free to dispatch and settle");
             return;
         }
         var aStep = engine.StepAsync(caller,a.RoomId,default);

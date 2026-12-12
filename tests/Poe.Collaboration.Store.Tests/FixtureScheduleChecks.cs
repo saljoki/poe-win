@@ -102,6 +102,8 @@ internal static partial class Program
         var serial = new RoomService(db, new SchedulingPolicy(), registrations, "fixture-v1", c => c == Operator, _ => false);
         Refuses(() => serial.StepFixtureBatchAsync(Operator, supplied, None).GetAwaiter().GetResult(),
             ErrorCode.Denied, "the ordinary coordinator cannot run a batch");
+        Refuses(() => serial.DrainFixtureTurnsAsync(Operator, None).GetAwaiter().GetResult(),
+            ErrorCode.Denied, "the ordinary coordinator cannot drain fixture work");
         foreach (int badLimit in new[] { 0, 9 })
         {
             try
@@ -124,10 +126,13 @@ internal static partial class Program
         {
             Check(Poll() == 2 && SpinWait.SpinUntil(() => calls.Count == 2, bound) &&
                 calls.ToHashSet().SetEquals(inventory.Take(2)), "a bounded round returns before either adapter settles");
+            Refuses(() => service.DrainFixtureTurnsAsync(new(Guid.NewGuid()), None).WaitAsync(bound).GetAwaiter().GetResult(),
+                ErrorCode.Unauthorized, "an unauthenticated caller cannot drain running fixture work");
             Check(Poll() == 0, "polling at capacity does not duplicate or overbook a turn");
             var first = db.GetAsync(inventory[0], None).Result;
             service.CommandAsync(Operator, first.RoomId, RoomAction.Cancel, new(first.Version, Guid.NewGuid()), None).WaitAsync(bound).GetAwaiter().GetResult();
             Check(Poll() == 0, "a cancelled but still executing turn keeps its own slot");
+            var outstanding = service.DrainFixtureTurnsAsync(Operator, None);
 
             replies[inventory[1]].SetResult(Success("second room finished"));
             Check(SpinWait.SpinUntil(() => Poll() == 1, bound) &&
@@ -145,6 +150,7 @@ internal static partial class Program
                 "a post-invocation fixture fault pauses and quarantines only its room");
             Check(calls.Count == 4 && calls.Distinct().Count() == 4,
                 "free capacity rotates fairly before any room is repeated");
+            Check(!outstanding.IsCompleted, "polling retains the stopped adapter in the drain set while it is still executing");
         }
         finally
         {
