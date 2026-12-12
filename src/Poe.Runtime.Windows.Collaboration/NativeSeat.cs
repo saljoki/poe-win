@@ -23,6 +23,9 @@ public interface INativeSeat : IProviderAdapter
 {
     Guid AgentId { get; }
     NativeSeatProvider Provider { get; }
+    /// <summary>The account the seat's quota belongs to: the provider and the Windows account SID, never a GUID. The host keys
+    /// any account hold or quarantine of its own by <see cref="SeatHoldKey.Id"/>.</summary>
+    SeatHoldKey HoldKey { get; }
     /// <summary>The seat's availability for the dashboard. Never launches anything.</summary>
     Task<NativeSeatStatus> StatusAsync(CancellationToken cancellation);
 }
@@ -41,7 +44,7 @@ public static class NativeSeats
         if (usageHold is SeatUsageHoldFile file && file.Key != SeatHoldKey.For(activation))
             throw new ArgumentException("The usage hold belongs to another seat account or provider.");
         var adapter = WindowsTurnLauncher.CreateActivatedAdapter(activation, Registration(seat), false, clock);
-        return new GatedSeat(seat.AgentId, Provider(seat.Family), adapter, usageHold, clock);
+        return new GatedSeat(seat.AgentId, Provider(seat.Family), SeatHoldKey.For(activation), adapter, usageHold, clock);
     }
 
     // Offline checks: the same seat with a stand-in for the Windows seat request (WindowsTurnLauncher.ForActivationCheck).
@@ -52,7 +55,7 @@ public static class NativeSeats
         if (usageHold is SeatUsageHoldFile file && file.Key != SeatHoldKey.For(activation))
             throw new ArgumentException("The usage hold belongs to another seat account or provider.");
         var adapter = NativeAdapter.ForActivatedWindowsSeat(seat.Family, Registration(seat), WindowsTurnLauncher.ForActivationCheck(activation, broker), false, clock);
-        return new GatedSeat(seat.AgentId, Provider(seat.Family), adapter, usageHold, clock);
+        return new GatedSeat(seat.AgentId, Provider(seat.Family), SeatHoldKey.For(activation), adapter, usageHold, clock);
     }
 
     // Antigravity through the #164 adapter with a routine grant. There is no contained Antigravity seat launcher yet (the
@@ -65,11 +68,12 @@ public static class NativeSeats
         ArgumentNullException.ThrowIfNull(enrollment);
         ArgumentNullException.ThrowIfNull(roomPolicy);
         ArgumentNullException.ThrowIfNull(usageHold);
-        if (usageHold is SeatUsageHoldFile { Key.Provider: not NativeSeatProvider.Antigravity })
-            throw new ArgumentException("The usage hold belongs to another provider.");
+        // The native seat needs the durable store, whose key names the seat's account.
+        if (usageHold is not SeatUsageHoldFile { Key.Provider: NativeSeatProvider.Antigravity } file)
+            throw new ArgumentException("The Antigravity seat needs its own durable usage hold.");
         var adapter = AntigravityAdapter.ForWindowsSeat(registration, enrollment, roomPolicy, UnverifiedLauncher.Instance, clock,
             new AntigravityHoldView(usageHold));
-        return new AntigravitySeat(registration.AgentId, adapter);
+        return new AntigravitySeat(registration.AgentId, file.Key, adapter);
     }
 
     static AgentRegistration Registration(WindowsSeat seat) => new(seat.AgentId, seat.ProviderId, seat.ModelId,
@@ -126,10 +130,11 @@ sealed class GatedSeat : INativeSeat
 
     public Guid AgentId { get; }
     public NativeSeatProvider Provider { get; }
+    public SeatHoldKey HoldKey { get; }
 
-    internal GatedSeat(Guid agentId, NativeSeatProvider provider, IProviderAdapter inner, ISeatUsageHold hold, TimeProvider? clock)
+    internal GatedSeat(Guid agentId, NativeSeatProvider provider, SeatHoldKey key, IProviderAdapter inner, ISeatUsageHold hold, TimeProvider? clock)
     {
-        AgentId = agentId; Provider = provider; this.inner = inner; this.hold = hold; this.clock = clock ?? TimeProvider.System;
+        AgentId = agentId; Provider = provider; HoldKey = key; this.inner = inner; this.hold = hold; this.clock = clock ?? TimeProvider.System;
     }
 
     // Null when the seat may be admitted; otherwise the refusal code. Only reader of the latch and the store.
@@ -179,6 +184,9 @@ sealed class GatedSeat : INativeSeat
         if (request is null) throw new ContractException(ErrorCode.InvalidInput);
         request.Validate();
         if (request.AgentId != AgentId) return NativeSeats.Stop(TurnStatus.Denied, NativeSeats.WrongAgentCode);
+        // A seat that reported AuthRequired is not contacted again by this host instance: the owner signs the seat account
+        // in and restarts the host (#184 B2: a signed-out seat must not be launched once per new room).
+        if (authRequired) return NativeSeats.Stop(TurnStatus.AuthRequired, NativeSeats.AuthCode);
         if (cancellation.IsCancellationRequested) return NativeSeats.Stop(TurnStatus.Cancelled, "runtime.cancelled");
         if (request.DeadlineUtc <= clock.GetUtcNow()) return NativeSeats.Stop(TurnStatus.TimedOut, "runtime.deadline");
         var launch = Guid.NewGuid();
@@ -205,7 +213,6 @@ sealed class GatedSeat : INativeSeat
             ended = true;
             limited = result.Status == TurnStatus.UsageLimited;
             if (result.Status == TurnStatus.AuthRequired) authRequired = true;
-            else if (result.Status == TurnStatus.Success) authRequired = false;
             return result;
         }
         // A thrown fault (including a cancellation the adapter did not confirm) has unknown effect: hold the seat.
@@ -224,10 +231,11 @@ sealed class GatedSeat : INativeSeat
 
 // Antigravity: the #164 adapter keeps its own hold gate; this seat refuses every launch until a contained seat launcher
 // and a reviewed pin exist (#175 blocker).
-sealed class AntigravitySeat(Guid agentId, AntigravityAdapter adapter) : INativeSeat
+sealed class AntigravitySeat(Guid agentId, SeatHoldKey key, AntigravityAdapter adapter) : INativeSeat
 {
     internal const bool SeatLauncherVerified = false;
     public Guid AgentId { get; } = agentId;
+    public SeatHoldKey HoldKey { get; } = key;
     public NativeSeatProvider Provider => NativeSeatProvider.Antigravity;
 
     string Refusal => adapter.Refusal() ?? "runtime.containment_unverified";

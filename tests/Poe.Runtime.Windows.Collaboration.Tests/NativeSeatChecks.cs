@@ -29,6 +29,7 @@ internal static class NativeSeatChecks
             await Lifecycle(check, family);
         }
         await HoldFile(check);
+        LatestStop(check);
         await StoreFaults(check);
         await Antigravity(check);
         Environment(check);
@@ -67,6 +68,9 @@ internal static class NativeSeatChecks
         var broker = new Broker((_, _) => Task.FromResult(R(TurnStatus.Success, null, "ok")));
         var seat = NativeSeats.ForCheck(a, broker.Run, store);
         check(seat.AgentId == a.Seat.AgentId && seat.Provider.ToString() == family.ToString(), family + ": seat carries its enrolled agent and provider");
+        check(seat.HoldKey == SeatHoldKey.For(a) && seat.HoldKey.Id == family.ToString().ToLowerInvariant() + "-" + SeatSid &&
+            NativeSeats.Activated(a, store).HoldKey == seat.HoldKey,
+            family + ": the seat's account key is provider and Windows account SID, never a GUID");
         var reg = await seat.DiscoverAsync(default);
         check(reg.AgentId == a.Seat.AgentId && reg.ProviderId == a.Seat.ProviderId && reg.ModelId == a.Seat.ModelId &&
             reg.ExecutionProfile == "native." + family.ToString().ToLowerInvariant() && reg.Capabilities.SequenceEqual([Capability.StructuredResponse]) && reg.Enabled,
@@ -208,8 +212,14 @@ internal static class NativeSeatChecks
                 await seat.HealthAsync(default) == ProviderHealth.AuthRequired && !store.Read().Held && broker.Calls == 1,
                 family + ": AuthRequired is surfaced without a hold or retry");
             next = TurnStatus.Success;
-            await seat.InvokeAsync(Turn(a.Seat.AgentId), default);
-            check((await seat.StatusAsync(default)).Availability == NativeSeatAvailability.Ready, family + ": a signed-in success clears AuthRequired");
+            var again = await seat.InvokeAsync(Turn(a.Seat.AgentId), default);
+            check(again.Status == TurnStatus.AuthRequired && again.DiagnosticCode == NativeSeats.AuthCode && broker.Calls == 1 &&
+                (await seat.StatusAsync(default)).Availability == NativeSeatAvailability.AuthRequired && store.Read().Pending.Count == 0,
+                family + ": after AuthRequired this host never contacts the seat again, nor records a launch");
+            var restarted = NativeSeats.ForCheck(a, broker.Run, SeatUsageHoldFile.Open(dir, SeatHoldKey.For(a)));
+            var signedIn = await restarted.InvokeAsync(Turn(a.Seat.AgentId), default);
+            check(signedIn.Status == TurnStatus.Success && broker.Calls == 2 && (await restarted.StatusAsync(default)).Availability == NativeSeatAvailability.Ready,
+                family + ": after the owner signs in and the host restarts, the seat is Ready again");
         }
         // Concurrent turns on one seat: every admission is recorded; nothing leaks.
         {
@@ -359,6 +369,36 @@ internal static class NativeSeatChecks
         check(gone.Availability == NativeSeatAvailability.UsageHeld && gone.Code == NativeSeats.HoldUnreadableCode, "hold: a deleted record is surfaced as held");
     }
 
+    // Codex review 6314173449: a reset seen between two usage-limit stops must not clear the later one. The record keeps the
+    // latest stop across concurrent launches; an ordinary end and a clock running backwards never move it.
+    static void LatestStop(Action<bool, string> check)
+    {
+        var key = SeatHoldKey.Create(NativeSeatProvider.Codex, SeatSid); var dir = NewDirectory();
+        SeatUsageHoldFile.Initialize(dir, key);
+        static DateTimeOffset At(int h, int m) => new(2026, 12, 12, h, m, 0, TimeSpan.Zero);
+        var clock = new StepClock(At(10, 0));
+        var store = SeatUsageHoldFile.Open(dir, key, clock);
+        Guid owner = Guid.NewGuid(), a = Guid.NewGuid(), b = Guid.NewGuid(), c = Guid.NewGuid(), d = Guid.NewGuid();
+        check(new[] { a, b, c, d }.All(l => store.TryBegin(owner, l) == SeatUsageAdmission.Admitted), "latest stop: one owner's four concurrent launches are admitted");
+        clock.Now = At(10, 1); store.End(a, true);
+        clock.Now = At(10, 3); store.End(b, true);
+        clock.Now = At(10, 5); store.End(c, false);
+        clock.Now = At(9, 0); store.End(d, true);
+        clock.Now = At(10, 10);
+        foreach (var (name, reset) in new[] { ("before the latest stop", At(10, 2)), ("exactly at the latest stop", At(10, 3)) })
+        {
+            bool refused = false;
+            try { SeatUsageHoldFile.Clear(dir, key, new(key, reset, true, At(10, 6)), clock); } catch (ArgumentException) { refused = true; }
+            var reopened = SeatUsageHoldFile.Open(dir, key, clock);
+            check(refused && reopened.Read().Held && reopened.TryBegin(Guid.NewGuid(), Guid.NewGuid()) == SeatUsageAdmission.Held,
+                "latest stop: a reset " + name + " is refused and the hold persists after reopening");
+        }
+        SeatUsageHoldFile.Clear(dir, key, new(key, At(10, 4), true, At(10, 6)), clock);
+        var after = SeatUsageHoldFile.Open(dir, key, clock);
+        check(!after.Read().Held && after.TryBegin(owner, Guid.NewGuid()) == SeatUsageAdmission.Admitted,
+            "latest stop: a reset after the latest stop clears it; the ordinary end and the backwards clock did not move the stop");
+    }
+
     // The gated seat over an activation whose agent is the given one.
     sealed class GatedSeatProbe
     {
@@ -478,6 +518,10 @@ internal static class NativeSeatChecks
         Refuses<ArgumentException>(() => NativeSeats.Antigravity(registration, Grant(new(true, true, true, "1", true)), r => null,
             Store(dir, SeatHoldKey.Create(NativeSeatProvider.Claude, SeatSid))), "antigravity: another provider's hold is refused");
         AntigravityRoomPolicy? Policy(Guid room) => new(room, true, true);
+        Refuses<ArgumentException>(() => NativeSeats.Antigravity(registration, Grant(new(true, true, true, "1", true)), Policy,
+            new FaultyStore(false, false, false, new(false, []))), "antigravity: only the durable hold record is accepted");
+        check(NativeSeats.Antigravity(registration, Grant(new(true, true, true, "1", true)), Policy, store).HoldKey ==
+            SeatHoldKey.Create(NativeSeatProvider.Antigravity, SeatSid), "antigravity: the seat's account key comes from its hold record");
         foreach (var (name, items, code) in new (string, AntigravityEnrollment, string)[] {
             ("complete grant without a reviewed pin", new(true, true, true, "1.0.0", true), "antigravity.client-not-verified"),
             ("no permission", new(false, true, true, "1.0.0", true), "antigravity.permission-not-established"),

@@ -24,7 +24,9 @@ public sealed record SeatHoldKey(NativeSeatProvider Provider, string AccountSid)
         return new(provider, accountSid.ToUpperInvariant());
     }
 
-    internal string FileStem => Provider.ToString().ToLowerInvariant() + "-" + AccountSid;
+    // Stable account identity for any host-side hold or quarantine, e.g. "codex-S-1-5-21-…". Also the record's file stem.
+    public string Id => Provider.ToString().ToLowerInvariant() + "-" + AccountSid;
+    internal string FileStem => Id;
 }
 
 // The owner's attestation for clearing a seat's hold: the plan's limit was seen to have reset after the hold and after every
@@ -114,8 +116,11 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
 
     public void End(Guid launch, bool usageLimited) => Locked(() => {
         var r = ReadRecord();
-        bool held = r.Held || usageLimited;
-        Write(r with { Held = held, HeldUtc = held ? r.HeldUtc ?? clock.GetUtcNow() : null, Pending = [.. r.Pending.Where(p => p.Launch != launch)] });
+        // Every usage-limit stop moves HeldUtc to the latest stop (concurrent launches can stop at different times), never
+        // backwards when the clock does; an ordinary end keeps the hold and its time. Clear requires a reset after HeldUtc.
+        var now = clock.GetUtcNow();
+        var heldUtc = usageLimited ? (r.HeldUtc is { } previous && previous > now ? previous : now) : r.HeldUtc;
+        Write(r with { Held = r.Held || usageLimited, HeldUtc = heldUtc, Pending = [.. r.Pending.Where(p => p.Launch != launch)] });
         return 0;
     });
 
