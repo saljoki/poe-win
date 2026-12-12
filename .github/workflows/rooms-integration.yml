@@ -1,7 +1,17 @@
 name: Rooms integration
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      candidate_version:
+        description: Offline package label
+        type: choice
+        options: ['0.1-preview', '0.1-alpha']
+        default: '0.1-preview'
 permissions:
   contents: read
+env:
+  ALPHA_RELEASE_SDK: 10.0.100
 jobs:
   pilot:
     strategy:
@@ -68,21 +78,33 @@ jobs:
           ./tests/PackageDrillChecks.ps1
   windows-package:
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
-      - name: Verify the installed single-file payload
+          dotnet-version: ${{ env.ALPHA_RELEASE_SDK }}
+      - name: Rebuild and verify the exact candidate bundle
+        env:
+          CANDIDATE_VERSION: ${{ inputs.candidate_version || '0.1-preview' }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $revision = git rev-parse HEAD
+          if ($LASTEXITCODE -or $revision -cne $env:GITHUB_SHA) { throw 'Candidate checkout does not match this run.' }
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); PowerShell $($PSVersionTable.PSVersion); $revision"
+          $out = Join-Path $env:RUNNER_TEMP 'poe-alpha-package'
+          ./tests/Poe.Collaboration.Integration.Tests/AlphaReleasePackageChecks.ps1 -Revision $revision `
+            -Version $env:CANDIDATE_VERSION -SdkVersion $env:ALPHA_RELEASE_SDK -OutputDirectory $out
+      - name: Run the packaged Rooms and ordinary-account fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           ./tests/PackageDrillChecks.ps1
-          dotnet publish src/PoeWin -c Release -r win-x64 -o out
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload ./out
+          ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload (Join-Path $env:RUNNER_TEMP 'poe-alpha-package/verified/payload')
   windows-seats:
     runs-on: windows-2025
     timeout-minutes: 90

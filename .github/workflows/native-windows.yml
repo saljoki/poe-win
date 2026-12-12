@@ -46,17 +46,38 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
     needs: portable
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: ${{ inputs.runner == 'windows-2025' && '10.0.100' || '10.0.x' }}
       - name: Verify ledger and state recovery
         run: dotnet run --project tests/PoeWin.Tests -c Release
+      - name: Stage the verified candidate and offline fixture scripts
+        if: inputs.runner == 'windows-2025'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $revision = git rev-parse HEAD
+          if ($LASTEXITCODE -or $revision -cne $env:GITHUB_SHA) { throw 'Candidate checkout does not match this run.' }
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); PowerShell $($PSVersionTable.PSVersion); $revision"
+          $out = Join-Path $env:RUNNER_TEMP 'poe-alpha-native'
+          $package = ./tests/Poe.Collaboration.Integration.Tests/AlphaReleasePackage.ps1 -Revision $revision `
+            -Version 0.1-preview -SdkVersion 10.0.100 -OutputDirectory $out
+          $bundle = Join-Path $out 'verified'
+          ./tests/Poe.Collaboration.Integration.Tests/AlphaReleaseVerify.ps1 -Archive $package.Archive `
+            -Sha256 $package.Sha256 -Revision $revision -Version 0.1-preview -Destination $bundle | Out-Null
+          Write-Host "Verified candidate ZIP SHA-256 $($package.Sha256); executable SHA-256 $($package.PayloadSha256)"
+          $tests = (New-Item -ItemType Directory -Path (Join-Path $bundle 'tests')).FullName
+          Get-ChildItem -LiteralPath ./tests -File -Filter '*.ps1' | Copy-Item -Destination $tests
+          "POE_NATIVE_TEST_ROOT=$tests" | Out-File $env:GITHUB_ENV -Append
+          "POE_NATIVE_PAYLOAD=$(Join-Path $bundle 'payload')" | Out-File $env:GITHUB_ENV -Append
       - name: Publish Windows x64 supervisor
+        if: inputs.runner == 'poe-win11-disposable'
         run: dotnet publish src/PoeWin -c Release -r win-x64 -o out
       - name: Publish self-contained Windows x64 fixture stubs
         run: dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o out-stubs
@@ -65,17 +86,19 @@ jobs:
           DRILL: ${{ inputs.drill || 'All' }}
         shell: powershell
         run: |
-          . ./tests/SchedulerEvidence.ps1
+          $tests = if ($env:POE_NATIVE_TEST_ROOT) { $env:POE_NATIVE_TEST_ROOT } else { './tests' }
+          $payload = if ($env:POE_NATIVE_PAYLOAD) { $env:POE_NATIVE_PAYLOAD } else { './out' }
+          . (Join-Path $tests 'SchedulerEvidence.ps1')
           $since=Get-Date
           $events=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
           $wasEnabled=$events.IsEnabled
           try {
             if (-not $wasEnabled) { $events.IsEnabled=$true; $events.SaveChanges() }
-            . ./tests/NativeDrillPlan.ps1
-            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload ./out -StubPayload ./out-stubs) {
+            . (Join-Path $tests 'NativeDrillPlan.ps1')
+            foreach ($stage in Get-PoeNativeDrillPlan -Drill $env:DRILL -Payload $payload -StubPayload ./out-stubs) {
               Write-Host "Running $($stage.Name)"
               $arguments=$stage.Arguments
-              try { & (Join-Path ./tests $stage.Script) @arguments }
+              try { & (Join-Path $tests $stage.Script) @arguments }
               catch { Write-PoeSchedulerEvidence $since; throw }
             }
           } finally {
