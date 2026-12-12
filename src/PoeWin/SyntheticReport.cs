@@ -14,51 +14,53 @@ internal sealed class SyntheticReport
 {
     const string Database = "synthetic-reports.sqlite";
     const string Version = "host.synthetic.v2";
+    const int RetentionDays = 1;
     readonly string directory;
     readonly Caller owner;
     readonly ArtifactOrigin origin;
     readonly ArtifactRef reference;
     readonly InMemoryGrantAuthority grants = new();
-    readonly DateTimeOffset expires;
+    readonly TimeProvider clock;
 
-    SyntheticReport(string directory, Caller owner, ArtifactOrigin origin, ArtifactRef reference)
+    SyntheticReport(string directory, Caller owner, ArtifactOrigin origin, ArtifactRef reference,
+        TimeProvider clock, DateTimeOffset expires)
     {
         this.directory = directory;
         this.owner = owner;
         this.origin = origin;
         this.reference = reference;
-        expires = DateTimeOffset.UtcNow.AddDays(1);
+        this.clock = clock;
         grants.Issue(new(origin.RoomId, origin.TurnId, null), [PolicyCapabilities.ArtifactsRead],
             [new(ResourceKind.Artifact, ResourceId, ResourceEffect.Read, origin.ProjectId)], Version, expires);
     }
 
     string ResourceId => "artifact." + reference.ArtifactId.ToString("N");
 
-    internal static SyntheticReport Publish(string directory, Caller owner, ArtifactOrigin origin, string answer)
+    internal static SyntheticReport Publish(string directory, Caller owner, ArtifactOrigin origin, string answer, TimeProvider clock)
     {
         if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 4096 || SecretScan.Matches(answer))
             throw new ContractException(ErrorCode.Denied);
         using var db = Open(directory, create: true);
         var store = new ArtifactStore(db, (caller, recorded, action, _) =>
-            caller == owner && recorded == origin && action == ArtifactAction.Publish);
+            caller == owner && recorded == origin && action == ArtifactAction.Publish, clock);
         store.SweepExpired();
-        var reference = store.Publish(owner, origin, Encoding.UTF8.GetBytes(answer), 1);
-        return new(directory, owner, origin, reference);
+        var expires = clock.GetUtcNow().AddDays(RetentionDays);
+        var reference = store.Publish(owner, origin, Encoding.UTF8.GetBytes(answer), RetentionDays);
+        return new(directory, owner, origin, reference, clock, expires);
     }
 
     internal WorkspaceArtifactSummary? Read(Caller caller)
     {
         if (caller != owner) throw new ContractException(ErrorCode.Unauthorized);
-        if (DateTimeOffset.UtcNow >= expires) return null;
         using var db = Open(directory, create: false);
         bool CanRead(Caller principal, ArtifactOrigin recorded, ArtifactAction action, ArtifactRef requested)
         {
             if (principal != owner || recorded != origin || requested != reference || action != ArtifactAction.Read) return false;
-            return grants.GetActiveGrants(new(origin.RoomId, origin.TurnId, null), DateTimeOffset.UtcNow)
+            return grants.GetActiveGrants(new(origin.RoomId, origin.TurnId, null), clock.GetUtcNow())
                 .Any(g => g.PolicyVersion == Version && g.Resources.Any(r =>
                     r.Matches(ResourceKind.Artifact, ResourceId, ResourceEffect.Read, origin.ProjectId)));
         }
-        var store = new ArtifactStore(db, CanRead);
+        var store = new ArtifactStore(db, CanRead, clock);
         try
         {
             // Re-read and re-hash on every overview. A retired report or expired grant disappears.

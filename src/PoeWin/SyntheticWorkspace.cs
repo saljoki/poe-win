@@ -16,7 +16,7 @@ namespace PoeWin;
 // A single explicitly requested synthetic exercise per host lifetime. All identities, budgets,
 // adapters and grants are constructed here; no external enrollment or client supplies any of them.
 internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview, string synthesisText,
-    ArtifactOrigin reportOrigin, Action? beforeReportRead) : IWorkspaceProvider
+    ArtifactOrigin reportOrigin, TimeProvider clock, Action? beforeReportRead) : IWorkspaceProvider
 {
     SyntheticReport? report;
     internal const string PolicyVersion = "host.synthetic.v2";
@@ -98,10 +98,10 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             new(false, disabled, "project-memory", false, "C29"), new(false, disabled, true, false, false,
                 origin.GetLeftPart(UriPartial.Authority), [], []));
         var reportOrigin = new ArtifactOrigin(project, spec.RoomId, completed[^1].Item.ItemId, ArtifactKind.Report);
-        return new(owner, summary, synthesis, reportOrigin, hooks?.BeforeReportRead);
+        return new(owner, summary, synthesis, reportOrigin, clock, hooks?.BeforeReportRead);
     }
 
-    internal void PublishReport(string directory) => report = SyntheticReport.Publish(directory, owner, reportOrigin, synthesisText);
+    internal void PublishReport(string directory) => report = SyntheticReport.Publish(directory, owner, reportOrigin, synthesisText, clock);
 
     internal string ReadSynthesis(Caller caller) => caller == owner ? synthesisText : throw new ContractException(ErrorCode.Unauthorized);
 

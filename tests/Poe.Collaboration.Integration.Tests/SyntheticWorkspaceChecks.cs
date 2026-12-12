@@ -2,7 +2,10 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Security.Cryptography;
+using Poe.Artifacts;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -98,17 +101,78 @@ internal static class SyntheticWorkspaceChecks
         finally { Directory.Delete(path, true); }
     }
 
+    sealed class ReportClock : TimeProvider
+    {
+        internal DateTimeOffset Now = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    static async Task CheckSharedPath(FileSystemInfo item, Func<string, Task> withheld)
+    {
+        var reason = "a shared " + item.Name + " withholds the report";
+        if (!OperatingSystem.IsWindows())
+        {
+            var original = File.GetUnixFileMode(item.FullName);
+            File.SetUnixFileMode(item.FullName, original | UnixFileMode.GroupRead);
+            try { await withheld(reason); }
+            finally { File.SetUnixFileMode(item.FullName, original); }
+            return;
+        }
+
+        FileSystemSecurity Access() => item is DirectoryInfo dir
+            ? dir.GetAccessControl(AccessControlSections.Access)
+            : ((FileInfo)item).GetAccessControl(AccessControlSections.Access);
+        void Apply(FileSystemSecurity acl)
+        {
+            if (item is DirectoryInfo dir) dir.SetAccessControl((DirectorySecurity)acl);
+            else ((FileInfo)item).SetAccessControl((FileSecurity)acl);
+        }
+        var widened = Access();
+        var originalAcl = widened.GetSecurityDescriptorBinaryForm();
+        widened.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            FileSystemRights.Read, AccessControlType.Allow));
+        Apply(widened);
+        try { await withheld(reason); }
+        finally
+        {
+            var restore = Access();
+            restore.SetSecurityDescriptorBinaryForm(originalAcl, AccessControlSections.Access);
+            Apply(restore);
+        }
+    }
+
+    static void CheckDirectPublication(string path, ReportClock clock)
+    {
+        var actor = new Caller(Guid.NewGuid());
+        var origin = new ArtifactOrigin(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ArtifactKind.Report);
+        foreach (var answer in new[] { "   ", "-----BEGIN PRIVATE KEY-----" })
+        {
+            try
+            {
+                SyntheticReport.Publish(path, actor, origin, answer, clock);
+                throw new InvalidOperationException("An invalid report reached storage.");
+            }
+            catch (ContractException ex) when (ex.Code == ErrorCode.Denied)
+            {
+                Check(!File.Exists(Path.Combine(path, ReportFile)), "direct publication refuses " +
+                    (string.IsNullOrWhiteSpace(answer) ? "blank" : "credential-shaped") + " text before storage");
+            }
+        }
+    }
+
     static async Task CheckReport(RoomsPilot.Options config, X509Certificate2 server, X509Certificate2 peer, bool loopback)
     {
         var path = Integration.PrivateDirectory();
         try
         {
             var dbPath = Path.Combine(path, ReportFile);
+            var clock = new ReportClock();
+            CheckDirectPublication(path, clock);
             Exception? readError = null;
             Guid settledTurn = Guid.Empty;
             var hooks = new SyntheticWorkspaceHooks(
                 AfterSettlement: (state, _, _) => settledTurn = state.Items[^1].Item.ItemId,
-                BeforeReportRead: () => { if (readError is not null) throw readError; });
+                Clock: clock, BeforeReportRead: () => { if (readError is not null) throw readError; });
             await using var host = await RoomsPilot.BuildAsync(config, server, path, syntheticHooks: hooks);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
             var actor = host.Services.GetRequiredService<Caller>();
@@ -162,13 +226,52 @@ internal static class SyntheticWorkspaceChecks
             Check((await Read()).Engineering.Artifacts.Single().ContentDigest == report.ContentDigest,
                 "the same report verifies once its extra hard link is removed");
 
+            async Task Restored(string name) =>
+                Check((await Read()).Engineering.Artifacts.Single().ContentDigest == report.ContentDigest,
+                    "the original digest returns after restoring " + name);
+
+            await CheckSharedPath(new DirectoryInfo(path), Withheld);
+            await Restored("directory privacy");
+            await CheckSharedPath(new FileInfo(dbPath), Withheld);
+            await Restored("database privacy");
+            foreach (string suffix in new[] { "-journal", "-wal", "-shm" })
+            {
+                string side = dbPath + suffix;
+                string target = Path.Combine(path, "sidecar-target");
+                File.WriteAllText(target, "sentinel");
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                CreateHardLink(side, target);
+                try { await Withheld("a hard-linked " + suffix + " side file withholds the card"); }
+                finally { File.Delete(side); }
+                await Restored(suffix);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.CreateSymbolicLink(side, target);
+                    try { await Withheld("a symbolic link at " + suffix + " withholds the card"); }
+                    finally { File.Delete(side); }
+                    await Restored(suffix);
+                }
+                Check(File.ReadAllText(target) == "sentinel", suffix + " target remains untouched");
+                File.Delete(target);
+            }
+            var initialHash = SHA256.HashData(File.ReadAllBytes(dbPath));
+            clock.Now = clock.Now.AddDays(1).AddMilliseconds(-1);
+            await Restored("the last millisecond before expiry");
+            clock.Now = clock.Now.AddMilliseconds(1);
+            await Withheld("the one-day boundary hides the expired report");
+            Check(initialHash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(dbPath))), "overview and expiry reads leave storage unchanged");
+            ((PoeWin.SyntheticWorkspace)workspace).PublishReport(path);
+            await Restored("publication of a fresh report");
+
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
             db.Open();
             using var change = db.CreateCommand();
-            change.CommandText = "SELECT turn FROM artifacts";
+            change.CommandText = "SELECT COUNT(*) FROM artifacts WHERE content IS NULL";
+            Check((long)change.ExecuteScalar()! == 1, "publishing again sweeps the expired payload");
+            change.CommandText = "SELECT turn FROM artifacts WHERE content IS NOT NULL";
             Check(settledTurn != Guid.Empty && change.ExecuteScalar() as string == settledTurn.ToString("D"),
                 "the persisted report origin is the settled C15 synthesis turn");
-            change.CommandText = "UPDATE artifacts SET content=X'41'";
+            change.CommandText = "UPDATE artifacts SET content=X'41' WHERE content IS NOT NULL";
             if (change.ExecuteNonQuery() != 1) throw new InvalidOperationException("Missing persisted report.");
             await Withheld("the next successful overview clears a report with corrupt bytes");
             change.CommandText = "UPDATE artifacts SET content=NULL";
