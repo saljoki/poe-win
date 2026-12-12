@@ -1,6 +1,10 @@
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Payload,[switch]$OnDemand)
+param(
+    [Parameter(Mandatory)][string]$Payload,
+    [switch]$OnDemand,
+    [ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string]$ExpectedSha256
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not [Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Use x64 Windows PowerShell.' }
@@ -16,6 +20,13 @@ foreach ($file in @('PoeWin.dll', 'PoeWin.runtimeconfig.json')) {
         throw "Framework-dependent payload refused ($file present). Publish with -r win-x64."
     }
 }
+$pinned = $PSBoundParameters.ContainsKey('ExpectedSha256')
+function Assert-PoePayloadHash([string]$Path) {
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $ExpectedSha256) {
+        throw 'Installed PoeWin.exe does not match the expected SHA-256.'
+    }
+}
+if ($pinned) { Assert-PoePayloadHash (Join-Path $payloadPath 'PoeWin.exe') }
 $tasks = @('PoeWin-Fixture', 'PoeWin-Recover', 'PoeWin-Health', 'PoeWin-Triage')
 $existing = Test-Path -LiteralPath $root
 $identityFile=Join-Path $state 'installation.id'
@@ -93,14 +104,32 @@ try {
         $probeAcl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'Write','Allow'))
         Set-Acl -LiteralPath $probe -AclObject $probeAcl
     }
-    $version = ((@($files | ForEach-Object { (Get-FileHash -LiteralPath (Join-Path $payloadPath $_)).Hash }) +
-        (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'Supervise.ps1')).Hash) -join '')
+    $exeHash = if ($pinned) { $ExpectedSha256.ToUpperInvariant() } else {
+        (Get-FileHash -LiteralPath (Join-Path $payloadPath 'PoeWin.exe')).Hash
+    }
+    $version = $exeHash + (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'Supervise.ps1')).Hash
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($version))).Replace('-','') }
     finally { $sha.Dispose() }
     $app = Join-Path $root $key
-    Assert-PlainDirectory $app
-    foreach ($file in $files) { Copy-Item -LiteralPath (Join-Path $payloadPath $file) -Destination (Join-Path $app $file) -Force }
+    $image = Join-Path $app 'PoeWin.exe'
+    if ($pinned) {
+        # Check the copied bytes in the protected installation tree before replacing
+        # an existing version. A failed reinstall must leave the last good image intact.
+        $stage = Join-Path $root ([guid]::NewGuid().ToString('N') + '.pending')
+        try {
+            [IO.File]::Copy((Join-Path $payloadPath 'PoeWin.exe'), $stage)
+            Assert-PoePayloadHash $stage
+            Assert-PlainDirectory $app
+            Move-Item -LiteralPath $stage -Destination $image -Force
+            Assert-PoePayloadHash $image
+        } finally {
+            if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+        }
+    } else {
+        Assert-PlainDirectory $app
+        Copy-Item -LiteralPath (Join-Path $payloadPath 'PoeWin.exe') -Destination $image -Force
+    }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Supervise.ps1') -Destination $app -Force
     . (Join-Path $PSScriptRoot WorkerPackage.ps1)
     [IO.File]::WriteAllText((Join-Path $state 'worker-package-version'),$key)
