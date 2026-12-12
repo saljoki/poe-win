@@ -27,6 +27,8 @@ $out = Join-Path ([IO.Path]::GetTempPath()) ('poe-alpha-' + [guid]::NewGuid())
 
 This compares the ZIP and executable digests across two builds. The second build uses a separate checkout with tracked, staged and untracked edits, CRLF conversion and a local export rule. The checks also cover incorrect digests, revision, version, SDK, manifest schema and runtime, extra or missing files, and cleanup after refusal. The archive and checksum are in `first/`, with a checked extraction in `verified/`. For an offline build with a populated NuGet cache, provide `-NuGetConfig` pointing at the offline NuGet configuration for both restores.
 
+The two projects whose dependency graph changes with the A02 native seat runtime have separate reviewed .seats.lock.json files. The restore targets select these when the native seat source is present. Both paths enforce locked restore. This selection does not enable providers.
+
 When an integrated change adds or changes a package or project reference, regenerate the Windows locks with the packaging SDK and review their changes before building the merged candidate.
 
 ```powershell

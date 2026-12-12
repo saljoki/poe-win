@@ -116,7 +116,12 @@ try {
     Assert-Rejected { & $independentBuild @notCommit -OutputDirectory $invalid } 'Supply the full SHA of a commit in this checkout.'
 
     $second = & $independentBuild @buildArguments -OutputDirectory (Join-Path $OutputDirectory 'rebuild')
-} finally { [IO.Directory]::Delete($fixture, $true) }
+} finally {
+    # Git for Windows creates read-only loose objects for the staged file and tag.
+    # Limit forced cleanup to the private disposable clone, never the source checkout.
+    Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction Stop
+}
+if (Test-Path -LiteralPath $fixture) { throw 'Disposable package checkout was not removed.' }
 
 if ($first.Sha256 -cne $second.Sha256 -or $first.PayloadSha256 -cne $second.PayloadSha256) {
     throw ('Independent builds differ. ZIP {0} / {1}; executable {2} / {3}.' -f
