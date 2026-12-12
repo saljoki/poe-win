@@ -8,6 +8,7 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/Poe.Collaboration.Engine/Poe.Collaboration.Engine.csproj" />
     <ProjectReference Include="../../src/Poe.Collaboration.Store/Poe.Collaboration.Store.csproj" />
   </ItemGroup>
 </Project>

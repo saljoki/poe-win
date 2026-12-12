@@ -22,6 +22,7 @@ public sealed partial class SqliteRoomStore
             var disposition = (ClaimDisposition)(long)row[1];
             return new TurnClaim(disposition == ClaimDisposition.Acquired ? ClaimDisposition.InProgress : disposition, room);
         }
+        if (fixtureLimits != null) Require(HasFixtureGrant(q, room.RoomId), ErrorCode.HostBusy);
         Expected(room, expectedVersion);
         Require(room.Participants.Any(p => p.AgentId == request.AgentId && p.Role == request.Role) && room.Mode == request.Mode, ErrorCode.Denied);
         Require(q.Number("SELECT count(*) FROM turns WHERE room=$1 AND disposition=$2", room.RoomId, (int)ClaimDisposition.Acquired) == 0, ErrorCode.InvalidState);
@@ -71,6 +72,11 @@ public sealed partial class SqliteRoomStore
             room = TurnEvent(q, room, EventKind.TurnCompleted, new(turnId, agent, round, result.Status, result.DiagnosticCode, result.Usage, result.Disagreements));
             q.Execute("UPDATE turns SET disposition=$1,completion=$2,ack=$3 WHERE room=$4 AND id=$5",
                 (int)ClaimDisposition.Completed, digest, Wire.Encode(room), roomId, turnId);
+            if (fixtureLimits != null)
+            {
+                if (result.Status == TurnStatus.Unknown) QuarantineFixtureTurn(q, roomId, turnId);
+                ReleaseDrainedFixtureRoom(q, roomId);
+            }
             return room;
         });
     public Task<Room> RecordDecisionAsync(ActionDecision decision, CancellationToken cancellation) => Transaction(cancellation, true, q =>
@@ -117,6 +123,8 @@ public sealed partial class SqliteRoomStore
             return new EffectClaim(saved == ClaimDisposition.Acquired ? ClaimDisposition.InProgress : saved, null,
                 prior[3] is byte[] bytes ? Wire.Decode<ToolResult>(bytes) : null);
         }
+        // Historical receipts remain readable after migration; concurrent fixtures cannot acquire new effects.
+        Require(fixtureLimits == null, ErrorCode.Denied);
         Require(caller.ActorId == request.AgentId && room.Participants.Any(p => p.AgentId == request.AgentId), ErrorCode.Denied);
         var row = q.One("SELECT data,approval_seq FROM decision_history WHERE room=$1 AND key=$2 ORDER BY approval_seq DESC LIMIT 1", room.RoomId, request.IdempotencyKey)
             ?? throw new ContractException(ErrorCode.Denied);
@@ -164,6 +172,7 @@ public sealed partial class SqliteRoomStore
                 room = TurnEvent(q, room, EventKind.TurnCompleted, new(Guid.Parse((string)row[0]), Guid.Parse((string)row[1]), checked((int)(long)row[2]),
                     TurnStatus.Unknown, RoomReasons.RecoveredUnknown, null, []));
                 q.Execute("UPDATE turns SET disposition=$1 WHERE room=$2 AND disposition=$3", (int)ClaimDisposition.RecoveredUnknown, id, (int)ClaimDisposition.Acquired);
+                if (fixtureLimits != null) QuarantineFixtureTurn(q, id, Guid.Parse((string)row[0]));
             }
             q.Execute("UPDATE effects SET disposition=$1,result=$2 WHERE room=$3 AND disposition=$4", (int)ClaimDisposition.RecoveredUnknown,
                 Wire.Encode(new ToolResult(ToolStatus.Unknown, null, RoomReasons.RecoveredUnknown)), id, (int)ClaimDisposition.Acquired);

@@ -31,8 +31,8 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
 
     // Optional enrollment for an Azure VM with a system-assigned managed identity.
     // No ambient environment, proxy or alternate authority supplies this credential.
-    internal static AzureBlobMemoryWitness ForAzureVm(string account, string container, Guid slot) =>
-        new(account, container, slot, new VmStorageCredential(VmIdentity.Client, TimeProvider.System).GetAsync);
+    internal static AzureBlobMemoryWitness ForAzureVm(string account, string container, Guid slot, Guid systemAssignedPrincipalId) =>
+        new(account, container, slot, new VmStorageCredential(VmIdentity.Client, TimeProvider.System, systemAssignedPrincipalId).GetAsync);
 
     static class VmIdentity
     {
@@ -40,9 +40,14 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
     }
 
     // One cache per explicitly enrolled witness. A timed-out caller may leave a refresh in flight.
-    internal sealed class VmStorageCredential(HttpClient client, TimeProvider clock)
+    internal sealed class VmStorageCredential(HttpClient client, TimeProvider clock, Guid systemAssignedPrincipalId)
     {
         static readonly TimeSpan RefreshMargin = TimeSpan.FromMinutes(5);
+        const string StorageResource = "https://storage.azure.com/";
+        readonly Uri tokenEndpoint = systemAssignedPrincipalId == Guid.Empty
+            ? throw new ArgumentException("A managed identity principal must be enrolled.", nameof(systemAssignedPrincipalId))
+            : new Uri("http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=" +
+                Uri.EscapeDataString(StorageResource) + "&object_id=" + systemAssignedPrincipalId.ToString("D"));
         readonly SemaphoreSlim refresh = new(1, 1);
         string? cached;
         DateTimeOffset issuedAt, refreshAt;
@@ -59,15 +64,14 @@ internal sealed class AzureBlobMemoryWitness : IMemoryFreshness, IDisposable
                     clock.GetElapsedTime(issuedTimestamp) < refreshAt - issuedAt)
                     return cached;
                 cached = null;
-                const string resource = "https://storage.azure.com/";
-                using var request = new HttpRequestMessage(HttpMethod.Get, "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=" + Uri.EscapeDataString(resource));
+                using var request = new HttpRequestMessage(HttpMethod.Get, tokenEndpoint);
                 request.Headers.Add("Metadata", "true");
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
                 if (response.StatusCode != HttpStatusCode.OK) throw Unavailable();
                 await response.Content.LoadIntoBufferAsync(65536, token).ConfigureAwait(false);
                 using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
                 var root = json.RootElement;
-                if (root.GetProperty("resource").GetString() != resource || root.GetProperty("token_type").GetString() != "Bearer")
+                if (root.GetProperty("resource").GetString() != StorageResource || root.GetProperty("token_type").GetString() != "Bearer")
                     throw Unavailable();
                 var bearer = ValidToken(root.GetProperty("access_token").GetString());
                 token.ThrowIfCancellationRequested();

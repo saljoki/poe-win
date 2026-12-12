@@ -5,7 +5,7 @@ using Poe.Contracts;
 
 namespace Poe.Collaboration.Engine;
 
-/// <summary>One serial coordinator per leased host. The host authenticates callers and owns the pump.</summary>
+/// <summary>One coordinator per leased host. The host authenticates callers and owns the pump.</summary>
 public sealed partial class RoomService : IRoomService
 {
     readonly IRoomStore store;
@@ -16,18 +16,50 @@ public sealed partial class RoomService : IRoomService
     readonly Func<string,bool> containsCredential;
     readonly string policyVersion;
     readonly SemaphoreSlim gate=new(1,1);
-    ActiveTurn? active;
+    readonly Dictionary<Guid,ActiveTurn> activeTurns = [];
+    readonly int maxConcurrentRooms;
+    readonly bool fixtureOnly;
 
     public RoomService(IRoomStore store,IRoomPolicy policy,IEnumerable<(AgentRegistration Registration,IProviderAdapter Adapter)> registrations,
         string policyVersion,Func<Caller,bool> authenticated,Func<string,bool> containsCredential,TimeProvider? clock=null)
+        : this(store,policy,registrations,policyVersion,authenticated,containsCredential,clock,1,false) { }
+
+    /// <summary>Opts host-enrolled synthetic text fixtures into concurrent dispatch. The store owns durable
+    /// admission and resource reservations. The host may call StepAsync concurrently for separately admitted rooms.</summary>
+    public static RoomService CreateForFixtureConcurrency(IRoomStore store,IRoomPolicy policy,
+        IEnumerable<(AgentRegistration Registration,IProviderAdapter Adapter)> registrations,string policyVersion,
+        Func<Caller,bool> authenticated,Func<string,bool> containsCredential,int maxConcurrentRooms,
+        Func<Guid,Guid,bool> enrolledSeat,TimeProvider? clock=null)
     {
+        ArgumentNullException.ThrowIfNull(enrolledSeat);
+        var service = new RoomService(store,policy,registrations,policyVersion,authenticated,containsCredential,clock,maxConcurrentRooms,true);
+        if (service.agents.Values.Any(entry => !enrolledSeat(entry.Registration.AgentId,entry.Registration.ProviderId)))
+            throw new ContractException(ErrorCode.Denied);
+        return service;
+    }
+
+    RoomService(IRoomStore store,IRoomPolicy policy,IEnumerable<(AgentRegistration Registration,IProviderAdapter Adapter)> registrations,
+        string policyVersion,Func<Caller,bool> authenticated,Func<string,bool> containsCredential,TimeProvider? clock,
+        int maxConcurrentRooms,bool fixtureOnly)
+    {
+        if (maxConcurrentRooms is <1 or >8) throw new ArgumentOutOfRangeException(nameof(maxConcurrentRooms));
+        this.maxConcurrentRooms=maxConcurrentRooms;
+        this.fixtureOnly=fixtureOnly;
         this.store=store; this.policy=policy; this.authenticated=authenticated;
         this.containsCredential=containsCredential ?? throw new ArgumentNullException(nameof(containsCredential));
         this.policyVersion=policyVersion; this.clock=clock??TimeProvider.System;
         agents=registrations.ToImmutableDictionary(a=>a.Registration.AgentId);
         foreach (var (registration,adapter) in agents.Values)
-        { registration.Validate(); ArgumentNullException.ThrowIfNull(adapter); }
+        {
+            registration.Validate();
+            ArgumentNullException.ThrowIfNull(adapter);
+            if (fixtureOnly && !IsConcurrentFixture(registration)) throw new ContractException(ErrorCode.Denied);
+        }
     }
+
+    static bool IsConcurrentFixture(AgentRegistration agent) =>
+        agent.ExecutionProfile=="fixture.synthetic" && agent.Enabled && agent.PolicyStatus==Entitlement.Permitted &&
+        agent.Capabilities is [Capability.StructuredResponse];
 
     void Authorize(Caller caller)
     {
@@ -126,8 +158,8 @@ public sealed partial class RoomService : IRoomService
             // The store enforces host occupancy atomically across rooms.
             var change=RoomTransitions.ApplyOperator(room.State,action,hasBrief,false);
             var saved=await store.AppendAsync(roomId,input.ExpectedVersion,id,[change],cancellation);
-            if (action!=RoomAction.Start && active?.Room.RoomId==roomId)
-                active.Interrupt();
+            if (action!=RoomAction.Start && activeTurns.TryGetValue(roomId,out var turn))
+                turn.Interrupt();
             return saved;
         }
         finally { gate.Release(); }

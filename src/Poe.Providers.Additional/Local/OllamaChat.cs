@@ -19,6 +19,7 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
         Func<TurnRequest,string> render, Func<string,bool> screen, out string prompt)
     {
         prompt = "";
+        if (outputTokens is < 1 or > MaxOutputTokens) return Stop(TurnStatus.Denied,"turn.context-budget");
         try { prompt=render(turn); }
         catch (ContractException error) when (error.Code==ErrorCode.Denied) { return Stop(TurnStatus.Denied,"turn.sensitive"); }
         catch (ContractException error) when (error.Code==ErrorCode.TooLarge) { return Stop(TurnStatus.Denied,"turn.context-budget"); }

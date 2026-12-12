@@ -81,6 +81,12 @@ static class Program
             }
             if (args is ["whatsapp-lease"])
                 return WhatsApp.Lease(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PoeWinWhatsApp"));
+            if (args is ["rooms-memory", ..])
+            {
+                if (args is not ["rooms-memory", "provision"])
+                { Console.Error.WriteLine("Usage: PoeWin rooms-memory provision"); return 2; }
+                return RoomsPilot.ProvisionProjectMemoryAsync(Path.Combine(Home, "rooms")).GetAwaiter().GetResult();
+            }
             if (args is ["rooms"])
                 return RoomsPilot.ServeAsync(Path.Combine(Home, "rooms")).GetAwaiter().GetResult();
             // Started by the seat's on-demand task as the seat account. It never opens supervisor state.
@@ -308,10 +314,7 @@ internal static class RoomsPilot
     {
         string config = Path.Combine(root, "pilot.json");
         if (!File.Exists(config)) return Disabled();
-        CheckPrivate(new DirectoryInfo(root));
-        var file = new FileInfo(config);
-        CheckPrivate(file);
-        var options = ReadOptions(file);
+        var options = ReadPrivateOptions(root);
         if (!options.Enabled) return Disabled();
         Validate(options);
         IReadOnlyList<SeatActivation> seats = [];
@@ -328,6 +331,27 @@ internal static class RoomsPilot
         using var server = FindServerCertificate(certificates.Certificates, options.ServerCertificate);
         await using var host = await BuildForServiceAsync(options, server, Path.Combine(root, "data"), seats);
         return await RunMonitoredAsync(host, host.Services.GetRequiredService<PilotPump>());
+    }
+
+    static Options ReadPrivateOptions(string root)
+    {
+        CheckPrivate(new DirectoryInfo(root));
+        var file = new FileInfo(Path.Combine(root, "pilot.json"));
+        CheckPrivate(file);
+        return ReadOptions(file);
+    }
+
+    internal static async Task<int> ProvisionProjectMemoryAsync(string roomsRoot, ProjectMemoryOperations? operations = null,
+        CancellationToken ct = default)
+    {
+        var options = ReadPrivateOptions(roomsRoot);
+        Validate(options);
+        if (options.Features?.ProjectMemory != true)
+            throw new InvalidDataException("Provisioning requires the protected ProjectMemory opt-in.");
+        using var mount = await (operations ?? ProjectMemoryOperations.AzureVm).OpenAsync(
+            roomsRoot, Poe.Memory.Host.MemoryOpenMode.ProvisionNew, ct);
+        Console.WriteLine("Project memory provisioned. Start Rooms to reopen it for retention.");
+        return 0;
     }
 
     static async Task<WebApplication> BuildForServiceAsync(Options options, X509Certificate2 server, string data,
@@ -472,17 +496,21 @@ internal static class RoomsPilot
         var shutdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var registration = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping
             .Register(() => shutdown.TrySetResult());
+        var maintenance = host.Services.GetService<ProjectMemoryRetention>()?.Completion;
         await host.StartAsync();
+        bool unexpectedMaintenanceStop;
+        int exitCode = 0;
         try
         {
             var execution = pump.ExecuteTask ?? throw new InvalidOperationException("Rooms scheduler did not start.");
-            await Task.WhenAny(execution, shutdown.Task);
+            if (maintenance == null) await Task.WhenAny(execution, shutdown.Task);
+            else await Task.WhenAny(execution, maintenance, shutdown.Task);
+            unexpectedMaintenanceStop = maintenance?.IsCompleted == true;
             if (execution.IsCompleted)
             {
                 Console.Error.WriteLine("Rooms scheduler ended unexpectedly.");
-                return 1;
+                exitCode = 1;
             }
-            return 0;
         }
         finally
         {
@@ -498,6 +526,14 @@ internal static class RoomsPilot
                 throw;
             }
         }
+        // A stop may spend time settling a Rooms claim. Observe any concurrent memory failure through release.
+        if (unexpectedMaintenanceStop || maintenance?.IsFaulted == true)
+        {
+            _ = maintenance?.Exception;
+            Console.Error.WriteLine("Project memory maintenance ended unexpectedly. Verify the independent witness before restarting Rooms.");
+            return 1;
+        }
+        return exitCode;
     }
 
     static int Disabled()
@@ -513,12 +549,16 @@ internal static class RoomsPilot
         if (options.Features is null) return;
         if (options.ConfigVersion == 1)
             throw new InvalidDataException("Rooms Features requires ConfigVersion 2.");
+        if (options.Features.ProjectMemory && options.Seats is { Length: > 0 })
+            throw new InvalidDataException("Project memory maintenance requires a configuration without live seats.");
         if (options.Features.SyntheticRoom && options.Seats is { Length: > 0 })
             throw new InvalidDataException("The synthetic room requires a configuration without live seats.");
-        var supported = new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
-            Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts);
+        var supported = options.Features.ProjectMemory
+            ? new FeatureOptions(ProjectMemory: true)
+            : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
+                Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts);
         if (options.Features != supported)
-            throw new InvalidDataException("Unsupported Rooms feature combination. Enable SyntheticRoom by itself or with Artifacts.");
+            throw new InvalidDataException("Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -608,7 +648,8 @@ internal static class RoomsPilot
 
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
         IReadOnlyList<SeatActivation>? seats = null, SyntheticWorkspaceHooks? syntheticHooks = null,
-        CancellationToken syntheticCancellation = default, IServer? listenerOverride = null)
+        CancellationToken syntheticCancellation = default, ProjectMemoryOperations? memoryOperations = null,
+        IServer? listenerOverride = null)
     {
         Validate(options);
         seats ??= [];
@@ -670,11 +711,21 @@ internal static class RoomsPilot
         builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
         builder.Services.AddSingleton<PilotPump>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
+        if (options.Features?.ProjectMemory == true)
+        {
+            builder.Services.AddSingleton(_ => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm));
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectMemoryRetention>());
+        }
         if (options.Features?.SyntheticRoom == true)
             builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks));
         var app = builder.Build();
         try
         {
+            if (app.Services.GetService<ProjectMemoryRetention>() is { } retention)
+            {
+                var roomsRoot = Path.GetDirectoryName(Path.GetFullPath(data)) ?? throw new InvalidDataException("Missing Rooms installation.");
+                await retention.ReopenAsync(roomsRoot, CancellationToken.None);
+            }
             var engine = app.Services.GetRequiredService<RoomService>();
             ValueTask<Caller?> Authenticate(Microsoft.AspNetCore.Http.HttpContext ctx) =>
                 ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null);
