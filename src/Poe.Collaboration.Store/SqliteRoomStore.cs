@@ -281,6 +281,8 @@ public sealed partial class SqliteRoomStore : IRoomStore, IDisposable
             bool busy = fixtureLimits is null
                 ? q.Number("SELECT EXISTS(SELECT 1 FROM rooms WHERE id!=$1 AND holds=1)", room.RoomId) != 0
                 : !HasFixtureGrant(q, room.RoomId);
+            if (action == RoomAction.Start && AlphaSchemaExists(q))
+                busy |= q.Number("SELECT EXISTS(SELECT 1 FROM alpha_rooms WHERE holds=1)") != 0;
             RoomTransitions.ApplyOperator(room.State, action, messages, busy);
             if (room.State == RoomState.Draft && action == RoomAction.Start) CheckBrief(q, room);
         }

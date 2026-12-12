@@ -70,7 +70,9 @@ internal static partial class Program
     {
         if (args is ["--crash-fixture", var path, var stage]) return CrashChild(path, stage);
         if (args is ["--crash-repeat", var n]) return int.TryParse(n, out var count) && count > 0 ? CrashRepeat(count) : 2;
+        if (args is ["--alpha-only"]) { VerifyAlphaRooms().GetAwaiter().GetResult(); return 0; }
         if (args.Length != 0) return 2;
+        VerifyAlphaRooms().GetAwaiter().GetResult();
         VerifyActiveTurnLookup();
         var dir = FixtureDirectory.Create();
         try

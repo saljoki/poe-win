@@ -3,13 +3,13 @@ using Poe.Contracts;
 
 namespace Poe.Collaboration.Engine.Peer;
 
-public enum PeerEventKind { Opened, Enqueued, Suppressed, Claimed, Settled, Paused, Resumed, Cancelled, Stopped }
+public enum PeerEventKind { Opened, Enqueued, Suppressed, Claimed, Settled, Paused, Resumed, Cancelled, Stopped, Drafted, BriefEdited, Steered }
 
 // One durable fact. Sequence is assigned by the log. A settlement and the work it creates are appended in one batch,
 // so a crash leaves either the open claim (recovered as Unknown) or the whole settlement, never half of it.
 public sealed record PeerEvent(long Sequence, PeerEventKind Kind, DateTimeOffset AtUtc, PeerRoom? Room = null, WorkItem? Item = null,
     Guid? ItemId = null, Guid? ClaimToken = null, TurnStatus? Status = null, string? Answer = null,
-    ImmutableArray<string> Disagreements = default, string? Reason = null);
+    ImmutableArray<string> Disagreements = default, string? Reason = null, string? Text = null);
 
 public interface IPeerLog
 {
@@ -26,7 +26,9 @@ public static class PeerReasons
         RecipientInvalid = "recipient.invalid", Depth = "depth.exceeded", FanOut = "fanout.exceeded", BudgetExhausted = "budget.exhausted",
         DelegationLimit = "delegation.limit", DelegationCycle = "delegation.cycle", DelegationEscalation = "delegation.escalation",
         DelegationDenied = "delegation.denied", Duplicate = "duplicate", ContentSensitive = "content.sensitive",
-        InterruptedLate = "peer.interruptedLate", LateSettlement = "peer.lateSettlement", ProviderDiagnostic = "provider.diagnostic";
+        InterruptedLate = "peer.interruptedLate", LateSettlement = "peer.lateSettlement", ProviderDiagnostic = "provider.diagnostic",
+        HostStopped = "peer.hostStopped", AuthRequired = "peer.authRequired", UsageLimited = "peer.usageLimited",
+        DispatchDenied = "peer.dispatchDenied";
 }
 
 public enum PeerItemState { Queued, Claimed, Settled, Cancelled }
@@ -37,7 +39,7 @@ public sealed record PeerItemView(WorkItem Item, PeerItemState State, TurnStatus
 // The room's state, folded deterministically from its log. Two folds of the same events are equal.
 public sealed class PeerState
 {
-    public PeerRoom Room { get; }
+    public PeerRoom Room { get; private set; }
     public PeerRoomState State { get; private set; } = PeerRoomState.Running;
     public string? StateReason { get; private set; }
     public long Version { get; private set; }
@@ -50,8 +52,10 @@ public sealed class PeerState
     readonly Dictionary<Guid, PeerItemView> items = [];
     readonly List<Guid> order = [];
     readonly List<(Guid? Parent, string Reason, PeerIntent? Intent)> suppressed = [];
+    readonly List<string> operatorNotes = [];
     readonly HashSet<string> keys = new(StringComparer.Ordinal);
 
+    public ImmutableArray<string> OperatorNotes => [.. operatorNotes];
     public IReadOnlyList<PeerItemView> Items => [.. order.Select(id => items[id])];
     public IReadOnlyList<string> SuppressionReasons => [.. suppressed.Select(s => s.Reason)];
     public int Enqueued => order.Count;
@@ -63,7 +67,7 @@ public sealed class PeerState
 
     public static PeerState Fold(ImmutableArray<PeerEvent> events)
     {
-        if (events.IsDefaultOrEmpty || events[0] is not { Kind: PeerEventKind.Opened, Room: { } room })
+        if (events.IsDefaultOrEmpty || events[0] is not { Kind: PeerEventKind.Opened or PeerEventKind.Drafted, Room: { } room })
             throw new ContractException(ErrorCode.NotFound);
         var state = new PeerState(room);
         long expected = 0;
@@ -83,7 +87,22 @@ public sealed class PeerState
         Version = e.Sequence;
         switch (e.Kind)
         {
-            case PeerEventKind.Opened: break;
+            case PeerEventKind.Drafted:
+                if (e.Sequence != 1) throw new ContractException(ErrorCode.Unavailable);
+                State = PeerRoomState.Draft;
+                break;
+            case PeerEventKind.Opened:
+                if (e.Sequence != 1 && State != PeerRoomState.Draft) throw new ContractException(ErrorCode.Unavailable);
+                Room = e.Room ?? throw new ContractException(ErrorCode.Unavailable);
+                State = PeerRoomState.Running;
+                break;
+            case PeerEventKind.BriefEdited:
+                if (State != PeerRoomState.Draft || e.Text is null) throw new ContractException(ErrorCode.Unavailable);
+                Room = Room with { Brief = e.Text };
+                break;
+            case PeerEventKind.Steered:
+                operatorNotes.Add(e.Text ?? throw new ContractException(ErrorCode.Unavailable));
+                break;
             case PeerEventKind.Enqueued:
                 var item = e.Item ?? throw new ContractException(ErrorCode.Unavailable);
                 if (!items.TryAdd(item.ItemId, new(item, PeerItemState.Queued, null, null, [], e.Sequence, 0)))
