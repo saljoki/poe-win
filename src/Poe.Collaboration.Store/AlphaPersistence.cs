@@ -30,6 +30,13 @@ public sealed partial class SqliteRoomStore
             {
                 if (!AlphaSchemaExists(q)) ApplySchema(q, "alpha-rooms.sql");
                 Require(q.Number("SELECT count(*) FROM alpha_format WHERE version=1") == 1, ErrorCode.UnsupportedVersion);
+                Require(q.Number("""
+                    SELECT count(*) FROM sqlite_schema WHERE
+                      (type='table' AND name IN ('alpha_rooms','alpha_events','alpha_receipts','alpha_quarantine'))
+                      OR (type='index' AND name IN ('alpha_owner_rooms','alpha_host_slot') AND tbl_name='alpha_rooms')
+                      OR (type='trigger' AND name IN ('alpha_events_replace','alpha_events_update','alpha_events_delete') AND tbl_name='alpha_events')
+                      OR (type='trigger' AND name='alpha_guard_legacy_slot' AND tbl_name='rooms')
+                    """) == 10, ErrorCode.Unavailable);
                 return true;
             });
         }
@@ -59,7 +66,9 @@ public sealed partial class SqliteRoomStore
         foreach (var entry in q.Rows("SELECT data FROM alpha_events WHERE room=$1 AND seq<=$2 ORDER BY seq", roomId, version))
         {
             ct.ThrowIfCancellationRequested();
-            events.Add(AlphaDecode<PeerEvent>(entry[0]));
+            var decoded = AlphaDecode<PeerEvent>(entry[0]);
+            Require(Enum.IsDefined(decoded.Kind), ErrorCode.UnsupportedVersion);
+            events.Add(decoded);
         }
         var history = events.ToImmutable();
         var state = PeerState.Fold(history);

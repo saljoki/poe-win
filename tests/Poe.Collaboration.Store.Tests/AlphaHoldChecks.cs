@@ -6,6 +6,7 @@ internal static partial class Program
 {
     static async Task AlphaAccountHolds()
     {
+        await AlphaIncompleteHistory();
         foreach (var status in new[] { TurnStatus.AuthRequired, TurnStatus.UsageLimited })
         {
             var dir = FixtureDirectory.Create();
@@ -51,6 +52,38 @@ internal static partial class Program
                     Refuses(() => AlphaStart(service, alias).GetAwaiter().GetResult(), ErrorCode.Denied,
                         $"{status} blocks a new room with a renamed seat after restart");
                 }
+            }
+            finally { dir.Delete(true); }
+        }
+    }
+
+    static async Task AlphaIncompleteHistory()
+    {
+        foreach (var (change, code, name) in new[]
+        {
+            ("DROP INDEX alpha_host_slot", ErrorCode.Unavailable, "missing host slot index"),
+            ("DROP TRIGGER alpha_events_delete", ErrorCode.Unavailable, "missing immutability trigger"),
+            ("DROP TRIGGER alpha_guard_legacy_slot", ErrorCode.Unavailable, "missing legacy slot trigger"),
+            ("""
+                INSERT INTO alpha_events(room,seq,data)
+                SELECT room,seq+1,CAST(json_set(CAST(data AS TEXT),'$.Kind',9999,'$.Sequence',seq+1) AS BLOB)
+                FROM alpha_events ORDER BY seq DESC LIMIT 1
+                """, ErrorCode.UnsupportedVersion, "unknown event kind")
+        })
+        {
+            var dir = FixtureDirectory.Create();
+            try
+            {
+                using (var db = new SqliteRoomStore(dir.FullName))
+                {
+                    var service = Alpha(db, (work, _) => Task.FromResult(Reply(work)));
+                    var room = await AlphaStart(service, AlphaInput(2));
+                    await AlphaDo(service, room, AlphaRoomCommand.Cancel);
+                }
+                using (var raw = Raw(dir.FullName)) Sql(raw, change);
+                using var reopened = new SqliteRoomStore(dir.FullName);
+                var recovering = Alpha(reopened, (_, _) => throw new Exception("unexpected dispatch"));
+                Refuses(() => recovering.RecoverAsync(None).GetAwaiter().GetResult(), code, $"startup refuses {name}");
             }
             finally { dir.Delete(true); }
         }
