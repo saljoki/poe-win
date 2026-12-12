@@ -393,6 +393,15 @@ static async Task DirectReadBoundaries()
     h.Transport.Behavior = new(OverrideRawBody: Payload(cap + 1));
     await Denied(adapter, "transport limit plus one byte");
     h.Transport.Behavior = new(OverrideRawBody: Payload(cap));
+    // Timing alone cannot distinguish the two scanners on every CI machine.
+    foreach (var method in new[] { "SecretPatternRegex", "UrlUserInfoRegex" })
+    {
+        var factory = typeof(ConnectorSanitizer).GetMethod(method,
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var scanner = (System.Text.RegularExpressions.Regex)factory.Invoke(null, null)!;
+        Assert(scanner.Options.HasFlag(System.Text.RegularExpressions.RegexOptions.NonBacktracking),
+            method + " must use the non-backtracking engine");
+    }
     var watch = System.Diagnostics.Stopwatch.StartNew();
     var item = (await adapter.ReadAsync(source, 1, default)).Single();
     Assert(watch.Elapsed < TimeSpan.FromSeconds(4), "bounded scan of a long homogeneous title");
@@ -463,11 +472,16 @@ static async Task ExplicitConfirmationAndReadLifetime()
     var arrays = CreateHarness();
     ProvisionStandardGrant(arrays);
     var page = MakeQuery(arrays, pageSize: 1);
-    foreach (var json in new[] { "[1,2]", "  {\"data\":[1,2]}", "{\"result\":{\"items\":[1,2]}}" })
+    foreach (var json in new[] { "{\"items\":[1,2,3", "[[1,2,3]]", "{\"items\":[{\"labels\":[1,2]}]}", "[1,2]", "  {\"data\":[1,2]}", "{\"result\":{\"items\":[1,2]}}" })
     {
         arrays.Transport.Behavior = new(OverrideRawBody: Encoding.UTF8.GetBytes(json));
         Assert((await arrays.Gateway.QueryAsync(arrays.Owner, page)).DiagnosticCode == "connector.item_count_exceeded",
-            "oversized array withheld " + json);
+            "malformed or oversized array withheld " + json);
+    }
+    foreach (var acceptedJson in new[] { "[[1]]", "{\"items\":[{\"labels\":[1]}]}" })
+    {
+        arrays.Transport.Behavior = new(OverrideRawBody: Encoding.UTF8.GetBytes(acceptedJson));
+        Assert((await arrays.Gateway.QueryAsync(arrays.Owner, page)).IsSuccess, "exact nested item bound accepted");
     }
 }
 
