@@ -5,6 +5,7 @@ using Poe.Policy;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("AdmissionAndLateLaunch", AdmissionAndLateLaunchAsync),
     ("FeatureDisabledByDefaultAllOperationsDeniedAndLegacyLaneIsolated", FeatureDisabledByDefaultAllOperationsDeniedAndLegacyLaneIsolatedAsync),
     ("SyntheticLaunchStatusReconnectStopAcrossMultipleProtocols", SyntheticLaunchStatusReconnectStopAcrossMultipleProtocolsAsync),
     ("UnauthorizedCallerCrossOperatorAndApprovalValidationDenied", UnauthorizedCallerCrossOperatorAndApprovalValidationDeniedAsync),
@@ -549,6 +550,19 @@ static async Task WorkspaceIsolationBlocksNestedSymlinkUncRootAndCaseAliasedAcco
             await AssertContractErrorAsync(ErrorCode.Conflict,
                 () => mgrChain.LaunchAsync(Build(Guid.NewGuid(), "acct.chain.c", aliasThroughL1)),
                 "B1: Absolute symlink through symlinked dir root/alias -> root/l1/ws must collide with root/real/ws");
+            var other = Directory.CreateDirectory(Path.Combine(tempRoot, "other")).FullName;
+            var sub = Directory.CreateDirectory(Path.Combine(realDir, "sub")).FullName;
+            var link = Path.Combine(other, "link");
+            Directory.CreateSymbolicLink(link, sub);
+            await AssertContractErrorAsync(ErrorCode.InvalidInput,
+                () => mgrChain.LaunchAsync(Build(Guid.NewGuid(), "acct.parent", Path.Combine(link, "..", "ws"))),
+                "symlink parent traversal cannot alias a workspace");
+            await AssertContractErrorAsync(ErrorCode.InvalidInput,
+                () => mgrChain.LaunchAsync(Build(Guid.NewGuid(), "acct.dot", Path.Combine(realDir, ".", "ws"))),
+                "raw dot segments are refused");
+            await AssertContractErrorAsync(ErrorCode.Conflict,
+                () => mgrChain.LaunchAsync(Build(Guid.NewGuid(), "acct.relative", Path.Combine(l1, "l2", "child"))),
+                "a relative link in a middle component resolves from its containing directory");
             await mgrChain.StopAsync(new InteractiveSessionStopRequest(op, sReal.SessionId, sReal.Revision, "done"));
 
             // B5 dangling symlink refusal
@@ -863,8 +877,18 @@ static async Task BoundedAdapterTimeoutsAndUnknownReconciliationRecoveryAsync()
         AssertContractError(ErrorCode.StaleRevision, () => mgr.ReconcileUnknown(new InteractiveSessionReconcileRequest(op, unk0.SessionId, unk0.Revision + 9, "stale")), "Stale revision reconcile refused");
 
         // Owner reconciles both handle-less Unknown sessions -> transitions to Faulted and frees slots!
-        var rec0 = mgr.ReconcileUnknown(new InteractiveSessionReconcileRequest(op, unk0.SessionId, unk0.Revision, "operator verified no orphan"));
-        var rec1 = mgr.ReconcileUnknown(new InteractiveSessionReconcileRequest(op, unk1.SessionId, unk1.Revision, "operator verified no orphan"));
+        // Cancellation of the caller can win before the adapter has finished unwinding.
+        async Task<InteractiveSessionDescriptor> ReconcileAfterCancellation(InteractiveSessionDescriptor session)
+        {
+            using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (true)
+            {
+                try { return mgr.ReconcileUnknown(new(op, session.SessionId, session.Revision, "operator verified no orphan")); }
+                catch (ContractException ex) when (ex.Code == ErrorCode.InvalidState) { await Task.Delay(10, watchdog.Token); }
+            }
+        }
+        var rec0 = await ReconcileAfterCancellation(unk0);
+        var rec1 = await ReconcileAfterCancellation(unk1);
         Assert(rec0.State == InteractiveSessionState.Faulted && rec1.State == InteractiveSessionState.Faulted && mgr.GetInventory(op).UnknownSessions == 0,
             "ReconcileUnknown must transition handle-less Unknown to Faulted and release slots");
 
@@ -939,6 +963,78 @@ static async Task BoundedAdapterTimeoutsAndUnknownReconciliationRecoveryAsync()
         var s3 = await mgr3.LaunchAsync(MakeLaunchRequest(op, fx3, now, workspaceName: "ws-b3-stop"));
         var st3 = await mgr3.StopAsync(new InteractiveSessionStopRequest(op, s3.SessionId, s3.Revision, "stop"));
         Assert(st3.State == InteractiveSessionState.Unknown && st3.StatusNote == "stop.timeout_cleanup_unverified", "Hung Stop settles Unknown");
+    }
+}
+
+static async Task AdmissionAndLateLaunchAsync()
+{
+    var now = FixedNow();
+    var op = new Caller(Guid.NewGuid());
+    var fx = CreatePolicyFixture(op, Guid.NewGuid(), "acct.late", now);
+    var req = MakeLaunchRequest(op, fx, now, workspaceName: "ws-late");
+    var real = new SyntheticInteractiveAdapter(isRealProvider: true);
+    var disabled = new InteractiveSessionManager(fx.Engine, [real], new LiveFeatureOptions(Enabled: true), fx.Clock);
+    await AssertContractErrorAsync(ErrorCode.Denied, () => disabled.LaunchAsync(req), "real fixture protocol needs live opt-in");
+    Assert(real.LaunchCalls == 0, "no real launch");
+
+    var late = new TaskCompletionSource<AdapterLaunchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var stopped = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var adapter = new SyntheticInteractiveAdapter
+    {
+        OnLaunch = (_, _) => late.Task,
+        OnStop = (_, handle, _, _) => { stopped.TrySetResult(handle); return Task.FromResult(new AdapterStopResult(true, "ok")); }
+    };
+    var options = new LiveFeatureOptions(Enabled: true, AdapterOperationTimeout: TimeSpan.FromMilliseconds(300));
+    var mgr = new InteractiveSessionManager(fx.Engine, [adapter], options, fx.Clock);
+    var launching = mgr.LaunchAsync(req);
+    var current = mgr.GetInventory(op).Sessions.Single();
+    Assert(current.State == InteractiveSessionState.Launching, "launch barrier");
+    AssertContractError(ErrorCode.InvalidState, () => mgr.ReconcileUnknown(new(op, current.SessionId, current.Revision, "verified")),
+        "a handle-less launch still owns the reservation");
+    await AssertContractErrorAsync(ErrorCode.Unavailable, () => launching, "late launch deadline");
+    current = mgr.GetInventory(op).Sessions.Single();
+    AssertContractError(ErrorCode.InvalidState, () => mgr.ReconcileUnknown(new(op, current.SessionId, current.Revision, "verified")),
+        "pending late launch cannot release the workspace");
+    late.SetResult(new(true, "late-handle", InteractiveEndpointKind.LoopbackAuthenticated, "ok"));
+    Assert(await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5)) == "late-handle", "late native handle stopped");
+    Assert(SpinWait.SpinUntil(() => mgr.Inspect(op, current.SessionId)?.State == InteractiveSessionState.Faulted,
+        TimeSpan.FromSeconds(5)), "verified late cleanup releases the reservation");
+
+    foreach (var outcome in new[] { "no-handle", "invalid-handle", "timeout" })
+    {
+        var f = CreatePolicyFixture(op, Guid.NewGuid(), "acct.reconnect", now);
+        var a = new SyntheticInteractiveAdapter
+        {
+            OnReconnect = async (_, _, _, token) =>
+            {
+                if (outcome == "timeout") await Task.Delay(Timeout.Infinite, token);
+                return new AdapterReconnectResult(outcome == "no-handle", outcome == "no-handle" ? null : "",
+                    InteractiveEndpointKind.LoopbackAuthenticated, "unusable");
+            }
+        };
+        var m = new InteractiveSessionManager(f.Engine, [a], options, f.Clock);
+        var r = MakeLaunchRequest(op, f, now, workspaceName: "ws-reconnect");
+        var launched = await m.LaunchAsync(r);
+        await AssertContractErrorAsync(ErrorCode.Unavailable, () => m.ReconnectAsync(new(
+            op, launched.SessionId, launched.Revision, r.Binding, f.TurnId, Classification.Private, f.PolicyVersion,
+            f.Pin, f.Digest, 1, [PolicyCapabilities.SessionResume])), outcome);
+        var unknown = m.Inspect(op, launched.SessionId)!;
+        Assert(unknown.State == InteractiveSessionState.Unknown && a.StopCalls == 1, "unconfirmed reconnect stays Unknown: " + outcome);
+        foreach (var invalid in new[] { "", "  ", new string('x', 201), "unsafe\ntext" })
+            AssertContractError(ErrorCode.InvalidInput, () => m.ReconcileUnknown(new(op, unknown.SessionId, unknown.Revision, invalid)),
+                "verification note validation");
+    }
+
+    var handle = "abcdefghijklmnopqrstuvwxyz0123456789abcdef";
+    foreach (string diagnostic in new[] { handle[..32], handle[9..] })
+    {
+        var a = new SyntheticInteractiveAdapter
+        {
+            OnLaunch = (_, _) => Task.FromResult(new AdapterLaunchResult(true, handle, InteractiveEndpointKind.LoopbackAuthenticated, diagnostic))
+        };
+        var m = new InteractiveSessionManager(fx.Engine, [a], options, fx.Clock);
+        var launched = await m.LaunchAsync(req);
+        Assert(launched.StatusNote == (diagnostic == handle[..32] ? "redacted" : "running"), "partial handles cannot enter status");
     }
 }
 

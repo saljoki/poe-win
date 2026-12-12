@@ -202,11 +202,13 @@ public sealed class InteractiveSessionManager
             sessions.Add(sessionId, session);
         }
 
+        Task<AdapterLaunchResult>? launch = null;
         AdapterLaunchResult result;
         try
         {
             result = await RunBoundedAsync(
-                ct => adapter.LaunchAsync(new AdapterLaunchContext(sessionId, request.Binding, expiresUtc), ct),
+                ct => launch = adapter.LaunchAsync(new AdapterLaunchContext(sessionId,
+                    request.Binding with { WorkspacePath = session.CanonicalWorkspacePath }, expiresUtc), ct),
                 cancellation);
             if (result is null)
                 throw new InvalidOperationException("Adapter returned null launch result.");
@@ -220,7 +222,9 @@ public sealed class InteractiveSessionManager
                 session.Revision++;
                 session.UpdatedUtc = UtcNow();
                 session.StatusNote = "launch.cancelled_cleanup_unverified";
+                session.LateLaunchPending = launch is not null;
             }
+            if (launch is not null) _ = ObserveLateLaunchAsync(session, launch);
             throw;
         }
         catch (TimeoutException)
@@ -232,7 +236,9 @@ public sealed class InteractiveSessionManager
                 session.Revision++;
                 session.UpdatedUtc = UtcNow();
                 session.StatusNote = "launch.timeout_cleanup_unverified";
+                session.LateLaunchPending = launch is not null;
             }
+            if (launch is not null) _ = ObserveLateLaunchAsync(session, launch);
             throw new ContractException(ErrorCode.Unavailable);
         }
         catch (ContractException)
@@ -503,7 +509,8 @@ public sealed class InteractiveSessionManager
         try
         {
             result = await RunBoundedAsync(
-                ct => adapter.ReconnectAsync(request.SessionId, oldHandle, request.Binding, ct),
+                ct => adapter.ReconnectAsync(request.SessionId, oldHandle,
+                    request.Binding with { WorkspacePath = session.CanonicalWorkspacePath }, ct),
                 cancellation);
             if (result is null)
                 throw new InvalidOperationException("Adapter returned null reconnect result.");
@@ -703,7 +710,7 @@ public sealed class InteractiveSessionManager
             var session = RequireOwnedSessionLocked(request.Caller, request.SessionId);
             if (session.Revision != request.ExpectedRevision)
                 throw new ContractException(ErrorCode.StaleRevision);
-            if (session.State != InteractiveSessionState.Unknown || session.NativeHandle is not null)
+            if (session.State != InteractiveSessionState.Unknown || session.NativeHandle is not null || session.LateLaunchPending)
                 throw new ContractException(ErrorCode.InvalidState);
 
             session.State = InteractiveSessionState.Faulted;
@@ -714,6 +721,24 @@ public sealed class InteractiveSessionManager
         }
     }
 
+    async Task ObserveLateLaunchAsync(ManagedSession session, Task<AdapterLaunchResult> launch)
+    {
+        try
+        {
+            var result = await launch.ConfigureAwait(false);
+            if (result is not null && LiveValidation.IsValidNativeHandle(result.NativeHandle))
+                await CleanupHandlesAsync(session, session.Adapter, [result.NativeHandle!], "launch.late", forceUnknown: false);
+        }
+        catch (Exception)
+        {
+            // No verified cleanup. Keep Unknown and require independent operator confirmation.
+        }
+        finally
+        {
+            lock (gate) session.LateLaunchPending = false;
+        }
+    }
+
     async Task<T> RunBoundedAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken callerCancellation)
     {
         TimeSpan timeout = options.EffectiveAdapterTimeout;
@@ -721,7 +746,8 @@ public sealed class InteractiveSessionManager
         opCts.CancelAfter(timeout);
         try
         {
-            return await operation(opCts.Token).WaitAsync(timeout, clock, callerCancellation);
+            // Wait on the linked token so caller cancellation reaches the adapter before disposal.
+            return await operation(opCts.Token).WaitAsync(timeout, clock, opCts.Token);
         }
         catch (OperationCanceledException) when (!callerCancellation.IsCancellationRequested && opCts.IsCancellationRequested)
         {
@@ -961,6 +987,7 @@ public sealed class InteractiveSessionManager
         public long Revision { get; set; } = 1;
         public int ReconnectCount { get; set; }
         public string? NativeHandle { get; set; }
+        public bool LateLaunchPending { get; set; }
         public string StatusNote { get; set; } = "launching";
     }
 }

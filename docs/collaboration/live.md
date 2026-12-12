@@ -42,3 +42,8 @@ This document describes the C25 provider-independent interactive session manager
 - **In-memory lifecycle manager only:** This PR implements the lifecycle manager, synthetic test adapter, and fail-closed unenrolled stub. No real transport, child process launch, prompt relay, or transcript surface exists yet; argv/env hygiene, credential forwarding, prompt auto-approval, I/O bounds, and transcript retention must be reviewed when each real adapter lands. Terminal sessions are not pruned from the in-memory dictionary.
 - **Claude Remote Control (future real adapter):** Local sessions communicate outbound over HTTPS via Anthropic's API (no inbound port), require claude.ai subscription login (not `ExplicitPaidApi`), default server mode to 32 sessions sharing one directory (adapter must enforce one session per workspace), and allow control from any device signed into that Claude account (requires explicit owner decision).
 - **Codex App Server (future real adapter):** Must use the default `LocalStdio` transport only; the experimental WebSocket transport (which allows unauthenticated non-loopback listeners by default) must never be enabled.
+
+
+### Session recovery requirements
+
+Reject raw dot and parent components before lexical path normalization. Pass the reserved canonical workspace to launch and reconnect. A timed-out or cancelled launch keeps its reservation while a result is outstanding. The host observes a late result and stops a returned handle. Failed cleanup keeps the handle for a stop retry. C24 must require explicit operator confirmation of independent cleanup before reconciling a handle-less Unknown session. Public status uses host-controlled codes only. Provider diagnostics and verification prose are never forwarded.

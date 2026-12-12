@@ -293,7 +293,7 @@ internal static class LiveValidation
         // Reject trailing spaces/dots on segments (Windows path aliasing).
         foreach (var segment in workspacePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
         {
-            if (segment is not ("." or "..") && (segment.EndsWith(' ') || segment.EndsWith('.')))
+            if (segment.EndsWith(' ') || segment.EndsWith('.'))
                 throw new ContractException(ErrorCode.InvalidInput);
         }
 
@@ -311,6 +311,13 @@ internal static class LiveValidation
     /// </summary>
     public static string CanonicalizeWorkspacePath(string workspacePath)
     {
+        // Lexically collapsing parent components before resolving a link changes its meaning on POSIX.
+        RejectTraversal(workspacePath);
+        static void RejectTraversal(string path)
+        {
+            if (path.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]).Any(part => part is "." or ".."))
+                throw new ContractException(ErrorCode.InvalidInput);
+        }
         string candidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspacePath));
         int hops = 0;
 
@@ -366,6 +373,7 @@ internal static class LiveValidation
                         targetPath = resolved.FullName;
                     }
 
+                    RejectTraversal(targetPath);
                     targetPath = Path.GetFullPath(targetPath);
 
                     // Reject dangling symlinks (target neither exists nor is itself another link to resolve).
@@ -423,6 +431,7 @@ internal static class LiveValidation
             if (forbidden.Length > 32 && trimmed.Contains(forbidden[..32], StringComparison.OrdinalIgnoreCase))
                 return "redacted";
         }
-        return trimmed.Length > 200 ? trimmed[..200] : trimmed;
+        // Never copy free-form provider diagnostics or operator notes to the public descriptor.
+        return fallback;
     }
 }
