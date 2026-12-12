@@ -90,7 +90,7 @@ public sealed class PeerCoordinator
             if (!allowed) throw new ContractException(ErrorCode.InvalidState);
             await log.AppendAsync(roomId, state.Version, [New(kind) with { Reason = PeerReasons.Operator }], ct);
             // The in-flight turn settles through its own path; it sees the new state when it does.
-            if (active is { } turn && turn.Room == roomId) await turn.Stop.CancelAsync();
+            if (active is { } turn && turn.Room == roomId) await Cancel(turn.Stop);
             return await Load(roomId, ct);
         }
         finally { gate.Release(); }
@@ -172,7 +172,7 @@ public sealed class PeerCoordinator
             ? code : PeerReasons.ProviderDiagnostic;
 
     // Returns the outcome and whether the coordinator itself confirmed a stop (operator pause/cancel or host stop observed
-    // as cancellation). Only that confirmed stop may requeue work; nothing the adapter reports can.
+    // as our own token's cancellation). Only that confirmed stop may requeue work; nothing the adapter reports can.
     async Task<(PeerOutcome Outcome, bool ConfirmedStop)> Invoke(PeerWork work, CancellationToken host, CancellationToken stop)
     {
         var item = work.Item;
@@ -186,9 +186,20 @@ public sealed class PeerCoordinator
         {
             if (!agents.TryGetValue(item.To, out var agent) || !policy.AuthorizeDispatch(work.RoomId, item.To, item, work.EffectiveCapabilities))
                 return (Stopped(TurnStatus.Denied, PeerReasons.PolicyDenied), false);
-            var outcome = await agent.RunAsync(work, linked.Token);
+            PeerOutcome? outcome;
+            try { outcome = await agent.RunAsync(work, linked.Token); }
+            // Once the agent has been invoked, anything it throws other than the coordinator's own confirmed stop has an
+            // unknown effect: a ContractException from its own validation (for example a seat refusing a malformed
+            // Unknown), a crash, or a cancellation that does not carry the token we passed, even if a stop is pending by
+            // then (an agent's own HTTP timeout landing during a pause). C15 settles it once as Unknown with the fixed code
+            // Amendment 3 gives a malformed Unknown (docs/specs/rooms-contract-v1-amendments.md, §10 point 1), so the claim
+            // closes and a running room pauses; it is never rethrown with the claim left open and never requeued. Recording
+            // a throw as Unknown rather than Failed is a C15 decision, not an Amendment 3 requirement. The exception's type
+            // and message are evidence nobody screened, so only the fixed code is kept.
+            catch (Exception e) when (e is not OutOfMemoryException && !ConfirmsStop(e, linked))
+            { return (Stopped(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic), false); }
             if (outcome is null) return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false);
-            // Unknown stays Unknown whatever else the agent reported (Amendment 3, §10 point 1). Its diagnostic survives,
+            // Unknown stays Unknown whatever else the agent reported (Amendment 3, rooms-contract-v1-amendments.md §10 point 1). Its diagnostic survives,
             // screened, only when the envelope passes the same rule as every other outcome: an Unknown carrying an answer,
             // dissent or intents, or an uninitialised dissent or intent array, keeps nothing the provider supplied and is
             // recorded as provider.diagnostic.
@@ -199,13 +210,17 @@ public sealed class PeerCoordinator
                 return (Stopped(TurnStatus.Failed, PeerReasons.Sensitive), false);
             return (outcome with { Diagnostic = Evidence(outcome.Diagnostic) }, false);
         }
-        // An operator pause/cancel or a host stop interrupts the turn; the adapter confirmed the stop, so the work goes
-        // back to the queue (or is cancelled with the room). Running out of time is the agent's outcome.
-        catch (OperationCanceledException) when (linked.IsCancellationRequested)
+        // An operator pause/cancel or a host stop interrupts the turn; the adapter confirmed the stop by letting our own
+        // cancellation escape, so the work goes back to the queue (or is cancelled with the room). Running out of time is
+        // the agent's outcome.
+        catch (OperationCanceledException e) when (ConfirmsStop(e, linked))
         {
             return stop.IsCancellationRequested || host.IsCancellationRequested
                 ? (Stopped(TurnStatus.Cancelled, null), true) : (Stopped(TurnStatus.TimedOut, null), false);
         }
+        // What remains is the coordinator's own work before or after the agent ran: the dispatch policy and the credential
+        // screen. A ContractException there (an unavailable screen) is the coordinator's fault, not the agent's, and is
+        // rethrown; the claim it leaves is recovered as Unknown on the next step. Any other policy fault fails the turn.
         catch (ContractException) { throw; }
         catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.ProviderFailure), false); }
         finally { await disarm.CancelAsync(); await armed; }
@@ -217,10 +232,27 @@ public sealed class PeerCoordinator
         {
             for (var remaining = deadline - clock.GetUtcNow(); remaining > TimeSpan.Zero; remaining = deadline - clock.GetUtcNow())
                 await Task.Delay(remaining < MaxTimerWait ? remaining : MaxTimerWait, clock, disarm);
-            await timeout.CancelAsync();
+            await Cancel(timeout);
         }
         catch (OperationCanceledException) when (disarm.IsCancellationRequested) { }
     }
+
+    // Cancels one of the coordinator's own sources. Cancelling runs every callback registered on the turn's token,
+    // including the agent's; a callback that throws is the agent's fault, and the turn already records it through its
+    // outcome. It must not fault the deadline task (which would replace that outcome and leave the claim open) or the
+    // operator's pause or cancel, which is already durable. Every callback still runs; only the aggregate is dropped,
+    // unread, so none of its text is kept.
+    static async Task Cancel(CancellationTokenSource source)
+    {
+        try { await source.CancelAsync(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+    }
+
+    // A confirmed stop is the cancellation the coordinator asked for, identified by token: an OperationCanceledException
+    // that carries the linked token we passed, once that token is cancelled. Cancellation with any other token, or with
+    // ours before we cancelled it, is not ours to requeue.
+    static bool ConfirmsStop(Exception e, CancellationTokenSource linked) =>
+        e is OperationCanceledException oce && linked.IsCancellationRequested && oce.CancellationToken == linked.Token;
 
     static PeerOutcome Stopped(TurnStatus status, string? diagnostic) => new(status, null, [], [], diagnostic);
 
@@ -258,7 +290,7 @@ public sealed class PeerCoordinator
         else if (confirmedStop) events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Interrupted));
         // The authoritative deadline passed during the turn: the late answer and its intents are discarded.
         else if (late) { events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement)); DropIntents(PeerReasons.LateSettlement); }
-        // A pause, cancel or host stop reached this claim but the agent finished anyway (frozen Amendment 3, §10 points 1-2):
+        // A pause, cancel or host stop reached this claim but the agent finished anyway (frozen Amendment 3, rooms-contract-v1-amendments.md §10 points 1-2):
         // the claim settles once as Cancelled, its answer, dissent and intents are discarded, and it is never run again.
         else if (state.OpenClaimInterrupted || hostStopped)
         {

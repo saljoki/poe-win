@@ -32,8 +32,25 @@ public sealed class ProjectMemoryHost : IDisposable
         store.BeforeControlCommit = FenceCheckpoint;
     }
 
-    public static ProjectMemoryHost? Start(bool enabled, string privateDirectory, string controlDirectory,
+    // Kept internal to exercise recovery of databases produced by earlier builds in the migration fixtures.
+    internal static ProjectMemoryHost? Start(bool enabled, string privateDirectory, string controlDirectory,
         Func<IEnumerable<MemoryRevision>> currentSources, IMemoryAuthority authority, IMemoryFreshness freshness, TimeProvider? clock = null)
+        => Open(enabled, privateDirectory, controlDirectory, currentSources, authority, freshness, clock, null, null);
+
+    // Production enrollment pins the lineage independently of both the SQLite files and the witness read.
+    public static ProjectMemoryHost? Start(bool enabled, string privateDirectory, string controlDirectory,
+        Func<IEnumerable<MemoryRevision>> currentSources, IMemoryAuthority authority, IMemoryFreshness freshness,
+        TimeProvider clock, Guid enrolledLineage, MemoryOpenMode mode)
+    {
+        if (!enabled) return null;
+        if (enrolledLineage == Guid.Empty || !Enum.IsDefined(mode))
+            throw new ArgumentException("Invalid project memory enrollment");
+        return Open(true, privateDirectory, controlDirectory, currentSources, authority, freshness, clock, enrolledLineage, mode);
+    }
+
+    static ProjectMemoryHost? Open(bool enabled, string privateDirectory, string controlDirectory,
+        Func<IEnumerable<MemoryRevision>> currentSources, IMemoryAuthority authority, IMemoryFreshness freshness,
+        TimeProvider? clock, Guid? enrolledLineage, MemoryOpenMode? mode)
     {
         if (!enabled) return null;
         ArgumentNullException.ThrowIfNull(authority);
@@ -50,9 +67,22 @@ public sealed class ProjectMemoryHost : IDisposable
             var checkpoint = freshness.Read();
             if (checkpoint is null || !checkpoint.IsValid())
                 throw new InvalidOperationException("Independent project memory checkpoint unavailable");
-            store = new ProjectMemory(Path.Combine(privateDirectory, MemoryDirectory.Database),
-                () => DateOnly.FromDateTime(time.GetUtcNow().UtcDateTime), hostControlled: true);
-            bool abandoning = store.BindNoteControls(Path.Combine(controlDirectory, MemoryDirectory.ControlDatabase), checkpoint.Lineage,
+            if (enrolledLineage.HasValue && checkpoint.Lineage != enrolledLineage.Value)
+                throw new InvalidOperationException("Independent checkpoint does not match the enrolled memory lineage");
+            if (mode == MemoryOpenMode.ProvisionNew && checkpoint != new MemoryCheckpoint(checkpoint.Lineage, 0))
+                throw new InvalidOperationException("New project memory enrollment requires an unused, committed checkpoint");
+            var contentPath = Path.Combine(privateDirectory, MemoryDirectory.Database);
+            var controlPath = Path.Combine(controlDirectory, MemoryDirectory.ControlDatabase);
+            if (mode.HasValue)
+            {
+                MemoryDirectory.VerifyOpenMode(contentPath, mode.Value);
+                MemoryDirectory.VerifyOpenMode(controlPath, mode.Value);
+            }
+            MemoryDirectory.PrepareDatabase(contentPath, mode);
+            MemoryDirectory.PrepareDatabase(controlPath, mode);
+            store = new ProjectMemory(contentPath, () => DateOnly.FromDateTime(time.GetUtcNow().UtcDateTime),
+                hostControlled: true, requireBinding: mode == MemoryOpenMode.Reopen);
+            bool abandoning = store.BindNoteControls(controlPath, checkpoint.Lineage,
                 checkpoint.Generation, checkpoint.ReservationId, checkpoint.Phase == MemoryCheckpointPhase.Pending,
                 checkpoint.PredecessorGeneration, checkpoint.PredecessorReservationId, checkpoint.AbandonmentId);
             store.ReplaySources(() =>
@@ -60,7 +90,7 @@ public sealed class ProjectMemoryHost : IDisposable
                 foreach (var revision in currentSources()) revision.Apply(store);
             });
             host = new ProjectMemoryHost(store, lease, controlLease, authority, freshness, checkpoint, time);
-            host.StartMaintenance(abandoning);
+            host.StartMaintenance(abandoning, mode.HasValue);
             return host;
         }
         catch
@@ -229,14 +259,18 @@ public sealed class ProjectMemoryHost : IDisposable
 
     void ConfirmCommit() => Transition(checkpoint.Committed());
 
-    void StartMaintenance(bool abandoning)
+    void StartMaintenance(bool abandoning, bool enrolled)
     {
         lock (gate)
         {
             if (checkpoint.Phase == MemoryCheckpointPhase.Pending)
                 Transition(abandoning ? checkpoint.Abandoned() : checkpoint.Committed());
-            Maintain(force: true);
+            Maintain(force: true, claimGenesis: enrolled && checkpoint.Generation == 0);
             maintenance = clock.CreateTimer(_ => ScheduledMaintenance(), null, UntilMidnight(), TimeSpan.FromDays(1));
+            if (enrolled) ConfirmReadableCheckpoint();
+            // Replay, recovery and the final witness read can span a change to trusted UTC.
+            if (DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime) < store.HostDay)
+                throw new InvalidOperationException("Trusted clock precedes the last project memory retention sweep");
         }
     }
 
@@ -260,7 +294,7 @@ public sealed class ProjectMemoryHost : IDisposable
         }
     }
 
-    void Maintain(bool force)
+    void Maintain(bool force, bool claimGenesis = false)
     {
         try
         {
@@ -270,7 +304,7 @@ public sealed class ProjectMemoryHost : IDisposable
                 if (!force) return;
                 day = previous;
             }
-            Mutate(() => store.Expire(day, checkpoint.Generation));
+            Mutate(() => store.Expire(day, checkpoint.Generation, claimGenesis));
             store.HostDay = day;
         }
         catch (Exception e) { Stop(e); throw; }

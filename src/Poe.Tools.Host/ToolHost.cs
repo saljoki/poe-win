@@ -31,7 +31,13 @@ public sealed class ToolHost
         public volatile bool Closed;
         public ReadGateway Gateway = null!;
         public McpPeer Peer = null!;
+        // Streamable HTTP sessions (McpHttpEndpoint): one McpPeer per initialize, all over this turn's gateway, so
+        // receipts, budgets and revocation are shared. A session id means nothing without this turn's token.
+        public readonly Dictionary<string, McpPeer> Http = new(StringComparer.Ordinal);
     }
+
+    /// <summary>At most this many HTTP MCP sessions per turn (a client reconnecting, or Claude Code's probe and its client).</summary>
+    public const int MaxHttpSessionsPerTurn = 4;
 
     readonly SqliteReceiptStore store;
     readonly Func<TurnBinding, ReadGrant?> grants;
@@ -94,6 +100,48 @@ public sealed class ToolHost
     public McpPeer? Peer(string? token) => Authenticate(token)?.Peer;
 
     public string[] ListTools(string? token) => Authenticate(token)?.Gateway.List() ?? [];
+
+    /// <summary>True when the token names a live turn session. Used by the HTTP binding before it reads a session id.</summary>
+    internal bool Authenticated(string? token) => Authenticate(token) is not null;
+
+    // A new HTTP session for the token's turn, or null when the token is not live or the turn already holds its limit.
+    internal (string Id, McpPeer Peer)? OpenHttpSession(string? token)
+    {
+        if (Authenticate(token) is not { } session) return null;
+        lock (session.Http)
+        {
+            if (session.Http.Count >= MaxHttpSessionsPerTurn)
+            {
+                Audit(session.Binding, "session", "mcp.session-limit");
+                return null;
+            }
+            string id = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            var peer = new McpPeer(session.Gateway);
+            session.Http.Add(id, peer);
+            return (id, peer);
+        }
+    }
+
+    // Drops a session: one whose initialize failed, so a refused handshake holds no slot, or one the client ends with an
+    // HTTP DELETE. Only the token's own session can be dropped.
+    internal bool DropHttpSession(string? token, string id)
+    {
+        if (Authenticate(token) is not { } session) return false;
+        lock (session.Http) return session.Http.Remove(id);
+    }
+
+    // An HTTP binding event for the token's turn (codes only, never the token, session id or body).
+    internal void AuditHttp(string? token, string code)
+    {
+        if (Authenticate(token) is { } session) Audit(session.Binding, "session", code);
+    }
+
+    // The peer of one of this token's own sessions; another turn's session id, or any id after close, is null.
+    internal McpPeer? HttpSession(string? token, string? id)
+    {
+        if (id is null || Authenticate(token) is not { } session) return null;
+        lock (session.Http) return session.Http.GetValueOrDefault(id);
+    }
 
     /// <summary>A direct call on behalf of the turn's own agent. The tool name and argument are the only caller input.</summary>
     public async Task<ToolResult> CallAsync(string? token, string tool, string value, CancellationToken cancellation)

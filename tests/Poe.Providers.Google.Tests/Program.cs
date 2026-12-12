@@ -7,6 +7,7 @@ using Poe.Providers;
 using Poe.Providers.Google;
 
 if (Scenarios.Stub(args)) return;
+if (OperatorTool.Run(args)) return;
 
 int passes = 0;
 void Check(bool good, string name) { if (!good) throw new InvalidOperationException("FAIL " + name); passes++; Console.WriteLine("PASS " + name); }
@@ -219,7 +220,7 @@ try
         (new(true, true, true, "1.5.21", true), "antigravity.client-not-verified") };
     foreach (var (enrollment, code) in steps)
     {
-        var seat = AntigravityAdapter.ForWindowsSeat(native, Grant(enrollment), Approved, launcher, clock);
+        var seat = AntigravityAdapter.ForWindowsSeat(native, Grant(enrollment), Approved, launcher, clock, new TestHold());
         Check(Invoke(seat, Turn(native, "r")) is { Status: TurnStatus.Denied } refused && refused.DiagnosticCode == code &&
               !seat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && seat.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
             $"native route refused with {code}");
@@ -228,12 +229,12 @@ try
     // another record (the reviewed case), but the only routine grant it yields refuses before the client-pin gate, so it
     // stays refused when a pin is reviewed. The structural half (nothing else reaches the routine factory) is in Enrollment.
     var evidence = Enrollment.Evidence();
-    var pilotOnly = evidence.PilotOnly.EvaluatePilot(evidence.Pin, evidence.Approvals, evidence.Now);
-    var proven = evidence.Piloted.EvaluateRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
+    var pilotOnly = evidence.PilotOnly.ReviewedPilot(evidence.Pin, evidence.Approvals, evidence.Now);
+    var proven = evidence.Piloted.ReviewedRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
     Check(pilotOnly.Eligible && proven.Permitted && pilotOnly.Items == proven.Items,
         "handoff: pilot-only eligibility and a proven routine enrollment hold equal items (only the grant type tells them apart)");
-    var fromPilotEvidence = evidence.PilotOnly.EvaluateRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
-    var pilotSeat = AntigravityAdapter.ForWindowsSeat(native, fromPilotEvidence, Approved, launcher, clock);
+    var fromPilotEvidence = evidence.PilotOnly.ReviewedRoutine(evidence.Pin, evidence.Approvals, evidence.Now);
+    var pilotSeat = AntigravityAdapter.ForWindowsSeat(native, fromPilotEvidence, Approved, launcher, clock, new TestHold());
     Check(!fromPilotEvidence.Permitted && Invoke(pilotSeat, Turn(native, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "antigravity.paid-route-not-excluded" } &&
           !pilotSeat.DiscoverAsync(default).GetAwaiter().GetResult().Enabled,
         "handoff: pilot-only evidence gives no routine seat, refused ahead of the client-pin gate so a future pin cannot open it");
@@ -248,7 +249,7 @@ try
         ((AntigravityRoute)99, AntigravityAdapter.NativeProfile, native), ((AntigravityRoute)99, AntigravityAdapter.FixtureProfile, agent),
         (AntigravityRoute.NativeSubscription, AntigravityAdapter.FixtureProfile, agent) })
     {
-        var odd = (AntigravityAdapter)ctor.Invoke([route, profileName, who, new AntigravityEnrollment(false, false, false, null, false), (Func<Guid, AntigravityRoomPolicy?>)Approved, launcher, clock]);
+        var odd = (AntigravityAdapter)ctor.Invoke([route, profileName, who, new AntigravityEnrollment(false, false, false, null, false), (Func<Guid, AntigravityRoomPolicy?>)Approved, launcher, clock, new TestHold()]);
         Check(Invoke(odd, Turn(who, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "provider.unsupported" } &&
               !odd.DiscoverAsync(default).GetAwaiter().GetResult().Enabled && odd.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
             $"route {(int)route} with {profileName} is refused and discovered disabled");
@@ -261,6 +262,206 @@ try
         var stops = new FixtureLauncher(prompt, root, scenario);
         var stopped = Invoke(new AntigravityAdapter(agent, Approved, stops, clock), Turn(agent, "r"));
         Check(stopped.Status == status && stops.Lines.Count == 1, $"{scenario}: {status} after exactly one launch, with no fallback");
+    }
+
+    static bool Throws<T>(Action action) where T : Exception { try { action(); return false; } catch (T) { return true; } }
+    // Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it in
+    // its durable store. The native factories require that store; only the fixture route may keep it in memory.
+    {
+        var store = new TestHold();
+        var limited = new FixtureLauncher(prompt, root, "quota-after-init");
+        var held = new AntigravityAdapter(agent, Approved, limited, clock, store);
+        Check(Invoke(held, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && store.Held && held.UsageHeld &&
+              held.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
+            "usage hold: a usage-limit stop is recorded in the host's store and health reports UsageLimited");
+        var again = Invoke(held, Turn(agent, "r"));
+        Guid second = Guid.NewGuid();
+        var otherRoom = Invoke(held, Turn(agent, "r", roomId: second, messages: [Said(owner, SenderKind.Operator, 1, "Another non-sensitive room.") with { RoomId = second }]));
+        Check(again is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
+              otherRoom is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && limited.Lines.Count == 1,
+            "usage hold: later turns, in this room or another, are deferred as UsageLimited without launching (no probe of a spent quota)");
+        store.Recover();
+        Check(!held.UsageHeld && Invoke(held, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && limited.Lines.Count == 2,
+            "usage hold: only the host's release in its store lets the next turn launch");
+        var restored = new FixtureLauncher(prompt, root, "success");
+        var restart = new AntigravityAdapter(agent, Approved, restored, clock, new TestHold { Held = true });
+        Check(Invoke(restart, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && restored.Lines.Count == 0,
+            "usage hold: a new adapter over a store that already holds (a restart) launches nothing");
+        var unreadable = new FixtureLauncher(prompt, root, "success");
+        var broken = new AntigravityAdapter(agent, Approved, unreadable, clock, new TestHold { FailRead = true });
+        Check(Invoke(broken, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } && unreadable.Lines.Count == 0 &&
+              broken.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
+            "usage hold: a store that cannot be read counts as held, so nothing launches");
+        var unrecorded = new TestHold { FailEnd = true };
+        var limitedAgain = new FixtureLauncher(prompt, root, "quota-after-init");
+        var latching = new AntigravityAdapter(agent, Approved, limitedAgain, clock, unrecorded);
+        Check(Invoke(latching, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited } && !unrecorded.Held &&
+              Invoke(latching, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && limitedAgain.Lines.Count == 1,
+            "usage hold: if the store fails to record the hold, the adapter still never launches again");
+        // Codex's reproduction: the end of that launch was never recorded, so a new adapter over the same store (a restart)
+        // must not launch either, until the host recovers the store.
+        var successAfterRestart = new FixtureLauncher(prompt, root, "success");
+        var rebuilt = new AntigravityAdapter(agent, Approved, successAfterRestart, clock, unrecorded);
+        Check(unrecorded.Pending.Count == 1 && Invoke(rebuilt, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
+              Invoke(rebuilt, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && successAfterRestart.Lines.Count == 0 &&
+              rebuilt.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
+            "usage hold: after a failed hold write, a reconstructed adapter over the same store launches nothing (zero launches)");
+        unrecorded.Recover();
+        Check(Invoke(rebuilt, Turn(agent, "r")) is { Status: TurnStatus.Success } && successAfterRestart.Lines.Count == 1,
+            "usage hold: only the host's explicit recovery of the store lets the reconstructed seat launch again");
+        var unbegun = new FixtureLauncher(prompt, root, "success");
+        var noBegin = new TestHold { FailBegin = true };
+        Check(Invoke(new AntigravityAdapter(agent, Approved, unbegun, clock, noBegin), Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold-unavailable" } &&
+              unbegun.Lines.Count == 0 && noBegin.Pending.Count == 0,
+            "usage hold: if the launch cannot be recorded as begun, nothing is launched");
+        var cleanEnds = new TestHold();
+        var ordinary = new FixtureLauncher(prompt, root, "success");
+        var normal = new AntigravityAdapter(agent, Approved, ordinary, clock, cleanEnds);
+        Check(Invoke(normal, Turn(agent, "r")) is { Status: TurnStatus.Success } && cleanEnds.Pending.Count == 0 && !cleanEnds.Held &&
+              Invoke(new AntigravityAdapter(agent, Approved, ordinary, clock, cleanEnds), Turn(agent, "r")) is { Status: TurnStatus.Success },
+            "usage hold: a completed turn records its end, so a reconstructed adapter is not held");
+        var crashed = new TestHold();
+        crashed.Pending[Guid.NewGuid()] = Guid.NewGuid();
+        var afterCrash = new FixtureLauncher(prompt, root, "success");
+        Check(Invoke(new AntigravityAdapter(agent, Approved, afterCrash, clock, crashed), Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && afterCrash.Lines.Count == 0,
+            "usage hold: a launch an earlier process began and never ended (a crash) holds the seat until recovery");
+        var hangingHold = new TestHold();
+        var slow = new HangingLauncher();
+        var concurrent = new AntigravityAdapter(agent, Approved, slow, clock, hangingHold);
+        using (var cancelSlow = new CancellationTokenSource())
+        {
+            var first = concurrent.InvokeAsync(Turn(agent, "r"), cancelSlow.Token);
+            slow.Started.Task.GetAwaiter().GetResult();
+            Check(hangingHold.Pending.Count == 1 && !concurrent.UsageHeld, "usage hold: this adapter's own launch in flight does not hold it");
+            cancelSlow.Cancel();
+            Check(first.GetAwaiter().GetResult() is { Status: TurnStatus.Cancelled } && hangingHold.Pending.Count == 0,
+                "usage hold: a cancelled launch records its end");
+        }
+        // Codex's case: the store commits the admission and loses its acknowledgement. Neither this adapter nor a
+        // reconstructed one launches until the host recovers the store.
+        var lostAck = new TestHold { LoseAdmitAckOnce = true };
+        var afterLostAck = new FixtureLauncher(prompt, root, "success");
+        var sameInstance = new AntigravityAdapter(agent, Approved, afterLostAck, clock, lostAck);
+        Check(Invoke(sameInstance, Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold-unavailable" } &&
+              Invoke(sameInstance, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && afterLostAck.Lines.Count == 0 && lostAck.Pending.Count == 1,
+            "usage hold: an admission committed with a lost acknowledgement holds the same adapter (zero launches)");
+        var reconstructed = new AntigravityAdapter(agent, Approved, afterLostAck, clock, lostAck);
+        Check(Invoke(reconstructed, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && afterLostAck.Lines.Count == 0 &&
+              reconstructed.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited,
+            "usage hold: the unresolved admission also holds a reconstructed adapter (zero launches)");
+        lostAck.Recover();
+        Check(Invoke(reconstructed, Turn(agent, "r")) is { Status: TurnStatus.Success } && afterLostAck.Lines.Count == 1 && lostAck.Pending.Count == 0,
+            "usage hold: after the host's explicit recovery the reconstructed seat launches again");
+        // Codex's End race: turn 1 runs and stops UsageLimited, and its End fails; turn 2 is inside its admission. End and its
+        // failure latch take the same gate as admission, so they cannot interleave: turn 1's completion waits for turn 2's
+        // admission decision, and once turn 1's End has failed no later turn launches.
+        {
+            var endRace = new TestHold { FailQuotaEnd = true };
+            var gated = new GatedLauncher();
+            var shared = new AntigravityAdapter(agent, Approved, gated, clock, endRace);
+            var turn1 = shared.InvokeAsync(Turn(agent, "r"), default);
+            gated.FirstStarted.Task.GetAwaiter().GetResult();
+            var inside = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+            endRace.BeforeAdmit = () => { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); };
+            var turn2 = Task.Run(() => Invoke(shared, Turn(agent, "r")));
+            inside.Wait(TimeSpan.FromSeconds(10));
+            gated.ReleaseFirst.SetResult();
+            bool turn1Waited = !turn1.Wait(TimeSpan.FromMilliseconds(300));
+            endRace.BeforeAdmit = null;
+            release.Set();
+            var r2 = turn2.GetAwaiter().GetResult(); var r1 = turn1.GetAwaiter().GetResult();
+            Check(turn1Waited && r1.Status == TurnStatus.UsageLimited && r2.Status == TurnStatus.Success && gated.Calls == 2 && shared.UsageHeld &&
+                  Invoke(shared, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && gated.Calls == 2,
+                "usage hold: a failed End waits for an admission already deciding, then holds the seat; no later turn launches");
+            // The other order (Codex's fixture): turn 1's End fails first; a turn arriving afterwards is refused.
+            var endFirst = new TestHold { FailQuotaEnd = true };
+            var gated2 = new GatedLauncher();
+            var seat = new AntigravityAdapter(agent, Approved, gated2, clock, endFirst);
+            var first = seat.InvokeAsync(Turn(agent, "r"), default);
+            gated2.FirstStarted.Task.GetAwaiter().GetResult();
+            gated2.ReleaseFirst.SetResult();
+            Check(first.GetAwaiter().GetResult().Status == TurnStatus.UsageLimited && seat.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited &&
+                  Invoke(seat, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && gated2.Calls == 1 && endFirst.Pending.Count == 1,
+                "usage hold: a quota stop whose End fails prevents every later reservation from launching (one launch in total)");
+            Check(LatchAudit.LatchTouchers(typeof(AntigravityAdapter), writesOnly: false).SequenceEqual(["AntigravityAdapter.Latch", "AntigravityAdapter.get_UsageHeld"]) &&
+                  LatchAudit.LatchTouchers(typeof(AntigravityAdapter), writesOnly: true).SequenceEqual(["AntigravityAdapter.Latch"]),
+                "usage hold audit: only Latch writes the latch and only UsageHeld reads it, both under the admission gate");
+        }
+        // Codex's overlapping case on one adapter: turn B is inside its admission (which will commit and lose its
+        // acknowledgement) while turn A, past its first hold check, waits to be admitted. B latches the adapter; A must then
+        // be refused, with zero launches, even though the store would accept the reservation under the same owner.
+        {
+            var overlapping = new TestHold { LoseAdmitAckOnce = true };
+            var inside = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+            int calls = 0;
+            overlapping.BeforeAdmit = () => { if (Interlocked.Increment(ref calls) == 1) { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); } };
+            var both = new FixtureLauncher(prompt, root, "success");
+            var shared = new AntigravityAdapter(agent, Approved, both, clock, overlapping);
+            var b = Task.Run(() => Invoke(shared, Turn(agent, "r")));
+            inside.Wait(TimeSpan.FromSeconds(10));
+            var a = Task.Run(() => Invoke(shared, Turn(agent, "r")));
+            Thread.Sleep(200);
+            bool aWaited = !a.IsCompleted;
+            release.Set();
+            var bResult = b.GetAwaiter().GetResult(); var aResult = a.GetAwaiter().GetResult();
+            Check(aWaited && bResult is { DiagnosticCode: "antigravity.usage-hold-unavailable" } && aResult is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
+                  both.Lines.Count == 0 && overlapping.Pending.Count == 1 && calls == 1,
+                "usage hold: a turn waiting while another turn's admission becomes uncertain is refused with zero launches (one adapter, two turns)");
+            overlapping.Recover();
+            Check(Invoke(new AntigravityAdapter(agent, Approved, both, clock, overlapping), Turn(agent, "r")) is { Status: TurnStatus.Success } && both.Lines.Count == 1,
+                "usage hold: after recovery a reconstructed seat launches again");
+        }
+        // The admission write takes most of the turn's time: the launch timeout is built from what remains afterwards.
+        {
+            var slowAdmit = new TestHold();
+            slowAdmit.BeforeAdmit = () => clock.Advance(TimeSpan.FromMinutes(4));
+            var hangs = new HangingLauncher();
+            var pending = new AntigravityAdapter(agent, Approved, hangs, clock, slowAdmit).InvokeAsync(Turn(agent, "r", deadline: TimeSpan.FromMinutes(5)), default);
+            hangs.Started.Task.GetAwaiter().GetResult();
+            clock.Advance(TimeSpan.FromSeconds(61));
+            bool done = Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult() == pending;
+            Check(done && pending.GetAwaiter().GetResult() is { Status: TurnStatus.TimedOut } && slowAdmit.Pending.Count == 0,
+                "deadline: after a slow admission write the turn times out at its own deadline, not one computed before the write");
+        }
+        // Codex's race: a hold commits after the adapter's first read and before the admission. Admission is atomic, so
+        // nothing launches.
+        var raced = new TestHold();
+        raced.BeforeAdmit = () => raced.Held = true;
+        var racing = new FixtureLauncher(prompt, root, "success");
+        Check(Invoke(new AntigravityAdapter(agent, Approved, racing, clock, raced), Turn(agent, "r")) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" } &&
+              racing.Lines.Count == 0 && raced.Pending.Count == 0,
+            "usage hold: a hold committed between the first read and the admission stops the turn with zero launches");
+        var foreign = new TestHold();
+        foreign.BeforeAdmit = () => foreign.Pending[Guid.NewGuid()] = Guid.NewGuid();
+        Check(Invoke(new AntigravityAdapter(agent, Approved, racing, clock, foreign), Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && racing.Lines.Count == 0,
+            "usage hold: another adapter's unended launch recorded before the admission stops the turn with zero launches");
+        // The admission write takes time: the deadline is recomputed and cancellation rechecked before the launcher.
+        var slowWrite = new TestHold();
+        slowWrite.BeforeAdmit = () => clock.Advance(TimeSpan.FromMinutes(10));
+        Check(Invoke(new AntigravityAdapter(agent, Approved, racing, clock, slowWrite), Turn(agent, "r", deadline: TimeSpan.FromMinutes(5))) is { Status: TurnStatus.TimedOut } &&
+              racing.Lines.Count == 0 && slowWrite.Pending.Count == 0,
+            "usage hold: a turn whose deadline passed during the admission write times out with zero launches, and its end is recorded");
+        using (var duringAdmit = new CancellationTokenSource())
+        {
+            var cancelling = new TestHold();
+            cancelling.BeforeAdmit = duringAdmit.Cancel;
+            Check(Invoke(new AntigravityAdapter(agent, Approved, racing, clock, cancelling), Turn(agent, "r"), duringAdmit.Token) is { Status: TurnStatus.Cancelled } &&
+                  racing.Lines.Count == 0 && cancelling.Pending.Count == 0,
+                "usage hold: a turn cancelled during the admission write launches nothing, and its end is recorded");
+        }
+        var signin = new FixtureLauncher(prompt, root, "signin-before-init");
+        var unheld = new AntigravityAdapter(agent, Approved, signin, clock);
+        Check(Invoke(unheld, Turn(agent, "r")) is { Status: TurnStatus.AuthRequired } && !unheld.UsageHeld && Invoke(unheld, Turn(agent, "r")) is { Status: TurnStatus.AuthRequired } &&
+              signin.Lines.Count == 2, "usage hold: a sign-in stop is not a usage hold (re-signing in spends nothing)");
+        var disabled = new AntigravityAdapter(agent with { Enabled = false }, Approved, limited, clock, new TestHold { Held = true });
+        Check(Invoke(disabled, Turn(agent, "r")) is { Status: TurnStatus.Denied } && disabled.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.Denied,
+            "usage hold: a refused seat still reports Denied, ahead of any hold");
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        Check(new[] { "ForWindowsSeat", "ForPilotSeat" }.All(n => typeof(AntigravityAdapter).GetMethod(n, flags)!.GetParameters()
+                  .Single(p => p.ParameterType == typeof(IAntigravityUsageHold)) is { HasDefaultValue: false }) &&
+              Throws<ArgumentNullException>(() => AntigravityAdapter.ForWindowsSeat(agent with { ExecutionProfile = AntigravityAdapter.NativeProfile },
+                  Grant(new(true, true, true, null, true)), Approved, limited, clock, null!)),
+            "usage hold: the native seat factories require the host's store, with no default and no null");
     }
 
     // Cancellation, deadline and Unknown.
@@ -318,6 +519,7 @@ try
     Check(context.Count == 7 && context.Skip(1).Select(m => m.SenderId).Distinct().Count() == 3, "three distinct participants contributed to one shared context");
 
     Enrollment.Run(root, Check);
+    Acceptance.Run(root, Check);
     Console.WriteLine($"{passes} checks passed");
 }
 finally
@@ -365,6 +567,73 @@ namespace GoogleProviderChecks
             var run = Scenarios.For(scenario, cwd);
             return await AntigravityTranscript.CaptureAsync(new MemoryStream(run.Stdout), new MemoryStream(Encoding.UTF8.GetBytes(run.Stderr)),
                 Task.FromResult(run.Exit), cwd, cancellation);
+        }
+    }
+
+    internal sealed class TestHold : IAntigravityUsageHold
+    {
+        public bool Held, FailRead, FailBegin, FailEnd, LoseAdmitAckOnce, FailQuotaEnd;
+        public readonly Dictionary<Guid, Guid> Pending = [];
+        // Runs inside the admission transaction, before its decision: models another turn's result committing meanwhile.
+        public Action? BeforeAdmit;
+        public AntigravityUsageHoldState Read() => FailRead ? throw new IOException("store unreadable") : new(Held, [.. Pending.Select(p => new AntigravityPendingLaunch(p.Key, p.Value))]);
+        public AntigravityUsageAdmission TryBegin(Guid owner, Guid launch)
+        {
+            BeforeAdmit?.Invoke();
+            if (FailBegin) throw new IOException("store unwritable");
+            if (Held) return AntigravityUsageAdmission.Held;
+            if (Pending.Values.Any(o => o != owner)) return AntigravityUsageAdmission.ForeignLaunch;
+            Pending[launch] = owner;
+            // Committed, but the acknowledgement is lost on its way back to the adapter.
+            if (LoseAdmitAckOnce) { LoseAdmitAckOnce = false; throw new IOException("commit acknowledgement lost"); }
+            return AntigravityUsageAdmission.Admitted;
+        }
+        public void End(Guid launch, bool usageLimited) { if (FailEnd || FailQuotaEnd && usageLimited) throw new IOException("store unwritable"); Pending.Remove(launch); Held |= usageLimited; }
+        // The host's recovery after operator review: clears the hold and every unended launch.
+        public void Recover() { Held = false; Pending.Clear(); FailEnd = false; }
+    }
+
+
+    internal static class LatchAudit
+    {
+        // Audit: the latch field is touched by exactly two members, the UsageHeld getter (the one reader) and Latch (the one
+        // writer), and both take admitGate; every other path (failed admission, failed End) goes through Latch. Scans the
+        // IL of the adapter and its compiler-generated types (the async state machine) for ldfld/ldflda/stfld of the field.
+        internal static string[] LatchTouchers(Type adapter, bool writesOnly)
+        {
+            var field = adapter.GetField("latched", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var token = BitConverter.GetBytes(field.MetadataToken);
+            var types = adapter.Assembly.GetTypes().Where(t => t == adapter || t.DeclaringType == adapter);
+            const System.Reflection.BindingFlags All = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+            var found = new List<string>();
+            foreach (var method in types.SelectMany(t => t.GetMethods(All).Cast<System.Reflection.MethodBase>().Concat(t.GetConstructors(All))))
+            {
+                var il = method.GetMethodBody()?.GetILAsByteArray();
+                if (il is null) continue;
+                for (int i = 0; i + 4 < il.Length; i++)
+                    if ((writesOnly ? il[i] is 0x7C or 0x7D : il[i] is 0x7B or 0x7C or 0x7D) && il.AsSpan(i + 1, 4).SequenceEqual(token))
+                    { found.Add(method.DeclaringType!.Name + "." + method.Name); break; }
+            }
+            return [.. found.Distinct().Order(StringComparer.Ordinal)];
+        }
+    }
+
+    // First launch waits for ReleaseFirst and then stops UsageLimited; later launches succeed at once.
+    internal sealed class GatedLauncher : ITurnLauncher
+    {
+        public int Calls;
+        public TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseFirst { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+        {
+            if (Interlocked.Increment(ref Calls) == 1)
+            {
+                FirstStarted.TrySetResult();
+                await ReleaseFirst.Task;
+                return new TurnResult(TurnStatus.UsageLimited, null, null, "antigravity.limit", []);
+            }
+            return new TurnResult(TurnStatus.Success, "fixture answer", null, null, []);
         }
     }
 

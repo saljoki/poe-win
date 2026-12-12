@@ -10,5 +10,11 @@
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
   </ItemGroup>
-  <ItemGroup><InternalsVisibleTo Include="Poe.Sessions.Tests" /></ItemGroup>
+  <ItemGroup>
+    <!-- The conformance kit is its own test-only assembly (Conformance/Poe.Sessions.Conformance.csproj). -->
+    <Compile Remove="Conformance/**" />
+    <None Remove="Conformance/**" />
+    <InternalsVisibleTo Include="Poe.Sessions.Tests" />
+    <InternalsVisibleTo Include="Poe.Sessions.Conformance" />
+  </ItemGroup>
 </Project>

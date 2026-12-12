@@ -48,8 +48,9 @@ public static class GrokAcp
     /// Drives one fresh session for one prompt. toAgent is the child's stdin; fromAgent its stdout. Before the prompt is
     /// sent a failure is a clean refusal; after it, anything unverified is Unknown. The session ID never leaves.
     /// </summary>
-    public static async Task<TurnResult> RunAsync(Stream toAgent, Stream fromAgent, string cwd, string prompt, CancellationToken cancellation)
+    public static async Task<TurnResult> RunAsync(Stream toAgent, Stream fromAgent, string cwd, string prompt, string model, CancellationToken cancellation)
     {
+        if (model is not { Length: > 0 and <= 64 }) return Stop(TurnStatus.Failed, "grok.setup.model-unverifiable");
         var session = new Session(toAgent, fromAgent);
         bool prompted = false;
         try
@@ -70,6 +71,18 @@ public static class GrokAcp
                 id.GetValueKind() != JsonValueKind.String || id.GetValue<string>() is not { Length: > 0 and <= 256 } sessionId)
                 return Stop(TurnStatus.Failed, "grok.setup.session");
             session.SessionId = sessionId;
+
+            // The turn is bound to the reviewed model before any prompt: the model is selected explicitly through the
+            // session's standard ACP config option, and the complete option list returned must report it as current.
+            // A session that offers no model option, reports another model or cannot be read sends no prompt. Docs:
+            // https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md#session-config-options
+            if (CurrentModel(createdResult["configOptions"]) is null) return Stop(TurnStatus.Failed, "grok.setup.model-unverifiable");
+            var selected = await session.Call("session/set_config_option", new JsonObject {
+                ["sessionId"] = sessionId, ["configId"] = "model", ["value"] = new JsonObject { ["value"] = model } }, cancellation);
+            if (selected.Error is { } selectError) return Classify(selectError, false);
+            string? current = CurrentModel(selected.Result is JsonObject options ? options["configOptions"] : selected.Result);
+            if (current != model) return Stop(TurnStatus.Failed, current is null ? "grok.setup.model-unverifiable" : "grok.setup.model-mismatch");
+            if (session.Violation is { } early) return Stop(TurnStatus.Failed, early);
 
             prompted = true;
             var pending = session.Call("session/prompt", new JsonObject {
@@ -104,6 +117,16 @@ public static class GrokAcp
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         { return session.Violation is { } breach ? Stop(TurnStatus.Failed, breach) : Stop(TurnStatus.Cancelled, null); }
         finally { await session.DisposeAsync(); }
+    }
+
+    // The current value of the one config option whose id is "model", from an ACP configOptions array; null when the list
+    // is not an array, holds no such option or more than one, or its current value is not a non-empty string.
+    internal static string? CurrentModel(JsonNode? configOptions)
+    {
+        if (configOptions is not JsonArray list || list.Count > 64) return null;
+        var models = list.OfType<JsonObject>().Where(o => o["id"] is JsonValue id && id.GetValueKind() == JsonValueKind.String && id.GetValue<string>() == "model").ToArray();
+        if (models.Length != 1 || models[0]["currentValue"] is not JsonValue value || value.GetValueKind() != JsonValueKind.String) return null;
+        return value.GetValue<string>() is { Length: > 0 and <= 64 } model ? model : null;
     }
 
     // The stop reason when the result is an object holding a string; anything else is no stop reason (so Unknown).

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -39,21 +40,50 @@ public sealed record AntigravityEnrollmentRecord(
         AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true };
 
 
+    // The exact bytes this record was parsed from. Copied by `with`, so the review check below re-parses them and compares
+    // every member: a record changed in code after parsing (or built in code) is never the reviewed attestation.
+    byte[]? source;
+
     public static AntigravityEnrollmentRecord Parse(ReadOnlySpan<byte> bytes)
+    {
+        var record = Deserialize(bytes);
+        record.source = bytes.ToArray();
+        return record;
+    }
+
+    static AntigravityEnrollmentRecord Deserialize(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length > MaxBytes) throw new InvalidDataException("Antigravity enrollment record exceeds 4096 bytes.");
         AntigravityEnrollmentRecord? record;
         try { record = JsonSerializer.Deserialize<AntigravityEnrollmentRecord>(bytes, Strict); }
         catch (JsonException) { throw new InvalidDataException("Invalid Antigravity enrollment record."); }
-        if (record is null || record.SchemaVersion != Version || record.RecordedUtc.Offset != TimeSpan.Zero)
+        if (record is null || record.SchemaVersion != Version || record.RecordedUtc.Offset != TimeSpan.Zero ||
+            record.Pilot is { } pilot && pilot.RunUtc.Offset != TimeSpan.Zero)
             throw new InvalidDataException("Invalid Antigravity enrollment record.");
         return record;
+    }
+
+    // SHA-256 (lowercase hex) of the bytes the record was parsed from, or null for a record built in code. This is the value
+    // a reviewer binds as AntigravityApprovals.EnrollmentRecordSha256 after checking the record's attestations.
+    [JsonIgnore]
+    public string? Sha256 => source is null ? null : Convert.ToHexStringLower(SHA256.HashData(source));
+
+    // The billing settings the client cannot read (the account's AI Credit Overages, the sign-in method, the plan) are an
+    // operator attestation. It counts only once reviewed: the exact bytes parsed must hash to the host-owned reference, and
+    // nothing may have changed since parsing.
+    internal bool Reviewed(AntigravityApprovals approvals)
+    {
+        if (source is null || approvals.EnrollmentRecordSha256 is not { Length: 64 } reviewed || Sha256 != reviewed) return false;
+        AntigravityEnrollmentRecord again;
+        try { again = Deserialize(source); } catch (InvalidDataException) { return false; }
+        again.source = source;
+        return again.Equals(this);
     }
 
     // The protected operator file, opened as the overnight adapter opens its operator files (regular file, no link).
     public static AntigravityEnrollmentRecord Load(string path)
     {
-        using var stream = PoeWin.OperatorFile.OpenRead(path);
+        using var stream = Reused.OperatorFile.OpenRead(path);
         var buffer = new byte[MaxBytes + 1];
         int total = 0, read;
         while (total < buffer.Length && (read = stream.Read(buffer, total, buffer.Length - total)) > 0) total += read;
@@ -68,7 +98,7 @@ public sealed record AntigravityEnrollmentRecord(
         bool dated = approvals.DecisionUtc is { } decided && RecordedUtc >= decided && RecordedUtc <= now;
         bool permission = dated && approvals.OwnerDecision is { } decision && PermissionDecision == decision;
         bool subscription = Plan is "google-ai-pro" or "google-ai-ultra" && LoginMethod == "google-account";
-        bool settings = dated && subscription && !UseG1Credits && CreditOverages == "never";
+        bool settings = dated && subscription && !UseG1Credits && CreditOverages == "never" && Reviewed(approvals);
         bool client = pin is not null && pin.WellFormed() && ClientVersion == pin.Version &&
             string.Equals(ClientSha256, pin.Sha256, StringComparison.Ordinal) && string.Equals(ClientManifestSha512, pin.ManifestSha512, StringComparison.Ordinal);
         bool containment = approvals.PolicyReview is { } policy && approvals.RuntimeReview is { } runtime && policy != runtime &&
@@ -78,13 +108,21 @@ public sealed record AntigravityEnrollmentRecord(
 
     // Routine use: needs a completed pilot that reported the pinned model, ran between this record and now, and spent no
     // credits; until then no-paid-route is off. The result is the only thing the routine seat factory (ForWindowsSeat) takes.
-    public AntigravityRoutineEnrollment EvaluateRoutine(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now) =>
-        AntigravityRoutineEnrollment.Evaluate(this, pin, approvals, now);
+    // Always against the reviewed, compiled-in references: the pin and approvals are never supplied at runtime.
+    public AntigravityRoutineEnrollment EvaluateRoutine(DateTimeOffset now) =>
+        EvaluateRoutine(AntigravityClientPin.Pinned, AntigravityApprovals.Current, now);
 
     // Pilot use: eligibility for the first operator-approved pilot only, while no pilot evidence exists. It is a distinct
     // type that the routine factory cannot take; the pilot seat factory binds it to one approved room, and C27 must record
-    // the pilot grant durably and consume it once (google.md, Integration requirements).
-    public AntigravityPilotEligibility EvaluatePilot(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now) =>
+    // the pilot grant durably and consume it once (google.md, C27 interface).
+    public AntigravityPilotEligibility EvaluatePilot(DateTimeOffset now) =>
+        EvaluatePilot(AntigravityClientPin.Pinned, AntigravityApprovals.Current, now);
+
+    // Offline checks only: the same evaluation against synthetic references. C27 calls the overloads above.
+    internal AntigravityRoutineEnrollment EvaluateRoutine(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now) =>
+        AntigravityRoutineEnrollment.Evaluate(this, pin, approvals, now);
+
+    internal AntigravityPilotEligibility EvaluatePilot(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now) =>
         AntigravityPilotEligibility.Evaluate(this, pin, approvals, now);
 
     internal AntigravityEnrollment RoutineItems(AntigravityClientPin? pin, AntigravityApprovals approvals, DateTimeOffset now)
@@ -140,9 +178,11 @@ public sealed class AntigravityPilotEligibility
 
 public sealed record AntigravityPilotEvidence(DateTimeOffset RunUtc, string ReportedModel, long CreditsBefore, long CreditsAfter);
 
-// Host-owned approval references, compiled in and changed only by a reviewed commit: the owner's exact decision and the
-// approved independent review for each containment role. The operator record must repeat each one exactly.
-public sealed record AntigravityApprovals(string? OwnerDecision, DateTimeOffset? DecisionUtc, string? PolicyReview, string? RuntimeReview)
+// Host-owned approval references, compiled in and changed only by a reviewed commit: the owner's exact decision, the
+// approved independent review for each containment role, and the SHA-256 of the one operator enrollment record a reviewer
+// has checked (its billing attestation included). The operator record must repeat each link exactly and hash to that value.
+public sealed record AntigravityApprovals(string? OwnerDecision, DateTimeOffset? DecisionUtc, string? PolicyReview, string? RuntimeReview,
+    string? EnrollmentRecordSha256 = null)
 {
     public static readonly AntigravityApprovals Current = new(
         // Owner decision, 2026-12-07: permitted for personal use (#115).
@@ -150,5 +190,7 @@ public sealed record AntigravityApprovals(string? OwnerDecision, DateTimeOffset?
         // C28 policy (#108), PR #136 approved at c676935.
         "https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234",
         // C27 seat runtime for Antigravity: no approved review yet, so containment cannot be established.
+        null,
+        // Reviewed operator enrollment record (billing attestation): none yet, so no paid route can be ruled out.
         null);
 }

@@ -30,14 +30,20 @@ public sealed class FixtureCatalog
             case "fixture_search": answer=string.Join('\n',files.Where(p=>p.Key.Project==binding.ProjectId &&
                 p.Value.Contains(value,StringComparison.OrdinalIgnoreCase)).Select(p=>p.Key.Path).Order(StringComparer.Ordinal).Take(20)); break;
             case "room_message" when Guid.TryParseExact(value,"D",out var id):
-                if (messages.TryGetValue((binding.RoomId,id),out var m) &&
-                    (m.Visibility==Visibility.Room || (m.Visibility==Visibility.Recipients &&
-                    (m.RecipientIds.Contains(binding.AgentId) || (m.SenderKind==SenderKind.Agent && m.SenderId==binding.AgentId)))))
-                    answer=m.Content;
+                if (messages.TryGetValue((binding.RoomId,id),out var m) && RoomReads.Visible(m,binding)) answer=m.Content;
                 break;
             case "room_evidence" when Guid.TryParseExact(value,"D",out var id):
                 answer=evidence.GetValueOrDefault((binding.RoomId,id)); break;
         }
         return Task.FromResult(answer);
     }
+}
+
+// The room-message visibility rule shared by the synthetic catalog and the C16 pilot reader: a message of the bound room
+// that is either a room broadcast, or directed to (or sent by) the bound agent. Anything else reads as absent.
+public static class RoomReads
+{
+    public static bool Visible(Message m,TurnBinding binding) =>
+        m.RoomId==binding.RoomId && (m.Visibility==Visibility.Room || (m.Visibility==Visibility.Recipients &&
+        (m.RecipientIds.Contains(binding.AgentId) || (m.SenderKind==SenderKind.Agent && m.SenderId==binding.AgentId))));
 }

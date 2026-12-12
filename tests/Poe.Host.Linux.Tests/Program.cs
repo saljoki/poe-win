@@ -43,6 +43,7 @@ internal static partial class HostChecks
         CertificatePins();
         await Policy();
         Accounts();
+        SeatLogin();
         await LauncherServerChecks();
         await Regressions();
         await LauncherClientChecks();
