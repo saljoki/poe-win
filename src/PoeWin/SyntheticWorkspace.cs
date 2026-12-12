@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using Microsoft.Data.Sqlite;
 using Poe.AgentRegistry;
+using Poe.Artifacts;
 using Poe.Collaboration.Engine.Modes;
 using Poe.Collaboration.Engine.Peer;
 using Poe.Collaboration.Web;
@@ -14,8 +15,10 @@ namespace PoeWin;
 
 // A single explicitly requested synthetic exercise per host lifetime. All identities, budgets,
 // adapters and grants are constructed here; no external enrollment or client supplies any of them.
-internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview, string synthesisText) : IWorkspaceProvider
+internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview, string synthesisText,
+    ArtifactOrigin reportOrigin, TimeProvider clock, Action? beforeReportRead) : IWorkspaceProvider
 {
+    SyntheticReport? report;
     internal const string PolicyVersion = "host.synthetic.v2";
     internal const string Brief = "Independently assess this synthetic room and summarize the three assessments.";
     internal const string SynthesisRequest = "Synthesize the three public assessments in seat order.";
@@ -94,8 +97,11 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             usageSummary, new(false, disabled, [], []), new(false, disabled, 0, usageSummary),
             new(false, disabled, "project-memory", false, "C29"), new(false, disabled, true, false, false,
                 origin.GetLeftPart(UriPartial.Authority), [], []));
-        return new(owner, summary, synthesis);
+        var reportOrigin = new ArtifactOrigin(project, spec.RoomId, completed[^1].Item.ItemId, ArtifactKind.Report);
+        return new(owner, summary, synthesis, reportOrigin, clock, hooks?.BeforeReportRead);
     }
+
+    internal void PublishReport(string directory) => report = SyntheticReport.Publish(directory, owner, reportOrigin, synthesisText, clock);
 
     internal string ReadSynthesis(Caller caller) => caller == owner ? synthesisText : throw new ContractException(ErrorCode.Unauthorized);
 
@@ -133,7 +139,28 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
     {
         cancellation.ThrowIfCancellationRequested();
         if (caller != owner) throw new ContractException(ErrorCode.Unauthorized);
-        return Task.FromResult(overview);
+        if (report is null) return Task.FromResult(overview);
+        WorkspaceArtifactSummary? artifact;
+        try
+        {
+            beforeReportRead?.Invoke();
+            artifact = report.Read(caller);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            // Return a fresh overview so the client clears a previously verified artifact.
+            artifact = null;
+        }
+        cancellation.ThrowIfCancellationRequested();
+        bool available = artifact is not null;
+        string reason = available ? "Local synthetic report." : "The local report is unavailable or could not be verified.";
+        return Task.FromResult(overview with
+        {
+            Surfaces = [.. overview.Surfaces.Select(s => s.Id == WorkspaceSurfaces.Engineering
+                ? s with { Enabled = available, Reason = reason } : s)],
+            Engineering = new(available, available ? "" : reason, artifact is null ? [] : [artifact], []),
+            Rooms = [overview.Rooms.Single() with { ArtifactCount = available ? 1 : 0 }]
+        });
     }
 
     public Task<WorkspaceDecisionResult> DecideAsync(Caller caller, Guid decisionId, WorkspaceDecisionRequest request,
@@ -147,7 +174,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
 
 internal sealed record SyntheticWorkspaceHooks(Func<IProviderAdapter, IProviderAdapter>? Decorate = null,
     Action<SyntheticDispatchContext>? BeforeDispatch = null, Action<PeerState, UsageTotals, PeerEvent>? AfterSettlement = null,
-    TimeProvider? Clock = null);
+    TimeProvider? Clock = null, Action? BeforeReportRead = null);
 
 internal sealed record SyntheticDispatchContext(PeerWork Work, TurnPurpose Purpose, RoomSpec Spec, Caller Owner,
     AgentInventory Registry, IDictionary<Guid, HostEnrollment> Enrollments, InMemoryGrantAuthority Grants, UsageLedger Usage,

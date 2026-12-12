@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "Unsupported Rooms feature combination. Enable only SyntheticRoom or project memory maintenance.";
+        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, or project memory maintenance alone.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -59,6 +59,10 @@ internal static class HostFeatureChecks
             Refuse<JsonException>(",\"ConfigVersion\":2,\"Features\":{\"Tools\":\"true\"}", e => e.Path == "$.Features.Tools" && e.InnerException is InvalidOperationException, "string in place of boolean switch refused");
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true,\"SyntheticRoom\":true}",
                 e => e.Message == unavailable, "project memory and the synthetic exercise cannot be enabled together");
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true,\"Artifacts\":true}",
+                e => e.Message == unavailable, "project memory cannot mount the workspace report");
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true,\"SyntheticRoom\":true,\"Artifacts\":true}",
+                e => e.Message == unavailable, "synthetic reports cannot be combined with memory maintenance");
             foreach (var feature in new[] { "AgentRegistry", "Tools", "AdditionalProviders",
                          "LiveSessions", "Engineering", "Channels", "Artifacts" })
                 Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"" + feature + "\":true}", e => e.Message == unavailable, "unmounted " + feature + " refused");

@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
@@ -552,9 +553,12 @@ internal static class RoomsPilot
             throw new InvalidDataException("Project memory maintenance requires a configuration without live seats.");
         if (options.Features.SyntheticRoom && options.Seats is { Length: > 0 })
             throw new InvalidDataException("The synthetic room requires a configuration without live seats.");
-        if ((options.Features.ProjectMemory && options.Features.SyntheticRoom) ||
-            options.Features with { ProjectMemory = false, SyntheticRoom = false } != new FeatureOptions())
-            throw new InvalidDataException("Unsupported Rooms feature combination. Enable only SyntheticRoom or project memory maintenance.");
+        var supported = options.Features.ProjectMemory
+            ? new FeatureOptions(ProjectMemory: true)
+            : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
+                Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts);
+        if (options.Features != supported)
+            throw new InvalidDataException("Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -644,7 +648,8 @@ internal static class RoomsPilot
 
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
         IReadOnlyList<SeatActivation>? seats = null, SyntheticWorkspaceHooks? syntheticHooks = null,
-        CancellationToken syntheticCancellation = default, ProjectMemoryOperations? memoryOperations = null)
+        CancellationToken syntheticCancellation = default, ProjectMemoryOperations? memoryOperations = null,
+        IServer? listenerOverride = null)
     {
         Validate(options);
         seats ??= [];
@@ -681,6 +686,7 @@ internal static class RoomsPilot
                 ClientCertificateValidation = (peer, _, _) => OperatorConsole.Authorized(peer, options.OperatorCertificate)
             }));
         });
+        if (listenerOverride is not null) builder.Services.AddSingleton(listenerOverride);
         builder.Services.AddSingleton<IRoomStore>(_ => OpenRoomStore(data));
         // With one seat the second participant is the first synthetic one (decision 21).
         var synthetic = Ids.Take(2 - seats.Count).ToArray();
@@ -726,8 +732,11 @@ internal static class RoomsPilot
             app.MapRooms(origin, engine, Authenticate);
             if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
             {
-                app.MapWorkspace(origin, workspace, Authenticate);
                 syntheticCancellation.ThrowIfCancellationRequested();
+                // Publication completes before RunMonitoredAsync can start the listener.
+                if (options.Features!.Artifacts) workspace.PublishReport(data);
+                syntheticCancellation.ThrowIfCancellationRequested();
+                app.MapWorkspace(origin, workspace, Authenticate);
                 Console.WriteLine(workspace.ReadSynthesis(actor));
             }
             return app;
