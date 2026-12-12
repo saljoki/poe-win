@@ -55,7 +55,7 @@ public sealed class EngineeringWorkflowCoordinator
         if (this.stateStore is not null)
         {
             var initial = this.stateStore.Load();
-            if (initial is not null && HasAnyCrashedInFlightPlan(initial))
+            if (this.options.Enabled && initial is not null && HasAnyCrashedInFlightPlan(initial))
             {
                 initial = this.stateStore.Update(current =>
                 {
@@ -191,6 +191,8 @@ public sealed class EngineeringWorkflowCoordinator
         {
             RequireEnabled();
             var plan = RequireOwnedPlan(state, caller, approval.PlanId);
+            if (!IsIndependentOwner(plan, caller.ActorId))
+                throw new ContractException(ErrorCode.Denied);
             if (IsInFlight(plan) || plan.RollbackUnverified || HasExternalResources(plan))
                 throw new ContractException(ErrorCode.InvalidState);
             if (plan.State != EngineeringPlanState.Draft)
@@ -631,7 +633,8 @@ public sealed class EngineeringWorkflowCoordinator
                 if (!HasCompletePassingEvidenceForHead(plan, headSha, queuedUtc))
                     throw new ContractException(ErrorCode.StaleRevision);
 
-                if (!FixedTimeEquals(plan.Approval.ExactPlanDigest, plan.PlanDigest) ||
+                if (!IsIndependentOwner(plan, plan.Approval.ApproverActorId) ||
+                    !FixedTimeEquals(plan.Approval.ExactPlanDigest, plan.PlanDigest) ||
                     !FixedTimeEquals(plan.Approval.ExactSpecSha256, plan.SpecSha256) ||
                     !plan.Approval.ExactArtifactDigests.Order(StringComparer.Ordinal).SequenceEqual(plan.ArtifactDigests, StringComparer.Ordinal))
                     throw new ContractException(ErrorCode.Denied);
@@ -701,7 +704,7 @@ public sealed class EngineeringWorkflowCoordinator
                     : null;
 
             var (prClean, unverifiedPr, unverifiedPrKey) =
-                await ReconcileAndClosePrAsync(planSnapshot, headSha, knownPr, idempotencyKey, "publish.invalid_or_lost_ack");
+                await ReconcileAndClosePrAsync(planSnapshot, knownPr, idempotencyKey, "publish.invalid_or_lost_ack");
 
             try
             {
@@ -773,7 +776,7 @@ public sealed class EngineeringWorkflowCoordinator
         }
 
         // Atomic versioned entry transaction; failed journal write leaves no in-flight state.
-        var (planSnapshot, queueEntryId, queueOpKey, leaseId, worktreeOpKey, prNumber, prOpKey, reviewedHeadSha) =
+        var (planSnapshot, queueEntryId, queueOpKey, leaseId, worktreeOpKey, prNumber, prOpKey) =
             ExecuteStateTransaction(
                 state =>
                 {
@@ -801,8 +804,7 @@ public sealed class EngineeringWorkflowCoordinator
                         plan.WorktreeLeaseId,
                         plan.WorktreeOperationKey,
                         plan.DraftPrNumber,
-                        plan.PrOperationKey,
-                        plan.Review?.ReviewedHeadSha);
+                        plan.PrOperationKey);
                 },
                 markLocalInFlightPlanId: planId);
 
@@ -813,7 +815,7 @@ public sealed class EngineeringWorkflowCoordinator
             {
                 if (prNumber is not null || prOpKey is not null)
                 {
-                    var (prClean, remPr, remPrKey) = await ReconcileAndClosePrAsync(planSnapshot, reviewedHeadSha, prNumber, prOpKey, reason);
+                    var (prClean, remPr, remPrKey) = await ReconcileAndClosePrAsync(planSnapshot, prNumber, prOpKey, reason);
                     ExecuteStateTransaction(state =>
                     {
                         var plan = RequirePlanById(state, planId);
@@ -843,10 +845,10 @@ public sealed class EngineeringWorkflowCoordinator
                     }
                 }
 
-                // Never release a bound worktree lease while queue absence is unverified (a live overnight job may still use it).
+                // Never release a bound worktree lease while the queue or PR could still be live.
                 if (leaseId is not null || worktreeOpKey is not null)
                 {
-                    if (queueVerifiedClean)
+                    if (queueVerifiedClean && allVerified)
                     {
                         var (wtClean, remLease, remWtKey) = await ReconcileAndReleaseWorktreeAsync(planSnapshot, leaseId, worktreeOpKey, reason);
                         ExecuteStateTransaction(state =>
@@ -1012,7 +1014,7 @@ public sealed class EngineeringWorkflowCoordinator
     /// Plan-bound queue cleanup with lost-ack reconciliation:
     /// - Preserves <paramref name="operationKey"/> whenever cleanup is unverified.
     /// - Distinguishes confirmed absence (<c>Lookup == null</c>) from authority outage (<c>Lookup</c> throws).
-    /// - Refuses to touch any entry belonging to a different <c>PlanId</c> or <c>PlanDigest</c>.
+    /// - Refuses to touch any entry belonging to a different <c>PlanId</c>.
     /// </summary>
     async Task<(bool Clean, string? RemainingEntryId, Guid? RemainingOpKey)> ReconcileAndWithdrawQueueAsync(
         ManagedPlan plan,
@@ -1028,7 +1030,7 @@ public sealed class EngineeringWorkflowCoordinator
             try { withdrawn = await queueGateway.WithdrawSpecAsync(knownEntryId, plan.PlanId, plan.PlanDigest, reason, CancellationToken.None); }
             catch { withdrawn = false; }
 
-            if (withdrawn)
+            if (withdrawn && operationKey is null)
                 return (true, null, null);
         }
 
@@ -1043,23 +1045,18 @@ public sealed class EngineeringWorkflowCoordinator
         if (found is null)
             return (true, null, null);
 
-        // Key belongs to a different plan/digest -> NEVER withdraw another plan's resource!
-        if (found.PlanId != plan.PlanId ||
-            !FixedTimeEquals(found.PlanDigest, plan.PlanDigest) ||
-            !FixedTimeEquals(found.SpecSha256, plan.SpecSha256))
+        // Only a foreign plan is out of scope. A malformed receipt may still be live.
+        if (found.PlanId != plan.PlanId)
             return (true, null, null);
 
         if (string.IsNullOrWhiteSpace(found.QueueEntryId))
             return (false, knownEntryId, key);
 
-        if (attemptedEntryId is null || !string.Equals(attemptedEntryId, found.QueueEntryId, StringComparison.Ordinal))
+        if (attemptedEntryId is null || !string.Equals(attemptedEntryId, found.QueueEntryId, StringComparison.Ordinal) ||
+            !FixedTimeEquals(found.PlanDigest, plan.PlanDigest))
         {
-            bool withdrawn;
-            try { withdrawn = await queueGateway.WithdrawSpecAsync(found.QueueEntryId, plan.PlanId, plan.PlanDigest, reason, CancellationToken.None); }
-            catch { withdrawn = false; }
-
-            if (withdrawn)
-                return (true, null, null);
+            try { await queueGateway.WithdrawSpecAsync(found.QueueEntryId, plan.PlanId, found.PlanDigest, reason, CancellationToken.None); }
+            catch { /* Lookup must confirm absence even after a lost acknowledgement. */ }
 
             // Re-check lookup once in case WithdrawSpecAsync succeeded and then threw before returning!
             try
@@ -1140,7 +1137,6 @@ public sealed class EngineeringWorkflowCoordinator
     /// </summary>
     async Task<(bool Clean, int? RemainingPrNumber, Guid? RemainingOpKey)> ReconcileAndClosePrAsync(
         ManagedPlan plan,
-        string? expectedHeadSha,
         int? knownPrNumber,
         Guid? operationKey,
         string reason)
@@ -1156,7 +1152,7 @@ public sealed class EngineeringWorkflowCoordinator
             try { closed = await draftPrAuthority.CloseDraftPrAsync(target, num, plan.PlanId, plan.PlanDigest, reason, CancellationToken.None); }
             catch { closed = false; }
 
-            if (closed)
+            if (closed && operationKey is null)
                 return (true, null, null);
         }
 
@@ -1170,23 +1166,18 @@ public sealed class EngineeringWorkflowCoordinator
         if (found is null)
             return (true, null, null);
 
-        // Key belongs to a different plan/digest/head -> NEVER close another plan's PR!
-        if (found.PlanId != plan.PlanId ||
-            !FixedTimeEquals(found.PlanDigest, plan.PlanDigest) ||
-            (expectedHeadSha is not null && !string.Equals(found.HeadSha, expectedHeadSha, StringComparison.Ordinal)))
+        // Only a foreign plan is out of scope. A malformed receipt may still be live.
+        if (found.PlanId != plan.PlanId)
             return (true, null, null);
 
         if (found.PullRequestNumber < 1)
             return (false, validKnown, key);
 
-        if (attemptedPr is null || attemptedPr.Value != found.PullRequestNumber)
+        if (attemptedPr is null || attemptedPr.Value != found.PullRequestNumber ||
+            !FixedTimeEquals(found.PlanDigest, plan.PlanDigest))
         {
-            bool closed;
-            try { closed = await draftPrAuthority.CloseDraftPrAsync(target, found.PullRequestNumber, plan.PlanId, plan.PlanDigest, reason, CancellationToken.None); }
-            catch { closed = false; }
-
-            if (closed)
-                return (true, null, null);
+            try { await draftPrAuthority.CloseDraftPrAsync(target, found.PullRequestNumber, plan.PlanId, found.PlanDigest, reason, CancellationToken.None); }
+            catch { /* Lookup must confirm absence even after a lost acknowledgement. */ }
 
             try
             {
@@ -1230,7 +1221,13 @@ public sealed class EngineeringWorkflowCoordinator
                         result = action(working);
                         // Acquire under the journal lock BEFORE publishing the reservation.
                         if (markLocalInFlightPlanId is Guid planId && stateStore is FileEngineeringWorkflowStateStore file)
-                            lease = file.HoldPlan(planId);
+                        {
+                            try { lease = file.HoldPlan(planId); }
+                            catch (IOException ex) when (FileEngineeringWorkflowStateStore.IsLockContention(ex))
+                            {
+                                throw new ContractException(ErrorCode.HostBusy);
+                            }
+                        }
                         return SerializeState(working, nextVersion: (persisted?.Version ?? 0) + 1);
                     });
                     localState = DeserializeState(committed, recoverInFlightAsCrashed: false);
@@ -1386,8 +1383,14 @@ public sealed class EngineeringWorkflowCoordinator
             ? decision with { ArtifactRefs = ImmutableArray<ArtifactRef>.Empty }
             : decision;
 
-    static bool IsApprovalLiveAndMatching(ManagedPlan plan, DateTimeOffset nowUtc) =>
+    bool IsIndependentOwner(ManagedPlan plan, Guid actorId) =>
+        !options.OwnerActorIds.IsDefaultOrEmpty && options.OwnerActorIds.Contains(actorId) &&
+        actorId == plan.OwnerOperatorId && actorId != plan.Decision.BuilderActorId &&
+        actorId != plan.Decision.IndependentReviewerId;
+
+    bool IsApprovalLiveAndMatching(ManagedPlan plan, DateTimeOffset nowUtc) =>
         plan.Approval is not null &&
+        IsIndependentOwner(plan, plan.Approval.ApproverActorId) &&
         plan.Approval.ExpiresUtc > nowUtc &&
         FixedTimeEquals(plan.Approval.ExactPlanDigest, plan.PlanDigest) &&
         FixedTimeEquals(plan.Approval.ExactSpecSha256, plan.SpecSha256) &&
@@ -1564,13 +1567,13 @@ public sealed class EngineeringWorkflowCoordinator
             sb.AppendLine($"- Artifact Digests: {string.Join(", ", artifactDigests.Select(d => $"`{d}`"))}");
         sb.AppendLine();
         sb.AppendLine("## Summary");
-        sb.AppendLine(decision.Summary.Trim());
+        sb.AppendLine("> " + decision.Summary.Trim().ReplaceLineEndings("\n> "));
         sb.AppendLine();
         sb.AppendLine("## Independent Tasks");
         foreach (var t in tasks)
         {
             sb.AppendLine($"### {t.Title.Trim()} (`{t.TaskId:D}`)");
-            sb.AppendLine(t.Objective.Trim());
+            sb.AppendLine("> " + t.Objective.Trim().ReplaceLineEndings("\n> "));
             sb.AppendLine($"- Paths: {string.Join(", ", t.AllowedPathPrefixes.Select(p => $"`{EngineeringValidation.NormalizePrefix(p)}`"))}");
             sb.AppendLine($"- Verify: {string.Join("; ", t.VerificationCommands.Select(c => $"`{c.Trim()}`"))}");
         }

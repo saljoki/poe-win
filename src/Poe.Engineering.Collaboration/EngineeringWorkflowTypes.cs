@@ -17,7 +17,8 @@ public sealed record EngineeringFeatureOptions(
     bool Enabled = false,
     bool AllowDraftPrPublication = false,
     int MaxTasksPerPlan = 8,
-    int MaxConcurrentPlans = 4)
+    int MaxConcurrentPlans = 4,
+    ImmutableArray<Guid> OwnerActorIds = default)
 {
     public const int MaxTasksPerPlanCeiling = 16;
     public const int MaxConcurrentPlansCeiling = 16;
@@ -327,7 +328,8 @@ internal static class EngineeringValidation
 
     static readonly string[] ForbiddenLegacyFiles =
     [
-        "src/poewin/pipeline.cs",
+        ".github", ".gitattributes", "agents.md", "install", "src/poe.contracts",
+        "src/poewin/livelane.cs", "src/poewin/pipeline.cs",
         "src/poewin/queuestore.cs"
     ];
 
@@ -398,7 +400,9 @@ internal static class EngineeringValidation
             if (seg.Length == 0 || seg is "." or ".." ||
                 string.Equals(seg, ".git", StringComparison.OrdinalIgnoreCase) ||
                 seg.EndsWith('.') || seg.EndsWith(' ') || seg.StartsWith(' ') ||
-                !SafeSegmentRegex.IsMatch(seg))
+                !SafeSegmentRegex.IsMatch(seg) ||
+                Regex.IsMatch(seg, @"\A(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|\z)",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking))
                 throw new ContractException(ErrorCode.InvalidInput);
         }
 

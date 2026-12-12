@@ -3,12 +3,24 @@ using System.Collections.Immutable;
 using Poe.Contracts;
 using Poe.Engineering.Collaboration;
 
+if (args is ["--lock-owner", var lockId])
+{
+    new FileEngineeringWorkflowStateStore(JournalPath(Guid.ParseExact(lockId, "N"))).Update(_ =>
+    {
+        Console.WriteLine("locked");
+        Console.Out.Flush();
+        Thread.Sleep(TimeSpan.FromSeconds(60));
+        throw new TimeoutException();
+    });
+    return 2;
+}
+
 if (args is ["--journal-owner", var directoryId])
 {
     string path = JournalPath(Guid.ParseExact(directoryId, "N"));
     var wt = new InMemoryWorktreeCoordinator();
     var owner = OpenCoordinator(path, wt);
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var (decision, tasks) = MakeFixtureDecision(Guid.NewGuid(), Guid.NewGuid());
     var approved = owner.ApprovePlan(op, PlanApprovalRecord.Create(op, owner.TranslateRoomDecisionToPlan(op, decision, tasks),
         FixedNow(), TimeSpan.FromMinutes(20)));
@@ -23,11 +35,14 @@ if (args is ["--journal-owner", var directoryId])
     return 2;
 }
 
+static ImmutableArray<Guid> FixtureOwners() =>
+    [Guid.Parse("a42f6256-46fa-46b8-a16e-7c8fbc758c74"), Guid.Parse("e20cab13-47e0-4392-95e5-7061ee083512")];
+
 static string JournalPath(Guid id) => Path.Combine(Path.GetTempPath(), $"poe-journal-{id:N}", "state.json");
 
 static EngineeringWorkflowCoordinator OpenCoordinator(string path, InMemoryWorktreeCoordinator wt) =>
     new(new InMemoryOvernightQueueGateway(), wt, new InMemoryDraftPrAuthority(),
-        new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(FixedNow()),
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners()), new MutableTimeProvider(FixedNow()),
         new FileEngineeringWorkflowStateStore(path));
 
 static async Task CrossProcessOwnerAsync()
@@ -65,6 +80,22 @@ static async Task CrossProcessOwnerAsync()
             if (!child.HasExited) child.Kill();
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
         }
+        var interrupted = store.Load()!;
+        _ = Rig(store, EngineeringFeatureOptions.Default);
+        Assert(store.Load()!.Version == interrupted.Version && store.Load()!.Plans.Single().QueueingInFlight,
+            "disabled startup cannot recover a journal");
+        if (OperatingSystem.IsLinux())
+        {
+            // The journal name fits NAME_MAX, but appending the lease suffix cannot.
+            var longPath = Path.Combine(directory.FullName, new string('j', 220));
+            File.Copy(path, longPath);
+            try
+            {
+                _ = OpenCoordinator(longPath, new());
+                throw new Exception("non-contention IO error must abort recovery");
+            }
+            catch (PathTooLongException) { }
+        }
         _ = OpenCoordinator(path, new());
         var recovered = store.Load()!.Plans.Single();
         Assert(!recovered.QueueingInFlight && recovered.RollbackUnverified && recovered.InFlightOwnerId is null,
@@ -75,6 +106,10 @@ static async Task CrossProcessOwnerAsync()
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("IndependentOwnerAndSpec", IndependentOwnerAndSpecAsync),
+    ("IndependentReceiptFields", IndependentReceiptFieldsAsync),
+    ("AdmissionWithoutAuthorityGuards", AdmissionWithoutAuthorityGuardsAsync),
+    ("JournalGuards", JournalGuardsAsync),
     ("CrossProcessOwner", CrossProcessOwnerAsync),
     ("DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouched", DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouchedAsync),
     ("FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPr", FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPrAsync),
@@ -202,7 +237,7 @@ static EngineeringPlanSnapshot VerifyAndApproveForPublish(
 static async Task DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouchedAsync()
 {
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var reviewer = new Caller(Guid.NewGuid());
     var q = new InMemoryOvernightQueueGateway();
     var wt = new InMemoryWorktreeCoordinator();
@@ -212,10 +247,10 @@ static async Task DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouched
         () => new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: false, AllowDraftPrPublication: true)),
         "Contradictory disabled+publish options rejected");
     AssertContractError(ErrorCode.InvalidInput,
-        () => new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxTasksPerPlan: 0)),
+        () => new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxTasksPerPlan: 0)),
         "MaxTasksPerPlan=0 rejected");
     AssertContractError(ErrorCode.InvalidInput,
-        () => new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 99)),
+        () => new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 99)),
         "MaxConcurrentPlans=99 rejected");
 
     var coord = new EngineeringWorkflowCoordinator(q, wt, pr, options: null, clock: new MutableTimeProvider(now));
@@ -240,7 +275,7 @@ static async Task FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPrAsy
 {
     var now = FixedNow();
     var clock = new MutableTimeProvider(now);
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
     var q = new InMemoryOvernightQueueGateway();
@@ -248,7 +283,7 @@ static async Task FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPrAsy
     var pr = new InMemoryDraftPrAuthority();
 
     var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
-        new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), clock);
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true), clock);
 
     var (dec, tasks) = MakeFixtureDecision(builderId, reviewer.ActorId);
     var draft = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
@@ -279,7 +314,7 @@ static async Task RejectedStaleTamperedExpiredFutureAndReplayedApprovalsBlockedA
 {
     var now = FixedNow();
     var clock = new MutableTimeProvider(now);
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var otherOp = new Caller(Guid.NewGuid());
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
@@ -287,7 +322,7 @@ static async Task RejectedStaleTamperedExpiredFutureAndReplayedApprovalsBlockedA
     var wt = new InMemoryWorktreeCoordinator();
     var pr = new InMemoryDraftPrAuthority();
 
-    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: false), clock);
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: false), clock);
     var (dec, tasks) = MakeFixtureDecision(builderId, reviewer.ActorId);
     var draft = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
 
@@ -334,13 +369,13 @@ static async Task RejectedStaleTamperedExpiredFutureAndReplayedApprovalsBlockedA
 static async Task ConflictIsolationBranchesSpecsPathsAndMaxConcurrentPlansAsync()
 {
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
     var q = new InMemoryOvernightQueueGateway();
     var wt = new InMemoryWorktreeCoordinator();
     var pr = new InMemoryDraftPrAuthority();
-    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now));
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 2), new MutableTimeProvider(now));
 
     var (dec1, tasks1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/p1", specPath: "specs/c23/p1.md", pathPrefix: "src/Poe.One", testPathPrefix: "tests/Poe.One.Tests");
     var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec1, tasks1), now, TimeSpan.FromMinutes(20)));
@@ -382,11 +417,11 @@ static async Task ConflictIsolationBranchesSpecsPathsAndMaxConcurrentPlansAsync(
 static Task PathHardeningBlocksDotDotSlashWhitespaceNtfsDotsGitGlobsLegacyAndMyAkoAsync()
 {
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
     var coord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
-        new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(now));
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners()), new MutableTimeProvider(now));
 
     string[] invalidPaths =
     [
@@ -439,11 +474,11 @@ static Task PathHardeningBlocksDotDotSlashWhitespaceNtfsDotsGitGlobsLegacyAndMyA
 static Task CredentialPatternsBranchRefsMarkdownInjectionAndSpecCapAsync()
 {
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
     var coord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
-        new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(now));
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners()), new MutableTimeProvider(now));
 
     string[] secrets =
     [
@@ -478,7 +513,7 @@ static Task CredentialPatternsBranchRefsMarkdownInjectionAndSpecCapAsync()
     var bigScope = new BranchScope("feature/big-spec", [.. Enumerable.Range(0, 16).Select(i => $"src/Poe.Big{i}")]);
     var (bigD, _) = MakeFixtureDecision(builderId, reviewerId);
     var bigCoord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
-        new EngineeringFeatureOptions(Enabled: true, MaxTasksPerPlan: 16), new MutableTimeProvider(now));
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxTasksPerPlan: 16), new MutableTimeProvider(now));
     AssertContractError(ErrorCode.TooLarge, () => bigCoord.TranslateRoomDecisionToPlan(op, bigD with { BranchScope = bigScope, Summary = new string('s', 3000) }, bigTasks),
         "Oversized spec markdown >32 KiB rejected with TooLarge");
 
@@ -488,12 +523,12 @@ static Task CredentialPatternsBranchRefsMarkdownInjectionAndSpecCapAsync()
 static async Task IndependentReviewerThirdPartyRequiredCommandsAndFailingTestsGatePublishAsync()
 {
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builder = new Caller(Guid.NewGuid());
     var reviewer = new Caller(Guid.NewGuid());
     var randomThirdParty = new Caller(Guid.NewGuid());
     var coord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
-        new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), new MutableTimeProvider(now));
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true), new MutableTimeProvider(now));
 
     var (dec, tasks) = MakeFixtureDecision(builder.ActorId, reviewer.ActorId);
     var p = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
@@ -524,7 +559,7 @@ static async Task IndependentReviewerThirdPartyRequiredCommandsAndFailingTestsGa
 static async Task InFlightConcurrencyGuardsPreventMidFlightRejectReviseDoubleQueueAndRollbackRacesAsync()
 {
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
     var q = new InMemoryOvernightQueueGateway();
@@ -541,7 +576,7 @@ static async Task InFlightConcurrencyGuardsPreventMidFlightRejectReviseDoubleQue
         return await wt.AcquireWorktreeAsync(req, ct);
     };
 
-    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), new MutableTimeProvider(now));
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true), new MutableTimeProvider(now));
     var (dec, tasks) = MakeFixtureDecision(builderId, reviewer.ActorId);
     var p = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec, tasks), now, TimeSpan.FromMinutes(20)));
 
@@ -585,7 +620,7 @@ static async Task InFlightConcurrencyGuardsPreventMidFlightRejectReviseDoubleQue
 static async Task QueueReceiptMismatchWithdrawsSpecAndUnverifiedWorktreeRetainsLockAsync()
 {
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
     var q = new InMemoryOvernightQueueGateway();
@@ -598,7 +633,7 @@ static async Task QueueReceiptMismatchWithdrawsSpecAndUnverifiedWorktreeRetainsL
         var real = await q.EnqueueSpecAsync(req, ct);
         return real with { PlanDigest = Sha('0') };
     };
-    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(now));
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners()), new MutableTimeProvider(now));
     var (dec1, tasks1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/c4", specPath: "specs/c23/c4.md", pathPrefix: "src/Poe.C4", testPathPrefix: "tests/Poe.C4.Tests");
     var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec1, tasks1), now, TimeSpan.FromMinutes(20)));
     await AssertContractErrorAsync(ErrorCode.Unavailable, () => coord.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid()), "Tampered queue receipt fails");
@@ -628,8 +663,8 @@ static async Task QueueReceiptMismatchWithdrawsSpecAndUnverifiedWorktreeRetainsL
 static async Task BadPrUrlNonDraftReceiptAutoCloseRollbackRetryAndCrossOperatorDeniedAsync()
 {
     var now = FixedNow();
-    var opA = new Caller(Guid.NewGuid());
-    var opB = new Caller(Guid.NewGuid());
+    var opA = new Caller(FixtureOwners()[0]);
+    var opB = new Caller(FixtureOwners()[1]);
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
     var q = new InMemoryOvernightQueueGateway();
@@ -640,7 +675,7 @@ static async Task BadPrUrlNonDraftReceiptAutoCloseRollbackRetryAndCrossOperatorD
     pr.OnPublish = (req, _) => Task.FromResult(new DraftPrReceipt(777, "https://evil.example/phish", IsDraft: false, req.PlanId, req.PlanDigest, req.HeadSha));
     pr.OnClose = (_, num, _, _, _, _) => { if (num == 777) closedPrCount++; return Task.FromResult(true); };
 
-    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), new MutableTimeProvider(now));
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true), new MutableTimeProvider(now));
     var (dec, tasks) = MakeFixtureDecision(builderId, reviewer.ActorId);
     var p = coord.ApprovePlan(opA, PlanApprovalRecord.Create(opA, coord.TranslateRoomDecisionToPlan(opA, dec, tasks), now, TimeSpan.FromMinutes(20)));
     p = await coord.QueueApprovedPlanAsync(opA, p.PlanId, p.Revision, Guid.NewGuid());
@@ -666,7 +701,7 @@ static async Task LostAcknowledgementAllThreeAuthoritiesReconcileAndHoldReservat
 {
     // Codex Finding 1: Lost acknowledgement across ALL THREE authorities with MaxConcurrentPlans = 1!
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
 
@@ -675,7 +710,7 @@ static async Task LostAcknowledgementAllThreeAuthoritiesReconcileAndHoldReservat
         var q = new InMemoryOvernightQueueGateway();
         var wt = new InMemoryWorktreeCoordinator();
         var pr = new InMemoryDraftPrAuthority();
-        var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1), new MutableTimeProvider(now));
+        var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1), new MutableTimeProvider(now));
 
         // 1A-i) Immediate reconcile when lookup succeeds: committed lease is found and released immediately!
         wt.OnAcquire = async (req, ct) =>
@@ -728,7 +763,7 @@ static async Task LostAcknowledgementAllThreeAuthoritiesReconcileAndHoldReservat
         var q = new InMemoryOvernightQueueGateway();
         var wt = new InMemoryWorktreeCoordinator();
         var pr = new InMemoryDraftPrAuthority();
-        var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1), new MutableTimeProvider(now));
+        var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1), new MutableTimeProvider(now));
 
         // 1B-i) Immediate reconcile when lookup succeeds: committed queue entry is found & withdrawn immediately!
         q.OnEnqueue = async (req, ct) =>
@@ -778,7 +813,7 @@ static async Task LostAcknowledgementAllThreeAuthoritiesReconcileAndHoldReservat
         var q = new InMemoryOvernightQueueGateway();
         var wt = new InMemoryWorktreeCoordinator();
         var pr = new InMemoryDraftPrAuthority();
-        var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true, MaxConcurrentPlans: 1), new MutableTimeProvider(now));
+        var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true, MaxConcurrentPlans: 1), new MutableTimeProvider(now));
 
         var (d1, t1) = MakeFixtureDecision(builderId, reviewer.ActorId, branch: "feature/pr-lost", specPath: "specs/c23/pr-lost.md", pathPrefix: "src/PrLost", testPathPrefix: "tests/PrLost");
         var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
@@ -830,42 +865,43 @@ static async Task StaleEvidenceWrongPlanWrongHeadAndBuilderSelfAttestationRefuse
     // Codex Finding 2: owning builder supplies month-old tests, unrelated plan/head evidence, or spoofed review DTO -> ALL REFUSED!
     var now = FixedNow();
     var clock = new MutableTimeProvider(now);
-    var owningBuilder = new Caller(Guid.NewGuid()); // Owner IS the builder!
+    var op = new Caller(FixtureOwners()[0]);
+    var builder = new Caller(Guid.NewGuid());
     var reviewer = new Caller(Guid.NewGuid());
     var coord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
-        new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), clock);
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true), clock);
 
-    var (dec, tasks) = MakeFixtureDecision(owningBuilder.ActorId, reviewer.ActorId);
-    var plan = coord.TranslateRoomDecisionToPlan(owningBuilder, dec, tasks);
-    plan = coord.ApprovePlan(owningBuilder, PlanApprovalRecord.Create(owningBuilder, plan, now, TimeSpan.FromMinutes(20)));
-    plan = await coord.QueueApprovedPlanAsync(owningBuilder, plan.PlanId, plan.Revision, Guid.NewGuid());
+    var (dec, tasks) = MakeFixtureDecision(builder.ActorId, reviewer.ActorId);
+    var plan = coord.TranslateRoomDecisionToPlan(op, dec, tasks);
+    plan = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, plan, now, TimeSpan.FromMinutes(20)));
+    plan = await coord.QueueApprovedPlanAsync(op, plan.PlanId, plan.Revision, Guid.NewGuid());
 
     string shaA = GitSha('a');
     string shaB = GitSha('b');
 
     // 1) Month-old test evidence (RecordedUtc < QueuedUtc) refused!
     AssertContractError(ErrorCode.Denied,
-        () => coord.RecordTestEvidence(owningBuilder, plan.PlanId, plan.Revision, PassingEvidence(plan, shaA, now.AddDays(-30))),
+        () => coord.RecordTestEvidence(op, plan.PlanId, plan.Revision, PassingEvidence(plan, shaA, now.AddDays(-30))),
         "Month-old pre-queue test evidence must be refused");
 
     // 2) Future-dated test evidence refused!
     AssertContractError(ErrorCode.Denied,
-        () => coord.RecordTestEvidence(owningBuilder, plan.PlanId, plan.Revision, PassingEvidence(plan, shaA, now.AddMinutes(5))),
+        () => coord.RecordTestEvidence(op, plan.PlanId, plan.Revision, PassingEvidence(plan, shaA, now.AddMinutes(5))),
         "Future-dated test evidence must be refused");
 
     // 3) Evidence bound to another PlanId or wrong PlanDigest refused!
     AssertContractError(ErrorCode.Denied,
-        () => coord.RecordTestEvidence(owningBuilder, plan.PlanId, plan.Revision,
+        () => coord.RecordTestEvidence(op, plan.PlanId, plan.Revision,
             [new TestEvidenceRecord(Guid.NewGuid(), plan.PlanDigest, shaA, "dotnet build -c Release", true, 0, Sha('8'), now)]),
         "Evidence for wrong PlanId refused");
     AssertContractError(ErrorCode.Denied,
-        () => coord.RecordTestEvidence(owningBuilder, plan.PlanId, plan.Revision,
+        () => coord.RecordTestEvidence(op, plan.PlanId, plan.Revision,
             [new TestEvidenceRecord(plan.PlanId, Sha('f'), shaA, "dotnet build -c Release", true, 0, Sha('8'), now)]),
         "Evidence for wrong PlanDigest refused");
 
     // 4) Mixed head SHAs in a single test-evidence batch refused!
     AssertContractError(ErrorCode.InvalidInput,
-        () => coord.RecordTestEvidence(owningBuilder, plan.PlanId, plan.Revision,
+        () => coord.RecordTestEvidence(op, plan.PlanId, plan.Revision,
             [
                 new TestEvidenceRecord(plan.PlanId, plan.PlanDigest, shaA, "dotnet build -c Release", true, 0, Sha('8'), now),
                 new TestEvidenceRecord(plan.PlanId, plan.PlanDigest, shaB, "dotnet test -c Release", true, 0, Sha('9'), now)
@@ -874,34 +910,34 @@ static async Task StaleEvidenceWrongPlanWrongHeadAndBuilderSelfAttestationRefuse
 
     // 5) Owning builder attempting self-attestation by supplying a ReviewHandoffRecord naming designated reviewer -> REFUSED!
     AssertContractError(ErrorCode.Denied,
-        () => coord.SubmitIndependentReview(owningBuilder, plan.PlanId, plan.Revision, MakeReview(plan, reviewer.ActorId, shaA, now)),
+        () => coord.SubmitIndependentReview(builder, plan.PlanId, plan.Revision, MakeReview(plan, reviewer.ActorId, shaA, now)),
         "Builder self-attestation naming designated reviewer in DTO must be refused");
     AssertContractError(ErrorCode.Denied,
-        () => coord.SubmitIndependentReview(owningBuilder, plan.PlanId, plan.Revision, MakeReview(plan, owningBuilder.ActorId, shaA, now)),
+        () => coord.SubmitIndependentReview(builder, plan.PlanId, plan.Revision, MakeReview(plan, builder.ActorId, shaA, now)),
         "Builder self-attestation naming self must be refused");
 
     // 6) Stale-head review / evidence mismatch: tests for shaA + independent review for shaB -> NOT ReadyForDraftPr, neither SHA can publish!
-    var withTestsA = coord.RecordTestEvidence(owningBuilder, plan.PlanId, plan.Revision, PassingEvidence(plan, shaA, now));
+    var withTestsA = coord.RecordTestEvidence(op, plan.PlanId, plan.Revision, PassingEvidence(plan, shaA, now));
     var mismatchedRev = coord.SubmitIndependentReview(reviewer, withTestsA.PlanId, withTestsA.Revision, MakeReview(withTestsA, reviewer.ActorId, shaB, now));
     Assert(mismatchedRev.State == EngineeringPlanState.Queued && mismatchedRev.StatusNote == "verification.head_sha_mismatch",
         $"Evidence/review head SHA mismatch must stay Queued, got {mismatchedRev.State}/{mismatchedRev.StatusNote}");
-    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.PublishDraftPrAsync(owningBuilder, mismatchedRev.PlanId, mismatchedRev.Revision, shaA, Guid.NewGuid()), "Cannot publish shaA without review for shaA");
-    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.PublishDraftPrAsync(owningBuilder, mismatchedRev.PlanId, mismatchedRev.Revision, shaB, Guid.NewGuid()), "Cannot publish shaB without tests for shaB");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.PublishDraftPrAsync(op, mismatchedRev.PlanId, mismatchedRev.Revision, shaA, Guid.NewGuid()), "Cannot publish shaA without review for shaA");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.PublishDraftPrAsync(op, mismatchedRev.PlanId, mismatchedRev.Revision, shaB, Guid.NewGuid()), "Cannot publish shaB without tests for shaB");
 
     // 7) Review for shaA matches shaA tests -> ReadyForDraftPr; publishing shaB fails with StaleRevision;
     //    submitting new test evidence for shaB invalidates shaA review back to Queued!
     var readyA = coord.SubmitIndependentReview(reviewer, mismatchedRev.PlanId, mismatchedRev.Revision, MakeReview(mismatchedRev, reviewer.ActorId, shaA, now));
     Assert(readyA.State == EngineeringPlanState.ReadyForDraftPr && readyA.ReviewedHeadSha == shaA, "Matching shaA tests + authenticated review becomes ReadyForDraftPr");
-    await AssertContractErrorAsync(ErrorCode.StaleRevision, () => coord.PublishDraftPrAsync(owningBuilder, readyA.PlanId, readyA.Revision, shaB, Guid.NewGuid()), "Publishing unreviewed head shaB fails StaleRevision");
+    await AssertContractErrorAsync(ErrorCode.StaleRevision, () => coord.PublishDraftPrAsync(op, readyA.PlanId, readyA.Revision, shaB, Guid.NewGuid()), "Publishing unreviewed head shaB fails StaleRevision");
 
-    var updatedTestsB = coord.RecordTestEvidence(owningBuilder, readyA.PlanId, readyA.Revision, PassingEvidence(readyA, shaB, now));
+    var updatedTestsB = coord.RecordTestEvidence(op, readyA.PlanId, readyA.Revision, PassingEvidence(readyA, shaB, now));
     Assert(updatedTestsB.State == EngineeringPlanState.Queued && updatedTestsB.ReviewedHeadSha is null,
         "Recording new head evidence must invalidate old head review");
-    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.PublishDraftPrAsync(owningBuilder, updatedTestsB.PlanId, updatedTestsB.Revision, shaA, Guid.NewGuid()), "Invalidated shaA cannot publish");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => coord.PublishDraftPrAsync(op, updatedTestsB.PlanId, updatedTestsB.Revision, shaA, Guid.NewGuid()), "Invalidated shaA cannot publish");
 
     // 8) Independent review for shaB now allows publishing shaB cleanly!
     var readyB = coord.SubmitIndependentReview(reviewer, updatedTestsB.PlanId, updatedTestsB.Revision, MakeReview(updatedTestsB, reviewer.ActorId, shaB, now));
-    var pubB = await coord.PublishDraftPrAsync(owningBuilder, readyB.PlanId, readyB.Revision, shaB, Guid.NewGuid());
+    var pubB = await coord.PublishDraftPrAsync(op, readyB.PlanId, readyB.Revision, shaB, Guid.NewGuid());
     Assert(pubB.State == EngineeringPlanState.PublishedDraftPr, "Matched authenticated review + bound evidence for shaB publishes cleanly");
 }
 
@@ -909,7 +945,7 @@ static async Task WorktreeBranchMismatchRejectedBeforeEnqueueAndRetainsLeaseForC
 {
     // Codex Finding 3: worktree returning wrong branch rejected BEFORE enqueue, lease identity validated & retained for cleanup!
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
     var q = new InMemoryOvernightQueueGateway();
@@ -933,7 +969,7 @@ static async Task WorktreeBranchMismatchRejectedBeforeEnqueueAndRetainsLeaseForC
         var real = await wt.AcquireWorktreeAsync(req, ct);
         return real with { BranchName = "feature/unapproved" };
     };
-    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(now));
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners()), new MutableTimeProvider(now));
     var (dec1, tasks1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/approved", specPath: "specs/c23/b1.md", pathPrefix: "src/B1", testPathPrefix: "tests/B1");
     var p1 = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dec1, tasks1), now, TimeSpan.FromMinutes(20)));
     await AssertContractErrorAsync(ErrorCode.Denied, () => coord.QueueApprovedPlanAsync(op, p1.PlanId, p1.Revision, Guid.NewGuid()), "Mismatched worktree branch must be Denied");
@@ -973,11 +1009,11 @@ static async Task OverlappingSpecVsWritableScopeAndGitRefBranchPrefixConflictsBl
 {
     // Codex Finding 4: spec path vs writable scope overlap (both directions) AND Git ref D/F branch overlap (both directions)!
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
     var coord = new EngineeringWorkflowCoordinator(new InMemoryOvernightQueueGateway(), new InMemoryWorktreeCoordinator(), new InMemoryDraftPrAuthority(),
-        new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 8), new MutableTimeProvider(now));
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 8), new MutableTimeProvider(now));
 
     // 1) Reserve specs/shared/task.md as SpecRelativePath -> requesting specs/shared as writable AllowedPathPrefix MUST Conflict!
     var (dSpec, tSpec) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/spec-holder", specPath: "specs/shared/task.md", pathPrefix: "src/S1", testPathPrefix: "tests/S1");
@@ -1027,7 +1063,7 @@ static async Task ClockAdvanceDuringLeaseAcquisitionBlocksEnqueueAndFiveByEightC
     // 2) Five-task plan with 8 distinct verification commands per task (40 total) translates, verifies, and publishes cleanly!
     var now = FixedNow();
     var clock = new MutableTimeProvider(now);
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
     var q = new InMemoryOvernightQueueGateway();
@@ -1048,7 +1084,7 @@ static async Task ClockAdvanceDuringLeaseAcquisitionBlocksEnqueueAndFiveByEightC
         return lease;
     };
 
-    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true), clock);
+    var coord = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true), clock);
     var (dExp, tExp) = MakeFixtureDecision(builderId, reviewer.ActorId, branch: "feature/exp-race", specPath: "specs/c23/exp.md", pathPrefix: "src/Exp", testPathPrefix: "tests/Exp");
     var pExp = coord.ApprovePlan(op, PlanApprovalRecord.Create(op, coord.TranslateRoomDecisionToPlan(op, dExp, tExp), now, TimeSpan.FromMinutes(10)));
     await AssertContractErrorAsync(ErrorCode.Denied, () => coord.QueueApprovedPlanAsync(op, pExp.PlanId, pExp.Revision, Guid.NewGuid()),
@@ -1105,8 +1141,8 @@ static async Task ConflictingOperationKeyNeverCleansUpAnotherPlansQueueOrDraftPr
 {
     // Codex Round-2 Finding 1: conflicting caller-supplied operation key MUST NOT withdraw/close another plan's live resource!
     var now = FixedNow();
-    var opA = new Caller(Guid.NewGuid());
-    var opB = new Caller(Guid.NewGuid());
+    var opA = new Caller(FixtureOwners()[0]);
+    var opB = new Caller(FixtureOwners()[1]);
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
 
@@ -1115,8 +1151,8 @@ static async Task ConflictingOperationKeyNeverCleansUpAnotherPlansQueueOrDraftPr
         var q = new InMemoryOvernightQueueGateway();
         var wt = new InMemoryWorktreeCoordinator();
         var pr = new InMemoryDraftPrAuthority();
-        var coord1 = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 4), new MutableTimeProvider(now));
-        var coord2 = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 4), new MutableTimeProvider(now));
+        var coord1 = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 4), new MutableTimeProvider(now));
+        var coord2 = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 4), new MutableTimeProvider(now));
 
         Guid sharedKey = Guid.NewGuid();
         var (dA, tA) = MakeFixtureDecision(builderId, reviewer.ActorId, branch: "feature/key-a", specPath: "specs/key/a.md", pathPrefix: "src/KeyA", testPathPrefix: "tests/KeyA");
@@ -1145,7 +1181,7 @@ static async Task ConflictingOperationKeyNeverCleansUpAnotherPlansQueueOrDraftPr
         var q = new InMemoryOvernightQueueGateway();
         var wt = new InMemoryWorktreeCoordinator();
         var pr = new InMemoryDraftPrAuthority();
-        var opts = new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true, MaxConcurrentPlans: 4);
+        var opts = new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true, MaxConcurrentPlans: 4);
         var coord1 = new EngineeringWorkflowCoordinator(q, wt, pr, opts, new MutableTimeProvider(now));
         var coord2 = new EngineeringWorkflowCoordinator(q, wt, pr, opts, new MutableTimeProvider(now));
 
@@ -1186,7 +1222,7 @@ static async Task FreshCoordinatorRestartPreservesReservationsRecoveryAndBlocksO
 {
     // Codex Round-2 Finding 2: Fresh coordinator over surviving authorities MUST preserve reservations, recovery, and block overlapping work!
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
     string tempDir = Path.Combine(Path.GetTempPath(), $"poe-c23-restart-{Guid.NewGuid():N}");
@@ -1201,7 +1237,7 @@ static async Task FreshCoordinatorRestartPreservesReservationsRecoveryAndBlocksO
         var pr = new InMemoryDraftPrAuthority();
         var store1 = new FileEngineeringWorkflowStateStore(statePath);
         var coord1 = new EngineeringWorkflowCoordinator(q, wt, pr,
-            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1), new MutableTimeProvider(now), store1);
+            new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1), new MutableTimeProvider(now), store1);
 
         var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/survive", specPath: "specs/restart/a.md", pathPrefix: "src/SharedScope", testPathPrefix: "tests/SharedScope");
         var p1 = coord1.ApprovePlan(op, PlanApprovalRecord.Create(op, coord1.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
@@ -1211,7 +1247,7 @@ static async Task FreshCoordinatorRestartPreservesReservationsRecoveryAndBlocksO
         // Simulate restart: construct fresh Coordinator #2 over a fresh FileEngineeringWorkflowStateStore on the same file + surviving authorities!
         var store2 = new FileEngineeringWorkflowStateStore(statePath);
         var coord2 = new EngineeringWorkflowCoordinator(q, wt, pr,
-            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1), new MutableTimeProvider(now), store2);
+            new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1), new MutableTimeProvider(now), store2);
 
         var inspected = coord2.InspectPlan(op, p1.PlanId);
         Assert(inspected is not null && inspected.State == EngineeringPlanState.Queued && inspected.QueueEntryId == p1.QueueEntryId,
@@ -1225,7 +1261,7 @@ static async Task FreshCoordinatorRestartPreservesReservationsRecoveryAndBlocksO
 
         // Even with higher MaxConcurrentPlans=4, overlapping write scope MUST fail with Conflict!
         var coord2Wide = new EngineeringWorkflowCoordinator(q, wt, pr,
-            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 4), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+            new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 4), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
         await AssertContractErrorAsync(ErrorCode.Conflict, () => coord2Wide.QueueApprovedPlanAsync(op, p2.PlanId, p2.Revision, Guid.NewGuid()),
             "Restarted coordinator must block overlapping write scope with Conflict");
 
@@ -1239,14 +1275,14 @@ static async Task FreshCoordinatorRestartPreservesReservationsRecoveryAndBlocksO
         // 2) EVEN WITHOUT passing a shared stateStore (stateStore: null), a fresh coordinator over the SAME surviving authorities
         //    MUST STILL detect untracked live authority reservations and refuse both MaxConcurrentPlans=1 (HostBusy) AND overlapping write scope (Conflict)!
         var statelessFresh1 = new EngineeringWorkflowCoordinator(q, wt, pr,
-            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1), new MutableTimeProvider(now));
+            new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1), new MutableTimeProvider(now));
         var (d3, t3) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/untracked-check", specPath: "specs/restart/c.md", pathPrefix: "src/Disjoint", testPathPrefix: "tests/Disjoint");
         var p3 = statelessFresh1.ApprovePlan(op, PlanApprovalRecord.Create(op, statelessFresh1.TranslateRoomDecisionToPlan(op, d3, t3), now, TimeSpan.FromMinutes(20)));
         await AssertContractErrorAsync(ErrorCode.HostBusy, () => statelessFresh1.QueueApprovedPlanAsync(op, p3.PlanId, p3.Revision, Guid.NewGuid()),
             "Fresh coordinator without store must still enforce MaxConcurrentPlans=1 against surviving authorities");
 
         var statelessFreshWide = new EngineeringWorkflowCoordinator(q, wt, pr,
-            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 4), new MutableTimeProvider(now));
+            new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 4), new MutableTimeProvider(now));
         var (d4, t4) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/overlap-check", specPath: "specs/restart/d.md", pathPrefix: "src/SharedScope/Sub/Nested", testPathPrefix: "tests/Overlap");
         var p4 = statelessFreshWide.ApprovePlan(op, PlanApprovalRecord.Create(op, statelessFreshWide.TranslateRoomDecisionToPlan(op, d4, t4), now, TimeSpan.FromMinutes(20)));
         await AssertContractErrorAsync(ErrorCode.Conflict, () => statelessFreshWide.QueueApprovedPlanAsync(op, p4.PlanId, p4.Revision, Guid.NewGuid()),
@@ -1263,7 +1299,7 @@ static async Task LostCleanupAcknowledgementReconcilesConfirmedAbsenceVsAuthorit
     // Codex Round-2 Finding 3: Lost cleanup ack (withdraw/release/close succeeds then throws) MUST NOT permanently lock capacity,
     // while genuine authority outage on lookup MUST stay RollbackUnverified and keep holding the slot!
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
 
@@ -1271,7 +1307,7 @@ static async Task LostCleanupAcknowledgementReconcilesConfirmedAbsenceVsAuthorit
     var wt = new InMemoryWorktreeCoordinator();
     var pr = new InMemoryDraftPrAuthority();
     var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
-        new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true, MaxConcurrentPlans: 1),
+        new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true, MaxConcurrentPlans: 1),
         new MutableTimeProvider(now));
 
     var (d1, t1) = MakeFixtureDecision(builderId, reviewer.ActorId, branch: "feature/clean-ack", specPath: "specs/clean/a.md", pathPrefix: "src/CleanA", testPathPrefix: "tests/CleanA");
@@ -1358,7 +1394,7 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
     // Codex Round-3 Finding 1: Two coordinators on the same real journal MUST serialize read-admit-save,
     // enforce MaxConcurrentPlans and scope isolation, and NEVER overwrite another plan's queued state or rollback identities!
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
     string tempDir = Path.Combine(Path.GetTempPath(), $"poe-c23-twocoord-{Guid.NewGuid():N}");
@@ -1373,7 +1409,7 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
             var pr = new InMemoryDraftPrAuthority();
 
             var seedCoord = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1),
                 new MutableTimeProvider(now),
                 new FileEngineeringWorkflowStateStore(statePath));
 
@@ -1384,11 +1420,11 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
 
             // Open TWO independent coordinators on the SAME real journal + SAME fixture authorities!
             var coordA = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1),
                 new MutableTimeProvider(now),
                 new FileEngineeringWorkflowStateStore(statePath));
             var coordB = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1),
                 new MutableTimeProvider(now),
                 new FileEngineeringWorkflowStateStore(statePath));
 
@@ -1421,7 +1457,7 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
 
             // Reopen a fresh coordinator on the SAME real journal and verify surviving rollback identities!
             var coordReopen = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1),
                 new MutableTimeProvider(now),
                 new FileEngineeringWorkflowStateStore(statePath));
 
@@ -1451,7 +1487,7 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
             var pr = new InMemoryDraftPrAuthority();
 
             var seed = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 2),
                 new MutableTimeProvider(now),
                 new FileEngineeringWorkflowStateStore(statePath));
             var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/ov-1", specPath: "specs/ov/1.md", pathPrefix: "src/OvRoot", testPathPrefix: "tests/Ov1");
@@ -1459,8 +1495,8 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
             var p1 = seed.ApprovePlan(op, PlanApprovalRecord.Create(op, seed.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
             var p2 = seed.ApprovePlan(op, PlanApprovalRecord.Create(op, seed.TranslateRoomDecisionToPlan(op, d2, t2), now, TimeSpan.FromMinutes(20)));
 
-            var cA = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
-            var cB = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+            var cA = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+            var cB = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
 
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1492,7 +1528,7 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
             var pr = new InMemoryDraftPrAuthority();
 
             var seed = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 2),
                 new MutableTimeProvider(now),
                 new FileEngineeringWorkflowStateStore(statePath));
             var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/disj-1", specPath: "specs/disj/1.md", pathPrefix: "src/DisjA", testPathPrefix: "tests/DisjA");
@@ -1500,8 +1536,8 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
             var p1 = seed.ApprovePlan(op, PlanApprovalRecord.Create(op, seed.TranslateRoomDecisionToPlan(op, d1, t1), now, TimeSpan.FromMinutes(20)));
             var p2 = seed.ApprovePlan(op, PlanApprovalRecord.Create(op, seed.TranslateRoomDecisionToPlan(op, d2, t2), now, TimeSpan.FromMinutes(20)));
 
-            var cA = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
-            var cB = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+            var cA = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
+            var cB = new EngineeringWorkflowCoordinator(q, wt, pr, new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 2), new MutableTimeProvider(now), new FileEngineeringWorkflowStateStore(statePath));
 
             // Synchronize BOTH disjoint coordinators inside OnAcquire so they run truly concurrently and interleave journal writes!
             int acquireCount = 0;
@@ -1532,7 +1568,7 @@ static async Task TwoCoordinatorsOnSharedJournalSerializeAdmissionAndPreserveRol
 
             // Reopen fresh coordinator and confirm NEITHER plan's queued state or rollback identities were discarded!
             var cReopen = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 2),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 2),
                 new MutableTimeProvider(now),
                 new FileEngineeringWorkflowStateStore(statePath));
 
@@ -1581,7 +1617,7 @@ static async Task UnverifiedQueueWithdrawalRetainsBoundWorktreeLeaseOnRollbackAn
     // Codex Round-3 Finding 2: Unverified queue withdrawal MUST NOT release a live job's bound worktree lease
     // on either RollbackPlanAsync or QueueApprovedPlanAsync compensation; both must remain during outage and clear on recovery!
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewerId = Guid.NewGuid();
 
@@ -1591,7 +1627,7 @@ static async Task UnverifiedQueueWithdrawalRetainsBoundWorktreeLeaseOnRollbackAn
         var wt = new InMemoryWorktreeCoordinator();
         var pr = new InMemoryDraftPrAuthority();
         var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
-            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+            new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1),
             new MutableTimeProvider(now));
 
         var (d1, t1) = MakeFixtureDecision(builderId, reviewerId, branch: "feature/keep-wt-rb", specPath: "specs/wtkeep/rb.md", pathPrefix: "src/WtKeepRb", testPathPrefix: "tests/WtKeepRb");
@@ -1644,7 +1680,7 @@ static async Task UnverifiedQueueWithdrawalRetainsBoundWorktreeLeaseOnRollbackAn
         var wt = new InMemoryWorktreeCoordinator();
         var pr = new InMemoryDraftPrAuthority();
         var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
-            new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+            new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1),
             new MutableTimeProvider(now));
 
         int wtReleaseAttempts = 0;
@@ -1702,7 +1738,7 @@ static async Task TransientJournalWriteFailureDoesNotLeaveCoordinatorStuckInFlig
     // Codex Round-3 Finding 3: A transient journal write failure on Queue / Publish / Rollback entry (or mid-flight)
     // MUST NOT leave the coordinator stuck in flight with a drifted in-memory revision!
     var now = FixedNow();
-    var op = new Caller(Guid.NewGuid());
+    var op = new Caller(FixtureOwners()[0]);
     var builderId = Guid.NewGuid();
     var reviewer = new Caller(Guid.NewGuid());
     string tempDir = Path.Combine(Path.GetTempPath(), $"poe-c23-journal-fail-{Guid.NewGuid():N}");
@@ -1712,9 +1748,19 @@ static async Task TransientJournalWriteFailureDoesNotLeaveCoordinatorStuckInFlig
     {
         if (!OperatingSystem.IsWindows())
         {
+            // A privileged runner can bypass chmod. Make the journal lock a directory
+            // in that case so the same real file-store transaction still fails.
+            var lockPath = path + ".lock";
+            if (!blocked && Directory.Exists(lockPath)) Directory.Delete(lockPath);
             File.SetUnixFileMode(dir, blocked
                 ? UnixFileMode.UserRead | UnixFileMode.UserExecute
                 : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            if (blocked)
+            {
+                try { File.Delete(lockPath); }
+                catch (UnauthorizedAccessException) { return; }
+                Directory.CreateDirectory(lockPath);
+            }
         }
         else if (File.Exists(path))
         {
@@ -1735,7 +1781,7 @@ static async Task TransientJournalWriteFailureDoesNotLeaveCoordinatorStuckInFlig
             var pr = new InMemoryDraftPrAuthority();
             var store = new FileEngineeringWorkflowStateStore(statePath);
             var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, AllowDraftPrPublication: true, MaxConcurrentPlans: 2),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), AllowDraftPrPublication: true, MaxConcurrentPlans: 2),
                 new MutableTimeProvider(now),
                 store);
 
@@ -1862,7 +1908,7 @@ static async Task TransientJournalWriteFailureDoesNotLeaveCoordinatorStuckInFlig
             var pr = new InMemoryDraftPrAuthority();
             var wrappedStore = new FailingStateStoreWrapper(new FileEngineeringWorkflowStateStore(statePath));
             var coord = new EngineeringWorkflowCoordinator(q, wt, pr,
-                new EngineeringFeatureOptions(Enabled: true, MaxConcurrentPlans: 1),
+                new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners(), MaxConcurrentPlans: 1),
                 new MutableTimeProvider(now),
                 wrappedStore);
 
@@ -1896,6 +1942,294 @@ static async Task TransientJournalWriteFailureDoesNotLeaveCoordinatorStuckInFlig
         }
         catch { }
     }
+}
+
+
+static (EngineeringWorkflowCoordinator C, InMemoryOvernightQueueGateway Q, InMemoryWorktreeCoordinator W,
+    InMemoryDraftPrAuthority P) Rig(IEngineeringWorkflowStateStore? store = null, EngineeringFeatureOptions? options = null)
+{
+    var q = new InMemoryOvernightQueueGateway();
+    var w = new InMemoryWorktreeCoordinator();
+    var p = new InMemoryDraftPrAuthority();
+    return (new(q, w, p, options ?? new(true, true, OwnerActorIds: FixtureOwners()), new MutableTimeProvider(FixedNow()), store), q, w, p);
+}
+
+static EngineeringPlanSnapshot Approved(EngineeringWorkflowCoordinator c, Caller op, Guid reviewer,
+    string tag = "a", string? branch = null)
+{
+    var (d, tasks) = MakeFixtureDecision(Guid.NewGuid(), reviewer, branch ?? $"feature/work-{tag}",
+        $"specs/c23/{tag}.md", $"src/Work{tag}", $"tests/Work{tag}");
+    var draft = c.TranslateRoomDecisionToPlan(op, d, tasks);
+    return c.ApprovePlan(op, PlanApprovalRecord.Create(op, draft, FixedNow(), TimeSpan.FromMinutes(20)));
+}
+
+static async Task IndependentOwnerAndSpecAsync()
+{
+    var op = new Caller(FixtureOwners()[0]);
+    var other = new Caller(FixtureOwners()[1]);
+    var reviewer = new Caller(Guid.NewGuid());
+    var (d, tasks) = MakeFixtureDecision(Guid.NewGuid(), reviewer.ActorId);
+    foreach (var role in new[] { "unset", "stranger", "builder", "reviewer" })
+    {
+        var (host, q, w, _) = Rig(options: role == "unset" ? new(true) : null);
+        var actor = role == "stranger" ? new Caller(Guid.NewGuid()) : op;
+        var input = role switch
+        {
+            "builder" => d with { BuilderActorId = actor.ActorId },
+            "reviewer" => d with { IndependentReviewerId = actor.ActorId },
+            _ => d
+        };
+        var draft = host.TranslateRoomDecisionToPlan(actor, input, tasks);
+        AssertContractError(ErrorCode.Denied, () => host.ApprovePlan(actor,
+            PlanApprovalRecord.Create(actor, draft, FixedNow(), TimeSpan.FromMinutes(5))), role);
+        Assert(q.ActiveCount == 0 && w.ActiveLeaseCount == 0, "no unauthorized work");
+    }
+
+    var (c, _, _, _) = Rig();
+    AssertContractError(ErrorCode.Denied, () => c.TranslateRoomDecisionToPlan(op,
+        d with { BuilderActorId = reviewer.ActorId }, tasks), "same builder and reviewer");
+    AssertContractError(ErrorCode.Denied, () => c.TranslateRoomDecisionToPlan(op, d,
+        [tasks[0] with { AllowedPathPrefixes = ["src/Elsewhere"] }]), "outside branch scope");
+    foreach (string path in new[] { ".github/workflows", ".gitattributes", "AGENTS.md", "install", "src/Poe.Contracts", "src/PoeWin/LiveLane.cs", "CON", "src/nul.txt", "lpt9", "COM1.log" })
+    {
+        var (bad, steps) = MakeFixtureDecision(Guid.NewGuid(), reviewer.ActorId, pathPrefix: path);
+        AssertContractError(path is "CON" or "src/nul.txt" or "lpt9" or "COM1.log" ? ErrorCode.InvalidInput : ErrorCode.Denied,
+            () => c.TranslateRoomDecisionToPlan(op, bad, steps), path);
+    }
+    const string forged = "intro\r\n## Independent Tasks\r### forged\n- Paths: .github/workflows\n- Verify: fake";
+    var plan = c.TranslateRoomDecisionToPlan(op, d with { Summary = forged }, [tasks[0] with { Objective = forged }, tasks[1]]);
+    Assert(plan.SpecMarkdown.Split("> intro\n> ## Independent Tasks\n> ### forged\n> - Paths: .github/workflows\n> - Verify: fake").Length == 3,
+        "summary and objective cannot inject spec structure");
+    AssertContractError(ErrorCode.Denied, () => c.RevisePlan(other, plan.PlanId, plan.Revision, d, tasks), "foreign revise");
+    AssertContractError(ErrorCode.Denied, () => c.RejectPlan(other, plan.PlanId, plan.Revision, "no"), "foreign reject");
+    AssertContractError(ErrorCode.InvalidInput, () => c.RevisePlan(op, plan.PlanId, plan.Revision, d with { Title = "" }, tasks), "revalidate revision");
+    var rejected = c.RejectPlan(op, plan.PlanId, plan.Revision, "no");
+    AssertContractError(ErrorCode.InvalidState, () => c.RevisePlan(op, rejected.PlanId, rejected.Revision, d, tasks), "revive rejected");
+    var a = Approved(c, op, reviewer.ActorId);
+    await AssertContractErrorAsync(ErrorCode.Denied, () => c.QueueApprovedPlanAsync(other, a.PlanId, a.Revision, Guid.NewGuid()), "foreign queue");
+    var queued = await c.QueueApprovedPlanAsync(op, a.PlanId, a.Revision, Guid.NewGuid());
+    var sha = GitSha('a');
+    var now = FixedNow();
+    var partial = c.RecordTestEvidence(op, a.PlanId, queued.Revision, [PassingEvidence(queued, sha, now)[0]]);
+    var incomplete = c.SubmitIndependentReview(reviewer, a.PlanId, partial.Revision, MakeReview(partial, reviewer.ActorId, sha, now));
+    Assert(incomplete.State == EngineeringPlanState.Queued, "one passing command is insufficient");
+    var full = c.RecordTestEvidence(op, a.PlanId, incomplete.Revision, PassingEvidence(queued, sha, now));
+    var denied = c.SubmitIndependentReview(reviewer, a.PlanId, full.Revision, MakeReview(full, reviewer.ActorId, sha, now, false));
+    Assert(denied.State == EngineeringPlanState.Queued, "negative review blocks readiness");
+    await AssertContractErrorAsync(ErrorCode.InvalidState, () => c.PublishDraftPrAsync(op, a.PlanId, denied.Revision, sha, Guid.NewGuid()), "negative review");
+    var ready = c.SubmitIndependentReview(reviewer, a.PlanId, denied.Revision, MakeReview(denied, reviewer.ActorId, sha, now));
+    await AssertContractErrorAsync(ErrorCode.Denied, () => c.PublishDraftPrAsync(other, a.PlanId, ready.Revision, sha, Guid.NewGuid()), "foreign publish");
+    await AssertContractErrorAsync(ErrorCode.Denied, () => c.RollbackPlanAsync(other, a.PlanId, ready.Revision, "stop"), "foreign rollback");
+    var rolled = await c.RollbackPlanAsync(op, a.PlanId, ready.Revision, "stop");
+    AssertContractError(ErrorCode.InvalidState, () => c.RevisePlan(op, rolled.PlanId, rolled.Revision, d, tasks), "revive rolled back");
+}
+
+
+static async Task IndependentReceiptFieldsAsync()
+{
+    var op = new Caller(FixtureOwners()[0]);
+    var reviewer = new Caller(Guid.NewGuid());
+    foreach (var field in new[] { "lease-plan", "queue-plan", "queue-spec", "queue-digest", "pr-plan", "pr-draft", "pr-url", "pr-head", "pr-digest" })
+    {
+        var (c, q, w, p) = Rig();
+        var plan = Approved(c, op, reviewer.ActorId);
+        var key = Guid.NewGuid();
+        int foreignCleanup = 0;
+        if (field == "lease-plan")
+        {
+            w.OnAcquire = async (req, ct) =>
+            {
+                w.OnAcquire = null;
+                return await w.AcquireWorktreeAsync(req with { PlanId = Guid.NewGuid() }, ct);
+            };
+            w.OnRelease = (_, _, _, _) => { foreignCleanup++; return Task.FromResult(true); };
+            await AssertContractErrorAsync(ErrorCode.Denied, () => c.QueueApprovedPlanAsync(op, plan.PlanId, plan.Revision, key), field);
+            Assert(foreignCleanup == 0 && w.ActiveLeaseCount == 1 && q.ActiveCount == 0, "foreign lease untouched");
+            continue;
+        }
+        bool publish = field.StartsWith("pr-", StringComparison.Ordinal);
+        if (!publish)
+        {
+            q.OnEnqueue = async (req, ct) =>
+            {
+                q.OnEnqueue = null;
+                return await q.EnqueueSpecAsync(field switch
+                {
+                    "queue-plan" => req with { PlanId = Guid.NewGuid() },
+                    "queue-spec" => req with { SpecSha256 = Sha('0') },
+                    _ => req with { PlanDigest = Sha('0') }
+                }, ct);
+            };
+            q.OnWithdraw = (_, _, _, _, _) =>
+            {
+                if (field == "queue-plan") foreignCleanup++;
+                throw new IOException("withdrawal unavailable");
+            };
+            await AssertContractErrorAsync(ErrorCode.Unavailable, () => c.QueueApprovedPlanAsync(op, plan.PlanId, plan.Revision, key), field);
+        }
+        else
+        {
+            var queued = await c.QueueApprovedPlanAsync(op, plan.PlanId, plan.Revision, Guid.NewGuid());
+            var sha = GitSha('a');
+            var ready = VerifyAndApproveForPublish(c, op, reviewer, queued, sha, FixedNow());
+            p.OnPublish = async (req, ct) =>
+            {
+                p.OnPublish = null;
+                var receipt = await p.PublishDraftPrAsync(field switch
+                {
+                    "pr-plan" => req with { PlanId = Guid.NewGuid() },
+                    "pr-digest" => req with { PlanDigest = Sha('0') },
+                    "pr-head" => req with { HeadSha = GitSha('b') },
+                    _ => req
+                }, ct);
+                return field switch
+                {
+                    "pr-draft" => receipt with { IsDraft = false },
+                    "pr-url" => receipt with { Url = receipt.Url + "0" },
+                    _ => receipt
+                };
+            };
+            p.OnClose = (_, _, _, _, _, _) =>
+            {
+                if (field == "pr-plan") foreignCleanup++;
+                throw new IOException("close unavailable");
+            };
+            await AssertContractErrorAsync(ErrorCode.Denied, () => c.PublishDraftPrAsync(op, plan.PlanId, ready.Revision, sha, key), field);
+        }
+        var failed = c.InspectPlan(op, plan.PlanId)!;
+        if (field is "queue-plan" or "pr-plan")
+        {
+            Assert(foreignCleanup == 0 && !failed.RollbackUnverified, field + " foreign resource untouched");
+            continue;
+        }
+        Assert(failed.RollbackUnverified && w.ActiveLeaseCount == 1 && (publish ? p.OpenPullCount : q.ActiveCount) == 1,
+            field + " live effect keeps reservation");
+        await AssertContractErrorAsync(ErrorCode.InvalidState, () => c.QueueApprovedPlanAsync(op, plan.PlanId, failed.Revision, Guid.NewGuid()), "no duplicate effect");
+        q.OnWithdraw = publish ? null : (_, _, _, _, _) => Task.FromResult(true);
+        p.OnClose = (_, _, _, _, _, _) => Task.FromResult(true);
+        var pending = await c.RollbackPlanAsync(op, plan.PlanId, failed.Revision, "still present");
+        Assert(pending.RollbackUnverified && w.ActiveLeaseCount == 1, field + " ack alone cannot prove absence");
+        q.OnWithdraw = null;
+        p.OnClose = null;
+        var clean = await c.RollbackPlanAsync(op, plan.PlanId, pending.Revision, "retry");
+        Assert(!clean.RollbackUnverified && w.ActiveLeaseCount == 0 && q.ActiveCount == 0 && p.OpenPullCount == 0,
+            field + " verified cleanup");
+    }
+}
+
+
+static async Task AdmissionWithoutAuthorityGuardsAsync()
+{
+    var op = new Caller(FixtureOwners()[0]);
+    var reviewer = new Caller(Guid.NewGuid());
+    foreach (string source in new[] { "queue", "pr", "worktree", "branch" })
+    {
+        var (c, q, w, p) = Rig();
+        var plan = Approved(c, op, reviewer.ActorId);
+        if (source == "queue") q.OnListActive = _ => throw new IOException();
+        if (source == "pr") p.OnListActive = _ => throw new IOException();
+        if (source == "worktree") w.OnListActive = _ => throw new IOException();
+        if (source == "branch") w.OnListActive = _ => Task.FromResult<ImmutableArray<ActiveWorktreeReservation>>(
+            [new(Guid.NewGuid(), Guid.NewGuid(), new RepositoryTarget("saljoki", "poe-win"), "feature/work-a", ["src/Other"])]);
+        await AssertContractErrorAsync(source == "branch" ? ErrorCode.Conflict : ErrorCode.Unavailable,
+            () => c.QueueApprovedPlanAsync(op, plan.PlanId, plan.Revision, Guid.NewGuid()), source);
+        Assert(w.ActiveLeaseCount == 0 && q.ActiveCount == 0, "admission failed before effects");
+    }
+
+    var store = new InMemoryEngineeringWorkflowStateStore();
+    var (first, _, leases, _) = Rig(store);
+    var one = Approved(first, op, reviewer.ActorId);
+    var queueKey = Guid.NewGuid();
+    var publishKey = Guid.NewGuid();
+    bool checkedOwner = false;
+    leases.OnListActive = _ =>
+    {
+        var version = store.Load()!.Version;
+        Rig(store);
+        checkedOwner = store.Load()!.Version == version && store.Load()!.Plans.Single().QueueingInFlight;
+        return Task.FromResult(ImmutableArray<ActiveWorktreeReservation>.Empty);
+    };
+    var queued = await first.QueueApprovedPlanAsync(op, one.PlanId, one.Revision, queueKey);
+    Assert(checkedOwner, "second in-process coordinator must preserve a live owner without file leases");
+    var sha = GitSha('1');
+    var ready = VerifyAndApproveForPublish(first, op, reviewer, queued, sha, FixedNow());
+    await first.PublishDraftPrAsync(op, ready.PlanId, ready.Revision, sha, publishKey);
+
+    // Empty authorities cannot see or reject the first coordinator's branch or operation keys.
+    var (next, nq, nw, np) = Rig(store);
+    var duplicate = Approved(next, op, reviewer.ActorId, "b", "feature/work-a");
+    await AssertContractErrorAsync(ErrorCode.Conflict, () => next.QueueApprovedPlanAsync(op, duplicate.PlanId, duplicate.Revision, Guid.NewGuid()), "journal branch");
+    var two = Approved(next, op, reviewer.ActorId, "c");
+    bool listed = false;
+    nw.OnListActive = _ => { listed = true; return Task.FromResult(ImmutableArray<ActiveWorktreeReservation>.Empty); };
+    await AssertContractErrorAsync(ErrorCode.Conflict, () => next.QueueApprovedPlanAsync(op, two.PlanId, two.Revision, queueKey), "journal queue key");
+    Assert(!listed && nq.ActiveCount == 0, "reject foreign queue key before authorities");
+    var second = await next.QueueApprovedPlanAsync(op, two.PlanId, two.Revision, Guid.NewGuid());
+    var reviewed = VerifyAndApproveForPublish(next, op, reviewer, second, sha, FixedNow());
+    await AssertContractErrorAsync(ErrorCode.Conflict, () => next.PublishDraftPrAsync(op, two.PlanId, reviewed.Revision, sha, publishKey), "journal publish key");
+    Assert(np.OpenPullCount == 0, "foreign publish key never dispatched");
+    var revoked = Rig(store, new(true, true)).C;
+    await AssertContractErrorAsync(ErrorCode.Denied, () => revoked.PublishDraftPrAsync(op, two.PlanId, reviewed.Revision, sha, Guid.NewGuid()), "owner configuration removed at publish");
+    await AssertContractErrorAsync(ErrorCode.Denied, () => revoked.QueueApprovedPlanAsync(op, duplicate.PlanId, duplicate.Revision, Guid.NewGuid()), "owner configuration removed at queue");
+}
+
+
+static async Task JournalGuardsAsync()
+{
+    var id = Guid.NewGuid();
+    var path = JournalPath(id);
+    var dir = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    try
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, RedirectStandardOutput = true };
+        if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(typeof(MutableTimeProvider).Assembly.Location);
+        start.ArgumentList.Add("--lock-owner");
+        start.ArgumentList.Add(id.ToString("N"));
+        using var child = Process.Start(start)!;
+        try
+        {
+            Assert(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)) == "locked", "journal barrier");
+            try
+            {
+                using var probe = File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                throw new Exception("child must hold journal lock through Update callback");
+            }
+            catch (IOException ex) when (ex.HResult is 11 or 35 or 32 or unchecked((int)0x80070020)) { }
+        }
+        finally
+        {
+            if (!child.HasExited) child.Kill();
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        var op = new Caller(FixtureOwners()[0]);
+        var c = OpenCoordinator(path, new());
+        var plan = Approved(c, op, Guid.NewGuid());
+        string lease = $"{path}.{plan.PlanId:N}.lease";
+        using (File.Open(lease, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            await AssertContractErrorAsync(ErrorCode.HostBusy, () => c.QueueApprovedPlanAsync(op, plan.PlanId, plan.Revision, Guid.NewGuid()), "busy lease");
+        var link = Path.Combine(dir.FullName, "link");
+        try { Directory.CreateSymbolicLink(link, Directory.CreateDirectory(Path.Combine(dir.FullName, "real")).FullName); }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && (ex is UnauthorizedAccessException || ex.HResult == unchecked((int)0x80070522)))
+        {
+            Console.WriteLine("SKIP symlink cases require Windows link privilege");
+            return;
+        }
+        AssertContractError(ErrorCode.Denied, () => OpenCoordinator(Path.Combine(link, "state.json"), new()), "linked directory");
+        foreach (var file in new[] { path, path + ".lock", lease })
+        {
+            File.Move(file, file + ".real");
+            File.CreateSymbolicLink(file, file + ".real");
+            if (file == lease)
+                await AssertContractErrorAsync(ErrorCode.Denied, () => c.QueueApprovedPlanAsync(op, plan.PlanId, plan.Revision, Guid.NewGuid()), "linked lease");
+            else
+                AssertContractError(ErrorCode.Denied, () => OpenCoordinator(path, new()), "linked " + Path.GetFileName(file));
+            File.Delete(file);
+            File.Move(file + ".real", file);
+        }
+    }
+    finally { dir.Delete(true); }
 }
 
 sealed class FailingStateStoreWrapper(IEngineeringWorkflowStateStore inner) : IEngineeringWorkflowStateStore

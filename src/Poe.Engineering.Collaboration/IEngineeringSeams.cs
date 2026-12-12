@@ -425,7 +425,7 @@ public sealed class FileEngineeringWorkflowStateStore : IEngineeringWorkflowStat
         return candidate;
     }
 
-    static bool IsLockContention(IOException ex)
+    internal static bool IsLockContention(IOException ex)
     {
         if (ex is FileNotFoundException or DirectoryNotFoundException or PathTooLongException or EndOfStreamException)
             return false;
