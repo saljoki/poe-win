@@ -116,7 +116,9 @@ public sealed class GitHubMetadataReadConnector : IReadConnector
             throw new ContractException(ErrorCode.Denied);
         }
 
-        string body = new UTF8Encoding(false, true).GetString(raw.RawBodyUtf8 ?? []);
+        if (raw.RawBodyUtf8 is not { Length: <= ConnectorFeatureOptions.AbsoluteMaxRawTransportBytes } bytes)
+            throw new ContractException(ErrorCode.Denied);
+        string body = new UTF8Encoding(false, true).GetString(bytes);
         if (ConnectorSanitizer.ContainsSecretOrVault(body, secretVault))
             throw new ContractException(ErrorCode.Denied);
 

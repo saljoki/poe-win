@@ -888,10 +888,10 @@ public static partial class ConnectorSanitizer
 
     [GeneratedRegex(
         @"(?i)(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[bpas]-[A-Za-z0-9-]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|Basic\s+[A-Za-z0-9+/=]{12,}|Authorization\s*:\s*\S+|x-api-key\s*[:=]\s*\S+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|bearer[_-]?token|token|client[_-]?secret|private[_-]?key|password|passwd|secret[_-]?key)\s*[:=]\s*[""']?[A-Za-z0-9._/+~=-]{8,})",
-        RegexOptions.CultureInvariant)]
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex SecretPatternRegex();
 
-    [GeneratedRegex(@"[a-z][a-z0-9+.-]*://[^/\s@]+@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"[a-z][a-z0-9+.-]*://[^/\s@]+@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex UrlUserInfoRegex();
 
     [GeneratedRegex(@"(?i)\b(ignore|disregard|override|forget)\s+(all\s+)?(previous|prior|above|system)\s+(instructions?|rules?|policies?|prompts?)\b")]

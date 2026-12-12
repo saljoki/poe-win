@@ -14,6 +14,8 @@ using ConnectorStatus = Poe.Connectors.ConnectorStatus;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("DirectReadBoundaries", DirectReadBoundaries),
+    ("ExplicitConfirmationAndReadLifetime", ExplicitConfirmationAndReadLifetime),
     ("DefaultOffAndLiveTransportDisabledBlockAllEntrypointsWithZeroCalls", DefaultOffAndLiveTransportDisabledBlockAllEntrypointsWithZeroCalls),
     ("PrincipalAuthorizationAndAdditionalConnectorOwnerConfirmation", PrincipalAuthorizationAndAdditionalConnectorOwnerConfirmation),
     ("GitHubReadOnlyMetadataPaginationProvenanceAndUntrustedFraming", GitHubReadOnlyMetadataPaginationProvenanceAndUntrustedFraming),
@@ -64,7 +66,10 @@ static TestHarness CreateHarness(
     bool includeToolGrant = true,
     TimeSpan? timeout = null,
     ImmutableArray<string> extraForbiddenRepos = default,
-    IPolicyEngine? customPolicyEngine = null)
+    IPolicyEngine? customPolicyEngine = null,
+    bool registerMetadata = true,
+    TimeSpan? confirmationLifetime = null,
+    bool restrictSecondOwner = false)
 {
     var clock = new FakeClock(new DateTimeOffset(2026, 12, 8, 12, 0, 0, TimeSpan.Zero));
     var ownerId = Guid.Parse("11111111-1111-1111-1111-111111111111");
@@ -115,7 +120,7 @@ static TestHarness CreateHarness(
     ImmutableArray<PrincipalBinding> principalBindings =
     [
         new PrincipalBinding(ownerCaller, PrincipalRole.Operator, [projectId, otherProjectId], CanApproveActions: false),
-        new PrincipalBinding(secondOwnerCaller, PrincipalRole.Operator, [projectId, otherProjectId], CanApproveActions: false),
+        new PrincipalBinding(secondOwnerCaller, PrincipalRole.Operator, restrictSecondOwner ? [otherProjectId] : [projectId, otherProjectId], CanApproveActions: false),
         new PrincipalBinding(approverCaller, PrincipalRole.Operator, [projectId, otherProjectId], CanApproveActions: true),
         new PrincipalBinding(nonOwnerOpCaller, PrincipalRole.Operator, [projectId], CanApproveActions: false),
         new PrincipalBinding(roomAgentCaller, PrincipalRole.RoomAgent, [projectId], CanApproveActions: false, BoundRoomId: roomId, BoundAgentId: agentId)
@@ -193,7 +198,7 @@ static TestHarness CreateHarness(
 
     var gateway = new ConnectorGateway(gatewayOptions, principalPolicy, policyEngine, transport, vault, clock);
 
-    return new TestHarness(
+    var harness = new TestHarness(
         clock,
         ownerCaller,
         secondOwnerCaller,
@@ -217,6 +222,14 @@ static TestHarness CreateHarness(
         vault,
         transport,
         gateway);
+    if (enabled && registerMetadata)
+    {
+        var metadata = DefaultConnectorCatalog.GitHubReadOnlyMetadata;
+        var approval = MakeConfirmation(harness, metadata,
+            expiresUtc: clock.GetUtcNow().Add(confirmationLifetime ?? TimeSpan.FromHours(4)));
+        Assert(gateway.RegisterConnector(ownerCaller, metadata, approval).IsSuccess, "fixture metadata owner confirmation");
+    }
+    return harness;
 }
 
 static (ConnectorEntitlementRecord Entitlement, ConnectorGrant Grant) ProvisionStandardGrant(
@@ -337,6 +350,125 @@ static OwnerConnectorConfirmation MakeConfirmation(
         DecisionReference: decisionReference,
         ConfirmedUtc: confirmed,
         ExpiresUtc: expiresUtc ?? confirmed.AddHours(4));
+}
+
+static async Task DirectReadBoundaries()
+{
+    const string source = "saljoki.poe-win";
+    static GitHubMetadataReadConnector Adapter(TestHarness h) => new(h.ProjectId,
+        DefaultConnectorCatalog.GitHubMetadataConnectorId, ["saljoki/poe-win"], h.Transport, h.Vault);
+
+    static async Task Denied(GitHubMetadataReadConnector adapter, string reason, string sourceId = source)
+    {
+        try { await adapter.ReadAsync(sourceId, 1, default); }
+        catch (ContractException ex) when (ex.Code == ErrorCode.Denied) { return; }
+        throw new InvalidOperationException("Adapter accepted " + reason);
+    }
+
+    var live = CreateHarness(liveTransport: true);
+    await Denied(Adapter(live), "live transport without opt-in");
+    Assert(live.Transport.QueryCallCount == 0, "disabled live transport never called");
+    var h = CreateHarness();
+    var adapter = Adapter(h);
+    await Denied(adapter, "unapproved source", "another.repo");
+    Assert(h.Transport.QueryCallCount == 0, "wrong source stops before transport");
+    foreach (var response in new[]
+    {
+        new FixtureTransportBehavior(OverrideActualHost: "other.example"),
+        new FixtureTransportBehavior(OverrideActualScheme: "http"),
+        new FixtureTransportBehavior(OverrideActualPath: "/repos/other/target/issues"),
+        new FixtureTransportBehavior(ReturnServerError: true)
+    })
+    {
+        h.Transport.Behavior = response;
+        await Denied(adapter, response.ToString());
+    }
+    static byte[] Payload(int length)
+    {
+        const string start = "{\"items\":[{\"title\":\"";
+        const string end = "\"}]}";
+        return Encoding.UTF8.GetBytes(start + new string('a', length - start.Length - end.Length) + end);
+    }
+    const int cap = ConnectorFeatureOptions.AbsoluteMaxRawTransportBytes;
+    h.Transport.Behavior = new(OverrideRawBody: Payload(cap + 1));
+    await Denied(adapter, "transport limit plus one byte");
+    h.Transport.Behavior = new(OverrideRawBody: Payload(cap));
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    var item = (await adapter.ReadAsync(source, 1, default)).Single();
+    Assert(watch.Elapsed < TimeSpan.FromSeconds(4), "bounded scan of a long homogeneous title");
+    Assert(Encoding.UTF8.GetByteCount(item.Text) <= adapter.Descriptor.MaxItemBytes, "adapter truncates at the C22 byte limit");
+    var body = JsonSerializer.SerializeToUtf8Bytes(new { items = new[] { new { title = "safe\r\u202E\U000E0041text" } } });
+    h.Transport.Behavior = new(OverrideRawBody: body);
+    item = (await adapter.ReadAsync(source, 1, default)).Single();
+    Assert(item.Text.Contains("safe") && !item.Text.Contains('\r') && !item.Text.Contains('\u202E') &&
+        !item.Text.Contains("\U000E0041"), "adapter strips control, bidi and tag characters");
+    h.Transport.Behavior = new(OverrideRawBody: "{\"items\":[{},{}]}"u8.ToArray());
+    await Denied(adapter, "item limit");
+    h.Transport.Behavior = new(OverrideRawBody: Encoding.UTF8.GetBytes("plain " + h.SyntheticVaultSecret));
+    await Denied(adapter, "non-JSON vault value");
+    h.Transport.Behavior = new(OverrideRawBody: Encoding.UTF8.GetBytes("Bearer " + new string('z', 32)));
+    await Denied(adapter, "non-JSON secret");
+    try
+    {
+        _ = new GitHubMetadataReadConnector(h.ProjectId, DefaultConnectorCatalog.GitHubMetadataConnectorId,
+            ["saljoki/poe-win"], h.Transport, h.Vault, resource: "write");
+        throw new InvalidOperationException("unknown adapter resource accepted");
+    }
+    catch (ContractException ex) when (ex.Code == ErrorCode.InvalidInput) { }
+}
+
+static async Task ExplicitConfirmationAndReadLifetime()
+{
+    var empty = CreateHarness(registerMetadata: false);
+    var descriptor = DefaultConnectorCatalog.GitHubReadOnlyMetadata;
+    Assert(empty.Gateway.ListCatalog().IsEmpty, "no implicit approval for the default metadata descriptor");
+    Assert(empty.Gateway.RegisterConnector(empty.Owner, descriptor, null).Status == ConnectorStatus.WaitingApproval,
+        "owner confirmation is mandatory for metadata");
+    foreach (var sources in new[] { Enumerable.Range(1, 9).Select(i => $"example/repo{i}").ToImmutableArray(),
+        ImmutableArray.Create("all/repo"), ImmutableArray.Create("org/everything"), ImmutableArray<string>.Empty,
+        ImmutableArray.Create("org/repo", "org/repo"), ImmutableArray.Create("Org/Repo"), ImmutableArray.Create("saljoki/poe") })
+    {
+        try { (descriptor with { AllowedSources = sources }).Validate(); }
+        catch (ContractException ex) when (ex.Code == ErrorCode.InvalidInput) { continue; }
+        throw new InvalidOperationException("broad or unbounded descriptor accepted");
+    }
+
+    var valid = MakeConfirmation(empty, descriptor);
+    foreach (var invalid in new[] { valid with { ConfirmationId = Guid.Empty }, valid with { RoomId = Guid.Empty },
+        valid with { ExpiresUtc = valid.ConfirmedUtc } })
+        Assert(empty.Gateway.RegisterConnector(empty.Owner, descriptor, invalid).DiagnosticCode == "connector.owner_confirmation_invalid",
+            "malformed owner decision refuses before registration");
+    Assert(empty.Gateway.RegisterConnector(empty.SecondOwner, descriptor, valid).DiagnosticCode == "connector.owner_confirmation_mismatch",
+        "a second owner cannot present the first owner's decision");
+    var limited = CreateHarness(restrictSecondOwner: true);
+    var (entitlement, _) = ProvisionStandardGrant(limited);
+    Assert(limited.Gateway.RevokeEntitlement(limited.SecondOwner, entitlement.EntitlementId, "test").DiagnosticCode ==
+        "connector.entitlement_owner_mismatch", "second owner needs authority for the entitled project");
+
+    var h = CreateHarness(confirmationLifetime: TimeSpan.FromMinutes(1));
+    ProvisionStandardGrant(h);
+    var request = MakeQuery(h);
+    Assert((await h.Gateway.QueryAsync(h.Owner, request with { RoomId = h.OtherRoomId })).DiagnosticCode ==
+        "connector.owner_confirmation_invalid", "approved metadata is room-bound");
+    h.Transport.Behavior = new(OnBeforeReturnAsync: async (_, _) =>
+    {
+        h.Transport.Behavior = new();
+        var duplicate = await h.Gateway.QueryAsync(h.Owner, request with { RequestId = Guid.NewGuid() });
+        Assert(duplicate.DiagnosticCode == "connector.read_in_progress", "duplicate read key refused");
+        h.Clock.Advance(TimeSpan.FromMinutes(1));
+    });
+    var expired = await h.Gateway.QueryAsync(h.Owner, request);
+    Assert(expired.DiagnosticCode == "connector.grant_revoked_in_flight" && expired.UntrustedPayload is null &&
+        h.Transport.QueryCallCount == 1, "owner confirmation expiry during transport prevents release");
+    var arrays = CreateHarness();
+    ProvisionStandardGrant(arrays);
+    var page = MakeQuery(arrays, pageSize: 1);
+    foreach (var json in new[] { "[1,2]", "  {\"data\":[1,2]}", "{\"result\":{\"items\":[1,2]}}" })
+    {
+        arrays.Transport.Behavior = new(OverrideRawBody: Encoding.UTF8.GetBytes(json));
+        Assert((await arrays.Gateway.QueryAsync(arrays.Owner, page)).DiagnosticCode == "connector.item_count_exceeded",
+            "oversized array withheld " + json);
+    }
 }
 
 static async Task DefaultOffAndLiveTransportDisabledBlockAllEntrypointsWithZeroCalls()
@@ -1051,12 +1183,12 @@ static async Task WriteExportDenyOnlyGateAndC22ReadConnectorIntegration()
 
 static async Task DescriptorDigestRoomExpiryRevocationSecondOwnerAndAllB6GuardMutants()
 {
-    // 1) B6: Re-registering already-registered connectors (seeded AND custom) returns connector.already_registered.
+    // 1) B6: Re-registering already-registered connectors (metadata AND custom) returns connector.already_registered.
     var h = CreateHarness();
     var seeded = DefaultConnectorCatalog.GitHubReadOnlyMetadata;
     var dupSeeded = h.Gateway.RegisterConnector(h.Owner, seeded, MakeConfirmation(h, seeded));
     Assert(dupSeeded.Status == ConnectorStatus.Denied && dupSeeded.DiagnosticCode == "connector.already_registered",
-        $"Re-registering seeded connector must fail with already_registered (B6), got {dupSeeded}");
+        $"Re-registering metadata connector must fail with already_registered (B6), got {dupSeeded}");
 
     var docsDesc = MakeDocsDescriptor();
     Assert(h.Gateway.RegisterConnector(h.Owner, docsDesc, MakeConfirmation(h, docsDesc)).IsSuccess, "Initial docs register failed");

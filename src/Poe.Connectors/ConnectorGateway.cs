@@ -27,8 +27,9 @@ public sealed class ConnectorGateway
     readonly ISecretVaultGateway secretVault;
     readonly TimeProvider clock;
 
-    sealed record CatalogEntry(ConnectorDescriptor Descriptor, OwnerConnectorConfirmation? Confirmation);
+    sealed record CatalogEntry(ConnectorDescriptor Descriptor, OwnerConnectorConfirmation Confirmation);
 
+    readonly HashSet<(Guid Caller, Guid Key)> activeReads = [];
     readonly Dictionary<string, CatalogEntry> catalog = new(StringComparer.Ordinal);
     readonly Dictionary<Guid, ConnectorEntitlementRecord> entitlements = new();
     readonly Dictionary<Guid, ConnectorGrant> grants = new();
@@ -55,9 +56,7 @@ public sealed class ConnectorGateway
         this.secretVault = secretVault ?? throw new ArgumentNullException(nameof(secretVault));
         this.clock = clock ?? TimeProvider.System;
 
-        // Seed only the single initial owner-approved read-only connector in the catalog.
-        DefaultConnectorCatalog.GitHubReadOnlyMetadata.Validate();
-        catalog[DefaultConnectorCatalog.GitHubMetadataConnectorId] = new(DefaultConnectorCatalog.GitHubReadOnlyMetadata, Confirmation: null);
+        // The built-in descriptor is a template. Every entry requires explicit owner confirmation.
     }
 
     public bool IsEnabled => options.Enabled;
@@ -370,7 +369,7 @@ public sealed class ConnectorGateway
                 return (RecordAuditLocked("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.unknown_connector"), null);
             var descriptor = entry.Descriptor;
 
-            if (entry.Confirmation is { } conf && conf.ExpiresUtc <= now)
+            if (entry.Confirmation.ExpiresUtc <= now)
                 return (RecordAuditLocked("grant.issue", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.owner_confirmation_expired"), null);
 
             if (request.MaxClassification > descriptor.MaxClassification)
@@ -550,7 +549,7 @@ public sealed class ConnectorGateway
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.classification_denied");
 
         ConnectorDescriptor descriptor;
-        OwnerConnectorConfirmation? confirmation;
+        OwnerConnectorConfirmation confirmation;
         Guid matchedGrantId;
         var preCheckNow = clock.GetUtcNow();
         lock (gate)
@@ -565,8 +564,7 @@ public sealed class ConnectorGateway
             confirmation = entry.Confirmation;
 
             // B3: Owner-registered connectors are bound to one room and a UTC expiry (aligned with C22).
-            if (confirmation is not null &&
-                (confirmation.RoomId != request.RoomId || confirmation.ExpiresUtc <= preCheckNow))
+            if (confirmation.RoomId != request.RoomId || confirmation.ExpiresUtc <= preCheckNow)
             {
                 return RecordAuditLocked("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.owner_confirmation_invalid");
             }
@@ -652,6 +650,13 @@ public sealed class ConnectorGateway
         RawConnectorTransportResponse rawResponse;
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(options.EffectiveTimeout);
+        var readKey = (caller.ActorId, request.IdempotencyKey);
+        lock (gate)
+        {
+            if (!activeReads.Add(readKey))
+                return RecordAuditLocked("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId,
+                    ConnectorStatus.Denied, "connector.read_in_progress");
+        }
 
         try
         {
@@ -676,6 +681,11 @@ public sealed class ConnectorGateway
         catch (Exception)
         {
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Unknown, "connector.transport_fault");
+        }
+
+        finally
+        {
+            lock (gate) activeReads.Remove(readKey);
         }
 
         if (rawResponse is null)
@@ -729,13 +739,12 @@ public sealed class ConnectorGateway
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.invalid_utf8");
         }
 
-        // B5: Enforce item-count bound against request.PageSize on JSON arrays / "items" arrays.
-        if (ExceedsItemBound(decodedText, request.PageSize))
+        // Inspect every array in the sanitized view, including nested response envelopes.
+        string sanitizedBody = ConnectorSanitizer.SanitizeUntrustedText(decodedText);
+        if (ExceedsItemBound(sanitizedBody, request.PageSize))
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.item_count_exceeded");
 
         // H3 & H2: Sanitize FIRST (stripping \r, control/format/bidi/Tag runes), then screen BOTH raw and sanitized views!
-        string sanitizedBody = ConnectorSanitizer.SanitizeUntrustedText(decodedText);
-
         if (ConnectorSanitizer.ContainsSecretOrVault(decodedText, secretVault) ||
             ConnectorSanitizer.ContainsSecretOrVault(sanitizedBody, secretVault))
         {
@@ -877,21 +886,21 @@ public sealed class ConnectorGateway
 
     static bool ExceedsItemBound(string decodedText, int maxItems)
     {
-        if (string.IsNullOrEmpty(decodedText) || (decodedText[0] != '{' && decodedText[0] != '['))
-            return false;
+        var trimmed = decodedText.AsSpan().TrimStart();
+        if (trimmed.IsEmpty || trimmed[0] is not ('{' or '[')) return false;
         try
         {
             using var doc = JsonDocument.Parse(decodedText, new JsonDocumentOptions { MaxDepth = 32 });
-            var root = doc.RootElement;
-            if (root.ValueKind == JsonValueKind.Array)
-                return root.GetArrayLength() > maxItems;
-            if (root.ValueKind == JsonValueKind.Object &&
-                root.TryGetProperty("items", out var itemsEl) &&
-                itemsEl.ValueKind == JsonValueKind.Array)
-                return itemsEl.GetArrayLength() > maxItems;
+            return Exceeds(doc.RootElement);
         }
-        catch (JsonException) { }
-        return false;
+        catch (JsonException) { return true; }
+
+        bool Exceeds(JsonElement element)
+        {
+            if (element.ValueKind == JsonValueKind.Array)
+                return element.GetArrayLength() > maxItems || element.EnumerateArray().Any(Exceeds);
+            return element.ValueKind == JsonValueKind.Object && element.EnumerateObject().Any(p => Exceeds(p.Value));
+        }
     }
 
     static bool FixedTimeHexEquals(string a, string b) =>
@@ -904,7 +913,7 @@ public sealed class ConnectorGateway
         {
             if (!catalog.TryGetValue(connectorId, out var entry) || !entry.Descriptor.OwnerConfirmed)
                 return false;
-            if (entry.Confirmation is { } conf && (conf.RoomId != roomId || conf.ExpiresUtc <= now))
+            if (entry.Confirmation.RoomId != roomId || entry.Confirmation.ExpiresUtc <= now)
                 return false;
             return IsGrantAndEntitlementLiveLocked(grantId, now);
         }
