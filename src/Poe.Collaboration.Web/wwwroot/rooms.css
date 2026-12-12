@@ -617,3 +617,19 @@ legend {
   margin-top:1.45rem;
 }
 
+
+/* A04 alpha dashboard: shown only when the host mounts the alpha routes. */
+body:not([data-alpha=on]) [data-alpha-only] { display:none; }
+[data-alpha=on] #workspace-summary { display:none; }
+.alpha-banner { margin:0 0 1rem; padding:.6rem .8rem; border:1px solid var(--line); border-left:4px solid var(--green); border-radius:.4rem; }
+.alpha-banner[data-runtime=synthetic], .alpha-banner[data-runtime=mixed] { border-left-color:#8a5a00; background:#fff8e6; }
+.room-hold { margin:0 0 1rem; padding:.6rem .8rem; border-radius:.4rem; background:var(--amber); color:var(--ink); }
+.tag { border:1px solid var(--line); border-radius:999px; padding:0 .45rem; }
+.tag-synthetic { background:#fff8e6; border-color:#8a5a00; color:#5c3d00; }
+.guidance { display:block; color:var(--muted); }
+#alpha-roster { margin-top:1rem; }
+#alpha-roster li[data-enrollment=disabled] strong { text-decoration:line-through; }
+.agent-option { padding:.4rem 0; border-bottom:1px solid var(--line); }
+.agent-option[data-selectable=false] label { color:var(--muted); }
+#brief-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+#brief-form textarea { width:100%; }

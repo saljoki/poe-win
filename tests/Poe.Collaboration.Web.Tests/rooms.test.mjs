@@ -115,3 +115,4 @@ test('the event feed distinguishes host shutdown from an unknown provider result
   assert.equal(reasonLabel('hostStopped'),'Host stopped during the turn');
   assert.equal(reasonLabel('turnUnknown'),'Provider reported an unknown turn outcome');
 });
+import './alpha.test.mjs';

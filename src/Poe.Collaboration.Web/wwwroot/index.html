@@ -20,13 +20,16 @@
   <main>
     <header class="top"><span>Workspace <span aria-hidden="true">/</span> <span id="surface-crumb">Collaborate</span></span><span id="room-state" class="pill" hidden></span></header>
     <div id="workspace-tabs" class="surface-tabs" role="tablist" aria-label="Workspace surfaces"></div>
+    <p id="alpha-banner" class="alpha-banner" role="note" hidden></p>
     <div id="notice" role="alert" hidden></div>
     <div id="panel-collaborate" role="tabpanel" aria-labelledby="tab-collaborate">
       <div class="heading">
         <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title" tabindex="-1">Your workspace</h1></div>
         <div id="actions" class="actions"></div>
       </div>
+      <p id="room-hold" class="room-hold" role="status" hidden></p>
       <p id="empty" hidden>Select a room or create one to start a conversation.</p>
+      <section id="alpha-roster" class="surface-card" aria-labelledby="roster-title" hidden><h2 id="roster-title">Agents on this host</h2><ul id="alpha-agents" class="plain-list"></ul></section>
       <div id="room-content" class="room-content" hidden>
         <section class="conversation" aria-label="Conversation">
           <div class="section-heading"><h2>Conversation</h2><span id="count" role="status" aria-live="polite"></span></div>
@@ -34,12 +37,15 @@
           <div id="messages" role="list"></div>
           <form id="compose">
             <div class="compose-top"><label for="recipient">Send to</label><select id="recipient"></select></div>
-            <label for="message-kind">Message type</label><select id="message-kind"><option value="question">Question</option><option value="proposal">Proposal</option><option value="challenge">Challenge</option><option value="evidence">Evidence</option><option value="review">Review</option></select>
-            <label for="message">Message</label><textarea id="message" rows="3" maxlength="16384" required placeholder="Write a message…"></textarea>
+            <div id="message-kind-field"><label for="message-kind">Message type</label><select id="message-kind"><option value="question">Question</option><option value="proposal">Proposal</option><option value="challenge">Challenge</option><option value="evidence">Evidence</option><option value="review">Review</option></select></div>
+            <label for="message" id="message-label">Message</label><textarea id="message" rows="3" maxlength="16384" required placeholder="Write a message…"></textarea>
             <div class="submit-row"><span id="compose-state"></span><button type="submit" class="primary">Send message</button></div>
           </form>
         </section>
         <aside class="details" aria-label="Room details">
+          <section id="brief-section" data-alpha-only><h2>Brief</h2><p id="brief-text"></p><button type="button" id="edit-brief" hidden>Edit brief</button>
+            <form id="brief-form" hidden><label for="brief-edit">Room brief</label><textarea id="brief-edit" rows="5" required></textarea>
+              <div class="submit-row"><button type="button" id="brief-discard">Discard changes</button><button type="submit" class="primary">Save brief</button></div></form></section>
           <section><h2>Participants</h2><ul id="participants"></ul></section>
           <section><h2>Room budget</h2><dl id="budget"></dl></section>
           <section id="outcome" hidden><h2>Final synthesis</h2><p id="synthesis"></p><h3>Unresolved disagreements</h3><ul id="disagreements"></ul></section>
@@ -58,7 +64,9 @@
   <form id="create"><header class="dialog-heading"><h2 id="create-title">New room</h2><button type="button" id="dismiss">Close</button></header>
     <label for="title">Room name</label><input id="title" required maxlength="256" autocomplete="off">
     <label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option></select>
-    <fieldset><legend>Participants</legend><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
+    <p id="create-runtime" class="placeholder" hidden></p>
+    <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="4" placeholder="What should the agents assess? Non-sensitive text only: no keys, tokens or client data."></textarea></div>
+    <fieldset><legend id="participants-legend">Participants</legend><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
     <fieldset><legend>Room budget</legend><div class="form-grid">
       <label>Rounds<input type="number" id="rounds" min="1" max="3" value="3" required></label>
       <label>Total turns<input type="number" id="turns" min="2" max="7" value="7" required></label>

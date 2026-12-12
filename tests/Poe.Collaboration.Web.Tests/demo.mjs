@@ -6,7 +6,8 @@ import {fakeRoomService} from './fake.mjs';
 
 const assets=new Map([['/collaboration/',['index.html','text/html']],['/collaboration/rooms.css',['rooms.css','text/css']],
   ['/collaboration/rooms.js',['rooms.js','text/javascript']],['/collaboration/api.mjs',['api.mjs','text/javascript']],
-  ['/collaboration/workspace.mjs',['workspace.mjs','text/javascript']],['/collaboration/surfaces.mjs',['surfaces.mjs','text/javascript']]]);
+  ['/collaboration/workspace.mjs',['workspace.mjs','text/javascript']],['/collaboration/surfaces.mjs',['surfaces.mjs','text/javascript']],
+  ['/collaboration/alpha.mjs',['alpha.mjs','text/javascript']],['/collaboration/alpha-ui.mjs',['alpha-ui.mjs','text/javascript']]]);
 export async function demo(options={}) {
   const session=randomUUID(); let login=randomUUID(), origin, handle;
   const server=createServer(async (req,res)=>{
@@ -57,7 +58,7 @@ export async function demo(options={}) {
       const chunks=[];let n=0;
       for await (const part of req) {n+=part.length;if (n>1048576) {res.writeHead(413,headers).end();return;} chunks.push(part);}
       const request=new Request(url,{method:req.method,headers:req.headers,body:n?Buffer.concat(chunks):undefined});
-      const response=await handle(request,auth);
+      const response=options.alpha && url.pathname.startsWith('/api/v1/collaboration/alpha/') ? await options.alpha(request,auth) : await handle(request,auth);
       res.writeHead(response.status,{...headers,'Content-Type':'application/json'}).end(await response.text());
     } catch { if (!res.headersSent) res.writeHead(400);res.end(); }
   });
