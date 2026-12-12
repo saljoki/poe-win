@@ -368,9 +368,16 @@ internal static class NativeSeatChecks
     sealed class FaultyStore(bool readThrows, bool beginThrows, bool endThrows, SeatUsageHoldState? state = null) : ISeatUsageHold
     {
         public int Begins, Ends;
+        public Action? OnBegin;
         public SeatUsageHoldState Read() => readThrows ? throw new IOException("read") : state!;
-        public SeatUsageAdmission TryBegin(Guid owner, Guid launch) { Begins++; return beginThrows ? throw new IOException("begin") : SeatUsageAdmission.Admitted; }
+        public SeatUsageAdmission TryBegin(Guid owner, Guid launch) { Begins++; OnBegin?.Invoke(); return beginThrows ? throw new IOException("begin") : SeatUsageAdmission.Admitted; }
         public void End(Guid launch, bool usageLimited) { Ends++; if (endThrows) throw new IOException("end"); }
+    }
+
+    sealed class StepClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now = now;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     static async Task StoreFaults(Action<bool, string> check)
@@ -413,6 +420,22 @@ internal static class NativeSeatChecks
             var store = new FaultyStore(false, false, false, state);
             var r = await NativeSeats.ForCheck(a, broker.Run, store).InvokeAsync(Turn(a.Seat.AgentId), default);
             check(r.Status == TurnStatus.UsageLimited && broker.Calls == 0 && store.Begins == 0, "store: a " + name + " record admits nothing");
+        }
+        // The admission write takes time: cancellation and the deadline are checked again before launch.
+        {
+            var clock = new StepClock(DateTimeOffset.UtcNow);
+            var turn = Turn(a.Seat.AgentId, seconds: 60);
+            var broker = new Broker((_, _) => Task.FromResult(R(TurnStatus.Success, null, "ok")));
+            var store = new FaultyStore(false, false, false, clear) { OnBegin = () => clock.Now = turn.DeadlineUtc.AddSeconds(1) };
+            var r = await NativeSeats.ForCheck(a, broker.Run, store, clock).InvokeAsync(turn, default);
+            check(r.Status == TurnStatus.TimedOut && broker.Calls == 0 && store.Ends == 1, "seam: a deadline passed during admission launches nothing and ends the launch");
+        }
+        {
+            using var cts = new CancellationTokenSource();
+            var broker = new Broker((_, _) => Task.FromResult(R(TurnStatus.Success, null, "ok")));
+            var store = new FaultyStore(false, false, false, clear) { OnBegin = cts.Cancel };
+            var r = await NativeSeats.ForCheck(a, broker.Run, store).InvokeAsync(Turn(a.Seat.AgentId), cts.Token);
+            check(r.Status == TurnStatus.Cancelled && broker.Calls == 0 && store.Ends == 1, "seam: a cancellation during admission launches nothing and ends the launch");
         }
         Refuses<ArgumentNullException>(() => NativeSeats.Activated(a, null!), "seam: an activated seat needs a hold store");
         Refuses<ArgumentNullException>(() => NativeSeats.Activated(null!, new FaultyStore(false, false, false, clear)), "seam: an activated seat needs an activation");
