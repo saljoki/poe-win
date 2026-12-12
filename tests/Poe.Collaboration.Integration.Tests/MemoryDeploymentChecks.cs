@@ -63,12 +63,19 @@ internal static class MemoryDeploymentChecks
                 if (item is DirectoryInfo d) d.SetAccessControl((DirectorySecurity)acl);
                 else ((FileInfo)item).SetAccessControl((FileSecurity)acl);
             }
-            var original = ReadAcl();
             var shared = ReadAcl();
+            var original = shared.GetSecurityDescriptorBinaryForm();
             shared.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
                 FileSystemRights.Read, AccessControlType.Allow));
             WriteAcl(shared);
-            try { check(); } finally { WriteAcl(original); }
+            try { check(); }
+            finally
+            {
+                // SetAccessControl persists only sections marked as modified.
+                var restore = ReadAcl();
+                restore.SetSecurityDescriptorBinaryForm(original, AccessControlSections.Access);
+                WriteAcl(restore);
+            }
         }
         else
         {
