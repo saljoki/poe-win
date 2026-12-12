@@ -1,0 +1,26 @@
+<Project>
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)../../obj/Memory/</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath>$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+    <BaseOutputPath>$(MSBuildThisFileDirectory)../../bin/Memory/</BaseOutputPath>
+  </PropertyGroup>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);MEMORY_WEB_TESTS_RUNNER</DefineConstants>
+    <StartupObject>Poe.Collaboration.Web.Tests.Features.Memory.MemoryWebTestEntry</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="MemoryEndpointChecks.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../../src/Poe.Collaboration.Web/Poe.Collaboration.Web.csproj" />
+    <ProjectReference Include="../../../../src/Poe.Contracts/Poe.Contracts.csproj" />
+  </ItemGroup>
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+</Project>
