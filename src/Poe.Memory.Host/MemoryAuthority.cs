@@ -60,6 +60,9 @@ public interface IMemoryFreshness
     void Advance(MemoryCheckpoint expected, MemoryCheckpoint next);
 }
 
+// Supplied by the independent operator, separately from the endpoint returning the checkpoint.
+public enum MemoryOpenMode { Reopen, ProvisionNew }
+
 public abstract record MemoryRevision
 {
     private MemoryRevision() { }
