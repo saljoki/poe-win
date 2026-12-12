@@ -236,8 +236,15 @@ const shots = process.env.ALPHA_SHOTS;
       if (failure === '401') await shot(page, 'desktop-08-withheld-unauthorized');
       if (!['featureRemoved', 'staleReceipt'].includes(failure)) {
         await page.unroute('**/api/v1/collaboration/alpha/**');
+        // Nothing read before the loss is reused: the transcript is read again from the start after recovery.
+        await page.route('**/alpha/rooms/*/messages?*', async route => {
+          const r = await route.fetch(), b = await r.json();
+          for (const m of b.data.items) m.content = m.content.replace('Planner independent assessment', 'Reloaded assessment');
+          await route.fulfill({ response: r, json: b });
+        });
         await tick(page);
-        await page.locator('#messages').getByText('Planner independent assessment', { exact: false }).waitFor();
+        await page.locator('#messages').getByText('Reloaded assessment', { exact: false }).waitFor();
+        assert.equal(await page.locator('#messages').getByText('Planner independent assessment', { exact: false }).count(), 0);
         assert.equal(await page.locator('#notice').isHidden(), true);
       }
       await close();
@@ -258,6 +265,11 @@ const shots = process.env.ALPHA_SHOTS;
       const starts = posts.filter(p => p.url.endsWith('/start'));
       assert.equal(starts.length, 2);
       assert.equal(starts[0].body.data.idempotencyKey, starts[1].body.data.idempotencyKey);
+      // Two submissions of the steer form in one task send one request.
+      await page.getByRole('textbox', { name: 'Steering message' }).fill('Once only');
+      await page.evaluate(() => { const f = document.getElementById('compose'); f.requestSubmit(); f.requestSubmit(); });
+      await page.locator('#messages').getByText('Once only').waitFor();
+      assert.equal(posts.filter(p => p.url.endsWith('/steer')).length, 1);
       // Double activation while a request is in flight sends one request.
       await page.route('**/alpha/rooms/*/pause', async route => { await new Promise(r => setTimeout(r, 300)); await route.continue(); });
       await page.getByRole('button', { name: 'Pause' }).dblclick();
