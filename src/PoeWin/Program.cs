@@ -527,7 +527,7 @@ internal static class RoomsPilot
             throw new InvalidDataException("Rooms requires a loopback port and two distinct SHA-256 certificate pins.");
     }
 
-    static void CheckPrivate(FileSystemInfo item)
+    internal static void CheckPrivate(FileSystemInfo item)
     {
         for (var dir = item as DirectoryInfo ?? ((FileInfo)item).Directory; dir != null; dir = dir.Parent)
             if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
