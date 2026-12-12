@@ -204,8 +204,7 @@ public sealed partial class SqliteRoomStore
         foreach (var entry in appended)
         {
             AlphaWrite(q, roomId, entry);
-            if (entry is { Kind: PeerEventKind.Settled, Status: TurnStatus.Unknown, ItemId: { } itemId })
-                AlphaQuarantineSeat(q, prior.Room, state[itemId].Item.To);
+            AlphaRecordHold(q, prior.Room, state, entry);
         }
         q.Execute("UPDATE alpha_rooms SET holds=$1 WHERE id=$2 AND owner=$3", holds ? 1 : 0, roomId, prior.OwnerId);
         return new(prior.OwnerId, prior.Room with { Brief = state.Room.Brief, Budget = state.Room.Budget }, state, events);
@@ -223,14 +222,30 @@ public sealed partial class SqliteRoomStore
         q.Number("SELECT EXISTS(SELECT 1 FROM alpha_quarantine WHERE (kind=0 AND id=$1) OR (kind=1 AND id=$2))",
             seat, AlphaAccount(config, seat)) != 0;
 
-    static void AlphaQuarantineSeat(Queries q, AlphaRoomCreate config, Guid seat)
+    // Keep the old seat (0) and account (1) rows so a rollback still enforces every
+    // hold. Additional account rows distinguish a usage limit (2) from sign-in (3).
+    static void AlphaRecordHold(Queries q, AlphaRoomCreate config, PeerState state, PeerEvent entry)
     {
+        if (entry is not { Kind: PeerEventKind.Settled, ItemId: { } itemId,
+            Status: TurnStatus.Unknown or TurnStatus.UsageLimited or TurnStatus.AuthRequired }) return;
+        var seat = state[itemId].Item.To;
+        var account = AlphaAccount(config, seat);
         q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(0,$1)", seat);
-        q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(1,$1)", AlphaAccount(config, seat));
+        q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(1,$1)", account);
+        if (entry.Status == TurnStatus.UsageLimited)
+            q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(2,$1)", account);
+        if (entry.Status == TurnStatus.AuthRequired)
+            q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(3,$1)", account);
     }
 
-    internal Task<bool> AlphaAccountQuarantinedAsync(Guid account, CancellationToken ct) => Transaction(ct, false, q =>
-        q.Number("SELECT EXISTS(SELECT 1 FROM alpha_quarantine WHERE kind=1 AND id=$1)", account) != 0);
+    internal Task<TurnStatus?> AlphaAccountHoldAsync(Guid account, CancellationToken ct) => Transaction<TurnStatus?>(ct, false, q =>
+        q.Number("SELECT coalesce(max(kind),0) FROM alpha_quarantine WHERE id=$1 AND kind BETWEEN 1 AND 3", account) switch
+        {
+            3 => TurnStatus.AuthRequired,
+            2 => TurnStatus.UsageLimited,
+            1 => TurnStatus.Unknown,
+            _ => null
+        });
 
     internal bool AlphaCanDispatch(Guid owner, Guid roomId, Guid seat) => Transaction(CancellationToken.None, false, q =>
     {
@@ -242,10 +257,14 @@ public sealed partial class SqliteRoomStore
 
     internal Task AlphaRecoverAsync(DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
     {
-        var active = q.Rows("SELECT owner,id FROM alpha_rooms WHERE holds=1").ToArray();
-        foreach (var row in active)
+        // Earlier Alpha builds only indexed Unknown. Rebuild missing holds from
+        // retained history, including cancelled rooms, before admitting any work.
+        var rooms = q.Rows("SELECT owner,id,holds FROM alpha_rooms").ToArray();
+        foreach (var row in rooms)
         {
             var prior = AlphaLoad(q, Guid.Parse((string)row[0]), Guid.Parse((string)row[1]), ct: ct);
+            foreach (var entry in prior.Events) AlphaRecordHold(q, prior.Room, prior.State, entry);
+            if ((long)row[2] == 0) continue;
             var recovery = PeerCoordinator.RecoveryEvents(prior.State, now, pauseBetweenClaims: true);
             if (!recovery.IsEmpty) AlphaAppend(q, prior, recovery);
         }
