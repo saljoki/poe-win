@@ -1,0 +1,118 @@
+# Poe Alpha 0.1 on Windows: troubleshooting
+
+This page is the companion to [alpha-onboarding.md](alpha-onboarding.md). Find the message you see, then do what the fix says. If nothing here matches, stop, keep the machine as it is, and post `summary.txt` from `collect-evidence` (not raw logs or captures) on the release issue.
+
+**General rules**
+
+- Never fix a refusal by loosening access rules, turning off a check, copying sign-in files between accounts or adding an API key. The refusals are deliberate.
+- Run checks again after each fix: `dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- preflight`.
+- Nothing on this page has been exercised by the builder on Windows. Treat each fix as an **OWNER GATE**: confirm that it worked, and note what you did.
+
+## Package and installer
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| `NOT TRUSTED identity.unconfirmed` | The files match `SHA256SUMS`, but you gave no release-page hash. | Copy the `SHA256SUMS` hash from the trusted release page and run `verify-package` again with it. |
+| `NOT TRUSTED identity.mismatch` | `SHA256SUMS` is not the one that was published. | Do not install. Delete the folder, download again from the release page and check that you copied the hash for the same version. |
+| `NOT TRUSTED package.hash`, `package.extra`, `package.missing-file` or `package.link` | A file was changed, added, removed or replaced by a link after the package was built. | Delete the folder and unpack the zip again into a new, empty folder under your profile. Do not unpack over an earlier version. |
+| `NOT TRUSTED sums.format`, `sums.encoding` or `sums.path` | `SHA256SUMS` was edited, or it was saved with Windows line endings or a byte-order mark. | Use the original file from the package. Never edit it. |
+| `NOT TRUSTED payload.framework` | The package holds `PoeWin.dll`. It is a framework-dependent build that the installer refuses. | Use the single-file Windows x64 package (`dotnet publish ... -r win-x64`). |
+| `Use x64 Windows PowerShell.` | You used 32-bit PowerShell. | Open **Windows PowerShell** (not "(x86)") as administrator. |
+| `Framework-dependent payload refused` | As for `payload.framework`. | As for `payload.framework`. |
+| `Unrecognized installation at C:\Program Files\PoeWin` | Something else, or an early untagged pilot, is installed there. | Use a fresh disposable VM. On a machine you must keep, see README "untagged pilot" before removing anything. |
+| `Worker identity is unrecognized` or `Recorded worker account is missing` | The `PoeWinWorker` account was changed or deleted outside the installer. | Do not recreate the account by hand. Restore the VM snapshot, or run `Uninstall.ps1` and install again. |
+| `Refusing an administrator worker.` | Someone added `PoeWinWorker` to Administrators. | Remove it from Administrators, then run the installer again. |
+| A task "without this installation's ownership tag" | An older Poe task exists. | Inspect the task's action in Task Scheduler and delete only old Poe tasks. Then install again. |
+| `install.trusted FAIL` in preflight | The installed `PoeWin.exe` is not the one you verified. | Run `Install.ps1` again with the verified package and the checkout at its commit. |
+
+## Port
+
+The Rooms host listens on `127.0.0.1` only, on the port in `pilot.json` (8741 in the guide).
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| `rooms.port WARN ... in use` while the host is **stopped** | Another program uses the port, or an old host is still running. | Check with `Get-NetTCPConnection -LocalPort 8741 -State Listen \| Select OwningProcess` and then `Get-Process -Id <id>`. If it is an old `PoeWin.exe rooms`, stop it (onboarding C5). Otherwise choose another port from 1024 to 65535, change `Port` in `pilot.json` (keep its owner) and open the new address. |
+| The host window shows an address-in-use error at start | As above. | As above. |
+| `Rooms requires a loopback port and two distinct SHA-256 certificate pins.` | `Port` is below 1024 or above 65535, or the pins are wrong. | See the configuration section below. |
+| The browser cannot connect | The host is not running, or it stopped at sign-out or reboot. | Start it again (C5). The host does not start by itself. |
+
+No firewall rule is needed, because loopback traffic does not leave the machine. Do not open the port to the network.
+
+## Permissions and the configuration file
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| `Rooms configuration requires a private owner and DACL.` | `rooms` or `pilot.json` is owned by your own account, inherits rules from `Program Files`, or grants access to an account other than the host, SYSTEM or Administrators. | Repeat onboarding C2 for the folder. For the file, run `icacls '<path>\pilot.json' /setowner '*S-1-5-32-544'`. Check with `icacls` that only SYSTEM, Administrators and `poe-rooms` appear. |
+| `Linked Rooms configuration` or `Linked Rooms configuration directory.` | `rooms` or `pilot.json` is a link or junction. | Delete the link and create a real folder and file. |
+| `Rooms data requires an existing private parent.` | The host could not create `rooms\data`. | Check that C2 gave `poe-rooms` the `(AD)` right on `rooms`. If you created `data` yourself, it must be owned by a trusted account, and only trusted accounts may have access, with write access for `poe-rooms`. |
+| `Invalid Rooms configuration.`, or `rooms.config FAIL config.json` | The JSON is malformed, repeats a member or starts with a byte-order mark. | Write it again with `[IO.File]::WriteAllText` (onboarding C4), not `Set-Content -Encoding UTF8` and not Notepad's "UTF-8 with BOM". |
+| `rooms.config FAIL config.member` | The file has a misspelt member. Names are case-sensitive: `Enabled`, `Port`, `ServerCertificate`, `OperatorCertificate`. | Correct the spelling. |
+| `Rooms Features requires ConfigVersion 2.` or `Unsupported Rooms feature combination` | `Features` was used without `"ConfigVersion": 2`, or with switches this host does not accept. | Use only `SyntheticRoom` (optionally with `Artifacts`). Use no feature switches at all when seats are configured. |
+| `Rooms pilot disabled.` and the host exits | `pilot.json` is missing, or `"Enabled": false`. | Expected when Rooms is off. |
+| Cannot read `pilot.json` in preflight | Preflight was not elevated. | Run it from a **Run as administrator** window. |
+| The drill says it is run from a folder that other accounts can change (exit 2) | The checkout is in a shared folder such as `C:\src`. | Clone it under `C:\Users\<you>`. |
+
+## Certificates and the browser
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| `Rooms server certificate with SHA-256 pin ... was not found in CurrentUser/My.` | The server certificate was created in the wrong account's store, or the pin is wrong. | Create it in the window that runs **as `poe-rooms`** (C3), then copy the pin again from the exported `.cer`. |
+| `Rooms requires a valid pinned server-auth certificate for 127.0.0.1.` | The certificate lacks the `127.0.0.1` address or Server Authentication, has expired or has no private key. | Create a new certificate with the exact C3 command and update `ServerCertificate`. |
+| The browser warns that the connection is not private | You did not trust the server certificate in your own account. | Import `poe-rooms-server.cer` into **your** Trusted Root store (C3). Do not click through the warning. |
+| The browser does not offer a certificate, or the host rejects the connection | The operator certificate is missing from your store, lacks Client Authentication, or does not match `OperatorCertificate`. | Run preflight. `cert.operator` says which. Create the certificate again in a **non-elevated** window and update the pin. |
+| The certificate has expired after 90 days | Expected. | Create new certificates (C3), update both pins and restart the host. |
+
+## Sign-in and authentication (seats)
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| `seat_busy` in the drill summary | Something still runs as a seat account. You switched user or locked the screen instead of signing out. | Sign in as the seat and **Sign out** from Start. Or restart the VM, then start the host again. |
+| `stopped at identity` or `pin`; `clients.* FAIL` in preflight | The client is not the pinned build. The client may have updated itself, or the wrong file was unpacked. | Delete the client folder and repeat release.md step 3. Never run a client from your own account. |
+| `NO PROBE CAPTURE` | The installation is older than the checkout, or a seat task cannot start (wrong password, disabled task). | Install from this checkout (B2), then enrol again (release.md step 5). |
+| The client asks you to sign in during a turn, or the room shows `AuthRequired` | The seat's vendor sign-in has expired or was signed out. | Sign in to Windows as that seat, start the client by its full path, sign in with **your subscription**, then sign out of Windows fully. |
+| The client offers an API key, a cloud project or "log in with API key" | Wrong sign-in route. | Choose the subscription or browser sign-in only. If the client gives no other choice, stop and report it. |
+| The host refuses with a consent or accepted-risk message | `OperatorConsentUtc` is missing, lies in the future or lacks the `Z`. Or the Codex seat lacks `codex.apply_patch_reads`. | Print the time with the command in release.md step 7. Add the risk only after reading it. |
+| The host says its account is an administrator | `poe-rooms` is in Administrators. | Remove it from Administrators. |
+
+## A paid route or a purchase prompt appears
+
+Stop at once and do not accept. Then:
+
+1. Cancel the room in the dashboard, or close the host window.
+2. Run preflight. `env.routes WARN` lists any API-key, cloud-route or proxy **variable names** set for your account or the machine, without their values. Remove them in System Properties, Environment Variables, both user and system, then sign the seats out and back in.
+3. For Antigravity, check that **AI Credit Overages** is **Never** and that **Use AI Credits** is off, then run `enrollment-check` again ([google.md](google.md#3-enrollment-check-and-record)).
+4. Compare your usage and credit pages with the values you noted before. Report any change on the release issue.
+
+## Quotas and usage limits
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| A turn ends with a usage-limit message, or a room pauses after a limit | Your subscription quota for that client is used up. | Stop the pilot. Note the time and the vendor's reset time. Do not switch to an API key or buy credits to continue. Run again after the reset. |
+| Antigravity seat shows `UsageLimited` in every room | The usage hold is working: after a limit, the seat launches nothing until the host releases it. | Expected. Only release it once the quota has reset and you have reviewed the hold. Do not release it during the pilot. |
+| Usage pages show more use than the turns you ran | Something else used the subscription, or a turn ran twice. | Stop. Keep `summary.txt` and the usage screenshots, and report them. |
+
+## Rooms that pause or stop
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| A room paused with `hostStopped` | The host stopped (or you signed out or rebooted) during a turn. | Read the transcript, then resume. The same slot is tried again with a fresh turn. |
+| A room paused with `turnUnknown` or `recoveredUnknown` | Poe could not confirm how a turn ended. | Read the transcript and the drill summary before resuming. Do not resume on a guess. |
+| Repeated scheduler warnings in the host window | Another process holds the database, or the store has a problem. | Stop the host, check that no other `PoeWin.exe rooms` runs, then start it again. |
+| `Rooms requires SQLite 3.37.0 or later for STRICT tables.` | Windows' built-in SQLite is too old. | Update Windows 11. The guide needs a current Windows 11 Pro. |
+
+## Rollback
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| After rollback, the host refuses `ConfigVersion` or `Features` | Older versions do not know these members. | Remove both from `pilot.json` (keep its owner). |
+| After rollback, the database refuses `hostStopped` or `turnUnknown` | The newer version recorded reasons that the older one cannot read. | Stop the host. Restore the `rooms\data` backup taken before the upgrade (onboarding H1), then start again. A program rollback alone cannot undo this. |
+| The installer refuses the older package | It is from an earlier installer generation (framework-dependent). | Roll back only to single-file packages of this generation. Otherwise restore the VM snapshot. |
+| Seats fail with `worker.image` after a rollback or upgrade | The seat records name the previous program. | Enrol the seats again (release.md step 5). |
+
+## The checking tool itself
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| `Could not run: ...` and exit 2 | Wrong options, or the evidence folder already exists. | Check the command against the guide. `collect-evidence` never overwrites, so choose a new `--out` or leave it out. |
+| `Evidence still names this user or machine; nothing was written.` | A detail would have included your user or machine name. | Nothing was written. Report the check ID (not the text) on the release issue. |
+| `dotnet` not found | The .NET SDK is not installed. | Install the x64 .NET 10 SDK, or use the PowerShell-only hash check in onboarding B1. |
