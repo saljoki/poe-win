@@ -227,7 +227,15 @@ internal static class OllamaAdmissionChecks
             var bytes = File.ReadAllBytes(approvalPath);
             File.WriteAllBytes(approvalPath, [.. bytes, .. Enumerable.Repeat((byte)' ', 40000)]);
             CheckAndReset("oversize", Inspect() == null);
-            CheckAndReset("relative", With(turn, Path.GetRelativePath(Environment.CurrentDirectory, policies)).Inspect(agent.AgentId, turn.TurnId, digest) == null);
+            // The Windows runner can put the checkout and the fixture on different drives.
+            // Resolve "." to the real approval directory so a missing file cannot mask this check.
+            var previousDirectory = Environment.CurrentDirectory;
+            try
+            {
+                Environment.CurrentDirectory = policies;
+                CheckAndReset("relative approval directory", With(turn, ".").Inspect(agent.AgentId, turn.TurnId, digest) == null);
+            }
+            finally { Environment.CurrentDirectory = previousDirectory; }
             Write(approvalPath, ApproveRecord(config, target: room with { Version = room.Version + 1 }));
             CheckAndReset("subject room version", Inspect() == null);
             Write(approvalPath, ApproveRecord(config, sha: new string('0', 64)));
