@@ -57,6 +57,7 @@
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Poe.Collaboration.Engine": "[1.0.0, )",
           "Poe.Contracts": "[1.0.0, )"
         }
       },

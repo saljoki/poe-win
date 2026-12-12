@@ -1,0 +1,226 @@
+using System.Collections.Immutable;
+using Poe.Collaboration.Engine.Peer;
+using Poe.Contracts;
+
+namespace Poe.Collaboration.Store;
+
+/// <summary>Durable operator rooms for the single-host alpha. The host supplies authenticated callers,
+/// current roster bindings, a bounded turn adapter and its live dispatch policy.</summary>
+public sealed class AlphaRoomService : IAlphaRoomService
+{
+    readonly SqliteRoomStore store;
+    readonly IPeerPolicy policy;
+    readonly Func<Caller, AlphaRoomCreate, IEnumerable<IPeerAgent>> bindAgents;
+    readonly Func<string, bool> containsCredential;
+    readonly TimeProvider clock;
+    readonly Func<AlphaRoomCreate, PeerState, PeerSchedule?> schedule;
+    readonly Func<Caller, AlphaRoomCreate, CancellationToken, Task>? authorizeStart;
+    readonly SemaphoreSlim operations = new(1, 1);
+    bool attached;
+    bool recovered;
+    (Guid RoomId, PeerCoordinator Coordinator)? bound;
+
+    public AlphaRoomService(SqliteRoomStore store, IPeerPolicy policy, Func<Caller, AlphaRoomCreate, IEnumerable<IPeerAgent>> bindAgents,
+        Func<string, bool> containsCredential, TimeProvider? clock = null, Func<AlphaRoomCreate, PeerState, PeerSchedule?>? schedule = null,
+        Func<Caller, AlphaRoomCreate, CancellationToken, Task>? authorizeStart = null)
+    {
+        this.store = store ?? throw new ArgumentNullException(nameof(store));
+        this.policy = policy ?? throw new ArgumentNullException(nameof(policy));
+        this.bindAgents = bindAgents ?? throw new ArgumentNullException(nameof(bindAgents));
+        this.containsCredential = containsCredential ?? throw new ArgumentNullException(nameof(containsCredential));
+        this.clock = clock ?? TimeProvider.System;
+        this.schedule = schedule ?? Roundtable;
+        this.authorizeStart = authorizeStart;
+    }
+
+    public async Task RecoverAsync(CancellationToken ct)
+    {
+        if (Volatile.Read(ref recovered)) return;
+        await operations.WaitAsync(ct);
+        try
+        {
+            if (recovered) return;
+            if (!attached)
+            {
+                await store.AttachAlphaAsync(ct);
+                attached = true;
+            }
+            await store.AlphaRecoverAsync(clock.GetUtcNow(), ct);
+            Volatile.Write(ref recovered, true);
+        }
+        finally { operations.Release(); }
+    }
+
+    public async Task<AlphaRoomSnapshot> CreateAsync(Caller owner, AlphaRoomCreate room, Guid idempotencyKey, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Validate(room, idempotencyKey);
+        await RecoverAsync(ct);
+        return await store.AlphaCreateAsync(actor, room with
+        {
+            Revisions = room.Revisions.IsDefault ? [] : room.Revisions,
+            AccountIds = room.AccountIds.IsDefault ? [] : room.AccountIds
+        }, idempotencyKey, clock.GetUtcNow(), ct);
+    }
+
+    public async Task<ImmutableArray<AlphaRoomSnapshot>> ListAsync(Caller owner, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        await RecoverAsync(ct);
+        return await store.AlphaListAsync(actor, ct);
+    }
+
+    public async Task<AlphaRoomSnapshot> GetAsync(Caller owner, Guid roomId, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Require(roomId != Guid.Empty);
+        await RecoverAsync(ct);
+        return await store.AlphaGetAsync(actor, roomId, ct);
+    }
+
+    public async Task<bool> IsQuarantinedAsync(Guid accountId, CancellationToken ct)
+    {
+        Require(accountId != Guid.Empty);
+        await RecoverAsync(ct);
+        return await store.AlphaAccountQuarantinedAsync(accountId, ct);
+    }
+
+    public async Task<AlphaRoomSnapshot> CommandAsync(Caller owner, Guid roomId, long expectedVersion, Guid idempotencyKey,
+        AlphaRoomCommand command, string? note, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Require(roomId != Guid.Empty && idempotencyKey != Guid.Empty && expectedVersion > 0 && Enum.IsDefined(command));
+        Require(command is AlphaRoomCommand.EditBrief or AlphaRoomCommand.Steer ? note is { Length: <= 4096 } : note is null);
+        if (command == AlphaRoomCommand.Steer) Require(!string.IsNullOrWhiteSpace(note));
+        if (note is not null)
+        {
+            AlphaRoomText.Validate(note, 4096);
+            Screen(note);
+        }
+        await RecoverAsync(ct);
+        await operations.WaitAsync(ct);
+        try
+        {
+            if (command is AlphaRoomCommand.Start or AlphaRoomCommand.Resume)
+            {
+                var check = await store.AlphaCheckCommandAsync(actor, roomId, expectedVersion, idempotencyKey, command, note, ct);
+                if (check.Replay) return check.Snapshot;
+                if (authorizeStart is not null) await authorizeStart(owner, check.Snapshot.Room, ct);
+            }
+
+            Task<(AlphaRoomSnapshot Snapshot, bool Changed)> Commit(CancellationToken token) =>
+                store.AlphaCommandAsync(actor, roomId, expectedVersion, idempotencyKey, command, note, clock.GetUtcNow(), token);
+
+            if (bound is { } running && running.RoomId == roomId)
+                return await running.Coordinator.CommitOperatorAsync(roomId,
+                    command is AlphaRoomCommand.Pause or AlphaRoomCommand.Cancel, Commit, ct);
+            return (await Commit(ct)).Snapshot;
+        }
+        finally { operations.Release(); }
+    }
+
+    // The host calls this after waiting for its pump to settle the in-flight turn.
+    public async Task PauseForHostStopAsync(CancellationToken ct)
+    {
+        await RecoverAsync(ct);
+        await operations.WaitAsync(ct);
+        try { await store.AlphaPauseForHostStopAsync(clock.GetUtcNow(), ct); }
+        finally { operations.Release(); }
+    }
+
+    public async Task<bool> StepAsync(Caller owner, Guid roomId, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Require(roomId != Guid.Empty);
+        await RecoverAsync(ct);
+
+        Task<bool> step;
+        await operations.WaitAsync(ct);
+        try
+        {
+            var room = await store.AlphaGetAsync(actor, roomId, ct);
+            if (room.State.State != PeerRoomState.Running && !room.State.OpenClaim.HasValue) return false;
+            if (bound is not { } active || active.RoomId != roomId)
+            {
+                // Recovery never calls the binder. Resolve live host bindings only for a running room.
+                if (room.State.OpenClaim.HasValue)
+                {
+                    await store.AlphaRecoverAsync(clock.GetUtcNow(), ct);
+                    return false;
+                }
+                var agents = bindAgents(owner, room.Room).ToArray();
+                Require(agents.Select(a => a.AgentId).Order().SequenceEqual(room.State.Room.Seats.Order()), ErrorCode.Denied);
+                var coordinator = new PeerCoordinator(store.BindAlphaLog(actor, roomId), new RoomPolicy(store, actor, policy),
+                    agents, containsCredential, clock, state => schedule(room.Room, state));
+                bound = active = (roomId, coordinator);
+            }
+            step = active.Coordinator.StepAsync(roomId, ct);
+        }
+        finally { operations.Release(); }
+        return await step;
+    }
+
+    // A deterministic fallback for standalone tests and trusted hosts without a mode scheduler.
+    static PeerSchedule? Roundtable(AlphaRoomCreate room, PeerState state)
+    {
+        var items = state.Items;
+        if (items.Any(i => i.Status != TurnStatus.Success) || items.Any(i => i.Item.Kind == PeerWorkKind.Synthesis)) return null;
+        var first = items[0].Item;
+        if (items.Count == room.Participants.Length)
+            return new(room.Participants[1].AgentId, PeerWorkKind.ReviewRequest, first.To, first.ItemId,
+                "Review the first assessment. Identify agreements and unresolved disagreements.");
+        return new(first.To, PeerWorkKind.Synthesis, Guid.Empty, null,
+            "Synthesize the assessments and peer review. Preserve unresolved disagreements.");
+    }
+
+    void Validate(AlphaRoomCreate room, Guid key)
+    {
+        Require(room is not null && room.RoomId != Guid.Empty && key != Guid.Empty);
+        Require(room!.Title is { Length: <= 256 } && !string.IsNullOrWhiteSpace(room.Title) && room.Brief is { Length: <= 4096 });
+        Require(room.Mode == "roundtable" && room.DeadlineMinutes is >= 0 and <= 60);
+        Require(!room.Participants.IsDefault && room.Participants.Length is >= 2 and <= 3);
+        foreach (var participant in room.Participants)
+        {
+            if (participant is null) throw new ContractException(ErrorCode.InvalidInput);
+            participant.Validate();
+            Screen(participant.Role);
+        }
+        Require(room.Participants.Select(p => p.AgentId).Distinct().Count() == room.Participants.Length);
+        Require(room.Revisions.IsDefaultOrEmpty || room.Revisions.Length == room.Participants.Length && room.Revisions.All(revision => revision > 0));
+        Require(room.AccountIds.IsDefaultOrEmpty || room.AccountIds.Length == room.Participants.Length &&
+            room.AccountIds.All(id => id != Guid.Empty) && room.AccountIds.Distinct().Count() == room.AccountIds.Length);
+        Require(room.Budget is not null && room.Budget.MaxWorkItems >= room.Participants.Length + 2 && room.Budget.MaxWorkItems <= 16 &&
+            room.Budget.MaxDelegations == 0);
+        room.Budget!.Validate();
+        AlphaRoomText.Validate(room.Title, 256);
+        AlphaRoomText.Validate(room.Brief, 4096);
+        Screen(room.Title);
+        Screen(room.Brief);
+    }
+
+    static Guid Owner(Caller owner) => owner is { ActorId: var id } && id != Guid.Empty && id != Message.SystemSenderId
+        ? id : throw new ContractException(ErrorCode.Unauthorized);
+
+    static void Require(bool condition, ErrorCode error = ErrorCode.InvalidInput)
+    {
+        if (!condition) throw new ContractException(error);
+    }
+
+    void Screen(string text)
+    {
+        bool sensitive;
+        try { sensitive = containsCredential(text); }
+        catch (Exception e) when (e is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
+        Require(!sensitive, ErrorCode.Denied);
+    }
+
+    sealed class RoomPolicy(SqliteRoomStore store, Guid owner, IPeerPolicy live) : IPeerPolicy
+    {
+        public ImmutableArray<string> Effective(Guid roomId, Guid agentId) => live.Effective(roomId, agentId);
+
+        public bool AuthorizeDispatch(Guid roomId, Guid agentId, WorkItem item, ImmutableArray<string> effective) =>
+            store.AlphaCanDispatch(owner, roomId, agentId) && live.AuthorizeDispatch(roomId, agentId, item, effective);
+
+        public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) => false;
+    }
+}

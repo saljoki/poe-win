@@ -1,0 +1,285 @@
+using System.Collections.Immutable;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Poe.Collaboration.Engine.Peer;
+using Poe.Contracts;
+
+namespace Poe.Collaboration.Store;
+
+public sealed partial class SqliteRoomStore
+{
+    const int AlphaRoomLimit = 32;
+    const int AlphaNoteLimit = 32;
+    const int AlphaControlLimit = 96;
+    // Each committed resume can add one system pause. Allow both, all operator notes, up to
+    // four events per dispatch, and the opening and terminal batches. Keep a final reserve
+    // so an operator can always cancel and an in-flight claim can always settle or recover.
+    const int AlphaEventLimit = 384;
+    const int AlphaEventBytes = 128 * 1024;
+    int alphaAttached;
+
+    static bool AlphaSchemaExists(Queries q) =>
+        q.Number("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='alpha_format')") != 0;
+
+    internal Task AttachAlphaAsync(CancellationToken cancellation)
+    {
+        Require(Interlocked.CompareExchange(ref alphaAttached, 1, 0) == 0, ErrorCode.Unavailable);
+        try
+        {
+            return Transaction(cancellation, true, q =>
+            {
+                if (!AlphaSchemaExists(q)) ApplySchema(q, "alpha-rooms.sql");
+                Require(q.Number("SELECT count(*) FROM alpha_format WHERE version=1") == 1, ErrorCode.UnsupportedVersion);
+                return true;
+            });
+        }
+        catch
+        {
+            Interlocked.Exchange(ref alphaAttached, 0);
+            throw;
+        }
+    }
+
+    static byte[] AlphaEncode<T>(T data) => JsonSerializer.SerializeToUtf8Bytes(data);
+    static T AlphaDecode<T>(object value) where T : class
+    {
+        try { return JsonSerializer.Deserialize<T>((byte[])value) ?? throw new ContractException(ErrorCode.Unavailable); }
+        catch (JsonException) { throw new ContractException(ErrorCode.Unavailable); }
+    }
+
+    static string AlphaDigest<T>(T payload) => Convert.ToHexStringLower(SHA256.HashData(AlphaEncode(payload)));
+
+    static AlphaRoomSnapshot AlphaLoad(Queries q, Guid owner, Guid roomId, long version = AlphaEventLimit,
+        CancellationToken ct = default)
+    {
+        var row = q.One("SELECT data FROM alpha_rooms WHERE owner=$1 AND id=$2", owner, roomId)
+            ?? throw new ContractException(ErrorCode.NotFound);
+        var config = AlphaDecode<AlphaRoomCreate>(row[0]);
+        var events = ImmutableArray.CreateBuilder<PeerEvent>();
+        foreach (var entry in q.Rows("SELECT data FROM alpha_events WHERE room=$1 AND seq<=$2 ORDER BY seq", roomId, version))
+        {
+            ct.ThrowIfCancellationRequested();
+            events.Add(AlphaDecode<PeerEvent>(entry[0]));
+        }
+        var history = events.ToImmutable();
+        var state = PeerState.Fold(history);
+        Require(config.RoomId == roomId && state.Room.RoomId == roomId, ErrorCode.Unavailable);
+        return new(owner, config with { Brief = state.Room.Brief, Budget = state.Room.Budget }, state, history);
+    }
+
+    static AlphaRoomSnapshot? AlphaReplay(Queries q, Guid owner, string scope, Guid key, string digest, CancellationToken ct)
+    {
+        var row = q.One("SELECT digest,room,version FROM alpha_receipts WHERE owner=$1 AND scope=$2 AND key=$3", owner, scope, key);
+        if (row is null) return null;
+        Require((string)row[0] == digest, ErrorCode.Conflict);
+        return AlphaLoad(q, owner, Guid.Parse((string)row[1]), (long)row[2], ct);
+    }
+
+    static void AlphaReceipt(Queries q, string scope, Guid key, string digest, AlphaRoomSnapshot result) =>
+        q.Execute("INSERT INTO alpha_receipts VALUES($1,$2,$3,$4,$5,$6)", result.OwnerId, scope, key, digest,
+            result.Room.RoomId, result.State.Version);
+
+    internal Task<AlphaRoomSnapshot> AlphaCreateAsync(Guid owner, AlphaRoomCreate config, Guid key, DateTimeOffset now,
+        CancellationToken ct) => Transaction(ct, true, q =>
+    {
+        string digest = AlphaDigest(config);
+        if (AlphaReplay(q, owner, "", key, digest, ct) is { } replay) return replay;
+        var prior = q.One("SELECT owner FROM alpha_rooms WHERE id=$1", config.RoomId);
+        if (prior is not null) throw new ContractException((string)prior[0] == owner.ToString("D") ? ErrorCode.Conflict : ErrorCode.NotFound);
+        Require(q.Number("SELECT count(*) FROM alpha_rooms") < AlphaRoomLimit, ErrorCode.TooLarge);
+        q.Execute("INSERT INTO alpha_rooms VALUES($1,$2,$3,0)", config.RoomId, owner, AlphaEncode(config));
+        var room = new PeerRoom(config.RoomId, [.. config.Participants.Select(p => p.AgentId)], config.Brief, config.Budget);
+        AlphaWrite(q, config.RoomId, new(1, PeerEventKind.Drafted, now, Room: room));
+        var saved = AlphaLoad(q, owner, config.RoomId, ct: ct);
+        AlphaReceipt(q, "", key, digest, saved);
+        return saved;
+    });
+
+    internal Task<AlphaRoomSnapshot> AlphaGetAsync(Guid owner, Guid roomId, CancellationToken ct) =>
+        Transaction(ct, false, q => AlphaLoad(q, owner, roomId, ct: ct));
+
+    internal Task<ImmutableArray<AlphaRoomSnapshot>> AlphaListAsync(Guid owner, CancellationToken ct) => Transaction(ct, false, q =>
+    {
+        var ids = q.Rows("""
+            SELECT r.id FROM alpha_rooms r
+            WHERE r.owner=$1 ORDER BY r.rowid DESC
+            """, owner).Select(row => Guid.Parse((string)row[0])).ToArray();
+        return ids.Select(id => AlphaLoad(q, owner, id, ct: ct)).ToImmutableArray();
+    });
+
+    static string CommandDigest(long version, AlphaRoomCommand command, string? note) => AlphaDigest(new { version, command, note });
+
+    internal Task<(AlphaRoomSnapshot Snapshot, bool Replay)> AlphaCheckCommandAsync(Guid owner, Guid roomId, long version, Guid key,
+        AlphaRoomCommand command, string? note, CancellationToken ct) => Transaction(ct, false, q =>
+    {
+        var state = AlphaLoad(q, owner, roomId, ct: ct);
+        var replay = AlphaReplay(q, owner, roomId.ToString("D"), key, CommandDigest(version, command, note), ct);
+        if (replay is not null) return (replay, true);
+        AlphaCheckCommand(q, state, version, command);
+        return (state, false);
+    });
+
+    static void AlphaCheckCommand(Queries q, AlphaRoomSnapshot snapshot, long version, AlphaRoomCommand command)
+    {
+        Require(snapshot.State.Version == version, ErrorCode.StaleVersion);
+        var state = snapshot.State.State;
+        bool allowed = command switch
+        {
+            AlphaRoomCommand.EditBrief or AlphaRoomCommand.Start => state == PeerRoomState.Draft,
+            AlphaRoomCommand.Pause => state == PeerRoomState.Running,
+            AlphaRoomCommand.Resume => state == PeerRoomState.Paused && snapshot.State.OpenClaim is null,
+            AlphaRoomCommand.Cancel => state is PeerRoomState.Draft or PeerRoomState.Running or PeerRoomState.Paused,
+            AlphaRoomCommand.Steer => state is PeerRoomState.Running or PeerRoomState.Paused,
+            _ => false
+        };
+        Require(allowed, ErrorCode.InvalidState);
+        if (command == AlphaRoomCommand.Start)
+        {
+            Require(!string.IsNullOrWhiteSpace(snapshot.Room.Brief));
+            Require(!snapshot.Room.Participants.Any(seat => AlphaSeatQuarantined(q, snapshot.Room, seat.AgentId)), ErrorCode.Denied);
+            Require(!AlphaHostBusy(q, snapshot.Room.RoomId), ErrorCode.HostBusy);
+        }
+        if (command is AlphaRoomCommand.EditBrief or AlphaRoomCommand.Steer)
+            Require(snapshot.Events.Count(e => e.Kind is PeerEventKind.BriefEdited or PeerEventKind.Steered) < AlphaNoteLimit, ErrorCode.TooLarge);
+        if (command is AlphaRoomCommand.Pause or AlphaRoomCommand.Resume)
+            Require(snapshot.Events.Count(e => e.Reason == PeerReasons.Operator &&
+                e.Kind is PeerEventKind.Paused or PeerEventKind.Resumed) < AlphaControlLimit, ErrorCode.TooLarge);
+    }
+
+    internal Task<(AlphaRoomSnapshot Snapshot, bool Changed)> AlphaCommandAsync(Guid owner, Guid roomId, long version, Guid key,
+        AlphaRoomCommand command, string? note, DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
+    {
+        var prior = AlphaLoad(q, owner, roomId, ct: ct);
+        var scope = roomId.ToString("D");
+        var digest = CommandDigest(version, command, note);
+        if (AlphaReplay(q, owner, scope, key, digest, ct) is { } replay) return (replay, false);
+
+        AlphaCheckCommand(q, prior, version, command);
+        var room = prior.State.Room;
+        if (command == AlphaRoomCommand.Start && prior.Room.DeadlineMinutes > 0)
+            room = room with { Budget = room.Budget with { DeadlineUtc = now.AddMinutes(prior.Room.DeadlineMinutes) } };
+        if (command is AlphaRoomCommand.Start or AlphaRoomCommand.Resume)
+            Require(room.Budget.DeadlineUtc > now && room.Budget.DeadlineUtc - now <= TimeSpan.FromHours(1), ErrorCode.InvalidState);
+        ImmutableArray<PeerEvent> batch = command switch
+        {
+            AlphaRoomCommand.EditBrief => [new(0, PeerEventKind.BriefEdited, now, Reason: PeerReasons.Operator, Text: note)],
+            AlphaRoomCommand.Start => PeerCoordinator.OpeningEvents(room, now),
+            AlphaRoomCommand.Pause => [new(0, PeerEventKind.Paused, now, Reason: PeerReasons.Operator)],
+            AlphaRoomCommand.Resume => [new(0, PeerEventKind.Resumed, now, Reason: PeerReasons.Operator)],
+            AlphaRoomCommand.Cancel => [new(0, PeerEventKind.Cancelled, now, Reason: PeerReasons.Operator)],
+            AlphaRoomCommand.Steer => [new(0, PeerEventKind.Steered, now, Reason: PeerReasons.Operator, Text: note)],
+            _ => throw new ContractException(ErrorCode.InvalidInput)
+        };
+        var result = AlphaAppend(q, prior, batch);
+        AlphaReceipt(q, scope, key, digest, result);
+        return (result, true);
+    });
+
+    static bool AlphaHostBusy(Queries q, Guid roomId) => q.Number("""
+        SELECT EXISTS(SELECT 1 FROM alpha_rooms WHERE id!=$1 AND holds=1)
+            OR EXISTS(SELECT 1 FROM rooms WHERE holds=1)
+            OR EXISTS(SELECT 1 FROM turns WHERE disposition=$2)
+        """, roomId, (int)ClaimDisposition.Acquired) != 0;
+
+    static void AlphaWrite(Queries q, Guid roomId, PeerEvent entry)
+    {
+        var bytes = AlphaEncode(entry with { Disagreements = entry.Disagreements.IsDefault ? [] : entry.Disagreements });
+        Require(bytes.Length <= AlphaEventBytes, ErrorCode.TooLarge);
+        q.Execute("INSERT INTO alpha_events VALUES($1,$2,$3)", roomId, entry.Sequence, bytes);
+    }
+
+    static AlphaRoomSnapshot AlphaAppend(Queries q, AlphaRoomSnapshot prior, ImmutableArray<PeerEvent> batch)
+    {
+        var roomId = prior.Room.RoomId;
+        Require(!batch.IsDefaultOrEmpty && prior.Events.Length + batch.Length <= AlphaEventLimit, ErrorCode.TooLarge);
+        var appended = batch.Select((entry, index) => entry with
+        {
+            Sequence = prior.State.Version + index + 1,
+            Disagreements = entry.Disagreements.IsDefault ? [] : entry.Disagreements
+        }).ToImmutableArray();
+        var events = prior.Events.AddRange(appended);
+        var state = PeerState.Fold(events);
+        bool holds = state.State is PeerRoomState.Running or PeerRoomState.Paused || state.OpenClaim.HasValue;
+        if (holds) Require(!AlphaHostBusy(q, roomId), ErrorCode.HostBusy);
+        foreach (var entry in appended)
+        {
+            AlphaWrite(q, roomId, entry);
+            if (entry is { Kind: PeerEventKind.Settled, Status: TurnStatus.Unknown, ItemId: { } itemId })
+                AlphaQuarantineSeat(q, prior.Room, state[itemId].Item.To);
+        }
+        q.Execute("UPDATE alpha_rooms SET holds=$1 WHERE id=$2 AND owner=$3", holds ? 1 : 0, roomId, prior.OwnerId);
+        return new(prior.OwnerId, prior.Room with { Brief = state.Room.Brief, Budget = state.Room.Budget }, state, events);
+    }
+
+    static Guid AlphaAccount(AlphaRoomCreate room, Guid seat)
+    {
+        if (room.AccountIds.IsDefaultOrEmpty) return seat;
+        for (int index = 0; index < room.Participants.Length; index++)
+            if (room.Participants[index].AgentId == seat) return room.AccountIds[index];
+        throw new ContractException(ErrorCode.Unavailable);
+    }
+
+    static bool AlphaSeatQuarantined(Queries q, AlphaRoomCreate config, Guid seat) =>
+        q.Number("SELECT EXISTS(SELECT 1 FROM alpha_quarantine WHERE (kind=0 AND id=$1) OR (kind=1 AND id=$2))",
+            seat, AlphaAccount(config, seat)) != 0;
+
+    static void AlphaQuarantineSeat(Queries q, AlphaRoomCreate config, Guid seat)
+    {
+        q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(0,$1)", seat);
+        q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(1,$1)", AlphaAccount(config, seat));
+    }
+
+    internal Task<bool> AlphaAccountQuarantinedAsync(Guid account, CancellationToken ct) => Transaction(ct, false, q =>
+        q.Number("SELECT EXISTS(SELECT 1 FROM alpha_quarantine WHERE kind=1 AND id=$1)", account) != 0);
+
+    internal bool AlphaCanDispatch(Guid owner, Guid roomId, Guid seat) => Transaction(CancellationToken.None, false, q =>
+    {
+        var row = q.One("SELECT data FROM alpha_rooms WHERE owner=$1 AND id=$2 AND holds=1", owner, roomId);
+        if (row is null) return false;
+        var room = AlphaDecode<AlphaRoomCreate>(row[0]);
+        return room.Participants.Any(p => p.AgentId == seat) && !AlphaSeatQuarantined(q, room, seat);
+    }).GetAwaiter().GetResult();
+
+    internal Task AlphaRecoverAsync(DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
+    {
+        var active = q.Rows("SELECT owner,id FROM alpha_rooms WHERE holds=1").ToArray();
+        foreach (var row in active)
+        {
+            var prior = AlphaLoad(q, Guid.Parse((string)row[0]), Guid.Parse((string)row[1]), ct: ct);
+            var recovery = PeerCoordinator.RecoveryEvents(prior.State, now, pauseBetweenClaims: true);
+            if (!recovery.IsEmpty) AlphaAppend(q, prior, recovery);
+        }
+        return true;
+    });
+
+    internal Task AlphaPauseForHostStopAsync(DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
+    {
+        var row = q.One("SELECT owner,id FROM alpha_rooms WHERE holds=1");
+        if (row is null) return true;
+        var prior = AlphaLoad(q, Guid.Parse((string)row[0]), Guid.Parse((string)row[1]), ct: ct);
+        Require(prior.State.OpenClaim is null, ErrorCode.InvalidState);
+        if (prior.State.State == PeerRoomState.Running)
+            AlphaAppend(q, prior, [new(0, PeerEventKind.Paused, now, Reason: PeerReasons.HostStopped)]);
+        return true;
+    });
+
+    internal IPeerLog BindAlphaLog(Guid owner, Guid roomId) => new AlphaLog(this, owner, roomId);
+
+    sealed class AlphaLog(SqliteRoomStore store, Guid owner, Guid boundRoom) : IPeerLog
+    {
+        public async Task<ImmutableArray<PeerEvent>> ReadAsync(Guid roomId, CancellationToken ct)
+        {
+            Require(roomId == boundRoom, ErrorCode.NotFound);
+            return (await store.AlphaGetAsync(owner, roomId, ct)).Events;
+        }
+
+        public Task<long> AppendAsync(Guid roomId, long expectedVersion, ImmutableArray<PeerEvent> events, CancellationToken ct) =>
+            store.Transaction(ct, true, q =>
+            {
+                Require(roomId == boundRoom, ErrorCode.NotFound);
+                var prior = AlphaLoad(q, owner, roomId, ct: ct);
+                Require(prior.State.Version == expectedVersion, ErrorCode.StaleVersion);
+                return AlphaAppend(q, prior, events).State.Version;
+            });
+    }
+}
