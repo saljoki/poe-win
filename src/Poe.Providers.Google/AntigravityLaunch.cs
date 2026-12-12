@@ -52,7 +52,13 @@ public sealed class AntigravityLaunchPlan : IDisposable
 // route, no MCP, hooks or credits), then a fresh empty turn directory. Any refusal is a fixed code; nothing is launched.
 public static class AntigravityLaunch
 {
-    public static AntigravityLaunchPlan? Prepare(string executable, string home, string turnDirectory, string prompt,
+    // Always against the reviewed, compiled-in pin (AntigravityClientPin.Pinned): a pin is never supplied at runtime, so a
+    // candidate from the operator's pin tooling cannot launch anything until a reviewed commit makes it the pin.
+    public static AntigravityLaunchPlan? Prepare(string executable, string home, string turnDirectory, string prompt, out string? refusal) =>
+        Prepare(executable, home, turnDirectory, prompt, AntigravityClientPin.Pinned, out refusal);
+
+    // Offline checks only, against a synthetic pin.
+    internal static AntigravityLaunchPlan? Prepare(string executable, string home, string turnDirectory, string prompt,
         AntigravityClientPin? pin, out string? refusal)
     {
         var held = AntigravityClientPin.Hold(executable, pin, out refusal);

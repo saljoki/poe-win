@@ -36,10 +36,13 @@ else
     [[ ! -e $sysusers && ! -e $units/poe-rooms-launcher.socket && ! -e $units/poe-rooms-launcher.service ]] ||
         die 'Existing Rooms launcher files require administrator review'
     ! getent passwd poe-rooms >/dev/null || die 'Existing poe-rooms account is not installer-owned'
-    install -d -o root -g root -m 0755 "$dest"
-    install -m 0644 /dev/null "$dest/.owned-v1"
 fi
 [[ ! -L $dest/worker ]] || die 'Linked worker path'
+apparmor=false
+if [[ -r /sys/module/apparmor/parameters/enabled ]] && grep -q '^Y' /sys/module/apparmor/parameters/enabled; then
+    command -v apparmor_parser >/dev/null || die 'AppArmor parser required'
+    apparmor=true
+fi
 # The launcher units, the host account and the worker are one release. Each managed file is either
 # absent, byte-identical to this installer's copy, or the installer refuses before changing anything else.
 stage=$(mktemp -d /run/.poe-rooms-install.XXXXXXXX)
@@ -107,32 +110,43 @@ done
 if getent passwd poe-rooms >/dev/null; then
     [[ -f $sysusers ]] || die 'Existing poe-rooms account is not installer-owned'
 fi
-# Each rename replaces one complete file. Unprivileged workers never write to either parent.
-tmp=$(mktemp "$dest/.worker.XXXXXXXX")
-ptmp=''
-trap 'rm -f -- "$tmp"; if [[ -n $ptmp ]]; then rm -f -- "$ptmp"; fi; rm -rf -- "$stage"' EXIT
-install -o root -g root -m 0600 -- "$1" "$tmp"
-if [[ -n $digest ]]; then
-    actual=$(sha256sum -- "$tmp")
-    [[ ${actual%% *} == "$digest" ]] || die 'Published worker digest mismatch'
-fi
-if [[ -r /sys/module/apparmor/parameters/enabled ]] && grep -q '^Y' /sys/module/apparmor/parameters/enabled; then
-    command -v apparmor_parser >/dev/null || die 'AppArmor parser required'
-    ptmp=$(mktemp /etc/apparmor.d/.poe-rooms-linux.XXXXXXXX)
-    # Policy is part of this installer, never loaded from an adjacent checkout file.
-    cat > "$ptmp" <<'POLICY'
+# Policy is part of this installer, never loaded from an adjacent checkout file.
+cat > "$stage/policy" <<'POLICY'
 abi <abi/4.0>,
 include <tunables/global>
 profile poe-rooms-linux-fixture flags=(unconfined) {
   userns,
 }
 POLICY
-    chmod 0644 "$ptmp"
-    if [[ -e $profile ]]; then
-        [[ -f $profile && $(stat -c '%u:%g:%a' "$profile") == '0:0:644' ]] && cmp -s -- "$ptmp" "$profile" ||
-            die 'Existing AppArmor policy differs; inspect it before reinstalling'
-    fi
-    apparmor_parser -r "$ptmp"
+if [[ $apparmor == true && -e $profile ]]; then
+    [[ -f $profile && $(stat -c '%u:%g:%a' "$profile") == '0:0:644' ]] && cmp -s -- "$stage/policy" "$profile" ||
+        die 'Existing AppArmor policy differs; inspect it before reinstalling'
+fi
+# Verify the bytes that will be installed before changing anything. The staged copy lives in tmpfs, so bound it first;
+# a payload that grows while it is copied is caught by the second check.
+max_worker=$((512 * 1024 * 1024))
+(( $(stat -c '%s' -- "$1") <= max_worker )) || die 'Published worker is larger than 512 MiB'
+install -o root -g root -m 0600 -- "$1" "$stage/worker"
+(( $(stat -c '%s' -- "$stage/worker") <= max_worker )) || die 'Published worker is larger than 512 MiB'
+if [[ -n $digest ]]; then
+    actual=$(sha256sum -- "$stage/worker")
+    [[ ${actual%% *} == "$digest" ]] || die 'Published worker digest mismatch'
+fi
+# Every pre-change refusal is above this line. A later failure (policy load, account or socket) leaves at most the
+# installer-owned directory and the files already renamed into place; a rerun of the same release accepts them.
+# Each rename replaces one complete file. Unprivileged workers never write to either parent.
+if [[ ! -e $dest ]]; then
+    install -d -o root -g root -m 0755 "$dest"
+    install -m 0644 /dev/null "$dest/.owned-v1"
+fi
+tmp=$(mktemp "$dest/.worker.XXXXXXXX")
+ptmp=''
+trap 'rm -f -- "$tmp"; if [[ -n $ptmp ]]; then rm -f -- "$ptmp"; fi; rm -rf -- "$stage"' EXIT
+install -o root -g root -m 0600 -- "$stage/worker" "$tmp"
+if [[ $apparmor == true ]]; then
+    ptmp=$(mktemp /etc/apparmor.d/.poe-rooms-linux.XXXXXXXX)
+    install -m 0644 -- "$stage/policy" "$ptmp"
+    apparmor_parser -r "$ptmp" || die 'AppArmor policy did not load'
     mv -fT -- "$ptmp" "$profile"
 fi
 chmod 0755 "$tmp"

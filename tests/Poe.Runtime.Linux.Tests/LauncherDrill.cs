@@ -6,6 +6,7 @@ using Poe.Runtime.Linux;
 using static Checks;
 
 // Native checks of the installed root launcher (install.sh). Runs as root on a disposable Ubuntu host.
+[System.Runtime.Versioning.SupportedOSPlatform("linux")]
 internal static class LauncherDrill
 {
     [DllImport("libc", SetLastError = true)] static extern int seteuid(uint uid);
@@ -98,6 +99,7 @@ internal static class LauncherDrill
             "/usr/bin/systemd-run", "--system", "--no-ask-password", "--quiet", "--wait", "/bin/true").StartsWith("0:", StringComparison.Ordinal) == false,
             "host account cannot start a system unit itself");
         Egress(host.Uid);
+        await HeldTurn.Verify(host.Uid, host.Gid);
     }
 
     // The host unit's IP filter, observed on this machine: the same non-loopback send with and without it.

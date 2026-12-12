@@ -101,8 +101,55 @@ export function defaultOverview() {
   };
 }
 
+export function unavailableOverview(reason = 'Workspace overview is unavailable; cached data is withheld until a fresh authenticated response arrives.') {
+  const base = defaultOverview();
+  return {
+    ...base,
+    surfaces: SURFACES.map(s => ({
+      id: s.id,
+      label: s.label,
+      enabled: s.id === 'collaborate',
+      reason,
+      consoleLink: null
+    })),
+    usage: {
+      state: 'unknown',
+      inputTokens: null,
+      outputTokens: null,
+      activeRooms: null,
+      maxRooms: null,
+      note: reason
+    },
+    engineering: {
+      enabled: false,
+      disabledReason: reason,
+      artifacts: [],
+      decisions: []
+    },
+    live: {
+      enabled: false,
+      disabledReason: reason,
+      activeSessions: 0,
+      usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: null, maxRooms: null, note: reason }
+    },
+    memory: {
+      enabled: false,
+      disabledReason: reason,
+      mountId: 'surface-memory-mount',
+      componentMounted: false,
+      ownerTrack: 'C29'
+    },
+    connect: {
+      ...base.connect,
+      enabled: false,
+      disabledReason: reason
+    }
+  };
+}
+
 export function renderSurfaceTabs(container, overview, activeId, onSelect) {
-  const descriptors = new Map((overview?.surfaces ?? []).map(s => [s.id, s]));
+  const surfaceList = Array.isArray(overview?.surfaces) ? overview.surfaces : [];
+  const descriptors = new Map(surfaceList.filter(s => s && typeof s === 'object').map(s => [s.id, s]));
   const existing = SURFACES.map(meta => container.querySelector?.(`#tab-${meta.id}`) ?? null);
   const reuse = existing.every(Boolean) && container.children?.length === SURFACES.length;
 
@@ -163,12 +210,36 @@ function renderDisabledBanner(title, reason, extraLines = []) {
   return box;
 }
 
+function normalizeWorkspaceRooms(rooms) {
+  if (!Array.isArray(rooms)) return [];
+  return rooms
+    .filter(r => r && typeof r === 'object')
+    .map(r => ({
+      roomId: typeof r.roomId === 'string' ? r.roomId : '',
+      title: typeof r.title === 'string' && r.title ? r.title : 'Untitled room',
+      mode: typeof r.mode === 'string' && r.mode ? r.mode : 'roundtable',
+      state: typeof r.state === 'string' && r.state ? r.state : 'unknown',
+      completedRounds: Number.isSafeInteger(r.completedRounds) ? r.completedRounds : null,
+      maxRounds: Number.isSafeInteger(r.maxRounds) ? r.maxRounds : null,
+      completedTurns: Number.isSafeInteger(r.completedTurns) ? r.completedTurns : null,
+      maxTurns: Number.isSafeInteger(r.maxTurns) ? r.maxTurns : null,
+      artifactCount: Number.isSafeInteger(r.artifactCount) ? r.artifactCount : null,
+      unresolvedDisagreements: Number.isSafeInteger(r.unresolvedDisagreements) ? r.unresolvedDisagreements : null
+    }));
+}
+
+function formatBoundPair(completed, max) {
+  if (completed === null || max === null) return 'Unknown';
+  return `${completed}/${max}`;
+}
+
 export function renderCollaborateSummary(container, overview) {
   if (!container) return;
   const usage = formatUsageSummary(overview?.usage);
   const modes = Array.isArray(overview?.enabledModes) && overview.enabledModes.length ? overview.enabledModes : ['roundtable'];
   const agents = Array.isArray(overview?.agents) ? overview.agents : [];
-  const stamp = JSON.stringify([usage, modes, agents.length]);
+  const rooms = normalizeWorkspaceRooms(overview?.rooms);
+  const stamp = JSON.stringify([usage, modes, agents.length, rooms]);
   if (container.dataset?.renderStamp === stamp) return;
 
   const card = makeNode('section', '', 'surface-card');
@@ -189,6 +260,29 @@ export function renderCollaborateSummary(container, overview) {
   ];
   for (const [k, v] of rows) dl.append(makeNode('dt', k), makeNode('dd', v));
   card.append(dl);
+
+  if (rooms.length > 0) {
+    card.append(makeNode('h3', 'Workspace rooms', 'workspace-rooms-heading'));
+    const roomList = makeNode('ul', '', 'plain-list workspace-rooms');
+    roomList.setAttribute('aria-label', 'Workspace rooms');
+    for (const r of rooms) {
+      const li = makeNode('li', '', 'workspace-room-row');
+      if (r.roomId) li.dataset.roomId = r.roomId;
+      const parts = [
+        `ID ${r.roomId || 'Unknown'}`,
+        r.state,
+        r.mode,
+        `Rounds ${formatBoundPair(r.completedRounds, r.maxRounds)}`,
+        `Turns ${formatBoundPair(r.completedTurns, r.maxTurns)}`
+      ];
+      if (r.artifactCount !== null) parts.push(`Artifacts ${r.artifactCount}`);
+      if (r.unresolvedDisagreements !== null) parts.push(`Disagreements ${r.unresolvedDisagreements}`);
+      li.append(makeNode('strong', r.title), makeNode('small', parts.join(' · ')));
+      roomList.append(li);
+    }
+    card.append(roomList);
+  }
+
   if (usage.note) card.append(makeNode('p', usage.note, 'placeholder'));
   container.replaceChildren(card);
   if (container.dataset) container.dataset.renderStamp = stamp;

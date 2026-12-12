@@ -7,6 +7,7 @@ using Poe.Contracts;
 using Poe.Providers.Grok;
 
 // C17B offline checks: a scripted ACP agent over in-memory pipes. No CLI, account, key or network.
+if (OperatorTool.Run(args)) return;
 int passes = 0;
 void Check(bool good, string name) { if (!good) throw new InvalidOperationException("FAIL " + name); passes++; Console.WriteLine("PASS " + name); }
 
@@ -16,12 +17,25 @@ JsonObject Err(JsonNode id, string message) => new() { ["jsonrpc"] = "2.0", ["id
 JsonObject Chunk(string text, string sid = Sid) => new() { ["jsonrpc"] = "2.0", ["method"] = "session/update", ["params"] = new JsonObject {
     ["sessionId"] = sid, ["update"] = new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = text } } } };
 JsonObject Init(JsonNode id, int version = 1) => Ok(id, new JsonObject { ["protocolVersion"] = version, ["agentCapabilities"] = new JsonObject(), ["authMethods"] = new JsonArray() });
-JsonObject New(JsonNode id) => Ok(id, new JsonObject { ["sessionId"] = Sid });
+const string TestModel = "grok-build-test";
+JsonArray Options(string current) => new(new JsonObject { ["id"] = "model", ["name"] = "Model", ["category"] = "model", ["type"] = "select", ["currentValue"] = current,
+    ["options"] = new JsonArray(new JsonObject { ["value"] = current, ["name"] = current }) });
+JsonObject New(JsonNode id) => Ok(id, new JsonObject { ["sessionId"] = Sid, ["configOptions"] = Options("grok-default") });
 JsonObject End(JsonNode id, string reason = "end_turn") => Ok(id, new JsonObject { ["stopReason"] = reason });
 
 // A scripted agent: for each client message, the script returns the raw lines to send back (or null to stop the stream).
-async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> script, CancellationToken cancel = default)
+async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> script, CancellationToken cancel = default,
+    bool autoModel = true, string model = TestModel)
 {
+    // A conforming agent: selecting the model returns the complete option list with it current. Scripts that test model
+    // selection itself pass autoModel: false and answer session/set_config_option themselves.
+    if (autoModel)
+    {
+        var inner = script;
+        script = (m, sent) => M(m) == "session/set_config_option"
+            ? Task.FromResult<IEnumerable<string>?>(L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(m["params"]!["value"]!["value"]!.GetValue<string>()) })))
+            : inner(m, sent);
+    }
     var toAgent = new PipeStream(); var fromAgent = new PipeStream();
     var sent = new List<JsonObject>();
     var agent = Task.Run(async () =>
@@ -38,7 +52,7 @@ async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List
     });
     // A hung exchange fails its check instead of stalling the suite.
     using var guard = cancel.CanBeCanceled ? null : new CancellationTokenSource(TimeSpan.FromSeconds(15));
-    var result = await GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", guard?.Token ?? cancel);
+    var result = await GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", model, guard?.Token ?? cancel);
     toAgent.Complete(); fromAgent.Complete();
     await Task.WhenAny(agent, Task.Delay(2000));
     return (result, sent);
@@ -52,6 +66,50 @@ Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> Script(Func<JsonO
     "session/new" => L(New(m["id"]!)),
     "session/prompt" => onPrompt(m),
     _ => (IEnumerable<string>?)Array.Empty<string>() });
+
+// ---- The pinned model is selected and verified before any prompt ----
+{
+    int Prompts(List<JsonObject> sent) => sent.Count(x => M(x) == "session/prompt");
+    var happy = await Run(Script(m => L(Chunk("answer"), End(m["id"]!))));
+    var selects = happy.Sent.Where(x => M(x) == "session/set_config_option").ToArray();
+    Check(happy.Result.Status == TurnStatus.Success && selects.Length == 1 && selects[0]["params"]!["configId"]!.GetValue<string>() == "model" &&
+          selects[0]["params"]!["value"]!["value"]!.GetValue<string>() == TestModel &&
+          happy.Sent.FindIndex(x => M(x) == "session/set_config_option") < happy.Sent.FindIndex(x => M(x) == "session/prompt"),
+        "model: the pinned model is selected through the session's model option before the prompt");
+    Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> Selecting(Func<JsonObject, IEnumerable<string>?> onSelect, Func<JsonObject, JsonObject>? onNew = null) =>
+        (m, _) => Task.FromResult(M(m) switch {
+            "initialize" => L(Init(m["id"]!)),
+            "session/new" => L(onNew is null ? New(m["id"]!) : onNew(m)),
+            "session/set_config_option" => onSelect(m),
+            "session/prompt" => L(Chunk("answer"), End(m["id"]!)),
+            _ => (IEnumerable<string>?)Array.Empty<string>() });
+    // Codex's reproduction: the session reports a different model. No prompt is sent.
+    var other = await Run(Selecting(m => L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options("grok-other-model") }))), autoModel: false);
+    Check(other.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.model-mismatch" } && Prompts(other.Sent) == 0,
+        "model: a session that reports another model after selection sends no prompt (Failed grok.setup.model-mismatch)");
+    foreach (var (name, reply) in new (string, Func<JsonObject, IEnumerable<string>?>)[] {
+        ("no option list", m => L(Ok(m["id"]!, new JsonObject()))),
+        ("a bare array result", m => L(Ok(m["id"]!, new JsonObject { ["x"] = 1 }))),
+        ("two model options", m => L(Ok(m["id"]!, new JsonObject { ["configOptions"] = new JsonArray(Options(TestModel)[0]!.DeepClone(), Options(TestModel)[0]!.DeepClone()) }))),
+        ("a non-string current value", m => L(Ok(m["id"]!, new JsonObject { ["configOptions"] = new JsonArray(new JsonObject { ["id"] = "model", ["currentValue"] = 5 }) }))) })
+    {
+        var r = await Run(Selecting(reply), autoModel: false);
+        Check(r.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.model-unverifiable" } && Prompts(r.Sent) == 0,
+            "model: " + name + " after selection is unverifiable, and no prompt is sent");
+    }
+    var refused = await Run(Selecting(m => L(Err(m["id"]!, "model not allowed"))), autoModel: false);
+    Check(refused.Result.Status == TurnStatus.Failed && Prompts(refused.Sent) == 0, "model: an agent that refuses the selection gets no prompt");
+    var spent = await Run(Selecting(m => L(Err(m["id"]!, "weekly usage limit reached"))), autoModel: false);
+    Check(spent.Result is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-limit" } && Prompts(spent.Sent) == 0,
+        "model: a usage-limit error on selection is classified UsageLimited (so the seat holds), with no prompt");
+    var noOption = await Run(Selecting(m => L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })), m => Ok(m["id"]!, new JsonObject { ["sessionId"] = Sid })), autoModel: false);
+    Check(noOption.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.model-unverifiable" } && Prompts(noOption.Sent) == 0 &&
+          !noOption.Sent.Any(x => M(x) == "session/set_config_option"),
+        "model: a session that offers no model option is refused before selection, with no prompt");
+    var emptyPin = await Run(Script(m => L(Chunk("answer"), End(m["id"]!))), model: "");
+    Check(emptyPin.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.setup.model-unverifiable" } && Prompts(emptyPin.Sent) == 0,
+        "model: with no pinned model nothing is started or prompted");
+}
 
 // ---- Launch and handshake ----
 Check(GrokAcp.Arguments().SequenceEqual(["--no-auto-update", "agent", "stdio"]) && !GrokAcp.Arguments().Any(a => a.Contains("approve")),
@@ -307,17 +365,200 @@ Check((await fixture.InvokeAsync(Turn(registration, Guid.NewGuid()), default)).D
     "an unapproved room or another mode never reaches the CLI");
 var native = registration with { ExecutionProfile = GrokAdapter.NativeProfile };
 foreach (var (e, code) in new (GrokEnrollment, string)[] {
-    (new(false, true, true, "1.0.92", true), "grok.permission-not-established"), (new(true, false, true, "1.0.92", true), "grok.subscription-login-not-verified"),
-    (new(true, true, false, "1.0.92", true), "grok.paid-route-not-excluded"), (new(true, true, true, "1.0.92", true), "grok.client-not-verified") })
+    (Forge.Enrollment(false, true, true, "1.0.92", true), "grok.permission-not-established"), (Forge.Enrollment(true, false, true, "1.0.92", true), "grok.subscription-login-not-verified"),
+    (Forge.Enrollment(true, true, false, "1.0.92", true), "grok.paid-route-not-excluded"), (Forge.Enrollment(true, true, true, "1.0.92", true), "grok.client-not-verified") })
 {
-    var seat = GrokAdapter.ForWindowsSeat(native, e, Approved, launcher, null);
+    var seat = GrokAdapter.ForWindowsSeat(native, e, Approved, launcher, null, new TestHold());
     Check((await seat.InvokeAsync(Turn(native), default)).DiagnosticCode == code && !(await seat.DiscoverAsync(default)).Enabled &&
           await seat.HealthAsync(default) == ProviderHealth.Denied, "native route refused: " + code);
 }
 Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no client is verified, so no native turn can reach a launcher");
 
-// ---- Enrollment evidence (Enrollment.cs) ----
+// ---- Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it
+// in its durable store. The native factories require that store; only the fixture route may keep it in memory. ----
+{
+    var second = Guid.NewGuid();
+    GrokRoomPolicy? Both(Guid id) => id == room || id == second ? new(id, true, true) : null;
+    var store = new TestHold();
+    var limited = new FakeLauncher { Status = TurnStatus.UsageLimited };
+    var held = new GrokAdapter(registration, Both, limited, null, store);
+    Check((await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-limit" } && store.Held && held.UsageHeld &&
+          await held.HealthAsync(default) == ProviderHealth.UsageLimited, "usage hold: a usage-limit stop is recorded in the host's store and health reports UsageLimited");
+    limited.Status = TurnStatus.Success;
+    Check((await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } &&
+          (await held.InvokeAsync(Turn(registration, second), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } && limited.Calls == 1,
+        "usage hold: later turns, in this room or another, are deferred as UsageLimited without launching (no probe of a spent pool)");
+    store.Recover();
+    Check(!held.UsageHeld && (await held.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.Success } && limited.Calls == 2,
+        "usage hold: only the host's release in its store lets the next turn launch");
+    var restored = new FakeLauncher();
+    Check((await new GrokAdapter(registration, Both, restored, null, new TestHold { Held = true }).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } &&
+          restored.Calls == 0, "usage hold: a new adapter over a store that already holds (a restart) launches nothing");
+    var broken = new GrokAdapter(registration, Both, restored, null, new TestHold { FailRead = true });
+    Check((await broken.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && restored.Calls == 0 &&
+          await broken.HealthAsync(default) == ProviderHealth.UsageLimited, "usage hold: a store that cannot be read counts as held, so nothing launches");
+    var unrecorded = new TestHold { FailEnd = true };
+    var limitedAgain = new FakeLauncher { Status = TurnStatus.UsageLimited };
+    var latching = new GrokAdapter(registration, Both, limitedAgain, null, unrecorded);
+    Check((await latching.InvokeAsync(Turn(registration), default)).Status == TurnStatus.UsageLimited && !unrecorded.Held &&
+          (await latching.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && limitedAgain.Calls == 1,
+        "usage hold: if the store fails to record the hold, the adapter still never launches again");
+    // Codex's reproduction: a new adapter over the same store (a restart) must not launch either, until host recovery.
+    var afterRestart = new FakeLauncher();
+    var rebuilt = new GrokAdapter(registration, Both, afterRestart, null, unrecorded);
+    Check(unrecorded.Pending.Count == 1 && (await rebuilt.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } &&
+          afterRestart.Calls == 0 && await rebuilt.HealthAsync(default) == ProviderHealth.UsageLimited,
+        "usage hold: after a failed hold write, a reconstructed adapter over the same store launches nothing (zero launches)");
+    unrecorded.Recover();
+    Check((await rebuilt.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.Success } && afterRestart.Calls == 1,
+        "usage hold: only the host's explicit recovery of the store lets the reconstructed seat launch again");
+    var noBegin = new TestHold { FailBegin = true };
+    var unbegun = new FakeLauncher();
+    Check((await new GrokAdapter(registration, Both, unbegun, null, noBegin).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold-unavailable" } &&
+          unbegun.Calls == 0, "usage hold: if the launch cannot be recorded as begun, nothing is launched");
+    var crashed = new TestHold();
+    crashed.Pending[Guid.NewGuid()] = Guid.NewGuid();
+    Check((await new GrokAdapter(registration, Both, unbegun, null, crashed).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } &&
+          unbegun.Calls == 0, "usage hold: a launch an earlier process began and never ended (a crash) holds the seat until recovery");
+    var cleanEnds = new TestHold();
+    Check((await new GrokAdapter(registration, Both, unbegun, null, cleanEnds).InvokeAsync(Turn(registration), default)).Status == TurnStatus.Success &&
+          cleanEnds.Pending.Count == 0 && (await new GrokAdapter(registration, Both, unbegun, null, cleanEnds).InvokeAsync(Turn(registration), default)).Status == TurnStatus.Success,
+        "usage hold: a completed turn records its end, so a reconstructed adapter is not held");
+    var slowHold = new TestHold();
+    var slow = new HangingLauncher();
+    var concurrent = new GrokAdapter(registration, Both, slow, null, slowHold);
+    using (var cancelSlow = new CancellationTokenSource())
+    {
+        var first = concurrent.InvokeAsync(Turn(registration), cancelSlow.Token);
+        await slow.Started.Task;
+        Check(slowHold.Pending.Count == 1 && !concurrent.UsageHeld, "usage hold: this adapter's own launch in flight does not hold it");
+        cancelSlow.Cancel();
+        Check((await first).Status == TurnStatus.Cancelled && slowHold.Pending.Count == 0, "usage hold: a cancelled launch records its end");
+    }
+    // Codex's case: the store commits the admission and loses its acknowledgement. Neither this adapter nor a
+    // reconstructed one launches until the host recovers the store.
+    var lostAck = new TestHold { LoseAdmitAckOnce = true };
+    var afterLostAck = new FakeLauncher();
+    var sameInstance = new GrokAdapter(registration, Both, afterLostAck, null, lostAck);
+    Check((await sameInstance.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold-unavailable" } &&
+          (await sameInstance.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && afterLostAck.Calls == 0 && lostAck.Pending.Count == 1,
+        "usage hold: an admission committed with a lost acknowledgement holds the same adapter (zero launches)");
+    var reconstructed = new GrokAdapter(registration, Both, afterLostAck, null, lostAck);
+    Check((await reconstructed.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && afterLostAck.Calls == 0 &&
+          await reconstructed.HealthAsync(default) == ProviderHealth.UsageLimited,
+        "usage hold: the unresolved admission also holds a reconstructed adapter (zero launches)");
+    lostAck.Recover();
+    Check((await reconstructed.InvokeAsync(Turn(registration), default)).Status == TurnStatus.Success && afterLostAck.Calls == 1 && lostAck.Pending.Count == 0,
+        "usage hold: after the host's explicit recovery the reconstructed seat launches again");
+    // Codex's End race: turn 1 stops UsageLimited and its End fails while turn 2 is inside its admission. End and its failure
+    // latch take the admission gate, so turn 1's completion waits for turn 2's decision; afterwards no turn launches.
+    {
+        var endRace = new TestHold { FailQuotaEnd = true };
+        var gated = new GatedLauncher();
+        var shared = new GrokAdapter(registration, Both, gated, null, endRace);
+        var turn1 = shared.InvokeAsync(Turn(registration), default);
+        await gated.FirstStarted.Task;
+        var inside = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+        endRace.BeforeAdmit = () => { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); };
+        var turn2 = Task.Run(() => shared.InvokeAsync(Turn(registration), default));
+        inside.Wait(TimeSpan.FromSeconds(10));
+        gated.ReleaseFirst.SetResult();
+        bool turn1Waited = await Task.WhenAny(turn1, Task.Delay(300)) != turn1;
+        endRace.BeforeAdmit = null;
+        release.Set();
+        var r2 = await turn2; var r1 = await turn1;
+        Check(turn1Waited && r1.Status == TurnStatus.UsageLimited && r2.Status == TurnStatus.Success && gated.Calls == 2 && shared.UsageHeld &&
+              (await shared.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && gated.Calls == 2,
+            "usage hold: a failed End waits for an admission already deciding, then holds the seat; no later turn launches");
+        var endFirst = new TestHold { FailQuotaEnd = true };
+        var gated2 = new GatedLauncher();
+        var seat = new GrokAdapter(registration, Both, gated2, null, endFirst);
+        var first = seat.InvokeAsync(Turn(registration), default);
+        await gated2.FirstStarted.Task;
+        gated2.ReleaseFirst.SetResult();
+        Check((await first).Status == TurnStatus.UsageLimited && await seat.HealthAsync(default) == ProviderHealth.UsageLimited &&
+              (await seat.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && gated2.Calls == 1 && endFirst.Pending.Count == 1,
+            "usage hold: a quota stop whose End fails prevents every later reservation from launching (one launch in total)");
+        Check(LatchAudit.LatchTouchers(typeof(GrokAdapter), writesOnly: false).SequenceEqual(["GrokAdapter.Latch", "GrokAdapter.get_UsageHeld"]) &&
+              LatchAudit.LatchTouchers(typeof(GrokAdapter), writesOnly: true).SequenceEqual(["GrokAdapter.Latch"]),
+            "usage hold audit: only Latch writes the latch and only UsageHeld reads it, both under the admission gate");
+    }
+    // Codex's overlapping case on one adapter: B's admission commits and loses its acknowledgement while A waits to be
+    // admitted. A must be refused with zero launches.
+    {
+        var overlapping = new TestHold { LoseAdmitAckOnce = true };
+        var inside = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+        int calls = 0;
+        overlapping.BeforeAdmit = () => { if (Interlocked.Increment(ref calls) == 1) { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); } };
+        var both = new FakeLauncher();
+        var shared = new GrokAdapter(registration, Both, both, null, overlapping);
+        var b = Task.Run(() => shared.InvokeAsync(Turn(registration), default));
+        inside.Wait(TimeSpan.FromSeconds(10));
+        var a = Task.Run(() => shared.InvokeAsync(Turn(registration), default));
+        await Task.Delay(200);
+        bool aWaited = !a.IsCompleted;
+        release.Set();
+        var bResult = await b; var aResult = await a;
+        Check(aWaited && bResult is { DiagnosticCode: "grok.usage-hold-unavailable" } && aResult is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } &&
+              both.Calls == 0 && overlapping.Pending.Count == 1 && calls == 1,
+            "usage hold: a turn waiting while another turn's admission becomes uncertain is refused with zero launches (one adapter, two turns)");
+    }
+    // Inline finding at GrokAdapter.cs:185: the launch timeout is built from the time remaining after the admission write.
+    {
+        var slowAdmit = new TestHold();
+        slowAdmit.BeforeAdmit = () => Thread.Sleep(1500);
+        var hangs = new HangingLauncher();
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var pending = new GrokAdapter(registration, Both, hangs, null, slowAdmit).InvokeAsync(
+            new(room, Guid.NewGuid(), registration.AgentId, 1, TurnPurpose.InitialAssessment, RoomMode.Roundtable, "critic", new([], false, null),
+                DateTimeOffset.UtcNow.AddSeconds(2), []), default);
+        var outcome = await pending.WaitAsync(TimeSpan.FromSeconds(10)).ContinueWith(t => t.IsCompletedSuccessfully ? t.Result : new TurnResult(TurnStatus.Unknown, null, null, "test.hung", []));
+        Check(outcome.Status == TurnStatus.TimedOut && timer.Elapsed < TimeSpan.FromSeconds(2.8) && slowAdmit.Pending.Count == 0,
+            "deadline: after a slow admission write the turn times out at its own deadline (about 2 s after start), not 2 s after the write (3.5 s)");
+    }
+    // Codex's race: a hold commits after the first read and before the admission. Admission is atomic: zero launches.
+    var raced = new TestHold();
+    raced.BeforeAdmit = () => raced.Held = true;
+    var racing = new FakeLauncher();
+    Check((await new GrokAdapter(registration, Both, racing, null, raced).InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } &&
+          racing.Calls == 0 && raced.Pending.Count == 0, "usage hold: a hold committed between the first read and the admission stops the turn with zero launches");
+    var foreignLaunch = new TestHold();
+    foreignLaunch.BeforeAdmit = () => foreignLaunch.Pending[Guid.NewGuid()] = Guid.NewGuid();
+    Check((await new GrokAdapter(registration, Both, racing, null, foreignLaunch).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && racing.Calls == 0,
+        "usage hold: another adapter's unended launch recorded before the admission stops the turn with zero launches");
+    var manual = new ManualClock(DateTimeOffset.UtcNow);
+    var slowWrite = new TestHold();
+    slowWrite.BeforeAdmit = () => manual.Now += TimeSpan.FromMinutes(10);
+    Check((await new GrokAdapter(registration, Both, racing, manual, slowWrite).InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.TimedOut } &&
+          racing.Calls == 0 && slowWrite.Pending.Count == 0,
+        "usage hold: a turn whose deadline passed during the admission write times out with zero launches, and its end is recorded");
+    using (var late = new CancellationTokenSource())
+    {
+        var cancelling = new TestHold();
+        cancelling.BeforeAdmit = late.Cancel;
+        Check((await new GrokAdapter(registration, Both, racing, null, cancelling).InvokeAsync(Turn(registration), late.Token)) is { Status: TurnStatus.Cancelled } &&
+              racing.Calls == 0 && cancelling.Pending.Count == 0, "usage hold: a turn cancelled during the admission write launches nothing, and its end is recorded");
+    }
+    var signin = new FakeLauncher { Status = TurnStatus.AuthRequired };
+    var unheld = new GrokAdapter(registration, Both, signin);
+    Check((await unheld.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.AuthRequired } && !unheld.UsageHeld &&
+          (await unheld.InvokeAsync(Turn(registration), default)) is { Status: TurnStatus.AuthRequired } && signin.Calls == 2,
+        "usage hold: a sign-in stop is not a usage hold");
+    var disabled = new GrokAdapter(registration with { Enabled = false }, Both, limited, null, new TestHold { Held = true });
+    Check(await disabled.HealthAsync(default) == ProviderHealth.Denied && (await disabled.InvokeAsync(Turn(registration), default)).Status == TurnStatus.Denied,
+        "usage hold: a refused seat still reports Denied, ahead of any hold");
+    var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+    bool nullRefused;
+    try { GrokAdapter.ForWindowsSeat(native, Forge.Enrollment(true, true, true, null, true), Both, limited, null, null!); nullRefused = false; }
+    catch (ArgumentNullException) { nullRefused = true; }
+    Check(nullRefused && new[] { "ForWindowsSeat", "ForPilotSeat" }.All(n => typeof(GrokAdapter).GetMethod(n, flags)!.GetParameters()
+              .Single(p => p.ParameterType == typeof(IGrokUsageHold)) is { HasDefaultValue: false }),
+        "usage hold: the native seat factories require the host's store, with no default and no null");
+}
+
+// ---- Enrollment evidence (Enrollment.cs) and acceptance tooling (Acceptance.cs) ----
 await Enrollment.Run(Check);
+Acceptance.Run(Check);
 
 Console.WriteLine($"{passes} Grok checks passed");
 
@@ -353,6 +594,73 @@ sealed class PipeStream : Stream
 sealed class FakeLauncher : ITurnLauncher
 {
     public int Calls;
+    public TurnStatus Status = TurnStatus.Success;
     public Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
-    { Calls++; return Task.FromResult(new TurnResult(TurnStatus.Success, "fixture answer", null, null, [])); }
+    {
+        Calls++;
+        return Task.FromResult(Status switch {
+            TurnStatus.Success => new TurnResult(TurnStatus.Success, "fixture answer", null, null, []),
+            TurnStatus.UsageLimited => new TurnResult(TurnStatus.UsageLimited, null, null, "grok.usage-limit", []),
+            var other => new TurnResult(other, null, null, "grok.auth", []) });
+    }
+}
+
+sealed class HangingLauncher : ITurnLauncher
+{
+    public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+    {
+        Started.TrySetResult();
+        await Task.Delay(Timeout.Infinite, cancellation);
+        throw new InvalidOperationException("unreachable");
+    }
+}
+
+sealed class ManualClock(DateTimeOffset start) : TimeProvider
+{
+    public DateTimeOffset Now = start;
+    public override DateTimeOffset GetUtcNow() => Now;
+}
+
+// First launch waits for ReleaseFirst and then stops UsageLimited; later launches succeed at once.
+sealed class GatedLauncher : ITurnLauncher
+{
+    public int Calls;
+    public TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseFirst { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+    {
+        if (Interlocked.Increment(ref Calls) == 1)
+        {
+            FirstStarted.TrySetResult();
+            await ReleaseFirst.Task;
+            return new TurnResult(TurnStatus.UsageLimited, null, null, "grok.usage-limit", []);
+        }
+        return new TurnResult(TurnStatus.Success, "fixture answer", null, null, []);
+    }
+}
+
+// Audit: the latch field is touched by exactly two members, the UsageHeld getter (the one reader) and Latch (the one
+// writer), both under the admission gate. Scans the IL of the adapter and its compiler-generated types for
+// ldfld/ldflda/stfld of the field.
+static class LatchAudit
+{
+    internal static string[] LatchTouchers(Type adapter, bool writesOnly)
+    {
+        var field = adapter.GetField("latched", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var token = BitConverter.GetBytes(field.MetadataToken);
+        const System.Reflection.BindingFlags All = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+        var found = new List<string>();
+        foreach (var method in adapter.Assembly.GetTypes().Where(t => t == adapter || t.DeclaringType == adapter)
+                     .SelectMany(t => t.GetMethods(All).Cast<System.Reflection.MethodBase>().Concat(t.GetConstructors(All))))
+        {
+            var il = method.GetMethodBody()?.GetILAsByteArray();
+            if (il is null) continue;
+            for (int i = 0; i + 4 < il.Length; i++)
+                if ((writesOnly ? il[i] is 0x7C or 0x7D : il[i] is 0x7B or 0x7C or 0x7D) && il.AsSpan(i + 1, 4).SequenceEqual(token))
+                { found.Add(method.DeclaringType!.Name + "." + method.Name); break; }
+        }
+        return [.. found.Distinct().Order(StringComparer.Ordinal)];
+    }
 }

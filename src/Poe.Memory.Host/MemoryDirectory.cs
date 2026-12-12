@@ -59,9 +59,6 @@ internal static class MemoryDirectory
         try
         {
             if (OperatingSystem.IsWindows()) CheckAcl(lease.GetAccessControl());
-            // SQLite derives journal permissions from its database. Create it under the private ACL/mode first.
-            using var dbFile = OpenPrivate(Path.Combine(dir.FullName, database));
-            if (OperatingSystem.IsWindows()) CheckAcl(dbFile.GetAccessControl());
             return lease;
         }
         catch
@@ -71,10 +68,42 @@ internal static class MemoryDirectory
         }
     }
 
-    static FileStream OpenPrivate(string path)
+    // Checked with both local leases held, before either database is opened or created.
+    internal static void VerifyOpenMode(string path, MemoryOpenMode mode)
     {
-        var options = new FileStreamOptions { Access = FileAccess.ReadWrite, Mode = FileMode.OpenOrCreate, Share = FileShare.None };
-        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = PrivateFile;
+        if (mode == MemoryOpenMode.ProvisionNew)
+        {
+            // This also refuses SQLite super-journals, whose names have random suffixes.
+            var lease = Path.ChangeExtension(path, ".lock");
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(path)!).Any(entry => !string.Equals(entry, lease, comparison)))
+                throw new InvalidOperationException("New project memory enrollment requires two unused directories");
+        }
+        else
+        {
+            var existing = new FileInfo(path);
+            if (!existing.Exists || existing.Length == 0)
+                throw new InvalidOperationException("Reopening project memory requires both enrolled databases");
+        }
+    }
+
+    internal static void PrepareDatabase(string path, MemoryOpenMode? mode)
+    {
+        // SQLite derives journal permissions from its database. Create it under the private ACL/mode first.
+        var fileMode = mode switch
+        {
+            MemoryOpenMode.ProvisionNew => FileMode.CreateNew,
+            MemoryOpenMode.Reopen => FileMode.Open,
+            _ => FileMode.OpenOrCreate
+        };
+        using var file = OpenPrivate(path, fileMode);
+        if (OperatingSystem.IsWindows()) CheckAcl(file.GetAccessControl());
+    }
+
+    static FileStream OpenPrivate(string path, FileMode mode = FileMode.OpenOrCreate)
+    {
+        var options = new FileStreamOptions { Access = FileAccess.ReadWrite, Mode = mode, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows() && mode != FileMode.Open) options.UnixCreateMode = PrivateFile;
         return new FileStream(path, options);
     }
 

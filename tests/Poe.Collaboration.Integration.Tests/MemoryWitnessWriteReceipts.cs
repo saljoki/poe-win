@@ -36,7 +36,8 @@ internal static partial class MemoryWitnessChecks
                 var clock = new SweepClock();
                 var authority = new ExportAuthority();
                 var blob = new Store();
-                using var mounted = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(blob), clock)!;
+                using var mounted = WitnessedProjectMemory.Start(true, content, control, () => [], authority, () => Make(blob),
+                    clock, Lineage, MemoryOpenMode.ProvisionNew)!;
                 clock.Now = clock.Now.AddDays(1);
                 if (restore)
                 {
@@ -55,12 +56,12 @@ internal static partial class MemoryWitnessChecks
                     };
                     Refused(() => mounted.Host.Export(authority.Session),
                         "restoring this host's acknowledged PUT under a new ETag before read-back withholds export");
-                    Check(mounted.Host.Completion.IsFaulted && blob.Writes == 2,
+                    Check(mounted.Host.Completion.IsFaulted && blob.Writes == 4,
                         "the writer faults on the restored reservation without a repair PUT");
                 }
                 else
                 {
-                    Check(mounted.Host.Export(authority.Session).Length == 0 && !mounted.Host.Completion.IsCompleted && blob.Writes == 2,
+                    Check(mounted.Host.Export(authority.Session).Length == 0 && !mounted.Host.Completion.IsCompleted && blob.Writes == 4,
                         "read-back of the host's own acknowledged reservation and finalization permits export");
                 }
             }

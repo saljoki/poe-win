@@ -14,6 +14,8 @@ foreach(var channel in Enum.GetValues<ChatChannel>())
 }
 // C22: mounted workers, host composition and read connectors over fake transports.
 await WorkerChecks.RunAll(Check);
+// C22 operational: the authenticated Telegram and WhatsApp transports over an in-memory HTTP provider.
+await TransportChecks.RunAll(Check);
 Console.WriteLine($"{checks} channel checks passed");
 
 async Task Run(ChatChannel kind,string dir)

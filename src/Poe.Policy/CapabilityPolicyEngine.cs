@@ -126,9 +126,8 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (request.IsFallbackFromSubscription)
             return Deny("policy.paid_fallback_denied");
 
-        if (request.AgentPin.Billing == BillingMode.ExplicitPaidApi &&
-            (!cell.AllowsPaidApiOptIn || !request.AgentPin.PaidApiExplicitOptIn))
-            return Deny("policy.paid_route_unapproved");
+        var billingCheck = CheckBillingForCell(cell, request.AgentPin);
+        if (!billingCheck.IsPermitted) return billingCheck;
 
         if (!TryCanonical(request.ConfiguredFeatures, out var configured) ||
             !TryCanonical(request.RequiredCapabilities, out var required) ||
@@ -211,6 +210,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
 
         var cell = CapabilityMatrix.Resolve(options.Profile, request.Classification);
         if (cell is null) return Deny("policy.classification_denied_for_profile");
+
+        var billingCheck = CheckBillingForCell(cell, request.AgentPin);
+        if (!billingCheck.IsPermitted) return billingCheck;
 
         string requiredCap = request.ToolRequest.RequestedEffect == ToolEffect.Write
             ? PolicyCapabilities.ToolsWrite
@@ -306,6 +308,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
 
         var cell = CapabilityMatrix.Resolve(options.Profile, request.Classification);
         if (cell is null) return Deny("policy.classification_denied_for_profile");
+
+        var billingCheck = CheckBillingForCell(cell, request.AgentPin);
+        if (!billingCheck.IsPermitted) return billingCheck;
 
         string requiredCap = request.MemoryKind == ResourceKind.MemoryProject
             ? PolicyCapabilities.MemoryProjectRead
@@ -408,6 +413,14 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         var cell = CapabilityMatrix.Resolve(options.Profile, request.Classification);
         if (cell is null) return Deny("policy.classification_denied_for_profile");
 
+        var delegatorBilling = CheckBillingForCell(cell, request.DelegatorPin);
+        if (!delegatorBilling.IsPermitted) return delegatorBilling;
+        var targetBilling = CheckBillingForCell(cell, request.TargetPin);
+        if (!targetBilling.IsPermitted) return targetBilling;
+        if (request.DelegatorPin.Billing == BillingMode.LocalOperatorOwned &&
+            request.TargetPin.Billing is BillingMode.Subscription or BillingMode.ExplicitPaidApi)
+            return Deny("policy.local_billing_cloud_delegation_denied");
+
         var disallowedByMatrix = PolicyCapabilities.Canonical(
             requestedCaps.Append(PolicyCapabilities.Delegation)
                 .Where(c => !cell.CeilingCapabilities.Contains(c, StringComparer.Ordinal)));
@@ -501,6 +514,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         var cell = CapabilityMatrix.Resolve(options.Profile, request.Classification);
         if (cell is null) return Deny("policy.classification_denied_for_profile");
 
+        var billingCheck = CheckBillingForCell(cell, request.AgentPin);
+        if (!billingCheck.IsPermitted) return billingCheck;
+
         ImmutableArray<string> required = [PolicyCapabilities.SessionResume];
         if (!cell.CeilingCapabilities.Contains(PolicyCapabilities.SessionResume, StringComparer.Ordinal))
             return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.capability_exceeds_profile_ceiling", required);
@@ -543,6 +559,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
 
         var cell = CapabilityMatrix.Resolve(options.Profile, request.StoredOrigin.Classification);
         if (cell is null) return Deny("policy.classification_denied_for_profile");
+
+        var billingCheck = CheckBillingForCell(cell, request.AgentPin);
+        if (!billingCheck.IsPermitted) return billingCheck;
 
         ImmutableArray<string> required = [PolicyCapabilities.ArtifactsExport];
         if (!cell.CeilingCapabilities.Contains(PolicyCapabilities.ArtifactsExport, StringComparer.Ordinal))
@@ -599,11 +618,11 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         return negotiated;
     }
 
-    // B1: Egress bound to (ProjectId, RoomId, TurnId, AgentPin), enforces CapabilityMatrix,
-    // derives provider-process status from PrincipalRole.RoomAgent (a RoomAgent is always a provider
-    // process regardless of request.FromProviderProcess and must match its BoundAgentId), denies
-    // ExternalExport through AuthorizeEgress for all callers, denies local loopback/raw-Ollama
-    // for provider processes unconditionally, and requires a live network.egress grant naming DestinationId.
+    // B1 + owner decision (#108#issuecomment-7508029740): Egress bound to (ProjectId, RoomId, TurnId, AgentPin),
+    // enforces CapabilityMatrix, derives provider-process status from PrincipalRole.RoomAgent, denies
+    // ExternalExport and both raw loopback kinds (LocalLoopbackHostApi, LocalRawOllama) for EVERY caller
+    // regardless of principal, FromProviderProcess, or DestinationRule.Approved, restricts LocalOperatorOwned
+    // to LocalManagedOllamaGateway, and requires a live network.egress grant naming DestinationId.
     public PolicyEvaluation AuthorizeEgress(EgressAuthorizationRequest request)
     {
         if (request is null || request.RoomId == Guid.Empty || request.ProjectId == Guid.Empty ||
@@ -632,6 +651,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (cell is null)
             return Deny("policy.classification_denied_for_profile");
 
+        var billingCheck = CheckBillingForCell(cell, request.AgentPin);
+        if (!billingCheck.IsPermitted) return billingCheck;
+
         ImmutableArray<string> required = [PolicyCapabilities.NetworkEgress];
         if (!cell.CeilingCapabilities.Contains(PolicyCapabilities.NetworkEgress, StringComparer.Ordinal))
             return PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.capability_exceeds_profile_ceiling", required);
@@ -648,11 +670,17 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         if (!destinations.TryGetValue(request.DestinationId, out var rule))
             return Deny("policy.egress_destination_unknown");
 
-        // B1 residual: derive FromProviderProcess from the principal — a RoomAgent is ALWAYS a provider process.
+        // RoomAgent is always treated as a provider process (selecting ExternalExport denial codes).
         bool effectiveFromProviderProcess = request.FromProviderProcess || binding.Role == PrincipalRole.RoomAgent;
         var destCheck = CheckDestinationRule(rule, request.Classification, request.AgentPin.Isolation,
             effectiveFromProviderProcess, allowExportSink: false);
         if (!destCheck.IsPermitted) return destCheck;
+
+        // LocalOperatorOwned inference is exclusively local with zero cloud/vendor fallback:
+        // permit only DestinationKind.LocalManagedOllamaGateway and deny any external destination.
+        if (request.AgentPin.Billing == BillingMode.LocalOperatorOwned &&
+            rule.Kind != DestinationKind.LocalManagedOllamaGateway)
+            return Deny("policy.local_billing_external_egress_denied");
 
         if (!TryCanonical(request.ConfiguredFeatures, out var configured))
             return Deny("policy.invalid_capabilities");
@@ -677,10 +705,9 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         bool fromProviderProcess,
         bool allowExportSink)
     {
-        // Unconditionally block provider processes from local loopback APIs and raw Ollama,
-        // regardless of rule.Approved (kills M11 independently of rule approval flag).
-        if (fromProviderProcess &&
-            rule.Kind is DestinationKind.LocalLoopbackHostApi or DestinationKind.LocalRawOllama)
+        // Owner decision (#108#issuecomment-7508029740): unconditionally refuse both raw loopback kinds
+        // for EVERY caller regardless of principal, FromProviderProcess, or rule.Approved.
+        if (rule.Kind is DestinationKind.LocalLoopbackHostApi or DestinationKind.LocalRawOllama)
             return Deny("policy.egress_local_boundary_denied");
 
         // B1: Provider processes may never reach an ExternalExport sink directly, and AuthorizeEgress
@@ -812,6 +839,23 @@ public sealed class CapabilityPolicyEngine : IPolicyEngine
         }
 
         return PolicyEvaluation.Allow("policy.agent_pin_valid", [], []);
+    }
+
+    static PolicyEvaluation CheckBillingForCell(CapabilityMatrixCell cell, AgentPolicyPin pin)
+    {
+        if (pin.Billing == BillingMode.ExplicitPaidApi &&
+            (!cell.AllowsPaidApiOptIn || !pin.PaidApiExplicitOptIn))
+            return Deny("policy.paid_route_unapproved");
+
+        if (pin.Billing == BillingMode.LocalOperatorOwned)
+        {
+            if (pin.PaidApiExplicitOptIn)
+                return Deny("policy.local_billing_paid_optin_conflict");
+            if (!cell.AllowsLocalOperatorOwned)
+                return Deny("policy.pilot_local_billing_disabled");
+        }
+
+        return PolicyEvaluation.Allow("policy.billing_ok", [], []);
     }
 
     static PolicyEvaluation CheckIsolationAndRisks(
