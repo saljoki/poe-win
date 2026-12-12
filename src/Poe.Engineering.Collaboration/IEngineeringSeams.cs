@@ -318,6 +318,30 @@ public sealed class FileEngineeringWorkflowStateStore : IEngineeringWorkflowStat
         }
     }
 
+    // The journal lock serializes writes. A separate lock must survive across awaits
+    // without preventing independent plans from advancing in the same journal.
+    internal FileStream HoldPlan(Guid planId)
+    {
+        ValidateNoSymlinkPath();
+        var path = $"{filePath}.{planId:N}.lease";
+        if (new FileInfo(path).LinkTarget is not null)
+            throw new ContractException(ErrorCode.Denied);
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(path, options);
+    }
+
+    internal bool PlanIsHeld(Guid planId)
+    {
+        try
+        {
+            using var probe = HoldPlan(planId);
+            return false;
+        }
+        catch (IOException ex) when (IsLockContention(ex)) { return true; }
+        // Any other I/O error aborts recovery. It cannot establish owner death.
+    }
+
     FileStream AcquireCrossProcessLockStream()
     {
         long deadline = Environment.TickCount64 + 5_000;

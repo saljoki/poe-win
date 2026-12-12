@@ -30,6 +30,7 @@ public sealed class EngineeringWorkflowCoordinator
     readonly IDraftPrAuthority draftPrAuthority;
     readonly IEngineeringWorkflowStateStore? stateStore;
     readonly TimeProvider clock;
+    readonly Dictionary<Guid, FileStream> planLeases = [];
     readonly HashSet<Guid> activeLocalInFlightPlans = [];
     CoordinatorState localState = new();
 
@@ -1219,20 +1220,30 @@ public sealed class EngineeringWorkflowCoordinator
             }
             else
             {
-                TResult result = default!;
-                var committed = stateStore.Update(persisted =>
+                FileStream? lease = null;
+                try
                 {
-                    var working = DeserializeState(persisted, recoverInFlightAsCrashed: false);
-                    result = action(working);
-                    return SerializeState(working, nextVersion: (persisted?.Version ?? 0) + 1);
-                });
-                localState = DeserializeState(committed, recoverInFlightAsCrashed: false);
-                if (markLocalInFlightPlanId is Guid pid)
-                {
-                    activeLocalInFlightPlans.Add(pid);
-                    LiveInFlightOwners[(instanceId, pid)] = 1;
+                    TResult result = default!;
+                    var committed = stateStore.Update(persisted =>
+                    {
+                        var working = DeserializeState(persisted, recoverInFlightAsCrashed: false);
+                        result = action(working);
+                        // Acquire under the journal lock BEFORE publishing the reservation.
+                        if (markLocalInFlightPlanId is Guid planId && stateStore is FileEngineeringWorkflowStateStore file)
+                            lease = file.HoldPlan(planId);
+                        return SerializeState(working, nextVersion: (persisted?.Version ?? 0) + 1);
+                    });
+                    localState = DeserializeState(committed, recoverInFlightAsCrashed: false);
+                    if (markLocalInFlightPlanId is Guid pid)
+                    {
+                        if (lease is not null) planLeases.Add(pid, lease);
+                        lease = null;
+                        activeLocalInFlightPlans.Add(pid);
+                        LiveInFlightOwners[(instanceId, pid)] = 1;
+                    }
+                    return result;
                 }
-                return result;
+                finally { lease?.Dispose(); }
             }
         }
     }
@@ -1243,6 +1254,7 @@ public sealed class EngineeringWorkflowCoordinator
         {
             activeLocalInFlightPlans.Remove(planId);
             LiveInFlightOwners.TryRemove((instanceId, planId), out _);
+            if (planLeases.Remove(planId, out var lease)) lease.Dispose();
         }
     }
 
@@ -1251,15 +1263,16 @@ public sealed class EngineeringWorkflowCoordinator
         p.InFlightOwnerId == instanceId &&
         !activeLocalInFlightPlans.Contains(p.PlanId);
 
-    static bool IsCrashedInFlight(PersistedEngineeringPlan p) =>
+    bool IsCrashedInFlight(PersistedEngineeringPlan p) =>
         (p.QueueingInFlight || p.PublishingInFlight || p.RollbackInFlight) &&
-        !(p.InFlightOwnerId is Guid ownerId && LiveInFlightOwners.ContainsKey((ownerId, p.PlanId)));
+        !(p.InFlightOwnerId is Guid ownerId && LiveInFlightOwners.ContainsKey((ownerId, p.PlanId))) &&
+        !(stateStore is FileEngineeringWorkflowStateStore file && file.PlanIsHeld(p.PlanId));
 
-    static bool HasAnyCrashedInFlightPlan(EngineeringWorkflowPersistedState persisted) =>
+    bool HasAnyCrashedInFlightPlan(EngineeringWorkflowPersistedState persisted) =>
         !persisted.Plans.IsDefault &&
         persisted.Plans.Any(IsCrashedInFlight);
 
-    static CoordinatorState DeserializeState(EngineeringWorkflowPersistedState? persisted, bool recoverInFlightAsCrashed)
+    CoordinatorState DeserializeState(EngineeringWorkflowPersistedState? persisted, bool recoverInFlightAsCrashed)
     {
         var state = new CoordinatorState();
         if (persisted is null)

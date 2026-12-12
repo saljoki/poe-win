@@ -1,9 +1,81 @@
+using System.Diagnostics;
 using System.Collections.Immutable;
 using Poe.Contracts;
 using Poe.Engineering.Collaboration;
 
+if (args is ["--journal-owner", var directoryId])
+{
+    string path = JournalPath(Guid.ParseExact(directoryId, "N"));
+    var wt = new InMemoryWorktreeCoordinator();
+    var owner = OpenCoordinator(path, wt);
+    var op = new Caller(Guid.NewGuid());
+    var (decision, tasks) = MakeFixtureDecision(Guid.NewGuid(), Guid.NewGuid());
+    var approved = owner.ApprovePlan(op, PlanApprovalRecord.Create(op, owner.TranslateRoomDecisionToPlan(op, decision, tasks),
+        FixedNow(), TimeSpan.FromMinutes(20)));
+    wt.OnListActive = async ct =>
+    {
+        Console.WriteLine("reserved");
+        Console.Out.Flush();
+        await Task.Delay(TimeSpan.FromSeconds(60), ct);
+        throw new TimeoutException("Owner was not terminated by the parent");
+    };
+    await owner.QueueApprovedPlanAsync(op, approved.PlanId, approved.Revision, Guid.NewGuid());
+    return 2;
+}
+
+static string JournalPath(Guid id) => Path.Combine(Path.GetTempPath(), $"poe-journal-{id:N}", "state.json");
+
+static EngineeringWorkflowCoordinator OpenCoordinator(string path, InMemoryWorktreeCoordinator wt) =>
+    new(new InMemoryOvernightQueueGateway(), wt, new InMemoryDraftPrAuthority(),
+        new EngineeringFeatureOptions(Enabled: true), new MutableTimeProvider(FixedNow()),
+        new FileEngineeringWorkflowStateStore(path));
+
+static async Task CrossProcessOwnerAsync()
+{
+    var id = Guid.NewGuid();
+    var path = JournalPath(id);
+    var directory = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    try
+    {
+        var early = OpenCoordinator(path, new());
+        var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, RedirectStandardOutput = true };
+        if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(typeof(MutableTimeProvider).Assembly.Location);
+        start.ArgumentList.Add("--journal-owner");
+        start.ArgumentList.Add(id.ToString("N"));
+        using var child = Process.Start(start)!;
+        var store = new FileEngineeringWorkflowStateStore(path);
+        try
+        {
+            Assert(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)) == "reserved",
+                "owner must pause after reserving");
+            var before = store.Load()!;
+            var plan = before.Plans.Single();
+            Assert(plan.QueueingInFlight && !plan.RollbackUnverified, "active reservation persisted");
+            var late = OpenCoordinator(path, new());
+            var current = store.Load()!;
+            Assert(current.Version == before.Version && current.Plans.Single().QueueingInFlight &&
+                !current.Plans.Single().RollbackUnverified, "another process must not recover a live owner");
+            foreach (var contender in new[] { early, late })
+                await AssertContractErrorAsync(ErrorCode.InvalidState, () => contender.RollbackPlanAsync(
+                    new Caller(plan.OwnerOperatorId), plan.PlanId, plan.Revision, "busy"), "live reservation prevents rollback");
+        }
+        finally
+        {
+            if (!child.HasExited) child.Kill();
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        _ = OpenCoordinator(path, new());
+        var recovered = store.Load()!.Plans.Single();
+        Assert(!recovered.QueueingInFlight && recovered.RollbackUnverified && recovered.InFlightOwnerId is null,
+            "owner exit releases the lifetime lease and requires verified rollback");
+    }
+    finally { directory.Delete(true); }
+}
+
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("CrossProcessOwner", CrossProcessOwnerAsync),
     ("DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouched", DisabledByDefaultBlocksAllOperationsAndLeavesPipelineUntouchedAsync),
     ("FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPr", FullFixtureFlowRoomToPlanToApprovalToQueueToReviewToDraftPrAsync),
     ("RejectedStaleTamperedExpiredFutureAndReplayedApprovalsBlocked", RejectedStaleTamperedExpiredFutureAndReplayedApprovalsBlockedAsync),
