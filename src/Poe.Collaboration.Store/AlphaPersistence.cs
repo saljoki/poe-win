@@ -30,6 +30,13 @@ public sealed partial class SqliteRoomStore
             {
                 if (!AlphaSchemaExists(q)) ApplySchema(q, "alpha-rooms.sql");
                 Require(q.Number("SELECT count(*) FROM alpha_format WHERE version=1") == 1, ErrorCode.UnsupportedVersion);
+                Require(q.Number("""
+                    SELECT count(*) FROM sqlite_schema WHERE
+                      (type='table' AND name IN ('alpha_rooms','alpha_events','alpha_receipts','alpha_quarantine'))
+                      OR (type='index' AND name IN ('alpha_owner_rooms','alpha_host_slot') AND tbl_name='alpha_rooms')
+                      OR (type='trigger' AND name IN ('alpha_events_replace','alpha_events_update','alpha_events_delete') AND tbl_name='alpha_events')
+                      OR (type='trigger' AND name='alpha_guard_legacy_slot' AND tbl_name='rooms')
+                    """) == 10, ErrorCode.Unavailable);
                 return true;
             });
         }
@@ -59,7 +66,9 @@ public sealed partial class SqliteRoomStore
         foreach (var entry in q.Rows("SELECT data FROM alpha_events WHERE room=$1 AND seq<=$2 ORDER BY seq", roomId, version))
         {
             ct.ThrowIfCancellationRequested();
-            events.Add(AlphaDecode<PeerEvent>(entry[0]));
+            var decoded = AlphaDecode<PeerEvent>(entry[0]);
+            Require(Enum.IsDefined(decoded.Kind), ErrorCode.UnsupportedVersion);
+            events.Add(decoded);
         }
         var history = events.ToImmutable();
         var state = PeerState.Fold(history);
@@ -223,7 +232,8 @@ public sealed partial class SqliteRoomStore
             seat, AlphaAccount(config, seat)) != 0;
 
     // Keep the old seat (0) and account (1) rows so a rollback still enforces every
-    // hold. Additional account rows distinguish a usage limit (2) from sign-in (3).
+    // hold. Reason rows are ordered by precedence: usage (2), sign-in (3),
+    // uncertain execution (4). An older usage stop must never hide an Unknown.
     static void AlphaRecordHold(Queries q, AlphaRoomCreate config, PeerState state, PeerEvent entry)
     {
         if (entry is not { Kind: PeerEventKind.Settled, ItemId: { } itemId,
@@ -236,14 +246,16 @@ public sealed partial class SqliteRoomStore
             q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(2,$1)", account);
         if (entry.Status == TurnStatus.AuthRequired)
             q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(3,$1)", account);
+        if (entry.Status == TurnStatus.Unknown)
+            q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(4,$1)", account);
     }
 
     internal Task<TurnStatus?> AlphaAccountHoldAsync(Guid account, CancellationToken ct) => Transaction<TurnStatus?>(ct, false, q =>
-        q.Number("SELECT coalesce(max(kind),0) FROM alpha_quarantine WHERE id=$1 AND kind BETWEEN 1 AND 3", account) switch
+        q.Number("SELECT coalesce(max(kind),0) FROM alpha_quarantine WHERE id=$1 AND kind BETWEEN 1 AND 4", account) switch
         {
             3 => TurnStatus.AuthRequired,
             2 => TurnStatus.UsageLimited,
-            1 => TurnStatus.Unknown,
+            1 or 4 => TurnStatus.Unknown,
             _ => null
         });
 
