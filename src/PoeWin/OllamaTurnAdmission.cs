@@ -39,6 +39,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
         var root = new DirectoryInfo(recordsDirectory);
         RoomsPilot.CheckPrivate(root);
         var path = Path.Combine(root.FullName, name);
+        // The private parent restricts replacement to trusted writers. OpenRead also checks the Windows handle.
         RoomsPilot.CheckPrivate(new FileInfo(path));
         using var file = OperatorFile.OpenRead(path);
         long length = file.Length;
@@ -72,7 +73,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
                 policyPin.AgentId != agentId || policyPin.ProviderId != pin.Agent.ProviderId || policyPin.ModelId != pin.Agent.ModelId ||
                 policyPin.ExecutionProfile != pin.Agent.ExecutionProfile || policyPin.EnrollmentRevision != pin.Revision ||
                 policyPin.Isolation != IsolationTier.PerPairEgressFiltered || policyPin.PaidApiExplicitOptIn) return null;
-            // C28 currently has no billing classification for a real local deployment. Only the published
+            // This exercise accepts fixture billing only. Only the published
             // synthetic model can exercise this enrollment. No subscription or paid route is substituted.
             if (policyPin.Billing != BillingMode.Fixture || pin.Agent.ModelId != LocalProvider.Model) return null;
             var consent = Read<OllamaTurnConsent>(turnId.ToString("N") + ".approval.json");

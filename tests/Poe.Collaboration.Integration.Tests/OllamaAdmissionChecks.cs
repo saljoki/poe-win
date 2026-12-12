@@ -28,7 +28,7 @@ internal static class OllamaAdmissionChecks
 
     internal static void Run()
     {
-        foreach (var context in new[] { "room", "directed", "credential", "role", "notice", "revoke-during-reservation" })
+        foreach (var context in new[] { "room", "directed", "credential", "role", "notice", "private", "provider", "capability", "revoke-during-reservation" })
         {
             var root = Integration.PrivateDirectory();
             var policies = Integration.PrivateDirectory();
@@ -57,9 +57,9 @@ internal static class OllamaAdmissionChecks
         const string screened = "-----BEGIN PRIVATE KEY-----";
         var role = context == "role" ? screened : "author";
         var input = new CreateRoom(Guid.NewGuid(), project, "offline", RoomMode.Roundtable,
-            [new(agent.AgentId, role), new(Guid.NewGuid(), "critic")], RoomLimits.Pilot, Classification.NonSensitive);
+            [new(agent.AgentId, role), new(Guid.NewGuid(), "critic")], RoomLimits.Pilot, context == "private" ? Classification.Private : Classification.NonSensitive);
         var proposed = new Room(Guid.NewGuid(), project, input.Title, input.Mode, RoomState.Draft, 1, now, input.Participants,
-            input.Limits, input.Classification, fx.Engine.ActivePolicyVersion, Visibility.Room, [agent.ProviderId]);
+            input.Limits, input.Classification, fx.Engine.ActivePolicyVersion, Visibility.Room, [context == "provider" ? Guid.NewGuid() : agent.ProviderId]);
         var room = rooms.CreateAsync(fx.Operator, input, proposed, default).Result;
         void Append(string op, EventWrite item)
         {
@@ -75,7 +75,7 @@ internal static class OllamaAdmissionChecks
             context == "credential" ? screened : "fixture report", [], "fixture",
             context == "directed" ? Visibility.Recipients : Visibility.Room);
         var turn = new TurnRequest(room.RoomId, Guid.NewGuid(), agent.AgentId, 1, TurnPurpose.InitialAssessment,
-            RoomMode.Roundtable, role, new([message], context == "notice", context == "notice" ? screened : null), now.AddMinutes(10), []);
+            RoomMode.Roundtable, role, new([message], context == "notice", context == "notice" ? screened : null), now.AddMinutes(10), context == "capability" ? [Capability.StructuredResponse] : []);
         string digest = OllamaPermit.Digest(turn);
         var pin = FixturePolicyService.CreateSyntheticPin(agentId: agent.AgentId, providerId: agent.ProviderId, modelId: agent.ModelId,
             executionProfile: agent.ExecutionProfile, advertised: [PolicyCapabilities.NetworkEgress]);
@@ -103,7 +103,7 @@ internal static class OllamaAdmissionChecks
         Write(approvalPath, new { unknown = "unrecognized record" });
         Check(Inspect() == null, "an invalid approval file supplies no grant");
         Write(approvalPath, consent);
-        if (context is "directed" or "credential" or "role" or "notice")
+        if (context is "directed" or "credential" or "role" or "notice" or "private" or "provider" or "capability")
         {
             usage.SetBudget(project, BudgetDimension.Room, room.RoomId, installation.ContextTokens);
             usage.SetBudget(project, BudgetDimension.Provider, agent.ProviderId, installation.ContextTokens);
@@ -151,6 +151,94 @@ internal static class OllamaAdmissionChecks
             finally { File.SetUnixFileMode(approvalPath, original); }
         }
         Check(Inspect() is not null, "restoring the private approval permissions restores eligibility before the later checks");
+        if (context == "room")
+        {
+            // Change only the destination kind. Reuse the actual claim, approval and durable grant.
+            foreach (var kind in new[] { DestinationKind.LocalManagedOllamaGateway, DestinationKind.LocalRawOllama,
+                         DestinationKind.LocalLoopbackHostApi })
+            {
+                var options = new PolicyEngineOptions(fx.Engine.Profile, room.PolicyVersion, fx.Operator.ActorId,
+                    [new PrincipalBinding(fx.Coordinator, PrincipalRole.HostCoordinator, [project], CanApproveActions: false),
+                     new PrincipalBinding(fx.Operator, PrincipalRole.Operator, [project], CanApproveActions: true)],
+                    [new DestinationRule(OllamaTurnAdmission.Destination, kind, Classification.NonSensitive,
+                        RequiresEgressIsolation: false, Approved: true)]);
+                var destinationGate = new OllamaTurnAdmission(rooms, new CapabilityPolicyEngine(options, grants, fx.Clock),
+                    usage, policies, fx.Coordinator, fx.Operator.ActorId, turn, runtime, [PolicyCapabilities.NetworkEgress], true, fx.Clock);
+                bool managed = kind == DestinationKind.LocalManagedOllamaGateway;
+                Check(destinationGate.IsCurrent(admitted) == managed, $"managed gateway admission checks the {kind} policy rule");
+            }
+
+            OllamaTurnConsent ApproveRecord(OllamaEnrollmentRecord cfg, int tokens = 17, long? revision = null, double minutes = 5, Room? target = null, string? sha = null) =>
+                new(1, room.Version, tokens, fx.Approve(OllamaTurnAdmission.Subject(cfg, target ?? room, sha ?? digest, turn.TurnId, tokens, revision ?? rev), TimeSpan.FromMinutes(minutes)));
+            void CheckAndReset(string name, bool ok)
+            {
+                Check(ok, name);
+                Write(enrollmentPath, config);
+                Write(approvalPath, consent);
+                if (Inspect() is null) throw new InvalidOperationException("FAIL eligibility reset after " + name);
+            }
+            OllamaTurnAdmission With(TurnRequest t, string dir) => new(rooms, fx.Engine, usage, dir, fx.Coordinator, fx.Operator.ActorId, t, runtime, [PolicyCapabilities.NetworkEgress], true, fx.Clock);
+            var tampered = turn with { Context = turn.Context with { Messages = [message with { Content = "a different disclosure" }] } };
+            CheckAndReset("tampered engine request", With(tampered, policies).Inspect(agent.AgentId, turn.TurnId, digest) == null);
+            void RefuseEnrollment(OllamaEnrollmentRecord cfg, string name)
+            {
+                Write(enrollmentPath, cfg);
+                Write(approvalPath, ApproveRecord(cfg));
+                CheckAndReset("re-approved enrollment refuses " + name, Inspect() == null);
+            }
+            var other = Guid.NewGuid();
+            RefuseEnrollment(config with { Version = 2 }, "enrollment version");
+            RefuseEnrollment(config with { Installation = installation with { ModelSha256 = new('Z', 64) } }, "invalid enrolled model digest");
+            RefuseEnrollment(config with { Installation = installation with { Agent = agent with { AgentId = other } } }, "installation agent");
+            RefuseEnrollment(config with { PolicyPin = pin with { AgentId = other } }, "pin agent");
+            RefuseEnrollment(config with { PolicyPin = pin with { ProviderId = other } }, "pin provider");
+            RefuseEnrollment(config with { PolicyPin = pin with { ModelId = "fixture-other" } }, "pin model");
+            RefuseEnrollment(config with { PolicyPin = pin with { ExecutionProfile = "local.other" } }, "pin profile");
+            RefuseEnrollment(config with { PolicyPin = pin with { EnrollmentRevision = 2 } }, "pin revision");
+            RefuseEnrollment(config with { PolicyPin = pin with { PaidApiExplicitOptIn = true } }, "paid opt-in");
+            RefuseEnrollment(config with { Installation = installation with { Agent = agent with { ModelId = "other-model:1" } }, PolicyPin = pin with { ModelId = "other-model:1" } }, "model");
+            Write(approvalPath, consent with { Version = 2 });
+            CheckAndReset("consent version", Inspect() == null);
+            var longer = ApproveRecord(config, minutes: 14);
+            Write(approvalPath, longer);
+            CheckAndReset("permit expiry bounded by turn deadline", Inspect()?.Permit.ExpiresUtc == turn.DeadlineUtc);
+            Write(approvalPath, longer);
+            fx.Clock.UtcNow += TimeSpan.FromMinutes(10);
+            bool late = Inspect() == null;
+            fx.Clock.UtcNow -= TimeSpan.FromMinutes(10);
+            CheckAndReset("turn deadline", late);
+            Write(approvalPath, ApproveRecord(config, tokens: 18));
+            CheckAndReset("re-approved output", Inspect() is { } changed && changed.Permit.OutputTokens == 18 && !gate.IsCurrent(admitted));
+            var revisedTemplate = config with { Installation = installation with { TemplateReserve = 256 } };
+            Write(enrollmentPath, revisedTemplate);
+            Write(approvalPath, ApproveRecord(revisedTemplate));
+            CheckAndReset("installation", Inspect() is { } again && again.Permit == admitted.Permit && !gate.IsCurrent(admitted));
+            var revisedContext = config with { Installation = installation with { ContextTokens = 131072 } };
+            Write(enrollmentPath, revisedContext);
+            Write(approvalPath, ApproveRecord(revisedContext));
+            CheckAndReset("ceiling", Inspect() is { } small && small.Permit == admitted.Permit && !gate.IsCurrent(admitted));
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(policies, File.GetUnixFileMode(policies) | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                bool shared = Inspect() == null;
+                File.SetUnixFileMode(policies, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                CheckAndReset("shared directory", shared);
+            }
+            var bytes = File.ReadAllBytes(approvalPath);
+            File.WriteAllBytes(approvalPath, [.. bytes, .. Enumerable.Repeat((byte)' ', 40000)]);
+            CheckAndReset("oversize", Inspect() == null);
+            CheckAndReset("relative", With(turn, Path.GetRelativePath(Environment.CurrentDirectory, policies)).Inspect(agent.AgentId, turn.TurnId, digest) == null);
+            Write(approvalPath, ApproveRecord(config, target: room with { Version = room.Version + 1 }));
+            CheckAndReset("subject room version", Inspect() == null);
+            Write(approvalPath, ApproveRecord(config, sha: new string('0', 64)));
+            CheckAndReset("subject digest", Inspect() == null);
+            Write(approvalPath, ApproveRecord(config, target: room with { ProjectId = Guid.NewGuid() }));
+            CheckAndReset("subject project", Inspect() == null);
+            var text = System.Text.Encoding.UTF8.GetString(bytes);
+            if (!text.StartsWith("{\"version\":1")) throw new InvalidOperationException("FAIL approval fixture shape");
+            File.WriteAllText(approvalPath, "{\"extra\":1," + text[1..]);
+            CheckAndReset("unknown member", Inspect() == null);
+        }
         Check(admitted.Permit.OutputTokens == 17 && admitted.Permit.ExpiresUtc == consent.Decision.ExpiresUtc &&
             admitted.Ceiling == installation.ContextTokens, "protected claim, C28 approval and exact quota ceiling produce eligible synthetic admission");
         Check(gate.Inspect(agent.AgentId, turn.TurnId, new string('0', 64)) == null &&
@@ -203,5 +291,8 @@ internal static class OllamaAdmissionChecks
         grants.Issue(new(room.RoomId, turn.TurnId, agent.AgentId), [PolicyCapabilities.NetworkEgress],
             [new(ResourceKind.Destination, OllamaTurnAdmission.Destination, ResourceEffect.Export)], room.PolicyVersion, now.AddMinutes(15));
         Check(Inspect() == null, "reissuing the managed-egress grant cannot revive an earlier operator approval");
+        long rev2 = grants.CurrentRevision(room.RoomId, agent.AgentId);
+        Write(approvalPath, new OllamaTurnConsent(1, room.Version, 17, fx.Approve(OllamaTurnAdmission.Subject(config, room, digest, turn.TurnId, 17, rev2), TimeSpan.FromMinutes(5))));
+        Check(rev2 != rev && Inspect() is { } regranted && regranted.Permit == admitted.Permit && !gate.IsCurrent(admitted), "re-approved grant revision");
     }
 }
