@@ -5,9 +5,10 @@ namespace Poe.Alpha.Onboarding;
 /// <summary>
 /// Alpha onboarding helper (#178). With no arguments it runs the offline self-tests (CI).
 /// Operator commands, run from the checkout in elevated Windows PowerShell:
-///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- verify-package &lt;folder&gt; [&lt;SHA256SUMS sha-256&gt;]
+///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- verify-package &lt;extracted folder&gt; &lt;revision&gt; &lt;version&gt;
+///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- check-certificate &lt;.cer file&gt; &lt;sha-256 from the creating session&gt;
 ///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- preflight [--expect-exe &lt;sha-256&gt;]
-///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- collect-evidence [--out &lt;new folder&gt;] [--package &lt;folder&gt; --sums &lt;sha-256&gt;] [--expect-exe &lt;sha-256&gt;]
+///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- collect-evidence [--out &lt;new folder&gt;] [--package &lt;folder&gt; --revision &lt;sha&gt; --version &lt;v&gt;] [--expect-exe &lt;sha-256&gt;]
 /// Exit codes: 0 pass (or only owner steps open for preflight), 1 a check failed, 2 the command could not run.
 /// </summary>
 internal static class Program
@@ -20,6 +21,7 @@ internal static class Program
             return args[0] switch
             {
                 "verify-package" => VerifyPackage(args[1..]),
+                "check-certificate" => CheckCertificate(args[1..]),
                 "preflight" => RunPreflight(args[1..]),
                 "collect-evidence" => CollectEvidence(args[1..]),
                 _ => Usage(),
@@ -34,17 +36,26 @@ internal static class Program
 
     static int Usage()
     {
-        Console.Error.WriteLine("Usage: verify-package <folder> [<sha-256>] | preflight [--expect-exe <sha-256>] | collect-evidence [--out <new folder>] [--package <folder> --sums <sha-256>] [--expect-exe <sha-256>]");
+        Console.Error.WriteLine("Usage: verify-package <extracted folder> <revision> <version> | check-certificate <.cer file> <sha-256> | preflight [--expect-exe <sha-256>] | collect-evidence [--out <new folder>] [--package <folder> --revision <sha> --version <v>] [--expect-exe <sha-256>]");
         return 2;
     }
 
     static int VerifyPackage(string[] args)
     {
-        if (args.Length is < 1 or > 2) return Usage();
-        var result = PackageSums.Verify(Path.GetFullPath(args[0]), args.Length == 2 ? args[1] : null);
-        Console.WriteLine($"{(result.Trusted ? "TRUSTED" : "NOT TRUSTED")} {result.Code}: {result.Detail}");
-        if (result.SumsSha256 is { } sums) Console.WriteLine($"SHA256SUMS SHA-256: {sums}");
+        if (args.Length != 3) return Usage();
+        var result = CandidatePackage.Verify(Path.GetFullPath(args[0]), args[1], args[2]);
+        // Fixed messages only; still cleaned, so nothing package-controlled can reach the terminal.
+        Console.WriteLine($"{(result.Trusted ? "TRUSTED" : "NOT TRUSTED")} {result.Code}: {Sanitizer.Clean(result.Detail, Identities())}");
+        if (result.PayloadSha256 is { } exe) Console.WriteLine($"payload/PoeWin.exe SHA-256: {exe}");
         return result.Trusted ? 0 : 1;
+    }
+
+    static int CheckCertificate(string[] args)
+    {
+        if (args.Length != 2) return Usage();
+        var (match, code, detail) = CandidatePackage.CheckCertificate(Path.GetFullPath(args[0]), args[1]);
+        Console.WriteLine($"{(match ? "MATCH" : "STOP")} {code}: {detail}");
+        return match ? 0 : 1;
     }
 
     static Dictionary<string, string> Flags(string[] args, params string[] allowed)
@@ -61,7 +72,7 @@ internal static class Program
     static PreflightOptions Options(Dictionary<string, string> flags)
     {
         string? exe = flags.GetValueOrDefault("--expect-exe");
-        if (exe is not null && !PackageSums.IsSha256(exe)) throw new ArgumentException("--expect-exe needs 64 hex digits.");
+        if (exe is not null && !CandidatePackage.IsSha256(exe)) throw new ArgumentException("--expect-exe needs 64 hex digits.");
         string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         if (string.IsNullOrEmpty(pf)) pf = Path.GetTempPath();
         return new(Path.Combine(pf, "PoeWin"), Path.Combine(pf, "PoeClients"), exe);
@@ -78,12 +89,14 @@ internal static class Program
 
     static int CollectEvidence(string[] args)
     {
-        var flags = Flags(args, "--out", "--package", "--sums", "--expect-exe");
-        if (flags.ContainsKey("--sums") != flags.ContainsKey("--package")) throw new ArgumentException("--package and --sums go together.");
+        var flags = Flags(args, "--out", "--package", "--revision", "--version", "--expect-exe");
+        bool pkg = flags.ContainsKey("--package");
+        if (flags.ContainsKey("--revision") != pkg || flags.ContainsKey("--version") != pkg)
+            throw new ArgumentException("--package, --revision and --version go together.");
         var now = DateTimeOffset.UtcNow;
         var findings = Preflight.Run(Options(flags), now);
-        PackageSums.Result? package = flags.TryGetValue("--package", out var folder)
-            ? PackageSums.Verify(Path.GetFullPath(folder), flags["--sums"]) : null;
+        CandidatePackage.Result? package = flags.TryGetValue("--package", out var folder)
+            ? CandidatePackage.Verify(Path.GetFullPath(folder), flags["--revision"], flags["--version"]) : null;
         var bundle = Evidence.Build(findings, package, now, RuntimeInformation.OSDescription, Identities());
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string outDir = flags.TryGetValue("--out", out var o) ? Path.GetFullPath(o)

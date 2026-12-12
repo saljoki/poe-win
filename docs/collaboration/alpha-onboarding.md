@@ -2,7 +2,7 @@
 
 This guide takes you, the owner, from an empty Windows 11 Pro machine to a working Poe Rooms installation, then to the two-seat preview with the real Claude Code and Codex clients, and optionally to a third seat. It also covers stopping, upgrading, rolling back and removing Poe. Problems and fixes are in [alpha-troubleshooting.md](alpha-troubleshooting.md).
 
-> **Status (12 Dec 2026, main `f555f73`).** The builder has run none of these steps on Windows. They were written from the merged scripts and checked offline on Linux only. Every step marked **OWNER GATE** is yours to run and record. Nothing in this guide is a production deployment. Release is not authorised by this guide: the owner decides, step by step.
+> **Status (13 Dec 2026, main `f555f73`, aligned with open A06 #180 and A01 #184).** The builder has run none of these steps on Windows. They were written from the merged scripts and from those two open PRs. The checking tool's offline tests run in CI on Linux and on windows-2025. Every step marked **OWNER GATE** is yours to run and record. Nothing in this guide is a production deployment. Release is not authorised by this guide: the owner decides, step by step.
 
 ## How to read this guide
 
@@ -24,10 +24,11 @@ Nothing in this guide creates an online account, a cloud resource, an API key or
 
 | Part | On main today | Still coming (do not attempt yet) |
 | --- | --- | --- |
-| Install, upgrade, rollback, uninstall of `PoeWin.exe` | Yes (`install\Install.ps1`, `install\Uninstall.ps1`) | A versioned, downloadable package with a published `SHA256SUMS` and an installer hash check ([proposal on #178](https://github.com/saljoki/poe-win/issues/178)) |
-| Rooms host with the synthetic exercise | Yes (`PoeWin.exe rooms`) | |
+| Install, upgrade, rollback, uninstall of `PoeWin.exe` | Yes (`install\Install.ps1`, `install\Uninstall.ps1`) | The reviewed candidate ZIP and `AlphaReleaseVerify.ps1` (A06 [#180](https://github.com/saljoki/poe-win/pull/180)) |
+| Rooms host with the legacy synthetic pilot and the startup exercise | Yes (`PoeWin.exe rooms`) | |
+| Operator-created rooms with synthetic agents (`AlphaRoom` profile) | No | A01 [#184](https://github.com/saljoki/poe-win/pull/184) and the A04 dashboard (#177) |
 | Two real seats, check run and consent run | Yes, as the live pilot drill (#63/#64). **Never run against a real client** | |
-| Operator-created native rooms from the dashboard, with history and control | No | A01 #174, A02 #175, A03 #176, A04 #177 |
+| Operator-created rooms with **real** seats, with history and control | No | The A02 adapter (#175) and its host binding, plus everything in Part E |
 | Third seat (Antigravity) | Tooling only (#164). Pin, enrolment digest and runtime review are all empty, so it stays off | Reviewed pin and record PRs, C27 runtime wiring |
 
 ## Part A. Before you start
@@ -37,7 +38,7 @@ Nothing in this guide creates an online account, a cloud resource, an API key or
 1. A **disposable Windows 11 Pro x64** virtual machine on NTFS. Take a snapshot before you start, so that you can go back. Do not use your everyday workstation.
 2. Keep it on a network you control. It needs internet access only to download the pinned clients and for the clients to reach their vendors.
 3. Sign in as yourself with an administrator account. In this guide that account is called **the operator**.
-4. Install the **x64 .NET 10 SDK** from Microsoft. Poe itself does not need it, but building the payload and running the checking tool do.
+4. Install the **x64 .NET 10 SDK** and **PowerShell 7.4 or later** from Microsoft. Poe itself needs neither. The package verifier needs PowerShell 7, and the checking tool needs the SDK. The installer and the drills still run in the built-in Windows PowerShell 5.1.
 5. Put the Poe checkout in your own profile, for example `C:\Users\<you>\poe-win`. Never put it in a folder that other accounts can change, such as `C:\src`. The elevated scripts refuse to run from such a folder.
 
 ### A2. Your decisions (Owner action, OWNER GATE)
@@ -72,81 +73,96 @@ Run it again at the end of each part. On an empty machine, expect `OWNER` lines 
 
 ## Part B. Get a trusted package, then install
 
-### B1. Get the package and check it (Owner action)
+The package format and its verifier come from A06 ([#180](https://github.com/saljoki/poe-win/pull/180), [acceptance guide](alpha-release-acceptance.md) once merged). This guide adds no trust format of its own.
 
-A package is a folder that contains `PoeWin.exe`, the `install` scripts and a `SHA256SUMS` file. `SHA256SUMS` lists the SHA-256 of each file. **The package is trusted only if the SHA-256 of its `SHA256SUMS` matches the value on the trusted release page.** Copy that value from the release page or from the reviewed release issue, never from the package itself.
+A package is a ZIP named for its version, and its `.sha256` file sits beside it. Inside the ZIP are:
 
-**When a release package exists** (planned under A06 #179): download the zip, unpack it into a new folder under your profile, for example `C:\Users\<you>\poe-alpha\0.1-preview.1`, then:
+- `release.json`, which records the version, the source revision and the SHA-256 of `payload/PoeWin.exe`;
+- `payload/PoeWin.exe`;
+- the `install` scripts;
+- the documentation.
 
-```powershell
-$pkg = "$env:USERPROFILE\poe-alpha\0.1-preview.1"
-$releaseHash = '<SHA256SUMS hash copied from the release page>'
-dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- verify-package $pkg $releaseHash
-```
+The package is trusted only when the following values match the reviewed release evidence on the release issue:
 
-It prints `TRUSTED trusted` and exits 0 only when the following conditions are all true:
+- the ZIP's SHA-256;
+- the 40-character revision;
+- the version (`0.1-preview` or `0.1-alpha`).
 
-- `SHA256SUMS` matches the release page;
-- every listed file is present and matches its hash;
-- there is no extra file;
-- there is no link;
-- there is no framework-dependent `PoeWin.dll`.
+Never copy these values from the package or the `.sha256` file beside it.
 
-Anything else prints `NOT TRUSTED` with a reason. In that case, delete the folder and download it again. Without the release-page hash, it prints `identity.unconfirmed` and the hash to compare, and you must not install.
+### B1. Verify the package (Owner action, PowerShell 7, not elevated)
 
-**Without the .NET SDK**, compare the same value in PowerShell:
+`AlphaReleaseVerify.ps1` needs **PowerShell 7.4 or later** (`pwsh`). It runs as yourself and does not need administrator rights. Use the checkout at the reviewed revision. Extract into a **new** folder under your profile:
 
 ```powershell
-(Get-FileHash -Algorithm SHA256 -LiteralPath "$pkg\SHA256SUMS").Hash -eq $releaseHash
-Get-Content -LiteralPath "$pkg\SHA256SUMS" | ForEach-Object {
-    $hash, $path = $_ -split '  ', 2
-    (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $pkg $path)).Hash -eq $hash
-}
-```
-
-Every line must print `True`. This snippet does not detect extra files, so prefer `verify-package`.
-
-**Signature (OWNER GATE).** Today `PoeWin.exe` is not code-signed. If a later release is signed, check it with `Get-AuthenticodeSignature "$pkg\PoeWin.exe"`. `Status` must be `Valid`, and the signer must be the one named on the release page.
-
-**Until a release package exists (interim path).** Build the package yourself from the exact reviewed commit named in the release issue:
-
-```powershell
+# In PowerShell 7 (pwsh), not as administrator
 cd $env:USERPROFILE\poe-win
 git fetch origin
-git checkout --detach <reviewed commit from the release issue>
-git rev-parse HEAD      # must print exactly that commit
-dotnet publish src\PoeWin -c Release -r win-x64 -o "$env:USERPROFILE\poe-alpha\build-<first 8 of commit>"
-(Get-FileHash -Algorithm SHA256 "$env:USERPROFILE\poe-alpha\build-<first 8 of commit>\PoeWin.exe").Hash
+git checkout --detach <revision from the release issue>
+$archive  = "$env:USERPROFILE\Downloads\<candidate ZIP>"
+$zipHash  = '<ZIP SHA-256 from the release issue>'
+$revision = '<40-character revision from the release issue>'
+$version  = '0.1-preview'
+$pkg      = "$env:USERPROFILE\poe-alpha\$version-$($revision.Substring(0,8))"
+& .\tests\Poe.Collaboration.Integration.Tests\AlphaReleaseVerify.ps1 -Archive $archive -Sha256 $zipHash `
+    -Revision $revision -Version $version -Destination $pkg
 ```
 
-Write down the commit and the `PoeWin.exe` hash: in this interim path, they are the identity of your package. Keep every earlier build folder, because each one is a rollback target. Use the checkout at that same commit for the install scripts and the drills.
+The verifier checks the following, and makes the extracted folder available only when every check passes:
 
-### B2. Install (Automatic, OWNER GATE)
+- the ZIP digest;
+- that `release.json` names that revision and version;
+- the `payload/PoeWin.exe` digest;
+- the installer files.
 
-From the checkout at the package's commit (or from the package's `install` folder once packages exist):
+On any error, such as `Candidate archive SHA-256 mismatch.`, delete the download and stop. See [Troubleshooting](alpha-troubleshooting.md#package-and-installer).
+
+Then re-check the extracted folder immediately before installing. This step is read-only and runs as yourself:
 
 ```powershell
-.\install\Install.ps1 -Payload "$env:USERPROFILE\poe-alpha\build-<commit>"
+dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- verify-package $pkg $revision $version
+```
+
+It must print `TRUSTED trusted.payload`, or `TRUSTED trusted` if a later #180 adds a per-file list. It also prints the `payload/PoeWin.exe` SHA-256, which you need in B2. It refuses in each of these cases:
+
+- a link anywhere in the folder;
+- any file in `payload` other than `PoeWin.exe`;
+- an executable that no longer matches `release.json`;
+- a manifest for another revision or version;
+- missing installer scripts.
+
+Its messages never repeat file names from the package. Today, `release.json` holds no per-file hash list, so the installer scripts are protected only by the ZIP digest that the verifier checked. Install straight from the new folder, and do not edit it.
+
+**Signature (OWNER GATE).** The candidate is not code-signed. If a later release is signed, `Get-AuthenticodeSignature "$pkg\payload\PoeWin.exe"` must report `Valid`, with the signer named on the release issue.
+
+**Until #180 merges (interim path).** There is no reviewed candidate yet. To exercise the guide, build from the exact reviewed commit on `main`, as in the [README](../../README.md#run-the-pilot) (`dotnet publish src\PoeWin -c Release -r win-x64 -o <folder>`). Write down the commit and the `PoeWin.exe` SHA-256. That build is a test build, not a release.
+
+### B2. Install (Automatic, elevated Windows PowerShell, OWNER GATE)
+
+The installer runs in **Windows PowerShell 5.1** (x64) opened with **Run as administrator**, not in PowerShell 7. Run it from the verified folder:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+$pkg = '<the folder verified in B1>'
+& "$pkg\install\Install.ps1" -Payload "$pkg\payload"
 ```
 
 The installer does the following:
 
 - creates `C:\Program Files\PoeWin` with private access rules;
 - creates the dedicated `PoeWinWorker` account with a random password that nobody sees;
-- registers the scheduled fixture, recovery, health and triage tasks;
+- registers the scheduled fixture, recovery, health and triage tasks (add `-OnDemand` to keep the daily fixture idle);
 - copies `PoeWin.exe` into a folder named after its hash, and records that folder in `state\version`.
 
-Running it again with the same payload changes nothing.
-
-Then confirm that the installed program is the one you checked:
+Running it again with the same package changes nothing. Then confirm that the installed program is the one you verified:
 
 ```powershell
-dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- preflight --expect-exe <PoeWin.exe SHA-256 from SHA256SUMS or B1>
+dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- preflight --expect-exe <payload/PoeWin.exe SHA-256 printed in B1>
 ```
 
 `install.trusted` must be `PASS`.
 
-### B3. Check the existing scheduled jobs still work (Automatic, OWNER GATE)
+### B3. Check that the existing scheduled jobs still work (Automatic, OWNER GATE)
 
 ```powershell
 Start-ScheduledTask -TaskName PoeWin-Fixture
@@ -154,7 +170,7 @@ Start-Sleep 30
 Get-Content 'C:\Program Files\PoeWin\state\ledger.jsonl' -Tail 3
 ```
 
-The last line should show a completed fixture run. The overnight, WhatsApp and live lanes stay off unless you enable them separately, as described in [README](../../README.md) and [overnight.md](../overnight.md). This guide does not enable them.
+The last line should show a completed fixture run. The overnight, WhatsApp and live lanes stay off unless you enable them separately, as described in the [README](../../README.md) and [overnight.md](../overnight.md). This guide does not enable them.
 
 ## Part C. The Rooms host: account, folder, certificates, start, open, stop
 
@@ -190,27 +206,44 @@ $hostAccount = Get-Credential -UserName "$env:COMPUTERNAME\poe-rooms" -Message '
 Start-Process powershell.exe -Credential $hostAccount -LoadUserProfile -WorkingDirectory "$env:SystemRoot\System32"
 ```
 
-In the **new window** (running as `poe-rooms`), run:
+In the **new window** (running as `poe-rooms`), create the certificate. Then **show its SHA-256 in this window** and write it down on paper or on your phone. That written value is your independent record. Do not copy it into a file:
 
 ```powershell
 $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=Poe Rooms local server' -KeyUsage DigitalSignature,KeyEncipherment `
     -TextExtension @('2.5.29.17={text}IPAddress=127.0.0.1','2.5.29.37={text}1.3.6.1.5.5.7.3.1') `
     -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(90)
+$sha = [Security.Cryptography.SHA256]::Create()
+[BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-','')   # WRITE THIS DOWN
 Export-Certificate -Cert $cert -FilePath "$env:PUBLIC\poe-rooms-server.cer" -Type CERT | Out-Null
 exit
 ```
 
-Only the public part leaves the store. The private key stays with `poe-rooms`.
+Only the public part leaves the store. The private key stays with `poe-rooms`. Every account on the machine can write to `C:\Users\Public`, so the exported file is not trusted until you have checked it.
 
-**Trust the server certificate and pin it.** Back in your elevated window:
+**Check the exported file, then trust it and pin it.** Back in your own window, type the value you wrote down. Do not paste it from the file:
 
 ```powershell
 $serverCer = "$env:PUBLIC\poe-rooms-server.cer"
-$serverPin = (Get-FileHash -Algorithm SHA256 -LiteralPath $serverCer).Hash
-Import-Certificate -FilePath $serverCer -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
+$written   = '<the 64 hex digits you wrote down>'
+dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- check-certificate $serverCer $written
 ```
 
-Windows asks you to confirm. Check that the subject is `Poe Rooms local server`, then accept. This trust applies only to your own account.
+Go on only if it prints `MATCH cert.match`. Then import **that same file** at once, and take its pin from your written value:
+
+```powershell
+Import-Certificate -FilePath $serverCer -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
+$serverPin = $written
+Remove-Item -LiteralPath $serverCer
+```
+
+Windows asks you to confirm the import. This trust applies only to your own account. Later, preflight confirms that the certificate the host pins is in your Trusted Root store (`cert.server-trust PASS`).
+
+**If it prints `STOP cert.mismatch`** (or `cert.format`), do not import the file. Then:
+
+1. Delete the file: `Remove-Item -LiteralPath $serverCer`.
+2. Open the `poe-rooms` window again (as above) and delete the certificate you created there: `Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=Poe Rooms local server' | Remove-Item`.
+3. Check `C:\Users\Public` for other files that you did not create, and report the mismatch on the release issue. Someone or something replaced the file.
+4. Start C3 again. If it mismatches a second time, stop and use a fresh VM.
 
 **Operator certificate.** Create it in a **non-elevated** PowerShell window, so that it goes to your own store:
 
@@ -235,7 +268,7 @@ icacls 'C:\Program Files\PoeWin\rooms\pilot.json' /setowner '*S-1-5-32-544'
 dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- preflight
 ```
 
-`rooms.config` and `cert.operator` must be `PASS`. The check reports the shape of the file and never prints the pins.
+`rooms.config`, `cert.operator` and `cert.server-trust` must be `PASS`. The check reports the shape of the file and never prints the pins or the port.
 
 ### C5. Start, open and stop the host (Owner action, OWNER GATE)
 
@@ -259,34 +292,54 @@ Get-CimInstance Win32_Process -Filter "Name='PoeWin.exe'" | Where-Object Command
 
 A turn that is running at the stop is recorded as cancelled, and its room pauses (`hostStopped`). The host also stops when you sign out and when Windows restarts. Start it again with the same command.
 
-## Part D. Synthetic smoke test (no accounts, no models)
+## Part D. Synthetic smoke tests (no accounts, no models)
 
-### D1. The built-in two-seat synthetic room (Owner action, OWNER GATE)
+D1 and D2 test the **legacy** profiles that are on `main` today. D3 is the **Alpha Rooms** profile, the operator-created rooms of Alpha 0.1. Keep the evidence for each separate, and record which profile each piece of evidence came from.
+
+### D1. Legacy: the built-in two-seat synthetic pilot (Owner action, OWNER GATE)
 
 With the configuration from C4, create a room in the dashboard with a made-up brief, start it and watch the two synthetic participants. They are not real models. The room should finish one round with a synthesis. Pause, resume and cancel a second room to check the controls.
 
-### D2. The three-agent synthetic exercise (Owner action, OWNER GATE)
+### D2. Legacy: the one-shot startup exercise (Owner action, OWNER GATE)
 
-Stop the host. Change `pilot.json` to the following, keep its owner, then start the host again:
+Stop the host. Change `pilot.json` to the following (keep its owner), then start the host again:
 
 ```json
 {"Enabled":true,"Port":8741,"ServerCertificate":"<server pin>","OperatorCertificate":"<operator pin>","ConfigVersion":2,"Features":{"SyntheticRoom":true}}
 ```
 
-The host window prints a synthesis with three role-labelled assessments. The Collaborate page shows the agent count and usage. This exercise keeps nothing after a restart. Remove `ConfigVersion` and `Features` again before Part E.
+At start-up, the host runs one fixed three-agent room by itself and prints a synthesis with three role-labelled assessments. It keeps nothing after a restart. This exercise is **not** the Alpha journey.
 
-### D3. Record the evidence (Automatic)
+### D3. Alpha Rooms: operator-created rooms with synthetic agents (Owner action, OWNER GATE)
+
+This step needs a candidate that includes A01 ([#184](https://github.com/saljoki/poe-win/pull/184)) and the Alpha dashboard (A04 [#177](https://github.com/saljoki/poe-win/issues/177)). A build from `f555f73` refuses this profile, so skip D3 until the release issue names a candidate that includes both. The reference is [alpha-host.md](alpha-host.md).
+
+1. Stop the host. Back up the **whole** `rooms\data` folder while the host is stopped (H1, step 2). Keep a copy of the current `pilot.json`.
+2. Set `pilot.json` to the following, with no `Seats` and no other switch on. Keep the file's owner:
+
+   ```json
+   {"Enabled":true,"Port":8741,"ServerCertificate":"<server pin>","OperatorCertificate":"<operator pin>","ConfigVersion":2,"Features":{"AlphaRoom":true}}
+   ```
+
+   Run preflight. `rooms.config` must say `Shape accepted (Alpha Rooms profile ...)`. It refuses `AlphaRoom` alongside another switch that is on, or alongside `Seats`.
+3. Start the host (C5) and open the dashboard. **No room is created automatically.** The workspace must say **synthetic**. A missing dashboard or API is a failed check: stop and report it.
+4. Create a room: a title, a made-up brief (for example, "Compare a short walkthrough with a checklist for onboarding"), Roundtable, and two eligible agents with different roles. Start it. Check the independent assessments, the attributed peer replies and the synthesis. Repeat with three agents.
+5. In a running room, pause it, add a steer, then resume it. Cancel a second room while it runs. If the dashboard reports a conflict, refresh it and decide again.
+6. Stop the host, start it again and reopen both rooms. The room IDs, message order, your steer, the final states and the synthesis must be unchanged. There must be no duplicate turns. Repeat after you sign out and after a reboot.
+7. **Rollback of the profile.** Stop the host, restore the `pilot.json` from step 1 and start the host again. The earlier profile returns. Before you roll back the **program** (H2), cancel the active Alpha room and let it settle, or keep the stopped data folder for repair with an Alpha-capable build. Never delete the store to clear a stuck turn.
+
+### D4. Record the evidence (Automatic)
 
 ```powershell
-dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- collect-evidence --package $pkg --sums $releaseHash --expect-exe <PoeWin.exe SHA-256>
+dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- collect-evidence --package $pkg --revision $revision --version $version --expect-exe <payload/PoeWin.exe SHA-256>
 ```
 
 The evidence goes to a new folder under `%LOCALAPPDATA%\PoeAlpha\evidence`, with two files:
 
-- `evidence.json`: a fixed set of fields, namely the OS, the statuses, the hashes and the check codes;
+- `evidence.json`: a fixed set of fields, namely the OS, the statuses, the check codes, the revision, the version and the executable hash;
 - `summary.txt`.
 
-Your user name, your machine name, e-mail addresses, profile paths, tokens and secret-looking text are removed. The tool refuses to write anything that still names you. Read `summary.txt` before you share it. In the interim path, leave out `--package` and `--sums`.
+Your user name, your machine name, e-mail addresses, profile paths, tokens and secret-looking text are removed. Configuration values such as the pins and the port are never included. The tool refuses to write anything that still names you. Read `summary.txt` before you share it. In the interim path, leave out `--package`, `--revision` and `--version`.
 
 ## Part E. Two-seat preview with real clients (0.1-preview)
 
@@ -314,9 +367,18 @@ This part uses your subscriptions. Follow [release.md: Live pilot](release.md#li
 - The pilot room limits are one round, two turns, 300 seconds per turn and 900 seconds per room. The alpha has no paid fallback.
 - If you hit a usage limit, stop. Wait for the quota to reset and record the time. See [Troubleshooting: quotas](alpha-troubleshooting.md#quotas-and-usage-limits).
 
-## Part F. Native rooms from the dashboard (Alpha target): not yet
+## Part F. Native rooms with real seats (Alpha target): not yet
 
-Operator-created rooms are still coming. With them you will select enrolled agents and roles, steer the brief, see peer discussion, pause, resume or cancel, and reopen history. They depend on A01 to A04, which are not merged. When they merge, this section will gain the exact switch and steps. Until then, do not edit `pilot.json` to try to enable them: the host refuses unknown switches and mixed configurations.
+D3 runs operator-created rooms with **synthetic** agents. Running the same rooms with the real Claude Code and Codex seats needs further work that is not ready:
+
+- the reviewed A02 runtime (#175) and its host binding;
+- pinned clients;
+- managed tool denial;
+- account isolation;
+- a durable quota hold;
+- your signed-in pilot from Part E.
+
+No `pilot.json` switch enables this today. `AlphaRoom` refuses `Seats`. When the binding merges, this section will gain the exact steps.
 
 **Acceptance for the preview (OWNER GATE):**
 
@@ -350,15 +412,15 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 
 1. Wait until no room is running. Stop the Rooms host (C5).
 2. Back up `C:\Program Files\PoeWin\rooms\data` with the host stopped, for example by copying it to a private folder in your profile.
-3. Verify the new package (B1), then run `Install.ps1 -Payload <new package>` from that package's commit. A new version folder appears. The old version folder stays as it is.
+3. Verify the new package (B1: `AlphaReleaseVerify.ps1` into a new folder, then `verify-package`). Then run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload"` from **that** folder, in elevated Windows PowerShell. A new version folder appears. The old version folder stays as it is.
 4. If you use seats, enrol again (release.md step 5), because the seat records name the installed program.
 5. Run preflight with `--expect-exe` for the new hash, start the host and open the dashboard.
 
 ### H2. Rollback (Owner action, OWNER GATE)
 
 1. Stop the Rooms host.
-2. Run `Install.ps1 -Payload <previous trusted package>` from that package's commit. Only a package of the same installer generation (single-file `PoeWin.exe`) is accepted.
-3. If the older version does not know `ConfigVersion` or `Features`, remove them from `pilot.json` first, because older versions refuse unknown members.
+2. Run the previous verified package's own installer against its own payload: `& "$previous\install\Install.ps1" -Payload "$previous\payload"`. Keep each verified folder until you no longer need it as a rollback target, and run `verify-package` on it again first. Only a package of the same installer generation (single-file `PoeWin.exe`) is accepted.
+3. If the older version does not know `ConfigVersion`, `Features` or `AlphaRoom`, restore the matching `pilot.json` first, because older versions refuse unknown members. With `AlphaRoom` in use, first cancel the active Alpha room and let it settle (D3, step 7).
 4. A database that has recorded `hostStopped` or `turnUnknown` cannot be opened by versions from before those reasons existed. In that case, restore the backup from H1. Rolling back the program does not undo a database change. See [release.md: Rollback](release.md#rollback).
 5. Enrol the seats again, then run the check run.
 
@@ -378,13 +440,13 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 
 ## Known limitations
 
-- Native operator-created rooms (A01 to A04) and the third seat are not merged. The preview is the two-seat drill only.
-- No downloadable release package and no code signature exist yet. The interim trusted package is your own build from a reviewed commit.
+- Operator-created rooms (`AlphaRoom`, #184) are not merged, and they run synthetic agents only. Real seats in those rooms (A02) and the third seat are not ready. The real-client preview is the two-seat drill only.
+- The candidate ZIP and its verifier (#180) are not merged. The package is not code-signed. `release.json` has no per-file list, so the installer scripts rest on the ZIP digest checked at extraction.
 - The Rooms host is started by hand, and it stops at sign-out and at reboot. It is not a service.
 - The certificates are self-signed and local, and they are valid for 90 days in this guide. Renewal means new pins in `pilot.json`.
 - One machine, one operator, one room at a time. No write tools, no shell for agents and no paid fallback.
 - Remaining quota is shown by each vendor, not by Poe. Poe reports usage only when the client reports it.
-- The preflight tool needs the .NET SDK. Its offline parts are tested on Linux in CI. Its Windows parts (edition, elevation, certificate store) have not been run by the builder.
+- The checking tool needs the .NET SDK, and the package verifier needs PowerShell 7.4. The tool's offline parts are tested in CI on Linux and on windows-2025. Its Windows store and registry parts (edition, elevation, the operator certificate and the trusted server certificate) have not been run by the builder.
 
 ## Owner checklist
 
@@ -394,12 +456,13 @@ Tick each line and keep the evidence named.
 | --- | --- | --- |
 | 1 | Disposable Windows 11 Pro x64 VM with a snapshot | `os.windows PASS` in preflight |
 | 2 | Vendor terms, risks and non-sensitive use decided (A2) | Date noted in the release issue |
-| 3 | Trusted package verified (B1) | `verify-package` prints `TRUSTED`, or the interim commit and hash are written down |
+| 3 | Trusted package verified (B1) | `AlphaReleaseVerify.ps1` succeeded with the release-issue ZIP SHA-256, revision and version, and `verify-package` prints `TRUSTED` |
 | 4 | Installed, and the installed exe matches (B2) | `install.trusted PASS` |
 | 5 | Legacy fixture still runs (B3) | Last ledger line |
-| 6 | Host account, Rooms folder and certificates created (C1 to C3) | `rooms.config PASS`, `cert.operator PASS` |
+| 6 | Host account, Rooms folder and certificates created (C1 to C3) | Server SHA-256 written down in the host session, `check-certificate` printed `MATCH`, then `rooms.config`, `cert.operator` and `cert.server-trust` all `PASS` |
 | 7 | Host starts, dashboard opens, host stops (C5) | Screenshot of the dashboard without personal data |
-| 8 | Synthetic rooms finish, and pause, resume and cancel work (D1, D2) | Host window synthesis, `collect-evidence` summary |
+| 8 | Legacy synthetic rooms finish, and pause, resume and cancel work (D1, D2) | Host window synthesis, `collect-evidence` summary, labelled "legacy" |
+| 8a | Alpha Rooms profile (D3, when #184 and #177 are in the candidate) | No automatic room, then rooms you created, controls, history after restart, sign-out and reboot, and the profile rollback |
 | 9 | Pinned clients installed and checked | `clients.claude PASS`, `clients.codex PASS` |
 | 10 | Seat accounts created, enrolled and signed in once, then signed out | `LivePilotDrill.ps1` check run exits 0 |
 | 11 | Consent run | `summary.txt` with verdict, usage pages before and after |

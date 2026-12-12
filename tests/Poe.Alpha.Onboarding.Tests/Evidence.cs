@@ -16,7 +16,7 @@ public static class Evidence
 
     public sealed record Bundle(string Json, string Summary);
 
-    public static Bundle Build(IReadOnlyList<Finding> findings, PackageSums.Result? package, DateTimeOffset now,
+    public static Bundle Build(IReadOnlyList<Finding> findings, CandidatePackage.Result? package, DateTimeOffset now,
         string osDescription, IReadOnlyList<string?> identities)
     {
         var list = new JsonArray();
@@ -36,7 +36,10 @@ public static class Evidence
             {
                 ["trusted"] = package.Trusted,
                 ["code"] = Code(package.Code),
-                ["sumsSha256"] = package.SumsSha256 is { } s && PackageSums.IsSha256(s) ? s : null,
+                ["revision"] = CandidatePackage.IsRevision(package.Revision) ? package.Revision : null,
+                ["version"] = CandidatePackage.IsVersion(package.Version) ? package.Version : null,
+                ["payloadSha256"] = CandidatePackage.IsSha256(package.PayloadSha256) ? package.PayloadSha256 : null,
+                ["perFileList"] = package.PerFileList,
                 ["files"] = package.Files,
             };
         string json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });

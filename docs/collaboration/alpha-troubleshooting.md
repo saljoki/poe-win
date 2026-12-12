@@ -12,18 +12,22 @@ This page is the companion to [alpha-onboarding.md](alpha-onboarding.md). Find t
 
 | You see | What it means | Fix |
 | --- | --- | --- |
-| `NOT TRUSTED identity.unconfirmed` | The files match `SHA256SUMS`, but you gave no release-page hash. | Copy the `SHA256SUMS` hash from the trusted release page and run `verify-package` again with it. |
-| `NOT TRUSTED identity.mismatch` | `SHA256SUMS` is not the one that was published. | Do not install. Delete the folder, download again from the release page and check that you copied the hash for the same version. |
-| `NOT TRUSTED package.hash`, `package.extra`, `package.missing-file` or `package.link` | A file was changed, added, removed or replaced by a link after the package was built. | Delete the folder and unpack the zip again into a new, empty folder under your profile. Do not unpack over an earlier version. |
-| `NOT TRUSTED sums.format`, `sums.encoding` or `sums.path` | `SHA256SUMS` was edited, or it was saved with Windows line endings or a byte-order mark. | Use the original file from the package. Never edit it. |
-| `NOT TRUSTED payload.framework` | The package holds `PoeWin.dll`. It is a framework-dependent build that the installer refuses. | Use the single-file Windows x64 package (`dotnet publish ... -r win-x64`). |
+| `Candidate archive SHA-256 mismatch.` (AlphaReleaseVerify) | The ZIP is not the reviewed candidate, or you copied the hash for another version. | Do not install. Delete the download. Copy the ZIP SHA-256 from the release issue, never from the `.sha256` file beside the ZIP, then download again. |
+| `Candidate manifest does not match the expected revision, version and runtime.` | The ZIP is for another revision or version. | Check that the revision (40 characters) and the version you typed match the release issue. Otherwise, stop. |
+| `Candidate executable SHA-256 mismatch.` or `Missing candidate file ...` | The ZIP is damaged or was altered. | Delete it and download again. Report the problem if it repeats. |
+| `Verification requires a new extraction directory.` | The destination folder already exists. | Choose a new folder. Never extract over an earlier version, because that version is your rollback target. |
+| `#Requires -Version 7.4` or a parse error from the verifier | You ran it in Windows PowerShell 5.1. | Run B1 in `pwsh` (PowerShell 7.4 or later). Run the installer (B2) in elevated Windows PowerShell 5.1. |
+| `NOT TRUSTED manifest.revision` or `manifest.version` (verify-package) | The extracted folder is not the one you verified for this revision or version. | Use the folder that `AlphaReleaseVerify.ps1` created in B1, with the same revision and version. |
+| `NOT TRUSTED payload.hash`, `payload.extra`, `package.required` or `package.link` | The folder changed after verification: the executable was replaced, a file was added to `payload`, an installer script is missing, or a link appeared. | Do not install. Delete the folder and run B1 again into a new folder. |
+| `NOT TRUSTED files.*` | `release.json` has a per-file list, and a file is changed, missing or extra. | As above. |
+| `NOT TRUSTED manifest.*` (other) | `release.json` was edited or is not a candidate manifest. | As above. |
 | `Use x64 Windows PowerShell.` | You used 32-bit PowerShell. | Open **Windows PowerShell** (not "(x86)") as administrator. |
-| `Framework-dependent payload refused` | As for `payload.framework`. | As for `payload.framework`. |
+| `Framework-dependent payload refused` | The payload holds `PoeWin.dll`. | Use the verified candidate's `payload` folder only. |
 | `Unrecognized installation at C:\Program Files\PoeWin` | Something else, or an early untagged pilot, is installed there. | Use a fresh disposable VM. On a machine you must keep, see README "untagged pilot" before removing anything. |
 | `Worker identity is unrecognized` or `Recorded worker account is missing` | The `PoeWinWorker` account was changed or deleted outside the installer. | Do not recreate the account by hand. Restore the VM snapshot, or run `Uninstall.ps1` and install again. |
 | `Refusing an administrator worker.` | Someone added `PoeWinWorker` to Administrators. | Remove it from Administrators, then run the installer again. |
 | A task "without this installation's ownership tag" | An older Poe task exists. | Inspect the task's action in Task Scheduler and delete only old Poe tasks. Then install again. |
-| `install.trusted FAIL` in preflight | The installed `PoeWin.exe` is not the one you verified. | Run `Install.ps1` again with the verified package and the checkout at its commit. |
+| `install.trusted FAIL` in preflight | The installed `PoeWin.exe` is not the one you verified. | Run the verified folder's `install\Install.ps1` again with `-Payload <folder>\payload`. |
 
 ## Port
 
@@ -31,7 +35,7 @@ The Rooms host listens on `127.0.0.1` only, on the port in `pilot.json` (8741 in
 
 | You see | What it means | Fix |
 | --- | --- | --- |
-| `rooms.port WARN ... in use` while the host is **stopped** | Another program uses the port, or an old host is still running. | Check with `Get-NetTCPConnection -LocalPort 8741 -State Listen \| Select OwningProcess` and then `Get-Process -Id <id>`. If it is an old `PoeWin.exe rooms`, stop it (onboarding C5). Otherwise choose another port from 1024 to 65535, change `Port` in `pilot.json` (keep its owner) and open the new address. |
+| `rooms.port WARN` (in use) while the host is **stopped** | Another program uses the port, or an old host is still running. | Check with `Get-NetTCPConnection -LocalPort <your port> -State Listen \| Select OwningProcess` and then `Get-Process -Id <id>`. If it is an old `PoeWin.exe rooms`, stop it (onboarding C5). Otherwise choose another port from 1024 to 65535, change `Port` in `pilot.json` (keep its owner) and open the new address. |
 | The host window shows an address-in-use error at start | As above. | As above. |
 | `Rooms requires a loopback port and two distinct SHA-256 certificate pins.` | `Port` is below 1024 or above 65535, or the pins are wrong. | See the configuration section below. |
 | The browser cannot connect | The host is not running, or it stopped at sign-out or reboot. | Start it again (C5). The host does not start by itself. |
@@ -48,6 +52,10 @@ No firewall rule is needed, because loopback traffic does not leave the machine.
 | `Invalid Rooms configuration.`, or `rooms.config FAIL config.json` | The JSON is malformed, repeats a member or starts with a byte-order mark. | Write it again with `[IO.File]::WriteAllText` (onboarding C4), not `Set-Content -Encoding UTF8` and not Notepad's "UTF-8 with BOM". |
 | `rooms.config FAIL config.member` | The file has a misspelt member. Names are case-sensitive: `Enabled`, `Port`, `ServerCertificate`, `OperatorCertificate`. | Correct the spelling. |
 | `Rooms Features requires ConfigVersion 2.` or `Unsupported Rooms feature combination` | `Features` was used without `"ConfigVersion": 2`, or with switches this host does not accept. | Use only `SyntheticRoom` (optionally with `Artifacts`). Use no feature switches at all when seats are configured. |
+| `Unsupported Rooms feature combination. AlphaRoom must be enabled alone.` or `rooms.config FAIL` naming AlphaRoom | Another switch is on next to `AlphaRoom`. | Turn every other switch off, or remove it. |
+| `Alpha Rooms currently requires a configuration without live seats.` | `Seats` is present together with `AlphaRoom`. | Remove `Seats`. Real seats in Alpha rooms are not ready (onboarding Part F). |
+| The host refuses `AlphaRoom` as an unknown member, or refuses to start | The installed build predates A01 (#184). | Restore the previous `pilot.json`. Use `AlphaRoom` only with a candidate that includes #184. |
+| A room is created when the host starts while `AlphaRoom` is on | Unexpected: the Alpha profile never creates a room by itself. | Stop and report it, together with the evidence summary. |
 | `Rooms pilot disabled.` and the host exits | `pilot.json` is missing, or `"Enabled": false`. | Expected when Rooms is off. |
 | Cannot read `pilot.json` in preflight | Preflight was not elevated. | Run it from a **Run as administrator** window. |
 | The drill says it is run from a folder that other accounts can change (exit 2) | The checkout is in a shared folder such as `C:\src`. | Clone it under `C:\Users\<you>`. |
@@ -56,6 +64,9 @@ No firewall rule is needed, because loopback traffic does not leave the machine.
 
 | You see | What it means | Fix |
 | --- | --- | --- |
+| `STOP cert.mismatch` from `check-certificate` | The exported file is not the certificate whose SHA-256 you wrote down in the host session. It may have been replaced in `C:\Users\Public`, or the value was mistyped. | Do not import it. Compare your written value digit by digit. If it was mistyped, run the check again. Otherwise, follow the mismatch steps in onboarding C3: delete the file and the host certificate, report it and start C3 again. |
+| `STOP cert.format` or `cert.file` | The file is not a single certificate, or it is a link. | Delete it and export it again in the host session. |
+| `cert.server-trust FAIL` in preflight | The certificate the host pins is not in your Trusted Root store, or you trusted a different one. | Repeat the checked import in C3. Remove any other `Poe Rooms local server` entry from your Trusted Root store (`certmgr.msc`). |
 | `Rooms server certificate with SHA-256 pin ... was not found in CurrentUser/My.` | The server certificate was created in the wrong account's store, or the pin is wrong. | Create it in the window that runs **as `poe-rooms`** (C3), then copy the pin again from the exported `.cer`. |
 | `Rooms requires a valid pinned server-auth certificate for 127.0.0.1.` | The certificate lacks the `127.0.0.1` address or Server Authentication, has expired or has no private key. | Create a new certificate with the exact C3 command and update `ServerCertificate`. |
 | The browser warns that the connection is not private | You did not trust the server certificate in your own account. | Import `poe-rooms-server.cer` into **your** Trusted Root store (C3). Do not click through the warning. |

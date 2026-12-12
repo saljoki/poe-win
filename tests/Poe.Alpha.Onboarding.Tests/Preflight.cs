@@ -37,6 +37,7 @@ public static class Preflight
         var config = Config(options, now, findings);
         findings.Add(Port(config?.Port ?? options.DefaultPort));
         findings.Add(OperatorCertificate(config, now));
+        findings.Add(ServerTrust(config));
         findings.AddRange(Clients(options.ClientsRoot));
         findings.Add(EnvironmentNames(EnvironmentVariableNames()));
         return findings;
@@ -79,7 +80,7 @@ public static class Preflight
         }
         string versionFile = Path.Combine(state, "version");
         string version = File.Exists(versionFile) ? File.ReadAllText(versionFile) : "";
-        if (!PackageSums.IsSha256(version))
+        if (!CandidatePackage.IsSha256(version))
         {
             yield return new("install.version", "FAIL", "The installation has no valid version record. Run Install.ps1 again with the trusted package.");
             yield break;
@@ -90,7 +91,7 @@ public static class Preflight
             yield return new("install.version", "FAIL", "The installed version folder has no PoeWin.exe. Run Install.ps1 again with the trusted package.");
             yield break;
         }
-        string hash = PackageSums.Sha256File(exe);
+        string hash = CandidatePackage.Sha256File(exe);
         yield return new("install.version", "PASS", $"Installed version {version[..12]}..., PoeWin.exe SHA-256 {hash}.");
         if (options.ExpectedExeSha256 is { } expected)
             yield return string.Equals(hash, expected, StringComparison.OrdinalIgnoreCase)
@@ -126,11 +127,11 @@ public static class Preflight
         try
         {
             listener.Start();
-            return new("rooms.port", "PASS", $"Port {port} on 127.0.0.1 is free.");
+            return new("rooms.port", "PASS", "The Rooms port on 127.0.0.1 is free.");
         }
         catch (SocketException)
         {
-            return new("rooms.port", "WARN", $"Port {port} on 127.0.0.1 is in use. If the Rooms host is already running this is expected; otherwise see Troubleshooting: Port.");
+            return new("rooms.port", "WARN", "The Rooms port on 127.0.0.1 is in use. If the Rooms host is already running this is expected; otherwise see Troubleshooting: Port.");
         }
         finally { listener.Stop(); }
     }
@@ -158,6 +159,21 @@ public static class Preflight
         return new("cert.operator", "FAIL", "No certificate in your Personal store matches OperatorCertificate. Run this as the operator, or import the operator .pfx (Guide: Part C).");
     }
 
+    /// <summary>The certificate you trusted for the dashboard must be the one the host pins, found by its SHA-256 only.</summary>
+    static Finding ServerTrust(PilotConfigReport.Report? config)
+    {
+        if (config?.ServerPin is not { } pin) return new("cert.server-trust", "SKIP", "No enabled Rooms configuration to check the trusted server certificate against.");
+        if (!OperatingSystem.IsWindows()) return new("cert.server-trust", "SKIP", "Certificate stores are checked on Windows only.");
+        using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+        store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+        bool found = false;
+        foreach (var cert in store.Certificates)
+            using (cert) found |= cert.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256).Equals(pin, StringComparison.OrdinalIgnoreCase);
+        return found
+            ? new("cert.server-trust", "PASS", "The server certificate the host pins is in your Trusted Root store.")
+            : new("cert.server-trust", "FAIL", "The certificate the host pins is not in your Trusted Root store. Repeat the checked import (Guide: C3).");
+    }
+
     public static IEnumerable<Finding> Clients(string clientsRoot)
     {
         if (!Directory.Exists(clientsRoot))
@@ -169,7 +185,7 @@ public static class Preflight
         {
             string exe = Path.Combine(clientsRoot, rel.Replace('\\', Path.DirectorySeparatorChar));
             if (!File.Exists(exe)) { yield return new($"clients.{family}", "OWNER", $"The pinned {family} client is not unpacked yet. Guide: Part D."); continue; }
-            bool match = string.Equals(PackageSums.Sha256File(exe), sha, StringComparison.OrdinalIgnoreCase);
+            bool match = string.Equals(CandidatePackage.Sha256File(exe), sha, StringComparison.OrdinalIgnoreCase);
             yield return new($"clients.{family}", match ? "PASS" : "FAIL",
                 match ? $"The {family} client is the pinned build." : $"The {family} client is not the pinned build. Delete its folder and repeat Part D; never run it.");
         }

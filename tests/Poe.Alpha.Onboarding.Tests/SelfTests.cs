@@ -37,139 +37,174 @@ internal static class SelfTests
 
     // ---- package verification ----------------------------------------------------------------
 
-    static string NewPackage(string scratch, Dictionary<string, string>? files = null, Func<string, string>? editSums = null)
+    static readonly string Rev = "0123456789abcdef0123456789abcdef01234567";
+
+    // A representative #180 extraction: release.json, payload/PoeWin.exe, install scripts, docs.
+    static string NewCandidate(string scratch, Action<Dictionary<string, object?>>? editManifest = null, bool perFile = false,
+        Dictionary<string, string>? extraFiles = null)
     {
-        string dir = Path.Combine(scratch, "pkg-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        files ??= new() { ["PoeWin.exe"] = "exe-bytes", ["install/Install.ps1"] = "installer", ["install/Uninstall.ps1"] = "uninstaller" };
-        var sb = new StringBuilder();
+        string dir = Path.Combine(scratch, "cand-" + Guid.NewGuid().ToString("N"));
+        var files = new Dictionary<string, string>
+        {
+            ["payload/PoeWin.exe"] = "exe-bytes", ["install/Install.ps1"] = "installer", ["install/Uninstall.ps1"] = "uninstaller",
+            ["install/RoomSeats.ps1"] = "seats", ["README.md"] = "readme", ["docs/collaboration/alpha-host.md"] = "doc",
+        };
+        foreach (var (k, v) in extraFiles ?? []) files[k] = v;
         foreach (var (path, content) in files)
         {
             string full = Path.Combine(dir, path.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(full)!);
             File.WriteAllText(full, content);
-            sb.Append(Hex(Encoding.UTF8.GetBytes(content))).Append("  ").Append(path).Append('\n');
         }
-        string sums = editSums is null ? sb.ToString() : editSums(sb.ToString());
-        File.WriteAllBytes(Path.Combine(dir, PackageSums.SumsFile), Encoding.UTF8.GetBytes(sums));
+        var manifest = new Dictionary<string, object?>
+        {
+            ["schemaVersion"] = 1, ["version"] = "0.1-preview", ["status"] = "candidate", ["revision"] = Rev, ["runtime"] = "win-x64",
+            ["sdkVersion"] = "10.0.100", ["packagingPowerShell"] = "7.4.6", ["payloadSha256"] = Hex(Encoding.UTF8.GetBytes("exe-bytes")),
+        };
+        if (perFile) manifest["files"] = files.ToDictionary(f => f.Key, f => Hex(Encoding.UTF8.GetBytes(f.Value)));
+        editManifest?.Invoke(manifest);
+        File.WriteAllText(Path.Combine(dir, "release.json"), System.Text.Json.JsonSerializer.Serialize(manifest) + "\n");
         return dir;
     }
 
-    static string SumsHash(string dir) => Hex(File.ReadAllBytes(Path.Combine(dir, PackageSums.SumsFile)));
-
-    static void Expect(string dir, string code, string description, string? expected = "auto")
+    static void Expect(string dir, string code, string description, string revision = "", string version = "0.1-preview")
     {
-        var r = PackageSums.Verify(dir, expected == "auto" ? SumsHash(dir) : expected);
+        var r = CandidatePackage.Verify(dir, revision == "" ? Rev : revision, version);
         Check(!r.Trusted && r.Code == code, $"{description} (got {r.Code})");
     }
 
     static void Package(string scratch)
     {
-        string good = NewPackage(scratch);
-        var ok = PackageSums.Verify(good, SumsHash(good));
-        Check(ok.Trusted && ok.Code == "trusted" && ok.Files == 3, "verify-package trusts an intact package whose SHA256SUMS hash matches the release page");
-        Check(PackageSums.Verify(good, SumsHash(good).ToUpperInvariant()).Trusted, "the release-page hash may be typed in upper case");
-        var unconfirmed = PackageSums.Verify(good, null);
-        Check(!unconfirmed.Trusted && unconfirmed.Code == "identity.unconfirmed" && unconfirmed.SumsSha256 == SumsHash(good),
-            "matching files without the release-page hash are not trusted, and the hash to compare is printed");
-        Expect(good, "identity.mismatch", "a different release-page hash refuses", new string('0', 64));
-        Expect(good, "identity.format", "a malformed release-page hash refuses", "abc");
+        string good = NewCandidate(scratch);
+        var ok = CandidatePackage.Verify(good, Rev, "0.1-preview");
+        Check(ok.Trusted && ok.Code == "trusted.payload" && !ok.PerFileList && ok.PayloadSha256 == Hex(Encoding.UTF8.GetBytes("exe-bytes")),
+            "a representative #180 extraction (release.json, payload/PoeWin.exe, install/) is accepted for the expected revision and version");
+        Check(ok.Detail.Contains("ZIP digest"), "without a per-file list the result says the scripts rest on the ZIP digest");
+        var full = CandidatePackage.Verify(NewCandidate(scratch, perFile: true), Rev, "0.1-preview");
+        Check(full.Trusted && full.Code == "trusted" && full.PerFileList, "a release.json with a per-file list is enforced and accepted when every file matches");
 
-        string tampered = NewPackage(scratch);
-        File.WriteAllText(Path.Combine(tampered, "PoeWin.exe"), "evil");
-        Expect(tampered, "package.hash", "a changed PoeWin.exe refuses even when SHA256SUMS itself is the trusted one");
-        string tamperedScript = NewPackage(scratch);
-        File.AppendAllText(Path.Combine(tamperedScript, "install", "Install.ps1"), "\n# extra");
-        Expect(tamperedScript, "package.hash", "a changed installer script refuses");
+        Expect(good, "manifest.revision", "a different expected revision refuses", new string('2', 40));
+        Expect(good, "expected.revision", "a short expected revision refuses", "1111111");
+        Expect(good, "expected.revision", "an upper-case expected revision refuses", new string('A', 40));
+        Expect(good, "manifest.version", "a different expected version refuses", Rev, "0.1-alpha");
+        Expect(good, "expected.version", "an unknown expected version refuses", Rev, "0.1-PREVIEW");
+        Expect(NewCandidate(scratch, m => m["revision"] = new string('2', 40)), "manifest.revision", "a manifest for another revision refuses");
+        Expect(NewCandidate(scratch, m => m["revision"] = Rev.ToUpperInvariant()), "manifest.revision", "a manifest revision in another case refuses");
+        Expect(NewCandidate(scratch, m => m["version"] = "0.1-alpha"), "manifest.version", "a manifest for another version refuses");
+        Expect(NewCandidate(scratch, m => m["schemaVersion"] = "1"), "manifest.schema", "schemaVersion as a string refuses");
+        string decimalSchema = NewCandidate(scratch);
+        File.WriteAllText(Path.Combine(decimalSchema, "release.json"), File.ReadAllText(Path.Combine(decimalSchema, "release.json")).Replace("\"schemaVersion\":1,", "\"schemaVersion\":1.0,"));
+        Expect(decimalSchema, "manifest.schema", "schemaVersion 1.0 refuses");
+        Expect(NewCandidate(scratch, m => m["schemaVersion"] = 2), "manifest.schema", "schemaVersion 2 refuses");
+        Expect(NewCandidate(scratch, m => m["status"] = "release"), "manifest.status", "a status other than candidate refuses");
+        Expect(NewCandidate(scratch, m => m["runtime"] = "win-arm64"), "manifest.runtime", "another runtime refuses");
+        Expect(NewCandidate(scratch, m => m["payloadSha256"] = Hex(Encoding.UTF8.GetBytes("exe-bytes")).ToUpperInvariant()), "manifest.payload", "an upper-case payload hash refuses");
+        Expect(NewCandidate(scratch, m => m["extra"] = true), "manifest.member", "an unknown manifest member refuses");
+        Expect(NewCandidate(scratch, m => m.Remove("status")), "manifest.status", "a missing status refuses");
 
-        string extra = NewPackage(scratch);
-        File.WriteAllText(Path.Combine(extra, "helper.dll"), "x");
-        Expect(extra, "package.extra", "an unlisted file beside PoeWin.exe refuses");
-        string extraNested = NewPackage(scratch);
-        File.WriteAllText(Path.Combine(extraNested, "install", "Extra.ps1"), "x");
-        Expect(extraNested, "package.extra", "an unlisted file in a subfolder refuses");
-        string caseMismatch = NewPackage(scratch, new() { ["PoeWin.exe"] = "e" },
-            s => s.Replace("PoeWin.exe", "poewin.exe"));
-        Expect(caseMismatch, "payload.exe", "a listing that names poewin.exe instead of PoeWin.exe refuses");
+        string tampered = NewCandidate(scratch);
+        File.WriteAllText(Path.Combine(tampered, "payload", "PoeWin.exe"), "evil");
+        Expect(tampered, "payload.hash", "a changed payload/PoeWin.exe refuses");
+        Expect(NewCandidate(scratch, extraFiles: new() { ["payload/PoeWin.dll"] = "d" }), "payload.extra", "a framework-dependent PoeWin.dll in payload refuses");
+        Expect(NewCandidate(scratch, extraFiles: new() { ["payload/helper.exe"] = "h" }), "payload.extra", "any other file in payload refuses");
+        string rootExe = NewCandidate(scratch);
+        File.Move(Path.Combine(rootExe, "payload", "PoeWin.exe"), Path.Combine(rootExe, "PoeWin.exe"));
+        Expect(rootExe, "package.required", "a PoeWin.exe at the root instead of payload/ refuses");
+        string noInstaller = NewCandidate(scratch);
+        File.Delete(Path.Combine(noInstaller, "install", "Install.ps1"));
+        Expect(noInstaller, "package.required", "a missing installer refuses");
+        string noManifest = NewCandidate(scratch);
+        File.Delete(Path.Combine(noManifest, "release.json"));
+        Expect(noManifest, "manifest.missing", "a folder without release.json refuses");
+        string dupManifest = NewCandidate(scratch);
+        File.WriteAllText(Path.Combine(dupManifest, "release.json"), File.ReadAllText(Path.Combine(dupManifest, "release.json")).Replace("{\"schemaVersion\":1", "{\"schemaVersion\":1,\"status\":\"candidate\""));
+        Expect(dupManifest, "manifest.json", "a repeated manifest member refuses");
+        string bigManifest = NewCandidate(scratch);
+        File.WriteAllBytes(Path.Combine(bigManifest, "release.json"), new byte[CandidatePackage.MaxManifestBytes + 1]);
+        Expect(bigManifest, "manifest.size", "an oversized release.json refuses");
 
-        string missing = NewPackage(scratch);
-        File.Delete(Path.Combine(missing, "install", "Uninstall.ps1"));
-        Expect(missing, "package.missing-file", "a listed file that is missing refuses");
+        string perFileTampered = NewCandidate(scratch, perFile: true);
+        File.AppendAllText(Path.Combine(perFileTampered, "install", "RoomSeats.ps1"), "#x");
+        Expect(perFileTampered, "files.hash", "with a per-file list, a changed installer script refuses");
+        string perFileExtra = NewCandidate(scratch, perFile: true);
+        File.WriteAllText(Path.Combine(perFileExtra, "install", "Extra.ps1"), "x");
+        Expect(perFileExtra, "files.extra", "with a per-file list, an unlisted file refuses");
+        string perFileMissing = NewCandidate(scratch, perFile: true);
+        File.Delete(Path.Combine(perFileMissing, "docs", "collaboration", "alpha-host.md"));
+        Expect(perFileMissing, "files.missing", "with a per-file list, a missing listed file refuses");
+        foreach (var bad in new[] { "../x", "a/../b", "/abs", "C:/x", "a\\b", ".hidden", "trail.", "release.json" })
+        {
+            string d = NewCandidate(scratch, m => ((Dictionary<string, string>)m["files"]!)[bad] = new string('a', 64), perFile: true);
+            Expect(d, "files.path", $"a per-file list naming an unsafe path refuses ({bad})");
+        }
+        Expect(NewCandidate(scratch, m => ((Dictionary<string, string>)m["files"]!)["readme.md"] = new string('a', 64), perFile: true), "files.duplicate",
+            "a per-file list naming a path twice in different case refuses");
+        Expect(NewCandidate(scratch, m => ((Dictionary<string, string>)m["files"]!)["README.md"] = new string('A', 64), perFile: true), "files.format",
+            "a per-file hash in upper case refuses");
+        Expect(NewCandidate(scratch, m => m["files"] = new[] { "x" }), "files.format", "a per-file list that is not an object refuses");
 
-        string link = NewPackage(scratch);
-        File.Delete(Path.Combine(link, "install", "Uninstall.ps1"));
+        string link = NewCandidate(scratch);
         try
         {
+            File.Delete(Path.Combine(link, "install", "Uninstall.ps1"));
             File.CreateSymbolicLink(Path.Combine(link, "install", "Uninstall.ps1"), Path.Combine(good, "install", "Uninstall.ps1"));
-            Expect(link, "package.link", "a file that is a link refuses, even when its target matches");
-        }
-        catch (Exception e) when (e is UnauthorizedAccessException or IOException) { Console.WriteLine("SKIP symbolic links need a privilege here"); }
-        string linkDir = NewPackage(scratch);
-        try
-        {
-            Directory.CreateSymbolicLink(Path.Combine(linkDir, "linked"), Path.Combine(good, "install"));
-            Expect(linkDir, "package.link", "a folder link inside the package refuses");
-            string outer = Path.Combine(scratch, "outer-link-" + Guid.NewGuid().ToString("N"));
+            Expect(link, "package.link", "a file that is a link refuses");
+            string linkDir = NewCandidate(scratch);
+            Directory.CreateSymbolicLink(Path.Combine(linkDir, "linked"), Path.Combine(good, "docs"));
+            Expect(linkDir, "package.link", "a folder link inside the candidate refuses");
+            string outer = Path.Combine(scratch, "outer-" + Guid.NewGuid().ToString("N"));
             Directory.CreateSymbolicLink(outer, good);
-            Expect(outer, "package.link", "a package folder that is itself a link refuses", SumsHash(good));
+            Expect(outer, "package.link", "a candidate folder that is itself a link refuses");
         }
         catch (Exception e) when (e is UnauthorizedAccessException or IOException) { Console.WriteLine("SKIP symbolic links need a privilege here"); }
 
-        foreach (var (bad, label) in new[] {
-            ("../escape.txt", "a parent-folder path"), ("install/../PoeWin.exe", "a path that climbs back"),
-            ("install/a..b", "a path with a double dot"), ("trail.", "a name ending in a dot") })
-        {
-            string dir = NewPackage(scratch, null, s => s + new string('a', 64) + "  " + bad + "\n");
-            var r = PackageSums.Verify(dir, SumsHash(dir));
-            Check(!r.Trusted && r.Code is "sums.path" or "sums.format", $"SHA256SUMS naming {label} refuses (got {r.Code})");
-        }
-        foreach (var (bad, label) in new[] {
-            ("/etc/passwd", "an absolute path"), ("C:\\Windows\\x", "a drive path"), ("install\\Install.ps1", "a backslash path"),
-            (".hidden", "a name starting with a dot"), ("a b", "a space in a name") })
-        {
-            string dir = NewPackage(scratch, null, s => s + new string('a', 64) + "  " + bad + "\n");
-            Expect(dir, "sums.format", $"SHA256SUMS naming {label} refuses");
-        }
-        Expect(NewPackage(scratch, null, s => s + new string('a', 64) + "  SHA256SUMS\n"), "sums.path", "SHA256SUMS listing itself refuses");
-        Expect(NewPackage(scratch, null, s => s + s.Split('\n')[0].Replace("PoeWin.exe", "POEWIN.EXE") + "\n"), "sums.duplicate",
-            "a second listing of PoeWin.exe in another case refuses");
-        Expect(NewPackage(scratch, null, s => s.ToUpperInvariant().Replace("POEWIN.EXE", "PoeWin.exe").Replace("INSTALL/INSTALL.PS1", "install/Install.ps1").Replace("INSTALL/UNINSTALL.PS1", "install/Uninstall.ps1")),
-            "sums.format", "upper-case hashes in SHA256SUMS refuse");
-        Expect(NewPackage(scratch, null, s => s.TrimEnd('\n')), "sums.format", "SHA256SUMS without its final newline refuses");
-        Expect(NewPackage(scratch, null, s => s.Replace("\n", "\r\n")), "sums.format", "SHA256SUMS with Windows line endings refuses");
-        Expect(NewPackage(scratch, null, s => "\uFEFF" + s), "sums.encoding", "SHA256SUMS with a byte-order mark refuses");
-        Expect(NewPackage(scratch, null, s => "# comment\n" + s), "sums.format", "a comment line in SHA256SUMS refuses");
-        Expect(NewPackage(scratch, null, s => s.Replace("  ", "\t")), "sums.format", "a tab separator refuses");
-        Expect(NewPackage(scratch, null, s => "x" + s), "sums.format", "text before a hash refuses");
-        Expect(NewPackage(scratch, null, s => s.Replace("PoeWin.exe\n", "PoeWin.exe extra\n")), "sums.format", "text after a path refuses");
-        var star = NewPackage(scratch, null, s => s.Replace("  ", " *"));
-        Check(PackageSums.Verify(star, SumsHash(star)).Trusted, "the binary-mode marker ' *' of sha256sum is accepted");
-        string empty = NewPackage(scratch, new() { ["PoeWin.exe"] = "e" }, _ => "");
-        Expect(empty, "sums.size", "an empty SHA256SUMS refuses");
-        string invalidUtf8 = NewPackage(scratch);
-        File.WriteAllBytes(Path.Combine(invalidUtf8, PackageSums.SumsFile), [0xff, 0xfe, 0x0a]);
-        Expect(invalidUtf8, "sums.encoding", "SHA256SUMS that is not UTF-8 refuses");
-        string big = NewPackage(scratch);
-        File.WriteAllBytes(Path.Combine(big, PackageSums.SumsFile), new byte[PackageSums.MaxSumsBytes + 1]);
-        Expect(big, "sums.size", "an oversized SHA256SUMS refuses");
-        string tooMany = NewPackage(scratch, Enumerable.Range(0, PackageSums.MaxEntries + 1).ToDictionary(i => i == 0 ? "PoeWin.exe" : $"f{i}", i => "x"));
-        Expect(tooMany, "sums.size", "more than 512 listed files refuses");
-        string tooManyListed = NewPackage(scratch, new() { ["PoeWin.exe"] = "e" },
-            s => s + string.Concat(Enumerable.Range(0, PackageSums.MaxEntries).Select(i => new string('a', 64) + "  f" + i + "\n")));
-        Expect(tooManyListed, "sums.size", "a listing of more than 512 files refuses before the folder is read");
+        var tooMany = Enumerable.Range(0, CandidatePackage.MaxFiles).ToDictionary(i => $"docs/f{i}.md", i => "x");
+        Expect(NewCandidate(scratch, extraFiles: tooMany), "package.size", "more than 1024 files refuses");
+        Check(CandidatePackage.Verify("relative/pkg", Rev, "0.1-preview").Code == "package.path", "a relative folder refuses");
+        Check(CandidatePackage.Verify(Path.Combine(scratch, "absent"), Rev, "0.1-preview").Code == "package.missing", "a missing folder refuses");
 
-        Expect(NewPackage(scratch, new() { ["other.exe"] = "x" }), "payload.exe", "a package without PoeWin.exe refuses");
-        Expect(NewPackage(scratch, new() { ["PoeWin.exe"] = "e", ["PoeWin.dll"] = "d" }), "payload.framework", "a listed framework-dependent PoeWin.dll refuses");
-        Expect(NewPackage(scratch, new() { ["PoeWin.exe"] = "e", ["PoeWin.runtimeconfig.json"] = "{}" }), "payload.framework", "a listed runtimeconfig refuses");
-        string unlistedDll = NewPackage(scratch);
-        File.WriteAllText(Path.Combine(unlistedDll, "PoeWin.dll"), "d");
-        Expect(unlistedDll, "payload.framework", "an unlisted PoeWin.dll on disk refuses as framework-dependent");
+        // Codex P2 (#185): package-controlled names never reach the message.
+        string named = NewCandidate(scratch, perFile: true);
+        File.WriteAllText(Path.Combine(named, "owner@example.com sk-ant-abcdefgh12345678.txt"), "x");
+        var leak = CandidatePackage.Verify(named, Rev, "0.1-preview");
+        Check(leak.Code == "files.extra" && !leak.Detail.Contains("example.com") && !leak.Detail.Contains("sk-ant"),
+            "a refusal never repeats a file name from the package");
+        string namedPayload = NewCandidate(scratch, extraFiles: new() { ["payload/owner@example.com.txt"] = "x" });
+        Check(!CandidatePackage.Verify(namedPayload, Rev, "0.1-preview").Detail.Contains("example.com"), "a payload refusal never repeats a file name");
 
-        Check(PackageSums.Verify("relative/pkg", null).Code == "package.path", "a relative package path refuses");
-        Check(PackageSums.Verify(Path.Combine(scratch, "absent"), null).Code == "package.missing", "a missing package folder refuses");
-        string noSums = NewPackage(scratch);
-        File.Delete(Path.Combine(noSums, PackageSums.SumsFile));
-        Check(PackageSums.Verify(noSums, null).Code == "sums.missing", "a package without SHA256SUMS refuses");
+        Certificates(scratch);
+    }
+
+    static void Certificates(string scratch)
+    {
+        using var key = RSA.Create(2048);
+        var req = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Poe Rooms local server", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+        using var key2 = RSA.Create(2048);
+        using var other = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Poe Rooms local server", key2, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+        string der = Path.Combine(scratch, "server.cer"), pem = Path.Combine(scratch, "server.pem"), swapped = Path.Combine(scratch, "swapped.cer");
+        File.WriteAllBytes(der, cert.RawData);
+        File.WriteAllText(pem, cert.ExportCertificatePem());
+        File.WriteAllBytes(swapped, other.RawData);
+        string expected = Convert.ToHexString(SHA256.HashData(cert.RawData));
+        Check(CandidatePackage.CheckCertificate(der, expected).Match, "the exported DER certificate matches the value from the creating session");
+        Check(CandidatePackage.CheckCertificate(der, expected.ToLowerInvariant()).Match, "the value may be typed in lower case");
+        Check(CandidatePackage.CheckCertificate(pem, expected).Match, "a PEM export of the same certificate matches");
+        var swap = CandidatePackage.CheckCertificate(swapped, expected);
+        Check(!swap.Match && swap.Code == "cert.mismatch", "a swapped certificate with the same subject is refused (mismatch)");
+        Check(CandidatePackage.CheckCertificate(der, new string('0', 64)).Code == "cert.mismatch", "a wrong expected value refuses");
+        Check(CandidatePackage.CheckCertificate(der, "abc").Code == "cert.expected", "a malformed expected value refuses");
+        string junk = Path.Combine(scratch, "junk.cer");
+        File.WriteAllText(junk, "not a certificate");
+        Check(CandidatePackage.CheckCertificate(junk, expected).Code == "cert.format", "a file that is not a certificate refuses");
+        string cwd = Directory.GetCurrentDirectory();
+        Directory.SetCurrentDirectory(scratch);
+        try { Check(CandidatePackage.CheckCertificate("server.cer", expected).Code == "cert.missing", "a relative path refuses even when the file exists"); }
+        finally { Directory.SetCurrentDirectory(cwd); }
+        string big = Path.Combine(scratch, "big.cer");
+        File.WriteAllBytes(big, new byte[64 * 1024 + 1]);
+        Check(CandidatePackage.CheckCertificate(big, expected).Code == "cert.file", "an oversized file refuses");
     }
 
     // ---- sanitiser ----------------------------------------------------------------------------
@@ -242,6 +277,21 @@ internal static class SelfTests
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Telepathy\":true}}").Code == "config.features", "an unknown switch refuses");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Tools\":1}}").Code == "config.features", "a non-boolean switch refuses");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Tools\":false}}").Valid, "switches set to false are accepted");
+        // Codex #185 finding 2: #184's documented AlphaRoom profile.
+        var alpha = R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true}}");
+        Check(alpha.Valid && alpha.EnabledFeatures.SequenceEqual(["AlphaRoom"]) && alpha.Detail.Contains("#184"), "the #184 AlphaRoom profile is accepted and named");
+        Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true,\"SyntheticRoom\":false,\"Tools\":false}}").Valid, "AlphaRoom with other switches off is accepted");
+        foreach (var other in new[] { "SyntheticRoom", "Artifacts", "ProjectMemory", "Tools", "LiveSessions" })
+            Check(R(basic + $",\"ConfigVersion\":2,\"Features\":{{\"AlphaRoom\":true,\"{other}\":true}}}}").Code == "config.features", $"AlphaRoom with {other} on refuses");
+        Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true,\"SyntheticRoom\":true}}").Detail.Contains("AlphaRoom must be the only switch"),
+            "the AlphaRoom conflict names the host's own rule");
+        Check(R(basic + ",\"Features\":{\"AlphaRoom\":true}}").Code == "config.features", "AlphaRoom without ConfigVersion 2 refuses");
+        Check(R(basic + $",\"ConfigVersion\":2,\"Features\":{{\"AlphaRoom\":true}},\"Seats\":[{Seat("claude")}]}}").Code == "config.mixed", "AlphaRoom with live seats refuses");
+        Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":\"true\"}}").Code == "config.features", "a quoted AlphaRoom refuses");
+        Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"alpharoom\":true}}").Code == "config.features", "AlphaRoom is case-sensitive");
+        Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true}}").ServerPin == S, "the server pin is kept for the local trust lookup only");
+        Check(!R(basic.Replace("8741", "9123") + "}").Detail.Contains("9123"), "the configured port never appears in the report");
+
         var seats = R(basic + $",\"Seats\":[{Seat("claude")},{Seat("codex")}]}}");
         Check(seats.Valid && seats.Seats == 2 && seats.Families.SequenceEqual(["claude", "codex"]), "two consented seats are accepted");
         Check(!seats.Detail.Contains("S-1-5-21") && !seats.Detail.Contains("x.exe") && !seats.Detail.Contains("cccc"),
@@ -305,14 +355,15 @@ internal static class SelfTests
         try
         {
             int port = ((IPEndPoint)busy.LocalEndpoint).Port;
-            Check(Preflight.Port(port).Status == "WARN", "a port in use is reported");
+            var used = Preflight.Port(port);
+            Check(used.Status == "WARN" && !used.Detail.Contains(port.ToString()), "a port in use is reported without its number (Codex #185 finding)");
         }
         finally { busy.Stop(); }
         var probe = new TcpListener(IPAddress.Loopback, 0);
         probe.Start();
         int free = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
-        Check(Preflight.Port(free).Status == "PASS", "a free port passes and is released again");
+        Check(Preflight.Port(free) is { Status: "PASS" } p && !p.Detail.Contains(free.ToString()), "a free port passes without its number and is released again");
         Check(Preflight.Port(free).Status == "PASS", "the port check leaves the port free");
 
         var all = Preflight.Run(opts, Now);
@@ -329,7 +380,7 @@ internal static class SelfTests
             new("install.version", "PASS", @"C:\Users\ataw\x on DESKTOP-7Q2 owner@example.com token=abc " + new string('f', 64)),
             new("rooms.config", "OWNER", "No rooms\\pilot.json"),
         };
-        var b = Evidence.Build(findings, new PackageSums.Result(true, "trusted", "x", new string('e', 64), 3), Now, "Microsoft Windows 10.0.26100 DESKTOP-7Q2", ids);
+        var b = Evidence.Build(findings, new CandidatePackage.Result(true, "trusted", "x", new string('1', 40), "0.1-preview", new string('e', 64), true, 3), Now, "Microsoft Windows 10.0.26100 DESKTOP-7Q2", ids);
         Check(!b.Json.Contains("ataw") && !b.Summary.Contains("ataw") && !b.Json.Contains("DESKTOP-7Q2") &&
               !b.Json.Contains("owner@example.com") && !b.Json.Contains("abc"), "evidence removes user, machine, e-mail and secret values");
         Check(b.Json.Contains(new string('f', 64)) && b.Json.Contains(new string('e', 64)), "evidence keeps hashes");
@@ -342,8 +393,9 @@ internal static class SelfTests
         Check(refused, "evidence that would still name the user is refused before writing");
         var odd = Evidence.Build([new("bad id\n", "PASS\u202E", "x")], null, Now, "os", ids);
         Check(odd.Json.Contains("\"invalid\"") && !odd.Summary.Contains('\u202E'), "ids and statuses outside the fixed alphabet are replaced");
-        var badSums = Evidence.Build([], new PackageSums.Result(false, "sums.format", "x", "not-a-hash", 0), Now, "os", ids);
-        Check(badSums.Json.Contains("\"sumsSha256\": null"), "a package hash that is not a SHA-256 is not recorded");
+        var badPkg = Evidence.Build([], new CandidatePackage.Result(false, "manifest.json", "x", "rev; rm", "v<script>", "not-a-hash", false, 0), Now, "os", ids);
+        Check(badPkg.Json.Contains("\"payloadSha256\": null") && badPkg.Json.Contains("\"revision\": null") && badPkg.Json.Contains("\"version\": null"),
+            "package values outside their fixed forms are not recorded");
 
         string outDir = Path.Combine(scratch, "evidence", "run1");
         Evidence.Write(outDir, b);

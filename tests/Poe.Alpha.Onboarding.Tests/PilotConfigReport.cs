@@ -12,13 +12,13 @@ public static class PilotConfigReport
 {
     public const int MaxBytes = 8192;
     static readonly string[] TopLevel = ["Enabled", "Port", "ServerCertificate", "OperatorCertificate", "Seats", "ConfigVersion", "Features"];
-    static readonly string[] FeatureNames = ["AgentRegistry", "ProjectMemory", "Tools", "AdditionalProviders", "LiveSessions", "Engineering", "Channels", "Artifacts", "SyntheticRoom"];
+    static readonly string[] FeatureNames = ["AgentRegistry", "ProjectMemory", "Tools", "AdditionalProviders", "LiveSessions", "Engineering", "Channels", "Artifacts", "SyntheticRoom", "AlphaRoom"];
     static readonly string[] SeatMembers = ["Family", "AgentId", "ProviderId", "ModelId", "AccountSid", "Executable", "ExecutableSha256", "ScriptSha256", "OperatorConsentUtc", "AcceptedRisks"];
 
     public sealed record Report(bool Valid, string Code, string Detail, bool Enabled, int? Port, int Seats,
-        IReadOnlyList<string> Families, IReadOnlyList<string> EnabledFeatures, string? OperatorPin);
+        IReadOnlyList<string> Families, IReadOnlyList<string> EnabledFeatures, string? OperatorPin, string? ServerPin = null);
 
-    /// <summary>OperatorPin is returned for the local certificate lookup only; callers must never print it.</summary>
+    /// <summary>OperatorPin and ServerPin are returned for the local certificate lookups only; callers must never print them.</summary>
     public static Report Read(byte[] bytes, DateTimeOffset now)
     {
         if (bytes.Length > MaxBytes) return Bad("config.size", "pilot.json is larger than 8 KiB.");
@@ -87,17 +87,20 @@ public static class PilotConfigReport
                     return Bad("config.mixed", "Live seats cannot be combined with feature switches in this host. Use one or the other.", port);
             }
             features.Sort(StringComparer.Ordinal);
+            if (features.Contains("AlphaRoom") && features.Count > 1)
+                return Bad("config.features", "AlphaRoom must be the only switch that is on (host: 'AlphaRoom must be enabled alone').", port);
             if (features.Count > 0 && !(features.SequenceEqual(["SyntheticRoom"]) || features.SequenceEqual(["Artifacts", "SyntheticRoom"]) ||
-                                         features.SequenceEqual(["ProjectMemory"])))
-                return Bad("config.features", "This host accepts SyntheticRoom (optionally with Artifacts) or ProjectMemory alone.", port);
-            string mode = families.Count > 0 ? $"{families.Count} live seat(s): {string.Join(", ", families)}"
+                                         features.SequenceEqual(["ProjectMemory"]) || features.SequenceEqual(["AlphaRoom"])))
+                return Bad("config.features", "This host accepts AlphaRoom alone, SyntheticRoom (optionally with Artifacts) or ProjectMemory alone.", port);
+            string mode = features.SequenceEqual(["AlphaRoom"]) ? "Alpha Rooms profile: operator-created rooms with synthetic agents; needs a build that includes A01 #184"
+                : families.Count > 0 ? $"{families.Count} live seat(s): {string.Join(", ", families)}"
                 : features.Count > 0 ? "features: " + string.Join(", ", features) : "two-seat synthetic pilot";
-            return new(true, "config.ok", $"Shape accepted ({mode}). Values were not printed.", true, port, families.Count, families, features, op);
+            return new(true, "config.ok", $"Shape accepted ({mode}). Values were not printed.", true, port, families.Count, families, features, op, server);
         }
     }
 
     static string? Pin(JsonElement root, string name) =>
-        root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && PackageSums.IsSha256(v.GetString()) ? v.GetString() : null;
+        root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && CandidatePackage.IsSha256(v.GetString()) ? v.GetString() : null;
 
     // Same form as the host's check: a UTC instant ending in Z, optional fraction, nothing else.
     static readonly System.Text.RegularExpressions.Regex UtcInstant =
