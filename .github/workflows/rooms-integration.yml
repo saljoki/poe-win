@@ -3,6 +3,14 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      download_preview:
+        description: Rebuild only the approved 04b4f4f preview for encrypted download (7 days)
+        type: boolean
+        default: false
+      recipient_certificate:
+        description: Public DER certificate in base64 for encrypted preview only (never a private key)
+        type: string
+        required: false
       candidate_version:
         description: Offline package label
         type: choice
@@ -14,6 +22,7 @@ env:
   ALPHA_RELEASE_SDK: '10.0.115'
 jobs:
   pilot:
+    if: github.event_name != 'workflow_dispatch' || !inputs.download_preview
     strategy:
       fail-fast: false
       matrix:
@@ -77,23 +86,36 @@ jobs:
           ./tests/LivePilotDrillChecks.ps1
           ./tests/PackageDrillChecks.ps1
   windows-package:
+    env:
+      PREVIEW_REVISION: '04b4f4f6777aeaeaefbfdc54366a2891973255e3'
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
+      - name: Require a manual encrypted preview dispatch
+        if: inputs.download_preview
+        shell: pwsh
+        env:
+          ALLOWED: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && inputs.candidate_version == '0.1-preview' && inputs.recipient_certificate != '' }}
+        run: |
+          if ($env:ALLOWED -ne 'true') { throw 'Download requires an owner-initiated manual 0.1-preview dispatch with a public recipient certificate.' }
       - uses: actions/checkout@v4
         with:
+          fetch-depth: ${{ inputs.download_preview && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.ALPHA_RELEASE_SDK }}
       - name: Rebuild and verify the exact candidate bundle
         env:
+          EXPECTED_SOURCE: ${{ inputs.download_preview && env.PREVIEW_REVISION || github.sha }}
           CANDIDATE_VERSION: ${{ inputs.candidate_version || '0.1-preview' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $revision = git rev-parse HEAD
-          if ($LASTEXITCODE -or $revision -cne $env:GITHUB_SHA) { throw 'Candidate checkout does not match this run.' }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA) { throw 'Workflow checkout does not match this run.' }
+          $revision = git --no-replace-objects rev-parse --verify "$env:EXPECTED_SOURCE^{commit}"
+          if ($LASTEXITCODE -or $revision -cne $env:EXPECTED_SOURCE) { throw 'Candidate checkout does not match this run.' }
           $os = Get-CimInstance Win32_OperatingSystem
           Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); PowerShell $($PSVersionTable.PSVersion); $revision"
           $out = Join-Path $env:RUNNER_TEMP 'poe-alpha-package'
@@ -109,6 +131,15 @@ jobs:
             "ZIP SHA-256: $($package.Sha256)"
             "Executable SHA-256: $($package.PayloadSha256)"
           ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Check encrypted delivery with a disposable recipient
+        env:
+          EXPECTED_SOURCE: ${{ inputs.download_preview && env.PREVIEW_REVISION || github.sha }}
+        shell: pwsh
+        run: |
+          if ($env:EXPECTED_SOURCE -ceq $env:PREVIEW_REVISION) {
+            $env:PREVIEW_ARCHIVE = Join-Path $env:RUNNER_TEMP "poe-alpha-package/first/PoeWin-0.1-preview-candidate-win-x64-$env:PREVIEW_REVISION.zip"
+          }
+          ./tests/Poe.Collaboration.Integration.Tests/AlphaReleaseEnvelopeChecks.ps1
       - name: Run the packaged Rooms and ordinary-account fixtures
         shell: pwsh
         run: |
@@ -118,7 +149,28 @@ jobs:
       - name: Verify the installed executable digest on a clean runner
         shell: powershell
         run: ./tests/Poe.Collaboration.Integration.Tests/AlphaReleaseInstallChecks.ps1 -Bundle (Join-Path $env:RUNNER_TEMP 'poe-alpha-package/verified')
+      - name: Verify and encrypt the pinned candidate after installer tests
+        if: inputs.download_preview
+        id: preview
+        env:
+          RECIPIENT: ${{ inputs.recipient_certificate }}
+        shell: pwsh
+        run: |
+          $name = "PoeWin-0.1-preview-candidate-win-x64-$env:PREVIEW_REVISION.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "poe-alpha-package/first/$name"
+          ./tests/Poe.Collaboration.Integration.Tests/AlphaReleaseEnvelope.ps1 -Archive $archive `
+            -Recipient $env:RECIPIENT -Destination (Join-Path $env:RUNNER_TEMP 'PoeWin-preview.p7m')
+      - name: Upload only the encrypted preview
+        if: success() && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && inputs.download_preview && steps.preview.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PoeWin-preview-04b4f4f-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/PoeWin-preview.p7m
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
   windows-seats:
+    if: github.event_name != 'workflow_dispatch' || !inputs.download_preview
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
