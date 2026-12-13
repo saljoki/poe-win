@@ -50,6 +50,28 @@ try {
         throw 'Failed reinstall changed installed bytes, switched versions or left a staging file.'
     }
     Write-Host 'PASS copy mismatch preserves existing installation'
+    # Report a bad digest only for the destination after the move. Keep the actual
+    # executable intact so a failed assertion cannot leave a corrupt program behind.
+    & {
+        $imageCheck = @{ Destination = $null }
+        function Move-Item {
+            param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+            Microsoft.PowerShell.Management\Move-Item @PSBoundParameters
+            if ($LiteralPath.EndsWith('.pending')) { $imageCheck.Destination = $Destination }
+        }
+        function Get-FileHash {
+            param([string]$LiteralPath, [string]$Algorithm = 'SHA256')
+            if ($LiteralPath -eq $imageCheck.Destination) { return @{ Hash = '0' * 64 } }
+            Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
+        }
+        try { & $installer -Payload $payload -ExpectedSha256 $expected -OnDemand }
+        catch {
+            if ($imageCheck.Destination -eq $image -and $_.Exception.Message -ceq 'Installed PoeWin.exe does not match the expected SHA-256.') { return }
+            throw
+        }
+        throw 'The installer skipped the final image hash check.'
+    }
+    Write-Host 'PASS final image digest mismatch refused after the move'
     & $installer -Payload $payload -ExpectedSha256 $expected.ToLowerInvariant() -OnDemand
     if ([IO.File]::ReadAllText($versionFile) -cne $version -or (Get-FileHash -LiteralPath $image).Hash -ine $expected) {
         throw 'Reinstallation changed the verified version.'
