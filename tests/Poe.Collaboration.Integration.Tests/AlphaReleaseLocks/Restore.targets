@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <NuGetLockFilePath>$(MSBuildThisFileDirectory)$(MSBuildProjectName).lock.json</NuGetLockFilePath>
+    <!-- A02 adds a project reference to the Windows seat runtime. Both snapshots
+         are locked so the package job can run before and after its independent merge. -->
+    <NuGetLockFilePath Condition="('$(MSBuildProjectName)' == 'PoeWin' or '$(MSBuildProjectName)' == 'Poe.Runtime.Windows.Collaboration') and Exists('$(MSBuildThisFileDirectory)../../../src/Poe.Runtime.Windows.Collaboration/NativeSeat.cs')">$(MSBuildThisFileDirectory)$(MSBuildProjectName).seats.lock.json</NuGetLockFilePath>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <Target Name="RequireAlphaReleaseLock" BeforeTargets="CollectPackageReferences" Condition="'$(RestoreLockedMode)' == 'true'">
+    <Error Condition="!Exists('$(NuGetLockFilePath)')" Text="Missing Windows candidate package lock for $(MSBuildProjectName)." />
+  </Target>
+</Project>
