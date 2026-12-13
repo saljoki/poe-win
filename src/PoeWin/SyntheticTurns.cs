@@ -79,7 +79,7 @@ internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy m
 
         var request = new TurnRequest(spec.RoomId, work.Item.ItemId, pin.AgentId, slot.Round, slot.Purpose, RoomMode.Roundtable,
             slot.Role, new(context, false, null), deadline, [Capability.StructuredResponse]);
-        var result = await InvokeProviderAsync(adapter, request, cancellation);
+        var result = await InvokeProviderAsync(adapter, request, clock, cancellation);
         if (result == null) return Refusal(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic);
         try { result.Validate(); }
         catch (Exception error) when (error is not OutOfMemoryException) { return Refusal(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic); }
@@ -98,7 +98,8 @@ internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy m
 
     // Only the built-in adapter is mounted. Even an unresponsive fixture must not block host startup indefinitely.
     // A result already returned on stop still goes to C15 for settlement. Work unverified after grace stays Unknown.
-    async Task<TurnResult?> InvokeProviderAsync(IProviderAdapter adapter, TurnRequest request, CancellationToken cancellation)
+    internal static async Task<TurnResult?> InvokeProviderAsync(IProviderAdapter adapter, TurnRequest request, TimeProvider clock,
+        CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         var remaining = request.DeadlineUtc - clock.GetUtcNow();

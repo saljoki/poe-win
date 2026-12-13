@@ -14,7 +14,6 @@ internal sealed class SyntheticTurnAuthority
     internal static readonly ImmutableArray<string> Capabilities =
         PolicyCapabilities.Canonical([PolicyCapabilities.ParticipantsN, PolicyCapabilities.TurnStructured]);
     const int Ceiling = 256;
-    const int ProviderBudget = Ceiling * 2;
 
     sealed record SeatAdmission(string IdentityDigest, long EnrollmentRevision, Guid GrantId, long GrantRevision, UsageScope Scope);
 
@@ -25,6 +24,7 @@ internal sealed class SyntheticTurnAuthority
     readonly IGrantAuthority grants;
     readonly CapabilityPolicyEngine policy;
     readonly TimeProvider clock;
+    readonly int roomBudget, providerBudget;
     readonly ImmutableArray<AgentSelection> selections;
     readonly ImmutableArray<Guid> providers;
     readonly Dictionary<Guid, SeatAdmission> seats = [];
@@ -32,7 +32,7 @@ internal sealed class SyntheticTurnAuthority
 
     internal SyntheticTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
         IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants,
-        DateTimeOffset deadline, TimeProvider clock)
+        DateTimeOffset deadline, TimeProvider clock, int? maxAttempts = null, int maxProviderAttempts = 2)
     {
         this.owner = owner;
         this.spec = spec;
@@ -47,7 +47,9 @@ internal sealed class SyntheticTurnAuthority
             s.ExpectedEnrollmentRevision, [Capability.StructuredResponse]))];
         var entries = enrolled.ToDictionary(item => item.Entry.AgentId);
         if (entries.Count != selections.Length) throw Denied();
-        usage.SetBudget(project, BudgetDimension.Room, spec.RoomId, Ceiling * spec.Limits.MaxTurns);
+        roomBudget = Ceiling * (maxAttempts ?? spec.Limits.MaxTurns);
+        providerBudget = Ceiling * maxProviderAttempts;
+        usage.SetBudget(project, BudgetDimension.Room, spec.RoomId, roomBudget);
         foreach (var selection in selections)
         {
             var id = selection.Participant.AgentId;
@@ -58,7 +60,7 @@ internal sealed class SyntheticTurnAuthority
             var grant = grants.Issue(new(spec.RoomId, null, id), Capabilities, [], spec.PolicyVersion, deadline);
             var scope = new UsageScope(project, spec.RoomId, agent.Pin.ProviderId);
             seats.Add(id, new(expectedPin.ComputeIdentityDigest(), agent.Entry.Revision, grant.GrantId, grant.Revision, scope));
-            usage.SetBudget(project, BudgetDimension.Provider, scope.Provider, ProviderBudget);
+            usage.SetBudget(project, BudgetDimension.Provider, scope.Provider, providerBudget);
         }
         providers = [.. seats.Values.Select(s => s.Scope.Provider).Distinct()];
     }
@@ -84,14 +86,26 @@ internal sealed class SyntheticTurnAuthority
         }
     }
 
+    internal Task ReserveAsync(Guid agentId, Guid turnId, Guid attemptToken, long expectedRoomVersion,
+        Func<long> currentRoomVersion, CancellationToken cancellation) =>
+        ReserveAsync(agentId, turnId, attemptToken, expectedRoomVersion, _ => Task.FromResult(currentRoomVersion()), cancellation);
+
     internal async Task ReserveAsync(Guid agentId, Guid turnId, Guid attemptToken, long expectedRoomVersion,
-        Func<long> currentRoomVersion, CancellationToken cancellation)
+        Func<CancellationToken, Task<long>> currentRoomVersion, CancellationToken cancellation)
     {
         bool reserved = false;
         try
         {
             cancellation.ThrowIfCancellationRequested();
             if (attemptToken == Guid.Empty || !seats.TryGetValue(agentId, out var seat)) throw Denied();
+            async Task RequireCurrentAsync()
+            {
+                if (expectedRoomVersion != await currentRoomVersion(cancellation) ||
+                    spec.RegistryRevision != RegistryWatermark(registry, owner)) throw Denied();
+                var live = grants.GetActiveSnapshot(new(spec.RoomId, turnId, agentId), clock.GetUtcNow());
+                if (live.GrantRevision != seat.GrantRevision || !live.Grants.Any(g => g.GrantId == seat.GrantId)) throw Denied();
+            }
+            await RequireCurrentAsync();
             await registry.PrepareRosterAsync(owner, spec.RoomId, selections, cancellation);
             var current = await registry.InspectAsync(owner, agentId, cancellation);
             if (current.Health != ProviderHealth.Ready) throw Denied();
@@ -100,10 +114,10 @@ internal sealed class SyntheticTurnAuthority
             var roomUse = usage.Totals(scope.Project, BudgetDimension.Room, scope.Room);
             var providerUse = usage.Totals(scope.Project, BudgetDimension.Provider, scope.Provider);
             var decision = policy.AuthorizeTurn(new(owner, scope.Project, scope.Room, turnId, expectedRoomVersion,
-                currentRoomVersion(), RoomMode.Roundtable, spec.Classification, spec.PolicyVersion, seats.Count, 1, 1,
+                await currentRoomVersion(cancellation), RoomMode.Roundtable, spec.Classification, spec.PolicyVersion, seats.Count, 1, 1,
                 spec.RegistryRevision, RegistryWatermark(registry, owner), pin, seat.IdentityDigest, seat.EnrollmentRevision,
-                providers, Capabilities, Capabilities, new(Ceiling * spec.Limits.MaxTurns, (long)roomUse.BudgetConsumed,
-                    ProviderBudget, (long)providerUse.BudgetConsumed, Ceiling, Ceiling, 0, spec.Limits.TurnTimeoutSeconds,
+                providers, Capabilities, Capabilities, new(roomBudget, (long)roomUse.BudgetConsumed,
+                    providerBudget, (long)providerUse.BudgetConsumed, Ceiling, Ceiling, 0, spec.Limits.TurnTimeoutSeconds,
                     roomUse.UnavailableTurns != 0)));
             if (!decision.IsPermitted || decision.GrantRevision != seat.GrantRevision ||
                 grants.CurrentRevision(scope.Room, agentId) != seat.GrantRevision) throw Denied();
@@ -116,9 +130,7 @@ internal sealed class SyntheticTurnAuthority
             }
             // The registry, grant and quota use independent stores. A change concurrent with
             // the quota write must withhold the adapter and close the reservation.
-            var live = grants.GetActiveSnapshot(new(scope.Room, turnId, agentId), clock.GetUtcNow());
-            if (expectedRoomVersion != currentRoomVersion() || spec.RegistryRevision != RegistryWatermark(registry, owner) ||
-                live.GrantRevision != seat.GrantRevision || !live.Grants.Any(g => g.GrantId == seat.GrantId)) throw Denied();
+            await RequireCurrentAsync();
             cancellation.ThrowIfCancellationRequested();
         }
         catch (Exception e) when (e is not OutOfMemoryException)

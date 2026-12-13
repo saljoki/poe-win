@@ -298,7 +298,8 @@ internal static class RoomsPilot
     // remain the responsibility of the reviewed component and policy implementation.
     internal sealed record FeatureOptions(bool AgentRegistry = false, bool ProjectMemory = false,
         bool Tools = false, bool AdditionalProviders = false, bool LiveSessions = false,
-        bool Engineering = false, bool Channels = false, bool Artifacts = false, bool SyntheticRoom = false);
+        bool Engineering = false, bool Channels = false, bool Artifacts = false, bool SyntheticRoom = false,
+        bool AlphaRoom = false);
 
     internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate,
         SeatOptions[]? Seats = null, int ConfigVersion = 1, FeatureOptions? Features = null);
@@ -330,7 +331,8 @@ internal static class RoomsPilot
         certificates.Open(OpenFlags.ReadOnly);
         using var server = FindServerCertificate(certificates.Certificates, options.ServerCertificate);
         await using var host = await BuildForServiceAsync(options, server, Path.Combine(root, "data"), seats);
-        return await RunMonitoredAsync(host, host.Services.GetRequiredService<PilotPump>());
+        BackgroundService pump = (BackgroundService?)host.Services.GetService<AlphaRoomsPump>() ?? host.Services.GetRequiredService<PilotPump>();
+        return await RunMonitoredAsync(host, pump);
     }
 
     static Options ReadPrivateOptions(string root)
@@ -553,12 +555,17 @@ internal static class RoomsPilot
             throw new InvalidDataException("Project memory maintenance requires a configuration without live seats.");
         if (options.Features.SyntheticRoom && options.Seats is { Length: > 0 })
             throw new InvalidDataException("The synthetic room requires a configuration without live seats.");
+        if (options.Features.AlphaRoom && options.Seats is { Length: > 0 })
+            throw new InvalidDataException("Alpha Rooms currently requires a configuration without live seats.");
         var supported = options.Features.ProjectMemory
             ? new FeatureOptions(ProjectMemory: true)
-            : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
-                Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts);
+            : options.Features.AlphaRoom ? new FeatureOptions(AlphaRoom: true)
+                : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
+                    Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts);
         if (options.Features != supported)
-            throw new InvalidDataException("Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, or project memory maintenance alone.");
+            throw new InvalidDataException(options.Features.AlphaRoom
+                ? "Unsupported Rooms feature combination. AlphaRoom must be enabled alone."
+                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -649,7 +656,7 @@ internal static class RoomsPilot
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
         IReadOnlyList<SeatActivation>? seats = null, SyntheticWorkspaceHooks? syntheticHooks = null,
         CancellationToken syntheticCancellation = default, ProjectMemoryOperations? memoryOperations = null,
-        IServer? listenerOverride = null)
+        IServer? listenerOverride = null, AlphaHostHooks? alphaHooks = null)
     {
         Validate(options);
         seats ??= [];
@@ -709,8 +716,18 @@ internal static class RoomsPilot
             registrations.Add((await adapter.DiscoverAsync(default), adapter));
         }
         builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
-        builder.Services.AddSingleton<PilotPump>();
-        builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
+        if (options.Features?.AlphaRoom == true)
+        {
+            builder.Services.AddSingleton(sp => new AlphaRooms(actor, origin, data,
+                (SqliteRoomStore)sp.GetRequiredService<IRoomStore>(), alphaHooks));
+            builder.Services.AddSingleton<AlphaRoomsPump>();
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<AlphaRoomsPump>());
+        }
+        else
+        {
+            builder.Services.AddSingleton<PilotPump>();
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
+        }
         if (options.Features?.ProjectMemory == true)
         {
             builder.Services.AddSingleton(_ => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm));
@@ -729,7 +746,14 @@ internal static class RoomsPilot
             var engine = app.Services.GetRequiredService<RoomService>();
             ValueTask<Caller?> Authenticate(Microsoft.AspNetCore.Http.HttpContext ctx) =>
                 ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null);
-            app.MapRooms(origin, engine, Authenticate);
+            if (app.Services.GetService<AlphaRooms>() is { } alpha)
+            {
+                await alpha.InitializeAsync(CancellationToken.None);
+                app.MapRooms(origin, new AlphaLegacyRooms(engine), Authenticate);
+                app.MapWorkspace(origin, alpha, Authenticate);
+                app.MapAlphaRooms(origin, alpha, Authenticate);
+            }
+            else app.MapRooms(origin, engine, Authenticate);
             if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
             {
                 syntheticCancellation.ThrowIfCancellationRequested();
