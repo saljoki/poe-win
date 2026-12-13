@@ -19,7 +19,9 @@ This page is the companion to [alpha-onboarding.md](alpha-onboarding.md). Find t
 | `#Requires -Version 7.4` or a parse error from the verifier | You ran it in Windows PowerShell 5.1. | Run B1 in `pwsh` (PowerShell 7.4 or later). Run the installer (B2) in elevated Windows PowerShell 5.1. |
 | `NOT TRUSTED manifest.revision` or `manifest.version` (verify-package) | The extracted folder is not the one you verified for this revision or version. | Use the folder that `AlphaReleaseVerify.ps1` created in B1, with the same revision and version. |
 | `NOT TRUSTED payload.hash`, `payload.extra`, `package.required` or `package.link` | The folder changed after verification: the executable was replaced, a file was added to `payload`, an installer script is missing, or a link appeared. | Do not install. Delete the folder and run B1 again into a new folder. |
-| `NOT TRUSTED files.*` | `release.json` has a per-file list, and a file is changed, missing or extra. | As above. |
+| `NOT TRUSTED files.required` | `release.json` has no per-file `files` list. Every #180 candidate writes one, so the folder or its manifest was altered. | Do not install. Verify the trusted ZIP again into a new folder. |
+| `NOT TRUSTED files.*` (other) | A file is changed, missing or not on the list. This includes the installer scripts. | As above. |
+| `A parameter cannot be found that matches parameter name 'ExpectedSha256'` | That installer is older than #180. | Install that version only from its original trusted ZIP, freshly verified (onboarding B2 and H2). |
 | `NOT TRUSTED manifest.*` (other) | `release.json` was edited or is not a candidate manifest. | As above. |
 | `Use x64 Windows PowerShell.` | You used 32-bit PowerShell. | Open **Windows PowerShell** (not "(x86)") as administrator. |
 | `Framework-dependent payload refused` | The payload holds `PoeWin.dll`. | Use the verified candidate's `payload` folder only. |
@@ -64,7 +66,7 @@ No firewall rule is needed, because loopback traffic does not leave the machine.
 
 | You see | What it means | Fix |
 | --- | --- | --- |
-| `STOP cert.mismatch` from `check-certificate` | The exported file is not the certificate whose SHA-256 you wrote down in the host session. It may have been replaced in `C:\Users\Public`, or the value was mistyped. | Do not import it. Compare your written value digit by digit. If it was mistyped, run the check again. Otherwise, follow the mismatch steps in onboarding C3: delete the file and the host certificate, report it and start C3 again. |
+| `STOP cert.mismatch` from `trust-certificate` or `check-certificate` | The exported file is not the certificate whose SHA-256 you wrote down in the host session. It may have been replaced in `C:\Users\Public`, or the value was mistyped. | Nothing was trusted. Do not import the file by any other means. Compare your written value digit by digit. If it was mistyped, run the check again. Otherwise, follow the mismatch steps in onboarding C3: delete the file and the host certificate, report it and start C3 again. |
 | `STOP cert.format` or `cert.file` | The file is not a single certificate, or it is a link. | Delete it and export it again in the host session. |
 | `cert.server-trust FAIL` in preflight | The certificate the host pins is not in your Trusted Root store, or you trusted a different one. | Repeat the checked import in C3. Remove any other `Poe Rooms local server` entry from your Trusted Root store (`certmgr.msc`). |
 | `Rooms server certificate with SHA-256 pin ... was not found in CurrentUser/My.` | The server certificate was created in the wrong account's store, or the pin is wrong. | Create it in the window that runs **as `poe-rooms`** (C3), then copy the pin again from the exported `.cer`. |

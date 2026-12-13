@@ -7,6 +7,7 @@ namespace Poe.Alpha.Onboarding;
 /// Operator commands, run from the checkout in elevated Windows PowerShell:
 ///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- verify-package &lt;extracted folder&gt; &lt;revision&gt; &lt;version&gt;
 ///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- check-certificate &lt;.cer file&gt; &lt;sha-256 from the creating session&gt;
+///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- trust-certificate &lt;.cer file&gt; &lt;sha-256 from the creating session&gt;
 ///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- preflight [--expect-exe &lt;sha-256&gt;]
 ///   dotnet run --project tests/Poe.Alpha.Onboarding.Tests -c Release -- collect-evidence [--out &lt;new folder&gt;] [--package &lt;folder&gt; --revision &lt;sha&gt; --version &lt;v&gt;] [--expect-exe &lt;sha-256&gt;]
 /// Exit codes: 0 pass (or only owner steps open for preflight), 1 a check failed, 2 the command could not run.
@@ -22,6 +23,7 @@ internal static class Program
             {
                 "verify-package" => VerifyPackage(args[1..]),
                 "check-certificate" => CheckCertificate(args[1..]),
+                "trust-certificate" => TrustCertificate(args[1..]),
                 "preflight" => RunPreflight(args[1..]),
                 "collect-evidence" => CollectEvidence(args[1..]),
                 _ => Usage(),
@@ -36,7 +38,7 @@ internal static class Program
 
     static int Usage()
     {
-        Console.Error.WriteLine("Usage: verify-package <extracted folder> <revision> <version> | check-certificate <.cer file> <sha-256> | preflight [--expect-exe <sha-256>] | collect-evidence [--out <new folder>] [--package <folder> --revision <sha> --version <v>] [--expect-exe <sha-256>]");
+        Console.Error.WriteLine("Usage: verify-package <extracted folder> <revision> <version> | check-certificate <.cer file> <sha-256> | trust-certificate <.cer file> <sha-256> | preflight [--expect-exe <sha-256>] | collect-evidence [--out <new folder>] [--package <folder> --revision <sha> --version <v>] [--expect-exe <sha-256>]");
         return 2;
     }
 
@@ -53,9 +55,17 @@ internal static class Program
     static int CheckCertificate(string[] args)
     {
         if (args.Length != 2) return Usage();
-        var (match, code, detail) = CandidatePackage.CheckCertificate(Path.GetFullPath(args[0]), args[1]);
-        Console.WriteLine($"{(match ? "MATCH" : "STOP")} {code}: {detail}");
-        return match ? 0 : 1;
+        var r = CertificateTrust.Check(Path.GetFullPath(args[0]), args[1]);
+        Console.WriteLine($"{(r.Match ? "MATCH" : "STOP")} {r.Code}: {r.Detail}");
+        return r.Match ? 0 : 1;
+    }
+
+    static int TrustCertificate(string[] args)
+    {
+        if (args.Length != 2) return Usage();
+        var r = CertificateTrust.Trust(Path.GetFullPath(args[0]), args[1], new CertificateTrust.CurrentUserRoot());
+        Console.WriteLine($"{(r.Match ? "TRUSTED" : "STOP")} {r.Code}: {r.Detail}");
+        return r.Match ? 0 : 1;
     }
 
     static Dictionary<string, string> Flags(string[] args, params string[] allowed)

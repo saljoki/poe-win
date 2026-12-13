@@ -10,8 +10,8 @@ namespace Poe.Alpha.Onboarding;
 /// reviewed evidence); this check adds no trust format of its own. It confirms the folder still has
 /// #180's layout: <c>release.json</c> for the expected revision and version, <c>payload/PoeWin.exe</c>
 /// matching <c>payloadSha256</c> and alone in <c>payload</c>, the installer scripts, and no link or
-/// reparse point anywhere. If <c>release.json</c> carries a per-file <c>files</c> map, every file must be
-/// listed and match. Messages are fixed text and never contain package-controlled names.
+/// reparse point anywhere, and the per-file <c>files</c> map (required, as #180 writes it): every file
+/// listed and matching. Messages are fixed text and never contain package-controlled names.
 /// </summary>
 public static partial class CandidatePackage
 {
@@ -19,8 +19,8 @@ public static partial class CandidatePackage
     public const int MaxManifestBytes = 256 * 1024;
     public const int MaxFiles = 1024;
     static readonly string[] Versions = ["0.1-preview", "0.1-alpha"];
-    static readonly string[] Members = ["schemaVersion", "version", "status", "revision", "runtime", "sdkVersion", "packagingPowerShell", "payloadSha256", "files"];
-    static readonly string[] RequiredFiles = ["payload/PoeWin.exe", "install/Install.ps1", "install/Uninstall.ps1"];
+    static readonly string[] Members = ["schemaVersion", "version", "status", "revision", "runtime", "sdkVersion", "payloadSha256", "files"];
+    static readonly string[] RequiredFiles = ["payload/PoeWin.exe", "install/Install.ps1", "install/Uninstall.ps1", "install/Supervise.ps1"];
 
     public sealed record Result(bool Trusted, string Code, string Detail, string? Revision, string? Version, string? PayloadSha256, bool PerFileList, int Files);
 
@@ -93,8 +93,10 @@ public static partial class CandidatePackage
             if (Sha256File(onDisk["payload/PoeWin.exe"].FullName) != payloadSha)
                 return Refuse("payload.hash", "payload/PoeWin.exe does not match release.json. Do not install; extract again from the verified ZIP.");
 
-            bool perFile = m.TryGetProperty("files", out var files) && files.ValueKind != JsonValueKind.Null;
-            if (perFile)
+            // #180 (266bbea) always writes the per-file map. Without it, the extracted manifest alone
+            // would vouch for nothing but the payload, so an absent or null map refuses.
+            if (!m.TryGetProperty("files", out var files) || files.ValueKind == JsonValueKind.Null)
+                return Refuse("files.required", "release.json has no per-file list. Do not install; extract the trusted ZIP again with AlphaReleaseVerify.ps1.");
             {
                 if (files.ValueKind != JsonValueKind.Object) return Refuse("files.format", "release.json files must map relative paths to SHA-256 values.");
                 var listed = new HashSet<string>(StringComparer.Ordinal);
@@ -113,10 +115,8 @@ public static partial class CandidatePackage
                 if (onDisk.Keys.Any(k => k != Manifest && !listed.Contains(k)))
                     return Refuse("files.extra", "The candidate folder holds a file release.json does not list. Extract again into a new folder.");
             }
-            return new(true, perFile ? "trusted" : "trusted.payload",
-                perFile ? "Candidate layout, revision, version and every listed file match release.json."
-                        : "Candidate layout, revision, version and payload match release.json. Installer scripts are covered by the ZIP digest AlphaReleaseVerify.ps1 checked; install from this folder at once.",
-                revision, version, payloadSha, perFile, onDisk.Count);
+            return new(true, "trusted", "Candidate layout, revision, version and every listed file match release.json.",
+                revision, version, payloadSha, true, onDisk.Count);
         }
     }
 
@@ -125,32 +125,6 @@ public static partial class CandidatePackage
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
     }
-
-    /// <summary>
-    /// Compares an exported certificate (.cer, DER or PEM) with the SHA-256 the owner wrote down in the
-    /// creating session. The digest is over the DER bytes, the same value the Rooms host pins.
-    /// </summary>
-    public static (bool Match, string Code, string Detail) CheckCertificate(string path, string expectedSha256)
-    {
-        if (!IsSha256(expectedSha256)) return (false, "cert.expected", "The expected value must be the 64 hex digits shown in the creating session.");
-        if (!Path.IsPathFullyQualified(path) || !File.Exists(path)) return (false, "cert.missing", "Give the full path of the exported .cer file.");
-        var info = new FileInfo(path);
-        if (IsLink(info) || info.Length is 0 or > 64 * 1024) return (false, "cert.file", "The certificate file is a link, empty or too large. Delete it and export again.");
-        byte[] der;
-        try
-        {
-            using var cert = X509CertificateLoaderCompat(File.ReadAllBytes(path));
-            der = cert.RawData;
-        }
-        catch (System.Security.Cryptography.CryptographicException) { return (false, "cert.format", "The file is not a single certificate. Delete it and export again."); }
-        string actual = Convert.ToHexString(SHA256.HashData(der));
-        return string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase)
-            ? (true, "cert.match", "The exported certificate matches the value from the creating session. You may import it.")
-            : (false, "cert.mismatch", "The exported certificate does NOT match the value from the creating session. Do not import it; follow the mismatch steps.");
-    }
-
-    static System.Security.Cryptography.X509Certificates.X509Certificate2 X509CertificateLoaderCompat(byte[] bytes) =>
-        System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificate(bytes);
 
     static string? Str(JsonElement m, string name) =>
         m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

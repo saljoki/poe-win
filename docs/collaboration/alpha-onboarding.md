@@ -2,7 +2,7 @@
 
 This guide takes you, the owner, from an empty Windows 11 Pro machine to a working Poe Rooms installation, then to the two-seat preview with the real Claude Code and Codex clients, and optionally to a third seat. It also covers stopping, upgrading, rolling back and removing Poe. Problems and fixes are in [alpha-troubleshooting.md](alpha-troubleshooting.md).
 
-> **Status (13 Dec 2026, main `f555f73`, aligned with open A06 #180 and A01 #184).** The builder has run none of these steps on Windows. They were written from the merged scripts and from those two open PRs. The checking tool's offline tests run in CI on Linux and on windows-2025. Every step marked **OWNER GATE** is yours to run and record. Nothing in this guide is a production deployment. Release is not authorised by this guide: the owner decides, step by step.
+> **Status (13 Dec 2026, main `f555f73`, aligned with open A06 #180 at `266bbea` and A01 #184).** The builder has run none of these steps on Windows. They were written from the merged scripts and from those two open PRs. The checking tool's offline tests run in CI on Linux and on windows-2025. Every step marked **OWNER GATE** is yours to run and record. Nothing in this guide is a production deployment. Release is not authorised by this guide: the owner decides, step by step.
 
 ## How to read this guide
 
@@ -113,7 +113,7 @@ The verifier checks the following, and makes the extracted folder available only
 - the ZIP digest;
 - that `release.json` names that revision and version;
 - the `payload/PoeWin.exe` digest;
-- the installer files.
+- the SHA-256 of every file in the ZIP, against the `files` list in `release.json`.
 
 On any error, such as `Candidate archive SHA-256 mismatch.`, delete the download and stop. See [Troubleshooting](alpha-troubleshooting.md#package-and-installer).
 
@@ -123,15 +123,15 @@ Then re-check the extracted folder immediately before installing. This step is r
 dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- verify-package $pkg $revision $version
 ```
 
-It must print `TRUSTED trusted.payload`, or `TRUSTED trusted` if a later #180 adds a per-file list. It also prints the `payload/PoeWin.exe` SHA-256, which you need in B2. It refuses in each of these cases:
+It must print `TRUSTED trusted`. It also prints the `payload/PoeWin.exe` SHA-256, which you need in B2. It refuses in each of these cases:
 
 - a link anywhere in the folder;
+- `release.json` without its per-file `files` list;
+- any file that is changed, missing or not on that list (installer scripts included);
 - any file in `payload` other than `PoeWin.exe`;
-- an executable that no longer matches `release.json`;
-- a manifest for another revision or version;
-- missing installer scripts.
+- a manifest for another revision or version.
 
-Its messages never repeat file names from the package. Today, `release.json` holds no per-file hash list, so the installer scripts are protected only by the ZIP digest that the verifier checked. Install straight from the new folder, and do not edit it.
+Its messages never repeat file names from the package. This re-check does not replace the ZIP verification. The trust anchor is the ZIP SHA-256 from the release issue, so verify every new install, upgrade or rollback by running `AlphaReleaseVerify.ps1` again into a **fresh** folder. Install straight from that folder, and do not edit it.
 
 **Signature (OWNER GATE).** The candidate is not code-signed. If a later release is signed, `Get-AuthenticodeSignature "$pkg\payload\PoeWin.exe"` must report `Valid`, with the signer named on the release issue.
 
@@ -144,8 +144,11 @@ The installer runs in **Windows PowerShell 5.1** (x64) opened with **Run as admi
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 $pkg = '<the folder verified in B1>'
-& "$pkg\install\Install.ps1" -Payload "$pkg\payload"
+$exe = '<payload/PoeWin.exe SHA-256 printed in B1>'
+& "$pkg\install\Install.ps1" -Payload "$pkg\payload" -ExpectedSha256 $exe
 ```
+
+`-ExpectedSha256` makes the installer refuse a payload that differs from the verified one. The option comes with the #180 candidate installer. An installer from before #180 does not accept it: for such a version, reinstall only from its original trusted ZIP, freshly verified.
 
 The installer does the following:
 
@@ -220,25 +223,24 @@ exit
 
 Only the public part leaves the store. The private key stays with `poe-rooms`. Every account on the machine can write to `C:\Users\Public`, so the exported file is not trusted until you have checked it.
 
-**Check the exported file, then trust it and pin it.** Back in your own window, type the value you wrote down. Do not paste it from the file:
+**Check the exported file and trust it in one step.** Back in your own window, type the value you wrote down. Do not paste it from the file:
 
 ```powershell
 $serverCer = "$env:PUBLIC\poe-rooms-server.cer"
 $written   = '<the 64 hex digits you wrote down>'
-dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- check-certificate $serverCer $written
+dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- trust-certificate $serverCer $written
 ```
 
-Go on only if it prints `MATCH cert.match`. Then import **that same file** at once, and take its pin from your written value:
+The tool reads the file **once**, checks those bytes against your written value, and adds that exact checked certificate to your Trusted Root store. It does not read the file a second time, so a file replaced after the check is never the one trusted. Do not use `Import-Certificate` on the public file. Go on only if it prints `TRUSTED cert.trusted`. Then:
 
 ```powershell
-Import-Certificate -FilePath $serverCer -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
 $serverPin = $written
 Remove-Item -LiteralPath $serverCer
 ```
 
-Windows asks you to confirm the import. This trust applies only to your own account. Later, preflight confirms that the certificate the host pins is in your Trusted Root store (`cert.server-trust PASS`).
+Windows asks you to confirm the new trusted certificate. This trust applies only to your own account. Later, preflight confirms that the certificate the host pins is in your Trusted Root store (`cert.server-trust PASS`).
 
-**If it prints `STOP cert.mismatch`** (or `cert.format`), do not import the file. Then:
+**If it prints `STOP cert.mismatch`** (or `cert.format`), nothing was trusted. Then:
 
 1. Delete the file: `Remove-Item -LiteralPath $serverCer`.
 2. Open the `poe-rooms` window again (as above) and delete the certificate you created there: `Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=Poe Rooms local server' | Remove-Item`.
@@ -412,14 +414,14 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 
 1. Wait until no room is running. Stop the Rooms host (C5).
 2. Back up `C:\Program Files\PoeWin\rooms\data` with the host stopped, for example by copying it to a private folder in your profile.
-3. Verify the new package (B1: `AlphaReleaseVerify.ps1` into a new folder, then `verify-package`). Then run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload"` from **that** folder, in elevated Windows PowerShell. A new version folder appears. The old version folder stays as it is.
+3. Verify the new package as in B1: run `AlphaReleaseVerify.ps1` with the release issue's ZIP SHA-256, revision and version into a **new** folder, then run `verify-package`. Then, from **that** folder in elevated Windows PowerShell, run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload" -ExpectedSha256 <its payload SHA-256>`. A new version folder appears. The old version folder stays as it is.
 4. If you use seats, enrol again (release.md step 5), because the seat records name the installed program.
 5. Run preflight with `--expect-exe` for the new hash, start the host and open the dashboard.
 
 ### H2. Rollback (Owner action, OWNER GATE)
 
 1. Stop the Rooms host.
-2. Run the previous verified package's own installer against its own payload: `& "$previous\install\Install.ps1" -Payload "$previous\payload"`. Keep each verified folder until you no longer need it as a rollback target, and run `verify-package` on it again first. Only a package of the same installer generation (single-file `PoeWin.exe`) is accepted.
+2. Keep each previous **ZIP** and its release-issue values (ZIP SHA-256, revision, version) as rollback targets. Do not rely on an old extracted folder. Verify the previous ZIP again with `AlphaReleaseVerify.ps1` into a fresh folder and run `verify-package`. Then run that package's own installer against its own payload. Add `-ExpectedSha256 <its payload SHA-256>` if that installer accepts it (#180 or later). An earlier installer does not, so it relies on the fresh verification alone. Only a package of the same installer generation (single-file `PoeWin.exe`) is accepted.
 3. If the older version does not know `ConfigVersion`, `Features` or `AlphaRoom`, restore the matching `pilot.json` first, because older versions refuse unknown members. With `AlphaRoom` in use, first cancel the active Alpha room and let it settle (D3, step 7).
 4. A database that has recorded `hostStopped` or `turnUnknown` cannot be opened by versions from before those reasons existed. In that case, restore the backup from H1. Rolling back the program does not undo a database change. See [release.md: Rollback](release.md#rollback).
 5. Enrol the seats again, then run the check run.
@@ -441,7 +443,7 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 ## Known limitations
 
 - Operator-created rooms (`AlphaRoom`, #184) are not merged, and they run synthetic agents only. Real seats in those rooms (A02) and the third seat are not ready. The real-client preview is the two-seat drill only.
-- The candidate ZIP and its verifier (#180) are not merged. The package is not code-signed. `release.json` has no per-file list, so the installer scripts rest on the ZIP digest checked at extraction.
+- The candidate ZIP and its verifier (#180) are not merged. The package is not code-signed. Trust rests on the ZIP SHA-256 from the release issue. `release.json`'s per-file list and `verify-package` only re-check a freshly extracted folder.
 - The Rooms host is started by hand, and it stops at sign-out and at reboot. It is not a service.
 - The certificates are self-signed and local, and they are valid for 90 days in this guide. Renewal means new pins in `pilot.json`.
 - One machine, one operator, one room at a time. No write tools, no shell for agents and no paid fallback.
@@ -459,7 +461,7 @@ Tick each line and keep the evidence named.
 | 3 | Trusted package verified (B1) | `AlphaReleaseVerify.ps1` succeeded with the release-issue ZIP SHA-256, revision and version, and `verify-package` prints `TRUSTED` |
 | 4 | Installed, and the installed exe matches (B2) | `install.trusted PASS` |
 | 5 | Legacy fixture still runs (B3) | Last ledger line |
-| 6 | Host account, Rooms folder and certificates created (C1 to C3) | Server SHA-256 written down in the host session, `check-certificate` printed `MATCH`, then `rooms.config`, `cert.operator` and `cert.server-trust` all `PASS` |
+| 6 | Host account, Rooms folder and certificates created (C1 to C3) | Server SHA-256 written down in the host session, `trust-certificate` printed `TRUSTED`, then `rooms.config`, `cert.operator` and `cert.server-trust` all `PASS` |
 | 7 | Host starts, dashboard opens, host stops (C5) | Screenshot of the dashboard without personal data |
 | 8 | Legacy synthetic rooms finish, and pause, resume and cancel work (D1, D2) | Host window synthesis, `collect-evidence` summary, labelled "legacy" |
 | 8a | Alpha Rooms profile (D3, when #184 and #177 are in the candidate) | No automatic room, then rooms you created, controls, history after restart, sign-out and reboot, and the profile rollback |

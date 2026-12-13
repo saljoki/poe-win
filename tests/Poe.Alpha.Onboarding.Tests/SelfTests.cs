@@ -40,14 +40,14 @@ internal static class SelfTests
     static readonly string Rev = "0123456789abcdef0123456789abcdef01234567";
 
     // A representative #180 extraction: release.json, payload/PoeWin.exe, install scripts, docs.
-    static string NewCandidate(string scratch, Action<Dictionary<string, object?>>? editManifest = null, bool perFile = false,
+    static string NewCandidate(string scratch, Action<Dictionary<string, object?>>? editManifest = null, bool perFile = true,
         Dictionary<string, string>? extraFiles = null)
     {
         string dir = Path.Combine(scratch, "cand-" + Guid.NewGuid().ToString("N"));
         var files = new Dictionary<string, string>
         {
             ["payload/PoeWin.exe"] = "exe-bytes", ["install/Install.ps1"] = "installer", ["install/Uninstall.ps1"] = "uninstaller",
-            ["install/RoomSeats.ps1"] = "seats", ["README.md"] = "readme", ["docs/collaboration/alpha-host.md"] = "doc",
+            ["install/RoomSeats.ps1"] = "seats", ["install/Supervise.ps1"] = "supervise", ["README.md"] = "readme", ["docs/collaboration/alpha-host.md"] = "doc",
         };
         foreach (var (k, v) in extraFiles ?? []) files[k] = v;
         foreach (var (path, content) in files)
@@ -59,7 +59,7 @@ internal static class SelfTests
         var manifest = new Dictionary<string, object?>
         {
             ["schemaVersion"] = 1, ["version"] = "0.1-preview", ["status"] = "candidate", ["revision"] = Rev, ["runtime"] = "win-x64",
-            ["sdkVersion"] = "10.0.100", ["packagingPowerShell"] = "7.4.6", ["payloadSha256"] = Hex(Encoding.UTF8.GetBytes("exe-bytes")),
+            ["sdkVersion"] = "10.0.100", ["payloadSha256"] = Hex(Encoding.UTF8.GetBytes("exe-bytes")),
         };
         if (perFile) manifest["files"] = files.ToDictionary(f => f.Key, f => Hex(Encoding.UTF8.GetBytes(f.Value)));
         editManifest?.Invoke(manifest);
@@ -77,9 +77,19 @@ internal static class SelfTests
     {
         string good = NewCandidate(scratch);
         var ok = CandidatePackage.Verify(good, Rev, "0.1-preview");
-        Check(ok.Trusted && ok.Code == "trusted.payload" && !ok.PerFileList && ok.PayloadSha256 == Hex(Encoding.UTF8.GetBytes("exe-bytes")),
-            "a representative #180 extraction (release.json, payload/PoeWin.exe, install/) is accepted for the expected revision and version");
-        Check(ok.Detail.Contains("ZIP digest"), "without a per-file list the result says the scripts rest on the ZIP digest");
+        Check(ok.Trusted && ok.Code == "trusted" && ok.PerFileList && ok.PayloadSha256 == Hex(Encoding.UTF8.GetBytes("exe-bytes")),
+            "a representative #180 extraction (release.json with files map, payload/PoeWin.exe, install/) is accepted for the expected revision and version");
+        Expect(NewCandidate(scratch, perFile: false), "files.required", "a release.json without a files member refuses");
+        Expect(NewCandidate(scratch, m => m["files"] = null), "files.required", "a null files map refuses");
+        Expect(NewCandidate(scratch, m => m["packagingPowerShell"] = "7.4.6"), "manifest.member", "a member #180 no longer writes refuses");
+        string noSupervise = NewCandidate(scratch);
+        File.Delete(Path.Combine(noSupervise, "install", "Supervise.ps1"));
+        Expect(noSupervise, "package.required", "a missing Supervise.ps1 refuses, as in #180");
+        // Codex re-review 6314925814 finding 1: a changed installer with the files map removed must not be trusted.
+        string strippedMap = NewCandidate(scratch, perFile: false);
+        File.AppendAllText(Path.Combine(strippedMap, "install", "Install.ps1"), "# changed");
+        var stripped = CandidatePackage.Verify(strippedMap, Rev, "0.1-preview");
+        Check(!stripped.Trusted && stripped.Code == "files.required", $"a release.json without its files map is refused, even with a matching payload (got {stripped.Code})");
         var full = CandidatePackage.Verify(NewCandidate(scratch, perFile: true), Rev, "0.1-preview");
         Check(full.Trusted && full.Code == "trusted" && full.PerFileList, "a release.json with a per-file list is enforced and accepted when every file matches");
 
@@ -175,6 +185,12 @@ internal static class SelfTests
         Certificates(scratch);
     }
 
+    sealed class RecordingSink : ITrustSink
+    {
+        public readonly List<byte[]> Added = [];
+        public void Add(System.Security.Cryptography.X509Certificates.X509Certificate2 certificate) => Added.Add(certificate.RawData.ToArray());
+    }
+
     static void Certificates(string scratch)
     {
         using var key = RSA.Create(2048);
@@ -188,23 +204,33 @@ internal static class SelfTests
         File.WriteAllText(pem, cert.ExportCertificatePem());
         File.WriteAllBytes(swapped, other.RawData);
         string expected = Convert.ToHexString(SHA256.HashData(cert.RawData));
-        Check(CandidatePackage.CheckCertificate(der, expected).Match, "the exported DER certificate matches the value from the creating session");
-        Check(CandidatePackage.CheckCertificate(der, expected.ToLowerInvariant()).Match, "the value may be typed in lower case");
-        Check(CandidatePackage.CheckCertificate(pem, expected).Match, "a PEM export of the same certificate matches");
-        var swap = CandidatePackage.CheckCertificate(swapped, expected);
+        Check(CertificateTrust.Check(der, expected).Match, "the exported DER certificate matches the value from the creating session");
+        Check(CertificateTrust.Check(der, expected.ToLowerInvariant()).Match, "the value may be typed in lower case");
+        Check(CertificateTrust.Check(pem, expected).Match, "a PEM export of the same certificate matches");
+        var swap = CertificateTrust.Check(swapped, expected);
         Check(!swap.Match && swap.Code == "cert.mismatch", "a swapped certificate with the same subject is refused (mismatch)");
-        Check(CandidatePackage.CheckCertificate(der, new string('0', 64)).Code == "cert.mismatch", "a wrong expected value refuses");
-        Check(CandidatePackage.CheckCertificate(der, "abc").Code == "cert.expected", "a malformed expected value refuses");
+        Check(CertificateTrust.Check(der, new string('0', 64)).Code == "cert.mismatch", "a wrong expected value refuses");
+
+        // Codex re-review 6314925814 finding 2: only the bytes that were checked are trusted.
+        var sink = new RecordingSink();
+        var swappedAfter = CertificateTrust.Trust(der, expected, sink, afterVerify: () => File.WriteAllBytes(der, other.RawData));
+        Check(swappedAfter.Match && sink.Added.Count == 1 && sink.Added[0].SequenceEqual(cert.RawData) && !sink.Added[0].SequenceEqual(other.RawData),
+            "a file swapped after the check is not what gets trusted: the verified in-memory certificate is");
+        File.WriteAllBytes(der, cert.RawData);
+        var refusedSink = new RecordingSink();
+        Check(!CertificateTrust.Trust(swapped, expected, refusedSink).Match && refusedSink.Added.Count == 0, "a mismatching certificate is never handed to the trust store");
+        Check(!CertificateTrust.Trust(der, "abc", refusedSink).Match && refusedSink.Added.Count == 0, "a malformed expected value trusts nothing");
+        Check(CertificateTrust.Check(der, "abc").Code == "cert.expected", "a malformed expected value refuses");
         string junk = Path.Combine(scratch, "junk.cer");
         File.WriteAllText(junk, "not a certificate");
-        Check(CandidatePackage.CheckCertificate(junk, expected).Code == "cert.format", "a file that is not a certificate refuses");
+        Check(CertificateTrust.Check(junk, expected).Code == "cert.format", "a file that is not a certificate refuses");
         string cwd = Directory.GetCurrentDirectory();
         Directory.SetCurrentDirectory(scratch);
-        try { Check(CandidatePackage.CheckCertificate("server.cer", expected).Code == "cert.missing", "a relative path refuses even when the file exists"); }
+        try { Check(CertificateTrust.Check("server.cer", expected).Code == "cert.missing", "a relative path refuses even when the file exists"); }
         finally { Directory.SetCurrentDirectory(cwd); }
         string big = Path.Combine(scratch, "big.cer");
         File.WriteAllBytes(big, new byte[64 * 1024 + 1]);
-        Check(CandidatePackage.CheckCertificate(big, expected).Code == "cert.file", "an oversized file refuses");
+        Check(CertificateTrust.Check(big, expected).Code == "cert.file", "an oversized file refuses");
     }
 
     // ---- sanitiser ----------------------------------------------------------------------------
