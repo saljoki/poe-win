@@ -8,7 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
+    <ProjectReference Include="../Poe.Collaboration.Engine/Poe.Collaboration.Engine.csproj" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
-    <EmbeddedResource Include="schema.sql;decision-resolutions.sql;fixture-admission.sql" />
+    <EmbeddedResource Include="schema.sql;decision-resolutions.sql;fixture-admission.sql;alpha-rooms.sql" />
   </ItemGroup>
 </Project>
