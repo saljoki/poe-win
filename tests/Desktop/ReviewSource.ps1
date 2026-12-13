@@ -27,7 +27,7 @@ function Invoke-FixtureGit {
     param([string[]]$Arguments)
     $result = & $git.Source -C $repository @Arguments
     if ($LASTEXITCODE -ne 0) {
-        throw "Git fixture command failed: $($Arguments[0])."
+        throw "Git fixture command failed: $($Arguments -join ' ')."
     }
     $result
 }
@@ -47,6 +47,14 @@ $envOverrides = [ordered]@{
     GIT_EXTERNAL_DIFF = 'false'
 }
 $savedEnvironment = @{}
+function Restore-FixtureVariable([string]$Name) {
+    # Newer runtimes preserve an empty GIT_DIR, which changes Git discovery.
+    if ($null -eq $savedEnvironment[$Name]) {
+        Remove-Item -LiteralPath "Env:$Name" -ErrorAction SilentlyContinue
+    } else {
+        [System.Environment]::SetEnvironmentVariable($Name, $savedEnvironment[$Name])
+    }
+}
 try {
     $null = Invoke-FixtureGit -Arguments @('init', '--quiet')
     $null = Invoke-FixtureGit -Arguments @('config', 'user.email', 'test@example.invalid')
@@ -94,7 +102,7 @@ try {
         $commit = Get-PoeReviewSource -Repository $repository -Scope LastCommit
     } finally {
         foreach ($name in $savedEnvironment.Keys) {
-            [System.Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
+            Restore-FixtureVariable $name
         }
         $savedEnvironment.Clear()
     }
@@ -153,7 +161,7 @@ try {
     Write-Output 'Desktop Git review source tests passed.'
 } finally {
     foreach ($name in $savedEnvironment.Keys) {
-        [System.Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
+        Restore-FixtureVariable $name
     }
     Remove-Item -LiteralPath $temp -Recurse -Force
 }
