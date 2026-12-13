@@ -33,6 +33,23 @@ function Invoke-FixtureGit {
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the independent checkout fixture.' }
 }
 
+function Set-FixtureTreeEntry([string]$Path, [string]$Mode, [string]$Contents) {
+    $blobFile = Join-Path $fixture 'blob'
+    [IO.File]::WriteAllText($blobFile, $Contents)
+    $oid = Invoke-FixtureGit -C $clone hash-object -w --no-filters -- $blobFile
+    Invoke-FixtureGit -C $clone update-index --add --cacheinfo "$Mode,$oid,$Path"
+}
+
+function Assert-FixtureBuildRejected([scriptblock]$Edit, [string]$Reason) {
+    Invoke-FixtureGit -C $clone read-tree $Revision
+    & $Edit
+    $tree = Invoke-FixtureGit -C $clone write-tree
+    $arguments = $buildArguments.Clone()
+    $arguments.Revision = Invoke-FixtureGit -C $clone -c user.name=Fixture -c user.email=fixture@example.invalid `
+        -c commit.gpgSign=false commit-tree $tree -p $Revision -m $Reason
+    Assert-Rejected { & $independentBuild @arguments -OutputDirectory $invalid } $Reason
+}
+
 function Get-TextSha256([string]$Text) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant()
 }
@@ -116,8 +133,26 @@ try {
     Assert-Rejected { & $independentBuild @notCommit -OutputDirectory $invalid } 'Supply the full SHA of a commit in this checkout.'
 
     $second = & $independentBuild @buildArguments -OutputDirectory (Join-Path $OutputDirectory 'rebuild')
+
+    # Build from fixture commits without checking out a symlink or changing the working files.
+    Assert-FixtureBuildRejected {
+        Set-FixtureTreeEntry 'fixture-link' '120000' 'README.md'
+    } 'Candidate source tree contains an unsupported file or path.'
+    $lockDirectory = 'tests/Poe.Collaboration.Integration.Tests/AlphaReleaseLocks'
+    Assert-FixtureBuildRejected {
+        Invoke-FixtureGit -C $clone update-index --force-remove -- "$lockDirectory/Restore.targets"
+    } 'Candidate source is missing its Windows restore lock configuration.'
+    Assert-FixtureBuildRejected {
+        # Stale requested ranges invalidate either lock while leaving all packages available to an unlocked restore.
+        foreach ($name in @('PoeWin.lock.json', 'PoeWin.seats.lock.json')) {
+            $path = "$lockDirectory/$name"
+            $lock = Get-Content -Raw -LiteralPath (Join-Path $clone $path) | ConvertFrom-Json -AsHashtable
+            $lock.dependencies['net10.0']['SQLitePCLRaw.provider.winsqlite3']['requested'] = '[0.0.0]'
+            Set-FixtureTreeEntry $path '100644' (($lock | ConvertTo-Json -Depth 16) + "`n")
+        }
+    } 'Candidate restore failed.'
 } finally {
-    # Git for Windows creates read-only loose objects for the staged file and tag.
+    # Git for Windows creates read-only loose objects in the fixture repository.
     # Limit forced cleanup to the private disposable clone, never the source checkout.
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction Stop
 }
@@ -194,6 +229,16 @@ Assert-FixtureRejected { param($manifest) $manifest.status = 'final' } $manifest
 Assert-FixtureRejected { param($manifest) $manifest.runtime = 'linux-x64' } $manifestMismatch
 Assert-FixtureRejected { param($manifest) $manifest.schemaVersion = 2 } $manifestMismatch
 Assert-FixtureRejected { param($manifest) $manifest.schemaVersion = '1' } $manifestMismatch
+foreach ($member in @('status','runtime','revision','version')) {
+    Assert-FixtureRejected { param($manifest) $manifest[$member] = @($manifest[$member]) } $manifestMismatch
+}
+Assert-FixtureRejected { param($manifest) $manifest.payloadSha256 = @($manifest.payloadSha256) } 'Candidate executable SHA-256 mismatch.'
+Assert-FixtureRejected { param($manifest) $manifest.files['README.md'] = @($manifest.files['README.md']) } 'Candidate file SHA-256 mismatch.'
+Assert-FixtureRejected {
+    param($manifest, $entries)
+    $entries.Remove('install/Install.ps1')
+    $manifest.files.Remove('install/Install.ps1')
+} 'Missing candidate file install/Install.ps1.'
 Assert-FixtureRejected {
     param($manifest, $entries)
     $entries.Remove('install/Uninstall.ps1')
@@ -220,6 +265,11 @@ Assert-FixtureRejected {
 Assert-FixtureRejected { param($manifest, $entries) $entries.Add('../escaped.txt', 'outside') } 'Candidate archive contains an invalid or duplicate file path.'
 Assert-FixtureRejected { param($manifest, $entries) $entries.Add('/absolute.txt', 'absolute') } 'Candidate archive contains an invalid or duplicate file path.'
 Assert-FixtureRejected { param($manifest, $entries) $entries.Add('readme.md', 'duplicate') } 'Candidate archive contains an invalid or duplicate file path.'
+Assert-FixtureRejected {
+    param($manifest, $entries)
+    $entries.Add('install/NUL.ps1', 'reserved device name')
+    $manifest.files.Add('install/NUL.ps1', (Get-TextSha256 $entries['install/NUL.ps1']))
+} 'Candidate archive contains an invalid or duplicate file path.'
 
 Write-Host "PASS verified $Version Windows x64 candidate at revision $Revision with .NET SDK $SdkVersion"
 $first
