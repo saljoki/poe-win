@@ -1,0 +1,27 @@
+# Poe Desktop • local review
+
+This foreground workflow is for a standard Windows 11 desktop. It reads a Git change directly. There is no diff export step, localhost server, service, account creation, scheduled task, certificate installation or provider call. Use this only on a machine where your organization permits local development tools.
+
+From an ordinary PowerShell 7.4+ window, in a trusted Poe checkout with Git for Windows installed:
+
+```powershell
+pwsh -NoProfile -STA -File .\src\Poe.Desktop\Start-PoeDesktop.ps1
+```
+
+1. Choose the root of a trusted, local Git checkout with a normal `.git` directory. Avoid network paths, worktrees, linked directories and repositories from untrusted parties. Poe runs Git with your current permissions. This is not a sandbox.
+2. Pick **Working tree** for tracked staged and unstaged edits against HEAD, **Staged changes** for just the index, or **Last commit** for the commit against its first parent (or the initial tree). Untracked files are excluded.
+3. Choose **Load / Refresh**. Review the source revision, patch digest and actual context. Add a review focus to change the instructions without reading Git again. The view is a snapshot. Refresh after editing, staging or changing branches.
+4. Local checks cite added lines containing possible merge markers, focused tests, debugger statements and trailing whitespace. Inspect these suggestions yourself. The counts and locations are heuristics. There is no simulated reviewer or approval.
+5. Close the window when done. The app does not create a transcript or retain patches. Git and the operating system may have their own records.
+
+Poe refuses oversized patches (over 256 KiB), non-UTF-8 data and unsupported binary changes. Its local filter also withholds some credential-like text, including deletions. This filter is incomplete and cannot authorize sharing. Use a smaller staged selection for large or mixed changes.
+
+## Native provider boundary
+
+A launcher on PATH only means an executable or wrapper was located. Detection does not run it, inspect login state or prove compatibility, provider permission or billing. A desktop application and its CLI are distinct. The existing service's native accounts, holds and installed Alpha Rooms profile are unchanged.
+
+The intended desktop Roundtable requires an independently reviewed attended provider path. Before activation it must bind the selected snapshot and focus to operator approval, enforce read-only tool permissions and billing constraints, and handle cancellation, interrupted turns and account holds. A changed snapshot must invalidate prior approval. Reuse the existing coordination and history contracts for independent responses, peer replies, synthesis and unresolved disagreements. No CLI receives project content in this revision.
+
+## Offline checks
+
+Run the scripts under `tests/Desktop` using PowerShell 7.4 or later. They use disposable Git repositories and launcher stand-ins. On Windows, `pwsh -NoProfile -STA -File .\src\Poe.Desktop\Start-PoeDesktop.ps1 -CheckLayout` tests the window without opening an interactive desktop.
