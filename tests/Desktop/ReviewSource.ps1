@@ -196,6 +196,46 @@ try {
     $merge = Get-PoeReviewSource -Repository $repository -Scope LastCommit
     Assert-That ($merge.Patch.Contains('+second-parent content') -and !$merge.Patch.Contains('committed café')) 'LastCommit must compare a merge with its first parent.'
 
+    $slowChild = Join-Path $temp 'stalled.ps1'
+    $ready = Join-Path $temp 'stalled.ready'
+    [IO.File]::WriteAllText($slowChild, @'
+param([string]$Ready)
+[IO.File]::WriteAllText("$Ready.tmp", [string]$PID)
+[IO.File]::Move("$Ready.tmp", $Ready)
+Start-Sleep -Seconds 30
+'@)
+    $worker = [PowerShell]::Create()
+    try {
+        $null = $worker.AddScript({
+            param($Reader, $Executable, $Directory, $Child, $Ready)
+            $ErrorActionPreference = 'Stop'
+            . $Reader
+            Invoke-PoeReviewGit -Executable $Executable -Directory $Directory -Arguments @(
+                '-c', 'alias.review-stall=!exec pwsh -NoProfile -NonInteractive -File', 'review-stall', $Child, $Ready
+            ) -Limit 4096
+        }.ToString()).AddArgument((Join-Path $PSScriptRoot '../../src/Poe.Desktop/ReviewSource.ps1'))
+        $null = $worker.AddArgument($git.Source).AddArgument($repository).AddArgument($slowChild).AddArgument($ready)
+        $null = $worker.BeginInvoke()
+        $startup = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Path -LiteralPath $ready) -and $startup.ElapsedMilliseconds -lt 10000) {
+            Start-Sleep -Milliseconds 25
+        }
+        Assert-That (Test-Path -LiteralPath $ready) 'The stalled process did not start.'
+        $childId = [int][IO.File]::ReadAllText($ready)
+        $stop = [Diagnostics.Stopwatch]::StartNew()
+        $worker.Stop()
+        Assert-That ($stop.ElapsedMilliseconds -lt 3000) 'Stopping a stalled review read should not wait for the Git deadline.'
+        $exited = $null -eq (Get-Process -Id $childId -ErrorAction SilentlyContinue)
+        if (!$exited -and $IsLinux) {
+            # Some container init processes leave terminated children in the process table.
+            $status = Get-Content -LiteralPath "/proc/$childId/status" -ErrorAction SilentlyContinue
+            $exited = !$status -or ($status -match '^State:\s+Z').Count -gt 0
+        }
+        Assert-That $exited 'Stopping a review read must terminate the process.'
+    } finally {
+        $worker.Dispose()
+    }
+
     Write-Output 'Desktop Git review source tests passed.'
 } finally {
     foreach ($name in $savedEnvironment.Keys) {

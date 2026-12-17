@@ -30,11 +30,11 @@ function ConvertTo-PoeDiffFiles {
 
     $file = $null
     $oldLine = $newLine = $null
+    # Git terminates patch records with LF. A CR before it is part of the record.
     $lines = $Patch.Split("`n")
     $count = $lines.Length - [int]($lines[-1] -ceq '')
     for ($i = 0; $i -lt $count; $i++) {
         $line = $lines[$i]
-        if ($line.EndsWith([char]13)) { $line = $line.Substring(0, $line.Length - 1) }
         if ($line.StartsWith('diff --git ')) {
             if ($null -ne $file) { Write-PoeDiffFile $file }
             $file = [PoeDiffFile]::new()

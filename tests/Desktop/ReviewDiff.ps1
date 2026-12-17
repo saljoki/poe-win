@@ -32,7 +32,8 @@ diff --git a/scripts/tool.sh b/scripts/tool.sh
 old mode 100644
 new mode 100755
 '@
-$patch = $patch.Replace('+++ b/src/a b file.txt', "+++ b/src/a b file.txt`t").ReplaceLineEndings("`r`n") + "`r`n"
+$patch = $patch.ReplaceLineEndings("`n").Replace('+++ b/src/a b file.txt', "+++ b/src/a b file.txt`t")
+$patch = $patch.Replace('+++ starts with two pluses', "+++ starts with two pluses`r") + "`n"
 $files = @(ConvertTo-PoeDiffFiles $patch)
 
 if ($files.Count -ne 4 -or $files[0].Path -cne 'src/a b file.txt' -or
@@ -45,9 +46,10 @@ if ($rows.Count -ne 10 -or
     $rows[1].Old -cne '9' -or $rows[1].New -cne '12' -or
     $rows[2].Old -cne '10' -or $rows[2].New -cne '' -or $rows[2].Kind -cne 'Removed' -or
     $rows[3].Old -cne '' -or $rows[3].New -cne '13' -or $rows[3].Kind -cne 'Added' -or
-    $rows[3].Text -cne '+++ starts with two pluses' -or
+    $rows[3].Text -cne "+++ starts with two pluses`r" -or
     $rows[6].Old -cne '250' -or $rows[7].New -cne '251' -or $rows[8].New -cne '252' -or
-    $rows[9].Kind -cne 'Metadata' -or $rows[9].Text -cne '\ No newline at end of file') {
+    $rows[9].Kind -cne 'Metadata' -or $rows[9].Text -cne '\ No newline at end of file' -or
+    $rows[9].Old -cne '' -or $rows[9].New -cne '') {
     throw 'The diff lost line numbers or confused patch content with file headers.'
 }
 'PASS multi-hunk diff with line numbers and change markers'
