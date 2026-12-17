@@ -1,7 +1,10 @@
 # Alpha dashboard (A04, #177)
 
-The Alpha 0.1 room workflow runs inside the existing Rooms workspace (`/collaboration/`). There is no second app and
-no redesign: the same rail, Collaborate panel, conversation, details column and create dialog are reused.
+The Alpha 0.1 room workflow runs inside the existing Rooms workspace (`/collaboration/`). Use **Room overview**
+to start a Roundtable. Write the question first, then select **Choose participants**. The optional starters add a
+review, comparison or risk question ahead of your text. You can switch starters without losing that text.
+Closing the dialog returns edits to the brief. The draft lives in the page until creation, reload or loss of
+authorized host data. Choosing participants makes no request to create or start a room.
 
 ## When it is active
 
@@ -48,7 +51,8 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    Cancel** and no steering. It does this even if the host still lists resume, because the next claim would be refused.
    After `peer.usageLimited` or `peer.authRequired`, that room's seats stay unselectable for the rest of the page
    session, even if `/agents` still reports them available. Any agent `reason` code also blocks selection.
-6. **Outcome.** The synthesis, plus disagreements with the seat that holds each one.
+6. **Outcome.** The synthesis and any disagreements appear above the conversation. Each disagreement names
+   the participant who raised it. Finished rooms hide the steering box.
 7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
    back paused. Selecting it reopens its brief, transcript and outcome.
 

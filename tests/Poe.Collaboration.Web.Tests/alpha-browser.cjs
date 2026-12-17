@@ -58,6 +58,36 @@ const shots = process.env.ALPHA_SHOTS;
   const two = [['Planner fixture', 'Planner'], ['Reviewer fixture', 'Reviewer']];
 
   try {
+    for (const width of [390, 1280]) {
+      const { page, posts, close } = await open(width);
+      const prompt = page.getByLabel('Discussion brief');
+      assert.equal(await page.locator('#ready-count').innerText(), '3 of 6 ready');
+      await prompt.fill('Release on Friday?');
+      await page.getByRole('button', { name: 'Review a change' }).click();
+      assert.match(await prompt.inputValue(), /^Review the proposed change[\s\S]*Change: Release on Friday\?$/);
+      await page.getByRole('button', { name: 'Find risks' }).click();
+      assert.match(await prompt.inputValue(), /^Identify the highest risks[\s\S]*Plan: Release on Friday\?$/);
+      await page.getByRole('button', { name: 'Choose participants' }).click();
+      assert.equal(await page.locator('#brief').inputValue(), await prompt.inputValue());
+      await page.locator('#brief').fill('Draft for Friday');
+      await page.locator('#dismiss').click();
+      await tick(page);
+      assert.equal(await prompt.inputValue(), 'Draft for Friday');
+      await page.getByRole('button', { name: 'New room' }).click();
+      assert.equal(await page.locator('#brief').inputValue(), 'Draft for Friday');
+      assert.deepEqual(posts, []);
+      await page.route('**/api/v2/collaboration/availability', route => route.fulfill({
+        status: 401, json: { schemaVersion: 1, data: { code: 'unauthorized', message: 'x' } }
+      }));
+      await tick(page);
+      await page.locator('#notice').getByText(/hidden until/).waitFor();
+      assert.ok(await page.locator('#create-dialog').isHidden());
+      for (const id of ['prompt', 'brief']) assert.equal(await page.locator('#' + id).inputValue(), '');
+      assert.ok(await page.locator('#overview').isDisabled());
+      await close();
+      pass('brief handoff, starter switching, dismissal, no writes and withheld draft at ' + width + 'px');
+    }
+
     // 1. Two-seat journey at narrow and desktop widths: labels, create, brief edit, start, steer, pause/resume, synthesis.
     for (const width of [390, 1280]) {
       const { page, posts, close } = await open(width);
@@ -130,6 +160,16 @@ const shots = process.env.ALPHA_SHOTS;
       assert.ok(await page.locator('#compose textarea').isDisabled());
       await noInjection(page); await noOverflow(page);
       await shot(page, tag + '-05-synthesis');
+      assert.ok(await page.locator('#compose').isHidden());
+      assert.ok((await page.locator('#outcome').boundingBox()).y < (await page.locator('#messages').boundingBox()).y);
+      const current = page.locator('#room-list .room-link[aria-current=true]');
+      assert.match(await current.textContent(), /Completed · Synthetic/);
+      await page.locator('#overview').click();
+      assert.equal(await page.locator('#prompt').inputValue(), '');
+      assert.ok(await page.locator('#outcome').isHidden());
+      await page.locator('#room-list .room-link').first().click();
+      await page.locator('#outcome').waitFor();
+      assert.match(await current.textContent(), /Completed · Synthetic/);
       // Every write carried a fresh UUID key; every command carried the revision it was sent against.
       assert.ok(posts.every(p => /^[0-9a-f-]{36}$/.test(p.body.data.idempotencyKey)));
       assert.ok(posts.filter(p => !p.url.endsWith('/rooms')).every(p => Number.isSafeInteger(p.body.data.expectedRevision)));

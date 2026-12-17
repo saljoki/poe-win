@@ -50,6 +50,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   // later valid response reloads the room from the start of its transcript.
   function withhold(reason) {
     status = null; rooms = [];
+    el('prompt').value = ''; el('create').reset(); el('ready-count').textContent = '';
+    el('overview').disabled = true;
     if (selected) Object.assign(selected, fresh(selected.id));
     el('room-list').replaceChildren(); el('more-rooms').hidden = true;
     el('alpha-agents').replaceChildren(); el('alpha-roster').hidden = true; el('alpha-banner').hidden = true;
@@ -90,19 +92,29 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     return codes.length ? [...new Set(codes)].map(c => fixed(REASON_TEXT, c)).join(' ') : 'Not available to take a seat now.';
   }
   function renderRoster() {
-    el('alpha-agents').replaceChildren(...status.agents.map(a => {
+    el('overview').disabled = false;
+    el('overview').setAttribute('aria-current', String(!selected));
+    el('ready-count').textContent = status.agents.filter(selectable).length + ' of ' + status.agents.length + ' ready';
+    el('alpha-agents').replaceChildren(...status.agents.map((a, index) => {
       const li = node('li', '');
       li.dataset.enrollment = a.enrollment;
+      li.dataset.seat = String(index % 4);
+      li.dataset.initial = Array.from(a.displayName.trim())[0]?.toUpperCase() || '?';
+      li.dataset.ready = String(selectable(a));
       li.append(node('strong', a.displayName), node('small', agentLine(a)));
       const help = guidance(a);
       if (help) li.append(node('small', help, 'guidance'));
+      li.append(node('span', selectable(a) ? 'Ready' : 'Unavailable', 'availability'));
       return li;
     }));
     if (!status.agents.length) el('alpha-agents').append(node('li', 'No agents are registered on this host yet. Follow the alpha onboarding guide to enrol one.'));
     el('alpha-roster').hidden = Boolean(selected);
   }
   function renderList() {
-    const sorted = [...rooms].sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc));
+    // The detail read follows the history read. A room may finish between them.
+    const current = selected?.room;
+    const sorted = rooms.map(r => current && same(r.id, current.id) && current.revision > r.revision ? current : r)
+      .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc));
     el('room-list').replaceChildren(...sorted.map(room => {
       const button = node('button', room.title, 'room-link'); button.type = 'button';
       button.setAttribute('aria-current', String(same(selected?.id, room.id)));
@@ -116,6 +128,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (!validId(id) || same(id, selected?.id)) return;
     workspace?.selectSurface('collaborate', false);
     selected = fresh(id.toLowerCase());
+    el('overview').setAttribute('aria-current', 'false');
     clearRoomView(); notice('');
     el('room-title').textContent = 'Loading room…'; el('empty').hidden = true; el('alpha-roster').hidden = true;
     history.replaceState(null, '', '#' + selected.id);
@@ -125,8 +138,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function showList() {
     selected = null; clearRoomView();
     history.replaceState(null, '', location.pathname + location.search);
-    el('room-title').textContent = 'Your workspace'; el('empty').hidden = false;
-    el('empty').textContent = 'Select a room from your history, or create a new one.';
+    el('room-title').textContent = 'Start a roundtable'; el('empty').hidden = true;
+    el('overview').setAttribute('aria-current', 'true');
     if (status) { renderList(); el('alpha-roster').hidden = false; }
   }
 
@@ -145,6 +158,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const room = view.room;
     if (!room || view !== selected) return;
     el('room-content').hidden = false; el('empty').hidden = true; el('alpha-roster').hidden = true;
+    renderList();
     el('room-title').textContent = room.title;
     el('room-mode').textContent = humanize(room.mode) + ' · ' + RUNTIME_TAG[room.execution];
     el('room-state').textContent = humanize(room.state); el('room-state').hidden = false;
@@ -160,6 +174,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-hold').hidden = !lines.length;
 
     const actions = actionsOf(room);
+    el('compose').dataset.closed = String(CLOSED.includes(room.state));
     el('actions').replaceChildren(...['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)).map(action => {
       const button = node('button', ACTION_TEXT[action]); button.type = 'button';
       if (action === 'start' || action === 'resume') button.className = 'primary';
@@ -193,6 +208,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('messages').replaceChildren(...view.rows.map(m => {
       const article = document.createElement('article'); article.setAttribute('role', 'listitem');
       article.dataset.kind = m.kind;
+      article.dataset.seat = String(status.agents.findIndex(a => same(a.id, m.agentId)) % 4);
+      article.dataset.initial = Array.from(sender(room, m).trim())[0]?.toUpperCase() || '?';
       const byline = node('div', '', 'byline'); byline.append(node('strong', sender(room, m)));
       const agent = m.agentId ? agentOf(m.agentId) : null;
       const runtime = agent?.mode ?? (m.agentId && room.execution !== 'mixed' ? room.execution : null);
@@ -238,7 +255,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       status = nextStatus;
       if (!active) activate();
       rooms = list;
-      renderBanner(); renderRoster(); renderList();
+      renderBanner(); renderRoster();
       if (!view) {
         const fromUrl = location.hash.slice(1);
         if (validId(fromUrl)) select(fromUrl);
@@ -347,7 +364,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const mode = el('mode').value;
     if (!status.modes.includes(mode)) return error('Choose an available mode.');
     const body = { title, brief, mode, participants: seats.map(s => ({ agentId: s.agent.id, role: s.role })), deadlineMinutes };
-    if (await change('/rooms', body, null, el('create-error'))) { el('create-dialog').close(); el('create').reset(); el('agent-options').replaceChildren(); }
+    if (await change('/rooms', body, null, el('create-error'))) { el('create-dialog').close(); el('create').reset(); el('prompt').value = ''; el('agent-options').replaceChildren(); }
   }
 
   function activate() {
@@ -363,7 +380,40 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('message').maxLength = LIMITS.briefBytes;
     el('message').placeholder = 'Steer the agents: add context, narrow the question or ask for a change of direction…';
     el('compose').querySelector('button[type=submit]').textContent = 'Send steer';
-    el('new-room').onclick = openCreate;
+    el('overview').onclick = () => {
+      if (!status) return;
+      workspace?.selectSurface('collaborate', false);
+      showList(); el('prompt').focus();
+    };
+    el('prompt').maxLength = LIMITS.briefBytes;
+    const starters = {
+      review: 'Review the proposed change for correctness and missing tests. Explain the impact of each finding.\n\nChange: ',
+      compare: 'Compare the trade-offs and recommend one option. State what would change your recommendation.\n\nOptions: ',
+      risk: 'Identify the highest risks and how to mitigate them. Call out any unresolved assumptions.\n\nPlan: '
+    };
+    for (const button of el('starters').querySelectorAll('button')) button.onclick = () => {
+      const prompt = el('prompt');
+      // Switch the template without overwriting any of the operator's own text.
+      const previous = Object.values(starters).find(prefix => prompt.value.startsWith(prefix));
+      const next = starters[button.dataset.topic] + prompt.value.slice(previous?.length ?? 0);
+      if (utf8Bytes(next) > LIMITS.briefBytes) {
+        notice('This starter would exceed the room brief limit of ' + LIMITS.briefBytes + ' UTF-8 bytes.');
+        return;
+      }
+      prompt.value = next;
+      prompt.focus();
+    };
+    el('brief').oninput = () => { el('prompt').value = el('brief').value; };
+    el('start-brief').onsubmit = event => {
+      event.preventDefault();
+      if (!el('prompt').value.trim()) { el('prompt').focus(); return; }
+      el('brief').value = el('prompt').value;
+      openCreate();
+    };
+    el('new-room').onclick = () => {
+      el('brief').value = el('prompt').value;
+      openCreate();
+    };
     el('create').onsubmit = submitCreate;
     el('more-rooms').onclick = null; el('more-rooms').hidden = true;
     el('more-agents').hidden = true;
