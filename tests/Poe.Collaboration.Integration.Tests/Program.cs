@@ -114,6 +114,14 @@ internal static class Integration
             await AlphaHostChecks.Run(server, peer, stranger, false);
             return;
         }
+        if (args is ["--alpha-holds"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await AlphaHostHoldChecks.Run(server, peer, stranger, false);
+            return;
+        }
         if (args.Length != 0 && !args.SequenceEqual(["--offline-scheduler"])) throw new ArgumentException("Unknown integration test option.");
         string data = PrivateDirectory();
         try { await Run(data,args.Length!=0); }
@@ -361,6 +369,7 @@ internal static class Integration
         await SeatHostChecks.Run(server,peer);
         await HostFeatureChecks.Run(server,peer,!offlineOnly);
         await AlphaHostChecks.Run(server, peer, stranger, !offlineOnly);
+        await AlphaHostHoldChecks.Run(server, peer, stranger, !offlineOnly);
         await SyntheticWorkspaceChecks.Run(server, peer, stranger, !offlineOnly);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
