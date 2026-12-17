@@ -426,6 +426,8 @@ try {
     # file to hash it. Take one pass to settle them, so the comparison sees only what the diagnostics change.
     $null = @(Get-Snapshot $roots)
     $before = @(Get-Snapshot $roots)
+    Assert-Diagnostics (!@($roots | Where-Object {
+        [string]::Equals($logs.TrimEnd($sep), $_.TrimEnd($sep), $pathRule) -or (Test-Under $logs $_) -or (Test-Under $_ $logs) }).Count) 'lookup logs sit outside every folder the snapshot covers'
 
     $text = Invoke-Diagnostics @('-PackageDirectory', $installed, '-Archive', $archive)
     $location = "%LOCALAPPDATA%$sep$(if ($IsWindows) { Split-Path $work -Leaf } else { 'PoeDesktopPackages' })$($sep)Poe Desktop preview"
@@ -549,6 +551,19 @@ try {
     $difference = @(Compare-Object $before @(Get-Snapshot $roots) -SyncWindow 0 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
     if ($difference.Count) { $difference | ForEach-Object { Write-Host "DIFF $_" } }
     Assert-Diagnostics ($difference.Count -eq 0) 'diagnostics changed no file, mark or folder'
+
+    # The comparison itself: writing and deleting a lookup log changes nothing it covers, and the same under the
+    # install still shows. The pauses keep the two writes apart from the snapshots in time.
+    function Test-WriteShows([string]$Folder) {
+        $quiet = @(Get-Snapshot $roots)
+        Start-Sleep -Milliseconds 60
+        $probe = Join-Path $Folder ('lookups-' + [guid]::NewGuid().ToString('N') + '.txt')
+        [IO.File]::AppendAllText($probe, "Get-Item|probe`n")
+        [IO.File]::Delete($probe)
+        Start-Sleep -Milliseconds 60
+        @(Compare-Object $quiet @(Get-Snapshot $roots) -SyncWindow 0).Count -ne 0
+    }
+    Assert-Diagnostics (!(Test-WriteShows $logs) -and (Test-WriteShows $installed)) 'a lookup log leaves the snapshot unchanged, and a write under the install still changes it'
 } finally {
     # Remove links first, so nothing below follows them.
     foreach ($link in $links) { if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force } }
