@@ -7,7 +7,7 @@ using Poe.Runtime.Windows.Collaboration;
 namespace PoeWin;
 
 internal enum DesktopSnapshotKind { TrackedWorkingTree, StagedChanges, LastCommit }
-internal sealed record DesktopSnapshotSource(string RepositoryPath, DesktopSnapshotKind Kind);
+internal sealed record DesktopSnapshotSource(string RepositoryPath, DesktopSnapshotKind Kind, string Focus = "");
 
 // The trusted local snapshot reader supplies a fingerprint that includes Git state relevant to the selection.
 // Context is the exact reviewed outbound text, including any omission markers inserted by the snapshot reader.

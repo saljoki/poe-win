@@ -14,7 +14,11 @@
     <DebugType>embedded</DebugType>
   </PropertyGroup>
   <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /></ItemGroup>
-  <ItemGroup><InternalsVisibleTo Include="Poe.Collaboration.Integration.Tests" /></ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Poe.Collaboration.Integration.Tests" />
+    <InternalsVisibleTo Include="Poe.Desktop.Host" />
+    <InternalsVisibleTo Include="Poe.Desktop.Host.Tests" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Poe.Artifacts/Poe.Artifacts.csproj" />
     <ProjectReference Include="../Poe.AgentRegistry/Poe.AgentRegistry.csproj" />
