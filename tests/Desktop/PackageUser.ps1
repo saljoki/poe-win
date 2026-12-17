@@ -72,6 +72,19 @@ function New-DownloadedCopy([string]$Archive, [string]$Name) {
     $copy
 }
 
+# The review's verbatim regression: the offline journey dot-sources the installed scripts, so a marked install
+# without a trusted signature stops at the first one.
+function Assert-JourneyRefused([string]$Directory, [string]$Reason) {
+    try { & (Join-Path $PSScriptRoot 'PackagedJourney.ps1') -PackageDirectory $Directory -FixtureHost $fixtureHost }
+    catch {
+        $message = ($_.Exception.Message -replace '\s+', ' ').Trim()
+        if ($message -notmatch 'ReviewSource\.ps1 cannot be loaded' -or !$message.Contains($Reason)) { throw }
+        Write-Host "REFUSED packaged journey from the marked install under RemoteSigned: $message"
+        return
+    }
+    throw 'The packaged journey ran from a marked install without a trusted signature.'
+}
+
 function Invoke-InstalledHost([string]$Directory, [string[]]$Arguments) {
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory 'Poe.Desktop.Host.exe'))
     foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
@@ -147,6 +160,7 @@ try {
     # the intended outcome until signed delivery is approved. Nothing in the supported path unblocks or bypasses it.
     $downloaded = Install-Candidate (New-DownloadedCopy $archive 'candidate.zip') $Sha256 'downloaded preview'
     & $policy -PackageDirectory $downloaded -ReferenceDirectory $destination -FixtureHost $fixtureHost -Expect NotSigned
+    Assert-JourneyRefused $downloaded 'is not digitally signed'
     Remove-Item -LiteralPath $downloaded -Recurse
 
     # Throwaway-signed candidate: the signatures are intact and from the supplied certificate, the signed host and
@@ -178,6 +192,7 @@ try {
     # The marked, untrusted-signed download is refused for the untrusted root, not for a changed script.
     $signedDownload = Install-Candidate (New-DownloadedCopy (Join-Path $PSScriptRoot $signing.signed.file) 'signed.zip') $signing.signed.sha256 'signed download'
     & $policy -PackageDirectory $signedDownload -ReferenceDirectory $destination -FixtureHost $fixtureHost -Expect Untrusted
+    Assert-JourneyRefused $signedDownload 'terminated in a root certificate which is not trusted'
     Remove-Item -LiteralPath $signedDownload -Recurse
 
     Remove-Item -LiteralPath $destination -Recurse

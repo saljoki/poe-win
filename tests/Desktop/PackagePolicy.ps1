@@ -47,7 +47,7 @@ function Invoke-PolicyProbe([string[]]$Arguments) {
         $process.StandardInput.Close()
         if (!$process.WaitForExit(120000)) { throw 'A PowerShell policy probe timed out.' }
         $text = $stdout.GetAwaiter().GetResult() + "`n" + $stderr.GetAwaiter().GetResult()
-        [pscustomobject]@{ ExitCode = $process.ExitCode; Text = ($text -replace '\s+', ' ').Trim() }
+        [pscustomobject]@{ ExitCode = $process.ExitCode; Text = ($text -replace '\e\[[0-9;]*m', '' -replace '\s+', ' ').Trim() }
     } finally {
         if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
         $process.Dispose()

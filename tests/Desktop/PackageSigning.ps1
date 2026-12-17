@@ -134,7 +134,7 @@ try {
         $stderr = $process.StandardError.ReadToEndAsync()
         $process.StandardInput.Close()
         if (!$process.WaitForExit(60000)) { throw 'The byte order mark probe timed out.' }
-        $text = (($stdout.GetAwaiter().GetResult() + ' ' + $stderr.GetAwaiter().GetResult()) -replace '\s+', ' ').Trim()
+        $text = (($stdout.GetAwaiter().GetResult() + ' ' + $stderr.GetAwaiter().GetResult()) -replace '\e\[[0-9;]*m', '' -replace '\s+', ' ').Trim()
     } finally {
         if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
         $process.Dispose()
