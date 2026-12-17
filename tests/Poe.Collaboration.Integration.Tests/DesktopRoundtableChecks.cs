@@ -124,8 +124,20 @@ internal static partial class DesktopRoundtableChecks
         fixture.Snapshot = fixture.Snapshot with { Context = Patch + "\nchanged after the first turn" };
         await host.StepAsync(Owner, draft.Room.RoomId, default);
         var stopped = await host.GetAsync(Owner, draft.Room.RoomId, default);
-        Check(fixture.Turns.Count == 1 && stopped.State.Items.Any(i => i.Status == TurnStatus.Denied),
-            "a modified snapshot blocks the second reviewer even when the fingerprint is unchanged");
+        Check(fixture.Turns.Count == 1 && stopped.State.State == PeerRoomState.Paused &&
+            stopped.State.OpenClaim is null && stopped.Events[^1].Reason == PeerReasons.Interrupted,
+            "a modified snapshot pauses the unlaunched second reviewer even when the fingerprint is unchanged");
+        await Refused(() => Command(host, stopped, AlphaRoomCommand.Resume), ErrorCode.StaleVersion,
+            "resume still requires the approved snapshot");
+        await host.StepAsync(Owner, draft.Room.RoomId, default);
+        Check(fixture.Turns.Count == 1, "no automatic dispatch while the selection is stale");
+        fixture.Snapshot = fixture.Snapshot with { Context = Patch };
+        await Command(host, stopped, AlphaRoomCommand.Resume);
+        await host.StepAsync(Owner, draft.Room.RoomId, default);
+        var resumed = await host.GetAsync(Owner, draft.Room.RoomId, default);
+        Check(fixture.Turns.Count == 2 && resumed.State.Items.Count(i => i.Status == TurnStatus.Success) == 2 &&
+            resumed.Events.Last(e => e.Kind == PeerEventKind.Claimed).ItemId == stopped.Events[^1].ItemId,
+            "restore and explicit resume run the same blocked item once without replaying the first answer");
     }
 
     static async Task SensitiveReplyAsync()

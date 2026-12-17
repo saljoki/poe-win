@@ -43,7 +43,16 @@ internal sealed partial class DesktopRoundtable
             var slot = RoundtableSchedule.NextSlot(Spec(snapshot.Room), snapshot.State);
             if (slot?.AgentId != agentId || RoundtableSchedule.Kind(slot.Purpose) != work.Item.Kind)
                 return Stop(TurnStatus.Denied, "desktop.slot_refused");
-            await RequireCurrentSnapshotAsync(review, ct);
+            try { await RequireCurrentSnapshotAsync(review, ct); }
+            catch (ContractException e) when (e.Code is ErrorCode.StaleVersion or ErrorCode.Unavailable)
+            {
+                // No seat has run. Pause this exact claim through the coordinator so only its
+                // confirmed cancellation can requeue the work. Resume checks the snapshot again.
+                await service.CommandAsync(owner, work.RoomId, work.ClaimVersion, Guid.NewGuid(),
+                    AlphaRoomCommand.Pause, null, ct);
+                ct.ThrowIfCancellationRequested();
+                return Stop(TurnStatus.Denied, "desktop.stale_selection");
+            }
             await RequireRosterAsync(review, ct);
             var current = await service.GetAsync(owner, work.RoomId, ct);
             if (!MatchesClaim(current.State, work))
