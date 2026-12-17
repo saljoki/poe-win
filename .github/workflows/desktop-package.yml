@@ -23,9 +23,14 @@ jobs:
           $revision = git rev-parse HEAD
           if ($revision -cne $env:GITHUB_SHA) { throw 'Candidate checkout does not match this run.' }
           $os = Get-CimInstance Win32_OperatingSystem
+          # setup-dotnet installs the SDK alongside other feature bands. Select this exact SDK
+          # outside the source tree so the package builder can verify a clean checkout.
+          $build = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'poe-desktop-sdk')
+          '{"sdk":{"version":"10.0.115","rollForward":"disable"}}' | Set-Content -LiteralPath (Join-Path $build 'global.json')
+          Set-Location -LiteralPath $build.FullName
           $sdk = dotnet --version
           if ($sdk -cne '10.0.115') { throw 'Expected .NET SDK 10.0.115.' }
-          $package = ./tools/Desktop/New-PoeDesktopPackage.ps1 -Revision $revision -OutputDirectory (Join-Path $env:RUNNER_TEMP 'poe-desktop-package')
+          $package = & (Join-Path $env:GITHUB_WORKSPACE 'tools/Desktop/New-PoeDesktopPackage.ps1') -Revision $revision -OutputDirectory (Join-Path $env:RUNNER_TEMP 'poe-desktop-package')
           @(
             "POE_DESKTOP_ARCHIVE=$($package.Archive)"
             "POE_DESKTOP_SHA256=$($package.Sha256)"
@@ -45,7 +50,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $fixture = Join-Path $env:RUNNER_TEMP 'poe-desktop-fixture'
-          dotnet publish tests/Poe.Desktop.Host.Tests -r win-x64 -c Release -o $fixture --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded
+          Push-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'poe-desktop-sdk')
+          dotnet publish (Join-Path $env:GITHUB_WORKSPACE 'tests/Poe.Desktop.Host.Tests') -r win-x64 -c Release -o $fixture --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded
+          Pop-Location
           ./tests/Desktop/PackageWindows.ps1 -Archive $env:POE_DESKTOP_ARCHIVE -Sha256 $env:POE_DESKTOP_SHA256 `
             -Revision $env:GITHUB_SHA -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe')
           'Standard-account integrity, WPF layout, disabled production host, offline fixture journey and reinstall passed.' |
