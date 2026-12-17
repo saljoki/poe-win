@@ -14,6 +14,8 @@ $seat = 'src/Poe.Runtime.Windows.Collaboration/AttendedSeat.cs'
 $launcher = 'src/Poe.Runtime.Windows.Collaboration/AttendedLauncher.cs'
 $runner = 'src/Poe.Runtime.Windows.Collaboration/AttendedRunner.cs'
 $login = 'src/Poe.Providers/AttendedLogin.cs'
+$invocation = 'src/Poe.Providers/NativeInvocation.cs'
+$evidence = 'tests/Poe.Runtime.Windows.Collaboration.Tests/QualificationEvidence.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
 }
@@ -56,6 +58,12 @@ $mutations = @(
     M 'host PATH inherited' $runner 'foreach (var (key, value) in Fixed(family)) values.Add(key, value);' 'foreach (var (key, value) in Fixed(family)) values.Add(key, value); values["PATH"] = System.Environment.GetEnvironmentVariable("PATH") ?? "";' @($R)
     M 'operator CLAUDE.md loaded' $runner '["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1", ' '' @($R)
     M 'operator auto memory loaded' $runner '["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1" ' '' @($R)
+    M 'evidence ignores additional_tools' $evidence 'if (!item.TryGetProperty("tools", out var declared) || !Collect(declared, names)) return null;' '' @($R)
+    M 'evidence skips nested namespaces' $evidence 'if (tool.TryGetProperty("tools", out var nested) && !Collect(nested, names)) return false;' '' @($R)
+    M 'evidence trusts unknown tool fields' $evidence 'if (Suspicious(property.Name)) return null;' '' @($R)
+    M 'evidence depth unbounded' $evidence 'AllowDuplicateProperties = false, MaxDepth = 16 };' 'AllowDuplicateProperties = false, MaxDepth = 64 };' @($R)
+    M 'Claude vector loses --tools empty' $invocation '["-p","--restricted","--tools","",' '["-p","--restricted",' @($R)
+    M 'Claude pin moved to an unexamined build' $invocation 'NativeFamily.Claude, "2.1.335", "@anthropic-ai/claude-code-win32-x64", "2.1.335"' 'NativeFamily.Claude, "2.1.340", "@anthropic-ai/claude-code-win32-x64", "2.1.340"' @($R)
 )
 if ($Only.Count) {
     # pwsh -File passes a comma list as one string.

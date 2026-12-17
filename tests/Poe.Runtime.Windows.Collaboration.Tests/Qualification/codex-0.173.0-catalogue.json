@@ -1,0 +1,136 @@
+{
+ "family": "Codex",
+ "version": "0.173.0",
+ "platform": "linux-x64",
+ "executableSha256": "fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63",
+ "captured": "2026-12-17",
+ "vector": "catalogue",
+ "arguments": [
+  "exec",
+  "--strict-config",
+  "--json",
+  "--ephemeral",
+  "--skip-git-repo-check",
+  "--sandbox",
+  "read-only",
+  "--ignore-user-config",
+  "--ignore-rules",
+  "--disable",
+  "apps",
+  "--disable",
+  "multi_agent",
+  "--disable",
+  "unified_exec",
+  "--disable",
+  "shell_tool",
+  "--disable",
+  "view_image",
+  "--disable",
+  "goals",
+  "--disable",
+  "image_generation",
+  "--disable",
+  "hooks",
+  "--disable",
+  "sleep_tool",
+  "--disable",
+  "plugins",
+  "--disable",
+  "code_mode_host",
+  "-c",
+  "web_search=\"disabled\"",
+  "-c",
+  "tools.experimental_request_user_input.enabled=false",
+  "-c",
+  "cloud.skills.enabled=false",
+  "-c",
+  "agents.enabled=false",
+  "-m",
+  "gpt-5.5",
+  "-c",
+  "model_catalog_json=<app-owned catalogue>",
+  "-c",
+  "project_doc_max_bytes=0",
+  "-c",
+  "skills.include_instructions=false",
+  "-c",
+  "skills.bundled.enabled=false",
+  "--disable",
+  "shell_snapshot",
+  "-"
+ ],
+ "harness": [
+  "-C <scratch working directory>",
+  "-c model_provider=<loopback mock>",
+  "-c model_providers.mock=<loopback mock>",
+  "prompt passed as the last argument instead of on stdin (\"-\")"
+ ],
+ "declaredTools": [],
+ "request": {
+  "model": "gpt-5.5",
+  "tool_choice": "auto",
+  "parallel_tool_calls": true,
+  "tools": [],
+  "input": [
+   {
+    "type": "message",
+    "role": "developer",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "developer",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   }
+  ]
+ },
+ "dispatch": [
+  {
+   "scenario": "c173-final-ap-custom",
+   "call": "apply_patch (custom tool) editing the canary file",
+   "replyToModel": "unsupported custom tool call: apply_patch",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "c173-final-exec-heredoc",
+   "call": "exec_command running an apply_patch heredoc on the canary file",
+   "replyToModel": "unsupported call: exec_command",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "c173-final-codemode-exec",
+   "call": "code-mode exec calling tools.exec_command on the canary file",
+   "replyToModel": "unsupported custom tool call: exec",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  }
+ ]
+}

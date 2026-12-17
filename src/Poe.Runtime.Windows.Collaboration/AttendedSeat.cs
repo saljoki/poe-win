@@ -103,6 +103,9 @@ internal sealed record AttendedQualification(bool Live, Func<NativeFamily, strin
 
     // Codex registers apply_patch from the model catalogue alone (no switch at 0.173.0 or 0.178.0); its verification reads
     // the target file as the operator and reports mismatches to the model. The isolated seat bounds that read by its ACLs.
+    // Offline captures of the shipped vector at both builds declare apply_patch (gpt-5.5) or code-mode exec (the bundled
+    // default model); only a separate app-owned model catalogue declares no tool, and it is not this vector
+    // (desktop-providers.md 6.2). The runtime tests bind this value to those captures (QualificationEvidence).
     internal static string? SameUserUnsafe(NativeFamily family) => family == NativeFamily.Codex ? "codex.apply_patch_reads_operator_files" : null;
 
     static readonly Regex PlanShape = new(@"\A[a-z][a-z0-9_]{0,31}\z", RegexOptions.CultureInvariant);
