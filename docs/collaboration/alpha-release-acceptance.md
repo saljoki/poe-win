@@ -12,9 +12,36 @@ The G0 revision is `f555f73f16f70a5b7038e95d83d140e7c1002413`. Record results ag
 | Rooms integration | Linux and Windows hosted matrices, Windows package and seat-boundary jobs | [Baseline run](https://github.com/saljoki/poe-win/actions/runs/48998667173) |
 | Ubuntu Rooms runtime drills | Native boundary and two offline guest boots | [Baseline run](https://github.com/saljoki/poe-win/actions/runs/48998669657) |
 
+## Encrypted delivery for the offline preview
+
+The repository owner can use **Rooms integration → Run workflow** with `download_preview` checked, `0.1-preview` selected and a recipient's public certificate. Normal runs never upload. This mode rebuilds the reviewed [04b4f4f candidate](https://github.com/saljoki/poe-win/commit/04b4f4f6777aeaeaefbfdc54366a2891973255e3) from pinned Git objects. It runs the Windows package and installer checks only. The [full test matrix](https://github.com/saljoki/poe-win/actions/runs/49083567132) is separate. This is neither a release nor an enrollment in live services.
+
+**Public repository.** The workflow inputs, certificate and encrypted artifact may be visible to others. Anyone with repository read access can download the ciphertext for seven days and keep copies. Only the CMS envelope is uploaded. The private key stays on the receiving PC. Never supply a PFX, password or private key. Use a fresh dedicated certificate without personal information.
+
+On the disposable Windows 11 Pro VM, run once under your ordinary operator account in Windows PowerShell. Skip this if you already supplied a certificate. Keep the same Windows profile.
+
+```powershell
+$c = New-SelfSignedCertificate -Type DocumentEncryptionCert -Subject 'CN=PoePreview' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(14)
+[Convert]::ToBase64String($c.RawData)
+```
+
+Send just the public base64 line to the owner for the `recipient_certificate` input. After a successful run download the artifact, extract the outer ZIP and place `PoeWin-preview.p7m` in Downloads. The Actions digest covers the outer download. The helper checks the original inner ZIP and executable against the [Windows reference hashes](https://github.com/saljoki/poe-win/actions/runs/49083567132/job/150983798782) before exposing any extracted files. A certificate alone does not authenticate the sender.
+
+From a clean checkout containing the reviewed delivery helper, use non-elevated PowerShell 7.4+ under the same account. No SDK is required to decrypt, verify or run the packaged program. The separate onboarding preflight and evidence tools need .NET 10 SDK.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$pkg = "$HOME\poe-alpha\0.1-preview-04b4f4f6"
+$manifest = & .\tests\Poe.Collaboration.Integration.Tests\AlphaReleaseEnvelope.ps1 -Envelope "$HOME\Downloads\PoeWin-preview.p7m" -Destination $pkg
+$manifest.revision
+$manifest.payloadSha256
+```
+
+Stop on any error. Never replace an expected hash or reuse an existing destination. The source for the operator checks is the original 04b4f4f checkout. Follow [onboarding](alpha-onboarding.md) through preflight, B2 and the synthetic D3 profile only in the disposable VM. If the certificate was created on your everyday PC, decrypt there without installing and transfer the verified payload securely to the VM. Reverify its contents on the VM before installation.
+
 ## Build and verify the candidate
 
-Use the full merged SHA after the A01–A05 reviews. Run from its matching checkout with PowerShell 7.4 or later and the exact .NET SDK used in CI. Use the same OS, PowerShell and SDK versions when comparing with a hosted rebuild. The packager reads source files directly from the commit's Git objects, restores the Windows dependency graph in locked mode and uses fixed ZIP metadata. `release.json` records the version, source SHA, SDK version and SHA-256 of every bundled file except itself. Keep both the ZIP and its adjacent `.sha256` file for review. CI keeps the package in runner temp storage and records its digests in the run summary.
+Use the full merged SHA after the A01–A05 reviews. Run from its matching checkout with PowerShell 7.4 or later and the exact .NET SDK used in CI. Use the same OS, PowerShell and SDK versions when comparing with a hosted rebuild. The packager reads source files directly from the commit's Git objects, restores the Windows dependency graph in locked mode and uses fixed ZIP metadata. `release.json` records the version, source SHA, SDK version and SHA-256 of every bundled file except itself. Keep both the ZIP and its adjacent `.sha256` file for review. Ordinary CI keeps the package in runner temp storage and records its digests in the run summary.
 
 ```powershell
 $revision = git rev-parse HEAD
