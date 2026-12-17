@@ -116,10 +116,21 @@ internal static class NativeSeatChecks
         // Caller cancellation during a turn: confirmed stop, no retry, launch ended.
         {
             var a = Activation(family); var dir = NewDirectory(); var store = Store(dir, a);
-            var broker = new Broker(async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return R(TurnStatus.Success, null, "late"); });
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var broker = new Broker(async (_, ct) =>
+            {
+                var pending = Task.Delay(Timeout.Infinite, ct);
+                started.TrySetResult();
+                await pending;
+                return R(TurnStatus.Success, null, "late");
+            });
             var seat = NativeSeats.ForCheck(a, broker.Run, store);
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
-            var r = await seat.InvokeAsync(Turn(a.Seat.AgentId), cts.Token);
+            using var cts = new CancellationTokenSource();
+            var turn = seat.InvokeAsync(Turn(a.Seat.AgentId), cts.Token);
+            // A slow admission must not turn this into the pre-cancelled case tested above.
+            try { await started.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+            finally { cts.Cancel(); }
+            var r = await turn.WaitAsync(TimeSpan.FromSeconds(10));
             check(r.Status == TurnStatus.Cancelled && broker.Calls == 1 && store.Read().Pending.Count == 0 && !store.Read().Held,
                 family + ": cancellation stops the one launch, records its end and does not retry");
         }
