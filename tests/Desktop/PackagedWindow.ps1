@@ -1,9 +1,13 @@
 #Requires -Version 7.4
 # Drives the installed Desktop window with a real disposable Git change, under the caller's account and policy.
-# Window 1 keeps the installed transport and talks to the installed production host. Window 2 replaces only the
-# function that starts the host, so the window's own controls and response handling talk to a staged copy of the
-# separately built fixture host and its stand-ins. Window 3 reopens the saved review with no reviewers. Windows are
-# built with -CheckLayout and never shown. Nothing is added to the installed folder or the production history.
+# Window 1 is the installed window, transport and production host, with nothing replaced. Windows 2 and 3 replace the
+# installed send function, Start-PoeRoundtableExchange, which starts the host, serialises each request and sets up
+# the write and the read. The replacement starts a staged copy of the separately built fixture host and its
+# stand-ins; its other lines match the installed function, but the installed send path is not exercised there. The
+# window's controls, Send-PoeRoundtableRequest, Receive-PoeRoundtableExchange, response handling and closing stay
+# installed. Window 2 reviews with stand-in reviewers and Window 3 reopens the saved review with none. Windows are
+# built with -CheckLayout and never shown, and a click is refused unless a person could make it. Nothing is added to
+# the installed folder or the production history.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
@@ -61,8 +65,8 @@ $openWindow = {
     $window.add_Closed({ $closed.Value = $true })
     if ($Mode) {
         $fixtureMode = $Mode
-        # The installed function with the fixture host in place of the production host. Requests, responses,
-        # retries and closing still go through the installed transport and window code.
+        # Replaces the installed send function: the fixture host in place of the production host, with the same
+        # request serialisation, write and read setup. Receiving, retries and closing stay installed.
         function Start-PoeRoundtableExchange {
             param([System.Collections.IDictionary]$Request)
             if ($null -ne $roundtable.Pending) { throw 'A review request is already in progress.' }
@@ -92,6 +96,13 @@ $openWindow = {
     }
 }
 function Invoke-WindowClick($Button) {
+    # Only what a person could click: an enabled button that is visible, with every container above it visible
+    # and on the selected tab.
+    if (!$Button.IsEnabled) { throw "Refused a click on the disabled button $($Button.Name)." }
+    for ($node = $Button; $null -ne $node -and $node -isnot [Windows.Window]; $node = [Windows.LogicalTreeHelper]::GetParent($node)) {
+        if ($node -is [Windows.UIElement] -and $node.Visibility -ne [Windows.Visibility]::Visible) { throw "Refused a click on the hidden button $($Button.Name)." }
+        if ($node -is [Windows.Controls.TabItem] -and !$node.IsSelected) { throw "Refused a click on $($Button.Name) in a tab that is not selected." }
+    }
     $Button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
 }
 function Wait-Roundtable([scriptblock]$Until, [string]$Label, [int]$Seconds = 120) {
@@ -191,6 +202,9 @@ try {
             $controls.ApprovalRecipients.Text -clike '*Codex*fixture-model*' -and
             $controls.ApprovalLimits.Text -clike '*5 turns*45s per turn*10 min deadline*8 attempts*' -and
             !$controls.StartSession.IsEnabled) 'consent view shows the exact brief, both recipients and limits before approval'
+        $refusal = try { Invoke-WindowClick $controls.StartSession; '' } catch { $_.Exception.Message }
+        Assert-Window ($refusal -ceq 'Refused a click on the disabled button StartSession.' -and $null -eq $roundtable.Request -and
+            $null -eq $roundtable.Room -and (Get-Launches) -eq 0) 'the drill cannot click Start review before approval, and nothing is sent'
         $controls.ApproveSession.IsChecked = $true
         Invoke-WindowClick $controls.StartSession
         Wait-Roundtable { $null -eq $roundtable.Request } 'the start'
