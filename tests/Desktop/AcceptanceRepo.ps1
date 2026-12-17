@@ -14,6 +14,9 @@ $guide = [IO.File]::ReadAllText((Join-Path $repository 'docs/collaboration/deskt
 $realGit = (Get-Command -Name git -CommandType Application -TotalCount 1).Source
 $pattern = '\APoeAcceptanceRepo-[0-9a-f]{8}\z'
 $env:GIT_OPTIONAL_LOCKS = '0'
+# The console's own state, not the steps': on Windows PowerShell keeps its startup cache under the profile's AppData, which
+# Windows places from USERPROFILE. On Linux the XDG folders below keep it outside the fake profile.
+$shellState = if ($IsWindows) { @('AppData') } else { @() }
 
 $script:lastRuns = @()
 function Assert-Steps([bool]$Condition, [string]$Label) {
@@ -160,8 +163,11 @@ try {
     }
 
     function Get-NewFolders($Case, [string[]]$Known) {
-        @(Get-ChildItem -LiteralPath $Case.Profile -Force -Directory | Where-Object { $_.Name -cnotin $Known } | ForEach-Object Name)
+        @(Get-ChildItem -LiteralPath $Case.Profile -Force -Directory | Where-Object { $_.Name -cnotin (@($Known) + $shellState) } |
+            ForEach-Object Name)
     }
+
+    function Get-ProfileTree($Case, [string[]]$Skip = @()) { Get-Tree $Case.Profile (@($Skip) + $shellState) }
 
     # A first run beside an old PoeAcceptanceRepo that holds a repository with staged work.
     $case = New-Case 'first run'
@@ -194,7 +200,7 @@ try {
     New-StagedRepository $taken
     $takenTree = Get-Tree $taken
     $takenGit = Get-GitState $taken
-    $profileTree = Get-Tree $case.Profile
+    $profileTree = Get-ProfileTree $case
     $currentTree = Get-Tree $case.Current
     $prelude = Join-Path $case.Root 'prelude.ps1'
     [IO.File]::WriteAllText($prelude, "function New-Guid { [guid]'00000000-0000-4000-8000-00000123abcd' }")
@@ -202,13 +208,13 @@ try {
     Assert-Steps ($null -eq $runs[1].Repo -and !$runs[1].Head -and !$runs[1].Before -and
         ($runs[1].Failures -join ' ') -match 'already exists') 'a taken folder name stops step 3 with no path, revision or fingerprint'
     Assert-Steps ((Test-Same $takenTree (Get-Tree $taken)) -and (Test-Same $takenGit (Get-GitState $taken)) -and
-        (Test-Same $profileTree (Get-Tree $case.Profile)) -and (Test-Same $currentTree (Get-Tree $case.Current))) 'the taken repository keeps its contents, index, HEAD and config, and nothing else changed'
+        (Test-Same $profileTree (Get-ProfileTree $case)) -and (Test-Same $currentTree (Get-Tree $case.Current))) 'the taken repository keeps its contents, index, HEAD and config, and nothing else changed'
     Assert-Steps ($runs[2].Output -join ' ' -match 'Not removed') 'step 9 removes nothing after step 3 stopped'
 
     # A Git failure inside a profile that is itself a repository: nothing may fall through to the profile.
     $case = New-Case 'git fails'
     New-StagedRepository $case.Profile
-    $profileTree = Get-Tree $case.Profile
+    $profileTree = Get-ProfileTree $case
     $profileGit = Get-GitState $case.Profile
     $currentTree = Get-Tree $case.Current
     $prelude = Join-Path $case.Root 'prelude.ps1'
@@ -223,7 +229,7 @@ function git {
     $new = @(Get-NewFolders $case @('.git'))
     Assert-Steps ($null -eq $runs[1].Repo -and !$runs[1].Head -and ($runs[1].Failures -join ' ') -match 'exit code 128' -and
         $new.Count -eq 1 -and $new[0] -cmatch $pattern -and !@(Get-ChildItem -LiteralPath (Join-Path $case.Profile $new[0]) -Force).Count) 'a failed git init stops step 3 and leaves only an empty new folder'
-    Assert-Steps ((Test-Same $profileTree (Get-Tree $case.Profile @($new[0]))) -and (Test-Same $profileGit (Get-GitState $case.Profile)) -and
+    Assert-Steps ((Test-Same $profileTree (Get-ProfileTree $case @($new[0]))) -and (Test-Same $profileGit (Get-GitState $case.Profile)) -and
         (Test-Same $currentTree (Get-Tree $case.Current))) 'no commit, config or file reached the surrounding profile repository or the current one'
     Assert-Steps ($runs[2].Output -join ' ' -match 'Not removed') 'step 9 removes nothing after a failed init'
 
@@ -249,7 +255,7 @@ function git {
     $upper = Join-Path $case.Profile 'PoeAcceptanceRepo-0123ABCD'
     $nested = Join-Path (Join-Path $case.Profile 'PoeAcceptanceRepo-fedcba98') 'PoeAcceptanceRepo-89abcdef'
     foreach ($folder in $elsewhere, $old, $upper, $nested) { New-StagedRepository $folder }
-    $profileTree = Get-Tree $case.Profile
+    $profileTree = Get-ProfileTree $case
     $elsewhereTree = Get-Tree $elsewhere
     $targets = @($elsewhere, $old, $upper, $nested, $case.Profile, '')
     $blocks = for ($index = 0; $index -lt $targets.Count; $index++) {
@@ -260,7 +266,7 @@ function git {
     }
     $runs = Invoke-Steps $case $blocks
     $refusals = @(for ($index = 1; $index -lt $runs.Count; $index += 2) { $runs[$index].Output -join ' ' -match 'Not removed' })
-    Assert-Steps ($refusals.Count -eq 6 -and !@($refusals | Where-Object { !$_ }).Count -and (Test-Same $profileTree (Get-Tree $case.Profile)) -and
+    Assert-Steps ($refusals.Count -eq 6 -and !@($refusals | Where-Object { !$_ }).Count -and (Test-Same $profileTree (Get-ProfileTree $case)) -and
         (Test-Same $elsewhereTree (Get-Tree $elsewhere))) 'step 9 refuses a folder outside the profile, the old name, other cases, nested folders, the profile and an empty value'
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force
