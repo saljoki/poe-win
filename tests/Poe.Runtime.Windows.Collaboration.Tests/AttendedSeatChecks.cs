@@ -488,7 +488,7 @@ internal static class AttendedSeatChecks
         {
             var never = new TaskCompletionSource<bool>();
             CancellationToken given = default;
-            var rig = new Rig(family) { ApprovalWait = TimeSpan.FromMilliseconds(200) };
+            var rig = new Rig(family) { ApprovalWait = TimeSpan.FromSeconds(1) };
             rig.Approve = (n, _, c) => { if (n != hangAt) return ValueTask.FromResult(true); given = c; return new(never.Task); };
             var seat = rig.Build();
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -498,21 +498,22 @@ internal static class AttendedSeatChecks
                 f + " attended: an approval unanswered " + name + " past its bound refuses, cancels the host's wait and starts no turn process");
         }
         {
-            var rig = new Rig(family) { ApprovalWait = TimeSpan.FromMilliseconds(200) };
+            var rig = new Rig(family) { ApprovalWait = TimeSpan.FromSeconds(1) };
             rig.Approve = async (_, _, c) => { await Task.Delay(Timeout.Infinite, c); return true; };
             var seat = rig.Build();
             var r = await seat.InvokeAsync(Turn(rig.Agent), default).WaitAsync(TimeSpan.FromSeconds(30));
             check(r.Status == TurnStatus.Denied && r.DiagnosticCode == AttendedSeats.ApprovalStaleCode && rig.Runner.Launches == 0 && rig.Clear,
                 f + " attended: a host that stops waiting at the bound refuses the turn, not cancels it");
         }
-        // #191 review: consent that arrives after the bound is not consent. The host's callback may block before it returns its
+        // #191 review: consent that arrives after the bound is not consent. The bound here is one second, not 100 ms, so that the
+        // approvals answered at once never race it while other cases hold thread-pool threads. The host's callback may block before it returns its
         // ValueTask; the seat must neither wait for it past the bound nor accept the answer it gives late.
         foreach (var (at, probes) in new[] { (1, 0), (2, 1) })
         {
             string when = at == 1 ? "before anything starts" : "after the probe";
             {
-                var rig = new Rig(family) { ApprovalWait = TimeSpan.FromMilliseconds(100) };
-                rig.Approve = (n, _, c) => { if (n == at) c.WaitHandle.WaitOne(1500); return ValueTask.FromResult(true); };
+                var rig = new Rig(family) { ApprovalWait = TimeSpan.FromSeconds(1) };
+                rig.Approve = (n, _, c) => { if (n == at) c.WaitHandle.WaitOne(5000); return ValueTask.FromResult(true); };
                 var seat = rig.Build();
                 var r = await Task.Run(() => seat.InvokeAsync(Turn(rig.Agent), default)).WaitAsync(TimeSpan.FromSeconds(30));
                 check(r.Status == TurnStatus.Denied && r.DiagnosticCode == AttendedSeats.ApprovalStaleCode && rig.Runner.Probes == probes &&
@@ -521,7 +522,7 @@ internal static class AttendedSeatChecks
             }
             {
                 using var latch = new ManualResetEventSlim(false);
-                var rig = new Rig(family) { ApprovalWait = TimeSpan.FromMilliseconds(100) };
+                var rig = new Rig(family) { ApprovalWait = TimeSpan.FromSeconds(1) };
                 rig.Approve = (n, _, _) => { if (n == at) latch.Wait(); return ValueTask.FromResult(true); };
                 var seat = rig.Build();
                 try
@@ -702,14 +703,20 @@ internal static class AttendedSeatChecks
         }
         {
             var rig = new Rig(family);
-            rig.Runner.Turn = (_, c) => Hang(c);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Runner.Turn = (_, c) => { started.TrySetResult(); return Hang(c); };
             var seat = rig.Build();
-            var r = await seat.InvokeAsync(Turn(rig.Agent, seconds: 0.6), default);
+            // Two seconds leaves the approvals and probe ample time to reach the turn process on a loaded machine.
+            var r = await seat.InvokeAsync(Turn(rig.Agent, seconds: 2), default);
             await Task.Delay(200);
             check(r.Status == TurnStatus.TimedOut && rig.Runner.Probes == 1 && rig.Runner.Turns == 1 && rig.Clear,
                 f + " attended: the deadline stops the one turn process; no retry, launch ended");
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
-            var cancelled = await seat.InvokeAsync(Turn(rig.Agent), cts.Token);
+            started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cts = new CancellationTokenSource();
+            var running = seat.InvokeAsync(Turn(rig.Agent), cts.Token);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            cts.Cancel();
+            var cancelled = await running.WaitAsync(TimeSpan.FromSeconds(10));
             check(cancelled.Status == TurnStatus.Cancelled && rig.Runner.Turns == 2 && rig.Clear, f + " attended: cancellation stops the one turn process; no retry");
         }
         {
