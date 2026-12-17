@@ -82,7 +82,7 @@ function Show-PoeDesktopEmpty {
     $controls.BriefPlaceholder.Text = $Description
     $controls.RevisionText.Text = '—'
     $controls.DigestText.Text = '—'
-    $controls.CheckText.Text = 'Load changes to see local observations.'
+    $controls.CheckText.Text = $Description
     $controls.ContextStatus.Text = $Heading
 }
 
@@ -97,11 +97,14 @@ function Clear-PoeDesktopContext {
 function Set-PoeDesktopRepository {
     param([string]$Path)
 
+    $switching = $state.Repository -and $state.Repository -cne $Path
     $state.Repository = $Path
     $controls.RepositoryPath.Text = $Path
     $controls.RepositoryPath.ToolTip = $Path
     $controls.LoadContext.IsEnabled = $true
     Clear-PoeDesktopContext 'Load changes' 'Choose a Git scope and load the selected repository.'
+    # Clear the old snapshot first so TextChanged cannot rebuild a previous repository's brief.
+    if ($switching) { $controls.FocusInput.Clear() }
 }
 
 function Show-PoeDesktopBrief {
@@ -109,7 +112,6 @@ function Show-PoeDesktopBrief {
         $brief = New-PoeReviewBrief -Source $state.Source -Focus $controls.FocusInput.Text
         if ($brief.Blocked) {
             Show-PoeDesktopEmpty 'Review blocked' $brief.Reason
-            $controls.CheckText.Text = $brief.Reason
             return
         }
 
@@ -134,7 +136,6 @@ function Show-PoeDesktopBrief {
     }
     catch {
         Show-PoeDesktopEmpty 'Preview unavailable' 'Could not prepare the review context.'
-        $controls.CheckText.Text = 'No local observations available.'
     }
 }
 
@@ -266,7 +267,7 @@ new file mode 100644
 @@ -0,0 +1,2 @@
 +debugger;
 +LONG_LINE
-'@.Replace('LONG_LINE', 'x' * 400)
+'@.ReplaceLineEndings("`n").Replace('+new line', "+new line`r").Replace('LONG_LINE', 'x' * 400)
             $bytes = [Text.Encoding]::UTF8.GetBytes($patch)
             [pscustomobject]@{
                 Head = 'b' * 40
@@ -309,8 +310,8 @@ new file mode 100644
     $removed = $document.Blocks.LastBlock.PreviousBlock
     $added = $document.Blocks.LastBlock
     if ($removed.Background.Color.ToString() -cne '#FFFCECEE' -or $added.Background.Color.ToString() -cne '#FFEAF7EE' -or
-        $removed.Inlines.LastInline.Text -cne '-old line' -or $added.Inlines.LastInline.Text -cne '+new line') {
-        throw 'The layout did not render both change lines with their expected color.'
+        $removed.Inlines.LastInline.Text -cne '-old line' -or $added.Inlines.LastInline.Text -cne '+new line␍') {
+        throw 'The layout did not render both change lines with their expected colors and carriage return marker.'
     }
     $controls.Files.SelectedIndex = 1
     Update-FixtureLayout
@@ -329,6 +330,12 @@ new file mode 100644
     if ($controls.BriefText.Text -cne $focused.Text -or $controls.Files.SelectedIndex -ne 1 -or
         $controls.ReviewTabs.SelectedItem -ne $controls.BriefTab) {
         throw 'Editing the focus did not update the brief while preserving navigation.'
+    }
+    $controls.LoadContext.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+    if (!$state.Pending.Result.AsyncWaitHandle.WaitOne(10000)) { throw 'Refresh did not complete.' }
+    Complete-PoeLoad
+    if ($controls.FocusInput.Text -cne 'Check the example' -or $controls.BriefText.Text -cne $focused.Text) {
+        throw 'Refreshing the same repository lost the review focus.'
     }
     $controls.ReviewTabs.SelectedItem = $controls.DetailsTab
     Update-FixtureLayout
@@ -350,6 +357,18 @@ new file mode 100644
     if ($null -ne $state.Source -or $controls.Files.Items.Count -ne 0 -or $controls.BriefText.Text -cne '' -or
         $controls.EmptyHeading.Text -cne 'Scope changed' -or $controls.DigestText.Text -cne '—') {
         throw 'The layout retained fixture data after changing scope.'
+    }
+
+    $controls.ReviewTabs.SelectedItem = $controls.DetailsTab
+    Clear-PoeDesktopContext 'Unable to load changes' 'Check the local repository and refresh.'
+    if ($controls.CheckText.Text -cne 'Check the local repository and refresh.' -or
+        $controls.ReviewTabs.SelectedItem -ne $controls.DetailsTab) {
+        throw 'A failed refresh hid recovery instructions on Details.'
+    }
+    $controls.FocusInput.Text = 'Only for the first repository'
+    Set-PoeDesktopRepository 'Another repository'
+    if ($controls.FocusInput.Text -or $controls.BriefText.Text -or $null -ne $state.Source) {
+        throw 'Switching repositories retained the previous review context.'
     }
 
     'Poe Desktop layout check passed.'
