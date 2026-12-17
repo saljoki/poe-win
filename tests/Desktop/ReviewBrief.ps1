@@ -45,7 +45,12 @@ function Check-Refused($Brief, [string]$Reason, [string]$Marker, [string]$Name) 
         $Brief.Reason.StartsWith($Reason) -and !$Brief.Reason.Contains($Marker)) $Name
 }
 
-foreach ($codePoint in 0x061C, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x202E, 0x2060, 0x2064, 0x2069, 0xFEFF, 0xE0001, 0xE0049, 0xE0047, 0xE007F) {
+foreach ($surrogate in [char]0xD800, [char]0xDFFF) {
+    $invalid = 'invalid' + $surrogate + 'text'
+    Check-Refused (New-PoeReviewBrief $s $invalid) 'Invalid Unicode' $invalid 'refuses malformed focus without throwing'
+    Check-Refused (New-PoeReviewBrief (Source ($patch + $invalid))) 'Invalid Unicode' $invalid 'refuses malformed patch without throwing'
+}
+foreach ($codePoint in 0x2028, 0x2029, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x061C, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x202E, 0x2060, 0x2064, 0x2069, 0xFEFF, 0xE0001, 0xE0049, 0xE0047, 0xE007F) {
     $character = [char]::ConvertFromUtf32($codePoint)
     $unsafe = 'display' + $character + 'text'
     $r = New-PoeReviewBrief (Source $patch.Replace('debugger;', $unsafe))
@@ -56,6 +61,17 @@ Check-Refused $r 'Control or invisible format' "display`u{200B}text" 'refuses in
 
 $credentialFixtures = [ordered]@{
     'AWS access key' = 'AKIA' + ('0' * 16)
+    'AWS secret key' = 'aws_secret_access_key = fixture_only_value'
+    'URL user info' = 'https://fixture:example@invalid.test/'
+    'URL token' = 'https://fixture-token@invalid.test/'
+    'Stripe secret' = 'sk_live_' + ('0' * 24)
+    'Stripe restricted key' = 'rk_live_' + ('0' * 24)
+    'GitLab token' = 'glpat-' + ('0' * 20)
+    'npm token' = 'npm_' + ('0' * 36)
+    'Google access token' = 'ya29.' + ('x' * 32)
+    'Slack webhook' = 'https://hooks.slack.com/' + 'services/T00000/B00000/fixture'
+    'Basic authorization' = 'Authorization: Basic Zml4dHVyZQ=='
+    'C# authorization' = 'headers.Add("Authorization", "Bearer fixture-only-token");'
     'Slack bot token' = 'xoxb-' + ('0' * 20)
     'JWT' = 'eyJzdWIiOiJmaXh0dXJlIn0.eyJzdWIiOiJmaXh0dXJlIn0.fixture_signature'
     'Azure account key' = 'AccountKey=fixture-only-key=='
@@ -63,15 +79,21 @@ $credentialFixtures = [ordered]@{
     'Authorization bearer' = 'Authorization: Bearer fixture-only-token'
 }
 foreach ($fixture in $credentialFixtures.GetEnumerator()) {
-    $r = New-PoeReviewBrief (Source $patch.Replace('debugger;', $fixture.Value))
-    Check-Refused $r 'Possible sensitive' $fixture.Value "refuses $($fixture.Key) in patch"
+    $r = New-PoeReviewBrief (Source $patch.Replace('-debugger;', '-' + $fixture.Value))
+    Check-Refused $r 'Possible sensitive' $fixture.Value "refuses $($fixture.Key) in deleted text"
+    Check-Refused (New-PoeReviewBrief $s $fixture.Value) 'Possible sensitive' $fixture.Value "refuses $($fixture.Key) in focus"
 }
-foreach ($path in '.git-credentials', '.aws/credentials', 'id_ecdsa', 'fixture.p12', '.netrc', '.pypirc') {
+foreach ($path in '.git-credentials', '.aws/credentials', 'id_ecdsa', 'fixture.p12', '.netrc', '.pypirc',
+    'credentials.json', 'sub/app.jks', 'debug.keystore', 'id_dsa', 'test.ppk', '.kube/config',
+    'sub/.docker/config.json', 'terraform.tfstate', '.htpasswd') {
     $r = New-PoeReviewBrief (Source $patch.Replace('my test.js', $path))
     Check-Refused $r 'Possible sensitive' $path "refuses credential path $path"
 }
 $r = New-PoeReviewBrief (Source "diff --git a/.git-credentials b/ordinary.txt`nsimilarity index 100%`nrename from .git-credentials`nrename to ordinary.txt")
 Check-Refused $r 'Possible sensitive' '.git-credentials' 'refuses renamed credential file without hunks'
+
+$safe = $patch.Replace('my test.js', 'test/credentials.json.example')
+Check (!(New-PoeReviewBrief (Source $safe) 'See https://example.test/path/@name for the npm_config_user_agent change').Blocked) 'permits ordinary URLs and similar file names'
 
 $focus = 'Check escaping'
 $base = $patch.Replace('<<<<<<< HEAD', '')
