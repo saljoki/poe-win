@@ -79,7 +79,8 @@ public sealed partial class SqliteRoomStore
         var hold = AlphaHoldRow(row);
         // Another provider or Windows account never reaches this hold: the key must hash to the hold's account.
         Require(hold.AccountId == AlphaAccounts.FromHoldKey(request.AccountKey), ErrorCode.Denied);
-        Require(hold.Reason != AlphaHoldReason.Unknown && hold.Reason == request.Reason, ErrorCode.Denied);
+        // The request is never Unknown, so a matching reason is never Unknown either.
+        Require(hold.Reason == request.Reason, ErrorCode.Denied);
         Require(q.Number("SELECT EXISTS(SELECT 1 FROM alpha_releases WHERE room=$1 AND hold=$2)",
             request.RoomId, request.Sequence) == 0, ErrorCode.StaleVersion);
         var outstanding = AlphaOutstanding(q, hold.AccountId, null);

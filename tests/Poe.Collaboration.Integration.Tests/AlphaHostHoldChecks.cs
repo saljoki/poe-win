@@ -105,7 +105,7 @@ internal static class AlphaHostHoldChecks
         readonly NativeSeatAccount inner = new(stub, directory, clock);
         public StubSeat Stub => stub;
         public int Clears;
-        public bool ClearFails;
+        public bool ClearFails, ClearIgnored;
         public Action? AfterClear;
         public Guid AgentId => inner.AgentId;
         public SeatHoldKey Key => inner.Key;
@@ -115,7 +115,7 @@ internal static class AlphaHostHoldChecks
         {
             Clears++;
             if (ClearFails) throw new IOException("Fixture clearance fault.");
-            inner.ClearUsageHold(clearance);
+            if (!ClearIgnored) inner.ClearUsageHold(clearance);
             AfterClear?.Invoke();
         }
         public SeatUsageHoldState Record() => SeatUsageHoldFile.Open(directory, Key).Read();
@@ -401,6 +401,14 @@ internal static class AlphaHostHoldChecks
             Check(failed.Status == 503 && seat.Record().Held && await HoldOf(host, owner, CodexKey) == hold && !await Selectable(host, owner, agent),
                 "hold recovery (partial): a failed A02 clearance leaves both holds and admission closed");
 
+            // A02 returns but its record still reads held: the fresh read refuses the store write.
+            seat.ClearIgnored = true;
+            var unverified = await Send(listener, peer, Release, request);
+            seat.ClearIgnored = false;
+            Check(unverified.Status == 503 && seat.Clears == 2 && seat.Record().Held && await HoldOf(host, owner, CodexKey) == hold &&
+                !await Selectable(host, owner, agent),
+                "hold recovery (partial): the store is released only after a fresh read shows the A02 hold clear");
+
             // The A02 write succeeds and the store write fails: admission stays closed.
             using (var blocker = new SqliteConnection(new SqliteConnectionStringBuilder
                 { DataSource = Path.Combine(bench.Data, "rooms.sqlite"), Pooling = false }.ToString()))
@@ -408,7 +416,7 @@ internal static class AlphaHostHoldChecks
                 blocker.Open();
                 using (var begin = blocker.CreateCommand()) { begin.CommandText = "BEGIN IMMEDIATE"; begin.ExecuteNonQuery(); }
                 var interrupted = await Send(listener, peer, Release, request);
-                Check(interrupted.Status == 503 && seat.Clears == 2 && !seat.Record().Held && await HoldOf(host, owner, CodexKey) == hold &&
+                Check(interrupted.Status == 503 && seat.Clears == 3 && !seat.Record().Held && await HoldOf(host, owner, CodexKey) == hold &&
                     !await Selectable(host, owner, agent),
                     "hold recovery (partial): a store fault after the A02 clearance keeps the store hold and admission closed");
                 await ExpectCode(ErrorCode.Denied, "hold recovery (partial): a new room on the half-released account is refused",
@@ -430,7 +438,7 @@ internal static class AlphaHostHoldChecks
                 (await host.AgentsAsync(owner, default)).Single(a => a.Id == agent).Reason == "usageHeld",
                 "hold recovery (partial): after a restart between the writes the account is still held");
             var retried = await Send(listener, peer, Release, request);
-            Check(retried.Status == 200 && seat.Clears == 3 && await Selectable(host, owner, agent) &&
+            Check(retried.Status == 200 && seat.Clears == 4 && await Selectable(host, owner, agent) &&
                 (await host.Holds.ListAsync(owner, default)) is [{ Holds.Length: 0, Releases.Length: 1 }],
                 "hold recovery (partial): retrying the same request completes both writes once");
             await app.StopAsync();
