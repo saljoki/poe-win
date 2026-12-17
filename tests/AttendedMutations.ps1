@@ -25,7 +25,7 @@ $mutations = @(
     M 'no refusal in the slot' $launcher 'if (state.Refusal(withDigest: false) is { } refused) return Stop(TurnStatus.Denied, refused);' '' @($R) 2 2
     M 'no refusal before the turn' $launcher 'if (state.Refusal(withDigest: false) is { } changed) return Stop(TurnStatus.Denied, changed);' '' @($R)
     M 'turns not serialised' $seat 'internal SemaphoreSlim Serial { get; } = new(1, 1);' 'internal SemaphoreSlim Serial { get; } = new(8, 8);' @($R)
-    M 'approval unbounded' $seat 'using var bound = new CancellationTokenSource(approvalWait, clock);' 'using var bound = new CancellationTokenSource();' @($R)
+    M 'approval unbounded' $seat 'using var bound = new CancellationTokenSource(approvalWait, clock);' 'using var bound = new CancellationTokenSource(approvalWait * 1000, clock);' @($R)
     M 'unanswered approval awaited' $seat 'return await pending.WaitAsync(linked.Token);' 'return await pending;' @($R)
     M 'no approval before the probe' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 1 2
     M 'no approval before the turn' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 2 2
@@ -53,7 +53,13 @@ $mutations = @(
     M 'operator CLAUDE.md loaded' $runner '["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1", ' '' @($R)
     M 'operator auto memory loaded' $runner '["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1" ' '' @($R)
 )
-if ($Only.Count) { $mutations = @($mutations | Where-Object { $Only -contains $_.Name }) }
+if ($Only.Count) {
+    # pwsh -File passes a comma list as one string.
+    $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $unknown = @($Only | Where-Object { $mutations.Name -notcontains $_ })
+    if ($unknown.Count) { throw "Unknown mutations: $($unknown -join ', ')" }
+    $mutations = @($mutations | Where-Object { $Only -contains $_.Name })
+}
 
 function Invoke-Suite($work, $suite) {
     $PSNativeCommandUseErrorActionPreference = $false
