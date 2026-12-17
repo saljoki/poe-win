@@ -173,6 +173,12 @@ jobs:
         run: |
           & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --seat-boundary
           exit $LASTEXITCODE
+      - name: Verify the attended runner with a planted stand-in client (#190)
+        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
+        shell: pwsh
+        run: |
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --attended-drill
+          exit $LASTEXITCODE
       - name: Verify baseline native Windows controls
         if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
         shell: pwsh

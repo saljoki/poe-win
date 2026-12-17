@@ -109,6 +109,8 @@ internal static class ActivationChecks
             .Select(m=>m.DeclaringType!.Name+"."+m.Name+"("+string.Join(",",m.GetParameters().Select(p=>p.ParameterType.Name))+")")
             .Order(StringComparer.Ordinal).ToArray();
         check(routes.SequenceEqual(new[]{
+            // #190: the attended seat, refused unless the owner's authorisation is current and this build's live switch is on.
+            "AttendedSeats.Create(AttendedSeatOptions,ISeatUsageHold,AttendedApproval,Func`2,TimeProvider)",
             "NativeSeats.Activated(SeatActivation,ISeatUsageHold,TimeProvider)",
             "NativeSeats.Antigravity(AgentRegistration,AntigravityRoutineEnrollment,Func`2,ISeatUsageHold,TimeProvider)",
             "WindowsTurnLauncher..ctor(TimeProvider)",
@@ -116,7 +118,7 @@ internal static class ActivationChecks
             "WindowsTurnLauncher.CreateEnrolledAdapter(WindowsSeat,AgentRegistration,Boolean,TimeProvider)",
             "WindowsTurnLauncher.ForActivatedSeat(SeatActivation,TimeProvider)",
             "WindowsTurnLauncher.ForEnrolledSeat(WindowsSeat,TimeProvider)"}.Order(StringComparer.Ordinal)),
-            "decision 14 / A02: the public routes to a launcher are the refusing default, the enrolled seat, the activated seat and the native seats built from them only: "+string.Join("; ",routes));
+            "decision 14 / A02 / #190: the public routes to a launcher are the refusing default, the enrolled seat, the activated seat, the native seats built from them and the attended seat only: "+string.Join("; ",routes));
         check(typeof(SeatActivation).GetConstructors(BindingFlags.Public|BindingFlags.Instance).Length==0 &&
             typeof(SeatActivation).GetMethods(BindingFlags.Public|BindingFlags.Static).Where(m=>m.ReturnType==typeof(SeatActivation)).Select(m=>m.Name).SequenceEqual(["Create"]),
             "decision 14: SeatActivation has no public constructor; Create is the only public way to obtain one");
