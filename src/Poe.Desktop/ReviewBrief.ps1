@@ -27,8 +27,13 @@ function New-PoeReviewBrief {
         return Refuse 'No valid repository snapshot. Refresh the changes.'
     }
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
-    $bytes = $utf8.GetBytes($Source.Patch)
-    if ($bytes.Length -gt 262144 -or $utf8.GetByteCount($Focus) -gt 4096) {
+    try {
+        $bytes = $utf8.GetBytes($Source.Patch)
+        $focusSize = $utf8.GetByteCount($Focus)
+    } catch [Text.EncoderFallbackException] {
+        return Refuse 'Invalid Unicode in the changes or focus. Inspect the text in your editor.'
+    }
+    if ($bytes.Length -gt 262144 -or $focusSize -gt 4096) {
         return Refuse 'Limit the changes to 256 KiB and the review focus to 4 KiB.'
     }
     $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
@@ -58,6 +63,9 @@ function New-PoeReviewBrief {
     foreach ($rune in $inputText.EnumerateRunes()) {
         $category = [Text.Rune]::GetUnicodeCategory($rune)
         if ($category -eq [Globalization.UnicodeCategory]::Format -or
+            $category -eq [Globalization.UnicodeCategory]::LineSeparator -or
+            $category -eq [Globalization.UnicodeCategory]::ParagraphSeparator -or
+            $rune.Value -in 0x115F, 0x1160, 0x3164, 0xFFA0 -or
             ($category -eq [Globalization.UnicodeCategory]::Control -and $rune.Value -notin 9, 10, 13)) {
             return Refuse 'Control or invisible format characters found. Inspect the changes in your editor.'
         }
@@ -66,17 +74,22 @@ function New-PoeReviewBrief {
 (?ix)
     gh[pousr]_[a-z0-9]{20,} | github_pat_[a-z0-9_]{20,} | (?:sk-|xai-)[\w-]{20,} | AIza[\w-]{35}
   | \b(?:AKIA|ASIA)[a-z0-9]{16}\b | \bxox[baprs]-[a-z0-9-]{10,} | \beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+
+  | \b(?:[sr]k_live_|glpat-|ya29\.)[a-z0-9._-]{12,}
+  | \bnpm_[a-z0-9]{20,}\b
+  | \bhttps?://hooks\.slack(?:-gov)?\.com/services/
+  | \b(?:https?|ftps?)://[^\s/@?#]+@
   | -----BEGIN[ ][ A-Z0-9]*PRIVATE[ ]KEY
-  | (?:access_token|refresh_token|id_token|api[_-]?key|password|client[_-]?secret|accountkey)
+  | (?:aws_secret_access_key|access_token|refresh_token|id_token|api[_-]?key|password|client[_-]?secret|accountkey)
       ["\x27 ]*[:=]\s*["\x27]?[^\s"\x27]{8,}
-  | \bauthorization["\x27 ]*:[\t ]*["\x27]?bearer[\t ]+[^\s"\x27]{8,}
+  | \bauthorization["\x27\t ]*[:,][\t ]*["\x27]?(?:bearer|basic)[\t ]+[^\s"\x27]{8,}
 '@
     $credentialPath = @'
 (?imx)
   ^(?: (?:diff[ ]--git[ ]|---[ ]|\+\+\+[ ]).*[/\\]
      | (?:rename|copy)[ ](?:from|to)[ ]"?(?:.*[/\\])? )
    (?: \.env(?:\.[^/\r\n]*)? | \.npmrc | \.git-credentials | \.aws[/\\]credentials | \.netrc | \.pypirc
-     | id_rsa | id_ed25519 | id_ecdsa | [^/\r\n]+\.(?:pfx|pem|key|p12) )
+     | credentials\.json | \.kube[/\\]config | \.docker[/\\]config\.json | \.htpasswd
+     | id_rsa | id_ed25519 | id_ecdsa | id_dsa | [^/\r\n]+\.(?:pfx|pem|key|p12|jks|keystore|ppk|tfstate) )
    ["\t ]*(?=\r?$|[ ]"?b/)
 '@
     if ($inputText -match $credentialValue -or $Source.Patch -match $credentialPath) {

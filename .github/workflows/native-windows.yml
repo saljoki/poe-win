@@ -34,6 +34,7 @@ jobs:
           ./tests/Desktop/ReviewSource.ps1
           ./tests/Desktop/ReviewBrief.ps1
           ./tests/Desktop/ReviewJourney.ps1
+          ./tests/Desktop/ReviewDiff.ps1
           pwsh -NoProfile -NonInteractive -STA -File ./src/Poe.Desktop/Start-PoeDesktop.ps1 -CheckLayout
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
   portable:

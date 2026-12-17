@@ -1,12 +1,24 @@
 #Requires -Version 7.4
 
+function Wait-PoeReviewGit {
+    param([System.Threading.Tasks.Task]$Task, [System.Diagnostics.Stopwatch]$Timer)
+
+    # Return from the .NET wait regularly so PowerShell can stop the background read.
+    do {
+        $remaining = [Math]::Max(0, 15000 - [int]$Timer.ElapsedMilliseconds)
+        if ($Task.Wait([Math]::Min(100, $remaining))) { return }
+    } while ($remaining -gt 0)
+    throw 'Git did not finish reading the review source in time.'
+}
+
 function Invoke-PoeReviewGit {
     param(
         [string]$Executable,
         [string]$Directory,
         [string[]]$Arguments,
         [int]$Limit,
-        [switch]$AllowNoMatch
+        [switch]$AllowNoMatch,
+        [switch]$ReadAutoCrlf
     )
 
     $start = [System.Diagnostics.ProcessStartInfo]::new($Executable)
@@ -18,14 +30,21 @@ function Invoke-PoeReviewGit {
     $start.CreateNoWindow = $true
 
     foreach ($name in @($start.Environment.Keys)) {
-        if ($name.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) {
+        if ($name.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase) -and
+            (!$ReadAutoCrlf -or $name -notin @('GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL'))) {
             [void]$start.Environment.Remove($name)
         }
     }
 
     $nullDevice = if ($IsWindows) { 'NUL' } else { '/dev/null' }
-    $start.Environment['GIT_CONFIG_NOSYSTEM'] = '1'
-    $start.Environment['GIT_CONFIG_GLOBAL'] = $nullDevice
+    if ($ReadAutoCrlf) {
+        # Only this config query can read the operator's system and global files.
+        $Arguments = @('config', '--includes', '--null', '--get', 'core.autocrlf')
+        $AllowNoMatch = $true
+    } else {
+        $start.Environment['GIT_CONFIG_NOSYSTEM'] = '1'
+        $start.Environment['GIT_CONFIG_GLOBAL'] = $nullDevice
+    }
     $start.Environment['GIT_ATTR_NOSYSTEM'] = '1'
     $start.Environment['GIT_OPTIONAL_LOCKS'] = '0'
     $start.Environment['GIT_TERMINAL_PROMPT'] = '0'
@@ -63,14 +82,10 @@ function Invoke-PoeReviewGit {
         $stream = $process.StandardOutput.BaseStream
         $buffer = [byte[]]::new(8192)
         $timer = [System.Diagnostics.Stopwatch]::StartNew()
-        $timeoutMs = 15000
-
         do {
             $wanted = [int][Math]::Min($buffer.Length, $Limit - $output.Length + 1)
             $read = $stream.ReadAsync($buffer, 0, $wanted)
-            if (!$read.Wait([Math]::Max(0, $timeoutMs - [int]$timer.ElapsedMilliseconds))) {
-                throw 'Git did not finish reading the review source in time.'
-            }
+            Wait-PoeReviewGit -Task $read -Timer $timer
             $count = $read.Result
             if ($output.Length + $count -gt $Limit) {
                 throw "Git review source exceeds the $Limit-byte limit."
@@ -78,10 +93,8 @@ function Invoke-PoeReviewGit {
             $output.Write($buffer, 0, $count)
         } while ($count -ne 0)
 
-        if (!$process.WaitForExit([Math]::Max(0, $timeoutMs - [int]$timer.ElapsedMilliseconds)) -or
-            !$errorDrain.Wait([Math]::Max(0, $timeoutMs - [int]$timer.ElapsedMilliseconds))) {
-            throw 'Git did not finish reading the review source in time.'
-        }
+        Wait-PoeReviewGit -Task $process.WaitForExitAsync() -Timer $timer
+        Wait-PoeReviewGit -Task $errorDrain -Timer $timer
 
         if ($process.ExitCode -ne 0 -and (!$AllowNoMatch -or $process.ExitCode -ne 1)) {
             throw 'Git could not read the review source.'
@@ -206,6 +219,11 @@ function Get-PoeReviewSource {
             }
             $Scope = 'WorkingTree'
             $arguments = @('diff') + $diffOptions + @($head, '--')
+            $config = Invoke-PoeReviewGit @call -ReadAutoCrlf -Limit 4096
+            $autoCrlf = [Text.Encoding]::ASCII.GetString($config.Bytes)
+            if ($config.ExitCode -eq 0 -and $autoCrlf -match '\A(true|false|input)\x00\z') {
+                $arguments = @('-c', "core.autocrlf=$($Matches[1].ToLowerInvariant())") + $arguments
+            }
         }
         'Staged' {
             $Scope = 'Staged'
