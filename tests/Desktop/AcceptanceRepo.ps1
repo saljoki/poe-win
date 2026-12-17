@@ -15,8 +15,18 @@ $realGit = (Get-Command -Name git -CommandType Application -TotalCount 1).Source
 $pattern = '\APoeAcceptanceRepo-[0-9a-f]{8}\z'
 $env:GIT_OPTIONAL_LOCKS = '0'
 
+$script:lastRuns = @()
 function Assert-Steps([bool]$Condition, [string]$Label) {
-    if (!$Condition) { throw "Acceptance repository check failed: $Label" }
+    if (!$Condition) {
+        # Show what the documented commands did, without the file listing, so a failure on another platform can be read.
+        $detail = @($script:lastRuns | ForEach-Object {
+            [ordered]@{ Repo = $_.Repo; RepoIsText = $_.RepoIsText; Head = $_.Head; Before = $_.Before; Output = $_.Output; Failures = $_.Failures }
+        }) | ConvertTo-Json -Depth 3 -Compress
+        $folders = if (Get-Variable case -Scope Script -ErrorAction SilentlyContinue) {
+            @(Get-ChildItem -LiteralPath $script:case.Profile -Force -Name -ErrorAction SilentlyContinue) -join ', '
+        }
+        throw "Acceptance repository check failed: $Label. Profile folder: $folders. Last runs: $detail"
+    }
     "PASS $Label"
 }
 
@@ -145,7 +155,8 @@ try {
             if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
             $process.Dispose()
         }
-        @(Get-Content -LiteralPath $result -Raw | ConvertFrom-Json)
+        $script:lastRuns = @(Get-Content -LiteralPath $result -Raw | ConvertFrom-Json)
+        $script:lastRuns
     }
 
     function Get-NewFolders($Case, [string[]]$Known) {
