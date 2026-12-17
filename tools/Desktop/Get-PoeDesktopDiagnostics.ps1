@@ -1,7 +1,8 @@
 #Requires -Version 7.4
 # Prints an offline, non-secret summary of a Poe Desktop preview installation for acceptance evidence and support.
 # It changes no file, setting or process, makes no network request and reads no review history, environment
-# variable, credential or user name. Paths in your profile are shown from %USERPROFILE% or %LOCALAPPDATA%. Other
+# variable, credential or user name. Before it opens anything it refuses links, network and device paths and
+# anything in %LOCALAPPDATA%\PoeDesktop. Paths in your profile are shown from %USERPROFILE% or %LOCALAPPDATA%. Other
 # paths are not shown. Read the output before you share it.
 [CmdletBinding()]
 param(
@@ -31,12 +32,65 @@ function Format-PoeDiagnosticPath([string]$Path) {
 }
 
 function Resolve-PoeDiagnosticPath([string]$Path) {
-    $provider = $null
-    $drive = $null
-    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
-    if ($provider.Name -ne 'FileSystem') { throw 'Give a file system path.' }
-    [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($resolved))
+    # Returns nothing for input that is not a file system path. Nothing is opened here.
+    try {
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') { return }
+        [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($resolved))
+    } catch { }
 }
+
+function Test-PoeDiagnosticPathShape([string]$Path, [string]$LocalAppData, [bool]$Windows) {
+    # True only for a local path outside private history. Pure, so Windows inputs can be tested on any platform.
+    if (!$Path) { return $false }
+    $segments = @($Path.Split([char[]]'\/') | Where-Object { $_ })
+    $rule = if ($Windows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    if ($Windows) {
+        # Drive-letter paths only: no UNC, device, extended-length or stream paths. Short 8.3 names, trailing dots
+        # and spaces, and device names can stand for another folder or a device, so they are refused too.
+        if ($Path -cnotmatch '\A[A-Za-z]:\\' -or $Path.IndexOf(':', 2) -ge 0 -or $Path.Contains('/')) { return $false }
+        for ($index = 1; $index -lt $segments.Count; $index++) {
+            if ($segments[$index] -match '~[0-9]|[. ]\z|\A(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|\z)') { return $false }
+        }
+    } elseif (!$Path.StartsWith('/')) { return $false }
+    # Private history is %LOCALAPPDATA%\PoeDesktop. Any folder of that name is refused, wherever it is.
+    foreach ($segment in $segments) { if ($segment.Equals('PoeDesktop', $rule)) { return $false } }
+    $private = $LocalAppData.TrimEnd([char[]]'\/') + $(if ($Windows) { '\' } else { '/' }) + 'PoeDesktop'
+    !($LocalAppData -and ($Path.Equals($private, $rule) -or $Path.StartsWith($private + $(if ($Windows) { '\' } else { '/' }), $rule)))
+}
+
+function Test-PoeDiagnosticInput([string]$Path) {
+    # The path rule, then no network drive and no link, junction, hard link or other redirection on the item or on
+    # any folder above it. Items are inspected without being opened or followed.
+    if (!(Test-PoeDiagnosticPathShape $Path $localAppData $IsWindows)) { return $false }
+    if ($IsWindows) {
+        try { if ([IO.DriveInfo]::new($Path.Substring(0, 3)).DriveType -eq [IO.DriveType]::Network) { return $false } }
+        catch { return $false }
+    }
+    for ($current = $Path; $current; $current = [IO.Path]::GetDirectoryName($current)) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType)) { return $false }
+    }
+    $true
+}
+
+function Test-PoeDiagnosticJsonUnique([Text.Json.JsonElement]$Element) {
+    # The verifier refuses a repeated field, so a manifest with one, at any depth, is unreadable here too.
+    if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $seen = [Collections.Generic.Dictionary[string, bool]]::new([StringComparer]::Ordinal)
+        foreach ($member in $Element.EnumerateObject()) {
+            if ($seen.ContainsKey($member.Name) -or !(Test-PoeDiagnosticJsonUnique $member.Value)) { return $false }
+            $seen[$member.Name] = $true
+        }
+    } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($item in $Element.EnumerateArray()) { if (!(Test-PoeDiagnosticJsonUnique $item)) { return $false } }
+    }
+    $true
+}
+
+$refusal = '  Not checked: a link, a network or device path, or private review history. It was not read.'
 
 function Select-PoeDiagnosticValue($Value, [string]$Pattern) {
     $text = [string]$Value
@@ -92,8 +146,8 @@ if ($IsWindows) {
 ''
 'Candidate archive'
 if (!$Archive) { '  Not given' }
+elseif (!(Test-PoeDiagnosticInput ($archivePath = Resolve-PoeDiagnosticPath $Archive))) { $refusal }
 else {
-    $archivePath = Resolve-PoeDiagnosticPath $Archive
     "  Location: $(Format-PoeDiagnosticPath $archivePath)"
     if (![IO.File]::Exists($archivePath)) { '  Not found' }
     else {
@@ -105,8 +159,8 @@ else {
 ''
 'Installed preview'
 if (!$PackageDirectory) { '  Not given' }
+elseif (!(Test-PoeDiagnosticInput ($folder = Resolve-PoeDiagnosticPath $PackageDirectory))) { $refusal }
 else {
-    $folder = Resolve-PoeDiagnosticPath $PackageDirectory
     "  Location: $(Format-PoeDiagnosticPath $folder)"
     if (![IO.Directory]::Exists($folder)) { '  Not found' }
     else {
@@ -116,30 +170,38 @@ else {
         $unlisted = 0
         $manifestPath = Join-Path $folder $desktopManifest
         $manifestState = 'missing'
-        if ([IO.File]::Exists($manifestPath)) {
+        if (!(Test-PoeDiagnosticInput $manifestPath)) { $manifestState = 'not checked (a link)' }
+        elseif ([IO.File]::Exists($manifestPath)) {
             $manifestState = 'unreadable'
             if ((Get-Item -LiteralPath $manifestPath -Force).Length -le 16KB) {
                 try {
                     $document = [Text.Json.JsonDocument]::Parse([ReadOnlyMemory[byte]]::new([IO.File]::ReadAllBytes($manifestPath)),
                         [Text.Json.JsonDocumentOptions]::new())
                     try {
+                        if (!(Test-PoeDiagnosticJsonUnique $document.RootElement)) { throw 'Repeated field.' }
+                        # Read into separate values, kept only if the whole manifest reads.
+                        $found = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+                        $foundSchema = $foundRuntime = $foundRevision = 'not recognised'
+                        $foundUnlisted = 0
                         foreach ($member in $document.RootElement.EnumerateObject()) {
                             $value = $member.Value
                             switch -CaseSensitive ($member.Name) {
-                                'schemaVersion' { $schema = Select-PoeDiagnosticValue $value.GetRawText() '\A[0-9]{1,3}\z' }
-                                'runtime' { if ($value.ValueKind -eq 'String') { $runtime = Select-PoeDiagnosticValue $value.GetString() '\A[a-z0-9-]{1,32}\z' } }
-                                'revision' { if ($value.ValueKind -eq 'String') { $revision = Select-PoeDiagnosticValue $value.GetString() '\A[0-9a-f]{40}\z' } }
+                                'schemaVersion' { $foundSchema = Select-PoeDiagnosticValue $value.GetRawText() '\A[0-9]{1,3}\z' }
+                                'runtime' { if ($value.ValueKind -eq 'String') { $foundRuntime = Select-PoeDiagnosticValue $value.GetString() '\A[a-z0-9-]{1,32}\z' } }
+                                'revision' { if ($value.ValueKind -eq 'String') { $foundRevision = Select-PoeDiagnosticValue $value.GetString() '\A[0-9a-f]{40}\z' } }
                                 'files' {
                                     foreach ($file in $value.EnumerateObject()) {
                                         if ($file.Name -cin $desktopFiles -and $file.Value.ValueKind -eq 'String' -and
-                                            $file.Value.GetString() -cmatch '\A[0-9a-f]{64}\z' -and !$digests.ContainsKey($file.Name)) {
-                                            $digests[$file.Name] = $file.Value.GetString()
-                                        } else { $unlisted++ }
+                                            $file.Value.GetString() -cmatch '\A[0-9a-f]{64}\z') {
+                                            $found[$file.Name] = $file.Value.GetString()
+                                        } else { $foundUnlisted++ }
                                     }
                                 }
-                                default { $unlisted++ }
+                                default { $foundUnlisted++ }
                             }
                         }
+                        $digests = $found
+                        $schema, $runtime, $revision, $unlisted = $foundSchema, $foundRuntime, $foundRevision, $foundUnlisted
                         $manifestState = 'read'
                     } finally { $document.Dispose() }
                 } catch { $manifestState = 'unreadable' }
@@ -152,13 +214,14 @@ else {
         $matched = 0
         foreach ($name in $desktopFiles + $desktopManifest) {
             $path = Join-Path $folder $name
-            $status = if (![IO.File]::Exists($path)) { 'missing' }
+            $status = if (!(Test-PoeDiagnosticInput $path)) { 'not checked (a link)' }
+                elseif (![IO.File]::Exists($path)) { 'missing' }
                 elseif ($name -ceq $desktopManifest) { 'present' }
                 elseif (!$digests.ContainsKey($name)) { 'not listed in package.json' }
                 elseif ((Get-PoeDiagnosticSha256 $path) -ceq $digests[$name]) { 'SHA-256 matches package.json' }
                 else { 'SHA-256 differs from package.json' }
             if ($status -ceq 'SHA-256 matches package.json') { $matched++ }
-            if ($IsWindows -and $status -cne 'missing') { $status += "; download mark: $(Get-PoeDiagnosticMark $path)" }
+            if ($IsWindows -and $status -cnotin 'missing', 'not checked (a link)') { $status += "; download mark: $(Get-PoeDiagnosticMark $path)" }
             "  $($name): $status"
         }
         if (!$IsWindows) { '  Download marks: Windows only' }

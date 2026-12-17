@@ -188,7 +188,7 @@ Both parameters are optional. The summary shows:
 - how many `Poe.Desktop.Host` processes are running from the installed folder;
 - whether `%LOCALAPPDATA%\PoeDesktop\Rooms`, `desktop-host.lock` and `rooms.lock` exist. The lock files stay after the host exits.
 
-It changes nothing, uses no network and reads no review history, environment variable, credential or user name. A download mark is shown by its zone number only, never the download address. Paths in your profile are shown from `%USERPROFILE%` or `%LOCALAPPDATA%`. Other paths are not shown. The script is not part of the package, so run it from the checkout. Read the output before you share it.
+It changes nothing, uses no network and reads no review history, environment variable, credential or user name. Before it opens anything, it refuses a link, junction or hard link, a network or device path, and anything in `%LOCALAPPDATA%\PoeDesktop`. For those it prints `Not checked` or `not checked (a link)` and no path, digest or match. A ZIP in a OneDrive folder may be refused in the same way. Copy it to a local folder first. A `package.json` with a repeated field shows as `unreadable` and matches nothing. A download mark is shown by its zone number only, never the download address. Paths in your profile are shown from `%USERPROFILE%` or `%LOCALAPPDATA%`. Other paths are not shown. The script is not part of the package, so run it from the checkout. Read the output before you share it.
 
 ## Evidence to record
 

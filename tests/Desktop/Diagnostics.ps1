@@ -1,8 +1,11 @@
 #Requires -Version 7.4
 # Offline checks for tools/Desktop/Get-PoeDesktopDiagnostics.ps1. The summary compares installed files with
 # package.json, shows paths only from %USERPROFILE% or %LOCALAPPDATA%, never shows history, environment values,
-# download addresses or unexpected names, and changes nothing. Runs on Linux and Windows. Windows cannot redirect the
-# profile, so there the fake install sits in LocalAppData and the real private history folder is never touched.
+# download addresses or unexpected names, and changes nothing. It refuses links, network and device paths and private
+# history before opening them, and a manifest with a repeated field matches nothing. Runs on Linux and Windows.
+# Windows cannot redirect the profile, so there the fake install sits in LocalAppData, the real private history
+# folder is never touched, a stand-in folder holds the link targets and the path rule covers private history.
+# Windows needs the right to create symbolic links, as the runner's administrator has.
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
@@ -37,7 +40,7 @@ function Write-FakeManifest([string]$Folder, $Hashes, [string]$Revision = $revis
     [IO.File]::WriteAllText((Join-Path $Folder 'package.json'), ($manifest | ConvertTo-Json -Compress))
 }
 
-function Invoke-Diagnostics([string[]]$Arguments) {
+function Invoke-Diagnostics([string[]]$Arguments, [int]$Seconds = 120) {
     $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $tool) + $Arguments) { $info.ArgumentList.Add($argument) }
     $info.UseShellExecute = $false
@@ -53,11 +56,12 @@ function Invoke-Diagnostics([string[]]$Arguments) {
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit(120000)) { throw 'The diagnostics timed out.' }
+        # A pipe stands in for private history on Linux: opening it blocks, so a run that opens it never finishes.
+        if (!$process.WaitForExit($Seconds * 1000)) { throw "The diagnostics did not finish in $Seconds s and may have opened a private target." }
         $text = $stdout.GetAwaiter().GetResult()
         $errors = $stderr.GetAwaiter().GetResult()
         if ($process.ExitCode -ne 0 -or $errors) { throw "The diagnostics failed ($($process.ExitCode)): $errors" }
-        foreach ($canary in $canaries + @($work, $profileRoot)) {
+        foreach ($canary in $canaries + $privateDigests + @($work, $profileRoot)) {
             if ($text.Contains($canary, [StringComparison]::OrdinalIgnoreCase)) { throw "The diagnostics output contains $canary." }
         }
         $text
@@ -73,7 +77,10 @@ function Get-Snapshot([string[]]$Roots) {
         if ($items[0].PSIsContainer) { $items += @(Get-ChildItem -LiteralPath $root -Recurse -Force) }
         foreach ($item in $items) {
             $line = "$($item.FullName)|$($item.PSIsContainer)|$($item.LastWriteTimeUtc.Ticks)"
-            if (!$item.PSIsContainer) {
+            # Links are recorded, not followed, and pipes are never opened.
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $line += "|link $($item.LinkTarget)" }
+            elseif ($item.FullName -cin $pipes) { $line += '|pipe' }
+            elseif (!$item.PSIsContainer) {
                 $line += "|$($item.Length)|$((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash)"
                 if ($IsWindows) {
                     $line += '|' + ((Get-Item -LiteralPath $item.FullName -Stream '*' -Force | ForEach-Object { "$($_.Stream)=$($_.Length)" }) -join ',')
@@ -86,6 +93,28 @@ function Get-Snapshot([string[]]$Roots) {
 
 function Test-Line([string]$Text, [string]$Line) {
     $Text.Split("`n").TrimEnd("`r") -ccontains $Line
+}
+
+function Get-Section([string]$Text, [string]$Title) {
+    $lines = $Text.Split("`n").TrimEnd("`r")
+    $start = [array]::IndexOf($lines, $Title)
+    if ($start -lt 0) { throw "The diagnostics output has no $Title section." }
+    @(for ($index = $start + 1; $index -lt $lines.Count -and $lines[$index]; $index++) { $lines[$index] })
+}
+
+function New-Link([string]$Path, [string]$Target, [string]$Type) {
+    $null = New-Item -ItemType $Type -Path $Path -Target $Target
+    $script:links += $Path
+}
+
+function Get-Digest([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+
+function Assert-Refused([string]$Text, [string]$Title, [string]$Label) {
+    # One generic line: no location, digest or match, and no private path beyond the fixed presence line.
+    $section = @(Get-Section $Text $Title)
+    $private = @($Text.Split("`n") | Where-Object { $_ -match "PoeDesktop[\\/]" -or $_.Contains('CANARY') })
+    Assert-Diagnostics ($section.Count -eq 1 -and $section[0] -ceq $refused -and $Text -cnotmatch '(?m)^  SHA-256: ' -and
+        $Text -cnotmatch 'matches package\.json' -and $private.Count -eq 1 -and $private[0] -cmatch '^  %LOCALAPPDATA%.PoeDesktop.Rooms: ') $Label
 }
 
 # The tool may only read: an allow-list of commands, no redirection, no environment and no writing members.
@@ -130,7 +159,51 @@ if (!$commands.Count -or @($commands | Where-Object { $_ -match $relaxed }).Coun
 }
 'PASS acceptance guide commands keep the execution policy and run the diagnostics as documented'
 
+# The path rule is pure, so Windows inputs are checked on every platform. It is read from the tool, not copied.
+$shape = @($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -ceq 'Test-PoeDiagnosticPathShape' }, $true))
+if ($shape.Count -ne 1) { throw 'The diagnostics script has no Test-PoeDiagnosticPathShape rule.' }
+. ([scriptblock]::Create($shape[0].Extent.Text))
+$windowsData = 'C:\Users\Ann\AppData\Local'
+$linuxData = '/home/ann/.local/share'
+$shapes = @(
+    @($true, $windowsData, 'C:\Users\Ann\AppData\Local\PoeDesktopPackages\0123', $true),
+    @($true, $windowsData, 'C:\Users\Ann\Downloads\candidate.zip', $true),
+    @($true, $windowsData, 'D:\builds\candidate.zip', $true),
+    @($true, $windowsData, '\\server\share\x.zip', $false),
+    @($true, $windowsData, '\\?\UNC\server\share\x.zip', $false),
+    @($true, $windowsData, '\\?\C:\Users\Ann\Downloads\x.zip', $false),
+    @($true, $windowsData, '\\.\C:\Users\Ann\Downloads\x.zip', $false),
+    @($true, $windowsData, '\\.\pipe\poe', $false),
+    @($true, $windowsData, '//server/share/x.zip', $false),
+    @($true, $windowsData, 'C:\Users\Ann\AppData\Local\PoeDesktop', $false),
+    @($true, $windowsData, 'C:\Users\Ann\AppData\Local\PoeDesktop\Rooms\history.txt', $false),
+    @($true, $windowsData, 'c:\users\ann\appdata\local\poedesktop\rooms', $false),
+    @($true, $windowsData, 'E:\copy\PoeDesktop\Rooms\history.txt', $false),
+    @($true, $windowsData, 'C:\Users\ANN~1\AppData\Local\POEDES~1\Rooms', $false),
+    @($true, $windowsData, 'C:\Users\Ann\AppData\Local\PoeDesktop.\Rooms', $false),
+    @($true, $windowsData, 'C:\Users\Ann\Downloads\candidate.zip:Zone.Identifier', $false),
+    @($true, $windowsData, 'C:\Users\Ann\Downloads\NUL', $false),
+    @($true, $windowsData, 'C:\Users\Ann\Downloads\com1.zip', $false),
+    @($true, $windowsData, 'Downloads\candidate.zip', $false),
+    @($true, $windowsData, '', $false),
+    @($false, $linuxData, '/home/ann/.local/share/PoeDesktopPackages/0123', $true),
+    @($false, $linuxData, '/home/ann/Downloads/candidate.zip', $true),
+    @($false, $linuxData, '/home/ann/.local/share/PoeDesktop', $false),
+    @($false, $linuxData, '/home/ann/.local/share/PoeDesktop/Rooms/history.txt', $false),
+    @($false, $linuxData, '/media/copy/PoeDesktop/Rooms/history.txt', $false),
+    @($false, $linuxData, 'Downloads/candidate.zip', $false)
+)
+$wrong = @(foreach ($case in $shapes) {
+    if ((Test-PoeDiagnosticPathShape $case[2] $case[1] $case[0]) -ne $case[3]) { "$($case[2]) (Windows: $($case[0]))" }
+})
+if ($wrong.Count) { throw "The diagnostics path rule is wrong for: $($wrong -join '; ')" }
+"PASS path rule refuses network, device, extended, stream, short-name and private history paths ($($shapes.Count) cases)"
+
 $work = $profileRoot = $localRoot = $outside = $null
+$pipes = @()
+$links = @()
+$privateDigests = @()
+$refused = '  Not checked: a link, a network or device path, or private review history. It was not read.'
 try {
     if ($IsWindows) {
         $profileRoot = [Environment]::GetFolderPath('UserProfile')
@@ -179,9 +252,79 @@ try {
         $rooms = Join-Path $localRoot 'PoeDesktop/Rooms'
         [void][IO.Directory]::CreateDirectory($rooms)
         foreach ($name in 'desktop-host.lock', 'rooms.lock', 'rooms.sqlite', 'CANARY-HISTORY.txt') {
-            [IO.File]::WriteAllText((Join-Path $rooms $name), 'CANARY-HISTORY')
+            [IO.File]::WriteAllText((Join-Path $rooms $name), "CANARY-HISTORY $name")
         }
         $roots += Join-Path $localRoot 'PoeDesktop'
+        # Opening a pipe for reading blocks until something writes to it, and nothing does. A run that finishes has
+        # not opened it, whatever the file times say.
+        $historyPipe = Join-Path $rooms 'CANARY-HISTORY-PIPE'
+        $roomsManifest = Join-Path $rooms 'package.json'
+        foreach ($pipe in $historyPipe, $roomsManifest) {
+            & mkfifo -- $pipe
+            if ($LASTEXITCODE) { throw 'mkfifo failed.' }
+            $pipes += $pipe
+        }
+        $privateFolder = Join-Path $localRoot 'PoeDesktop'
+        $privateFile = Join-Path $rooms 'CANARY-HISTORY.txt'
+        $privateOther = Join-Path $rooms 'rooms.sqlite'
+    }
+    if ($IsWindows) {
+        # Windows cannot redirect LocalAppData, so a stand-in folder holds the link targets. Targets that a run must
+        # not open are locked against reading during that run: opening them would fail and stop the run.
+        $privateFolder = Join-Path $work 'private stand-in'
+        Write-FakeManifest $privateFolder (New-FakeInstall $privateFolder)
+        $privateFile = Join-Path $privateFolder 'CANARY-HISTORY.txt'
+        $privateOther = Join-Path $privateFolder 'rooms.sqlite'
+        foreach ($name in $privateFile, $privateOther) { [IO.File]::WriteAllText($name, "CANARY-HISTORY $(Split-Path -Leaf $name)") }
+    }
+    $privateDigests = @(Get-Digest $privateFile) + @(Get-Digest $privateOther)
+
+    # An install whose files are a symbolic link and a hard link to private files, with their digests in package.json.
+    $linked = Join-Path $installRoot 'linked preview'
+    $hashes = New-FakeInstall $linked
+    foreach ($entry in @(@('Capture.ps1', $privateFile, 'SymbolicLink'), @('ReviewSource.ps1', $privateOther, 'HardLink'))) {
+        [IO.File]::Delete((Join-Path $linked $entry[0]))
+        New-Link (Join-Path $linked $entry[0]) $entry[1] $entry[2]
+        $hashes[$entry[0]] = Get-Digest $entry[1]
+    }
+    Write-FakeManifest $linked $hashes
+    # An install whose manifest is a link, and a folder that is a link to a good install.
+    $manifestLinked = Join-Path $installRoot 'manifest link preview'
+    $hashes = New-FakeInstall $manifestLinked
+    $linkedFolder = Join-Path $installRoot 'linked folder'
+    $linkedHealthy = Join-Path $installRoot 'linked healthy'
+    $folderLink = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+    New-Link $linkedFolder $privateFolder $folderLink
+    New-Link $linkedHealthy $installed $folderLink
+    $piped = Join-Path $installRoot 'piped preview'
+    Write-FakeManifest $piped (New-FakeInstall $piped)
+    [IO.File]::Delete((Join-Path $piped 'Capture.ps1'))
+    if ($IsWindows) {
+        New-Link (Join-Path $manifestLinked 'package.json') (Join-Path $privateFolder 'package.json') 'SymbolicLink'
+        $locked = Join-Path $privateFolder 'locked.txt'
+        [IO.File]::WriteAllText($locked, 'CANARY-HISTORY locked')
+        New-Link (Join-Path $piped 'Capture.ps1') $locked 'SymbolicLink'
+        $privateDigests += Get-Digest $locked
+    } else {
+        New-Link (Join-Path $manifestLinked 'package.json') $roomsManifest 'SymbolicLink'
+        New-Link (Join-Path $piped 'Capture.ps1') $historyPipe 'SymbolicLink'
+        [IO.File]::Delete((Join-Path $piped 'ReviewSource.ps1'))
+        New-Link (Join-Path $piped 'ReviewSource.ps1') $historyPipe 'HardLink'
+        $pipes += Join-Path $piped 'ReviewSource.ps1'
+    }
+
+    # Manifests with a repeated field. The verifier refuses them, so nothing in them may count.
+    $entries = @($hashes.GetEnumerator() | ForEach-Object { '"{0}":"{1}"' -f $_.Key, $_.Value }) -join ','
+    $head = '{"schemaVersion":1,"runtime":"win-x64","revision":"' + $revision + '","files":{' + $entries
+    $duplicates = [ordered]@{
+        'repeated files' = $head + '},"files":1}'
+        'repeated file name' = $head + ',"Capture.ps1":"' + $hashes['Capture.ps1'] + '"}}'
+        'repeated nested field' = $head + '},"extra":{"a":1,"a":2}}'
+    }
+    foreach ($entry in $duplicates.GetEnumerator()) {
+        $folder = Join-Path $installRoot "$($entry.Key) preview"
+        $null = New-FakeInstall $folder
+        [IO.File]::WriteAllText((Join-Path $folder 'package.json'), $entry.Value)
     }
     # NTFS can list a file's cached directory timestamps until the file is next opened, and the snapshot opens every
     # file to hash it. Take one pass to settle them, so the comparison sees only what the diagnostics change.
@@ -230,10 +373,47 @@ try {
     $text = Invoke-Diagnostics @('-PackageDirectory', (Join-Path $installRoot 'removed preview'))
     Assert-Diagnostics ($text -cmatch '(?m)^Candidate archive\r?\n  Not given\r?$' -and (Test-Line $text '  Not found')) 'removed install and absent archive'
 
+    foreach ($entry in $duplicates.GetEnumerator()) {
+        $text = Invoke-Diagnostics @('-PackageDirectory', (Join-Path $installRoot "$($entry.Key) preview"))
+        Assert-Diagnostics ((Test-Line $text '  Manifest: unreadable') -and (Test-Line $text "  Files matching package.json: 0 of $($desktopFiles.Count)") -and
+            $text -cnotmatch 'matches package\.json') "package.json with a $($entry.Key) is unreadable and matches nothing"
+    }
+
+    $text = Invoke-Diagnostics @('-PackageDirectory', $linked) 30
+    Assert-Diagnostics ((Test-Line $text '  Capture.ps1: not checked (a link)') -and (Test-Line $text '  ReviewSource.ps1: not checked (a link)') -and
+        (Test-Line $text "  Files matching package.json: $($desktopFiles.Count - 2) of $($desktopFiles.Count)") -and
+        (Test-Line $text "  Location: $(Split-Path $location)$($sep)linked preview")) 'a symbolic or hard link to private history inside the install is not read and does not match'
+    $text = Invoke-Diagnostics @('-PackageDirectory', $manifestLinked) 30
+    Assert-Diagnostics ((Test-Line $text '  Manifest: not checked (a link)') -and (Test-Line $text '  package.json: not checked (a link)') -and
+        (Test-Line $text "  Files matching package.json: 0 of $($desktopFiles.Count)")) 'a linked package.json is not read'
+    $locks = @(if ($IsWindows) { [IO.File]::Open($locked, 'Open', 'Read', 'None') })
+    try { $text = Invoke-Diagnostics @('-PackageDirectory', $piped) 30 }
+    finally { $locks | ForEach-Object Dispose }
+    Assert-Diagnostics ((Test-Line $text '  Capture.ps1: not checked (a link)') -and
+        (Test-Line $text "  Files matching package.json: $($desktopFiles.Count - $(if ($IsWindows) { 1 } else { 2 })) of $($desktopFiles.Count)")) 'a link target that must not be opened is never opened'
+    $text = Invoke-Diagnostics @('-PackageDirectory', $linkedHealthy, '-Archive', (Join-Path $linkedHealthy 'Capture.ps1')) 30
+    Assert-Refused $text 'Installed preview' 'an install folder that is a link is refused without its path'
+    Assert-Refused $text 'Candidate archive' 'an archive under a linked folder is refused without its path or digest'
+    $inside = if ($IsWindows) { $linkedFolder } else { Join-Path $linkedFolder 'Rooms' }
+    $text = Invoke-Diagnostics @('-PackageDirectory', $inside, '-Archive', (Join-Path $inside (Split-Path -Leaf $privateFile))) 30
+    Assert-Refused $text 'Installed preview' 'a folder reached through a link to private history is refused'
+    Assert-Refused $text 'Candidate archive' 'a private file reached through a linked parent is refused'
+    if (!$IsWindows) {
+        $text = Invoke-Diagnostics @('-PackageDirectory', $rooms, '-Archive', $historyPipe) 30
+        Assert-Refused $text 'Installed preview' 'private history given as the install folder is refused and never opened'
+        Assert-Refused $text 'Candidate archive' 'private history given as the archive is refused and never opened'
+        $text = Invoke-Diagnostics @('-PackageDirectory', $privateFolder, '-Archive',
+            (Join-Path $localRoot "PoeDesktopPackages$($sep)..$($sep)PoeDesktop$($sep)Rooms$($sep)CANARY-HISTORY.txt")) 30
+        Assert-Refused $text 'Installed preview' 'the private history parent is refused'
+        Assert-Refused $text 'Candidate archive' 'a private file named through .. is refused without its digest'
+    }
+
     $difference = @(Compare-Object $before @(Get-Snapshot $roots) -SyncWindow 0 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
     if ($difference.Count) { $difference | ForEach-Object { Write-Host "DIFF $_" } }
     Assert-Diagnostics ($difference.Count -eq 0) 'diagnostics changed no file, mark or folder'
 } finally {
+    # Remove links first, so nothing below follows them.
+    foreach ($link in $links) { if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force } }
     foreach ($folder in @($work, $outside)) {
         if ($folder -and (Test-Path -LiteralPath $folder)) { Remove-Item -LiteralPath $folder -Recurse -Force }
     }
