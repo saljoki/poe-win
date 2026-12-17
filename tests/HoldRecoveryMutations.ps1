@@ -1,7 +1,8 @@
 # #176: targeted mutation evidence for the owner's verified release of usage and sign-in account holds. Each mutation
 # removes or weakens one guard in a scratch copy of src and tests; at least one named suite must then fail, and the first
-# failing assertion is reported. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture seats, temporary A02 seat
-# hold records and local SQLite only; no provider client is started. -Only runs the named mutations.
+# failing assertion is reported. Suites: the Alpha store checks, the hold recovery host checks and the portable seat runtime
+# checks. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture seats, temporary A02 seat hold records and local
+# SQLite only; no provider client is started. -Only runs the named mutations.
 param([string[]] $Only = @())
 $ErrorActionPreference = 'Stop'
 $repo = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
@@ -11,11 +12,13 @@ Write-Output "Hold recovery mutations on $([Runtime.InteropServices.RuntimeInfor
 
 $S = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Store.Tests'; Args = @('--alpha-only') }
 $I = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Integration.Tests'; Args = @('--alpha-holds') }
+$R = [pscustomobject]@{ Project = 'tests/Poe.Runtime.Windows.Collaboration.Tests'; Args = @() }
 $store = 'src/Poe.Collaboration.Store/AlphaHoldPersistence.cs'
 $index = 'src/Poe.Collaboration.Store/AlphaPersistence.cs'
 $recovery = 'src/PoeWin/AlphaHoldRecovery.cs'
 $rooms = 'src/PoeWin/AlphaRooms.cs'
 $routes = 'src/PoeWin/AlphaRoomsEndpoints.cs'
+$a02 = 'src/Poe.Runtime.Windows.Collaboration/SeatUsageHoldFile.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
 }
@@ -39,13 +42,19 @@ $mutations = @(
     # Host guards (A01)
     M 'unenrolled account key accepted' $recovery 'if (group.Length == 0) throw new ContractException(ErrorCode.NotFound);' '' @($I)
     M 'unended A02 launch cleared' $recovery 'if (Read(seat).Pending.Count != 0) throw new ContractException(ErrorCode.Denied);' '' @($I)
-    M 'A02 hold not cleared' $recovery 'try { seat.ClearUsageHold(new SeatHoldClearance(seat.Key, reset, UnendedLaunchesReviewed: true, cleared)); }' 'try { }' @($I)
+    M 'A02 hold not cleared' $recovery 'try { seat.ClearUsageHold(new SeatHoldClearance(seat.Key, reset, UnendedLaunchesReviewed: false, cleared)); }' 'try { }' @($I)
+    M 'route clears with a launch review' $recovery 'SeatUsageHoldFile.ClearWithoutUnendedLaunches(holdDirectory, Key, clearance, clock);' 'SeatUsageHoldFile.Clear(holdDirectory, Key, clearance with { UnendedLaunchesReviewed = true }, clock);' @($I)
     M 'A02 hold not read again' $recovery 'if (Read(seat) is not { Held: false, Pending.Count: 0 }) throw new ContractException(ErrorCode.Unavailable);' '' @($I)
-    M 'sign-in released without Ready' $recovery 'if (await Status(each, ct) != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);' '' @($I)
+    M 'sign-in released without Ready' $recovery 'if (await Status(each, ct) != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);' '_ = await Status(each, ct);' @($I)
     M 'store write abandoned after the A02 clearance' $recovery 'var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, CancellationToken.None);' 'var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, ct);' @($I)
+    M 'legacy provider holds ignored' $recovery 'return [.. Group(seat.Key.Id).Select(s => providerOf(s.AgentId)).OfType<Guid>().Prepend(providerId)' 'return [.. Enumerable.Empty<Guid>()' @($I)
+    M 'released past a legacy hold' $recovery 'if (!(await LegacyHoldsAsync(group, ct)).IsEmpty) throw new ContractException(ErrorCode.Denied);' '' @($I)
     M 'native account keyed by provider GUID' $recovery 'Seat(agentId) is { } seat ? AlphaAccounts.FromHoldKey(seat.Key.Id) : providerId;' 'providerId;' @($I)
     M 'Start admits an unready seat' $rooms 'await RequireReadyAsync(room.Participants, ct);' '' @($I)
+    M 'Start checks only the recorded accounts' $rooms 'if (inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)' 'if (participant.AgentId == Guid.Empty && inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)' @($I)
     M 'unready seat selectable' $rooms 'bool eligible = native is null or NativeSeatAvailability.Ready &&' 'bool eligible = true &&' @($I)
+    # Seat runtime (A02): the route's clearance refuses any unended launch under the lock of its write
+    M 'A02 erases a launch it was not asked to review' $a02 'if (!reviewed && r.Pending.Length != 0)' 'if (!reviewed && r.Pending.Length < 0)' @($R, $I)
     # Route (A01): only inside the operator-certificate group, with its Origin check
     M 'route outside the operator filter' $routes 'MapAccountHolds(group, host);' 'MapAccountHolds(endpoints.MapGroup(Prefix), host);' @($I)
     M 'Origin not checked' $routes 'request.Headers.Origin[0] != origin.GetLeftPart(UriPartial.Authority) ||' 'false ||' @($I)
@@ -76,7 +85,7 @@ try {
             Copy-Item -LiteralPath $_.FullName -Destination $target
         }
     }
-    foreach ($suite in $S, $I) {
+    foreach ($suite in $S, $I, $R) {
         $baseline = Invoke-Suite $work $suite
         if (-not $baseline.Passed) { throw "Baseline $($suite.Project) failed: $($baseline.Failure)" }
         Write-Output "baseline $($suite.Project) $($suite.Args -join ' ') passed"

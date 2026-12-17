@@ -16,7 +16,12 @@ Follow the [Rooms backup and restore procedure](storage.md#backup-and-restore) f
 
 The owner decision on #176 says a usage limit or failed sign-in must not remove an account permanently. The owner releases one specific hold after verification. An Unknown outcome stays held and keeps its incident process.
 
-The release exists only on the operator-certificate route of an Alpha Rooms host, under `/api/v2/collaboration/account-holds`. That route group already checks the loopback peer, the exact Host and scheme, and the operator certificate. On writes it also requires the exact `Origin` and `X-Poe-Operator: 1`, the same as every Alpha command. There is no dashboard button, general API or desktop control. The host lists only native seats it enrolled itself, by their `SeatHoldKey.Id`: the provider and the Windows account SID, for example `codex-S-1-5-21-…`. The current Alpha profile composes no native seat, so the list stays empty until native seats are enabled under #174.
+The release exists only on the operator-certificate route of an Alpha Rooms host, under `/api/v2/collaboration/account-holds`. That route group already checks the loopback peer, the exact Host and scheme, and the operator certificate. On writes it also requires the exact `Origin` and `X-Poe-Operator: 1`, the same as every Alpha command. There is no dashboard button, general API or desktop control. The host lists only native seats it enrolled itself, by their `SeatHoldKey.Id`: the provider and the Windows account SID, for example `codex-S-1-5-21-…`. Fixture seats are never listed. The current Alpha profile composes no native seat, so the list stays empty until native seats are enabled under #174.
+
+**Account identity.**
+- The Rooms store keys a native seat's holds by a digest of its `SeatHoldKey.Id`, so a hold follows the provider and Windows account when the seat is re-enrolled under another agent ID.
+- The digest belongs to this store only. Another store keeps its own namespace and holds, for example the desktop roundtable's `desktop-seat:` keys (#192), and this route never reads or releases them. The A02 seat hold record is shared, because it is keyed by the account itself.
+- A hold recorded under a seat's provider registration ID is never re-keyed. Such holds come from an older store, or from before the seat was bound to its key. They keep every seat on that key held. They are listed as `hold.legacy`, and this route cannot release them or any other hold on that account. They need the owner's incident process.
 
 1. Read `GET /api/v2/collaboration/account-holds`. For each account it shows:
    - the `accountKey`
@@ -25,6 +30,7 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
 
    The blocked reasons are:
    - `hold.unknown`: the hold, or another hold on the account, is Unknown
+   - `hold.legacy`: the account also has a hold under a seat's provider registration ID (see Account identity)
    - `hold.multiple`: the account has more than one current hold
    - `seat.unended_launch`: the seat record has an unended launch
    - `seat.usage_hold_unreadable`: the seat record cannot be read
@@ -36,7 +42,7 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
    2. Note the time you saw the reset, in UTC. It must be later than `heldUtc` and not in the future.
    3. Post to `/api/v2/collaboration/account-holds/release` with `{"schemaVersion":1,"data":{"idempotencyKey":"<new UUID>","accountKey":"…","roomId":"…","sequence":N,"reason":"usageLimited","limitResetObservedUtc":"…Z"}}`.
 
-   The host refuses the request if the seat record has an unended launch. Otherwise it clears the A02 seat hold with your reset time and reads the record again. It records the release only if the record now reads clear with nothing pending.
+   The host refuses the request if the seat record has an unended launch. Otherwise it clears the A02 seat hold with your reset time. A02 checks again, under the same lock as its write, that no launch is pending, so a launch that another process begins in the meantime is never erased. The host then reads the record again and records the release only if it reads clear with nothing pending.
 3. **Sign-in failure.**
    1. Sign the seat's Windows account in to its provider again, as in [alpha-providers.md](alpha-providers.md) step 13.
    2. Restart the Rooms host. A seat that reported a sign-in failure refuses further turns until the host restarts.
@@ -49,11 +55,20 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
 **Retries and errors.**
 - **Lost response:** retry with the same key and data. You get the original record and the seat is not cleared twice. Reusing the key with changed data returns a conflict.
 - **HTTP 409:** the hold was already released, a newer or second hold exists, or the seat is not Ready. Read the list again before acting.
-- **HTTP 403:** the request named another account or provider, an early or future reset, no sign-in confirmation, an Unknown hold, or a seat with an unended launch.
-- **HTTP 503:** the host could not complete or verify a write. The seat hold is always cleared before the store release is recorded. If the host stops or the store write fails in between, the account stays held, and the seat is admitted only once both are done. Retry the same request.
+- **HTTP 403:** the request named another account or provider, an early or future reset, no sign-in confirmation, an Unknown or legacy hold, a seat with an unended launch, or a reset that is not later than a newer limit on the seat.
+- **HTTP 503:** the host could not complete or verify a write. The seat hold is always cleared before the store release is recorded. If the host stops or the store write fails in between, the account stays held, and Start and Resume stay refused until both writes are done. Retry the same request. The retry is refused if a newer limit, a pending launch or an Unknown has appeared on the account in the meantime.
 
 Each release is an appended, immutable record. It names the room and sequence of the settlement it releases, and holds your attestation, the time the host cleared the seat or saw it Ready, and the release time. Room history and the earlier hold index are never edited. A later limit or sign-in failure is a new hold, including after a restart or a rebuild of the hold index from history. Restoring a backup taken before a release, or running a build without release support, enforces the hold again until the release is repeated.
 
 ## Testing
 
-The offline store suite exercises two- and three-seat transcripts, backup and restore, foreign-room access, stale and repeated commands, the host slot, interrupted claims and fault-injected settlement recovery. It also covers every hold release guard, the rebuild of the hold index and the immutability of release records. `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-holds` drives the release over the in-memory route with fixture seats bound to real A02 seat hold records. It covers the refusals, a fault after the seat clearance, a restart between the two writes, duplicate and stale requests, a new hold after release, Unknown holds and the absence of replay. `pwsh tests/HoldRecoveryMutations.ps1` weakens each store, host and route guard and requires a suite to fail. Windows installation, live seat isolation and provider use require their own acceptance checks.
+The offline store suite exercises two- and three-seat transcripts, backup and restore, foreign-room access, stale and repeated commands, the host slot, interrupted claims and fault-injected settlement recovery. It also covers every hold release guard, the rebuild of the hold index and the immutability of release records. `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-holds` drives the release over the in-memory route with fixture seats bound to real A02 seat hold records. It covers:
+- the refusals
+- a fault after the seat clearance, and a restart between the two writes
+- a launch begun between the host's read and the A02 write, including under a clock that ran backwards
+- a newer limit or an Unknown before a retry
+- duplicate, stale and reused-key requests, and a new hold after release
+- legacy holds in an old store, and re-enrollment under another agent ID
+- Unknown holds and the absence of replay
+
+The seat runtime suite covers the A02 clearance used by the route. `pwsh tests/HoldRecoveryMutations.ps1` weakens each store, host, seat and route guard and requires a suite to fail. Windows installation, live seat isolation and provider use require their own acceptance checks.

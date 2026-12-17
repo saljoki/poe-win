@@ -25,7 +25,7 @@ This profile is separate from the one-shot `SyntheticRoom` exercise, the optiona
 
 ## Dashboard contract
 
-Use the enrolled operator's same-origin HTTPS connection. The base path is `/api/v2/collaboration`. Each JSON request and response uses the local dashboard envelope `{"schemaVersion":1,"data":...}`. The envelope version is independent of the endpoint path. The browser never supplies an owner ID, provider executable, credential or policy grant. For a hold release it supplies only the owner's attestation. The host resolves the seat, clears the seat hold and checks every condition. See [hold release](alpha-room-recovery.md#release-a-usage-or-sign-in-hold).
+Use the enrolled operator's same-origin HTTPS connection. The base path is `/api/v2/collaboration`. Each JSON request and response uses the local dashboard envelope `{"schemaVersion":1,"data":...}`. The envelope version is independent of the endpoint path. The browser never supplies an owner ID, provider executable, credential or policy grant. For a hold release, the authenticated operator supplies only an attestation: the time the provider's limit was seen to reset, or a confirmation that the seat account signed in again. The host resolves the seat from its own enrollment and verifies all evidence itself. It clears the seat hold, reads it back and reads the seat's status. See [hold release](alpha-room-recovery.md#release-a-usage-or-sign-in-hold).
 
 | Request | Result or request data |
 | --- | --- |
