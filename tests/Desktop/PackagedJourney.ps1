@@ -100,6 +100,8 @@ try {
     }
     . (Join-Path $package 'ReviewSource.ps1')
     . (Join-Path $package 'ReviewBrief.ps1')
+    . (Join-Path $package 'RoundtableTransport.ps1')
+    $roundtable = [pscustomobject]@{ Process = $null; Pending = $null }
     Invoke-RepoGit init -q
     Invoke-RepoGit config core.autocrlf false
     $file = Join-Path $repo 'limit.cs'
@@ -231,6 +233,28 @@ try {
     } finally {
         if (!$busy.HasExited) { $busy.Kill($true) }
         $busy.Dispose()
+    }
+    # The window's own transport tells the busy exit apart from a broken host.
+    foreach ($case in @(@{ Parent = $closing; Busy = $true }, @{ Parent = (Join-Path $closing 'missing'); Busy = $false })) {
+        $roundtable.Process = Start-SessionFixture 'normal' $case.Parent
+        $roundtable.Pending = [pscustomobject]@{
+            Write = $roundtable.Process.StandardInput.WriteLineAsync('{"op":"status"}')
+            Read = $roundtable.Process.StandardOutput.ReadLineAsync()
+            Deadline = [Environment]::TickCount64 + 20000
+        }
+        $outcome = $null
+        try {
+            while ($null -eq $outcome) {
+                $outcome = Receive-PoeRoundtableExchange
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        catch { $outcome = 'failed' }
+        finally {
+            if (!$roundtable.Process.HasExited) { $roundtable.Process.Kill($true) }
+            Reset-PoeRoundtableHost
+        }
+        Assert-Review ($outcome -ceq $(if ($case.Busy) { 'busy' } else { 'failed' })) "window transport reports $(if ($case.Busy) { 'a busy host for retry' } else { 'a broken host as a failure' })"
     }
     [IO.File]::WriteAllText((Join-Path $closing 'release'), '')
     Assert-Review ($reply.Wait(60000) -and (ConvertFrom-Json -InputObject $reply.Result).room.messages.Count -eq 1 -and
