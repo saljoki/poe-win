@@ -91,7 +91,7 @@ Turn deadlines are the room's, capped at 720 seconds (`RoomLimits.Pilot`). The p
 | `runtime.client_policy_unverified` | Denied | A managed-policy source is present or unreadable. |
 | `runtime.containment_unverified` | Denied | Not a 64-bit Windows host. |
 | `attended.account_changed` | Denied | A different Claude organisation is signed in than at this host run's first verified turn. |
-| `attended.approval_stale` | Denied | The host's approval check refused, failed or did not answer within five seconds. |
+| `attended.approval_stale` | Denied | The host's approval check refused, failed or did not answer within five seconds, by the cancelled token or by the seat's clock. If the static checks fail at that point, their code is reported instead. |
 | `runtime.prompt_rejected`, `runtime.prompt_too_large` | Denied | The rendered context holds a credential, or is too large. |
 | `turn.wrong-agent` | Denied | A turn for another agent. |
 | `seat.auth_required` | AuthRequired | Signed out, or the sign-in ends within five minutes after the turn deadline. Latched until the operator signs in and the host restarts. |
@@ -275,6 +275,6 @@ The suites need no client, account or network.
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
   - the production platform's digest, token and policy reads, including a planted managed-settings folder.
-- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 37 mutations, offline, over the portable suites. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
+- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 38 mutations, offline, over the portable suites. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
 
 Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.

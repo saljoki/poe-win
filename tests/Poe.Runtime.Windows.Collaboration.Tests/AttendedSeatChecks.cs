@@ -511,6 +511,17 @@ internal static class AttendedSeatChecks
         foreach (var (at, probes) in new[] { (1, 0), (2, 1) })
         {
             string when = at == 1 ? "before anything starts" : "after the probe";
+            // Deterministic: the yes is in hand at once, but the seat's clock says the bound has passed.
+            {
+                var clock = new Clock(DateTimeOffset.UtcNow);
+                var rig = new Rig(family) { Clock = clock, ApprovalWait = TimeSpan.FromSeconds(1) };
+                rig.Approve = (n, _, _) => { if (n == at) clock.Now += TimeSpan.FromSeconds(2); return ValueTask.FromResult(true); };
+                var seat = rig.Build();
+                var r = await seat.InvokeAsync(Turn(rig.Agent), default).WaitAsync(TimeSpan.FromSeconds(30));
+                check(r.Status == TurnStatus.Denied && r.DiagnosticCode == AttendedSeats.ApprovalStaleCode && rig.Runner.Probes == probes &&
+                    rig.Runner.Turns == 0 && rig.Clear,
+                    f + " attended: a yes returned " + when + " once the seat's clock is past the bound is refused as stale with no turn process");
+            }
             {
                 var rig = new Rig(family) { ApprovalWait = TimeSpan.FromSeconds(1) };
                 rig.Approve = (n, _, c) => { if (n == at) c.WaitHandle.WaitOne(5000); return ValueTask.FromResult(true); };

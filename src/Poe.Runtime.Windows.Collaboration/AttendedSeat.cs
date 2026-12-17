@@ -185,6 +185,7 @@ internal sealed class AttendedSeatState(AttendedSeatOptions options, string oper
     internal async ValueTask<bool> Approved(TurnRequest request, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
+        var expiry = clock.GetUtcNow() + approvalWait;
         using var bound = new CancellationTokenSource(approvalWait, clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, bound.Token);
         var token = linked.Token;
@@ -194,7 +195,8 @@ internal sealed class AttendedSeatState(AttendedSeatOptions options, string oper
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { Observe(pending); throw; }
         catch (Exception) { Observe(pending); return false; }
         cancellation.ThrowIfCancellationRequested();
-        return answer && !bound.IsCancellationRequested;
+        // Late by the token or by the clock: the token can lose a race with an answer completing as it fires.
+        return answer && !bound.IsCancellationRequested && clock.GetUtcNow() < expiry;
     }
 
     static void Observe(Task task) => _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,

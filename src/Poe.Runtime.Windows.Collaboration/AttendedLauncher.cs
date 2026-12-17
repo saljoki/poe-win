@@ -14,6 +14,9 @@ sealed class AttendedLauncher(AttendedSeatState state) : ITurnLauncher
 {
     static TurnResult Stop(TurnStatus status, string code) => NativeSeats.Stop(status, code);
 
+    // A refused or late approval. If the seat is no longer eligible at all, that is the more useful reason to report.
+    TurnResult Stale() => Stop(TurnStatus.Denied, state.Refusal(withDigest: false) ?? AttendedSeats.ApprovalStaleCode);
+
     AttendedLaunch Launch(AttendedLaunchKind kind, IReadOnlyList<string> arguments, byte[] input)
     {
         var options = state.Options;
@@ -36,7 +39,7 @@ sealed class AttendedLauncher(AttendedSeatState state) : ITurnLauncher
     {
         // The slot may have been waited for: decide again on the machine as it is now.
         if (state.Refusal(withDigest: false) is { } refused) return Stop(TurnStatus.Denied, refused);
-        if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);
+        if (!await state.Approved(request, cancellation)) return Stale();
         // The approval ran host code: decide again before the first process, as before the turn.
         if (state.Refusal(withDigest: false) is { } withdrawn) return Stop(TurnStatus.Denied, withdrawn);
         cancellation.ThrowIfCancellationRequested();
@@ -55,7 +58,7 @@ sealed class AttendedLauncher(AttendedSeatState state) : ITurnLauncher
             return Stop(TurnStatus.AuthRequired, NativeSeats.AuthCode);
         if (!state.BindAccount(login.AccountKey)) return Stop(TurnStatus.Denied, AttendedSeats.AccountChangedCode);
 
-        if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);
+        if (!await state.Approved(request, cancellation)) return Stale();
         // The approval ran host code: the policy, token, authorisation or containment may have changed while it did.
         if (state.Refusal(withDigest: false) is { } changed) return Stop(TurnStatus.Denied, changed);
         cancellation.ThrowIfCancellationRequested();

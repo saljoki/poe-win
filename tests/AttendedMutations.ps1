@@ -27,11 +27,12 @@ $mutations = @(
     M 'turns not serialised' $seat 'internal SemaphoreSlim Serial { get; } = new(1, 1);' 'internal SemaphoreSlim Serial { get; } = new(8, 8);' @($R)
     M 'approval unbounded' $seat 'using var bound = new CancellationTokenSource(approvalWait, clock);' 'using var bound = new CancellationTokenSource(approvalWait * 1000, clock);' @($R)
     M 'unanswered approval awaited' $seat 'try { answer = await pending.WaitAsync(token); }' 'try { answer = await pending; }' @($R)
-    M 'late answer accepted' $seat 'return answer && !bound.IsCancellationRequested;' 'return answer;' @($R)
+    M 'late answer accepted' $seat 'return answer && !bound.IsCancellationRequested && clock.GetUtcNow() < expiry;' 'return answer;' @($R)
     M 'host callback run inline' $seat 'var pending = Task.Run(() => approval(request, token).AsTask(), CancellationToken.None);' 'var pending = approval(request, token).AsTask();' @($R)
+    M 'stale approval hides a static refusal' $launcher 'state.Refusal(withDigest: false) ?? AttendedSeats.ApprovalStaleCode' 'AttendedSeats.ApprovalStaleCode' @($R)
     M 'no refusal after the first approval' $launcher 'if (state.Refusal(withDigest: false) is { } withdrawn) return Stop(TurnStatus.Denied, withdrawn);' '' @($R)
-    M 'no approval before the probe' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 1 2
-    M 'no approval before the turn' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 2 2
+    M 'no approval before the probe' $launcher 'if (!await state.Approved(request, cancellation)) return Stale();' '' @($R) 1 2
+    M 'no approval before the turn' $launcher 'if (!await state.Approved(request, cancellation)) return Stale();' '' @($R) 2 2
     M 'any plan accepted' $launcher '!state.Options.Authorization!.Plans.Contains(login.Plan, StringComparer.Ordinal) ||' '' @($R)
     M 'no account binding' $launcher 'if (!state.BindAccount(login.AccountKey)) return Stop(TurnStatus.Denied, AttendedSeats.AccountChangedCode);' '' @($R)
     M 'no sign-in margin' $launcher 'ends <= request.DeadlineUtc + AttendedQualification.SignInMargin' 'ends <= DateTimeOffset.MinValue' @($R)
