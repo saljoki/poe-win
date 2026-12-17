@@ -183,6 +183,9 @@ try {
         }
         $roots += Join-Path $localRoot 'PoeDesktop'
     }
+    # NTFS can list a file's cached directory timestamps until the file is next opened, and the snapshot opens every
+    # file to hash it. Take one pass to settle them, so the comparison sees only what the diagnostics change.
+    $null = @(Get-Snapshot $roots)
     $before = @(Get-Snapshot $roots)
 
     $text = Invoke-Diagnostics @('-PackageDirectory', $installed, '-Archive', $archive)
@@ -227,7 +230,9 @@ try {
     $text = Invoke-Diagnostics @('-PackageDirectory', (Join-Path $installRoot 'removed preview'))
     Assert-Diagnostics ($text -cmatch '(?m)^Candidate archive\r?\n  Not given\r?$' -and (Test-Line $text '  Not found')) 'removed install and absent archive'
 
-    Assert-Diagnostics ((Compare-Object $before @(Get-Snapshot $roots) -SyncWindow 0 | Measure-Object).Count -eq 0) 'diagnostics changed no file, mark or folder'
+    $difference = @(Compare-Object $before @(Get-Snapshot $roots) -SyncWindow 0 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
+    if ($difference.Count) { $difference | ForEach-Object { Write-Host "DIFF $_" } }
+    Assert-Diagnostics ($difference.Count -eq 0) 'diagnostics changed no file, mark or folder'
 } finally {
     foreach ($folder in @($work, $outside)) {
         if ($folder -and (Test-Path -LiteralPath $folder)) { Remove-Item -LiteralPath $folder -Recurse -Force }
