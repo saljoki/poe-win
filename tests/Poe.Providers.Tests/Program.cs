@@ -64,6 +64,7 @@ internal static class Program
         PromptChecks.Run(Request(Registration(NativeFamily.Codex)), Check);
         ProtocolCases.Run(Check);
         await TranscriptChecks.Run(Check);
+        AttendedLoginChecks.Run(Check);
         Console.WriteLine($"{checks} provider checks passed");
         return 0;
     }

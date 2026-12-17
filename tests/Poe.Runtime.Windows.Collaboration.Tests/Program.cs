@@ -10,9 +10,10 @@ internal static class Program
     {
         try
         {
-            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); await RevisionChecks.Run(Require); await ActivationChecks.Run(Require); await NativeSeatChecks.Run(Require); DrillChecks.Run(Require); return 0; }
+            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); await RevisionChecks.Run(Require); await ActivationChecks.Run(Require); await NativeSeatChecks.Run(Require); await AttendedSeatChecks.Run(Require); DrillChecks.Run(Require); return 0; }
             if (args is ["--seat-scratch"] && OperatingSystem.IsWindows()) { WindowsSeatDrill.RunScratch(); return 0; }
             if (args is ["--seat-boundary"] && OperatingSystem.IsWindows()) { await WindowsSeatDrill.Run(); return 0; }
+            if (args is ["--attended-drill"] && OperatingSystem.IsWindows()) { await WindowsAttendedDrill.Run(); return 0; }
             if (args is ["--fixture-seat-worker",var family,var ticket,var metrics] && OperatingSystem.IsWindows())
                 return await WindowsSeatDrill.Worker(family,ticket,metrics);
             if (args is ["--fixture-job-owner"] && OperatingSystem.IsWindows()) return WindowsJobDrill.Owner();
@@ -21,7 +22,7 @@ internal static class Program
                 await WindowsChecks.Run();
                 return 0;
             }
-            Console.Error.WriteLine("Use no arguments for portable checks. Native --disposable-windows, --seat-boundary and --seat-scratch require elevated disposable Windows.");
+            Console.Error.WriteLine("Use no arguments for portable checks. Native --disposable-windows, --seat-boundary, --seat-scratch and --attended-drill require elevated disposable Windows.");
             return 2;
         }
         catch (Exception e)

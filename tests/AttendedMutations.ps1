@@ -1,0 +1,101 @@
+# #190: targeted mutation evidence for the attended seat's critical refusals. Each mutation removes or weakens one refusal in
+# a scratch copy of src and tests; at least one named suite must then fail. Requires PowerShell 7 and the .NET 10 SDK. Offline:
+# it builds and runs the portable suites only and starts no provider client. -Only runs the named mutations.
+param([string[]] $Only = @())
+$ErrorActionPreference = 'Stop'
+$repo = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
+$head = git -C $repo rev-parse HEAD
+$changed = @(git -C $repo status --porcelain -- src tests).Count
+Write-Output "Attended mutations on $([Runtime.InteropServices.RuntimeInformation]::OSDescription), SDK $(dotnet --version), HEAD $head, $changed changed paths under src and tests"
+
+$P = 'tests/Poe.Providers.Tests'
+$R = 'tests/Poe.Runtime.Windows.Collaboration.Tests'
+$seat = 'src/Poe.Runtime.Windows.Collaboration/AttendedSeat.cs'
+$launcher = 'src/Poe.Runtime.Windows.Collaboration/AttendedLauncher.cs'
+$runner = 'src/Poe.Runtime.Windows.Collaboration/AttendedRunner.cs'
+$login = 'src/Poe.Providers/AttendedLogin.cs'
+function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
+    [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
+}
+$mutations = @(
+    M 'live switch on' $seat 'internal const bool LiveExecution = false;' 'internal const bool LiveExecution = true;' @($R)
+    M 'Codex not refused as unsafe' $seat 'family == NativeFamily.Codex ? "codex.apply_patch_reads_operator_files" : null;' 'null;' @($R)
+    M 'no static refusal before admission' $seat 'if (state.Refusal(withDigest: true) is { } code) return NativeSeats.Stop(TurnStatus.Denied, code);' '' @($R)
+    M 'no recheck at dispatch' $launcher 'if (state.Refusal(withDigest: false) is { } refused) return Stop(TurnStatus.Denied, refused);' '' @($R)
+    M 'no approval before the probe' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 1 2
+    M 'no approval before the turn' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 2 2
+    M 'any plan accepted' $launcher '!state.Options.Authorization!.Plans.Contains(login.Plan, StringComparer.Ordinal) ||' '' @($R)
+    M 'no account binding' $launcher 'if (!state.BindAccount(login.AccountKey)) return Stop(TurnStatus.Denied, AttendedSeats.AccountChangedCode);' '' @($R)
+    M 'no sign-in margin' $launcher 'ends <= request.DeadlineUtc + AttendedQualification.SignInMargin' 'ends <= DateTimeOffset.MinValue' @($R)
+    M 'signed out not AuthRequired' $launcher 'if (login.State == AttendedLoginState.SignedOut) return Stop(TurnStatus.AuthRequired, NativeSeats.AuthCode);' '' @($R)
+    M 'prompt not screened' $launcher 'try { prompt = state.Prompt.Render(request); }' 'try { prompt = "{}"; }' @($R)
+    M 'overage not required off' $seat 'if (!authorization.OverageOff) return AttendedSeats.BillingUnverifiedCode;' '' @($R)
+    M 'recheck date ignored' $seat 'authorization.DecidedUtc <= now && now < authorization.RecheckUtc &&' 'authorization.DecidedUtc <= now &&' @($R)
+    M 'terms revision ignored' $seat 'authorization.TermsRevision == terms &&' 'terms.Length > 0 &&' @($R)
+    M 'elevated token accepted' $seat '|| token.Elevated || token.FullAdministrator)' ')' @($R)
+    M 'unaudited build accepted' $seat '!qualification.Digests(options.Family).Contains(digest, StringComparer.OrdinalIgnoreCase)))' 'digest.Length == 0))' @($R)
+    M 'managed policy ignored' $seat 'try { if (platform.Policy(options.Family, operatorSid) is not null) return AttendedSeats.PolicyCode; }' 'try { _ = platform.Policy(options.Family, operatorSid); }' @($R)
+    M 'containment ignored' $seat 'if (!platform.Contained) return AttendedSeats.ContainmentCode;' '' @($R)
+    M 'executable shape ignored' $seat 'if (!ExecutableShape(options)) return AttendedSeats.ClientUnqualifiedCode;' '' @($R)
+    M 'Claude API-key sign-in accepted' $login 'if (Text(root, "authMethod") != "claude.ai" || Text(root, "apiProvider") != "firstParty")' 'if (Text(root, "apiProvider") != "firstParty")' @($P, $R)
+    M 'Claude third-party provider accepted' $login 'if (Text(root, "authMethod") != "claude.ai" || Text(root, "apiProvider") != "firstParty")' 'if (Text(root, "authMethod") != "claude.ai")' @($P)
+    M 'Claude credential fields ignored' $login 'field.ValueKind is not (JsonValueKind.False or JsonValueKind.Null)' 'field.ValueKind is JsonValueKind.Undefined' @($P)
+    M 'Codex API-key login accepted' $login 'if (exitCode == 0 && line == "Logged in using ChatGPT")' 'if (exitCode == 0 && line.StartsWith("Logged in", StringComparison.Ordinal))' @($P, $R)
+    M 'Codex stdout ignored' $login 'if (output.Length != 0) return AttendedLogin.Unverified;' '' @($P)
+    M 'probe overflow ignored' $login 'if (overflow || stdout.Length > MaxBytes' 'if (stdout.Length > MaxBytes' @($P, $R)
+    M 'host PATH inherited' $runner 'return SeatEnvironment.Build(family, windows, profile, roaming, local, scratch);' 'var values = SeatEnvironment.Build(family, windows, profile, roaming, local, scratch); values["PATH"] = System.Environment.GetEnvironmentVariable("PATH") ?? ""; return values;' @($R)
+)
+if ($Only.Count) { $mutations = @($mutations | Where-Object { $Only -contains $_.Name }) }
+
+function Invoke-Suite($work, $suite) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = & dotnet run --project (Join-Path $work $suite) -c Release 2>&1 | ForEach-Object { "$_" }
+    if ($output -match 'error CS\d+') { throw "Does not compile: $(@($output -match 'error CS\d+')[0])" }
+    $failure = @($output | Where-Object { $_ -match '^FAIL |Unhandled exception\.' } | Select-Object -First 1)
+    [pscustomobject]@{ Passed = ($LASTEXITCODE -eq 0); Failure = if ($failure.Count) { $failure[0] } else { "exit $LASTEXITCODE" } }
+}
+
+$work = [IO.Directory]::CreateTempSubdirectory('poe-attended-mutations-').FullName
+try {
+    foreach ($part in 'src', 'tests') {
+        $source = Join-Path $repo $part
+        Get-ChildItem -LiteralPath $source -Recurse -File | Where-Object { $_.FullName.Substring($source.Length) -notmatch '[\\/](bin|obj)[\\/]' } | ForEach-Object {
+            $target = Join-Path (Join-Path $work $part) $_.FullName.Substring($source.Length)
+            New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $target
+        }
+    }
+    foreach ($suite in $P, $R) {
+        $baseline = Invoke-Suite $work $suite
+        if (-not $baseline.Passed) { throw "Baseline $suite failed: $($baseline.Failure)" }
+        Write-Output "baseline $suite passed"
+    }
+    $results = foreach ($m in $mutations) {
+        $path = Join-Path $work $m.File
+        $original = [IO.File]::ReadAllText($path)
+        $at = -1; $found = 0
+        for ($i = $original.IndexOf($m.From, [StringComparison]::Ordinal); $i -ge 0; $i = $original.IndexOf($m.From, $i + 1, [StringComparison]::Ordinal)) {
+            $found++
+            if ($found -eq $m.Occurrence) { $at = $i }
+        }
+        if ($found -ne $m.Count -or $at -lt 0) { throw "$($m.Name): expected $($m.Count) matches in $($m.File), found $found" }
+        [IO.File]::WriteAllText($path, $original.Substring(0, $at) + $m.To + $original.Substring($at + $m.From.Length))
+        try {
+            $evidence = $null
+            foreach ($suite in $m.Suites) {
+                $run = Invoke-Suite $work $suite
+                if (-not $run.Passed) { $evidence = "$(Split-Path $suite -Leaf): $($run.Failure)"; break }
+            }
+        }
+        finally { [IO.File]::WriteAllText($path, $original) }
+        $row = [pscustomobject]@{ Mutation = $m.Name; Killed = [bool]$evidence; Evidence = $evidence }
+        Write-Host ("{0} {1}: {2}" -f $(if ($row.Killed) { 'KILLED' } else { 'SURVIVED' }), $m.Name, $evidence)
+        $row
+    }
+    $survived = @($results | Where-Object { -not $_.Killed })
+    Write-Output "$(@($results).Count - $survived.Count) of $(@($results).Count) mutations killed"
+    if ($survived.Count) { throw "Survived: $($survived.Mutation -join ', ')" }
+}
+finally {
+    Remove-Item -LiteralPath $work -Recurse -Force
+}

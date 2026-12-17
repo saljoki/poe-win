@@ -73,6 +73,16 @@ internal static partial class SeatJob
             if(!WindowsSeat.MatchesDigest(file,expected))throw new InvalidDataException("Executable pin mismatch");
         }
 
+        // #190: pins the image like Image and returns its SHA-256 (lower-case hex), for a caller that accepts a set of builds.
+        internal string ImageDigest(string path)
+        {
+            DirectoryPath(Path.GetDirectoryName(path)??throw new InvalidDataException("Missing image directory"));
+            var handle=Open(path,false);
+            using var view=new SafeFileHandle(handle.DangerousGetHandle(),false);
+            using var file=new FileStream(view,FileAccess.Read);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file)).ToLowerInvariant();
+        }
+
         public void Dispose()
         {
             for(int i=handles.Count-1;i>=0;i--)handles[i].Dispose();
