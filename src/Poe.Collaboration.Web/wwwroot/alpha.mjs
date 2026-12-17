@@ -201,10 +201,10 @@ export const REASON_TEXT = {
   unavailable: 'Unavailable: the host could not confirm this agent is ready.',
   enrollmentRequired: 'Not enrolled. The owner enrols agents with the alpha onboarding steps; never in the browser.',
   'peer.operator': 'by the operator', 'peer.hostStopped': 'the host stopped; check the transcript before resuming',
-  'peer.turnUnknown': 'a turn outcome is unknown; investigate before resuming', 'engine.recoveredUnknown': 'a turn outcome is unknown; investigate before resuming',
+  'peer.turnUnknown': 'a turn outcome is unknown', 'engine.recoveredUnknown': 'a turn outcome is unknown',
   'peer.deadline': 'the room deadline was reached', 'peer.budget': 'the room budget is used up', 'budget.exhausted': 'the room budget is used up',
   'peer.quiescent': 'the discussion finished', 'engine.policyDenied': 'policy refused a turn', 'provider.failure': 'a provider turn failed',
-  'peer.authRequired': 'a seat needs its provider sign-in renewed on this PC', 'peer.usageLimited': 'a provider usage limit was reached; there is no paid fallback',
+  'peer.authRequired': 'a seat lost provider authorization', 'peer.usageLimited': 'a provider usage limit was reached; there is no paid fallback',
   'peer.dispatchDenied': 'the host refused to dispatch a turn',
   stuck: 'A turn did not settle successfully, so this room can only be cancelled.',
   seatHeld: 'A recent room paused on this seat with a usage limit or sign-in problem; it is not offered until the host is restarted after the owner clears it.'
