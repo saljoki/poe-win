@@ -49,6 +49,7 @@ foreach ($name in @(
 }
 
 $state = [pscustomobject]@{
+    Pending = $null
     Repository = ''
     Source = $null
 }
@@ -126,11 +127,22 @@ $controls.FocusInput.add_TextChanged({
     }
 })
 
-$controls.LoadContext.add_Click({
-    Clear-PoeDesktopContext 'Loading local Git context…'
+. (Join-Path $PSScriptRoot 'BackgroundReview.ps1')
+$poll = [Windows.Threading.DispatcherTimer]::new()
+$poll.Interval = [TimeSpan]::FromMilliseconds(75)
+
+function Complete-PoeLoad {
+    $pending = $state.Pending
+    if ($null -eq $pending -or !$pending.Result.IsCompleted) { return }
+    $poll.Stop()
+    $state.Pending = $null
     try {
         $scope = [string]$controls.ScopePicker.SelectedItem.Tag
-        $state.Source = Get-PoeReviewSource -Repository $state.Repository -Scope $scope
+        $state.Source = Receive-PoeReviewRead $pending $state.Repository $scope
+        if ($null -eq $state.Source) {
+            Clear-PoeDesktopContext 'Selection changed. Refresh the review.'
+            return
+        }
         $controls.RevisionText.Text = $state.Source.Head
         $controls.DigestText.Text = $state.Source.Sha256
         Show-PoeDesktopBrief
@@ -147,15 +159,40 @@ $controls.LoadContext.add_Click({
         }
         Clear-PoeDesktopContext $message
     }
+    finally {
+        $controls.ScopePicker.IsEnabled = $controls.ChooseRepository.IsEnabled = $controls.LoadContext.IsEnabled = $true
+    }
+}
+$poll.add_Tick({ Complete-PoeLoad })
+$controls.LoadContext.add_Click({
+    if ($null -ne $state.Pending) { return }
+    Clear-PoeDesktopContext 'Loading local Git context…'
+    try {
+        $state.Pending = Start-PoeReviewRead $state.Repository ([string]$controls.ScopePicker.SelectedItem.Tag)
+        $controls.ScopePicker.IsEnabled = $controls.ChooseRepository.IsEnabled = $controls.LoadContext.IsEnabled = $false
+        $poll.Start()
+    }
+    catch { Clear-PoeDesktopContext 'Could not start the Git reader.' }
+})
+$window.add_Closed({
+    $poll.Stop()
+    if ($null -ne $state.Pending) {
+        try { $state.Pending.Worker.Stop() }
+        finally {
+            $state.Pending.Worker.Dispose()
+            $state.Pending = $null
+        }
+    }
 })
 
 if ($CheckLayout) {
-    function Get-PoeReviewSource {
+    function Start-PoeReviewRead {
         param($Repository, $Scope)
-        if ($Repository -cne 'Layout fixture' -or $Scope -cne 'WorkingTree') {
-            throw 'Unexpected layout fixture selection.'
-        }
-        [pscustomobject]@{ Head = 'fixture revision'; Scope = $Scope; Patch = 'fixture patch'; Sha256 = 'a' * 64 }
+        $worker = [PowerShell]::Create()
+        $null = $worker.AddScript({
+            [pscustomobject]@{ Head = 'fixture revision'; Scope = 'WorkingTree'; Patch = 'fixture patch'; Sha256 = 'a' * 64 }
+        }.ToString())
+        [pscustomobject]@{ Worker = $worker; Result = $worker.BeginInvoke(); Repository = $Repository; Scope = $Scope }
     }
     function New-PoeReviewBrief {
         param($Source, $Focus)
@@ -175,7 +212,13 @@ if ($CheckLayout) {
     $state.Repository = 'Layout fixture'
     $controls.LoadContext.IsEnabled = $true
     $controls.LoadContext.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
-    if ($controls.BriefText.Text -cne 'fixture patch' -or
+    if ($controls.LoadContext.IsEnabled -or $controls.ScopePicker.IsEnabled -or
+        $controls.ChooseRepository.IsEnabled -or !$state.Pending.Result.AsyncWaitHandle.WaitOne(10000)) {
+        throw 'The window did not start the background read with selection locked.'
+    }
+    Complete-PoeLoad
+    if (!$controls.LoadContext.IsEnabled -or !$controls.ScopePicker.IsEnabled -or
+        !$controls.ChooseRepository.IsEnabled -or $controls.BriefText.Text -cne 'fixture patch' -or
         $controls.RevisionText.Text -cne 'fixture revision' -or
         $controls.DigestText.Text -cne ('a' * 64) -or
         $controls.CheckText.Text -cne 'fixture observation') {
@@ -195,7 +238,6 @@ if ($CheckLayout) {
     return
 }
 
-. (Join-Path $PSScriptRoot 'ReviewSource.ps1')
 . (Join-Path $PSScriptRoot 'ReviewBrief.ps1')
 
 try {

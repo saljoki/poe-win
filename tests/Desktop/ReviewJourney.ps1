@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/../../src/Poe.Desktop/ReviewSource.ps1"
 . "$PSScriptRoot/../../src/Poe.Desktop/ReviewBrief.ps1"
+. "$PSScriptRoot/../../src/Poe.Desktop/BackgroundReview.ps1"
 $repo = [IO.Directory]::CreateTempSubdirectory('desktop project ')
 try {
     function RunGit {
@@ -19,6 +20,17 @@ try {
     [IO.File]::AppendAllText($path, "const next = 42;`n")
 
     $staged = Get-PoeReviewSource -Repository $repo.FullName -Scope Staged
+    foreach ($change in 'none','repository','scope') {
+        $pending = Start-PoeReviewRead $repo.FullName Staged
+        if (!$pending.Result.AsyncWaitHandle.WaitOne(15000)) { throw 'Git background read stalled.' }
+        $current = if ($change -eq 'repository') { $repo.Parent.FullName } else { $repo.FullName }
+        $scope = if ($change -eq 'scope') { 'WorkingTree' } else { 'Staged' }
+        $result = Receive-PoeReviewRead $pending $current $scope
+        if ($change -eq 'none') {
+            if ($result.Sha256 -cne $staged.Sha256) { throw 'Background read changed the snapshot.' }
+        } elseif ($null -ne $result) { throw 'Late read replaced the new selection.' }
+        "PASS background read with selection change ($change)"
+    }
     $review = New-PoeReviewBrief -Source $staged -Focus 'Check accidental debugging statements'
     if ($review.Blocked -or $review.Text.Contains('const next') -or
         !$review.Text.Contains('+debugger;') -or $review.Checks[1] -notlike 'calc.js:2 *debugger*') {
