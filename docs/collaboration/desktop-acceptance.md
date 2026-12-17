@@ -51,46 +51,55 @@ Record whether the verifier succeeded. If it refused the candidate, record its m
 
 This creates a small made-up repository in a new folder in your user folder. It has one staged change in two places, one line that is not staged, and one untracked file. Only the staged change should reach the review brief.
 
-Paste the whole block at once. It runs as one unit and stops at the first error. It always makes a new folder named `PoeAcceptanceRepo-` and eight random letters and digits, and it stops before using Git if that name is already taken, so it never changes a folder or repository that already exists.
+Paste the whole block at once. It runs as one unit and stops at the first error. It always makes a new folder named `PoeAcceptanceRepo-` and eight random letters and digits, and it stops before using Git if that name is already taken, so it never changes a folder or repository that already exists. It also stops before creating anything if this window has a Git setting such as `GIT_DIR` that would point Git at another repository; it only reads those settings and leaves them as they are.
 
 ```powershell
-$repo = $head = $before = $null
-$fingerprint = { Get-ChildItem -LiteralPath $repo -Recurse -Force -File | Get-FileHash | ForEach-Object { "$($_.Hash) $($_.Path)" } }
-$repo = & {
+$repo = $head = $before = $created = $null
+$fingerprint = { param($Path) Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction Stop | Get-FileHash -ErrorAction Stop | ForEach-Object { "$($_.Hash) $($_.Path)" } }
+$created = & {
     $ErrorActionPreference = 'Stop'
+    # Git takes these from the window and would then use another repository, index or configuration. They are only read.
+    $inherited = @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+        'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_IMPLICIT_WORK_TREE', 'GIT_GRAFT_FILE', 'GIT_NO_REPLACE_OBJECTS',
+        'GIT_REPLACE_REF_BASE', 'GIT_PREFIX', 'GIT_SHALLOW_FILE', 'GIT_NAMESPACE') | Where-Object { Test-Path -LiteralPath "Env:$_" }
+    if ($inherited) { throw "This window sets $($inherited -join ', '), which points Git at another repository. Step 3 stopped before creating anything. Paste the block in a PowerShell window without these settings, such as a new one from the Start menu." }
     # The last eight characters of a new GUID are random in every PowerShell version.
     $path = Join-Path $env:USERPROFILE ('PoeAcceptanceRepo-' + (New-Guid).ToString('N').Substring(24))
     # New-Item stops here if the folder already exists.
     $null = New-Item -Path $path -ItemType Directory
     function Invoke-StepGit {
-        $null = git -C $path -c commit.gpgsign=false @args
+        $output = git -C $path -c commit.gpgsign=false @args
         if ($LASTEXITCODE) { throw "git $($args[0]) stopped with exit code $LASTEXITCODE. Step 3 stopped here." }
+        $output
     }
-    Invoke-StepGit init -q
-    Invoke-StepGit config core.autocrlf false
-    Invoke-StepGit config user.name 'Acceptance check'
-    Invoke-StepGit config user.email 'acceptance@example.invalid'
+    $null = Invoke-StepGit init -q
+    $null = Invoke-StepGit config core.autocrlf false
+    $null = Invoke-StepGit config user.name 'Acceptance check'
+    $null = Invoke-StepGit config user.email 'acceptance@example.invalid'
     $file = Join-Path $path 'limit.cs'
     $lines = @('return x < 16;') + (2..11 | ForEach-Object { "// note $_" }) + @('return y < 8;')
     [IO.File]::WriteAllText($file, ($lines -join "`n") + "`n")
-    Invoke-StepGit add -- limit.cs
-    Invoke-StepGit commit -qm 'Baseline'
+    $null = Invoke-StepGit add -- limit.cs
+    $null = Invoke-StepGit commit -qm 'Baseline'
     $lines[0] = 'return x <= 16;'
     $lines[11] = 'return y <= 8;'
     [IO.File]::WriteAllText($file, ($lines -join "`n") + "`n")
-    Invoke-StepGit add -- limit.cs
+    $null = Invoke-StepGit add -- limit.cs
     [IO.File]::AppendAllText($file, "// not staged`n")
     [IO.File]::WriteAllText((Join-Path $path 'notes.txt'), 'Untracked and never shared.')
-    $path
+    $revision = Invoke-StepGit rev-parse HEAD
+    if ($revision -isnot [string] -or $revision -cnotmatch '\A[0-9a-f]{40}([0-9a-f]{24})?\z') { throw 'git rev-parse did not return one revision. Step 3 stopped here.' }
+    $files = @(& $fingerprint $path)
+    # Nothing is kept unless every step above worked.
+    [pscustomobject]@{ Repo = $path; Head = $revision; Before = $files }
 }
-if ($repo) {
-    $head = git -C $repo rev-parse HEAD
-    $before = & $fingerprint
+if ($created) {
+    $repo, $head, $before = $created.Repo, $created.Head, $created.Before
     "Created $repo"
 }
 ```
 
-It prints the new folder's path. Use that folder in step 5. If it shows an error instead, record the message and stop. It may leave an empty new folder, which you can delete.
+It prints the new folder's path. Use that folder in step 5. If it shows an error instead, record the message and stop. After an error, `$repo`, `$head` and `$before` are empty, even if an earlier attempt in this window worked, so step 9 removes nothing. It may leave a new folder, which you can delete.
 
 `$before` is a fingerprint of every file in the repository, including Git's own files. Do not run any Git command in this folder until step 9, because some Git commands rewrite the index.
 
@@ -140,7 +149,7 @@ Saved reviews with replies, disagreements and a synthesis cannot appear here, be
 With the Poe window closed, run:
 
 ```powershell
-Compare-Object $before (& $fingerprint)
+Compare-Object $before (& $fingerprint $repo)
 ```
 
 It should print nothing. Anything printed is a file that changed during the review. Record it and stop.

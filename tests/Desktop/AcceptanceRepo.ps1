@@ -2,8 +2,11 @@
 # Offline checks for the disposable repository commands in docs/collaboration/desktop-acceptance.md. The commands are
 # read from the guide's step 3 and step 9 blocks, not copied, and run one top-level statement at a time, carrying on
 # after an error, as a console does with pasted lines. Each case uses a fake profile and starts in another repository
-# with staged work. Step 3 must only ever create a new folder, stop at the first failure and change nothing that
-# already existed, and step 9 must remove only the folder that step 3 created. Runs on Linux and Windows.
+# with staged work, in a child with no Git settings of its own. Step 3 must only ever create a new folder, stop at the
+# first failure, including its last Git call and the fingerprint, and change nothing that already existed. It must
+# refuse inherited Git settings that point at another repository before creating anything, and leave them set. Step 3
+# keeps a path, revision and fingerprint only when everything worked, and step 9 must remove only the folder that step 3
+# created. Runs on Linux and Windows.
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
@@ -77,7 +80,9 @@ function Get-GitState([string]$Directory) {
 }
 
 function Test-Same($Before, $After) {
-    (Compare-Object @($Before) @($After) -SyncWindow 0 -CaseSensitive | Measure-Object).Count -eq 0
+    $old = @($Before | Where-Object { $null -ne $_ })
+    $new = @($After | Where-Object { $null -ne $_ })
+    $old.Count -eq $new.Count -and ($old.Count -eq 0 -or (Compare-Object $old $new -SyncWindow 0 -CaseSensitive | Measure-Object).Count -eq 0)
 }
 
 $runner = @'
@@ -141,6 +146,8 @@ try {
         $info.UseShellExecute = $false
         $info.RedirectStandardOutput = $info.RedirectStandardError = $true
         $info.WorkingDirectory = $Case.Current
+        # Start from a window with no Git settings of its own, as a new console would have. A case sets any it needs in a block.
+        foreach ($name in @($info.Environment.Keys | Where-Object { $_ -like 'GIT_*' })) { [void]$info.Environment.Remove($name) }
         foreach ($name in 'USERPROFILE', 'HOME') { $info.Environment[$name] = $Case.Profile }
         foreach ($name in 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME') { $info.Environment[$name] = Join-Path $Case.Root $name }
         $info.Environment['GIT_CONFIG_NOSYSTEM'] = '1'
@@ -232,6 +239,78 @@ function git {
     Assert-Steps ((Test-Same $profileTree (Get-ProfileTree $case @($new[0]))) -and (Test-Same $profileGit (Get-GitState $case.Profile)) -and
         (Test-Same $currentTree (Get-Tree $case.Current))) 'no commit, config or file reached the surrounding profile repository or the current one'
     Assert-Steps ($runs[2].Output -join ' ' -match 'Not removed') 'step 9 removes nothing after a failed init'
+
+    # Late failures: Git's last call stops or returns no revision, or a file cannot be hashed. Step 3 must not report
+    # success, and step 9 must find nothing to remove.
+    $fixtureGit = @'
+$fixtureGit = (Get-Command -Name git -CommandType Application -TotalCount 1).Source
+function git { if ($args -contains 'rev-parse') { $global:LASTEXITCODE = REVPARSE; return }; & $fixtureGit @args }
+'@
+    $late = [ordered]@{
+        'git rev-parse stops with exit code 88' = @{ Prelude = $fixtureGit.Replace('REVPARSE', '88'); Message = 'exit code 88' }
+        'git rev-parse returns no revision' = @{ Prelude = $fixtureGit.Replace('REVPARSE', '0'); Message = 'did not return one revision' }
+        'a file cannot be hashed' = @{
+            Prelude = 'function Get-FileHash { [CmdletBinding()] param([Parameter(ValueFromPipeline)] $InputObject) process { Write-Error ''Fixture hash failure'' } }'
+            Message = 'Fixture hash failure'
+        }
+    }
+    foreach ($label in $late.Keys) {
+        $case = New-Case "late $($late[$label].Message)"
+        $currentTree = Get-Tree $case.Current
+        $prelude = Join-Path $case.Root 'prelude.ps1'
+        [IO.File]::WriteAllText($prelude, $late[$label].Prelude)
+        $runs = Invoke-Steps $case $prelude, $blockFiles.create, $blockFiles.cleanup
+        Assert-Steps ($null -eq $runs[1].Repo -and !$runs[1].Head -and !$runs[1].Before -and !($runs[1].Output -match 'Created') -and
+            ($runs[1].Failures -join ' ').Contains($late[$label].Message) -and $runs[2].Output -join ' ' -match 'Not removed' -and
+            (Test-Same $currentTree (Get-Tree $case.Current))) "when $label, step 3 reports no path, revision or fingerprint and step 9 removes nothing"
+    }
+
+    # A failure after an earlier success in the same window must not leave the earlier path, revision or fingerprint behind.
+    $case = New-Case 'late failure after success'
+    $prelude = Join-Path $case.Root 'prelude.ps1'
+    [IO.File]::WriteAllText($prelude, $late['git rev-parse stops with exit code 88'].Prelude)
+    $runs = Invoke-Steps $case $blockFiles.create, $prelude, $blockFiles.create, $blockFiles.cleanup
+    Assert-Steps ($runs[0].Repo -and $null -eq $runs[2].Repo -and !$runs[2].Head -and !$runs[2].Before -and
+        $runs[3].Output -join ' ' -match 'Not removed' -and [IO.Directory]::Exists($runs[0].Repo)) 'a failed second run clears the first run''s path, revision and fingerprint, and step 9 removes nothing'
+
+    # A file that cannot be hashed in step 9 stops the comparison with one error instead of listing differences.
+    $case = New-Case 'step 9 hash failure'
+    $prelude = Join-Path $case.Root 'prelude.ps1'
+    [IO.File]::WriteAllText($prelude, $late['a file cannot be hashed'].Prelude)
+    $runs = Invoke-Steps $case $blockFiles.create, $prelude, $blockFiles.compare
+    Assert-Steps ($runs[0].Repo -and !$runs[2].Output.Count -and $runs[2].Failures.Count -eq 1 -and
+        $runs[2].Failures[0].Contains('Fixture hash failure')) 'a file that cannot be hashed stops the step 9 comparison with one error and no list of differences'
+
+    # Git settings inherited from the window that point at another repository: step 3 refuses before creating anything,
+    # leaves the setting as it was, and the other repository keeps its files, index, HEAD and config.
+    foreach ($name in 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_COUNT') {
+        $case = New-Case "inherited $name"
+        $sentinel = Join-Path $case.Root 'sentinel'
+        New-StagedRepository $sentinel
+        Invoke-FixtureGit $sentinel config user.name Sentinel
+        $value = @{
+            GIT_DIR = Join-Path $sentinel '.git'; GIT_WORK_TREE = $sentinel; GIT_COMMON_DIR = Join-Path $sentinel '.git'
+            GIT_INDEX_FILE = Join-Path (Join-Path $sentinel '.git') 'index'; GIT_OBJECT_DIRECTORY = Join-Path (Join-Path $sentinel '.git') 'objects'
+            GIT_CONFIG_COUNT = '1'
+        }[$name]
+        $set = "`$env:$name = '$($value.Replace("'", "''"))'"
+        if ($name -eq 'GIT_CONFIG_COUNT') { $set += "`n`$env:GIT_CONFIG_KEY_0 = 'core.worktree'`n`$env:GIT_CONFIG_VALUE_0 = '$($sentinel.Replace("'", "''"))'" }
+        $prelude = Join-Path $case.Root 'prelude.ps1'
+        [IO.File]::WriteAllText($prelude, $set)
+        $show = Join-Path $case.Root 'show.ps1'
+        [IO.File]::WriteAllText($show, "`$env:$name")
+        $sentinelTree = Get-Tree $sentinel
+        $sentinelGit = Get-GitState $sentinel
+        $currentTree = Get-Tree $case.Current
+        $profileTree = Get-ProfileTree $case
+        $runs = Invoke-Steps $case $prelude, $blockFiles.create, $show, $blockFiles.cleanup
+        Assert-Steps ($null -eq $runs[1].Repo -and !$runs[1].Head -and !$runs[1].Before -and !($runs[1].Output -match 'Created') -and
+            ($runs[1].Failures -join ' ').Contains($name) -and !@(Get-NewFolders $case @()).Count -and
+            (Test-Same $profileTree (Get-ProfileTree $case))) "an inherited $name stops step 3 before it creates anything"
+        Assert-Steps ((Test-Same $sentinelTree (Get-Tree $sentinel)) -and (Test-Same $sentinelGit (Get-GitState $sentinel)) -and
+            (Test-Same $currentTree (Get-Tree $case.Current)) -and $runs[2].Output -ceq $value -and
+            $runs[3].Output -join ' ' -match 'Not removed') "with $name inherited, the repository it names keeps its files, index, HEAD and config, the setting stays, and step 9 removes nothing"
+    }
 
     # A second run in the same window makes a second folder and leaves the first alone. Step 9 removes only the second.
     $case = New-Case 'second run'
