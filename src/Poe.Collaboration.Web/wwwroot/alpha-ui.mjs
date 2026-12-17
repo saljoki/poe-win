@@ -32,6 +32,7 @@ const WITHHELD = {
 export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval = 3000 }) {
   let status = null, rooms = [], selected = null, pending = false, busy = false, active = false, handedOff = false, timer = null;
   const attempts = new AlphaAttempts();
+  const initialEmptyText = el('empty').textContent;
   const read = path => alphaRequest(path, undefined, fetcher);
   // Until the host answers, no v1 control may act: v1 handlers are parked and restored only if the feature is absent.
   const parked = [['new-room', 'onclick'], ['create', 'onsubmit'], ['compose', 'onsubmit'], ['more-rooms', 'onclick'], ['more-agents', 'onclick']]
@@ -50,21 +51,27 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   // later valid response reloads the room from the start of its transcript.
   function withhold(reason) {
     status = null; rooms = [];
-    el('prompt').value = ''; el('create').reset(); el('ready-count').textContent = '';
-    el('overview').disabled = true;
+    if (reason !== 'transport' && reason !== 'unavailable') el('prompt').value = '';
+    el('create').reset(); el('ready-count').textContent = '';
+    el('overview').disabled = true; el('new-room').disabled = true;
     if (selected) Object.assign(selected, fresh(selected.id));
     el('room-list').replaceChildren(); el('more-rooms').hidden = true;
     el('alpha-agents').replaceChildren(); el('alpha-roster').hidden = true; el('alpha-banner').hidden = true;
+    el('alpha-banner').textContent = ''; delete el('alpha-banner').dataset.runtime;
     clearRoomView();
     el('room-title').textContent = selected ? 'Room withheld' : 'Your workspace';
     el('empty').hidden = false; el('empty').textContent = 'Nothing is shown until the host sends a valid, authorized response.';
     if (el('create-dialog').open) el('create-dialog').close();
-    el('agent-options').replaceChildren();
+    el('create-error').textContent = '';
+    el('agent-options').replaceChildren(); el('create-runtime').textContent = ''; el('create-runtime').hidden = true;
+    if (active) el('mode').replaceChildren();
     el('connection').textContent = reason === 'transport' ? 'Disconnected' : 'Withheld'; el('connection').dataset.online = 'false';
     notice(WITHHELD[reason] ?? WITHHELD.invalidResponse);
   }
   function clearRoomView() {
     el('room-content').hidden = true; el('actions').replaceChildren(); el('room-mode').textContent = ''; el('room-state').hidden = true;
+    delete el('actions').dataset.roomId;
+    el('room-state').textContent = ''; el('compose-state').textContent = ''; delete el('compose').dataset.closed;
     el('room-hold').hidden = true; el('room-hold').textContent = '';
     for (const id of ['messages', 'participants', 'budget', 'events', 'disagreements']) el(id).replaceChildren();
     el('synthesis').textContent = ''; el('outcome').hidden = true; el('brief-text').textContent = ''; el('brief-edit').value = '';
@@ -92,8 +99,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     return codes.length ? [...new Set(codes)].map(c => fixed(REASON_TEXT, c)).join(' ') : 'Not available to take a seat now.';
   }
   function renderRoster() {
-    el('overview').disabled = false;
-    el('overview').setAttribute('aria-current', String(!selected));
+    el('overview').disabled = false; el('new-room').disabled = false;
+    el('overview').setAttribute('aria-current', selected ? 'false' : 'page');
     el('ready-count').textContent = status.agents.filter(selectable).length + ' of ' + status.agents.length + ' ready';
     el('alpha-agents').replaceChildren(...status.agents.map((a, index) => {
       const li = node('li', '');
@@ -112,20 +119,29 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   }
   function renderList() {
     // The detail read follows the history read. A room may finish between them.
+    const list = el('room-list');
+    const focusId = list.contains(document.activeElement) ? document.activeElement.dataset.roomId : null;
     const current = selected?.room;
     const sorted = rooms.map(r => current && same(r.id, current.id) && current.revision > r.revision ? current : r)
       .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc));
-    el('room-list').replaceChildren(...sorted.map(room => {
+    const buttons = sorted.map(room => {
       const button = node('button', room.title, 'room-link'); button.type = 'button';
-      button.setAttribute('aria-current', String(same(selected?.id, room.id)));
+      button.dataset.roomId = room.id;
+      button.setAttribute('aria-current', same(selected?.id, room.id) ? 'page' : 'false');
       button.append(node('small', [humanize(room.state), RUNTIME_TAG[room.execution], room.participants.length + ' agents'].join(' · ')));
       button.onclick = () => select(room.id);
       return button;
-    }));
+    });
+    list.replaceChildren(...buttons);
+    buttons.find(button => same(button.dataset.roomId, focusId))?.focus({ preventScroll: true });
   }
 
   function select(id) {
-    if (!validId(id) || same(id, selected?.id)) return;
+    if (!validId(id)) return;
+    if (same(id, selected?.id)) {
+      if (workspace?.getActiveSurface() !== 'collaborate') workspace?.selectSurface('collaborate');
+      return;
+    }
     workspace?.selectSurface('collaborate', false);
     selected = fresh(id.toLowerCase());
     el('overview').setAttribute('aria-current', 'false');
@@ -139,7 +155,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     selected = null; clearRoomView();
     history.replaceState(null, '', location.pathname + location.search);
     el('room-title').textContent = 'Start a roundtable'; el('empty').hidden = true;
-    el('overview').setAttribute('aria-current', 'true');
+    el('overview').setAttribute('aria-current', 'page');
     if (status) { renderList(); el('alpha-roster').hidden = false; }
   }
 
@@ -162,25 +178,37 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-title').textContent = room.title;
     el('room-mode').textContent = humanize(room.mode) + ' · ' + RUNTIME_TAG[room.execution];
     el('room-state').textContent = humanize(room.state); el('room-state').hidden = false;
+    const closed = CLOSED.includes(room.state);
+    const cancelOnly = room.state === 'paused' && STUCK_REASONS.has(room.reason);
     const lines = [];
     if (room.reason && ['paused', 'failed', 'cancelled'].includes(room.state)) lines.push(humanize(room.state) + ': ' + fixed(REASON_TEXT, room.reason) + '.');
-    if (room.state === 'paused' && STUCK_REASONS.has(room.reason)) lines.push(REASON_TEXT.stuck);
-    for (const p of room.participants) {
-      const a = agentOf(p.agentId);
-      if (a?.quota === 'held') lines.push('Usage hold on ' + seatName(room, p.agentId) + '. The room cannot resume until the owner clears it; there is no paid fallback.');
-      else if (a && !selectable(a) && !CLOSED.includes(room.state)) lines.push(seatName(room, p.agentId) + ' is not ready: ' + guidance(a));
+    if (cancelOnly) lines.push(REASON_TEXT.stuck);
+    if (!closed) {
+      for (const p of room.participants) {
+        const a = agentOf(p.agentId);
+        if (a?.quota === 'held') {
+          const label = 'Usage hold on ' + seatName(room, p.agentId) + '.';
+          lines.push(cancelOnly ? label : label + ' The room cannot resume until the owner clears it; there is no paid fallback.');
+        } else if (!cancelOnly && a && !selectable(a)) lines.push(seatName(room, p.agentId) + ' is not ready: ' + guidance(a));
+      }
     }
     el('room-hold').textContent = lines.join(' ');
     el('room-hold').hidden = !lines.length;
 
     const actions = actionsOf(room);
-    el('compose').dataset.closed = String(CLOSED.includes(room.state));
-    el('actions').replaceChildren(...['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)).map(action => {
+    const controls = el('actions');
+    const focusAction = same(controls.dataset.roomId, room.id) && controls.contains(document.activeElement)
+      ? document.activeElement.dataset.action : null;
+    controls.dataset.roomId = room.id;
+    el('compose').dataset.closed = String(closed);
+    const buttons = ['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)).map(action => {
       const button = node('button', ACTION_TEXT[action]); button.type = 'button';
+      button.dataset.action = action;
       if (action === 'start' || action === 'resume') button.className = 'primary';
       button.onclick = () => { void change(commandPath(room.id, action), {}, room); };
       return button;
-    }));
+    });
+    controls.replaceChildren(...buttons);
 
     el('brief-text').textContent = room.brief || 'No brief yet.';
     el('edit-brief').hidden = !actions.includes('editBrief') || !el('brief-form').hidden;
@@ -208,10 +236,12 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('messages').replaceChildren(...view.rows.map(m => {
       const article = document.createElement('article'); article.setAttribute('role', 'listitem');
       article.dataset.kind = m.kind;
-      article.dataset.seat = String(status.agents.findIndex(a => same(a.id, m.agentId)) % 4);
-      article.dataset.initial = Array.from(sender(room, m).trim())[0]?.toUpperCase() || '?';
-      const byline = node('div', '', 'byline'); byline.append(node('strong', sender(room, m)));
-      const agent = m.agentId ? agentOf(m.agentId) : null;
+      const index = status.agents.findIndex(a => same(a.id, m.agentId));
+      if (index >= 0) article.dataset.seat = String(index % 4);
+      const name = sender(room, m);
+      article.dataset.initial = Array.from(name.trim())[0]?.toUpperCase() || '?';
+      const byline = node('div', '', 'byline'); byline.append(node('strong', name));
+      const agent = status.agents[index];
       const runtime = agent?.mode ?? (m.agentId && room.execution !== 'mixed' ? room.execution : null);
       if (runtime) byline.append(node('small', RUNTIME_TAG[runtime], 'tag tag-' + runtime));
       if (m.toAgentId) byline.append(node('small', 'to ' + seatName(room, m.toAgentId)));
@@ -221,8 +251,9 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     }));
     el('count').textContent = view.count === 1 ? '1 message' : view.count + ' messages';
     el('messages-note').textContent = !view.rows.length ? 'No messages yet.' : view.count > view.rows.length ? 'Showing the latest ' + view.rows.length + ' messages.' : '';
-    el('compose-state').textContent = CLOSED.includes(room.state) ? 'Conversation closed' : actions.includes('steer') ? '' : 'Steering is unavailable in this state';
+    el('compose-state').textContent = closed ? 'Conversation closed' : actions.includes('steer') ? '' : 'Steering is unavailable in this state';
     toggle();
+    if (!pending) buttons.find(button => button.dataset.action === focusAction)?.focus({ preventScroll: true });
   }
   function toggle() {
     const room = selected?.room;
@@ -338,7 +369,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       ? 'At least ' + LIMITS.seatsMin + ' enrolled, eligible agents are needed. See the setup guidance beside each agent.' : '';
   }
   function openCreate() {
-    if (!status) { notice(WITHHELD.invalidResponse); return; }
+    if (!status) return;
+    el('brief').value = el('prompt').value;
     el('create-error').textContent = '';
     el('create-runtime').textContent = RUNTIME_TEXT[status.runtime]; el('create-runtime').hidden = false;
     el('participants-legend').textContent = 'Participants (' + LIMITS.seatsMin + '–' + LIMITS.seatsMax + ')';
@@ -407,13 +439,9 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('start-brief').onsubmit = event => {
       event.preventDefault();
       if (!el('prompt').value.trim()) { el('prompt').focus(); return; }
-      el('brief').value = el('prompt').value;
       openCreate();
     };
-    el('new-room').onclick = () => {
-      el('brief').value = el('prompt').value;
-      openCreate();
-    };
+    el('new-room').onclick = openCreate;
     el('create').onsubmit = submitCreate;
     el('more-rooms').onclick = null; el('more-rooms').hidden = true;
     el('more-agents').hidden = true;
@@ -442,6 +470,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function handOff() {
     handedOff = true; if (timer) clearInterval(timer);
     if (active) { withhold('invalidResponse'); return; } // The feature disappeared under a running dashboard: show nothing.
+    notice(''); el('new-room').disabled = false; el('empty').textContent = initialEmptyText;
     for (const [target, k, handler] of parked) target[k] = handler;
     startV1();
   }

@@ -98,7 +98,7 @@ button { font-size:.88rem; border-radius:6px; }
 .rail nav { border-top:1px solid #323d4f; padding-top:.45rem; }
 .room-link { width:100%; display:block; overflow-wrap:anywhere; font-size:.84rem; margin:.15rem 0; }
 .room-link:hover,#overview:hover,#more-rooms:hover { background:#253346; }
-.room-link[aria-current=true],#overview[aria-current=true] { color:white; background:#303e54; }
+.room-link[aria-current=page],#overview[aria-current=page] { color:white; background:#303e54; }
 .room-link small,.no-history { color:#afbdd1; display:block; font-size:.76rem; margin-top:.28rem; font-weight:400; }
 .no-history { margin:.5rem .65rem; line-height:1.65; }
 #room-list:not(:empty)+.no-history { display:none; }
@@ -404,6 +404,9 @@ legend {
   .heading {
     padding:1.3rem 0;
   }
+  [data-alpha=on] .heading>div:first-child {
+    flex-basis:100%;
+  }
   .heading .actions {
     justify-content:flex-start;
   }
@@ -534,7 +537,7 @@ body:not([data-alpha=on]) [data-alpha-only] { display:none; }
 .availability { position:absolute; top:1.1rem; right:0; font-weight:550; font-size:.79rem; color:var(--muted); }
 [data-ready=true] .availability { color:#16664d; }
 [data-ready=true] .availability::before { background:#20a477; }
-[data-seat] { --tint:#edf1f6; --letter:#46576f; }
+[data-initial] { --tint:#edf1f6; --letter:#46576f; }
 [data-seat="0"] { --tint:#e5eeff; --letter:#274fc0; }
 [data-seat="1"] { --tint:#f1eaff; --letter:#7041a5; }
 [data-seat="2"] { --tint:#def4ef; --letter:#16664d; }
@@ -545,7 +548,7 @@ body:not([data-alpha=on]) [data-alpha-only] { display:none; }
   background:var(--tint); color:var(--letter); border-radius:9px;
 }
 .conversation { min-width:0; }
-#messages article[data-seat] { position:relative; padding-left:3.05rem; }
+#messages article[data-initial] { position:relative; padding-left:3.05rem; }
 #messages .body { line-height:1.65; }
 #messages-note:empty { display:none; }
 #outcome { padding:1.1rem 1.25rem; border-left:3px solid var(--accent); background:#f3f7fe; margin-bottom:1.7rem; overflow-wrap:anywhere; }
@@ -584,7 +587,7 @@ body:not([data-alpha=on]) [data-alpha-only] { display:none; }
   #starters { margin-bottom:1.55rem; }
   #alpha-agents li[data-seat] { padding-right:0; }
   .availability { position:static; display:block; margin-top:.35rem; }
-  #messages article[data-seat] { padding-left:2.6rem; }
+  #messages article[data-initial] { padding-left:2.6rem; }
   .agent-option { grid-template-columns:minmax(0,1fr); }
   #create fieldset { min-width:0; }
 }

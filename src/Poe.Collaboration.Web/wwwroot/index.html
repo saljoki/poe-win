@@ -33,7 +33,7 @@
       <div id="alpha-roster" hidden>
         <form id="start-brief">
           <label class="sr-only" for="prompt">Discussion brief</label>
-          <textarea id="prompt" rows="3" placeholder="Describe a decision, a proposed change or a question for the room…" required></textarea>
+          <textarea id="prompt" rows="3" autocomplete="off" placeholder="Describe a decision, a proposed change or a question for the room…" required></textarea>
           <div class="submit-row">
             <span>Use non-sensitive text only</span>
             <button class="primary" type="submit">Choose participants <span aria-hidden="true">→</span></button>
@@ -85,7 +85,7 @@
     <label for="title">Room name</label><input id="title" required maxlength="256" autocomplete="off">
     <label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option></select>
     <p id="create-runtime" class="placeholder" hidden></p>
-    <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="4" placeholder="What should the agents assess? Non-sensitive text only: no keys, tokens or client data."></textarea></div>
+    <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="4" autocomplete="off" placeholder="What should the agents assess? Non-sensitive text only: no keys, tokens or client data."></textarea></div>
     <fieldset><legend id="participants-legend">Participants</legend><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
     <div id="deadline-field" data-alpha-only><label for="deadline">Deadline (minutes after start)</label><input type="number" id="deadline" min="1" max="60" value="30"></div>
     <fieldset id="budget-fields" data-v1-only><legend>Room budget</legend><div class="form-grid">

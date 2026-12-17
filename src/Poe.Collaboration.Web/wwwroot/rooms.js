@@ -54,7 +54,7 @@ function renderList() {
   listStamp = signature;
   const buttons = rooms.map(room => {
     const button = text('button',room.title,'room-link'); button.type = 'button';
-    button.setAttribute('aria-current',String(selected?.id===room.roomId)); button.append(text('small',label(room.state)));
+    button.setAttribute('aria-current',selected?.id===room.roomId ? 'page' : 'false'); button.append(text('small',label(room.state)));
     button.onclick = () => select(room.roomId); return button;
   });
   el('room-list').replaceChildren(...buttons);
