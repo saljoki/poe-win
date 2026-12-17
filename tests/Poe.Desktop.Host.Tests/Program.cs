@@ -19,10 +19,22 @@ if (args.Length == 0)
     await child.WaitForExitAsync();
     return child.ExitCode;
 }
-if (args is ["--stand-in", var provider])
+if (args is ["--stand-in", var provider, var standInParent, var standInMode])
 {
     var request = JsonSerializer.Deserialize<TurnRequest>(await Console.In.ReadToEndAsync())!;
     request.Validate();
+    // Test-only launch evidence: one line per stand-in process, written before any answer exists.
+    File.AppendAllText(Path.Combine(standInParent, "launches.txt"), $"{provider} {request.Purpose}\n");
+    if (standInMode == "gated")
+    {
+        // Hold the turn open until the journey releases it, so it can close or kill the host mid-turn.
+        var release = Path.Combine(standInParent, "release");
+        for (var waited = 0; !File.Exists(release); waited += 50)
+        {
+            if (waited > 40_000) return 9;
+            await Task.Delay(50);
+        }
+    }
     var evidence = request.Context.Messages.Single(m => m.Kind == MessageKind.Evidence).Content;
     if (request.Role != provider || !evidence.Contains("+return x <= 16;") ||
         evidence.Contains("UNSTAGED") || evidence.Contains("UNTRACKED") ||
@@ -46,12 +58,12 @@ try
     var directory = DesktopSession.PrivateChild(parent, "History");
     var owner = new Caller(new Guid("14f074b8-6d76-411c-84a8-6909cd1b7831"));
     DesktopSeatEnrollment[] seats = mode == "history" ? [] :
-        [new Fixture(NativeSeatProvider.Claude, mode).Enrollment, new Fixture(NativeSeatProvider.Codex, mode).Enrollment];
+        [new Fixture(NativeSeatProvider.Claude, mode, parent).Enrollment, new Fixture(NativeSeatProvider.Codex, mode, parent).Enrollment];
     return await DesktopSession.RunAsync(directory, owner, seats);
 }
 catch (Exception e) when (e is not OutOfMemoryException) { return 4; }
 
-sealed class Fixture(NativeSeatProvider provider, string mode) : INativeSeat
+sealed class Fixture(NativeSeatProvider provider, string mode, string parent) : INativeSeat
 {
     public NativeSeatProvider Provider => provider;
     public Guid AgentId => provider == NativeSeatProvider.Claude
@@ -75,7 +87,7 @@ sealed class Fixture(NativeSeatProvider provider, string mode) : INativeSeat
         {
             UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true,
             StandardInputEncoding = new UTF8Encoding(false), CreateNoWindow = true,
-            ArgumentList = { "--stand-in", Provider.ToString() }
+            ArgumentList = { "--stand-in", Provider.ToString(), parent, mode }
         };
         using var process = Process.Start(info)!;
         try

@@ -12,14 +12,15 @@
 <a class="skip" href="#room-title">Skip to conversation</a>
 <div class="shell">
   <aside class="rail" aria-label="Room navigation">
-    <header class="brand"><span class="mark" aria-hidden="true">P</span><span>Poe <b>Rooms</b></span></header>
+    <header class="brand"><span class="mark" aria-hidden="true"></span><span>Poe <b>Rooms</b></span></header>
     <button id="new-room" class="primary new" type="button"><span aria-hidden="true">＋</span> New room</button>
-    <nav aria-labelledby="rooms-label"><h2 id="rooms-label">Your rooms</h2><div id="room-list"></div><button id="more-rooms" type="button" hidden>More rooms</button></nav>
+    <button id="overview" type="button" data-alpha-only>Room overview</button>
+    <nav aria-labelledby="rooms-label"><h2 id="rooms-label">History</h2><div id="room-list"></div><p class="no-history" data-alpha-only>Your saved conversations will appear here.</p><button id="more-rooms" type="button" hidden>More rooms</button></nav>
     <div class="connection" id="connection" role="status">Connecting</div>
   </aside>
   <main>
-    <header class="top"><span>Workspace <span aria-hidden="true">/</span> <span id="surface-crumb">Collaborate</span></span><span id="room-state" class="pill" hidden></span></header>
-    <div id="workspace-tabs" class="surface-tabs" role="tablist" aria-label="Workspace surfaces"></div>
+    <header class="top"><span id="surface-crumb" class="sr-only">Collaborate</span>
+      <div id="workspace-tabs" class="surface-tabs" role="tablist" aria-label="Workspace surfaces"></div><span id="room-state" class="pill" hidden></span></header>
     <p id="alpha-banner" class="alpha-banner" role="note" hidden></p>
     <div id="notice" role="alert" hidden></div>
     <div id="panel-collaborate" role="tabpanel" aria-labelledby="tab-collaborate">
@@ -29,9 +30,28 @@
       </div>
       <p id="room-hold" class="room-hold" role="status" hidden></p>
       <p id="empty" hidden>Select a room or create one to start a conversation.</p>
-      <section id="alpha-roster" class="surface-card" aria-labelledby="roster-title" hidden><h2 id="roster-title">Agents on this host</h2><ul id="alpha-agents" class="plain-list"></ul></section>
+      <div id="alpha-roster" hidden>
+        <form id="start-brief">
+          <label class="sr-only" for="prompt">Discussion brief</label>
+          <textarea id="prompt" rows="3" autocomplete="off" placeholder="Describe a decision, a proposed change or a question for the room…" required></textarea>
+          <div class="submit-row">
+            <span>Use non-sensitive text only</span>
+            <button class="primary" type="submit">Choose participants <span aria-hidden="true">→</span></button>
+          </div>
+        </form>
+        <div id="starters" role="group" aria-label="Brief starters">
+          <button type="button" data-topic="review"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m6 5-5 5 5 5m8-10 5 5-5 5M12 2 8 18"/></svg>Review a change</button>
+          <button type="button" data-topic="compare"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 6h14l-4-4m4 12H3l4 4"/></svg>Compare options</button>
+          <button type="button" data-topic="risk"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 2 1 18h18ZM10 8v4m0 3v.2"/></svg>Find risks</button>
+        </div>
+        <section aria-labelledby="roster-title">
+          <div class="section-heading"><h2 id="roster-title">Agents on this host</h2><span id="ready-count"></span></div>
+          <ul id="alpha-agents" class="plain-list"></ul>
+        </section>
+      </div>
       <div id="room-content" class="room-content" hidden>
         <section class="conversation" aria-label="Conversation">
+          <section id="outcome" hidden><h2>Final synthesis</h2><p id="synthesis"></p><h3>Unresolved disagreements</h3><ul id="disagreements"></ul></section>
           <div class="section-heading"><h2>Conversation</h2><span id="count" role="status" aria-live="polite"></span></div>
           <p id="messages-note" class="placeholder"></p>
           <div id="messages" role="list"></div>
@@ -48,7 +68,7 @@
               <div class="submit-row"><button type="button" id="brief-discard">Discard changes</button><button type="submit" class="primary">Save brief</button></div></form></section>
           <section><h2>Participants</h2><ul id="participants"></ul></section>
           <section><h2>Room budget</h2><dl id="budget"></dl></section>
-          <section id="outcome" hidden><h2>Final synthesis</h2><p id="synthesis"></p><h3>Unresolved disagreements</h3><ul id="disagreements"></ul></section>
+
           <section data-v1-only><h2>Activity</h2><ol id="events"></ol></section>
           <div id="workspace-summary"></div>
         </aside>
@@ -65,7 +85,7 @@
     <label for="title">Room name</label><input id="title" required maxlength="256" autocomplete="off">
     <label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option></select>
     <p id="create-runtime" class="placeholder" hidden></p>
-    <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="4" placeholder="What should the agents assess? Non-sensitive text only: no keys, tokens or client data."></textarea></div>
+    <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="4" autocomplete="off" placeholder="What should the agents assess? Non-sensitive text only: no keys, tokens or client data."></textarea></div>
     <fieldset><legend id="participants-legend">Participants</legend><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
     <div id="deadline-field" data-alpha-only><label for="deadline">Deadline (minutes after start)</label><input type="number" id="deadline" min="1" max="60" value="30"></div>
     <fieldset id="budget-fields" data-v1-only><legend>Room budget</legend><div class="form-grid">

@@ -22,6 +22,13 @@ if ($LASTEXITCODE) { throw 'Session controls failed' }
 
 The combined drill creates a disposable repository and stages an inclusive upper bound in place of an exclusive comparison. It leaves a second change unstaged and a private file untracked. Only the staged change should appear in the five turns. The reviewers are deterministic test implementations of INativeSeat. The drill checks the approved context in each turn, reopens synthesis without providers, verifies the index and tracked file hashes and removes the fixture. It cannot validate a real model's ability to find the defect.
 
+## Closing, reopening and held reviewers
+
+- Closing the window during a turn keeps it open with "Finishing the current turn before closing". Nothing new is sent. Once the turn settles, the window ends the host's input. The host pauses a running review and exits, and then the window closes. Closing again detaches straight away.
+- Only one host can use a private history at a time. A second host exits with code 5 before reading any request. The window sends the same request again once a second for up to two minutes, then asks you to close the other window.
+- If the host is stopped by force during a turn (Task Manager, a crash or a restart), the result of that turn is unknown. On reopening, the review is paused and only cancel is available. That reviewer is shown as held, with a plain explanation. Poe never sends the uncertain turn again, and this version has no way to release the hold.
+- The window shows plain sentences instead of internal reason codes. The follow-up panel says that both reviewers receive a follow-up word for word.
+
 ## Integration requirements
 
 - Open one DesktopRoundtable per private desktop data directory with a stable operator identity. Keep this directory separate from the installed service. It retains the reviewed content, repository location, participants and replies. Use disposable non-sensitive content for the pilot.

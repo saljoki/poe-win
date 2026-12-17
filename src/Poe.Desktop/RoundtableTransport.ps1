@@ -46,6 +46,11 @@ function Start-PoeRoundtableExchange {
 
 function Receive-PoeRoundtableExchange {
     $pending = $roundtable.Pending
+    # The host exits with 5 before reading a request while another window's host still owns private history.
+    if ($pending.Read.IsCompletedSuccessfully -and $null -eq $pending.Read.Result -and $null -ne $roundtable.Process -and
+        $roundtable.Process.WaitForExit(2000) -and $roundtable.Process.ExitCode -eq 5) {
+        return 'busy'
+    }
     if (!$pending.Write.IsCompleted -or !$pending.Read.IsCompleted) {
         if ([Environment]::TickCount64 -ge $pending.Deadline) { throw 'The review host stopped responding.' }
         return
@@ -60,6 +65,25 @@ function Receive-PoeRoundtableExchange {
     $response = [Newtonsoft.Json.JsonConvert]::DeserializeObject[System.Dynamic.ExpandoObject]($line, $settings)
     if ($null -eq $response) { throw 'Invalid review host response.' }
     return ,$response
+}
+
+function Test-PoeRoundtableHostRunning {
+    $null -ne $roundtable.Process -and !$roundtable.Process.HasExited
+}
+
+function Stop-PoeRoundtableHost {
+    # Ending stdin lets the host pause a running review and release private history before it exits.
+    if ($null -eq $roundtable.Process) { return }
+    try { $roundtable.Process.StandardInput.BaseStream.Dispose() }
+    catch [IO.IOException] { }
+}
+
+function Reset-PoeRoundtableHost {
+    # A busy host exited without reading the request. Forget it so the same request can be sent to a new host.
+    $roundtable.Pending = $null
+    $process = $roundtable.Process
+    $roundtable.Process = $null
+    if ($null -ne $process) { $process.Dispose() }
 }
 
 function Close-PoeRoundtableExchange {

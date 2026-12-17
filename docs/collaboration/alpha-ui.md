@@ -1,7 +1,11 @@
 # Alpha dashboard (A04, #177)
 
-The Alpha 0.1 room workflow runs inside the existing Rooms workspace (`/collaboration/`). There is no second app and
-no redesign: the same rail, Collaborate panel, conversation, details column and create dialog are reused.
+The Alpha 0.1 room workflow runs inside the existing Rooms workspace (`/collaboration/`). Use **Room overview**
+to start a Roundtable. Write the question first, then select **Choose participants**. The optional starters add a
+review, comparison or risk question ahead of your text. You can switch starters without losing that text.
+Closing the dialog returns edits to the brief. The draft survives a network interruption or temporary service
+outage. The page clears it when authorization is lost, the host refuses the session, an unexpected response arrives,
+the room is created, or the page reloads. Choosing participants makes no request to create or start a room.
 
 ## When it is active
 
@@ -10,7 +14,7 @@ On load the page asks `GET /api/v2/collaboration/availability`. That is the A01 
 
 | Answer | Dashboard |
 |---|---|
-| 404 (feature off: route not mapped) | The unchanged v1 Rooms controller runs. No alpha text, brief field or controls appear. |
+| 404 (feature off: route not mapped) | The v1 Rooms controller runs in the shared layout, with History in the rail and the final synthesis above the conversation. |
 | A valid availability answer | The alpha controller takes over the Collaborate panel. The v1 workspace summary, budget fields and activity list are hidden. |
 | 401, 403, 503, transport loss or a malformed answer | Nothing protected is shown. The page keeps asking every 3 s, and v1 controls are parked until the host answers. |
 
@@ -48,7 +52,8 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    Cancel** and no steering. It does this even if the host still lists resume, because the next claim would be refused.
    After `peer.usageLimited` or `peer.authRequired`, that room's seats stay unselectable for the rest of the page
    session, even if `/agents` still reports them available. Any agent `reason` code also blocks selection.
-6. **Outcome.** The synthesis, plus disagreements with the seat that holds each one.
+6. **Outcome.** The synthesis and any disagreements appear above the conversation. Each disagreement names
+   the participant who raised it. Finished rooms hide the steering box.
 7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
    back paused. Selecting it reopens its brief, transcript and outcome.
 
@@ -66,9 +71,9 @@ host's reason.
   to a non-seat, a steer with an author, or an answer without one.
 - **Withhold on failure.** On 401, 403, 503, transport loss, a malformed answer, or a command receipt whose revision
   does not pass the revision it was sent against, the page clears and forgets every room title, brief, message,
-  catalog entry and outcome. It keeps only the selected room id, so a later valid answer reloads that room from
-  `after=0`. If the feature disappears under a running alpha page (404), the page withholds everything and does not
-  fall back to v1.
+  catalog entry and outcome it received from the host. It keeps the selected room id so a later valid answer reloads
+  that room from `after=0`. If the feature disappears under a running alpha page (404), the page withholds everything
+  and does not fall back to v1.
 - **Idempotency.** A request's UUID key and its exact data stay together until a definite answer arrives. After an
   ambiguous outcome (transport loss, `unavailable`, malformed reply), a retry resends the same body. A changed command
   or a new revision gets a new key. A second submission while a request is pending is ignored.
