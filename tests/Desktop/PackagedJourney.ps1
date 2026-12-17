@@ -105,6 +105,10 @@ try {
         $other.Dispose()
     }
     $request = @{op='preview';repository=$repo;scope='Staged';agents=@($status.agents.id);context=$context;focus=$focus}
+    $dated = $request.Clone()
+    $dated.focus = '2026-12-25T00:00:00Z'
+    $dated.context = (New-PoeReviewBrief -Source $source -Focus $dated.focus).Text
+    Assert-Review ((Send-Request $dated).preview.context -ceq $dated.context) 'timestamp focus preserved verbatim'
     $wrong = $request.Clone()
     $wrong.context += 'UNSTAGED'
     Send-Request $wrong -Refuse
@@ -124,15 +128,30 @@ try {
     Invoke-RepoGit add -- limit.cs
     [IO.File]::AppendAllText($file, "// UNSTAGED`n")
     $index = Join-Path $repo '.git/index'
-    $before = (Get-FileHash -LiteralPath $index).Hash
     $worktree = (Get-FileHash -LiteralPath $file).Hash
     $preview = (Send-Request $request).preview
     $room = (Send-Request @{op='start';digest=$preview.digest}).room
     Send-Request @{op='start';digest=$preview.digest} -Refuse
     $room = Send-Room step $room
     Assert-Review ($room.messages.Count -eq 1 -and $room.messages[0].author -eq 'Claude') 'first assessment attributed to the selected reviewer'
+    Invoke-RepoGit add -- limit.cs
+    $room = Send-Room step $room
+    Assert-Review ($room.state -eq 'Paused' -and $room.messages.Count -eq 1 -and $room.reason -match 'Restore') 'changed index pauses before the next reviewer'
+    Send-Request @{op='resume';id=$room.id;version=$room.version} -Refuse
+    [IO.File]::WriteAllText($file, "return x <= 16;`n")
+    Invoke-RepoGit add -- limit.cs
+    [IO.File]::AppendAllText($file, "// UNSTAGED`n")
+    $before = (Get-FileHash -LiteralPath $index).Hash
+    $room = Send-Room resume $room
     $paused = Send-Room pause $room
     Send-Request @{op='step';id=$room.id;version=$room.version} -Refuse
+    $blocked = (Send-Request $request).preview
+    Send-Request @{op='start';digest=$blocked.digest} -Refuse
+    Assert-Review ((Send-Request @{op='status'}).history.Count -eq 1) 'paused review blocks a second start without leaving a draft'
+    foreach ($bad in 'password=fixture-secret', "invisible$([char]0x200b)text", ('x'*4097)) {
+        Send-Request @{op='steer';id=$room.id;version=$paused.version;text=$bad} -Refuse
+    }
+    Assert-Review ((Send-Request @{op='get';id=$room.id}).room.version -eq $paused.version) 'unsafe follow-ups refused before persistence'
     $paused = Send-Room steer $paused 'Explain the precise boundary.'
     $room = Send-Room resume $paused
     for ($i = 0; $i -lt 6 -and $room.state -eq 'Running'; $i++) { $room = Send-Room step $room }
@@ -172,5 +191,5 @@ try {
         (Get-FileHash -LiteralPath $file).Hash -ceq $worktree) 'review kept index and worktree unchanged'
 } finally {
     try { Stop-SessionFixture }
-    finally { $root.Delete($true) }
+    finally { Remove-Item -LiteralPath $root.FullName -Recurse -Force }
 }

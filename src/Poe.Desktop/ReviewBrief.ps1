@@ -58,43 +58,8 @@ function New-PoeReviewBrief {
         return Refuse 'The complete review context exceeds the 16 KiB message limit. Choose smaller changes or shorten the focus.'
     }
 
-    # Advisory preflight only, never a provider grant. Include deletions and the focus.
-    $inputText = $Focus + "`n" + $Source.Patch
-    foreach ($rune in $inputText.EnumerateRunes()) {
-        $category = [Text.Rune]::GetUnicodeCategory($rune)
-        if ($category -eq [Globalization.UnicodeCategory]::Format -or
-            $category -eq [Globalization.UnicodeCategory]::LineSeparator -or
-            $category -eq [Globalization.UnicodeCategory]::ParagraphSeparator -or
-            $rune.Value -in 0x115F, 0x1160, 0x3164, 0xFFA0 -or
-            ($category -eq [Globalization.UnicodeCategory]::Control -and $rune.Value -notin 9, 10, 13)) {
-            return Refuse 'Control or invisible format characters found. Inspect the changes in your editor.'
-        }
-    }
-    $credentialValue = @'
-(?ix)
-    gh[pousr]_[a-z0-9]{20,} | github_pat_[a-z0-9_]{20,} | (?:sk-|xai-)[\w-]{20,} | AIza[\w-]{35}
-  | \b(?:AKIA|ASIA)[a-z0-9]{16}\b | \bxox[baprs]-[a-z0-9-]{10,} | \beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+
-  | \b(?:[sr]k_live_|glpat-|ya29\.)[a-z0-9._-]{12,}
-  | \bnpm_[a-z0-9]{20,}\b
-  | \bhttps?://hooks\.slack(?:-gov)?\.com/services/
-  | \b(?:https?|ftps?)://[^\s/@?#]+@
-  | -----BEGIN[ ][ A-Z0-9]*PRIVATE[ ]KEY
-  | (?:aws_secret_access_key|access_token|refresh_token|id_token|api[_-]?key|password|client[_-]?secret|accountkey)
-      ["\x27 ]*[:=]\s*["\x27]?[^\s"\x27]{8,}
-  | \bauthorization["\x27\t ]*[:,][\t ]*["\x27]?(?:bearer|basic)[\t ]+[^\s"\x27]{8,}
-'@
-    $credentialPath = @'
-(?imx)
-  ^(?: (?:diff[ ]--git[ ]|---[ ]|\+\+\+[ ]).*[/\\]
-     | (?:rename|copy)[ ](?:from|to)[ ]"?(?:.*[/\\])? )
-   (?: \.env(?:\.[^/\r\n]*)? | \.npmrc | \.git-credentials | \.aws[/\\]credentials | \.netrc | \.pypirc
-     | credentials\.json | \.kube[/\\]config | \.docker[/\\]config\.json | \.htpasswd
-     | id_rsa | id_ed25519 | id_ecdsa | id_dsa | [^/\r\n]+\.(?:pfx|pem|key|p12|jks|keystore|ppk|tfstate) )
-   ["\t ]*(?=\r?$|[ ]"?b/)
-'@
-    if ($inputText -match $credentialValue -or $Source.Patch -match $credentialPath) {
-        return Refuse 'Possible sensitive text or file. Remove it from the selection before reviewing.'
-    }
+    $reason = Get-PoeReviewRefusal -Focus $Focus -Patch $Source.Patch
+    if ($reason) { return Refuse $reason }
     if ($Source.Patch -match '(?m)^(Binary files |GIT binary patch|diff --(?:cc|combined) |@@@|(?:new|old|deleted file) mode (?:160000|120000)|index [a-f0-9.]+ (?:160000|120000))') {
         return Refuse 'The selection includes non-text or combined changes. Select ordinary text files only.'
     }
@@ -132,4 +97,48 @@ function New-PoeReviewBrief {
     if ($total -gt 30) { $findings.Add("Another $($total - 30) lines flagged.") }
     $findings.Insert(0, "$files file(s)   +$added  -$deleted   |   $total local flags")
     [pscustomobject]@{ Blocked = $false; Reason = ''; Text = $text; Checks = $findings.ToArray() }
+}
+
+function Get-PoeReviewRefusal {
+    param([string]$Focus, [string]$Patch = '')
+    if ([Text.UTF8Encoding]::new($false,$true).GetByteCount($Focus) -gt 4096) {
+        return 'Limit the review focus to 4 KiB.'
+    }
+    # Advisory preflight only, never a provider grant. Include deletions and the focus.
+    $inputText = $Focus + "`n" + $Patch
+    foreach ($rune in $inputText.EnumerateRunes()) {
+        $category = [Text.Rune]::GetUnicodeCategory($rune)
+        if ($category -eq [Globalization.UnicodeCategory]::Format -or
+            $category -eq [Globalization.UnicodeCategory]::LineSeparator -or
+            $category -eq [Globalization.UnicodeCategory]::ParagraphSeparator -or
+            $rune.Value -in 0x115F, 0x1160, 0x3164, 0xFFA0 -or
+            ($category -eq [Globalization.UnicodeCategory]::Control -and $rune.Value -notin 9, 10, 13)) {
+            return 'Control or invisible format characters found. Inspect the changes in your editor.'
+        }
+    }
+    $credentialValue = @'
+(?ix)
+    gh[pousr]_[a-z0-9]{20,} | github_pat_[a-z0-9_]{20,} | (?:sk-|xai-)[\w-]{20,} | AIza[\w-]{35}
+  | \b(?:AKIA|ASIA)[a-z0-9]{16}\b | \bxox[baprs]-[a-z0-9-]{10,} | \beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+
+  | \b(?:[sr]k_live_|glpat-|ya29\.)[a-z0-9._-]{12,}
+  | \bnpm_[a-z0-9]{20,}\b
+  | \bhttps?://hooks\.slack(?:-gov)?\.com/services/
+  | \b(?:https?|ftps?)://[^\s/@?#]+@
+  | -----BEGIN[ ][ A-Z0-9]*PRIVATE[ ]KEY
+  | (?:aws_secret_access_key|access_token|refresh_token|id_token|api[_-]?key|password|client[_-]?secret|accountkey)
+      ["\x27 ]*[:=]\s*["\x27]?[^\s"\x27]{8,}
+  | \bauthorization["\x27\t ]*[:,][\t ]*["\x27]?(?:bearer|basic)[\t ]+[^\s"\x27]{8,}
+'@
+    $credentialPath = @'
+(?imx)
+  ^(?: (?:diff[ ]--git[ ]|---[ ]|\+\+\+[ ]).*[/\\]
+     | (?:rename|copy)[ ](?:from|to)[ ]"?(?:.*[/\\])? )
+   (?: \.env(?:\.[^/\r\n]*)? | \.npmrc | \.git-credentials | \.aws[/\\]credentials | \.netrc | \.pypirc
+     | credentials\.json | \.kube[/\\]config | \.docker[/\\]config\.json | \.htpasswd
+     | id_rsa | id_ed25519 | id_ecdsa | id_dsa | [^/\r\n]+\.(?:pfx|pem|key|p12|jks|keystore|ppk|tfstate) )
+   ["\t ]*(?=\r?$|[ ]"?b/)
+'@
+    if ($inputText -match $credentialValue -or $Patch -match $credentialPath) {
+        return 'Possible sensitive text or file. Remove it from the selection before reviewing.'
+    }
 }

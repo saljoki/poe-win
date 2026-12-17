@@ -86,6 +86,7 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
                     session.pending = null;
                     var message = e switch
                     {
+                        ContractException { Code: ErrorCode.HostBusy } => "Open History and finish or cancel the active review first.",
                         ContractException { Code: ErrorCode.StaleVersion } => "The selection or room changed. Refresh and review again.",
                         ContractException { Code: ErrorCode.Unavailable } => "The snapshot or a reviewer is unavailable. Refresh and check the selection.",
                         ContractException { Code: ErrorCode.TooLarge } => "The review exceeds the room limits. Choose a smaller change.",
@@ -143,6 +144,10 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
             case "start":
                 if (approved is null || command.Digest != approved.ConsentDigest)
                     throw new ContractException(ErrorCode.Denied);
+                // This process exclusively owns the store. Do not spend a history slot on a blocked start.
+                if ((await host.ListAsync(owner, default)).Any(r =>
+                    r.State.State is PeerRoomState.Running or PeerRoomState.Paused || r.State.OpenClaim.HasValue))
+                    throw new ContractException(ErrorCode.HostBusy);
                 var draft = await host.CreateAsync(owner, approved, command.Digest, default);
                 result = await host.CommandAsync(owner, draft.Room.RoomId, draft.State.Version, Guid.NewGuid(), AlphaRoomCommand.Start, null, default);
                 break;
@@ -159,6 +164,9 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
                 }
                 else
                 {
+                    if (command.Op == "steer" && (string.IsNullOrWhiteSpace(command.Text) ||
+                        (await RunCaptureAsync(new { followUp = true, focus = command.Text }, default)).TrimEnd() != "accepted"))
+                        throw new ContractException(ErrorCode.Denied);
                     var action = Enum.Parse<AlphaRoomCommand>(command.Op, true);
                     result = await host.CommandAsync(owner, id, result.State.Version, Guid.NewGuid(), action, command.Text, default);
                 }
@@ -200,12 +208,27 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
             messages.Add(new { author, kind, text = e.Answer, disagreements = e.Disagreements.IsDefault ? [] : e.Disagreements });
         }
         return new { id = room.Room.RoomId, room.Room.Title, state = room.State.State.ToString(), room.State.Version,
-            reason = room.State.StateReason ?? "", actions = Actions(room.State), messages };
+            reason = room.State.State == PeerRoomState.Paused && room.Events[^1].Reason == PeerReasons.Interrupted
+                ? "Turn interrupted. Restore the approved Git selection to resume, or cancel."
+                : room.State.StateReason ?? "", actions = Actions(room.State), messages };
     }
 
     // A recapture always uses the scripts next to the running host. No scripts or executable names
     // are taken from the reviewed checkout. The focus and repository are data, never command arguments.
     static async Task<DesktopSnapshot> CaptureAsync(DesktopSnapshotSource source, CancellationToken ct)
+    {
+        string scope = source.Kind switch
+        {
+            DesktopSnapshotKind.StagedChanges => "Staged", DesktopSnapshotKind.TrackedWorkingTree => "WorkingTree",
+            DesktopSnapshotKind.LastCommit => "LastCommit", _ => throw new InvalidDataException()
+        };
+        var output = await RunCaptureAsync(new { repository = source.RepositoryPath, scope, focus = source.Focus, followUp = false }, ct);
+        using var result = JsonDocument.Parse(output);
+        return new(source, result.RootElement.GetProperty("fingerprint").GetString()!,
+            result.RootElement.GetProperty("context").GetString()!);
+    }
+
+    static async Task<string> RunCaptureAsync(object request, CancellationToken ct)
     {
         string? shell = Environment.GetEnvironmentVariable("POE_DESKTOP_PWSH");
         if (shell is null || !Path.IsPathFullyQualified(shell) ||
@@ -218,11 +241,6 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
             StandardInputEncoding = Utf8, StandardOutputEncoding = Utf8,
             ArgumentList = { "-NoLogo", "-NoProfile", "-NonInteractive", "-File", Path.Combine(AppContext.BaseDirectory, "Capture.ps1") }
         };
-        string scope = source.Kind switch
-        {
-            DesktopSnapshotKind.StagedChanges => "Staged", DesktopSnapshotKind.TrackedWorkingTree => "WorkingTree",
-            DesktopSnapshotKind.LastCommit => "LastCommit", _ => throw new InvalidDataException()
-        };
         using var process = Process.Start(info) ?? throw new IOException();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromSeconds(30));
@@ -230,16 +248,14 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
         {
             var drain = process.StandardError.BaseStream.CopyToAsync(Stream.Null, limit.Token);
             var read = process.StandardOutput.ReadToEndAsync(limit.Token);
-            var json = JsonSerializer.Serialize(new { repository = source.RepositoryPath, scope, focus = source.Focus }, Json);
+            var json = JsonSerializer.Serialize(request, Json);
             await process.StandardInput.WriteLineAsync(json.AsMemory(), limit.Token);
             process.StandardInput.Close();
             await process.WaitForExitAsync(limit.Token);
             await drain;
             var output = await read;
             if (process.ExitCode != 0 || output.Length > MaxLine) throw new IOException();
-            using var result = JsonDocument.Parse(output);
-            return new(source, result.RootElement.GetProperty("fingerprint").GetString()!,
-                result.RootElement.GetProperty("context").GetString()!);
+            return output;
         }
         finally
         {

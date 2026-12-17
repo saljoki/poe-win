@@ -39,7 +39,8 @@ function Start-PoeRoundtableExchange {
     $roundtable.Pending = [pscustomobject]@{
         Write = $process.StandardInput.WriteLineAsync($line)
         Read = $process.StandardOutput.ReadLineAsync()
-        Deadline = [Environment]::TickCount64 + 65000
+        # A step can recapture for 30 seconds before starting the 45-second turn.
+        Deadline = [Environment]::TickCount64 + $(if ($Request.op -eq 'step') { 105000 } else { 65000 })
     }
 }
 
