@@ -24,7 +24,7 @@ $build = [IO.Directory]::CreateTempSubdirectory('poe-desktop-build-')
 $staged = $null
 try {
     $published = Join-Path $build.FullName 'publish'
-    & dotnet publish (Join-Path $repository 'src/Poe.Desktop.Host') -r win-x64 -c Release -o $published `
+    & dotnet publish (Join-Path $repository 'src/Poe.Desktop.Host') -m:1 -r win-x64 -c Release -o $published `
         --self-contained true '-p:PublishSingleFile=true' '-p:DebugType=embedded' '-p:ContinuousIntegrationBuild=true' | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Desktop host publish failed.' }
     # PoeWin's console runtime configuration and the IIS hosting shim are build outputs for other entry points.
