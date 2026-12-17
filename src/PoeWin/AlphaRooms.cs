@@ -62,7 +62,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         service = new(store, new FixturePolicy(), Bind, SecretScan.Matches, clock, Schedule, AuthorizeStartAsync,
             cancelOnly: HasUnsuccessfulSettlement);
         // Alpha composes no native seats yet (A01, #174), so production binds none; tests bind fixture seats to A02 records.
-        holds = new(owner, service, clock, hooks?.SeatAccounts ?? []);
+        holds = new(owner, service, clock, hooks?.SeatAccounts ?? [], ProviderOf);
     }
 
     internal async Task InitializeAsync(CancellationToken ct)
@@ -149,7 +149,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                     ? entry : throw new ContractException(ErrorCode.Denied)).ToArray();
             revisions = [.. selected.Select(s => s.Revision)];
             accounts = [.. selected.Select(s => holds.AccountFor(s.AgentId, s.ProviderId))];
-            foreach (var account in accounts)
+            foreach (var account in selected.SelectMany(s => holds.AccountsFor(s.AgentId, s.ProviderId)))
                 if (await service.IsQuarantinedAsync(account, ct)) throw new ContractException(ErrorCode.Denied);
             await RequireReadyAsync(participants, ct);
         }
@@ -175,7 +175,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         foreach (var entry in entries)
         {
             if (!seats.TryGetValue(entry.AgentId, out var seat)) continue;
-            var hold = await service.GetHoldAsync(holds.AccountFor(entry.AgentId, entry.ProviderId), ct);
+            var hold = await HoldAsync(entry, ct);
             AgentStatus? observed = null;
             NativeSeatAvailability? native = null;
             if (entry.Enabled && hold is null)
@@ -235,7 +235,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         {
             if (!inventory.TryGetValue(selection.Participant.AgentId, out var entry) || !entry.Enabled ||
                 entry.Revision != selection.ExpectedRevision ||
-                await service.IsQuarantinedAsync(holds.AccountFor(entry.AgentId, entry.ProviderId), ct) ||
+                await HoldAsync(entry, ct) is not null ||
                 await holds.AvailabilityAsync(entry.AgentId, ct) is not (null or NativeSeatAvailability.Ready))
                 return controls;
         }
@@ -266,6 +266,11 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
             throw new ContractException(ErrorCode.InvalidState);
         foreach (var account in room.AccountIds)
             if (await service.IsQuarantinedAsync(account, ct)) throw new ContractException(ErrorCode.Denied);
+        // The seat may have been bound to a hold key, or re-enrolled, since the room was created (#176): check its accounts now.
+        var inventory = registry.List(owner, null, RoomApi.MaxPageSize).ToDictionary(s => s.AgentId);
+        foreach (var participant in room.Participants)
+            if (inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)
+                throw new ContractException(ErrorCode.Denied);
         // Re-admission after a released sign-in hold needs a fresh Ready from every bound native seat (#176).
         await RequireReadyAsync(room.Participants, ct);
         try
@@ -275,6 +280,22 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         catch (ContractException error) when (error.Code is ErrorCode.NotFound or ErrorCode.StaleVersion)
         { throw new ContractException(ErrorCode.Denied); }
     }
+
+    // The strongest current hold on any account the seat is or was held under (#176).
+    async Task<TurnStatus?> HoldAsync(InventoryEntry entry, CancellationToken ct)
+    {
+        TurnStatus? strongest = null;
+        foreach (var account in holds.AccountsFor(entry.AgentId, entry.ProviderId))
+            if (await service.GetHoldAsync(account, ct) is { } hold && Rank(hold) > Rank(strongest)) strongest = hold;
+        return strongest;
+        static int Rank(TurnStatus? hold) => hold switch
+        {
+            TurnStatus.Unknown => 3, TurnStatus.AuthRequired => 2, TurnStatus.UsageLimited => 1, _ => 0
+        };
+    }
+
+    Guid? ProviderOf(Guid agentId) =>
+        registry?.List(owner, null, RoomApi.MaxPageSize).FirstOrDefault(s => s.AgentId == agentId)?.ProviderId;
 
     async Task RequireReadyAsync(IEnumerable<Participant> participants, CancellationToken ct)
     {

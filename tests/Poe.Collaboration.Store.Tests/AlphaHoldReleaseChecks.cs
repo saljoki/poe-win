@@ -33,6 +33,11 @@ internal static partial class Program
             account != AlphaAccounts.FromHoldKey("claude-S-1-5-21-100-200-300-1001") &&
             account != AlphaAccounts.FromHoldKey("codex-S-1-5-21-100-200-300-1002"),
             "hold release: the account ID is a stable v8 UUID of the provider and Windows account");
+        // Codex review 7816473856, point 2: the desktop roundtable (#192) keys its own store with "desktop-seat:" digests. The
+        // namespaces stay distinct, so neither store's hold or release can name the other's account.
+        var desktop = new Guid(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("desktop-seat:" + HoldKey))
+            .AsSpan(0, 16));
+        Check(account != desktop, "hold release: the Alpha account ID is not the desktop roundtable's account ID for the same seat key");
         foreach (var bad in new[] { "", "codex", "codex-s-1-5-21-100-200-300-1001", "Codex-S-1-5-21-100-200-300-1001", "codex-S-1-5-18",
             "grok-S-1-5-21-100-200-300-1001", "codex-S-1-5-21-100-200-1001", " codex-S-1-5-21-100-200-300-1001",
             "codex-S-1-5-21-100-200-300-1001\n", "codex-S-1-5-21-0100-200-300-1001" })
