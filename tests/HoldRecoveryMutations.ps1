@@ -48,6 +48,7 @@ $mutations = @(
     M 'sign-in released without Ready' $recovery 'if (await Status(each, ct) != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);' '_ = await Status(each, ct);' @($I)
     M 'store write abandoned after the A02 clearance' $recovery 'var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, CancellationToken.None);' 'var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, ct);' @($I)
     M 'legacy provider holds ignored' $recovery 'return [.. Group(seat.Key.Id).Select(s => providerOf(s.AgentId)).OfType<Guid>().Prepend(providerId)' 'return [.. Enumerable.Empty<Guid>()' @($I)
+    M 'legacy holds not shared across the key' $recovery 'return [.. Group(seat.Key.Id).Select(s => providerOf(s.AgentId)).OfType<Guid>().Prepend(providerId)' 'return [.. Enumerable.Empty<Guid>().Prepend(providerId)' @($I)
     M 'released past a legacy hold' $recovery 'if (!(await LegacyHoldsAsync(group, ct)).IsEmpty) throw new ContractException(ErrorCode.Denied);' '' @($I)
     M 'native account keyed by provider GUID' $recovery 'Seat(agentId) is { } seat ? AlphaAccounts.FromHoldKey(seat.Key.Id) : providerId;' 'providerId;' @($I)
     M 'Start admits an unready seat' $rooms 'await RequireReadyAsync(room.Participants, ct);' '' @($I)

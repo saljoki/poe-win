@@ -659,6 +659,26 @@ internal static class AlphaHostHoldChecks
                 "hold recovery (identity): the verified release re-admits the re-enrolled seat; the legacy hold still holds its own seat");
             await app.StopAsync();
         }
+
+        // Both agents enrolled on the key once its own hold is released: the remaining legacy hold holds the account for both.
+        bench.Seats.Clear();
+        bench.Bind(0, CodexKey);
+        var sharing = bench.Bind(1, CodexKey);
+        Guid other = AlphaRooms.FixtureAgent(2);
+        await using (var app = await bench.BuildAsync(server, peer, listener = new()))
+        {
+            await app.StartAsync();
+            var owner = app.Services.GetRequiredService<Caller>();
+            var host = app.Services.GetRequiredService<AlphaRooms>();
+            var view = (await host.Holds.ListAsync(owner, default)).Single();
+            Check(!sharing.Record().Held && view.Holds is [var shown] && shown is { Releasable: false, BlockedReason: AlphaHoldRecovery.Legacy } &&
+                shown.RoomId == legacy.RoomId && shown.Sequence == legacy.Sequence &&
+                !await Selectable(host, owner, unbound) && !await Selectable(host, owner, sharing.AgentId),
+                "hold recovery (identity): with only a legacy hold left, every seat on the key stays held");
+            await ExpectCode(ErrorCode.Denied, "hold recovery (identity): a new room on another seat of that account is refused",
+                () => host.CreateAsync(owner, Guid.NewGuid(), "Shared", "Brief", [new(sharing.AgentId, "A"), new(other, "B")], 5, default));
+            await app.StopAsync();
+        }
     }
 
     // A sign-in hold leaves the A02 record clear and the seat reports Ready after a restart, so the store hold is the only
