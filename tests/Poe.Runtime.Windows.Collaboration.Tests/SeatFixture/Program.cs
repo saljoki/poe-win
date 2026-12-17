@@ -147,7 +147,8 @@ internal static class FixedSeatProbe
         if (!probe && !args.SequenceEqual(NativeInvocation.Arguments(NativeFamily.Claude))) return 3;
         using var input=new MemoryStream();
         if (!probe) await Console.OpenStandardInput().CopyToAsync(input);
-        using var child=!probe && plan.Scenario=="hold" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
+        // hold: the client waits with a descendant until it is ended. orphan: it answers and exits, leaving the descendant.
+        using var child=!probe && plan.Scenario is "hold" or "orphan" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
             {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
         bool inJob=QueryInformationJobObject(IntPtr.Zero,9,out Limits limits,(uint)Marshal.SizeOf<Limits>(),out _);
         var names=Environment.GetEnvironmentVariables().Keys.Cast<string>().Where(n=>!n.StartsWith('=')).Order(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -155,7 +156,7 @@ internal static class FixedSeatProbe
             Cwd=Environment.CurrentDirectory,Temp=Path.GetTempPath(),Names=names,InJob=inJob,Flags=limits.Basic.Flags,
             Active=limits.Basic.ActiveProcesses,ProcessBytes=(long)limits.ProcessBytes,JobBytes=(long)limits.JobBytes,
             Input=Convert.ToHexString(SHA256.HashData(input.ToArray())).ToLowerInvariant()})+"\n");
-        if (child!=null || (probe && plan.Scenario=="hang-probe")) { await Task.Delay(TimeSpan.FromMinutes(2)); return 11; }
+        if ((child!=null && plan.Scenario=="hold") || (probe && plan.Scenario=="hang-probe")) { await Task.Delay(TimeSpan.FromMinutes(2)); return 11; }
         using var stdout=Console.OpenStandardOutput();
         if (plan.Scenario=="flood")
         {

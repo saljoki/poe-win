@@ -82,6 +82,9 @@ internal static class AttendedLoginChecks
             check(ReadClaude(Claude(r => r[field] = null)).State == AttendedLoginState.Subscription,
                 "attended probe claude: " + field + " null is accepted");
         }
+        // The client reports the absence of an API key as the word "none"; only that word, in that case, stands for false.
+        check(ReadClaude(Claude(r => r["apiKeySource"] = "none")).State == AttendedLoginState.Subscription,
+            "attended probe claude: apiKeySource \"none\" is accepted as no key");
         check(ReadClaude(Claude(r => { r["planTier"] = "x"; r["storedClaudeAiLogin"] = true; r["future"] = new JsonObject { ["a"] = 1 }; }))
             .State == AttendedLoginState.Subscription, "attended probe claude: fields the reader does not use are ignored");
         check(ReadClaude("""{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}""", exit: 1).State == AttendedLoginState.SignedOut,
@@ -142,7 +145,10 @@ internal static class AttendedLoginChecks
             cases.Add((field + " true", Claude(r => r[field] = true), 0, null, false));
             cases.Add((field + " named", Claude(r => r[field] = "ANTHROPIC_API_KEY"), 0, null, false));
             cases.Add((field + " listed", Claude(r => r[field] = new JsonArray("firstParty", "bedrock")), 0, null, false));
+            if (field != "apiKeySource") cases.Add((field + " none", Claude(r => r[field] = "none"), 0, null, false));
         }
+        foreach (var source in new[] { "None", "NONE", " none", "none ", "", "/login managed key", "apiKeyHelper", "ANTHROPIC_AUTH_TOKEN" })
+            cases.Add(("apiKeySource '" + source + "'", Claude(r => r["apiKeySource"] = source), 0, null, false));
         foreach (var (name, stdout, exit, secret, overflow) in cases)
             check(ReadClaude(stdout, exit, secret, overflow) is { State: AttendedLoginState.Unverified, Plan: null, EndsUtc: null, AccountKey: null },
                 "attended probe claude: unverified with " + name);

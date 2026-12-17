@@ -38,16 +38,29 @@ internal interface IAttendedPlatform
 }
 
 // The child's whole environment. An allow-list: the operator's own profile folders, so the client finds its own sign-in,
-// a private scratch for TEMP, and the fixed variables of SeatEnvironment. No host variable is inherited, so no API key,
-// token, base URL, profile selector, config directory or proxy reaches the client (desktop-providers.md, Environment).
+// a private scratch for TEMP, the fixed variables of SeatEnvironment and the attended-only ones below. No host variable is
+// inherited, so no API key, token, base URL, profile selector, config directory or proxy reaches the client
+// (desktop-providers.md, Environment).
 internal static class AttendedEnvironment
 {
+    // Decision 28 applied to the attended seat only: documented, fixed values. An isolated seat's profile is empty, so it needs
+    // neither; here the profile is the operator's, and its CLAUDE.md, rules and auto memory (and any CLAUDE.md in a parent of
+    // the scratch, such as the profile root) would otherwise enter every turn as instructions.
+    internal static IReadOnlyDictionary<string, string> Fixed(NativeFamily family) => family switch {
+        NativeFamily.Claude => new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+            ["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1", ["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1" },
+        NativeFamily.Codex => new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+        _ => throw new ArgumentOutOfRangeException(nameof(family))
+    };
+
     internal static Dictionary<string, string> Build(NativeFamily family, string windows, string profile, string roaming, string local, string scratch)
     {
         foreach (var path in new[] { windows, profile, roaming, local, scratch })
             if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || path.Contains('\0') || path.Contains('='))
                 throw new InvalidDataException("Invalid attended environment folder");
-        return SeatEnvironment.Build(family, windows, profile, roaming, local, scratch);
+        var values = SeatEnvironment.Build(family, windows, profile, roaming, local, scratch);
+        foreach (var (key, value) in Fixed(family)) values.Add(key, value);
+        return values;
     }
 
     internal static string Block(IReadOnlyDictionary<string, string> values) =>

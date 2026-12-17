@@ -30,7 +30,8 @@ public static class AttendedLoginProbe
     static readonly Regex OrgShape =new(@"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z", RegexOptions.CultureInvariant);
 
     // Fields that name a credential, or a sign-in that the client may use in place of the subscription (the documented
-    // credential order puts profiles and keys above /login). Any of them present and not false refuses.
+    // credential order puts profiles and keys above /login). Any of them present and not false refuses; apiKeySource may
+    // also be the exact word "none", which is how the client reports that no key is in use.
     internal static readonly string[] ClaudeRefusedFields =
         ["apiKeySource", "consoleProfileSignInOffered", "gatewaySignInOffered", "hybridSignInOffered", "forcedLoginMethod", "allowedProviders"];
 
@@ -69,7 +70,8 @@ public static class AttendedLoginProbe
             if (!loggedIn.GetBoolean()) return AttendedLogin.Unverified;
             if (Text(root, "authMethod") != "claude.ai" || Text(root, "apiProvider") != "firstParty") return AttendedLogin.Unverified;
             foreach (var name in ClaudeRefusedFields)
-                if (root.TryGetProperty(name, out var field) && field.ValueKind is not (JsonValueKind.False or JsonValueKind.Null))
+                if (root.TryGetProperty(name, out var field) && field.ValueKind is not (JsonValueKind.False or JsonValueKind.Null) &&
+                    !(name == "apiKeySource" && field.ValueKind == JsonValueKind.String && field.ValueEquals("none")))
                     return AttendedLogin.Unverified;
             if (Text(root, "subscriptionType") is not { } plan || !PlanShape.IsMatch(plan)) return AttendedLogin.Unverified;
             if (Text(root, "orgId") is not { } org || !OrgShape.IsMatch(org) || secret.Length < 16) return AttendedLogin.Unverified;

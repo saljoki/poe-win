@@ -102,8 +102,8 @@ internal static class WindowsAttendedDrill
         var runner = new WindowsAttendedRunner(ordinaryTokenOnly: false);
         string prompt = new RoomPrompt(_ => false).Render(Turn(Guid.NewGuid()));
         byte[] input = Encoding.UTF8.GetBytes(prompt);
-        string[] allowed = ["APPDATA", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "HOME",
-            "LOCALAPPDATA", "SystemRoot", "TEMP", "TMP", "USERPROFILE", "WINDIR"];
+        string[] allowed = ["APPDATA", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "HOME", "LOCALAPPDATA", "SystemRoot", "TEMP", "TMP", "USERPROFILE", "WINDIR"];
 
         // 1. One probe and one turn: the client's start as it saw it.
         using (var plant = new Plant(stage, fixture, "answer"))
@@ -151,6 +151,22 @@ internal static class WindowsAttendedDrill
             bool threw = false;
             try { await runner.TurnAsync(Launch(AttendedLaunchKind.Probe, plant.Executable, digest, sid), default); } catch (ArgumentException) { threw = true; }
             Require(threw && plant.Reports.Length == 0, "attended drill: a turn with the probe's vector is refused before any process");
+            threw = false;
+            try
+            {
+                await runner.ProbeAsync(new(AttendedLaunchKind.Probe, NativeFamily.Claude, plant.Executable, [digest], sid,
+                    NativeInvocation.Arguments(NativeFamily.Claude), []), default);
+            }
+            catch (ArgumentException) { threw = true; }
+            Require(threw && plant.Reports.Length == 0, "attended drill: a probe with the turn's vector is refused before any process");
+            // The same planted file reached through the administrative share: a network path, refused before it is opened.
+            string share = @"\\localhost\" + plant.Executable[0] + "$" + plant.Executable[2..];
+            Require(SeatJob.OnFixedDrive(plant.Executable) && !SeatJob.OnFixedDrive(share) && !SeatJob.OnFixedDrive("claude.exe") &&
+                !SeatJob.OnFixedDrive(@"\\?\" + plant.Executable), "attended drill: only a drive-letter path on a fixed disk qualifies");
+            var remote = await runner.TurnAsync(Launch(AttendedLaunchKind.Turn, share, digest, sid, input), default);
+            Require(remote.Status == TurnStatus.Denied && remote.DiagnosticCode == AttendedSeats.ClientUnqualifiedCode && plant.Reports.Length == 0 &&
+                new WindowsAttendedPlatform().Digest(share) is null,
+                "attended drill: the client reached through a network path is refused by the runner and unhashed by status");
             using var cancelled = new CancellationTokenSource();
             cancelled.Cancel();
             var early = await runner.TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), cancelled.Token);
@@ -181,6 +197,17 @@ internal static class WindowsAttendedDrill
             Require(renamed, "attended drill: during a turn the operator's profile accepts renames; the start pins were released");
             Require(seen is not null && result.Status == TurnStatus.Cancelled && Exited(seen.Pid) && Exited(seen.Child) && !Directory.Exists(seen.Cwd),
                 "attended drill: cancellation ends the client and its descendant and removes the scratch");
+        }
+
+        // 3b. A descendant that outlives a normal exit is ended, and the answer is still read.
+        using (var plant = new Plant(stage, fixture, "orphan"))
+        {
+            var watch = Stopwatch.StartNew();
+            var turn = await runner.TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), default);
+            var seen = plant.Reports.Single();
+            Require(turn.Status == TurnStatus.Success && turn.Answer == "synthetic seat response" && seen.Child != 0 &&
+                watch.Elapsed < TimeSpan.FromSeconds(60) && Exited(seen.Pid) && Exited(seen.Child) && !Directory.Exists(seen.Cwd),
+                "attended drill: after the client exits, its surviving descendant is ended, the answer is read and the scratch removed");
         }
 
         // 4. A probe that outlives its bound is refused, never guessed, and its process is ended.
@@ -237,7 +264,12 @@ internal static class WindowsAttendedDrill
         Require(platform.Contained && platform.Digest(fixture) == digest && platform.Digest(fixture) == digest && platform.Digest(stage) is null &&
             platform.Digest(fixture + ".missing") is null && string.Equals(platform.Token().Sid, sid, StringComparison.OrdinalIgnoreCase),
             "attended drill: the production platform hashes the executable, refuses folders and missing files, and reads this token");
-        _ = platform.Policy(NativeFamily.Claude, sid);
-        Require(true, "attended drill: the production policy probe reads this machine without throwing");
+        // Its policy probe sees a planted Claude managed-settings folder (this runner is disposable), and nothing once it is gone.
+        WindowsPolicyPlant.RequireNone(sid, "before the attended policy check");
+        Require(platform.Policy(NativeFamily.Claude, sid) is null, "attended drill: the production policy probe finds no managed source on a clean runner");
+        using (var planted = WindowsPolicyPlant.SettingsDirectory())
+            Require(platform.Policy(NativeFamily.Claude, sid) is { State: ManagedSourceState.Present } found && found.Source.Reason == planted.Reason,
+                "attended drill: the production policy probe sees a planted " + planted.Reason);
+        Require(platform.Policy(NativeFamily.Claude, sid) is null, "attended drill: the planted policy is removed again"); 
     }
 }

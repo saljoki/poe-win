@@ -6,9 +6,10 @@ namespace Poe.Runtime.Windows.Collaboration;
 
 // Reached only through NativeAdapter.ForAttendedSeat inside GatedSeat: the request is valid, for this agent, Roundtable, text
 // only, before its deadline, admitted durably in the seat's hold, and cancellation already carries the deadline. In order,
-// stopping at the first refusal: the static checks again; the prompt (a credential or an oversized context refuses with no
-// process); the host's approval; the login probe (one non-model process); the account binding; the approval again; then
-// exactly one turn process. No retry, no fallback, no other executable.
+// stopping at the first refusal: the prompt (a credential or an oversized context refuses with no process); the seat's turn
+// slot, waited for within the deadline; the static checks again; the host's approval; the login probe (one non-model
+// process); the account binding; the approval again; the static checks again; then exactly one turn process. No retry, no
+// fallback, no other executable.
 sealed class AttendedLauncher(AttendedSeatState state) : ITurnLauncher
 {
     static TurnResult Stop(TurnStatus status, string code) => NativeSeats.Stop(status, code);
@@ -26,6 +27,15 @@ sealed class AttendedLauncher(AttendedSeatState state) : ITurnLauncher
         try { prompt = state.Prompt.Render(request); }
         catch (ContractException error) when (error.Code is ErrorCode.Denied or ErrorCode.TooLarge)
         { return Stop(TurnStatus.Denied, error.Code == ErrorCode.Denied ? AttendedSeats.PromptRejectedCode : AttendedSeats.PromptTooLargeCode); }
+        await state.Serial.WaitAsync(cancellation);
+        try { return await InSlotAsync(request, prompt, cancellation); }
+        finally { state.Serial.Release(); }
+    }
+
+    async Task<TurnResult> InSlotAsync(TurnRequest request, string prompt, CancellationToken cancellation)
+    {
+        // The slot may have been waited for: decide again on the machine as it is now.
+        if (state.Refusal(withDigest: false) is { } refused) return Stop(TurnStatus.Denied, refused);
         if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);
 
         var family = state.Options.Family;
@@ -43,6 +53,8 @@ sealed class AttendedLauncher(AttendedSeatState state) : ITurnLauncher
         if (!state.BindAccount(login.AccountKey)) return Stop(TurnStatus.Denied, AttendedSeats.AccountChangedCode);
 
         if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);
+        // The approval ran host code: the policy, token, authorisation or containment may have changed while it did.
+        if (state.Refusal(withDigest: false) is { } changed) return Stop(TurnStatus.Denied, changed);
         cancellation.ThrowIfCancellationRequested();
         return await state.Runner.TurnAsync(Launch(AttendedLaunchKind.Turn, NativeInvocation.Arguments(family), Encoding.UTF8.GetBytes(prompt)),
             cancellation);

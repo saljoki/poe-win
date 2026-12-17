@@ -44,13 +44,15 @@ internal static class AttendedSeatChecks
 
     sealed class Platform : IAttendedPlatform
     {
-        public bool Contained { get; set; } = true;
+        public bool Contained { get { Interlocked.Increment(ref Reads); return contained; } set => contained = value; }
+        bool contained = true;
+        public int Reads;
         public Func<AttendedToken> TokenOf = () => new(Sid, false, false);
         public Func<ManagedPolicyFinding?> PolicyOf = () => null;
         public Func<string?> DigestOf = () => Good;
-        public AttendedToken Token() => TokenOf();
-        public ManagedPolicyFinding? Policy(NativeFamily family, string operatorSid) => PolicyOf();
-        public string? Digest(string path) => DigestOf();
+        public AttendedToken Token() { Interlocked.Increment(ref Reads); return TokenOf(); }
+        public ManagedPolicyFinding? Policy(NativeFamily family, string operatorSid) { Interlocked.Increment(ref Reads); return PolicyOf(); }
+        public string? Digest(string path) { Interlocked.Increment(ref Reads); return DigestOf(); }
     }
 
     sealed class Runner(NativeFamily family) : IAttendedRunner
@@ -99,6 +101,7 @@ internal static class AttendedSeatChecks
         public Func<int, TurnRequest, CancellationToken, ValueTask<bool>> Approve = (_, _, _) => ValueTask.FromResult(true);
         public Func<string, bool> Screen = value => value.Contains(Canary, StringComparison.Ordinal);
         public TimeProvider? Clock;
+        public TimeSpan? ApprovalWait;
 
         // Production refuses Codex as unsafe (ProductionSeats); a rig lifts that to exercise the rest of the Codex path.
         public Rig(NativeFamily family)
@@ -113,7 +116,7 @@ internal static class AttendedSeatChecks
             Hold = new CountingHold(SeatUsageHoldFile.Open(Dir, Key));
             return AttendedSeats.ForCheck(new(Family, Agent, ProviderId, "operator-default", Executable, Authorization), Sid, Hold,
                 (request, cancellation) => { int n = Interlocked.Increment(ref Approvals); lock (Approved) Approved.Add(request); return Approve(n, request, cancellation); },
-                Screen, Platform, Runner, Qualification, Clock);
+                Screen, Platform, Runner, Qualification, Clock, ApprovalWait);
         }
 
         public SeatUsageHoldState Store => SeatUsageHoldFile.Open(Dir, Key).Read();
@@ -155,6 +158,7 @@ internal static class AttendedSeatChecks
         await Recheck(check);
         Construction(check);
         Environment(check);
+        SourceGuard(check);
     }
 
     static void Production(Action<bool, string> check)
@@ -170,6 +174,8 @@ internal static class AttendedSeatChecks
             "attended production: only the audited client builds are admitted");
         check(AttendedQualification.MaxRecheckDays == 90 && AttendedQualification.SignInMargin == TimeSpan.FromMinutes(5),
             "attended production: authorisations are rechecked within 90 days; a sign-in must outlast the turn by five minutes");
+        check(AttendedQualification.ApprovalWait == TimeSpan.FromSeconds(5),
+            "attended production: the host answers each approval within five seconds, from consent it has already recorded");
     }
 
     // The production catalogue over a machine where everything else qualifies: nothing launches.
@@ -195,7 +201,13 @@ internal static class AttendedSeatChecks
             {
                 INativeSeat seat;
                 try { seat = AttendedSeats.Create(new(family, Guid.NewGuid(), Guid.NewGuid(), "m", Exe(family), null), hold, (_, _) => ValueTask.FromResult(true), _ => false); }
-                catch (ArgumentException) { check(true, Name(family) + " attended factory: this account cannot hold a seat (not a local or domain SID)"); continue; }
+                catch (ArgumentException)
+                {
+                    using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+                    check(identity.User?.Value.StartsWith("S-1-5-21-", StringComparison.Ordinal) != true,
+                        Name(family) + " attended factory: refused only because this account is not a local or domain account");
+                    continue;
+                }
                 var status = await seat.StatusAsync(default);
                 var r = await seat.InvokeAsync(Turn(seat.AgentId), default);
                 check(status.Availability == NativeSeatAvailability.Denied && status.Code is { } c && (c == code || c == AttendedSeats.ContainmentCode) &&
@@ -380,13 +392,69 @@ internal static class AttendedSeatChecks
             }
             check(rig.Runner.Probes == 3 && rig.Runner.Turns == 3 && rig.Clear, f + " attended: three purposes, three probes, three turns, no retry");
         }
-        // Concurrent turns on one seat: each admitted, probed, run and ended once.
+        // Concurrent turns on one seat: each admitted, probed, run and ended once, one at a time. Two clients of one operator
+        // profile would otherwise share its sign-in and settings files, and one turn's probe could vouch for another's process.
         {
             var rig = new Rig(family); var seat = rig.Build();
-            rig.Runner.Turn = async (_, _) => { await Task.Delay(20); return Answer(); };
+            int active = 0, most = 0, approvalsInside = 0;
+            void Enter() { int now = Interlocked.Increment(ref active); int seen; while ((seen = most) < now && Interlocked.CompareExchange(ref most, now, seen) != seen) { } }
+            var probe = rig.Runner.Probe;
+            rig.Runner.Probe = async (l, c) => { Enter(); try { await Task.Delay(10, c); return await probe(l, c); } finally { Interlocked.Decrement(ref active); } };
+            rig.Runner.Turn = async (_, c) => { Enter(); try { await Task.Delay(20, c); return Answer(); } finally { Interlocked.Decrement(ref active); } };
+            rig.Approve = (_, _, _) => { if (Volatile.Read(ref active) != 0) Interlocked.Increment(ref approvalsInside); return ValueTask.FromResult(true); };
             var results = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => seat.InvokeAsync(Turn(rig.Agent), default)));
-            check(results.All(r => r.Status == TurnStatus.Success) && rig.Runner.Probes == 6 && rig.Runner.Turns == 6 && rig.Clear,
-                f + " attended: concurrent turns are each probed and run once");
+            check(results.All(r => r.Status == TurnStatus.Success) && rig.Runner.Probes == 6 && rig.Runner.Turns == 6 && rig.Approvals == 12 && rig.Clear,
+                f + " attended: concurrent turns are each approved twice, probed and run once");
+            check(most == 1 && approvalsInside == 0, f + " attended: one seat runs one probe or turn process at a time, and approves no turn while another runs");
+        }
+        // A turn waiting for the seat ends at its own deadline with nothing started, and the running turn is unaffected.
+        {
+            var rig = new Rig(family); var seat = rig.Build();
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Runner.Turn = async (_, c) => { started.TrySetResult(); await release.Task.WaitAsync(c); return Answer(); };
+            var first = seat.InvokeAsync(Turn(rig.Agent), default);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var waiting = await seat.InvokeAsync(Turn(rig.Agent, seconds: 0.5), default);
+            check(waiting.Status == TurnStatus.TimedOut && rig.Runner.Probes == 1 && rig.Runner.Turns == 1 && rig.Approvals == 2,
+                f + " attended: a turn queued behind a running one times out at its deadline with no approval, probe or process of its own");
+            release.SetResult();
+            check((await first).Status == TurnStatus.Success && rig.Clear, f + " attended: the running turn completes and both launches end");
+        }
+        // A turn refused at dispatch does not queue: the static checks run before it waits for the seat.
+        {
+            var rig = new Rig(family); var seat = rig.Build();
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Runner.Turn = async (_, c) => { started.TrySetResult(); await release.Task.WaitAsync(c); return Answer(); };
+            var first = seat.InvokeAsync(Turn(rig.Agent), default);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            int reads = 0;
+            rig.Platform.TokenOf = () => Interlocked.Increment(ref reads) == 1 ? new(Sid, false, false) : new(Sid, true, false);
+            var refused = await seat.InvokeAsync(Turn(rig.Agent), default).WaitAsync(TimeSpan.FromSeconds(10));
+            rig.Platform.TokenOf = () => new(Sid, false, false);
+            release.SetResult();
+            check(refused.DiagnosticCode == AttendedSeats.IdentityUnsafeCode && (await first).Status == TurnStatus.Success &&
+                rig.Runner.Probes == 1 && rig.Runner.Turns == 1 && rig.Approvals == 2 && rig.Clear,
+                f + " attended: a turn refused at dispatch returns at once instead of queueing behind a running turn");
+        }
+        // The machine changing while a turn waits for the seat: decided again once the seat is free, before approval.
+        {
+            var rig = new Rig(family); var seat = rig.Build();
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Runner.Turn = async (_, c) => { started.TrySetResult(); await release.Task.WaitAsync(c); return Answer(); };
+            var first = seat.InvokeAsync(Turn(rig.Agent), default);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var queued = seat.InvokeAsync(Turn(rig.Agent), default);
+            await Task.Delay(200);
+            check(!queued.IsCompleted, f + " attended: a second turn waits while the first runs");
+            rig.Platform.PolicyOf = () => new(ManagedPolicy.Sources[0], ManagedSourceState.Present);
+            release.SetResult();
+            var r = await queued.WaitAsync(TimeSpan.FromSeconds(10));
+            check((await first).Status == TurnStatus.Success && r.DiagnosticCode == AttendedSeats.PolicyCode && rig.Runner.Probes == 1 &&
+                rig.Runner.Turns == 1 && rig.Approvals == 2 && rig.Clear,
+                f + " attended: a managed policy that appears while a turn queues refuses it with no approval or process");
         }
     }
 
@@ -414,6 +482,42 @@ internal static class AttendedSeatChecks
             check(r.Status == TurnStatus.Cancelled && rig.Runner.Launches == 0 && rig.Clear, f + " attended: cancelling while approval waits launches nothing");
             var timed = await seat.InvokeAsync(Turn(rig.Agent, seconds: 0.4), default);
             check(timed.Status == TurnStatus.TimedOut && rig.Runner.Launches == 0 && rig.Clear, f + " attended: the deadline passing while approval waits launches nothing");
+        }
+        // Each approval is bounded: a host that does not answer in time refuses the turn, and the probe-to-turn gap stays short.
+        foreach (var (name, hangAt, probes) in new[] { ("before anything starts", 1, 0), ("after the probe", 2, 1) })
+        {
+            var never = new TaskCompletionSource<bool>();
+            CancellationToken given = default;
+            var rig = new Rig(family) { ApprovalWait = TimeSpan.FromMilliseconds(200) };
+            rig.Approve = (n, _, c) => { if (n != hangAt) return ValueTask.FromResult(true); given = c; return new(never.Task); };
+            var seat = rig.Build();
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var r = await seat.InvokeAsync(Turn(rig.Agent), default).WaitAsync(TimeSpan.FromSeconds(30));
+            check(r.Status == TurnStatus.Denied && r.DiagnosticCode == AttendedSeats.ApprovalStaleCode && watch.Elapsed < TimeSpan.FromSeconds(10) &&
+                rig.Runner.Probes == probes && rig.Runner.Turns == 0 && rig.Clear && given.IsCancellationRequested,
+                f + " attended: an approval unanswered " + name + " past its bound refuses, cancels the host's wait and starts no turn process");
+        }
+        {
+            var rig = new Rig(family) { ApprovalWait = TimeSpan.FromMilliseconds(200) };
+            rig.Approve = async (_, _, c) => { await Task.Delay(Timeout.Infinite, c); return true; };
+            var seat = rig.Build();
+            var r = await seat.InvokeAsync(Turn(rig.Agent), default).WaitAsync(TimeSpan.FromSeconds(30));
+            check(r.Status == TurnStatus.Denied && r.DiagnosticCode == AttendedSeats.ApprovalStaleCode && rig.Runner.Launches == 0 && rig.Clear,
+                f + " attended: a host that stops waiting at the bound refuses the turn, not cancels it");
+        }
+        // The machine changing while the host approves the turn process: the static checks run again before it starts.
+        foreach (var (name, change, code) in new (string, Action<Rig>, string)[] {
+            ("a managed policy appearing", r => r.Platform.PolicyOf = () => new(ManagedPolicy.Sources[0], ManagedSourceState.Present), AttendedSeats.PolicyCode),
+            ("the token becoming elevated", r => r.Platform.TokenOf = () => new(Sid, true, false), AttendedSeats.IdentityUnsafeCode),
+            ("containment lost", r => r.Platform.Contained = false, AttendedSeats.ContainmentCode),
+            ("the authorisation passing its recheck date", r => ((Clock)r.Clock!).Now = ((Clock)r.Clock!).Now.AddDays(31), AttendedSeats.AuthorizationStaleCode) })
+        {
+            var rig = new Rig(family) { Clock = new Clock(DateTimeOffset.UtcNow) };
+            rig.Approve = (n, _, _) => { if (n == 2) change(rig); return ValueTask.FromResult(true); };
+            var seat = rig.Build();
+            var r = await seat.InvokeAsync(Turn(rig.Agent), default);
+            check(r.Status == TurnStatus.Denied && r.DiagnosticCode == code && rig.Runner.Probes == 1 && rig.Runner.Turns == 0 && rig.Clear,
+                f + " attended: " + name + " during the second approval refuses with " + code + " and no turn process");
         }
         foreach (var (name, turn) in new (string, Func<Guid, TurnRequest>)[] {
             ("a host-screened credential in a message", a => Turn(a, content: "Use " + Canary + " here.")),
@@ -730,7 +834,9 @@ internal static class AttendedSeatChecks
         Refuses<ArgumentNullException>(() => Make(null!, Sid, hold, yes, screen), check, "attended construction: options are required");
         Refuses<ArgumentOutOfRangeException>(() => Make(options with { Family = (NativeFamily)9 }, Sid, hold, yes, screen), check,
             "attended construction: an undefined family is refused");
-        check(platform is { } && runner.Launches == 0, "attended construction: composing a seat starts nothing");
+        var composed = Make(options, Sid, hold, yes, screen);
+        check(composed.AgentId == options.AgentId && composed.Provider == NativeSeatProvider.Claude && platform.Reads == 0 && runner.Launches == 0,
+            "attended construction: composing a seat reads nothing from the machine and starts nothing");
     }
 
     static void Environment(Action<bool, string> check)
@@ -747,17 +853,23 @@ internal static class AttendedSeatChecks
             {
                 var values = AttendedEnvironment.Build(family, R("Windows"), R("profile"), R("roaming"), R("local"), R("scratch"));
                 string[] expected = ["APPDATA", "HOME", "LOCALAPPDATA", "SystemRoot", "TEMP", "TMP", "USERPROFILE", "WINDIR",
-                    .. family == NativeFamily.Claude ? new[] { "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL" } : []];
+                    .. family == NativeFamily.Claude ? new[] { "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+                        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL" } : []];
                 check(values.Keys.Order(StringComparer.OrdinalIgnoreCase).SequenceEqual(expected.Order(StringComparer.OrdinalIgnoreCase), StringComparer.Ordinal) &&
                     !values.Values.Any(v => v.Contains(Canary, StringComparison.Ordinal)) && values["TEMP"] == R("scratch") && values["TMP"] == R("scratch") &&
                     values["USERPROFILE"] == R("profile") && values["HOME"] == R("profile"),
                     Name(family) + " attended environment: an allow-list of profile folders and fixed values; no key, token, base URL, config directory or PATH");
+                check(family != NativeFamily.Claude || (values["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1" && values["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"),
+                    Name(family) + " attended environment: the operator's CLAUDE.md, rules and auto memory files are not loaded into the turn");
                 string block = AttendedEnvironment.Block(values);
                 check(block.EndsWith("\0\0", StringComparison.Ordinal) && block.Split('\0', StringSplitOptions.RemoveEmptyEntries).Length == expected.Length &&
                     block.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(p => p[..p.IndexOf('=')]).SequenceEqual(
                         expected.Order(StringComparer.OrdinalIgnoreCase), StringComparer.Ordinal),
                     Name(family) + " attended environment: the block is sorted, NUL-separated and double-NUL terminated");
             }
+            check(!SeatEnvironment.Fixed(NativeFamily.Claude).ContainsKey("CLAUDE_CODE_DISABLE_CLAUDE_MDS") &&
+                !SeatEnvironment.Fixed(NativeFamily.Claude).ContainsKey("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+                "attended environment: the memory switches are attended-only; the isolated seat's frozen environment is unchanged");
             foreach (var (name, folder) in new[] { ("relative", "scratch"), ("empty", ""), ("an equals sign", R("a=b")), ("a NUL", R("a\0b")) })
                 Refuses<InvalidDataException>(() => AttendedEnvironment.Build(NativeFamily.Claude, R("Windows"), R("profile"), R("roaming"), R("local"), folder),
                     check, "attended environment: a " + name + " folder is refused");
@@ -766,5 +878,24 @@ internal static class AttendedSeatChecks
         {
             foreach (var (name, value) in previous) System.Environment.SetEnvironmentVariable(name, value);
         }
+    }
+
+    // The attended internals are visible to the host projects. Only AttendedSeats.Create may compose a real seat: no other
+    // source project may build a qualification (the live switch), reach ForCheck, or start the Windows runner directly.
+    static void SourceGuard(Action<bool, string> check)
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "src", "PoeWin", "PoeWin.csproj"))) root = root.Parent;
+        check(root is not null, "attended source guard: the repository is found from the test build");
+        if (root is null) return;
+        var names = new System.Text.RegularExpressions.Regex(
+            @"\b(?:AttendedQualification|ForCheck|WindowsAttendedRunner|WindowsAttendedPlatform|IAttendedRunner|IAttendedPlatform|AttendedSeatState|AttendedLauncher|AttendedLaunch|AttendedEnvironment)\b");
+        string own = Path.Combine(root.FullName, "src", "Poe.Runtime.Windows.Collaboration") + Path.DirectorySeparatorChar;
+        var offending = Directory.EnumerateFiles(Path.Combine(root.FullName, "src"), "*.cs", SearchOption.AllDirectories)
+            .Where(file => !file.StartsWith(own, StringComparison.Ordinal) && !file.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar))
+            .Where(file => names.IsMatch(File.ReadAllText(file))).Select(file => Path.GetRelativePath(root.FullName, file)).ToArray();
+        check(offending.Length == 0, "attended source guard: no host project composes an attended seat around AttendedSeats.Create: " + string.Join(", ", offending));
+        check(names.IsMatch("AttendedSeats.ForCheck(") && !names.IsMatch("AttendedSeats.Create(") && !names.IsMatch("AttendedQualificationX"),
+            "attended source guard: the pattern matches the internal names and not the public factory");
     }
 }

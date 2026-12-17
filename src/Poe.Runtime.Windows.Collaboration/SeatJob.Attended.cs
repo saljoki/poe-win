@@ -41,6 +41,7 @@ internal sealed class WindowsAttendedPlatform : IAttendedPlatform
     // uses this: it hashes the file again under its pin.
     public string? Digest(string path)
     {
+        if (!SeatJob.OnFixedDrive(path)) return null;
         try
         {
             var info = new FileInfo(path);
@@ -69,9 +70,22 @@ internal static partial class SeatJob
         return new(own.Sid, own.Elevated, own.Admin);
     }
 
+    // A drive-letter path on a local fixed disk. A mapped network drive or removable medium can change under a local pin.
+    internal static bool OnFixedDrive(string path)
+    {
+        try
+        {
+            if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal) || Path.GetPathRoot(path) is not { Length: 3 } root)
+                return false;
+            return new DriveInfo(root).DriveType == DriveType.Fixed;
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException) { return false; }
+    }
+
     internal static async Task<AttendedProbeOutput> AttendedProbeAsync(AttendedLaunch launch, bool ordinary, CancellationToken cancel)
     {
-        if (launch.Kind != AttendedLaunchKind.Probe || launch.Input.Length != 0) throw new ArgumentException("Not a probe launch");
+        if (launch.Kind != AttendedLaunchKind.Probe || launch.Input.Length != 0 || !launch.Arguments.SequenceEqual(AttendedLoginProbe.Arguments(launch.Family)))
+            throw new ArgumentException("Not a probe launch");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(AttendedProbeSeconds));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancel, timeout.Token);
         var (stop, output) = await RunAttendedAsync(launch, ordinary, linked.Token, async (stdout, stderr, exit) =>
@@ -137,6 +151,7 @@ internal static partial class SeatJob
             var local = Folder(Environment.SpecialFolder.LocalApplicationData);
             var roaming = Folder(Environment.SpecialFolder.ApplicationData);
             failure = AttendedSeats.ClientUnqualifiedCode;
+            if (!OnFixedDrive(launch.Executable)) return (Refuse(AttendedSeats.ClientUnqualifiedCode), null);
             string digest = pins.ImageDigest(launch.Executable);
             if (!launch.Digests.Contains(digest, StringComparer.OrdinalIgnoreCase)) return (Refuse(AttendedSeats.ClientUnqualifiedCode), null);
             failure = "runtime.attestation_failed";
@@ -199,14 +214,16 @@ internal static partial class SeatJob
         Task? writing = null;
         Task<T>? reading = null;
         (TurnResult? Stop, T? Value) outcome = (Refuse(), null);
-        bool exited = false, clean;
+        bool exited = false, resumed = false, clean;
         try
         {
             input.DisposeLocalCopyOfClientHandle(); output.DisposeLocalCopyOfClientHandle(); error.DisposeLocalCopyOfClientHandle();
             AttestAttended(process, job, launch, ordinary);
             startPins.Dispose();
             cancel.ThrowIfCancellationRequested();
-            Require(ResumeThread(thread) == 1, "resume attested attended process");
+            uint suspended = ResumeThread(thread);
+            resumed = suspended != uint.MaxValue;
+            Require(suspended == 1, "resume attested attended process");
             // Synchronous pipe handles: independent threads, so a child that fills stdout before reading stdin cannot block.
             reading = Task.Run(() => capture(output, error, exit.Task));
             writing = Task.Run(async () =>
@@ -226,7 +243,9 @@ internal static partial class SeatJob
             exit.TrySetResult(unchecked((int)code)); exited = true;
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { outcome = (Cancelled(), null); }
-        catch (Exception e) when (BoundaryFailure(e)) { outcome = (Refuse(), null); }
+        // Before resume nothing ran: refuse. After it the client may have reached its provider: the turn failed, not refused.
+        catch (Exception e) when (BoundaryFailure(e))
+        { outcome = (resumed ? WindowsTurnLauncher.Stop(TurnStatus.Failed, "runtime.io_failed") : Refuse(), null); }
         finally
         {
             // Terminate even after a normal exit: a descendant can still hold a pipe or the scratch.

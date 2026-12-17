@@ -21,6 +21,9 @@ public sealed record AttendedSeatOptions(NativeFamily Family, Guid AgentId, Guid
 
 /// <summary>The host's consent check for this exact turn: snapshot digest, brief, recipients, turn limits and provider
 /// identity. The seat calls it before anything starts and again immediately before the turn process. False refuses.</summary>
+/// <remarks>It must answer from consent the operator has already recorded, not by asking them: each call is bounded by
+/// <c>AttendedQualification.ApprovalWait</c> (five seconds), after which the token it was given is cancelled and the turn is
+/// refused as <c>attended.approval_stale</c>.</remarks>
 public delegate ValueTask<bool> AttendedApproval(TurnRequest request, CancellationToken cancellation);
 
 /// <summary>#190: Claude Code and Codex CLI run under the operator's own Windows account and own subscription sign-in, for an
@@ -42,24 +45,27 @@ public static class AttendedSeats
         using var identity = WindowsIdentity.GetCurrent();
         string sid = identity.User?.Value ?? throw new InvalidOperationException("The operator account has no SID.");
         return Build(options, sid, usageHold, approval, credentialScreen, new WindowsAttendedPlatform(), new WindowsAttendedRunner(),
-            AttendedQualification.Production, clock);
+            AttendedQualification.Production, clock, AttendedQualification.ApprovalWait);
     }
 
-    // Offline checks and the #189 fixture route: the same seat over a stand-in platform, runner and catalogue.
+    // Offline checks and drills only: the same seat over a stand-in platform, runner and catalogue. The source guard in
+    // AttendedSeatChecks refuses its use, and that of every attended internal, from any other src project.
     internal static INativeSeat ForCheck(AttendedSeatOptions options, string operatorSid, ISeatUsageHold usageHold, AttendedApproval approval,
         Func<string, bool> credentialScreen, IAttendedPlatform platform, IAttendedRunner runner, AttendedQualification qualification,
-        TimeProvider? clock = null) =>
-        Build(options, operatorSid, usageHold, approval, credentialScreen, platform, runner, qualification, clock);
+        TimeProvider? clock = null, TimeSpan? approvalWait = null) =>
+        Build(options, operatorSid, usageHold, approval, credentialScreen, platform, runner, qualification, clock,
+            approvalWait ?? AttendedQualification.ApprovalWait);
 
     static INativeSeat Build(AttendedSeatOptions options, string operatorSid, ISeatUsageHold usageHold, AttendedApproval approval,
         Func<string, bool> credentialScreen, IAttendedPlatform platform, IAttendedRunner runner, AttendedQualification qualification,
-        TimeProvider? clock)
+        TimeProvider? clock, TimeSpan approvalWait)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(usageHold);
         ArgumentNullException.ThrowIfNull(approval);
         ArgumentNullException.ThrowIfNull(credentialScreen);
         if (!Enum.IsDefined(options.Family)) throw new ArgumentOutOfRangeException(nameof(options));
+        if (approvalWait <= TimeSpan.Zero || approvalWait > AttendedQualification.ApprovalWait) throw new ArgumentOutOfRangeException(nameof(approvalWait));
         var provider = options.Family == NativeFamily.Claude ? NativeSeatProvider.Claude : NativeSeatProvider.Codex;
         var key = SeatHoldKey.Create(provider, operatorSid);
         if (usageHold is SeatUsageHoldFile file && file.Key != key)
@@ -67,7 +73,7 @@ public static class AttendedSeats
         var registration = new AgentRegistration(options.AgentId, options.ProviderId, options.ModelId, [Capability.StructuredResponse],
             "attended." + SeatRisks.Name(options.Family), true, Entitlement.Permitted);
         var state = new AttendedSeatState(options, key.AccountSid, platform, runner, qualification, approval,
-            new RoomPrompt(credentialScreen), clock ?? TimeProvider.System);
+            new RoomPrompt(credentialScreen), clock ?? TimeProvider.System, approvalWait);
         var adapter = NativeAdapter.ForAttendedSeat(options.Family, registration, new AttendedLauncher(state), clock);
         return new AttendedSeat(state, new GatedSeat(options.AgentId, provider, key, adapter, usageHold, clock));
     }
@@ -82,6 +88,8 @@ internal sealed record AttendedQualification(bool Live, Func<NativeFamily, strin
     internal const bool LiveExecution = false;
     internal const int MaxRecheckDays = 90;
     internal static readonly TimeSpan SignInMargin = TimeSpan.FromMinutes(5);
+    // Each host approval answers from recorded consent within this bound, so the probe's verdict is seconds old at the turn.
+    internal static readonly TimeSpan ApprovalWait = TimeSpan.FromSeconds(5);
 
     internal static AttendedQualification Production { get; } = new(LiveExecution, ReviewedTerms, family => [NativeInvocation.Pinned(family).Sha256],
         SameUserUnsafe);
@@ -116,10 +124,14 @@ internal sealed record AttendedQualification(bool Live, Func<NativeFamily, strin
 
 // Shared by the seat (status, admission) and its launcher (dispatch). Holds the account binding for this host instance.
 internal sealed class AttendedSeatState(AttendedSeatOptions options, string operatorSid, IAttendedPlatform platform, IAttendedRunner runner,
-    AttendedQualification qualification, AttendedApproval approval, RoomPrompt prompt, TimeProvider clock)
+    AttendedQualification qualification, AttendedApproval approval, RoomPrompt prompt, TimeProvider clock, TimeSpan approvalWait)
 {
     readonly object gate = new();
     string? account;
+
+    // One approval, probe and turn at a time per seat: two clients in one operator profile would share its sign-in and settings
+    // files, and a probe must vouch for the very next process. A queued turn waits within its own deadline.
+    internal SemaphoreSlim Serial { get; } = new(1, 1);
 
     internal AttendedSeatOptions Options => options;
     internal string OperatorSid => operatorSid;
@@ -166,11 +178,26 @@ internal sealed class AttendedSeatState(AttendedSeatOptions options, string oper
         catch (ArgumentException) { return false; }
     }
 
+    // The host's answer within ApprovalWait. Past it, the token the host holds is cancelled and an unanswered call is abandoned
+    // (its late fault observed): a slow or absent answer refuses the turn rather than holding it open.
     internal async ValueTask<bool> Approved(TurnRequest request, CancellationToken cancellation)
     {
-        try { return await approval(request, cancellation); }
+        using var bound = new CancellationTokenSource(approvalWait, clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, bound.Token);
+        Task<bool>? pending = null;
+        try
+        {
+            pending = approval(request, linked.Token).AsTask();
+            return await pending.WaitAsync(linked.Token);
+        }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
-        catch (Exception) { return false; }
+        catch (Exception)
+        {
+            if (pending is { IsCompleted: false })
+                _ = pending.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return false;
+        }
     }
 
     // Binds the seat to the first verified account; a later different account refuses until the host restarts.

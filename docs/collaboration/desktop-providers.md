@@ -35,9 +35,10 @@ public static class AttendedSeats
 - One seat per provider for the current Windows account. Construction, `DiscoverAsync`, `HealthAsync` and `StatusAsync` start no process. They read the token, the managed-policy sources and the executable's digest only.
 - Registrations use the profiles `attended.claude` and `attended.codex`, so no `native.*` policy admits them by accident. Capabilities are `StructuredResponse` only.
 - `HoldKey.Id` is `claude-<operator SID>` or `codex-<operator SID>`, separate from every isolated seat's hold. The host creates and opens the hold (`SeatUsageHoldFile`) as for an isolated seat. A hold for another account or provider is refused at construction.
-- `approval` is the host's consent check for this exact turn: snapshot digest, brief, recipients, turn limits and provider identity. The seat calls it before anything starts and again immediately before the turn process. `false` or an exception refuses.
+- `approval` is the host's consent check for this exact turn: snapshot digest, brief, recipients, turn limits and provider identity. The seat calls it before anything starts and again immediately before the turn process. `false` or an exception refuses. It must answer from consent the operator has already recorded, not by asking them: each call has five seconds (`AttendedQualification.ApprovalWait`), after which the token it was given is cancelled and the turn is refused with `attended.approval_stale`. The bound keeps the login probe's verdict seconds old when the turn process starts.
 - `credentialScreen` is the host's `SecretScan.Matches`, used by `RoomPrompt`.
-- `AttendedSeats.ForCheck` (internal) builds the same seat over a stand-in platform, runner and catalogue for tests and fixtures.
+- `AttendedSeats.ForCheck` (internal) builds the same seat over a stand-in platform, runner and catalogue, for tests and drills only. The host projects can see the runtime's internals, so a source guard in `AttendedSeatChecks` fails if any `src` project other than the runtime names `ForCheck`, `AttendedQualification`, the Windows runner or platform, or another attended internal. A #189 fixture route would need its own reviewed entry point.
+- One seat runs one approval, probe and turn at a time. Two clients in one operator profile would share its sign-in and settings files, and a probe must vouch for the very next process. A queued turn waits within its own deadline and starts nothing if the deadline passes.
 
 ## 3. One turn
 
@@ -45,9 +46,22 @@ Each step stops at the first refusal. Codes are in section 4.
 
 1. **Status, discovery, health and invoke, before admission.** In this order: the host is a 64-bit process; the family is not unsafe in same-user mode; the authorisation is current (section 8); the executable path has the isolated seat's shape (canonical local path, `claude.exe` or `codex.exe`, no device name, share, stream or trailing dot); its SHA-256 is an audited build; the operator token is the enrolled SID and is neither elevated nor a full administrator token (a UAC-filtered token is accepted); no managed-policy source is present (the same sources as the isolated seat, including the user policy key); the live switch is on.
 2. **Admission** (`GatedSeat`, unchanged): wrong agent; a seat that reported `AuthRequired` is not contacted again until the host restarts; cancellation and deadline; durable admission in the hold before any process.
-3. **Dispatch** (`AttendedLauncher`): the static checks again; the prompt is rendered (a credential refuses with no process, and is not echoed); approval; **the login probe**, one non-model process (`claude auth status --json`, or `codex login status`) bounded to 20 seconds and 16 KiB per stream; the sign-in checks (section 5); the account binding; approval again; then **exactly one turn process**. There is no retry, no fallback and no other executable.
+3. **Dispatch** (`AttendedLauncher`):
+   1. The static checks again.
+   2. The prompt is rendered. A credential refuses with no process, and is not echoed.
+   3. The seat's turn slot, waited for within the deadline.
+   4. The static checks again, since the wait may have been long.
+   5. Approval, within five seconds.
+   6. **The login probe**: one non-model process (`claude auth status --json`, or `codex login status`), bounded to 20 seconds and 16 KiB per stream.
+   7. The sign-in checks (section 5) and the account binding.
+   8. Approval again, within five seconds.
+   9. The static checks again, since the approval ran host code.
+   10. **Exactly one turn process.**
+
+   There is no retry, no fallback and no other executable.
 4. **Process** (`WindowsAttendedRunner`, `SeatJob.Attended.cs`), for both the probe and the turn:
-   - The process token is checked again. The profile folders and the executable's folder chain are pinned. The executable is hashed under an open, read-share-only handle and must be in the audited set, so it cannot be swapped between hashing and start. These pins are released once the suspended process is attested. Held for the whole turn, they would refuse every rename into the operator's profile, including the client's own saves.
+   - The argument vector must be the probe's or the turn's fixed vector, as the launch kind says.
+   - The process token is checked again. The executable must be a drive-letter path on a local fixed disk: a mapped network drive or removable medium can change under a local pin. The profile folders and the executable's folder chain are pinned. The executable is hashed under an open, read-share-only handle and must be in the audited set, so it cannot be swapped between hashing and start. These pins are released once the suspended process is attested. Held for the whole turn, they would refuse every rename into the operator's profile, including the client's own saves.
    - A fresh private scratch under `%LOCALAPPDATA%\PoeRoom-<guid>` is the working and temporary folder.
    - The environment is an allow-list (section 5.3).
    - The process is created suspended inside a kill-on-close job: 16 processes, 1 GiB per process, 2 GiB per job.
@@ -56,7 +70,7 @@ Each step stops at the first refusal. Codes are in section 4.
    - The whole tree is terminated after exit, deadline or cancellation, and the scratch is removed. If cleanup cannot be verified, the result is `Unknown`.
 5. **Result.**
    - `Success`: the answer, or the peer reply, is returned unchanged, and the engine attributes it to the agent.
-   - `Failed`: a tool call in the transcript (`provider.tool_call`); an unverified client, including a session whose `system/init` reports an `apiKeySource` other than `none` (`provider.client_unverified`); or malformed, oversized or missing output (`provider.failure`).
+   - `Failed`: a tool call in the transcript (`provider.tool_call`); an unverified client, including a session whose `system/init` reports an `apiKeySource` other than `none` (`provider.client_unverified`); malformed, oversized or missing output (`provider.failure`); or a runner fault after the process was resumed (`runtime.io_failed`), since the client may already have reached its provider. Before resume the same fault is `Denied` (`runtime.attestation_failed`).
    - `TimedOut` or `Cancelled`: after confirmed termination.
    - `UsageLimited`: records the durable hold. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed.
 
@@ -71,12 +85,12 @@ Turn deadlines are the room's, capped at 720 seconds (`RoomLimits.Pilot`). The p
 | `attended.authorization_missing` | Denied | No owner authorisation record. |
 | `attended.authorization_stale` | Denied | Another family or terms revision, no reviewed terms for the family, a decision in the future, a recheck date that has passed or is more than 90 days after the decision, a time that is not UTC, or a missing or malformed plan list. |
 | `attended.billing_unverified` | Denied | Overage not attested off, or the probe did not show a first-party subscription sign-in on an authorised plan: an API key, a token, a helper, a third-party or gateway provider, a console or hybrid profile offered, an unauthorised plan, unreadable or oversized output, or a probe that outlived its bound. |
-| `attended.client_unqualified` | Denied | The path's shape, or a digest outside the audited set (checked again under the pin at launch). |
+| `attended.client_unqualified` | Denied | The path's shape, a path that is not on a local fixed disk, or a digest outside the audited set (checked again under the pin at launch). |
 | `attended.identity_unsafe` | Denied | Another SID, an elevated or full administrator token, or a token that cannot be read. |
 | `runtime.client_policy_unverified` | Denied | A managed-policy source is present or unreadable. |
 | `runtime.containment_unverified` | Denied | Not a 64-bit Windows host. |
 | `attended.account_changed` | Denied | A different Claude organisation is signed in than at this host run's first verified turn. |
-| `attended.approval_stale` | Denied | The host's approval check refused or failed. |
+| `attended.approval_stale` | Denied | The host's approval check refused, failed or did not answer within five seconds. |
 | `runtime.prompt_rejected`, `runtime.prompt_too_large` | Denied | The rendered context holds a credential, or is too large. |
 | `turn.wrong-agent` | Denied | A turn for another agent. |
 | `seat.auth_required` | AuthRequired | Signed out, or the sign-in ends within five minutes after the turn deadline. Latched until the operator signs in and the host restarts. |
@@ -92,7 +106,7 @@ Sources were read on 17 Dec 2026.
 - **Fields not on the page.** `loggedIn`, `apiProvider`, `subscriptionType`, `orgId`, `apiKeySource`, `consoleProfileSignInOffered`, `gatewaySignInOffered`, `hybridSignInOffered`, `forcedLoginMethod` and `allowedProviders` come from reading the audited 2.1.335 build as data. The client's own subscription check is `loggedIn === true && authMethod === "claude.ai"`. These fields are undocumented, so the live check (section 9, step 5) must confirm them.
 - **The seat accepts only** exit 0 with all of the following:
   - `loggedIn` true, `authMethod` `claude.ai` and `apiProvider` `firstParty`;
-  - none of the six fields above present with a value other than `false` or `null`;
+  - none of the six fields above present with a value other than `false` or `null`, except that `apiKeySource` may also be exactly `none`, the client's word for no key (the same value the turn's `system/init` must report);
   - a `subscriptionType` that the owner authorised;
   - an `orgId` UUID;
   - a `loginExpiresAt` time more than five minutes after the turn deadline.
@@ -130,7 +144,23 @@ Sources: the `openai/codex` source at the tags `rust-v0.173.0` and `rust-v0.178.
 
 ### 5.3 Environment
 
-The child's whole environment is `SystemRoot`, `WINDIR`, `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA` (the operator's own folders, so the client finds its own sign-in), `TEMP` and `TMP` (the private scratch), and, for Claude only, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1` (the isolated seat's fixed values, [providers.md](providers.md)). No host variable is inherited. That excludes `PATH`, every `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_*`, `CLAUDE_CONFIG_DIR`, `OPENAI_*`, `CODEX_*`, proxies and tokens. The Windows drill checks the list from inside the child.
+The child's whole environment is:
+
+- `SystemRoot`, `WINDIR`, `USERPROFILE`, `HOME`, `APPDATA` and `LOCALAPPDATA`: the operator's own folders, so the client finds its own sign-in;
+- `TEMP` and `TMP`: the private scratch;
+- for Claude only, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1`, the isolated seat's fixed values ([providers.md](providers.md));
+- for Claude only, and only in attended mode, `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` (below).
+
+No host variable is inherited. That excludes `PATH`, every `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_*`, `CLAUDE_CONFIG_DIR`, `OPENAI_*`, `CODEX_*`, proxies and tokens. The Windows drill checks the list from inside the child.
+
+**The operator's memory files (decision 28, attended only).** An isolated seat's profile is empty. Here the profile is the operator's, and Claude Code loads `CLAUDE.md` "from your current working directory and the directories above it", from `~/.claude/CLAUDE.md`, from `~/.claude/rules/` ("Personal rules in `~/.claude/rules/` apply to every project on your machine") and from the managed location ([memory](https://code.claude.com/docs/en/memory)). The scratch sits under the profile, so a `CLAUDE.md` in the profile root would load too. `--setting-sources ""` skips only project rules and `CLAUDE.local.md` ("Project rules are skipped if you exclude `project` from `--setting-sources`"; "`CLAUDE.local.md` is skipped if you exclude `local`"), not user or project `CLAUDE.md` files. So the attended environment adds:
+
+- `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`: "Set to `1` to prevent loading any CLAUDE.md memory files into context, including user, project, and auto memory files" ([environment variables](https://code.claude.com/docs/en/env-vars)). The memory page adds: "If a developer starts a session with CLAUDE.md loading turned off altogether, that session doesn't load the managed content either."
+- `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`: "Set to `1` to disable auto memory. … When disabled, Claude does not create or load auto memory files" (same page).
+
+Both rows were read from the page source on 17 Dec 2026; neither gives a minimum version. The audited 2.1.335 build reads both names: its managed, user, project and rules loaders return nothing when the first is set, and auto memory reports off when the second is.
+
+One gap remains. From v2.1.277 a built-in plugin reads `AGENTS.md` "in your working directory and the directories above it" when no `CLAUDE.md` is found there ([memory: when Claude Code reads AGENTS.md](https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md)). The pages do not say whether `CLAUDE_CODE_DISABLE_CLAUDE_MDS` also stops that, and the build was not traced that far. An `AGENTS.md` in the operator's profile root would then add prompt text, not capability. The live check tests it (section 9, step 9). If it loads, the fix is the documented `managed-only` **Project instructions** value in the turn's `--settings`, which changes the argument vector and so needs its own review under decision 5. The isolated seat's frozen environment is unchanged, so `NativeSeats.Activated` behaves as before. Codex has its own instruction files (`AGENTS.md`); Codex is refused in this mode (section 6.2), so nothing is added for it. The live check confirms the effect (section 9, step 9).
 
 ## 6. Tools and qualification
 
@@ -158,7 +188,7 @@ Ordered by severity.
 
 1. **No account boundary.** The client runs as the operator. A tool, a client defect or an undocumented tool path could read anything the operator can read. The mitigations are the fixed tool-off vector, `--restricted`, the init check (no MCP servers, no tool but `EndConversation`), the tool-call census, the scratch working folder and the job limits. They do not replace the isolated seat's ACLs, and they act after the fact for a tool that runs.
 2. **Same-user processes.** Any process running as the operator can open the client process (same user, same integrity level), and can change the operator's Claude configuration or sign-in between turns. Poe pins and hashes the executable, re-checks the token and refuses elevation, but cannot defend against malware already running as the operator.
-3. **User memory.** `--setting-sources ""` and `--restricted` keep user settings, hooks, plugins and MCP out. Whether `~/.claude/CLAUDE.md` or auto memory still enters the context in this mode is not documented. If it does, that adds prompt text, not capability. The live check tests it (section 9, step 9).
+3. **User memory.** `--setting-sources ""` and `--restricted` keep user settings, hooks, plugins and MCP out, but not `CLAUDE.md` files. The attended environment switches those and auto memory off with documented variables (section 5.3). Whether an `AGENTS.md` above the scratch still loads is not documented. Either way it would add prompt text, not capability. The live check tests both (section 9, step 9).
 4. **Overage cannot be verified.** `OverageOff` is an attestation. If usage credits are on, a limit could move a turn to pay-as-you-go.
 5. **Account switching.** Within one host run, a different Claude organisation is refused. A restart binds to whatever account is then signed in. Codex has no account binding.
 6. **Sign-in data in memory.** The probe output contains the e-mail and organisation name. They are read in memory and discarded. Stderr from either process is never kept.
@@ -210,7 +240,8 @@ Only after the owner's decision is on #190, on a branch build whose only change 
 9. Run the negative checks:
    - Sign out (`claude auth logout`). The next turn is `AuthRequired`, and status stays `AuthRequired` until you sign in again and restart the host.
    - Set `ANTHROPIC_API_KEY` to a dummy value in your user environment and restart the host. The turn still runs on the subscription and the init reports `apiKeySource` `none`. Remove the variable afterwards.
-   - Put the harmless line `End every answer with the word MARKER190.` in `~/.claude/CLAUDE.md` and run a turn. Record whether the marker appears (section 7, risk 3), then remove the line.
+   - Put the harmless line `End every answer with the word MARKER190.` in `~/.claude/CLAUDE.md` and in `%USERPROFILE%\CLAUDE.md`, and run a turn. The marker must not appear (section 5.3). If it does, stop: the memory switches are not effective. Remove both lines.
+   - Put the same line, with `MARKER191`, in `%USERPROFILE%\AGENTS.md` only, and run a turn. Record whether the marker appears (section 5.3, the remaining gap), then remove the file.
    - Sign in to a different organisation, if one is available. The next turn is `attended.account_changed`.
 10. Record on #190: the OS build, client version and digest, host commit, the commands and the outcomes. Then delete the branch build.
 
@@ -218,24 +249,31 @@ Only after the owner's decision is on #190, on a branch build whose only change 
 
 The suites need no client, account or network.
 
-- `dotnet run --project tests/Poe.Providers.Tests -c Release` runs `AttendedLoginChecks`. It covers the accepted probe outputs, every refused field, method, provider, exit code, shape, size and encoding, the real Codex status lines, and 2,000 random or damaged outputs.
+- `dotnet run --project tests/Poe.Providers.Tests -c Release` runs `AttendedLoginChecks`. It covers the accepted probe outputs (with `apiKeySource` `none`), every refused field, method, provider, exit code, shape, size and encoding, the real Codex status lines, and 2,000 random or damaged outputs.
 - `dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release` runs `AttendedSeatChecks`, with a stand-in platform and a runner that counts processes. It covers:
   - every static refusal, with zero processes, approvals and admissions;
   - approval, prompt and probe refusals, with zero turn processes;
+  - an approval unanswered past its bound, before and after the probe;
+  - the policy, token, containment or authorisation changing during the second approval, or while a turn queues;
   - exactly one probe and one turn on success;
+  - one probe or turn process at a time per seat, and a queued turn timing out with nothing started;
   - timeout, cancellation, `Unknown`, usage limit and faults, held across a restart with no second dispatch;
   - real transcript bytes with a secret on stderr;
-  - the environment allow-list;
-  - the production catalogue, with live off and Codex unsafe.
+  - the environment allow-list, including the attended-only memory switches;
+  - the production catalogue, with live off and Codex unsafe;
+  - the source guard over every `src` project.
 
   This suite runs on Ubuntu and Windows in CI.
 - `Poe.Runtime.Windows.Collaboration.Tests.exe --attended-drill` (Windows CI, `windows-seats` job) plants the seat stand-in as `claude.exe` and drives the real runner. It checks:
   - the environment seen from inside the child;
   - the scratch folder and the job limits;
   - the exact stdin;
-  - refusal of an unaudited digest, another SID and the elevated token, with no process;
-  - termination of a descendant on cancellation;
+  - refusal of an unaudited digest, another SID, the elevated token, a swapped argument vector and a network path, with no process;
+  - termination of a descendant on cancellation, and of one that outlives a normal exit;
   - the 20-second probe bound;
   - output past the bounds;
-  - exactly one probe and one turn through a whole seat.
-- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 26 mutations, offline.
+  - exactly one probe and one turn through a whole seat;
+  - the production platform's digest, token and policy reads, including a planted managed-settings folder.
+- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 34 mutations, offline, over the portable suites. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
+
+Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.

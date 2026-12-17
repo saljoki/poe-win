@@ -21,7 +21,12 @@ $mutations = @(
     M 'live switch on' $seat 'internal const bool LiveExecution = false;' 'internal const bool LiveExecution = true;' @($R)
     M 'Codex not refused as unsafe' $seat 'family == NativeFamily.Codex ? "codex.apply_patch_reads_operator_files" : null;' 'null;' @($R)
     M 'no static refusal before admission' $seat 'if (state.Refusal(withDigest: true) is { } code) return NativeSeats.Stop(TurnStatus.Denied, code);' '' @($R)
-    M 'no recheck at dispatch' $launcher 'if (state.Refusal(withDigest: false) is { } refused) return Stop(TurnStatus.Denied, refused);' '' @($R)
+    M 'no refusal before the slot' $launcher 'if (state.Refusal(withDigest: false) is { } refused) return Stop(TurnStatus.Denied, refused);' '' @($R) 1 2
+    M 'no refusal in the slot' $launcher 'if (state.Refusal(withDigest: false) is { } refused) return Stop(TurnStatus.Denied, refused);' '' @($R) 2 2
+    M 'no refusal before the turn' $launcher 'if (state.Refusal(withDigest: false) is { } changed) return Stop(TurnStatus.Denied, changed);' '' @($R)
+    M 'turns not serialised' $seat 'internal SemaphoreSlim Serial { get; } = new(1, 1);' 'internal SemaphoreSlim Serial { get; } = new(8, 8);' @($R)
+    M 'approval unbounded' $seat 'using var bound = new CancellationTokenSource(approvalWait, clock);' 'using var bound = new CancellationTokenSource();' @($R)
+    M 'unanswered approval awaited' $seat 'return await pending.WaitAsync(linked.Token);' 'return await pending;' @($R)
     M 'no approval before the probe' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 1 2
     M 'no approval before the turn' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 2 2
     M 'any plan accepted' $launcher '!state.Options.Authorization!.Plans.Contains(login.Plan, StringComparer.Ordinal) ||' '' @($R)
@@ -39,11 +44,14 @@ $mutations = @(
     M 'executable shape ignored' $seat 'if (!ExecutableShape(options)) return AttendedSeats.ClientUnqualifiedCode;' '' @($R)
     M 'Claude API-key sign-in accepted' $login 'if (Text(root, "authMethod") != "claude.ai" || Text(root, "apiProvider") != "firstParty")' 'if (Text(root, "apiProvider") != "firstParty")' @($P, $R)
     M 'Claude third-party provider accepted' $login 'if (Text(root, "authMethod") != "claude.ai" || Text(root, "apiProvider") != "firstParty")' 'if (Text(root, "authMethod") != "claude.ai")' @($P)
+    M 'Claude any key source accepted' $login 'field.ValueEquals("none")' 'field.GetString() is not null' @($P)
     M 'Claude credential fields ignored' $login 'field.ValueKind is not (JsonValueKind.False or JsonValueKind.Null)' 'field.ValueKind is JsonValueKind.Undefined' @($P)
     M 'Codex API-key login accepted' $login 'if (exitCode == 0 && line == "Logged in using ChatGPT")' 'if (exitCode == 0 && line.StartsWith("Logged in", StringComparison.Ordinal))' @($P, $R)
     M 'Codex stdout ignored' $login 'if (output.Length != 0) return AttendedLogin.Unverified;' '' @($P)
     M 'probe overflow ignored' $login 'if (overflow || stdout.Length > MaxBytes' 'if (stdout.Length > MaxBytes' @($P, $R)
-    M 'host PATH inherited' $runner 'return SeatEnvironment.Build(family, windows, profile, roaming, local, scratch);' 'var values = SeatEnvironment.Build(family, windows, profile, roaming, local, scratch); values["PATH"] = System.Environment.GetEnvironmentVariable("PATH") ?? ""; return values;' @($R)
+    M 'host PATH inherited' $runner 'foreach (var (key, value) in Fixed(family)) values.Add(key, value);' 'foreach (var (key, value) in Fixed(family)) values.Add(key, value); values["PATH"] = System.Environment.GetEnvironmentVariable("PATH") ?? "";' @($R)
+    M 'operator CLAUDE.md loaded' $runner '["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1", ' '' @($R)
+    M 'operator auto memory loaded' $runner '["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1" ' '' @($R)
 )
 if ($Only.Count) { $mutations = @($mutations | Where-Object { $Only -contains $_.Name }) }
 
