@@ -24,22 +24,57 @@ if (!$env:USERPROFILE -or !$env:LOCALAPPDATA) { throw 'The standard account prof
 $env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'
 $env:TMP = $env:TEMP
 [void][IO.Directory]::CreateDirectory($env:TEMP)
-$pwsh = Join-Path $PSHOME 'pwsh.exe'
 
-& (Join-Path $PSScriptRoot 'PackageChecks.ps1') -ToolsDirectory $PSScriptRoot
-$parent = Join-Path $env:LOCALAPPDATA 'Poe Desktop package checks'
-[void](New-Item -Path $parent -ItemType Directory)
-$destination = Join-Path $parent 'installed preview'
-$archive = Join-Path $PSScriptRoot 'candidate.zip'
-& (Join-Path $PSScriptRoot 'Install-PoeDesktopPackage.ps1') -Archive $archive -Sha256 $Sha256 -Revision $Revision -Destination $destination | Out-Null
-# Start WPF from the installed files with no checkout working directory.
-Push-Location -LiteralPath $env:USERPROFILE
-try {
-    & $pwsh -NoProfile -NonInteractive -STA -File (Join-Path $destination 'Start-PoeDesktop.ps1') -CheckLayout
-    if ($LASTEXITCODE -ne 0) { throw 'The installed Desktop layout check failed.' }
+# Model the PowerShell 7 client default for this drill and every child, whatever the runner image sets.
+$env:PSExecutionPolicyPreference = 'RemoteSigned'
+if ((Get-ExecutionPolicy) -ne 'RemoteSigned') { throw 'Expected the RemoteSigned client default for the packaged Desktop checks.' }
+$signing = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'signing.json') -Raw | ConvertFrom-Json
+$fixtureHost = Join-Path $PSScriptRoot 'Poe.Desktop.Host.Tests.exe'
+$installer = Join-Path $PSScriptRoot 'Install-PoeDesktopPackage.ps1'
+$policy = Join-Path $PSScriptRoot 'PackagePolicy.ps1'
+$appData = Join-Path $env:LOCALAPPDATA 'PoeDesktop'
+$downloads = Join-Path $env:USERPROFILE 'Downloads'
+[void][IO.Directory]::CreateDirectory($downloads)
+# Independent of the archiver and installer.
+$inventory = @('BackgroundReview.ps1','Capture.ps1','Desktop.xaml','DesktopDiff.ps1','Poe.Desktop.Host.exe','ReviewBrief.ps1',
+    'ReviewDiff.ps1','ReviewSource.ps1','RoundtableTransport.ps1','RoundtableUi.ps1','Start-PoeDesktop.ps1','package.json')
 
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $destination 'Poe.Desktop.Host.exe'))
-    $start.ArgumentList.Add('--session')
+function Install-Candidate([string]$Archive, [string]$Digest, [string]$Name) {
+    $target = Join-Path $parent $Name
+    & $installer -Archive $Archive -Sha256 $Digest -Revision $Revision -Destination $target | Out-Null
+    $names = @(Get-ChildItem -LiteralPath $target -Force -Recurse | ForEach-Object Name)
+    if (@($names | Where-Object { $_ -like 'Poe.Desktop.Host.Tests*' -or $_ -like '*.Tests.*' -or $_ -like '*.pdb' -or $_ -like '*.dll' }).Count -or
+        $names.Count -ne $inventory.Count -or @($inventory | Where-Object { $_ -cnotin $names }).Count) {
+        throw 'The installed Desktop package holds test binaries or differs from the expected inventory.'
+    }
+    $target
+}
+
+function Assert-InstallRefused([string]$Archive, [string]$Digest, [string]$Signer, [string[]]$Failure, [string]$Label) {
+    $target = Join-Path $parent 'refused preview'
+    try { & $installer -Archive $Archive -Sha256 $Digest -Revision $Revision -Destination $target -SignerSha256 $Signer | Out-Null }
+    catch {
+        $message = $_.Exception.Message
+        if (@($Failure | Where-Object { !$message.Contains($_) }).Count) { throw }
+        if ((Test-Path -LiteralPath $target) -or (Get-ChildItem -LiteralPath $parent -Force -Filter '.poe-desktop-*')) {
+            throw 'A refused signed install left files behind.'
+        }
+        Write-Host "REFUSED install of the $Label with a required signer: $message"
+        return
+    }
+    throw "The $Label was installed despite the required signer."
+}
+
+function New-DownloadedCopy([string]$Archive, [string]$Name) {
+    $copy = Join-Path $downloads $Name
+    Copy-Item -LiteralPath $Archive -Destination $copy
+    Set-Content -LiteralPath $copy -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3`r`n" -NoNewline
+    $copy
+}
+
+function Invoke-InstalledHost([string]$Directory, [string[]]$Arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory 'Poe.Desktop.Host.exe'))
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.WorkingDirectory = $env:USERPROFILE
@@ -54,27 +89,100 @@ try {
         $hostProcess.StandardInput.NewLine = "`n"
         $hostProcess.StandardInput.WriteLine('{"op":"status"}')
         $hostProcess.StandardInput.Close()
-        if (!$hostProcess.WaitForExit(30000)) { throw 'The disabled Desktop host did not exit after EOF.' }
-        if ($hostProcess.ExitCode -ne 0) { throw "The disabled Desktop host exited with code $($hostProcess.ExitCode)." }
-        $status = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json -AsHashtable
-        if ($status['ok'] -ne $true -or $status['agents'] -isnot [array] -or $status['agents'].Count -ne 0 -or
-            $status['history'] -isnot [array] -or $status['history'].Count -ne 0 -or $null -ne $status['room'] -or
-            $null -ne $status['preview']) {
-            throw 'Unexpected status from the fresh disabled Desktop host.'
-        }
+        if (!$hostProcess.WaitForExit(30000)) { throw 'The installed Desktop host did not exit after EOF.' }
         $null = $stderr.GetAwaiter().GetResult()
+        [pscustomobject]@{ ExitCode = $hostProcess.ExitCode; Output = $stdout.GetAwaiter().GetResult() }
     } finally {
         if (!$hostProcess.HasExited) { $hostProcess.Kill($true); $hostProcess.WaitForExit() }
         $hostProcess.Dispose()
     }
+}
+
+function Assert-DisabledHost([string]$Directory) {
+    $result = Invoke-InstalledHost $Directory @('--session')
+    if ($result.ExitCode -ne 0) { throw "The disabled Desktop host exited with code $($result.ExitCode)." }
+    $status = $result.Output | ConvertFrom-Json -AsHashtable
+    if ($status['ok'] -ne $true -or $status['agents'] -isnot [array] -or $status['agents'].Count -ne 0 -or
+        $status['history'] -isnot [array] -or $status['history'].Count -ne 0 -or $null -ne $status['room'] -or
+        $null -ne $status['preview']) {
+        throw 'Unexpected status from the fresh disabled Desktop host.'
+    }
+}
+
+& (Join-Path $PSScriptRoot 'PackageChecks.ps1') -ToolsDirectory $PSScriptRoot -Documentation (Join-Path $PSScriptRoot 'desktop-package.md')
+$parent = Join-Path $env:LOCALAPPDATA 'Poe Desktop package checks'
+[void](New-Item -Path $parent -ItemType Directory)
+$archive = Join-Path $PSScriptRoot 'candidate.zip'
+$destination = Install-Candidate $archive $Sha256 'installed preview'
+Write-Host 'PASS installed inventory holds no test binaries'
+
+# Before the first production --session use, the installed host must refuse every fixture switch and leave no state.
+if (Test-Path -LiteralPath $appData) { throw 'Expected no Desktop app data before the first production host start.' }
+$probe = [IO.Directory]::CreateTempSubdirectory('poe-fixture-probe-').FullName
+$switches = @(
+    , [string[]]@()
+    , [string[]]@('--fixture-session', $probe, 'normal')
+    , [string[]]@('--stand-in', 'Claude')
+    , [string[]]@('--session', '--fixture-session', $probe, 'normal')
+    , [string[]]@('--session', '--stand-in', 'Claude')
+)
+foreach ($arguments in $switches) {
+    $result = Invoke-InstalledHost $destination $arguments
+    if ($result.ExitCode -ne 2 -or $result.Output -or (Test-Path -LiteralPath $appData) -or (Get-ChildItem -LiteralPath $probe -Force)) {
+        throw "The installed Desktop host accepted '$($arguments -join ' ')' (exit $($result.ExitCode)) or created state."
+    }
+}
+Write-Host "PASS installed production host refused $($switches.Count) fixture argument sets with exit 2 and no app data"
+
+Push-Location -LiteralPath $env:USERPROFILE
+try {
+    # The unmarked candidate runs under the client default: documented launch, WPF layout and the Capture.ps1 child.
+    & $policy -PackageDirectory $destination -ReferenceDirectory $destination -FixtureHost $fixtureHost -Expect Runs
+    Assert-DisabledHost $destination
     Write-Host 'PASS installed WPF layout and disabled production host under a standard Windows account'
 
-    & (Join-Path $PSScriptRoot 'PackagedJourney.ps1') -PackageDirectory $destination `
-        -FixtureHost (Join-Path $PSScriptRoot 'Poe.Desktop.Host.Tests.exe')
+    & (Join-Path $PSScriptRoot 'PackagedJourney.ps1') -PackageDirectory $destination -FixtureHost $fixtureHost
+
+    # A downloaded candidate keeps its Internet-zone mark, so RemoteSigned refuses the unsigned scripts. This is
+    # the intended outcome until signed delivery is approved. Nothing in the supported path unblocks or bypasses it.
+    $downloaded = Install-Candidate (New-DownloadedCopy $archive 'candidate.zip') $Sha256 'downloaded preview'
+    & $policy -PackageDirectory $downloaded -ReferenceDirectory $destination -FixtureHost $fixtureHost -Expect NotSigned
+    Remove-Item -LiteralPath $downloaded -Recurse
+
+    # Throwaway-signed candidate: the signatures are intact and from the supplied certificate, the signed host and
+    # scripts still run when unmarked, and nothing trusts the certificate on this machine.
+    $signed = Install-Candidate (Join-Path $PSScriptRoot $signing.signed.file) $signing.signed.sha256 'signed preview'
+    foreach ($name in @($inventory | Where-Object { $_ -like '*.ps1' -or $_ -like '*.exe' })) {
+        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $signed $name)
+        if (!$signature.SignerCertificate -or [string]$signature.Status -cne 'UnknownError' -or
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($signature.SignerCertificate.RawData)) -ne $signing.signerSha256) {
+            throw "Unexpected signature on the installed $name."
+        }
+    }
+    Assert-DisabledHost $signed
+    & $policy -PackageDirectory $signed -ReferenceDirectory $destination -FixtureHost $fixtureHost -Expect Runs
+    Remove-Item -LiteralPath $signed -Recurse
+    Write-Host 'PASS throwaway-signed host and scripts run unmarked, with intact signatures from the supplied certificate'
+
+    $pin = $signing.signerSha256
+    Assert-InstallRefused (Join-Path $PSScriptRoot $signing.signed.file) $signing.signed.sha256 $pin @(
+        'Windows does not trust the Desktop package signature on BackgroundReview.ps1', 'root certificate which is not trusted') 'untrusted signed candidate'
+    Assert-InstallRefused $archive $Sha256 $pin @('BackgroundReview.ps1 is not signed') 'unsigned candidate'
+    Assert-InstallRefused (Join-Path $PSScriptRoot $signing.tampered.file) $signing.tampered.sha256 $pin @(
+        'Capture.ps1 changed after it was signed') 'candidate with a script changed after signing'
+    Assert-InstallRefused (Join-Path $PSScriptRoot $signing.mixed.file) $signing.mixed.sha256 $pin @(
+        'Capture.ps1 is signed by a different publisher') 'candidate with one script from another signer'
+    Assert-InstallRefused (Join-Path $PSScriptRoot $signing.signed.file) $signing.signed.sha256 $signing.otherSignerSha256 @(
+        'BackgroundReview.ps1 is signed by a different publisher') 'signed candidate pinned to another signer'
+
+    # The marked, untrusted-signed download is refused for the untrusted root, not for a changed script.
+    $signedDownload = Install-Candidate (New-DownloadedCopy (Join-Path $PSScriptRoot $signing.signed.file) 'signed.zip') $signing.signed.sha256 'signed download'
+    & $policy -PackageDirectory $signedDownload -ReferenceDirectory $destination -FixtureHost $fixtureHost -Expect Untrusted
+    Remove-Item -LiteralPath $signedDownload -Recurse
 
     Remove-Item -LiteralPath $destination -Recurse
     if (Test-Path -LiteralPath $destination) { throw 'The standard account could not remove the installed Desktop package.' }
-    & (Join-Path $PSScriptRoot 'Install-PoeDesktopPackage.ps1') -Archive $archive -Sha256 $Sha256 -Revision $Revision -Destination $destination | Out-Null
+    $null = Install-Candidate $archive $Sha256 'installed preview'
     if (!(Test-Path -LiteralPath (Join-Path $destination 'Poe.Desktop.Host.exe') -PathType Leaf)) { throw 'The standard account could not reinstall the verified Desktop package.' }
     Remove-Item -LiteralPath $destination -Recurse
     Write-Host 'PASS per-user package removal and verified reinstall'

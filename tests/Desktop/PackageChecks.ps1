@@ -1,6 +1,9 @@
 #Requires -Version 7.4
 [CmdletBinding()]
-param([string]$ToolsDirectory = (Join-Path $PSScriptRoot '../../tools/Desktop'))
+param(
+    [string]$ToolsDirectory = (Join-Path $PSScriptRoot '../../tools/Desktop'),
+    [string]$Documentation = (Join-Path $PSScriptRoot '../../docs/collaboration/desktop-package.md')
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -46,9 +49,10 @@ function New-PackageTestArchive {
     $file
 }
 
-function Assert-PackageRefused([string]$Archive, [string]$Failure, [string]$Sha256, [string]$Target = (Join-Path $root 'refused')) {
+function Assert-PackageRefused([string]$Archive, [string]$Failure, [string]$Sha256, [string]$Target = (Join-Path $root 'refused'), [string]$Signer) {
     if (!$Sha256) { $Sha256 = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash }
-    try { & $installer -Archive $Archive -Sha256 $Sha256 -Revision $revision -Destination $Target | Out-Null }
+    $signerArgument = if ($Signer) { @{ SignerSha256 = $Signer } } else { @{} }
+    try { & $installer -Archive $Archive -Sha256 $Sha256 -Revision $revision -Destination $Target @signerArgument | Out-Null }
     catch {
         if ($_.Exception.Message -notlike "*$Failure*") { throw }
         if ((Test-Path -LiteralPath $Target) -and $Failure -ne 'fresh Desktop package destination') { throw 'Refusal left a destination.' }
@@ -103,5 +107,65 @@ try {
         Assert-PackageRefused $candidate 'linked ancestors' $sha256 (Join-Path $redirect 'target')
     }
     if (Test-Path -LiteralPath (Join-Path $root 'escaped.ps1')) { throw 'An archive entry escaped the install directory.' }
+    # A required signer refuses the unsigned placeholders, and the check needs Windows' Authenticode support.
+    Assert-PackageRefused $candidate $(if ($IsWindows) { 'BackgroundReview.ps1 is not signed' } else { 'requires Windows' }) $sha256 -Signer ('a' * 64)
     Write-Host 'PASS Desktop package inventory, integrity, path and refusal checks'
 } finally { [IO.Directory]::Delete($root, $true) }
+
+# The installer's signer rule from recorded signature facts. CI cannot show acceptance without installing a trust
+# root, so this table is the only evidence for the trusted path. Load the rule in a child scope.
+& {
+    . (Join-Path $ToolsDirectory 'PackageFiles.ps1')
+    $pin = 'a' * 64
+    $signable = @($names | Where-Object { $_ -cne 'Desktop.xaml' })
+    function New-SignatureFacts([string]$Status = 'Valid', [hashtable]$Odd = @{}) {
+        foreach ($name in $signable) {
+            $fact = [pscustomobject]@{ Name = $name; Status = $Status; StatusMessage = "Recorded $Status status."; SignerSha256 = $pin }
+            if ($Odd.ContainsKey($name)) { foreach ($key in $Odd[$name].Keys) { $fact.$key = $Odd[$name][$key] } }
+            $fact
+        }
+    }
+    $cases = @(
+        @{ Label = 'trusted pinned publisher'; Facts = New-SignatureFacts; Trusted = $true; Failure = '' }
+        @{ Label = 'changed script'; Facts = New-SignatureFacts -Odd @{ 'Capture.ps1' = @{ Status = 'HashMismatch' } }; Trusted = $true
+            Failure = 'Capture.ps1 changed after it was signed' }
+        @{ Label = 'unsigned script'; Facts = New-SignatureFacts -Odd @{ 'ReviewBrief.ps1' = @{ Status = 'NotSigned'; SignerSha256 = $null } }
+            Trusted = $true; Failure = 'ReviewBrief.ps1 is not signed' }
+        @{ Label = 'host without a signer'; Facts = New-SignatureFacts -Odd @{ 'Poe.Desktop.Host.exe' = @{ Status = 'UnknownError'; SignerSha256 = $null } }
+            Trusted = $true; Failure = 'Poe.Desktop.Host.exe is not signed' }
+        @{ Label = 'another publisher before trust'; Facts = New-SignatureFacts 'UnknownError' @{ 'Start-PoeDesktop.ps1' = @{ SignerSha256 = 'b' * 64 } }
+            Trusted = $false; Failure = 'Start-PoeDesktop.ps1 is signed by a different publisher' }
+        @{ Label = 'untrusted root'; Facts = New-SignatureFacts 'UnknownError'; Trusted = $false
+            Failure = 'Windows does not trust the Desktop package signature on BackgroundReview.ps1: Recorded UnknownError status.' }
+        @{ Label = 'distrusted host'; Facts = New-SignatureFacts -Odd @{ 'Poe.Desktop.Host.exe' = @{ Status = 'NotTrusted' } }; Trusted = $true
+            Failure = 'does not trust the Desktop package signature on Poe.Desktop.Host.exe' }
+        @{ Label = 'valid chain outside Trusted Publishers'; Facts = New-SignatureFacts; Trusted = $false; Failure = 'not in Trusted Publishers' }
+        @{ Label = 'missing file'; Facts = @(New-SignatureFacts | Where-Object Name -cne 'Capture.ps1'); Trusted = $true; Failure = 'missing a required file' }
+        @{ Label = 'unsignable file'; Facts = @(New-SignatureFacts) + [pscustomobject]@{ Name = 'Desktop.xaml'; Status = 'Valid'; StatusMessage = ''; SignerSha256 = $pin }
+            Trusted = $true; Failure = 'unexpected or duplicate file name' }
+        @{ Label = 'duplicate file'; Facts = @(New-SignatureFacts) + @(New-SignatureFacts)[0]; Trusted = $true; Failure = 'unexpected or duplicate file name' }
+    )
+    foreach ($case in $cases) {
+        $failure = ''
+        try { Assert-PoeDesktopSignatures @($case.Facts) $pin $case.Trusted }
+        catch { $failure = $_.Exception.Message }
+        if ($case.Failure ? !$failure.Contains($case.Failure) : $failure) { throw "Signature rule case '$($case.Label)' gave: $failure" }
+    }
+    Write-Host "PASS Desktop package signer rule across $($cases.Count) recorded cases"
+}
+
+# Nothing in the supported path relaxes the execution policy or strips the download mark.
+$relaxed = 'ExecutionPolicy|Unblock-File|Bypass|Unrestricted|Remove-Item[^\r\n]*-Stream|Clear-Content[^\r\n]*-Stream'
+foreach ($tool in 'Install-PoeDesktopPackage.ps1', 'PackageFiles.ps1', 'New-PoeDesktopPackage.ps1') {
+    if ([IO.File]::ReadAllText((Join-Path $ToolsDirectory $tool)) -cmatch $relaxed) { throw "$tool relaxes the execution policy or a download mark." }
+}
+$guide = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Documentation).ProviderPath)
+$commands = @([regex]::Matches($guide, '(?ms)^```powershell\r?\n(.*?)^```') | ForEach-Object { $_.Groups[1].Value })
+if (!$commands.Count) { throw 'The Desktop package guide has no PowerShell commands.' }
+foreach ($command in $commands) {
+    if ($command -match $relaxed) { throw 'A documented Desktop package command relaxes the execution policy or a download mark.' }
+}
+# The drill runs this exact launch line, adding only -ExecutionPolicy RemoteSigned and -CheckLayout.
+$launch = "pwsh -NoProfile -STA -File (Join-Path `$destination 'Start-PoeDesktop.ps1')"
+if (!@($commands | Where-Object { $_.Split("`n").Trim() -ccontains $launch }).Count) { throw 'The documented Desktop launch changed.' }
+Write-Host 'PASS supported Desktop package path keeps the execution policy and download marks'

@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory)][string]$Archive,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$Sha256,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z', Options = 'None')][string]$Revision,
-    [Parameter(Mandatory)][string]$FixtureHost
+    [Parameter(Mandatory)][string]$FixtureHost,
+    # Output of PackageSigning.ps1: a throwaway-signed candidate, derived refusal archives and signing.json.
+    [Parameter(Mandatory)][string]$SigningDirectory
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -27,11 +29,15 @@ try {
     & icacls.exe $stage /grant:r "*$($user.SID.Value):(OI)(CI)(RX)" | Out-Null
     Copy-Item -LiteralPath $Archive -Destination (Join-Path $stage 'candidate.zip')
     Copy-Item -LiteralPath $FixtureHost -Destination (Join-Path $stage 'Poe.Desktop.Host.Tests.exe')
-    foreach ($name in @('Install-PoeDesktopPackage.ps1','PackageFiles.ps1')) {
+    foreach ($name in @('Install-PoeDesktopPackage.ps1','New-PoeDesktopPackage.ps1','PackageFiles.ps1')) {
         Copy-Item -LiteralPath (Join-Path $repository "tools/Desktop/$name") -Destination $stage
     }
-    foreach ($name in @('PackageChecks.ps1','PackageUser.ps1','PackagedJourney.ps1')) {
+    foreach ($name in @('PackageChecks.ps1','PackagePolicy.ps1','PackageUser.ps1','PackagedJourney.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage
+    }
+    Copy-Item -LiteralPath (Join-Path $repository 'docs/collaboration/desktop-package.md') -Destination $stage
+    foreach ($name in @('signing.json','signed.zip','tampered.zip','mixed.zip')) {
+        Copy-Item -LiteralPath (Join-Path $SigningDirectory $name) -Destination $stage
     }
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     $start.UseShellExecute = $false
@@ -59,7 +65,7 @@ try {
     $process = [Diagnostics.Process]::Start($start)
     $output = $process.StandardOutput.ReadToEndAsync()
     $errors = $process.StandardError.ReadToEndAsync()
-    if (!$process.WaitForExit(360000)) { throw 'Packaged Desktop checks timed out under the standard account.' }
+    if (!$process.WaitForExit(600000)) { throw 'Packaged Desktop checks timed out under the standard account.' }
     Write-Host $output.GetAwaiter().GetResult()
     if ($process.ExitCode -ne 0) { throw "Packaged Desktop checks failed ($($process.ExitCode)).`n$($errors.GetAwaiter().GetResult())" }
 } finally {

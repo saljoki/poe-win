@@ -44,6 +44,20 @@ jobs:
             "ZIP SHA-256: $($package.Sha256)"
             "Host SHA-256: $($package.HostSha256)"
           ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Sign a separate candidate with a throwaway certificate for refusal tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # The certificates live only in this job's CurrentUser\My store and are deleted before the step ends.
+          # Nothing is added to Root or Trusted Publishers, and no production signing credential is used.
+          Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'poe-desktop-sdk')
+          $signing = Join-Path $env:RUNNER_TEMP 'poe-desktop-signing'
+          $signed = & (Join-Path $env:GITHUB_WORKSPACE 'tests/Desktop/PackageSigning.ps1') -Revision $env:GITHUB_SHA -OutputDirectory $signing
+          "POE_DESKTOP_SIGNING=$signing" | Add-Content -LiteralPath $env:GITHUB_ENV
+          @(
+            "Throwaway-signed variant for refusal tests only, never trusted: ZIP SHA-256 $($signed.Sha256), signer certificate SHA-256 $($signed.SignerSha256)"
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - name: Build the separate offline fixture and test the installed package
         shell: pwsh
         run: |
@@ -54,6 +68,6 @@ jobs:
           dotnet publish (Join-Path $env:GITHUB_WORKSPACE 'tests/Poe.Desktop.Host.Tests') -r win-x64 -c Release -o $fixture --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -p:NuGetLockFilePath=obj/desktop.packages.lock.json
           Pop-Location
           ./tests/Desktop/PackageWindows.ps1 -Archive $env:POE_DESKTOP_ARCHIVE -Sha256 $env:POE_DESKTOP_SHA256 `
-            -Revision $env:GITHUB_SHA -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe')
-          'Standard-account integrity, WPF layout, disabled production host, offline fixture journey and reinstall passed.' |
+            -Revision $env:GITHUB_SHA -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe') -SigningDirectory $env:POE_DESKTOP_SIGNING
+          'Standard-account integrity, RemoteSigned launch and refusal of marked downloads, signer pinning refusals, WPF layout, disabled production host, offline fixture journey and reinstall passed.' |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY

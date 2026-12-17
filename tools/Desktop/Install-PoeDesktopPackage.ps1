@@ -4,7 +4,9 @@ param(
     [Parameter(Mandatory)][string]$Archive,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$Sha256,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z', Options = 'None')][string]$Revision,
-    [Parameter(Mandatory)][string]$Destination
+    [Parameter(Mandatory)][string]$Destination,
+    # Optional SHA-256 of the expected publisher certificate, supplied out of band like the ZIP digest.
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$SignerSha256
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -18,6 +20,21 @@ function Assert-PoeDesktopDirectory([string]$Path) {
         }
         $directory = $directory.Parent
     }
+}
+
+# Mirror PowerShell's own publisher check: the current user's view of Trusted Publishers, which includes machine
+# and Group Policy entries, with no matching entry in Untrusted Certificates.
+function Test-PoeDesktopTrustedPublisher([Security.Cryptography.X509Certificates.X509Certificate2]$Certificate) {
+    $expected = Get-PoeDesktopCertificateSha256 $Certificate
+    $found = @{}
+    foreach ($name in 'TrustedPublisher', 'Disallowed') {
+        $store = [Security.Cryptography.X509Certificates.X509Store]::new($name, 'CurrentUser')
+        try {
+            $store.Open('ReadOnly')
+            $found[$name] = [bool]@($store.Certificates | Where-Object { (Get-PoeDesktopCertificateSha256 $_) -ceq $expected }).Count
+        } finally { $store.Dispose() }
+    }
+    $found['TrustedPublisher'] -and !$found['Disallowed']
 }
 
 function Copy-PoeDesktopEntry([IO.Compression.ZipArchiveEntry]$Entry, [string]$Path, [long]$Limit) {
@@ -38,6 +55,10 @@ function Copy-PoeDesktopEntry([IO.Compression.ZipArchiveEntry]$Entry, [string]$P
     } finally { $source.Dispose() }
 }
 
+if ($SignerSha256) {
+    if (!$IsWindows) { throw 'Checking the Desktop package signer requires Windows.' }
+    $SignerSha256 = $SignerSha256.ToLowerInvariant()
+}
 $archiveItem = Get-Item -LiteralPath $Archive -Force
 if ($archiveItem -isnot [IO.FileInfo] -or ($archiveItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw 'Supply a regular Desktop package archive file.'
@@ -108,7 +129,23 @@ try {
             }
         } finally { $manifest.Dispose() }
 
+        if ($SignerSha256) {
+            $signatures = foreach ($name in $desktopSignedFiles) {
+                $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $staged $name)
+                [pscustomobject]@{
+                    Name = $name
+                    Status = [string]$signature.Status
+                    StatusMessage = $signature.StatusMessage
+                    SignerSha256 = if ($signature.SignerCertificate) { Get-PoeDesktopCertificateSha256 $signature.SignerCertificate }
+                    Certificate = $signature.SignerCertificate
+                }
+            }
+            $publisher = @($signatures | Where-Object SignerSha256 -ceq $SignerSha256) | Select-Object -First 1
+            Assert-PoeDesktopSignatures $signatures $SignerSha256 ([bool]$publisher -and (Test-PoeDesktopTrustedPublisher $publisher.Certificate))
+        }
+
         # Carry the archive's Internet-zone mark forward so PowerShell still applies the operator's policy.
+        # Never remove or relax it here: the pinned digest proves integrity, not that this machine trusts the publisher.
         if ($IsWindows -and (Get-Item -LiteralPath $archiveItem.FullName -Stream '*' | Where-Object Stream -eq 'Zone.Identifier')) {
             $zone = Get-Content -LiteralPath $archiveItem.FullName -Stream 'Zone.Identifier' -Raw
             foreach ($name in ($desktopFiles + $desktopManifest)) {
