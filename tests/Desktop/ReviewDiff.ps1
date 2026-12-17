@@ -32,7 +32,7 @@ diff --git a/scripts/tool.sh b/scripts/tool.sh
 old mode 100644
 new mode 100755
 '@
-$patch = $patch.Replace('+++ b/src/a b file.txt', "+++ b/src/a b file.txt`t").Replace("`n", "`r`n") + "`r`n"
+$patch = $patch.Replace('+++ b/src/a b file.txt', "+++ b/src/a b file.txt`t").ReplaceLineEndings("`r`n") + "`r`n"
 $files = @(ConvertTo-PoeDiffFiles $patch)
 
 if ($files.Count -ne 4 -or $files[0].Path -cne 'src/a b file.txt' -or
