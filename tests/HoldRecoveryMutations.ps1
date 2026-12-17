@@ -35,7 +35,7 @@ $mutations = @(
     M 'releases ignored' $store 'const string AlphaUnreleased = "NOT EXISTS(SELECT 1 FROM alpha_releases r WHERE r.room=h.room AND r.hold=h.seq)";' 'const string AlphaUnreleased = "1";' @($S, $I)
     M 'release masks the whole account' $store 'r.room=h.room AND r.hold=h.seq' 'r.account=h.account' @($S, $I)
     M 'unexplained legacy holds ignored' $store 'SELECT EXISTS(SELECT 1 FROM alpha_quarantine x WHERE' 'SELECT 0 AND EXISTS(SELECT 1 FROM alpha_quarantine x WHERE' @($S)
-    M 'hold settlement not indexed' $index 'q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,' 'if (false) q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,' @($S, $I)
+    M 'hold settlement not indexed' $index 'q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,' 'if (entry.Sequence < 0) q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,' @($S, $I)
     # Host guards (A01)
     M 'unenrolled account key accepted' $recovery 'if (group.Length == 0) throw new ContractException(ErrorCode.NotFound);' '' @($I)
     M 'unended A02 launch cleared' $recovery 'if (Read(seat).Pending.Count != 0) throw new ContractException(ErrorCode.Denied);' '' @($I)

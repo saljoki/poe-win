@@ -107,7 +107,8 @@ internal static partial class Program
                     $"hold release ({name}): the hold names its settlement and only the owner sees it");
                 byte[] history = JsonSerializer.SerializeToUtf8Bytes(room.Events);
 
-                clock.Advance(TimeSpan.FromSeconds(30));
+                // Far enough past the hold that a Ready observation older than the window still follows the hold.
+                clock.Advance(TimeSpan.FromMinutes(5));
                 var now = clock.GetUtcNow();
                 var valid = Attest(hold, now);
                 var evidence = Observed(hold, now);
@@ -149,7 +150,7 @@ internal static partial class Program
                     Refused(valid with { LimitResetObservedUtc = now }, ErrorCode.InvalidInput, "a reset attestation on a sign-in hold");
                     Refused(valid, ErrorCode.Denied, "no Ready observation", new());
                     Refused(valid, ErrorCode.Denied, "a Ready observation before the hold", new(ReadyObservedUtc: hold.HeldUtc.AddSeconds(-1)));
-                    Refused(valid, ErrorCode.Denied, "a stale Ready observation", new(ReadyObservedUtc: now.AddMinutes(-2)));
+                    Refused(valid, ErrorCode.Denied, "a stale Ready observation", new(ReadyObservedUtc: now.AddSeconds(-61)));
                     Refused(valid, ErrorCode.Denied, "a future Ready observation", new(ReadyObservedUtc: now.AddSeconds(1)));
                     Refused(valid, ErrorCode.Denied, "a seat clearance instead of Ready", new(SeatHoldClearedUtc: now, ReadyObservedUtc: now));
                 }
