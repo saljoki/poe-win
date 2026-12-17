@@ -12,7 +12,8 @@
   "--verbose"
  ],
  "harness": [
-  "ANTHROPIC_BASE_URL=<loopback mock> and a fake ANTHROPIC_API_KEY in the environment; prompt on stdin"
+  "ANTHROPIC_BASE_URL=<loopback mock> and a fake ANTHROPIC_API_KEY in the environment; prompt on stdin",
+  "request.model replaced with <client default> in the fixture"
  ],
  "declaredTools": [
   "Agent",
@@ -29,7 +30,7 @@
   "Write"
  ],
  "request": {
-  "model": "claude-opus-5-5",
+  "model": "<client default>",
   "tools": [
    {
     "name": "Agent"

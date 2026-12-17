@@ -1,6 +1,12 @@
 # Desktop attended providers (#190)
 
-**Status, 17 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so every attended seat refuses with `attended.live_disabled` even on a machine where everything else qualifies. Everything below was built and tested with stand-ins only. No real client was run, and no account, credential, model call or billing check was used. A green fixture run is not live acceptance.
+**Status, 17 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so every attended seat refuses with `attended.live_disabled` even on a machine where everything else qualifies. The seat code was built and tested with stand-ins only. Three kinds of evidence are kept apart in this document:
+
+- **Offline client runs.** The vendor Claude Code and Codex binaries were run on Linux against a loopback mock with a fake key (section 6.4). No vendor endpoint was configured, so no request reached Anthropic or OpenAI.
+- **Live provider calls.** None. No account, real credential, sign-in, model call or billing check was used.
+- **Windows qualification.** None with a real client. Windows CI runs the seat stand-in only (section 10). The Windows capture and the live check in section 9 are outstanding.
+
+A green fixture run is not live acceptance.
 
 | Item | State |
 | --- | --- |
@@ -243,13 +249,21 @@ Method, 17 Dec 2026, Ubuntu 24.04:
 - **File access.** A 6-byte canary file outside the working directory had the same hash in every run. `strace -f -e trace=%file` recorded every file system call on it.
 - **Harness changes.** The harness changed the vector only by adding a working directory and the mock provider, and for Codex by passing the prompt as an argument instead of on stdin. Each fixture lists these changes.
 
-`QualificationEvidence` in the runtime tests reads every fixture. It fails if the fixture set changes, or if a request declares other tools than recorded. It also fails if a tool-free capture's emitted call touched the file. It binds the production decision:
+`QualificationEvidence` in the runtime tests pins what each fixture must show in a table in code, not in the fixture: the client, version, binary digest, vector, exact arguments, request model, declared tools, and every dispatch case with its exact reply and whether it touched the canary. The shipped arguments in that table are computed from `NativeInvocation`. A fixture fails if it is not in the table, or if it drops, duplicates or replaces a dispatch case, relabels its vector, or changes its model or arguments. The production decision is bound to that table:
 
 - a capture of the shipped vector must exist at the pinned build;
-- its arguments must equal `NativeInvocation.Arguments`;
-- `SameUserUnsafe` must be set exactly when such a capture declares a tool.
+- `SameUserUnsafe` must be set exactly when a capture of the shipped vector at that build declares a tool.
 
-A new pin or a changed vector therefore fails until it is captured again. The reader treats any field that might declare tools and it does not know (a name with `tool`, `mcp` or `function`, an unknown tool-typed input item, a malformed or over-deep body) as unknown, never as tool-free.
+A new pin or a changed vector therefore fails until it is captured again.
+
+The request reader takes declarations only from the top-level `tools` list and from the `tools` list of an `additional_tools` input item, namespaces included. It refuses the whole request, never reading it as tool-free, for:
+
+- a key anywhere else, at any depth, that names tools, MCP, functions, plugins, skills or connectors;
+- an input item other than a message or `additional_tools`, or a content part other than text;
+- a duplicate key;
+- a request deeper than 16 levels. The request object is level 1, and each nested object or array adds one. The same rule applies to fixtures and to the string helper.
+
+String values are never read, so text that mentions a tool is not a declaration. The negative cases edit real fixtures in memory and read them back through the same parser and binding as the files on disk.
 
 The harness itself (mock and run scripts) is not in the repository. It runs vendor binaries, so it is a manual audit tool, not a CI job. Re-running it is the first step of any re-pin.
 
@@ -333,7 +347,11 @@ The suites need no client, account or network.
   - the environment allow-list, including the attended-only memory switches;
   - the production catalogue, with live off and Codex unsafe;
   - the source guard over every `src` project;
-  - `QualificationEvidence`: the request reader on 20 synthetic shapes (15 of them refused as unknown), the nine capture fixtures, and the binding of `SameUserUnsafe`, the vector and the pins to them (section 6.4).
+  - `QualificationEvidence` (section 6.4):
+    - the request reader on 30 synthetic requests, 22 of them refused, including the last accepted and first refused depth;
+    - the nine capture fixtures against the pinned table;
+    - 35 edits of real fixtures through the fixture reader: 32 refused (Codex's three nested-key cases, the depth bound, removed, duplicated and replaced dispatch cases, a relabelled or re-modelled gpt-5.5 capture, changed arguments, replies, digests and versions) and 3 accepted controls (the depth bound itself, and plain text that names tools);
+    - the binding of `SameUserUnsafe`, the vector and the pins to the table.
 
   This suite runs on Ubuntu and Windows in CI.
 - `Poe.Runtime.Windows.Collaboration.Tests.exe --attended-drill` (Windows CI, `windows-seats` job) plants the seat stand-in as `claude.exe` and drives the real runner. It checks:
@@ -346,6 +364,6 @@ The suites need no client, account or network.
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
   - the production platform's digest, token and policy reads, including a planted managed-settings folder.
-- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 44 mutations, offline, over the portable suites. Six of them weaken the evidence reader or the binding: they ignore `additional_tools`, skip nested namespaces, trust unknown tool fields, lift the depth bound, drop `--tools ""` from the vector, or move the Claude pin to an unexamined build. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
+- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 53 mutations, offline, over the portable suites. Thirteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Two more drop `--tools ""` from the vector or move the Claude pin to an unexamined build. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
 
 Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.

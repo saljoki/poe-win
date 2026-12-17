@@ -58,10 +58,19 @@ $mutations = @(
     M 'host PATH inherited' $runner 'foreach (var (key, value) in Fixed(family)) values.Add(key, value);' 'foreach (var (key, value) in Fixed(family)) values.Add(key, value); values["PATH"] = System.Environment.GetEnvironmentVariable("PATH") ?? "";' @($R)
     M 'operator CLAUDE.md loaded' $runner '["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1", ' '' @($R)
     M 'operator auto memory loaded' $runner '["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1" ' '' @($R)
-    M 'evidence ignores additional_tools' $evidence 'if (!item.TryGetProperty("tools", out var declared) || !Collect(declared, names)) return null;' '' @($R)
-    M 'evidence skips nested namespaces' $evidence 'if (tool.TryGetProperty("tools", out var nested) && !Collect(nested, names)) return false;' '' @($R)
-    M 'evidence trusts unknown tool fields' $evidence 'if (Suspicious(property.Name)) return null;' '' @($R)
-    M 'evidence depth unbounded' $evidence 'AllowDuplicateProperties = false, MaxDepth = 16 };' 'AllowDuplicateProperties = false, MaxDepth = 64 };' @($R)
+    M 'evidence ignores additional_tools' $evidence '"tools" => Declarations(p.Value, names, depth + 1),' '"tools" => true,' @($R) 2 2
+    M 'evidence skips nested namespaces' $evidence '"tools" => Declarations(p.Value, names, depth + 1),' '"tools" => true,' @($R) 1 2
+    M 'evidence trusts unknown tool fields' $evidence 'static bool Other(JsonProperty p, int depth) => !Toolish(p.Name) && Plain(p.Value, depth);' 'static bool Other(JsonProperty p, int depth) => Plain(p.Value, depth);' @($R)
+    M 'evidence trusts nested tool fields' $evidence 'e.EnumerateObject().All(p => Other(p, depth + 1))' 'e.EnumerateObject().All(p => Plain(p.Value, depth + 1))' @($R)
+    M 'evidence trusts message fields' $evidence '_ => Other(p, depth + 1),' '_ => Plain(p.Value, depth + 1),' @($R) 3 3
+    M 'evidence accepts any input item' $evidence '_ => false,' '_ => true,' @($R)
+    M 'evidence accepts any content part' $evidence 'type.GetString() is "text" or "input_text" or "output_text" &&' 'type.GetString() is not null &&' @($R)
+    M 'evidence depth unbounded' $evidence 'static bool TooDeep(int depth) => depth > MaxRequestDepth;' 'static bool TooDeep(int depth) => false;' @($R)
+    M 'evidence depth off by one' $evidence 'static bool TooDeep(int depth) => depth > MaxRequestDepth;' 'static bool TooDeep(int depth) => depth > MaxRequestDepth + 1;' @($R)
+    M 'evidence trusts the vector label' $evidence 'Need(r.Vector == want.Vector, "vector");' '' @($R)
+    M 'evidence trusts the request model' $evidence 'model.GetString() == want.Model, "request model");' 'model.GetString() is not null, "request model");' @($R)
+    M 'evidence skips dispatch cases' $evidence 'Need(r.Dispatch.Select(x => x.Call).Order(StringComparer.Ordinal).SequenceEqual(' 'Need(true || r.Dispatch.Select(x => x.Call).Order(StringComparer.Ordinal).SequenceEqual(' @($R)
+    M 'evidence trusts dispatch replies' $evidence 'x.ReplyToModel == call.Reply && ' '' @($R)
     M 'Claude vector loses --tools empty' $invocation '["-p","--restricted","--tools","",' '["-p","--restricted",' @($R)
     M 'Claude pin moved to an unexamined build' $invocation 'NativeFamily.Claude, "2.1.335", "@anthropic-ai/claude-code-win32-x64", "2.1.335"' 'NativeFamily.Claude, "2.1.340", "@anthropic-ai/claude-code-win32-x64", "2.1.340"' @($R)
 )
