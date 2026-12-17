@@ -505,20 +505,77 @@ internal static class AttendedSeatChecks
             check(r.Status == TurnStatus.Denied && r.DiagnosticCode == AttendedSeats.ApprovalStaleCode && rig.Runner.Launches == 0 && rig.Clear,
                 f + " attended: a host that stops waiting at the bound refuses the turn, not cancels it");
         }
-        // The machine changing while the host approves the turn process: the static checks run again before it starts.
-        foreach (var (name, change, code) in new (string, Action<Rig>, string)[] {
-            ("a managed policy appearing", r => r.Platform.PolicyOf = () => new(ManagedPolicy.Sources[0], ManagedSourceState.Present), AttendedSeats.PolicyCode),
-            ("the token becoming elevated", r => r.Platform.TokenOf = () => new(Sid, true, false), AttendedSeats.IdentityUnsafeCode),
-            ("containment lost", r => r.Platform.Contained = false, AttendedSeats.ContainmentCode),
-            ("the authorisation passing its recheck date", r => ((Clock)r.Clock!).Now = ((Clock)r.Clock!).Now.AddDays(31), AttendedSeats.AuthorizationStaleCode) })
+        // #191 review: consent that arrives after the bound is not consent. The host's callback may block before it returns its
+        // ValueTask; the seat must neither wait for it past the bound nor accept the answer it gives late.
+        foreach (var (at, probes) in new[] { (1, 0), (2, 1) })
         {
-            var rig = new Rig(family) { Clock = new Clock(DateTimeOffset.UtcNow) };
-            rig.Approve = (n, _, _) => { if (n == 2) change(rig); return ValueTask.FromResult(true); };
-            var seat = rig.Build();
-            var r = await seat.InvokeAsync(Turn(rig.Agent), default);
-            check(r.Status == TurnStatus.Denied && r.DiagnosticCode == code && rig.Runner.Probes == 1 && rig.Runner.Turns == 0 && rig.Clear,
-                f + " attended: " + name + " during the second approval refuses with " + code + " and no turn process");
+            string when = at == 1 ? "before anything starts" : "after the probe";
+            {
+                var rig = new Rig(family) { ApprovalWait = TimeSpan.FromMilliseconds(100) };
+                rig.Approve = (n, _, c) => { if (n == at) c.WaitHandle.WaitOne(1500); return ValueTask.FromResult(true); };
+                var seat = rig.Build();
+                var r = await Task.Run(() => seat.InvokeAsync(Turn(rig.Agent), default)).WaitAsync(TimeSpan.FromSeconds(30));
+                check(r.Status == TurnStatus.Denied && r.DiagnosticCode == AttendedSeats.ApprovalStaleCode && rig.Runner.Probes == probes &&
+                    rig.Runner.Turns == 0 && rig.Clear,
+                    f + " attended: a synchronous yes given " + when + " after the bound expired is refused as stale with no turn process");
+            }
+            {
+                using var latch = new ManualResetEventSlim(false);
+                var rig = new Rig(family) { ApprovalWait = TimeSpan.FromMilliseconds(100) };
+                rig.Approve = (n, _, _) => { if (n == at) latch.Wait(); return ValueTask.FromResult(true); };
+                var seat = rig.Build();
+                try
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    var r = await Task.Run(() => seat.InvokeAsync(Turn(rig.Agent), default)).WaitAsync(TimeSpan.FromSeconds(10));
+                    check(r.Status == TurnStatus.Denied && r.DiagnosticCode == AttendedSeats.ApprovalStaleCode && watch.Elapsed < TimeSpan.FromSeconds(5) &&
+                        rig.Runner.Probes == probes && rig.Runner.Turns == 0 && rig.Clear,
+                        f + " attended: a host callback blocked " + when + " does not hold dispatch past the bound");
+                    latch.Set();
+                    await Task.Delay(300);
+                    check(rig.Runner.Probes == probes && rig.Runner.Turns == 0 && rig.Approvals == at && rig.Clear,
+                        f + " attended: the blocked callback answering yes later launches nothing");
+                }
+                finally { latch.Set(); }
+            }
         }
+        // A host callback that blocks synchronously still yields to the caller's cancellation and the turn deadline.
+        {
+            var rig = new Rig(family) { Approve = (_, _, c) => { c.WaitHandle.WaitOne(); return ValueTask.FromResult(true); } };
+            var seat = rig.Build();
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+            var r = await Task.Run(() => seat.InvokeAsync(Turn(rig.Agent), cts.Token)).WaitAsync(TimeSpan.FromSeconds(10));
+            var timed = await Task.Run(() => seat.InvokeAsync(Turn(rig.Agent, seconds: 0.4), default)).WaitAsync(TimeSpan.FromSeconds(10));
+            check(r.Status == TurnStatus.Cancelled && timed.Status == TurnStatus.TimedOut && rig.Runner.Launches == 0 && rig.Clear,
+                f + " attended: a blocking approval ends with the caller's cancellation or the deadline, never as consent");
+        }
+        // Cancellation that arrives while the host approves the probe: nothing starts.
+        {
+            using var cts = new CancellationTokenSource();
+            var rig = new Rig(family) { Approve = (n, _, _) => { if (n == 1) cts.Cancel(); return ValueTask.FromResult(true); } };
+            var seat = rig.Build();
+            var r = await seat.InvokeAsync(Turn(rig.Agent), cts.Token);
+            check(r.Status == TurnStatus.Cancelled && rig.Runner.Launches == 0 && rig.Clear,
+                f + " attended: a turn cancelled during the first approval starts no probe");
+        }
+        // The machine changing while the host approves: the static checks run again before the probe and before the turn.
+        foreach (var at in new[] { 1, 2 })
+            foreach (var (name, change, code) in new (string, Action<Rig>, string)[] {
+                ("a managed policy appearing", r => r.Platform.PolicyOf = () => new(ManagedPolicy.Sources[0], ManagedSourceState.Present), AttendedSeats.PolicyCode),
+                ("the token becoming elevated", r => r.Platform.TokenOf = () => new(Sid, true, false), AttendedSeats.IdentityUnsafeCode),
+                ("containment lost", r => r.Platform.Contained = false, AttendedSeats.ContainmentCode),
+                ("the authorisation passing its recheck date", r => ((Clock)r.Clock!).Now = ((Clock)r.Clock!).Now.AddDays(31), AttendedSeats.AuthorizationStaleCode) })
+            {
+                var rig = new Rig(family) { Clock = new Clock(DateTimeOffset.UtcNow) };
+                rig.Approve = (n, _, _) => { if (n == at) change(rig); return ValueTask.FromResult(true); };
+                var seat = rig.Build();
+                var r = await seat.InvokeAsync(Turn(rig.Agent), default);
+                int probes = at == 1 ? 0 : 1;
+                check(r.Status == TurnStatus.Denied && r.DiagnosticCode == code && rig.Runner.Probes == probes && rig.Runner.Turns == 0 &&
+                    rig.Approvals == at && rig.Clear,
+                    f + " attended: " + name + " during the " + (at == 1 ? "first approval refuses with " + code + " and no process at all"
+                        : "second approval refuses with " + code + " and no turn process"));
+            }
         foreach (var (name, turn) in new (string, Func<Guid, TurnRequest>)[] {
             ("a host-screened credential in a message", a => Turn(a, content: "Use " + Canary + " here.")),
             ("a credential-shaped key in a message", a => Turn(a, content: "key AIza" + new string('Q', 35))),

@@ -35,7 +35,7 @@ public static class AttendedSeats
 - One seat per provider for the current Windows account. Construction, `DiscoverAsync`, `HealthAsync` and `StatusAsync` start no process. They read the token, the managed-policy sources and the executable's digest only.
 - Registrations use the profiles `attended.claude` and `attended.codex`, so no `native.*` policy admits them by accident. Capabilities are `StructuredResponse` only.
 - `HoldKey.Id` is `claude-<operator SID>` or `codex-<operator SID>`, separate from every isolated seat's hold. The host creates and opens the hold (`SeatUsageHoldFile`) as for an isolated seat. A hold for another account or provider is refused at construction.
-- `approval` is the host's consent check for this exact turn: snapshot digest, brief, recipients, turn limits and provider identity. The seat calls it before anything starts and again immediately before the turn process. `false` or an exception refuses. It must answer from consent the operator has already recorded, not by asking them: each call has five seconds (`AttendedQualification.ApprovalWait`), after which the token it was given is cancelled and the turn is refused with `attended.approval_stale`. The bound keeps the login probe's verdict seconds old when the turn process starts.
+- `approval` is the host's consent check for this exact turn: snapshot digest, brief, recipients, turn limits and provider identity. The seat calls it before anything starts and again immediately before the turn process. `false` or an exception refuses. It must answer from consent the operator has already recorded, not by asking them: each call has five seconds (`AttendedQualification.ApprovalWait`), after which the token it was given is cancelled and the turn is refused with `attended.approval_stale`. The seat runs the callback on the thread pool, so a callback that blocks before returning cannot hold the turn past the bound, and an answer that arrives after the bound is refused even if it is `true`. The caller's cancellation and deadline still end the turn as `Cancelled` or `TimedOut`. The bound keeps the login probe's verdict seconds old when the turn process starts.
 - `credentialScreen` is the host's `SecretScan.Matches`, used by `RoomPrompt`.
 - `AttendedSeats.ForCheck` (internal) builds the same seat over a stand-in platform, runner and catalogue, for tests and drills only. The host projects can see the runtime's internals, so a source guard in `AttendedSeatChecks` fails if any `src` project other than the runtime names `ForCheck`, `AttendedQualification`, the Windows runner or platform, or another attended internal. A #189 fixture route would need its own reviewed entry point.
 - One seat runs one approval, probe and turn at a time. Two clients in one operator profile would share its sign-in and settings files, and a probe must vouch for the very next process. A queued turn waits within its own deadline and starts nothing if the deadline passes.
@@ -52,11 +52,12 @@ Each step stops at the first refusal. Codes are in section 4.
    3. The seat's turn slot, waited for within the deadline.
    4. The static checks again, since the wait may have been long.
    5. Approval, within five seconds.
-   6. **The login probe**: one non-model process (`claude auth status --json`, or `codex login status`), bounded to 20 seconds and 16 KiB per stream.
-   7. The sign-in checks (section 5) and the account binding.
-   8. Approval again, within five seconds.
-   9. The static checks again, since the approval ran host code.
-   10. **Exactly one turn process.**
+   6. The static checks and cancellation again, since the approval ran host code.
+   7. **The login probe**: one non-model process (`claude auth status --json`, or `codex login status`), bounded to 20 seconds and 16 KiB per stream.
+   8. The sign-in checks (section 5) and the account binding.
+   9. Approval again, within five seconds.
+   10. The static checks again.
+   11. **Exactly one turn process.**
 
    There is no retry, no fallback and no other executable.
 4. **Process** (`WindowsAttendedRunner`, `SeatJob.Attended.cs`), for both the probe and the turn:
@@ -175,7 +176,7 @@ The turn uses the isolated seat's vector unchanged (`NativeInvocation.Arguments`
 The seat therefore refuses Codex with `attended.client_unsafe` whatever the authorisation says. It stays refused until one of these holds:
 
 - OpenAI ships a switch for `apply_patch`;
-- a `model_catalog_json` override (the key exists at 0.178.0) is shown, in a live check, to drop the tool;
+- a `model_catalog_json` override (the key exists at 0.178.0) drops the tool, and its isolation is shown by more than that setting: Codex's review of #191 confirmed the `ApplyPatchHandler` registration is conditional at both tags, and that a catalogue setting alone is not sufficient proof;
 - or the owner keeps Codex on the isolated seat.
 
 ### 6.3 OpenAI terms
@@ -253,8 +254,8 @@ The suites need no client, account or network.
 - `dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release` runs `AttendedSeatChecks`, with a stand-in platform and a runner that counts processes. It covers:
   - every static refusal, with zero processes, approvals and admissions;
   - approval, prompt and probe refusals, with zero turn processes;
-  - an approval unanswered past its bound, before and after the probe;
-  - the policy, token, containment or authorisation changing during the second approval, or while a turn queues;
+  - an approval unanswered past its bound, before and after the probe, including a callback that blocks before it returns and a `true` given after the bound;
+  - the policy, token, containment or authorisation changing during either approval, or while a turn queues;
   - exactly one probe and one turn on success;
   - one probe or turn process at a time per seat, and a queued turn timing out with nothing started;
   - timeout, cancellation, `Unknown`, usage limit and faults, held across a restart with no second dispatch;
@@ -274,6 +275,6 @@ The suites need no client, account or network.
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
   - the production platform's digest, token and policy reads, including a planted managed-settings folder.
-- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 34 mutations, offline, over the portable suites. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
+- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 37 mutations, offline, over the portable suites. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
 
 Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.

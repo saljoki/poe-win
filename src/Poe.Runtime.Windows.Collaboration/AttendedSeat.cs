@@ -21,9 +21,9 @@ public sealed record AttendedSeatOptions(NativeFamily Family, Guid AgentId, Guid
 
 /// <summary>The host's consent check for this exact turn: snapshot digest, brief, recipients, turn limits and provider
 /// identity. The seat calls it before anything starts and again immediately before the turn process. False refuses.</summary>
-/// <remarks>It must answer from consent the operator has already recorded, not by asking them: each call is bounded by
-/// <c>AttendedQualification.ApprovalWait</c> (five seconds), after which the token it was given is cancelled and the turn is
-/// refused as <c>attended.approval_stale</c>.</remarks>
+/// <remarks>It must answer from consent the operator has already recorded, not by asking them: each call runs on the thread
+/// pool and is bounded by <c>AttendedQualification.ApprovalWait</c> (five seconds), after which the token it was given is
+/// cancelled and the turn is refused as <c>attended.approval_stale</c>, whatever the callback later returns.</remarks>
 public delegate ValueTask<bool> AttendedApproval(TurnRequest request, CancellationToken cancellation);
 
 /// <summary>#190: Claude Code and Codex CLI run under the operator's own Windows account and own subscription sign-in, for an
@@ -178,27 +178,27 @@ internal sealed class AttendedSeatState(AttendedSeatOptions options, string oper
         catch (ArgumentException) { return false; }
     }
 
-    // The host's answer within ApprovalWait. Past it, the token the host holds is cancelled and an unanswered call is abandoned
-    // (its late fault observed): a slow or absent answer refuses the turn rather than holding it open.
+    // The host's answer within ApprovalWait. The callback runs on the thread pool, so even its synchronous part cannot hold
+    // dispatch past the bound. Past it, the token the host holds is cancelled, the call is abandoned with its late fault
+    // observed, and any answer, including one already in hand when the bound expired, refuses the turn. The caller's
+    // cancellation and deadline still end the turn as Cancelled or TimedOut, never as consent.
     internal async ValueTask<bool> Approved(TurnRequest request, CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         using var bound = new CancellationTokenSource(approvalWait, clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, bound.Token);
-        Task<bool>? pending = null;
-        try
-        {
-            pending = approval(request, linked.Token).AsTask();
-            return await pending.WaitAsync(linked.Token);
-        }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
-        catch (Exception)
-        {
-            if (pending is { IsCompleted: false })
-                _ = pending.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            return false;
-        }
+        var token = linked.Token;
+        var pending = Task.Run(() => approval(request, token).AsTask(), CancellationToken.None);
+        bool answer;
+        try { answer = await pending.WaitAsync(token); }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { Observe(pending); throw; }
+        catch (Exception) { Observe(pending); return false; }
+        cancellation.ThrowIfCancellationRequested();
+        return answer && !bound.IsCancellationRequested;
     }
+
+    static void Observe(Task task) => _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
     // Binds the seat to the first verified account; a later different account refuses until the host restarts.
     internal bool BindAccount(string? key)

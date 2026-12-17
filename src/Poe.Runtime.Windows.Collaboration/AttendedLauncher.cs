@@ -7,9 +7,9 @@ namespace Poe.Runtime.Windows.Collaboration;
 // Reached only through NativeAdapter.ForAttendedSeat inside GatedSeat: the request is valid, for this agent, Roundtable, text
 // only, before its deadline, admitted durably in the seat's hold, and cancellation already carries the deadline. In order,
 // stopping at the first refusal: the prompt (a credential or an oversized context refuses with no process); the seat's turn
-// slot, waited for within the deadline; the static checks again; the host's approval; the login probe (one non-model
-// process); the account binding; the approval again; the static checks again; then exactly one turn process. No retry, no
-// fallback, no other executable.
+// slot, waited for within the deadline; the static checks again; the host's approval; the static checks again; the login
+// probe (one non-model process); the account binding; the approval again; the static checks again; then exactly one turn
+// process. No retry, no fallback, no other executable.
 sealed class AttendedLauncher(AttendedSeatState state) : ITurnLauncher
 {
     static TurnResult Stop(TurnStatus status, string code) => NativeSeats.Stop(status, code);
@@ -37,6 +37,9 @@ sealed class AttendedLauncher(AttendedSeatState state) : ITurnLauncher
         // The slot may have been waited for: decide again on the machine as it is now.
         if (state.Refusal(withDigest: false) is { } refused) return Stop(TurnStatus.Denied, refused);
         if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);
+        // The approval ran host code: decide again before the first process, as before the turn.
+        if (state.Refusal(withDigest: false) is { } withdrawn) return Stop(TurnStatus.Denied, withdrawn);
+        cancellation.ThrowIfCancellationRequested();
 
         var family = state.Options.Family;
         var probe = await state.Runner.ProbeAsync(Launch(AttendedLaunchKind.Probe, AttendedLoginProbe.Arguments(family), []), cancellation);

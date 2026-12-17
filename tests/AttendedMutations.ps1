@@ -26,7 +26,10 @@ $mutations = @(
     M 'no refusal before the turn' $launcher 'if (state.Refusal(withDigest: false) is { } changed) return Stop(TurnStatus.Denied, changed);' '' @($R)
     M 'turns not serialised' $seat 'internal SemaphoreSlim Serial { get; } = new(1, 1);' 'internal SemaphoreSlim Serial { get; } = new(8, 8);' @($R)
     M 'approval unbounded' $seat 'using var bound = new CancellationTokenSource(approvalWait, clock);' 'using var bound = new CancellationTokenSource(approvalWait * 1000, clock);' @($R)
-    M 'unanswered approval awaited' $seat 'return await pending.WaitAsync(linked.Token);' 'return await pending;' @($R)
+    M 'unanswered approval awaited' $seat 'try { answer = await pending.WaitAsync(token); }' 'try { answer = await pending; }' @($R)
+    M 'late answer accepted' $seat 'return answer && !bound.IsCancellationRequested;' 'return answer;' @($R)
+    M 'host callback run inline' $seat 'var pending = Task.Run(() => approval(request, token).AsTask(), CancellationToken.None);' 'var pending = approval(request, token).AsTask();' @($R)
+    M 'no refusal after the first approval' $launcher 'if (state.Refusal(withDigest: false) is { } withdrawn) return Stop(TurnStatus.Denied, withdrawn);' '' @($R)
     M 'no approval before the probe' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 1 2
     M 'no approval before the turn' $launcher 'if (!await state.Approved(request, cancellation)) return Stop(TurnStatus.Denied, AttendedSeats.ApprovalStaleCode);' '' @($R) 2 2
     M 'any plan accepted' $launcher '!state.Options.Authorization!.Plans.Contains(login.Plan, StringComparer.Ordinal) ||' '' @($R)
