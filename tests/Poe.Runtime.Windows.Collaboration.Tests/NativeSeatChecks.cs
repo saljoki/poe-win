@@ -30,6 +30,7 @@ internal static class NativeSeatChecks
         }
         await HoldFile(check);
         LatestStop(check);
+        RouteClearance(check);
         await StoreFaults(check);
         await Antigravity(check);
         Environment(check);
@@ -408,6 +409,55 @@ internal static class NativeSeatChecks
         var after = SeatUsageHoldFile.Open(dir, key, clock);
         check(!after.Read().Held && after.TryBegin(owner, Guid.NewGuid()) == SeatUsageAdmission.Admitted,
             "latest stop: a reset after the latest stop clears it; the ordinary end and the backwards clock did not move the stop");
+    }
+
+    // Codex review 7816473856 (#176): the release route reads the record, then clears it. A launch that begins in between, even
+    // under a clock that ran backwards so that it seems to predate the attested reset, must survive with the hold.
+    static void RouteClearance(Action<bool, string> check)
+    {
+        var key = SeatHoldKey.Create(NativeSeatProvider.Codex, SeatSid); var dir = NewDirectory();
+        SeatUsageHoldFile.Initialize(dir, key);
+        static DateTimeOffset At(int h, int m) => new(2026, 12, 12, h, m, 0, TimeSpan.Zero);
+        var clock = new StepClock(At(10, 0));
+        var store = SeatUsageHoldFile.Open(dir, key, clock);
+        Guid owner = Guid.NewGuid(), first = Guid.NewGuid(), late = Guid.NewGuid();
+        store.TryBegin(owner, first);
+        clock.Now = At(10, 1); store.End(first, true);
+        clock.Now = At(10, 10);
+        SeatHoldClearance Route(DateTimeOffset reset) => new(key, reset, UnendedLaunchesReviewed: false, clock.Now);
+        bool Refused(SeatHoldClearance clearance, bool route = true)
+        {
+            try
+            {
+                if (route) SeatUsageHoldFile.ClearWithoutUnendedLaunches(dir, key, clearance, clock);
+                else SeatUsageHoldFile.Clear(dir, key, clearance, clock);
+            }
+            catch (ArgumentException) { return true; }
+            return false;
+        }
+        check(Refused(Route(At(10, 1))) && store.Read().Held, "route clearance: a reset at the hold is stale and the hold persists");
+        check(Refused(new(key, At(10, 5), true, clock.Now)) && store.Read().Held,
+            "route clearance: a clearance that claims a launch review is refused and the hold persists");
+        check(Refused(new(key, At(10, 5), false, clock.Now), route: false) && store.Read().Held,
+            "route clearance: Clear still refuses a clearance without a review");
+        check(!Refused(Route(At(10, 5))) && store.Read() is { Held: false, Pending.Count: 0 },
+            "route clearance: a held record with nothing pending is cleared");
+        check(!Refused(Route(At(10, 5))) && store.Read() is { Held: false, Pending.Count: 0 },
+            "route clearance: a clear record with nothing pending is cleared again, so a retry after a partial write completes");
+
+        // A launch begun after the host read the record, under a clock rolled back before the attested reset.
+        clock.Now = At(10, 3);
+        check(store.TryBegin(Guid.NewGuid(), late) == SeatUsageAdmission.Admitted, "route clearance: another host begins a launch");
+        clock.Now = At(10, 12);
+        check(Refused(Route(At(10, 5))) && store.Read().Pending.Select(p => p.Launch).SequenceEqual([late]),
+            "route clearance: an unended launch that seems to predate the reset is never erased");
+        check(!Refused(new(key, At(10, 5), true, clock.Now), route: false) && store.Read().Pending.Count == 0,
+            "route clearance: the same launch is cleared only by the reviewed Clear");
+        clock.Now = At(10, 13);
+        store.TryBegin(Guid.NewGuid(), Guid.NewGuid());
+        clock.Now = At(10, 14);
+        check(Refused(Route(At(10, 6))) && store.Read().Pending.Count == 1 && !store.Read().Held,
+            "route clearance: a launch that began after the reset is refused too, and the record stays as it was");
     }
 
     // The gated seat over an activation whose agent is the given one.
