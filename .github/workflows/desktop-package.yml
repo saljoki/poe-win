@@ -1,0 +1,52 @@
+name: Desktop package
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-package:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.115'
+      - name: Build the Windows x64 Desktop package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $revision = git rev-parse HEAD
+          if ($revision -cne $env:GITHUB_SHA) { throw 'Candidate checkout does not match this run.' }
+          $os = Get-CimInstance Win32_OperatingSystem
+          $sdk = dotnet --version
+          if ($sdk -cne '10.0.115') { throw 'Expected .NET SDK 10.0.115.' }
+          $package = ./tools/Desktop/New-PoeDesktopPackage.ps1 -Revision $revision -OutputDirectory (Join-Path $env:RUNNER_TEMP 'poe-desktop-package')
+          @(
+            "POE_DESKTOP_ARCHIVE=$($package.Archive)"
+            "POE_DESKTOP_SHA256=$($package.Sha256)"
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV
+          @(
+            '## Windows x64 Desktop preview candidate'
+            "Windows $($os.Caption) $($os.Version) build $($os.BuildNumber)"
+            "Source revision: $revision"
+            ".NET SDK: $sdk"
+            "PowerShell: $($PSVersionTable.PSVersion)"
+            "ZIP SHA-256: $($package.Sha256)"
+            "Host SHA-256: $($package.HostSha256)"
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Build the separate offline fixture and test the installed package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $fixture = Join-Path $env:RUNNER_TEMP 'poe-desktop-fixture'
+          dotnet publish tests/Poe.Desktop.Host.Tests -r win-x64 -c Release -o $fixture --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded
+          ./tests/Desktop/PackageWindows.ps1 -Archive $env:POE_DESKTOP_ARCHIVE -Sha256 $env:POE_DESKTOP_SHA256 `
+            -Revision $env:GITHUB_SHA -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe')
+          'Standard-account integrity, WPF layout, disabled production host, offline fixture journey and reinstall passed.' |
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
