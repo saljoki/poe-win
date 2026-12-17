@@ -36,6 +36,22 @@ jobs:
             dotnet run --project $project.FullName -c Release
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      # Until #188 lands, exercise the same reviewed revision on both platforms.
+      - name: Check out the desktop reader for the combined drill
+        if: github.head_ref == 'feature/desktop-roundtable' && hashFiles('src/Poe.Desktop/ReviewSource.ps1') == ''
+        uses: actions/checkout@v4
+        with:
+          ref: 51c3c249f760f957c38b4734a843fcb53d8d2ae2
+          persist-credentials: false
+          sparse-checkout: src/Poe.Desktop
+          path: desktop-reader
+      - name: Review a staged Git change and reopen the recorded Roundtable
+        shell: pwsh
+        run: |
+          if (!(Test-Path ./src/Poe.Desktop/ReviewSource.ps1)) {
+            Copy-Item ./desktop-reader/src/Poe.Desktop ./src/ -Recurse
+          }
+          ./tests/Desktop/GitRoom.ps1
       - name: Run collaboration mode strategies and turn-boundary checks
         run: dotnet run --project tests/Poe.Collaboration.Engine.Tests/Modes/Poe.Collaboration.Engine.Modes.Tests.csproj -c Release
       - uses: actions/setup-node@v4

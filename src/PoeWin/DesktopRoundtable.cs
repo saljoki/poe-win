@@ -325,7 +325,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
         approved.Validate();
         var key = SeatHoldKey.Create(seat.Provider, seat.HoldKey.AccountSid);
         if (approved.AgentId != seat.AgentId ||
-            (approved.ExecutionProfile != "native." + provider && approved.ExecutionProfile != "attended." + provider) ||
+            approved.ExecutionProfile != "attended." + provider ||
             approved.Capabilities is not [Capability.StructuredResponse] || !IsFingerprint(fingerprint) || seat.HoldKey != key)
             throw new ContractException(ErrorCode.Denied);
         // The existing durable quarantine index accepts GUIDs. Derive its key from the seat's provider/account identity.

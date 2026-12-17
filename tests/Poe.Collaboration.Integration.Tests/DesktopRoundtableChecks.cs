@@ -17,6 +17,7 @@ internal static partial class DesktopRoundtableChecks
     {
         await JourneyAsync();
         await RefusalsAsync();
+        await DispatchBoundaryAsync();
         await SensitiveReplyAsync();
         await InterruptedAsync(TurnStatus.Cancelled);
         await InterruptedAsync(TurnStatus.Unknown);
@@ -107,6 +108,24 @@ internal static partial class DesktopRoundtableChecks
         var held = await host.GetAsync(Owner, draft.Room.RoomId, default);
         Check(fixture.Turns.Count == 0 && held.State.Items.Any(i => i.Status == TurnStatus.Denied),
             "a new quota hold blocks even the first launch after Start");
+    }
+
+    static async Task DispatchBoundaryAsync()
+    {
+        using var fixture = new Fixture();
+        var enrollment = fixture.Claude.Enrollment;
+        var legacy = enrollment with { Approved = enrollment.Approved with { ExecutionProfile = "native.claude" } };
+        await Refused(async () => { using var unexpected = await fixture.OpenAsync([legacy, fixture.Codex.Enrollment]); },
+            ErrorCode.Denied, "the desktop cannot silently reuse an isolated worker profile");
+        using var host = await fixture.OpenAsync();
+        var draft = await Create(host, await fixture.PreviewAsync(host));
+        await Command(host, draft, AlphaRoomCommand.Start);
+        await host.StepAsync(Owner, draft.Room.RoomId, default);
+        fixture.Snapshot = fixture.Snapshot with { Context = Patch + "\nchanged after the first turn" };
+        await host.StepAsync(Owner, draft.Room.RoomId, default);
+        var stopped = await host.GetAsync(Owner, draft.Room.RoomId, default);
+        Check(fixture.Turns.Count == 1 && stopped.State.Items.Any(i => i.Status == TurnStatus.Denied),
+            "a modified snapshot blocks the second reviewer even when the fingerprint is unchanged");
     }
 
     static async Task SensitiveReplyAsync()
@@ -271,7 +290,7 @@ internal static partial class DesktopRoundtableChecks
             Provider = provider;
             HoldKey = SeatHoldKey.Create(provider, "S-1-5-21-100-200-300-1001");
             var pin = new AgentRegistration(AgentId, Guid.NewGuid(), "fixture-model", [Capability.StructuredResponse],
-                "native." + provider.ToString().ToLowerInvariant(), true, Entitlement.Permitted);
+                "attended." + provider.ToString().ToLowerInvariant(), true, Entitlement.Permitted);
             Enrollment = new(this, pin, FirstHash);
         }
 
