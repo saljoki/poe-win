@@ -71,7 +71,7 @@ If PowerShell refuses the script, see [Downloaded candidates](#downloaded-candid
   Remove-Item -LiteralPath $destination -Recurse
   ```
 
-- Keep `%LOCALAPPDATA%\PoeDesktop\Rooms` if you want to reopen private review history. To erase that history as well, close all Poe Desktop windows, wait until no `Poe.Desktop.Host` process remains, and remove that specific directory. This also deletes its retained room data.
+- Keep `%LOCALAPPDATA%\PoeDesktop\Rooms` if you want to reopen private review history. To erase that history as well, close all Poe Desktop windows, wait until no `Poe.Desktop.Host` process remains, and remove that specific directory. A running host holds `desktop-host.lock` and `rooms.lock` in it, so Windows refuses the removal until the host has exited. Removing the directory also deletes both lock files and the retained room data.
 
   ```powershell
   $rooms = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PoeDesktop\Rooms'
