@@ -1,0 +1,252 @@
+#Requires -Version 7.4
+# Drives the installed Desktop window with a real disposable Git change, under the caller's account and policy.
+# Window 1 keeps the installed transport and talks to the installed production host. Window 2 replaces only the
+# function that starts the host, so the window's own controls and response handling talk to a staged copy of the
+# separately built fixture host and its stand-ins. Window 3 reopens the saved review with no reviewers. Windows are
+# built with -CheckLayout and never shown. Nothing is added to the installed folder or the production history.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$PackageDirectory,
+    [Parameter(Mandatory)][string]$FixtureHost
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+if (!$IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
+    throw 'Run the packaged window drill on Windows with pwsh -STA.'
+}
+if ($env:PSExecutionPolicyPreference -cne 'RemoteSigned' -or (Get-ExecutionPolicy) -ne 'RemoteSigned') {
+    throw 'Run the packaged window drill under the RemoteSigned client default, as PackageUser.ps1 does.'
+}
+$package = (Resolve-Path -LiteralPath $PackageDirectory).ProviderPath
+$fixture = Get-Item -LiteralPath $FixtureHost
+if ($fixture.Name -cne 'Poe.Desktop.Host.Tests.exe') { throw 'Expected the separately built test host.' }
+$root = [IO.Directory]::CreateTempSubdirectory('Poe desktop window ')
+$harness = $root.CreateSubdirectory('harness').FullName
+$rooms = $root.CreateSubdirectory('rooms').FullName
+$repo = $root.CreateSubdirectory('project with spaces').FullName
+$focus = 'Check both boundaries'
+
+function Assert-Window([bool]$Condition, [string]$Label) {
+    if (!$Condition) { throw "Packaged window drill failed at $Label." }
+    "PASS $Label"
+}
+function Invoke-RepoGit {
+    & git -C $repo -c commit.gpgsign=false -c user.name=Fixture -c user.email=fixture@example.invalid @args
+    if ($LASTEXITCODE) { throw 'Disposable Git setup failed.' }
+}
+function Get-RepoFingerprint {
+    foreach ($item in Get-ChildItem -LiteralPath $repo -Recurse -Force) {
+        if ($item.PSIsContainer) { "D $($item.FullName)" }
+        else { "F $($item.FullName) $($item.Length) $((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash)" }
+    }
+}
+function Get-Launches {
+    $log = Join-Path $rooms 'launches.txt'
+    if (![IO.File]::Exists($log)) { return 0 }
+    # Share writes so reading never blocks a stand-in that is appending its launch.
+    $reader = [IO.StreamReader]::new([IO.FileStream]::new($log, 'Open', 'Read', 'ReadWrite'))
+    try { @($reader.ReadToEnd().Split("`n", [StringSplitOptions]::RemoveEmptyEntries)).Count }
+    finally { $reader.Dispose() }
+}
+
+# The helpers below run inside a window's scope and use its controls and functions. Start-PoeDesktop.ps1 sets
+# variables such as $focused and $expected in that scope, so the drill's own names differ.
+$openWindow = {
+    param([string]$Mode)
+    . (Join-Path $package 'Start-PoeDesktop.ps1') -CheckLayout
+    # -CheckLayout reads a fixed patch. Restore the installed Git reader for Load changes.
+    . (Join-Path $package 'BackgroundReview.ps1')
+    $closed = [pscustomobject]@{ Value = $false }
+    $window.add_Closed({ $closed.Value = $true })
+    if ($Mode) {
+        $fixtureMode = $Mode
+        # The installed function with the fixture host in place of the production host. Requests, responses,
+        # retries and closing still go through the installed transport and window code.
+        function Start-PoeRoundtableExchange {
+            param([System.Collections.IDictionary]$Request)
+            if ($null -ne $roundtable.Pending) { throw 'A review request is already in progress.' }
+            if ($roundtable.Disconnected) { throw 'The review host has disconnected.' }
+            if ($null -eq $roundtable.Process) {
+                $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $harness $fixture.Name))
+                $info.WorkingDirectory = $harness
+                foreach ($argument in '--fixture-session', $rooms, $fixtureMode) { $info.ArgumentList.Add($argument) }
+                $info.Environment['POE_DESKTOP_PWSH'] = Join-Path $PSHOME 'pwsh.exe'
+                $info.UseShellExecute = $false
+                $info.CreateNoWindow = $true
+                $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+                $info.StandardInputEncoding = $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)
+                $process = [Diagnostics.Process]::Start($info)
+                $roundtable.Process = $process
+                $process.StandardInput.NewLine = "`n"
+                $process.StandardInput.AutoFlush = $true
+                $roundtable.ErrorDrain = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+            }
+            $process = $roundtable.Process
+            $roundtable.Pending = [pscustomobject]@{
+                Write = $process.StandardInput.WriteLineAsync((ConvertTo-Json -InputObject $Request -Compress -Depth 5))
+                Read = $process.StandardOutput.ReadLineAsync()
+                Deadline = [Environment]::TickCount64 + $(if ($Request.op -eq 'step') { 105000 } else { 65000 })
+            }
+        }
+    }
+}
+function Invoke-WindowClick($Button) {
+    $Button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+}
+function Wait-Roundtable([scriptblock]$Until, [string]$Label, [int]$Seconds = 120) {
+    $deadline = [Environment]::TickCount64 + $Seconds * 1000
+    while ($true) {
+        Complete-PoeRoundtableRequest
+        if (& $Until) { return }
+        if ([Environment]::TickCount64 -gt $deadline) { throw "Timed out waiting for $Label. Window status: $($controls.SessionStatus.Text)" }
+        Start-Sleep -Milliseconds 50
+    }
+}
+function Close-Window {
+    # The window waits for its host to settle and exit before it closes.
+    $window.Close()
+    Wait-Roundtable { $closed.Value } 'the window to close after its host stops' 30
+}
+function Get-DiffLine([string]$Prefix) {
+    @($controls.DiffText.Document.Blocks | Where-Object { $_.Inlines.LastInline.Text.StartsWith($Prefix, [StringComparison]::Ordinal) })
+}
+function Import-WindowChange {
+    Set-PoeDesktopRepository $repo
+    $controls.ScopePicker.SelectedIndex = 1
+    Invoke-WindowClick $controls.LoadContext
+    if ($null -eq $state.Pending -or !$state.Pending.Result.AsyncWaitHandle.WaitOne(30000)) { throw 'The window did not read Git.' }
+    Complete-PoeLoad
+    if ($null -eq $state.Source) { throw "The window did not load the staged change: $($controls.ContextStatus.Text)" }
+    $hunks = @(Get-DiffLine '@@ ')
+    $added = @(Get-DiffLine '+return y <= 8;')
+    Assert-Window ($controls.Files.Items.Count -eq 1 -and $controls.FileCount.Text -ceq '1' -and $controls.FilePath.Text -ceq 'limit.cs' -and
+        $controls.AddedText.Text -ceq '+2' -and $controls.RemovedText.Text -ceq "$([char]0x2212)2" -and $hunks.Count -eq 2 -and
+        $hunks[0].Inlines.LastInline.Text -ceq '@@ -1,4 +1,4 @@' -and $hunks[1].Inlines.LastInline.Text -clike '@@ -9,4 +9,4 @@*' -and
+        $hunks[1].Background.Color.ToString() -ceq '#FFEDF3FF' -and $added.Count -eq 1 -and
+        $added[0].Background.Color.ToString() -ceq '#FFEAF7EE' -and $added[0].Inlines.FirstInline.Text -cmatch ' 12 +\z' -and
+        @(Get-DiffLine '+return x <= 16;').Count -eq 1 -and !@(Get-DiffLine '+// UNSTAGED').Count) 'installed window renders the real staged change as two hunks with line numbers'
+    Assert-Window ($controls.BriefText.Text -ceq $stagedBrief -and $controls.RevisionText.Text -ceq $stagedSource.Head -and
+        $controls.DigestText.Text -ceq $stagedSource.Sha256 -and $controls.BriefText.Text -cnotmatch 'UNSTAGED|UNTRACKED|fixture-secret') 'installed window brief and details match the reader and exclude unstaged and untracked content'
+    $controls.FocusInput.Text = $focus
+    Assert-Window ($controls.BriefText.Text -ceq $focusedBrief) 'review focus updates the outgoing brief'
+}
+
+try {
+    Copy-Item -LiteralPath $fixture.FullName -Destination $harness
+    foreach ($name in 'Capture.ps1', 'ReviewSource.ps1', 'ReviewBrief.ps1') {
+        Copy-Item -LiteralPath (Join-Path $package $name) -Destination $harness
+    }
+    Invoke-RepoGit init -q
+    Invoke-RepoGit config core.autocrlf false
+    $file = Join-Path $repo 'limit.cs'
+    $lines = @('return x < 16;') + (2..11 | ForEach-Object { "// note $_" }) + @('return y < 8;')
+    [IO.File]::WriteAllText($file, ($lines -join "`n") + "`n")
+    Invoke-RepoGit add -- limit.cs
+    Invoke-RepoGit commit -qm 'Baseline'
+    $lines[0] = 'return x <= 16;'
+    $lines[11] = 'return y <= 8;'
+    [IO.File]::WriteAllText($file, ($lines -join "`n") + "`n")
+    Invoke-RepoGit add -- limit.cs
+    [IO.File]::AppendAllText($file, "// UNSTAGED`n")
+    [IO.File]::WriteAllText((Join-Path $repo 'private.txt'), 'UNTRACKED fixture-secret')
+    $before = @(Get-RepoFingerprint)
+    . (Join-Path $package 'ReviewSource.ps1')
+    . (Join-Path $package 'ReviewBrief.ps1')
+    $stagedSource = Get-PoeReviewSource -Repository $repo -Scope Staged
+    $stagedBrief = (New-PoeReviewBrief -Source $stagedSource).Text
+    $focusedBrief = (New-PoeReviewBrief -Source $stagedSource -Focus $focus).Text
+
+    # Window 1: the installed transport and production host, unchanged.
+    & {
+        . $openWindow ''
+        Import-WindowChange
+        $controls.ReviewTabs.SelectedItem = $controls.RoundtableTab
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the production host status'
+        $hostId = $roundtable.Process.Id
+        Assert-Window ($roundtable.Loaded -and !$roundtable.Disconnected -and $controls.Participants.Children.Count -eq 0 -and
+            $controls.ParticipantStatus.Text -ceq 'Live participants are disabled in this build. You can still inspect Git changes and the review brief.' -and
+            !$controls.PreviewSession.IsEnabled -and $controls.BriefText.Text -ceq $focusedBrief) 'installed window and production host offer no participants and keep local review'
+        $controls.ReviewTabs.SelectedItem = $controls.HistoryTab
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the production history'
+        Assert-Window ($controls.SessionHistory.Items.Count -eq 0 -and $controls.HistoryStatus.Text -ceq 'No saved reviews.') 'production history is empty through the window'
+        Close-Window
+        Assert-Window ($null -eq (Get-Process -Id $hostId -ErrorAction SilentlyContinue)) 'closing the window stops the production host'
+    }
+
+    # Window 2: the fixture host and its stand-ins through the window's own controls.
+    & {
+        . $openWindow 'normal'
+        Import-WindowChange
+        $controls.ReviewTabs.SelectedItem = $controls.RoundtableTab
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the fixture host status'
+        $options = @($controls.Participants.Children)
+        Assert-Window ($options.Count -eq 2 -and @($options | Where-Object IsEnabled).Count -eq 2 -and
+            $controls.ParticipantStatus.Text -ceq 'Select two participants for independent assessments and peer replies.') 'two stand-in reviewers are offered'
+        foreach ($option in $options) { $option.IsChecked = $true }
+        Invoke-WindowClick $controls.PreviewSession
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the sharing preview'
+        Assert-Window ($null -ne $roundtable.Preview -and $controls.SessionApproval.Visibility -eq 'Visible' -and
+            $controls.ApprovalContext.Text -ceq $focusedBrief -and $controls.ApprovalRecipients.Text -clike '*Claude*fixture-model*' -and
+            $controls.ApprovalRecipients.Text -clike '*Codex*fixture-model*' -and
+            $controls.ApprovalLimits.Text -clike '*5 turns*45s per turn*10 min deadline*8 attempts*' -and
+            !$controls.StartSession.IsEnabled) 'consent view shows the exact brief, both recipients and limits before approval'
+        $controls.ApproveSession.IsChecked = $true
+        Invoke-WindowClick $controls.StartSession
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the start'
+        Assert-Window ($roundtable.Room.state -ceq 'Running' -and $roundtable.Active) 'explicit approval starts the review'
+        Wait-Roundtable { $null -ne $roundtable.Request -and $roundtable.Request.Op -ceq 'step' } 'the first turn'
+        Invoke-WindowClick $controls.PauseSession
+        Assert-Window ($roundtable.Queued -ceq 'pause' -and !$roundtable.Active) 'pause waits for the turn in flight'
+        Wait-Roundtable { $null -eq $roundtable.Request -and !$roundtable.Queued -and $roundtable.Room.state -ceq 'Paused' } 'the pause'
+        Assert-Window ($controls.SessionMessages.Items.Count -eq 1 -and $controls.SessionMessages.Items[0].Label -clike 'Claude*Assessment' -and
+            $controls.SteerPanel.Visibility -eq 'Visible' -and (Get-Launches) -eq 1) 'first assessment attributed and paused before the next reviewer'
+        $controls.SteerText.Text = 'Explain the precise boundary.'
+        Invoke-WindowClick $controls.SteerSession
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the follow-up'
+        Assert-Window ($roundtable.Room.messages.Count -eq 2 -and [string]$roundtable.Room.messages[1].kind -ceq 'Follow-up' -and
+            !$controls.SteerText.Text -and !$roundtable.Active) 'follow-up saved through the window without dispatch'
+        Invoke-WindowClick $controls.ResumeSession
+        Wait-Roundtable { $null -eq $roundtable.Request -and !$roundtable.Active -and $roundtable.Room.state -cne 'Running' } 'the review to finish' 300
+        $kinds = @($roundtable.Room.messages | ForEach-Object { [string]$_.kind }) -join ','
+        $labels = @($controls.SessionMessages.Items | ForEach-Object Label)
+        Assert-Window ($roundtable.Room.state -ceq 'Completed' -and $kinds -ceq 'Assessment,Follow-up,Assessment,Peer reply,Peer reply,Synthesis' -and
+            $labels.Count -eq 6 -and $labels[0] -clike 'Claude*Assessment' -and $labels[2] -clike 'Codex*Assessment' -and
+            $controls.SessionStatus.Text -clike 'Completed*All scheduled turns have finished.' -and (Get-Launches) -eq 5) 'two independent assessments, follow-up, peer replies and synthesis through the window'
+        $controls.SessionMessages.SelectedIndex = 0
+        Assert-Window ($controls.SessionMessageText.Text -clike '*limit.cs:1 accepts the excluded upper bound 16.*Remaining disagreements*Confirm whether zero is valid.*') 'remaining disagreement shown under the first assessment'
+        $controls.SessionMessages.SelectedIndex = 3
+        Assert-Window ($controls.SessionMessageText.Text -clike '*Peer reply*Check the regression with x equal to 16.*') 'peer reply shown'
+        $controls.SessionMessages.SelectedIndex = 5
+        Assert-Window ($controls.SessionMessageText.Text -clike '*Synthesis*Restore the exclusive bound and test 16.*') 'synthesis shown'
+        Close-Window
+    }
+
+    # Window 3: a restart with no reviewers reopens the saved review without launching anything.
+    & {
+        . $openWindow 'history'
+        $controls.ReviewTabs.SelectedItem = $controls.HistoryTab
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the saved history'
+        Assert-Window ($controls.SessionHistory.Items.Count -eq 1 -and $controls.SessionHistory.Items[0].state -ceq 'Completed' -and
+            $controls.Participants.Children.Count -eq 0) 'saved review listed after a restart with no reviewers'
+        $controls.SessionHistory.SelectedIndex = 0
+        Invoke-WindowClick $controls.OpenSession
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the saved review'
+        $labels = @($controls.SessionMessages.Items | ForEach-Object Label)
+        Assert-Window ($labels.Count -eq 6 -and $labels[5] -clike '*Synthesis' -and !$roundtable.Active -and
+            $controls.ReviewTabs.SelectedItem -eq $controls.RoundtableTab -and
+            $controls.SessionStatus.Text -clike 'Completed*All scheduled turns have finished.' -and (Get-Launches) -eq 5) 'history reopens the synthesis without launching a reviewer'
+        Close-Window
+    }
+    Assert-Window ((Compare-Object $before @(Get-RepoFingerprint) -SyncWindow 0 | Measure-Object).Count -eq 0) 'the window review changed no file in the repository, including .git'
+} finally {
+    # Stop any host or stand-in this drill started if a check failed before its window closed.
+    foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $image = try { [string]$process.Path } catch { '' }
+        if ($image -and ($image.StartsWith("$harness\", [StringComparison]::OrdinalIgnoreCase) -or
+                $image.StartsWith("$package\", [StringComparison]::OrdinalIgnoreCase))) {
+            try { $process.Kill($true); $null = $process.WaitForExit(10000) } catch { }
+        }
+    }
+    Remove-Item -LiteralPath $root.FullName -Recurse -Force
+}

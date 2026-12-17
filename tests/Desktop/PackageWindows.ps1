@@ -32,7 +32,7 @@ try {
     foreach ($name in @('Install-PoeDesktopPackage.ps1','New-PoeDesktopPackage.ps1','PackageFiles.ps1')) {
         Copy-Item -LiteralPath (Join-Path $repository "tools/Desktop/$name") -Destination $stage
     }
-    foreach ($name in @('PackageChecks.ps1','PackagePolicy.ps1','PackageUser.ps1','PackagedJourney.ps1')) {
+    foreach ($name in @('PackageChecks.ps1','PackagePolicy.ps1','PackageUser.ps1','PackagedJourney.ps1','PackagedWindow.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage
     }
     Copy-Item -LiteralPath (Join-Path $repository 'docs/collaboration/desktop-package.md') -Destination $stage

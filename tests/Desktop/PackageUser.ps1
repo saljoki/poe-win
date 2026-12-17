@@ -155,6 +155,10 @@ try {
     Write-Host 'PASS installed WPF layout and disabled production host under a standard Windows account'
 
     & (Join-Path $PSScriptRoot 'PackagedJourney.ps1') -PackageDirectory $destination -FixtureHost $fixtureHost
+    # The installed window's own controls, with real Git, the production host and then the fixture host's stand-ins.
+    & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -STA -File (Join-Path $PSScriptRoot 'PackagedWindow.ps1') `
+        -PackageDirectory $destination -FixtureHost $fixtureHost
+    if ($LASTEXITCODE) { throw "The installed window drill failed ($LASTEXITCODE)." }
 
     # A downloaded candidate keeps its Internet-zone mark, so RemoteSigned refuses the unsigned scripts. This is
     # the intended outcome until signed delivery is approved. Nothing in the supported path unblocks or bypasses it.

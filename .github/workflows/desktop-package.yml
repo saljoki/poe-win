@@ -69,5 +69,5 @@ jobs:
           Pop-Location
           ./tests/Desktop/PackageWindows.ps1 -Archive $env:POE_DESKTOP_ARCHIVE -Sha256 $env:POE_DESKTOP_SHA256 `
             -Revision $env:GITHUB_SHA -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe') -SigningDirectory $env:POE_DESKTOP_SIGNING
-          'Standard-account integrity, RemoteSigned launch and refusal of marked downloads, signer pinning refusals, WPF layout, disabled production host, offline fixture journey and reinstall passed.' |
+          'Standard-account integrity, RemoteSigned launch and refusal of marked downloads, signer pinning refusals, WPF layout, disabled production host, offline fixture journey, installed window with a real Git change and reinstall passed.' |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
