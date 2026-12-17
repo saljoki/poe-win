@@ -159,13 +159,13 @@ internal sealed class AlphaHoldRecovery
         string usage;
         try { usage = group[0].ReadUsageHold() is { Pending: { } pending } state ? pending.Count != 0 ? "unended" : state.Held ? "held" : "clear" : "unreadable"; }
         catch (Exception error) when (error is not OutOfMemoryException) { usage = "unreadable"; }
-        var statuses = ImmutableArray.CreateBuilder<NativeSeatStatus?>(group.Length);
+        var statuses = ImmutableArray.CreateBuilder<NativeSeatStatus?>();
         foreach (var seat in group)
         {
             try { statuses.Add(await seat.StatusAsync(ct)); }
             catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException)) { statuses.Add(null); }
         }
-        return new(usage, statuses.MoveToImmutable());
+        return new(usage, statuses.ToImmutable());
     }
 
     // Codex review of #199, B1: the one seat-side decision for both the list and the route, so that the list offers a release
