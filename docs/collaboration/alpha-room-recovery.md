@@ -34,7 +34,11 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
    - `hold.multiple`: the account has more than one current hold
    - `seat.unended_launch`: the seat record has an unended launch
    - `seat.usage_hold_unreadable`: the seat record cannot be read
-   - `seat.not_ready`: a sign-in hold's seat is not Ready
+   - `seat.unknown`: a usage hold's seat, or any other seat on the same key, reports Unknown
+   - `seat.unavailable`: the status of a seat on the key cannot be read
+   - `seat.not_ready`: a seat on a sign-in hold's key is not Ready
+
+   The list and the release route take the same decision from every seat on the key. A hold shown as `releasable` is refused only for something the request itself carries, such as the reset time, or for a change between the two calls.
 
    Earlier releases appear under `releases`.
 2. **Usage limit.**
@@ -54,9 +58,9 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
 
 **Retries and errors.**
 - **Lost response:** retry with the same key and data. You get the original record and the seat is not cleared twice. Reusing the key with changed data returns a conflict.
-- **HTTP 409:** the hold was already released, a newer or second hold exists, or the seat is not Ready. Read the list again before acting.
+- **HTTP 409:** the hold was already released, a newer or second hold exists, a seat reports Unknown, or a seat is not Ready for a sign-in release. Read the list again before acting.
 - **HTTP 403:** the request named another account or provider, an early or future reset, no sign-in confirmation, an Unknown or legacy hold, a seat with an unended launch, or a reset that is not later than a newer limit on the seat.
-- **HTTP 503:** the host could not complete or verify a write. The seat hold is always cleared before the store release is recorded. If the host stops or the store write fails in between, the account stays held, and Start and Resume stay refused until both writes are done. Retry the same request. The retry is refused if a newer limit, a pending launch or an Unknown has appeared on the account in the meantime.
+- **HTTP 503:** the host could not read a seat's status or record, or could not complete or verify a write. The seat hold is always cleared before the store release is recorded. If the host stops or the store write fails in between, the account stays held, and Start and Resume stay refused until both writes are done. Retry the same request. The retry is refused if a newer limit, a pending launch or an Unknown has appeared on the account in the meantime.
 
 Each release is an appended, immutable record. It names the room and sequence of the settlement it releases, and holds your attestation, the time the host cleared the seat or saw it Ready, and the release time. Room history and the earlier hold index are never edited. A later limit or sign-in failure is a new hold, including after a restart or a rebuild of the hold index from history. Restoring a backup taken before a release, or running a build without release support, enforces the hold again until the release is repeated.
 

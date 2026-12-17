@@ -41,7 +41,8 @@ internal sealed class NativeSeatAccount(INativeSeat seat, string holdDirectory, 
 internal sealed class AlphaHoldRecovery
 {
     internal const string Unknown = "hold.unknown", Multiple = "hold.multiple", Legacy = "hold.legacy",
-        Unended = NativeSeats.UnendedCode, Unreadable = NativeSeats.HoldUnreadableCode, NotReady = "seat.not_ready";
+        Unended = NativeSeats.UnendedCode, Unreadable = NativeSeats.HoldUnreadableCode, NotReady = "seat.not_ready",
+        SeatUnknown = "seat.unknown", SeatUnavailable = "seat.unavailable";
 
     readonly Caller owner;
     readonly AlphaRoomService rooms;
@@ -117,16 +118,13 @@ internal sealed class AlphaHoldRecovery
                 return (replay, await ViewAsync(group, ct));
             var hold = await rooms.CheckHoldReleaseAsync(owner, request, ct);
             if (!(await LegacyHoldsAsync(group, ct)).IsEmpty) throw new ContractException(ErrorCode.Denied);
+            // The same decision the list shows, from the same kind of observation of every seat on the key.
+            if (SeatBlocked(hold.Reason, await ObserveAsync(group, ct)) is { } blocked) throw new ContractException(blocked.Code);
             AlphaHoldEvidence evidence;
             if (hold.Reason == AlphaHoldReason.UsageLimited)
             {
                 var reset = request.LimitResetObservedUtc ?? throw new ContractException(ErrorCode.Denied);
                 var seat = group[0];
-                // An unended launch is an Unknown outcome: its incident path is unchanged, so this route never clears it.
-                // This read gives the clear refusal; A02 checks again under the lock of its write.
-                if (Read(seat).Pending.Count != 0) throw new ContractException(ErrorCode.Denied);
-                foreach (var each in group)
-                    if (await Status(each, ct) == NativeSeatAvailability.Unknown) throw new ContractException(ErrorCode.InvalidState);
                 var cleared = clock.GetUtcNow();
                 try { seat.ClearUsageHold(new SeatHoldClearance(seat.Key, reset, UnendedLaunchesReviewed: false, cleared)); }
                 catch (ArgumentException) { throw new ContractException(ErrorCode.Denied); }
@@ -136,12 +134,8 @@ internal sealed class AlphaHoldRecovery
                 evidence = new(SeatHoldClearedUtc: cleared);
             }
             else
-            {
-                // The store pre-check required the owner's sign-in confirmation. Every seat on the account must now be Ready.
-                foreach (var each in group)
-                    if (await Status(each, ct) != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);
+                // The store pre-check required the owner's sign-in confirmation; every seat was just observed Ready.
                 evidence = new(ReadyObservedUtc: clock.GetUtcNow());
-            }
             // After the seat-side write, finish the store write even if the request goes away.
             var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, CancellationToken.None);
             return (release, await ViewAsync(group, CancellationToken.None));
@@ -157,11 +151,41 @@ internal sealed class AlphaHoldRecovery
         return state is { Pending: not null } ? state : throw new ContractException(ErrorCode.Unavailable);
     }
 
-    static async Task<NativeSeatAvailability> Status(IAlphaSeatAccount seat, CancellationToken ct)
+    // What the key's A02 record and each of its seats report now. A status that cannot be read is null.
+    sealed record SeatObservation(string Usage, ImmutableArray<NativeSeatStatus?> Statuses);
+
+    static async Task<SeatObservation> ObserveAsync(IAlphaSeatAccount[] group, CancellationToken ct)
     {
-        try { return (await seat.StatusAsync(ct)).Availability; }
-        catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException))
-        { throw new ContractException(ErrorCode.Unavailable); }
+        string usage;
+        try { usage = group[0].ReadUsageHold() is { Pending: { } pending } state ? pending.Count != 0 ? "unended" : state.Held ? "held" : "clear" : "unreadable"; }
+        catch (Exception error) when (error is not OutOfMemoryException) { usage = "unreadable"; }
+        var statuses = ImmutableArray.CreateBuilder<NativeSeatStatus?>(group.Length);
+        foreach (var seat in group)
+        {
+            try { statuses.Add(await seat.StatusAsync(ct)); }
+            catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException)) { statuses.Add(null); }
+        }
+        return new(usage, statuses.MoveToImmutable());
+    }
+
+    // Codex review of #199, B1: the one seat-side decision for both the list and the route, so that the list offers a release
+    // only when the route would accept it. Returns the blocked reason the list shows and the error the route returns.
+    static (string Reason, ErrorCode Code)? SeatBlocked(AlphaHoldReason reason, SeatObservation seats)
+    {
+        if (reason == AlphaHoldReason.UsageLimited)
+        {
+            // An unended launch is an Unknown outcome: its incident path is unchanged, so this route never clears it. A02
+            // checks again under the lock of its write.
+            if (seats.Usage == "unreadable") return (Unreadable, ErrorCode.Unavailable);
+            if (seats.Usage == "unended") return (Unended, ErrorCode.Denied);
+            if (seats.Statuses.Any(s => s?.Availability == NativeSeatAvailability.Unknown)) return (SeatUnknown, ErrorCode.InvalidState);
+            if (seats.Statuses.Any(s => s is null)) return (SeatUnavailable, ErrorCode.Unavailable);
+            return null;
+        }
+        // Sign-in: every seat on the account must report Ready.
+        if (seats.Statuses.Any(s => s is null)) return (SeatUnavailable, ErrorCode.Unavailable);
+        if (seats.Statuses.Any(s => s!.Availability != NativeSeatAvailability.Ready)) return (NotReady, ErrorCode.InvalidState);
+        return null;
     }
 
     // Holds under the provider registration IDs of the account's seats: their key before they were bound to this hold key.
@@ -181,27 +205,20 @@ internal sealed class AlphaHoldRecovery
         var holds = await rooms.GetAccountHoldsAsync(owner, account, ct);
         var legacy = await LegacyHoldsAsync(group, ct);
         var releases = await rooms.GetHoldReleasesAsync(owner, account, ct);
-        string usage;
-        try { usage = first.ReadUsageHold() is { Pending: { } pending } state ? pending.Count != 0 ? "unended" : state.Held ? "held" : "clear" : "unreadable"; }
-        catch (Exception error) when (error is not OutOfMemoryException) { usage = "unreadable"; }
-        NativeSeatStatus? status = null;
-        foreach (var seat in group)
-        {
-            NativeSeatStatus observed;
-            try { observed = await seat.StatusAsync(ct); }
-            catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException))
-            { observed = new(seat.AgentId, seat.Key.Provider, NativeSeatAvailability.Unavailable, NotReady); }
-            if (status is null || status.Availability == NativeSeatAvailability.Ready) status = observed;
-        }
+        var seats = await ObserveAsync(group, ct);
+        // The seat summary shows the most limiting report: Unknown, then a status that cannot be read, then any other.
+        var shown = seats.Statuses.FirstOrDefault(s => s?.Availability == NativeSeatAvailability.Unknown)
+            ?? (seats.Statuses.Any(s => s is null)
+                ? new NativeSeatStatus(first.AgentId, first.Key.Provider, NativeSeatAvailability.Unavailable, SeatUnavailable) : null)
+            ?? seats.Statuses.FirstOrDefault(s => s!.Availability != NativeSeatAvailability.Ready) ?? seats.Statuses[0]!;
         bool unknown = holds.Concat(legacy).Any(h => h.Reason == AlphaHoldReason.Unknown);
         string? Blocked(AlphaAccountHold hold) =>
             hold.Reason == AlphaHoldReason.Unknown || unknown ? Unknown
             : !legacy.IsEmpty ? Legacy
             : holds.Length != 1 ? Multiple
-            : hold.Reason == AlphaHoldReason.UsageLimited ? usage switch { "unended" => Unended, "unreadable" => Unreadable, _ => null }
-            : status!.Availability != NativeSeatAvailability.Ready ? NotReady : null;
+            : SeatBlocked(hold.Reason, seats)?.Reason;
         return new(first.Key.Id, AlphaRoomsEndpoints.Code(first.Key.Provider), [.. group.Select(s => s.AgentId)],
-            new(AlphaRoomsEndpoints.Code(status!.Availability), status.Code, usage),
+            new(AlphaRoomsEndpoints.Code(shown.Availability), shown.Code, seats.Usage),
             [.. holds.Concat(legacy).Select(h => new HoldView(h.RoomId, h.Sequence, AlphaRoomsEndpoints.Code(h.Reason),
                 h.Sequence == 0 ? null : h.AgentId, h.Sequence == 0 ? null : h.HeldUtc, Blocked(h) is null, Blocked(h)))],
             [.. releases.Select(r => new ReleaseView(r.Sequence, r.Request.RoomId, r.Request.Sequence, AlphaRoomsEndpoints.Code(r.Request.Reason),

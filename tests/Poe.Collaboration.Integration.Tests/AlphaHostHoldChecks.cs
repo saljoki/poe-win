@@ -33,6 +33,7 @@ internal static class AlphaHostHoldChecks
     {
         await CheckInertWithoutSeatsAsync(server, peer);
         await CheckUsageReleaseAsync(server, peer, stranger);
+        await CheckSeatAgreementAsync(server, peer);
         await CheckPartialWriteAsync(server, peer);
         await CheckRetryBlockedAsync(server, peer);
         await CheckAccountIdentityAsync(server, peer);
@@ -382,6 +383,67 @@ internal static class AlphaHostHoldChecks
                 "hold recovery (usage): the new hold is released by its own verified request");
             var stopped = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
             await host.Rooms.CommandAsync(owner, room.Room.RoomId, stopped.State.Version, Guid.NewGuid(), AlphaRoomCommand.Cancel, null, default);
+            await app.StopAsync();
+        }
+    }
+
+    // Codex review of #199, B1: the list offers a release only when the route would accept it. Every seat on the key is
+    // observed, whichever reports first, and a status that cannot be read refuses as it does on the route.
+    static async Task CheckSeatAgreementAsync(X509Certificate2 server, X509Certificate2 peer)
+    {
+        foreach (int[] fixtures in new[] { new[] { 0 }, [0, 2] })
+        {
+            using var bench = new Bench();
+            TrackedSeat[] bound = [.. fixtures.Select(f => bench.Bind(f, CodexKey))];
+            Guid partner = AlphaRooms.FixtureAgent(1);
+            string seats = fixtures.Length == 1 ? "one seat" : "two seats on the key";
+            var listener = new AlphaHostChecks.InMemoryServer();
+            await using var app = await bench.BuildAsync(server, peer, listener);
+            await app.StartAsync();
+            var owner = app.Services.GetRequiredService<Caller>();
+            var host = app.Services.GetRequiredService<AlphaRooms>();
+            bench.Stop(bound[0].AgentId, TurnStatus.UsageLimited);
+            var room = await RunUntilStoppedAsync(host, owner, [bound[0].AgentId, partner], pump: true);
+            await host.Rooms.CommandAsync(owner, room.Room.RoomId, room.State.Version, Guid.NewGuid(), AlphaRoomCommand.Cancel, null, default);
+            var hold = await HoldOf(host, owner, CodexKey);
+            bench.Clock.Advance(TimeSpan.FromSeconds(30));
+
+            async Task Blocked(string condition, string reason, int status)
+            {
+                var listed = await Send(listener, peer, Holds);
+                var shown = listed.Data.GetProperty("accounts").EnumerateArray().Single().GetProperty("holds").EnumerateArray().Single();
+                bool offered = shown.GetProperty("releasable").GetBoolean();
+                string? blocked = shown.GetProperty("blockedReason").GetString();
+                var posted = await Send(listener, peer, Release, Request(Guid.NewGuid(), CodexKey, hold, bench.Clock.GetUtcNow().AddSeconds(-1)));
+                bool selectable = false;
+                foreach (var seat in bound) selectable |= await Selectable(host, owner, seat.AgentId);
+                Check(!offered && blocked == reason && posted.Status == status && bound.Sum(s => s.Clears) == 0 && bound[0].Record().Held &&
+                    (await host.Holds.ListAsync(owner, default)).Single().Releases.Length == 0 && await HoldOf(host, owner, CodexKey) == hold &&
+                    !selectable,
+                    $"hold recovery ({seats}): {condition} is shown as {reason}, and the route refuses it with HTTP {status} and changes nothing" +
+                    (offered ? " [listed as releasable]" : "") + (blocked != reason ? $" [listed as {blocked ?? "null"}]" : "") +
+                    (posted.Status != status ? $" [route returned {posted.Status}]" : ""));
+            }
+
+            // Each seat in turn reports Unknown; the others read the A02 record and report UsageHeld, before or after it.
+            foreach (var seat in bound)
+            {
+                seat.Stub.Availability = NativeSeatAvailability.Unknown;
+                await Blocked($"seat {Array.IndexOf(bound, seat) + 1} of {bound.Length} reporting Unknown", "seat.unknown", 409);
+                seat.Stub.Availability = NativeSeatAvailability.Ready;
+            }
+            bound[^1].Stub.Throws = true;
+            await Blocked($"seat {bound.Length} of {bound.Length} whose status cannot be read", "seat.unavailable", 503);
+            bound[^1].Stub.Throws = false;
+
+            var listedAfter = await Send(listener, peer, Holds);
+            var offeredAfter = listedAfter.Data.GetProperty("accounts").EnumerateArray().Single().GetProperty("holds").EnumerateArray().Single();
+            var released = await Send(listener, peer, Release, Request(Guid.NewGuid(), CodexKey, hold, bench.Clock.GetUtcNow().AddSeconds(-1)));
+            bool readmitted = true;
+            foreach (var seat in bound) readmitted &= await Selectable(host, owner, seat.AgentId);
+            Check(offeredAfter.GetProperty("releasable").GetBoolean() && released.Status == 200 && bound.Sum(s => s.Clears) == 1 &&
+                !bound[0].Record().Held && readmitted,
+                $"hold recovery ({seats}): once every seat reports normally the hold is offered and released, and every seat is admitted");
             await app.StopAsync();
         }
     }

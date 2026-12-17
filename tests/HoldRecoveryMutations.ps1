@@ -41,11 +41,16 @@ $mutations = @(
     M 'hold settlement not indexed' $index 'q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,' 'if (entry.Sequence < 0) q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,' @($S, $I)
     # Host guards (A01)
     M 'unenrolled account key accepted' $recovery 'if (group.Length == 0) throw new ContractException(ErrorCode.NotFound);' '' @($I)
-    M 'unended A02 launch cleared' $recovery 'if (Read(seat).Pending.Count != 0) throw new ContractException(ErrorCode.Denied);' '' @($I)
+    M 'unended A02 launch cleared' $recovery 'if (seats.Usage == "unended") return (Unended, ErrorCode.Denied);' '' @($I)
     M 'A02 hold not cleared' $recovery 'try { seat.ClearUsageHold(new SeatHoldClearance(seat.Key, reset, UnendedLaunchesReviewed: false, cleared)); }' 'try { }' @($I)
     M 'route clears with a launch review' $recovery 'SeatUsageHoldFile.ClearWithoutUnendedLaunches(holdDirectory, Key, clearance, clock);' 'SeatUsageHoldFile.Clear(holdDirectory, Key, clearance with { UnendedLaunchesReviewed = true }, clock);' @($I)
     M 'A02 hold not read again' $recovery 'if (Read(seat) is not { Held: false, Pending.Count: 0 }) throw new ContractException(ErrorCode.Unavailable);' '' @($I)
-    M 'sign-in released without Ready' $recovery 'if (await Status(each, ct) != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);' '_ = await Status(each, ct);' @($I)
+    M 'sign-in released without Ready' $recovery 'if (seats.Statuses.Any(s => s!.Availability != NativeSeatAvailability.Ready)) return (NotReady, ErrorCode.InvalidState);' '' @($I)
+    # Codex review of #199, B1: the list and the route decide from every seat on the key
+    M 'only the first seat observed' $recovery 'foreach (var seat in group)' 'foreach (var seat in group.Take(1))' @($I)
+    M 'seat Unknown ignored for a usage hold' $recovery 'if (seats.Statuses.Any(s => s?.Availability == NativeSeatAvailability.Unknown)) return (SeatUnknown, ErrorCode.InvalidState);' '' @($I)
+    M 'unreadable seat status ignored for a usage hold' $recovery 'if (seats.Statuses.Any(s => s is null)) return (SeatUnavailable, ErrorCode.Unavailable);' '' @($I) 1 2
+    M 'list ignores the seat decision' $recovery ': SeatBlocked(hold.Reason, seats)?.Reason;' ': null;' @($I)
     M 'store write abandoned after the A02 clearance' $recovery 'var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, CancellationToken.None);' 'var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, ct);' @($I)
     M 'legacy provider holds ignored' $recovery 'return [.. Group(seat.Key.Id).Select(s => providerOf(s.AgentId)).OfType<Guid>().Prepend(providerId)' 'return [.. Enumerable.Empty<Guid>()' @($I)
     M 'legacy holds not shared across the key' $recovery 'return [.. Group(seat.Key.Id).Select(s => providerOf(s.AgentId)).OfType<Guid>().Prepend(providerId)' 'return [.. Enumerable.Empty<Guid>().Prepend(providerId)' @($I)
