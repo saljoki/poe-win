@@ -114,18 +114,35 @@ try {
         throw 'The mixed fixture is not signed by the other certificate.'
     }
 
-    # Diagnostic: the same script signed without a byte order mark, as PowerShell sees it when marked.
+    # Without a byte order mark the signature verifies from disk, yet PowerShell decodes the non-ASCII script
+    # differently at launch and reports a changed file. This is why the builder adds the mark before signing.
     $probe = Join-Path $work.FullName 'no-bom'
     [void](New-Item -Path $probe -ItemType Directory)
     $plain = Join-Path $probe 'ReviewBrief.ps1'
     Copy-Item -LiteralPath (Join-Path $repository 'src/Poe.Desktop/ReviewBrief.ps1') -Destination $plain
     $null = Set-AuthenticodeSignature -LiteralPath $plain -Certificate $publisher -HashAlgorithm SHA256
     Set-Content -LiteralPath $plain -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3`r`n" -NoNewline
-    $PSNativeCommandUseErrorActionPreference = $false
-    $result = & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $plain 2>&1 |
-        Out-String -Stream -Width 4096
-    $PSNativeCommandUseErrorActionPreference = $true
-    Write-Host "DIAGNOSTIC no-BOM signed ReviewBrief.ps1 ($((Get-Signature $plain).Status)) under RemoteSigned: $(($result -join ' ') -replace '\s+', ' ')"
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+    foreach ($argument in '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', $plain) {
+        $info.ArgumentList.Add($argument)
+    }
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $process.StandardInput.Close()
+        if (!$process.WaitForExit(60000)) { throw 'The byte order mark probe timed out.' }
+        $text = (($stdout.GetAwaiter().GetResult() + ' ' + $stderr.GetAwaiter().GetResult()) -replace '\s+', ' ').Trim()
+    } finally {
+        if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+        $process.Dispose()
+    }
+    if ((Get-Signature $plain).Status -cne 'UnknownError' -or !$text.Contains('hash of the file does not match')) {
+        throw "Expected PowerShell to reject the script signed without a byte order mark: $text"
+    }
+    Write-Host "PASS a script signed without a byte order mark verifies from disk but is refused at launch: $text"
 
     [ordered]@{
         signerSha256 = $pin
