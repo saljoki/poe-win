@@ -78,6 +78,13 @@ internal static partial class SeatJob
         var arguments = new List<string>{seat.Executable};
         if(seat.Script!=null)arguments.Add(seat.Script);
         arguments.AddRange(Poe.Providers.NativeInvocation.Arguments(seat.Family));
+        return StartSuspended(seat.Executable,arguments,job,scratch,environment,input,output,error);
+    }
+
+    // The image is the pinned executable; arguments[0] is its own path. #190 passes its fixed probe or turn vector.
+    static (SafeProcessHandle Process,SafeFileHandle Thread) StartSuspended(string image,IReadOnlyList<string> arguments,SafeFileHandle job,
+        string scratch,string environment,AnonymousPipeServerStream input,AnonymousPipeServerStream output,AnonymousPipeServerStream error)
+    {
         var command = new StringBuilder(string.Join(' ',arguments.Select(Quote)));
         var handles = new[] {input.ClientSafePipeHandle.DangerousGetHandle(),output.ClientSafePipeHandle.DangerousGetHandle(),error.ClientSafePipeHandle.DangerousGetHandle()};
         nint size=0;
@@ -100,7 +107,7 @@ internal static partial class SeatJob
             var start=new StartupEx {Attributes=list,Info=new Startup {Size=Marshal.SizeOf<StartupEx>(),
                 Flags=0x100,Input=handles[0],Output=handles[1],Error=handles[2]}};
             // CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
-            Require(CreateProcessW(seat.Executable,command,0,0,true,0x08080404,block,scratch,ref start,out var pi),"create suspended seat process");
+            Require(CreateProcessW(image,command,0,0,true,0x08080404,block,scratch,ref start,out var pi),"create suspended seat process");
             return (new SafeProcessHandle(pi.Process,true),new SafeFileHandle(pi.Thread,true));
         }
         finally

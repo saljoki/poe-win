@@ -17,6 +17,7 @@ internal static class FixedSeatProbe
     {
         if (!OperatingSystem.IsWindows()) return 2;
         if (args is ["--fixed-descendant"]) { await Task.Delay(TimeSpan.FromMinutes(2)); return 0; }
+        if (File.Exists(Path.Combine(AppContext.BaseDirectory,"attended.json"))) return await AttendedStandIn(args);
         var family=Enum.GetValues<NativeFamily>().SingleOrDefault(f=>args.SequenceEqual(NativeInvocation.Arguments(f)));
         if (!args.SequenceEqual(NativeInvocation.Arguments(family))) return 3;
         // Revision 1, decisions 5 and 6: the stand-in refuses a vector that leaves a switchable tool on.
@@ -130,6 +131,50 @@ internal static class FixedSeatProbe
         // A fixed diagnostic on stderr, which a drill window captures and nothing else keeps (decision 25).
         Console.Error.WriteLine("poe stand-in diagnostic: "+family);
         Answer(family,toolCall:role=="fixture-tool");
+        return 0;
+    }
+
+    sealed record AttendedPlan(string Scenario,string Report);
+
+    // #190: WindowsAttendedDrill plants this stand-in as claude.exe beside an attended.json plan and runs it through the attended
+    // runner. It accepts only the login probe and the turn vector, records what it can see of its own start (environment names,
+    // working and temporary folders, job limits, a digest of its input) as one line of the plan's report, then acts the scenario.
+    [SupportedOSPlatform("windows")]
+    static async Task<int> AttendedStandIn(string[] args)
+    {
+        var plan=JsonSerializer.Deserialize<AttendedPlan>(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory,"attended.json")))!;
+        bool probe=args.SequenceEqual(AttendedLoginProbe.Arguments(NativeFamily.Claude));
+        if (!probe && !args.SequenceEqual(NativeInvocation.Arguments(NativeFamily.Claude))) return 3;
+        using var input=new MemoryStream();
+        if (!probe) await Console.OpenStandardInput().CopyToAsync(input);
+        // hold: the client waits with a descendant until it is ended. orphan: it answers and exits, leaving the descendant.
+        using var child=!probe && plan.Scenario is "hold" or "orphan" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
+            {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
+        bool inJob=QueryInformationJobObject(IntPtr.Zero,9,out Limits limits,(uint)Marshal.SizeOf<Limits>(),out _);
+        var names=Environment.GetEnvironmentVariables().Keys.Cast<string>().Where(n=>!n.StartsWith('=')).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+        File.AppendAllText(plan.Report,JsonSerializer.Serialize(new {Probe=probe,Pid=Environment.ProcessId,Child=child?.Id??0,
+            Cwd=Environment.CurrentDirectory,Temp=Path.GetTempPath(),Names=names,InJob=inJob,Flags=limits.Basic.Flags,
+            Active=limits.Basic.ActiveProcesses,ProcessBytes=(long)limits.ProcessBytes,JobBytes=(long)limits.JobBytes,
+            Input=Convert.ToHexString(SHA256.HashData(input.ToArray())).ToLowerInvariant()})+"\n");
+        if ((child!=null && plan.Scenario=="hold") || (probe && plan.Scenario=="hang-probe")) { await Task.Delay(TimeSpan.FromMinutes(2)); return 11; }
+        using var stdout=Console.OpenStandardOutput();
+        if (plan.Scenario=="flood")
+        {
+            if (!probe) stdout.Write("""{"type":"system","subtype":"init","claude_code_version":"2.1.335","tools":[],"mcp_servers":[],"apiKeySource":"none","model":"stand-in","session_id":"stand-in"}"""u8);
+            var filler=new byte[probe ? 64*1024 : NativeTranscript.MaxOutputBytes+4096];
+            Array.Fill(filler,(byte)' ');
+            stdout.Write(filler);
+            return 0;
+        }
+        if (probe)
+        {
+            stdout.Write(System.Text.Encoding.UTF8.GetBytes("{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\","+
+                "\"orgId\":\"00000000-0000-4000-8000-000000000190\",\"subscriptionType\":\"max\",\"loginExpiresAt\":\""+
+                DateTimeOffset.UtcNow.AddDays(1).UtcDateTime.ToString("O")+"\"}\n"));
+            return 0;
+        }
+        stdout.Flush();
+        Answer(NativeFamily.Claude,toolCall:false);
         return 0;
     }
 
