@@ -7,7 +7,7 @@ foreach ($name in @(
     'ParticipantStatus', 'Participants', 'RefreshParticipants', 'PreviewSession', 'SessionApproval',
     'ApprovalRecipients', 'ApprovalBrief', 'ApprovalLimits', 'ApprovalContext', 'ApproveSession',
     'BackToParticipants', 'StartSession', 'SessionResults', 'PauseSession', 'ResumeSession',
-    'CancelSession', 'SteerPanel', 'SteerText', 'SteerSession', 'SessionMessages', 'SessionMessageText',
+    'CancelSession', 'SteerPanel', 'SteerText', 'SteerSession', 'SteerNote', 'SessionMessages', 'SessionMessageText',
     'HistoryStatus', 'SessionHistory', 'RefreshHistory', 'OpenSession'
 )) {
     $control = $window.FindName($name)
@@ -30,7 +30,11 @@ $roundtable = [pscustomobject]@{
     Queued = ''
     Status = ''
     HistoryStatus = ''
+    Closing = $false
+    CloseBy = 0L
 }
+# A host that is still settling a closed window's turn answers busy. Reconnect within the longest turn and recapture.
+$roundtableRetryMilliseconds = 120000
 $roundtablePoll = [Windows.Threading.DispatcherTimer]::new()
 $roundtablePoll.Interval = [TimeSpan]::FromMilliseconds(100)
 
@@ -40,7 +44,7 @@ function Update-PoeRoundtable {
     $room = $roundtable.Room
     $actions = if ($null -ne $room) { $room.actions }
     $controllable = $idle -or $op -eq 'step'
-    $online = !$roundtable.Disconnected
+    $online = !$roundtable.Disconnected -and !$roundtable.Closing
     $setup = $null -eq $room -and $null -eq $roundtable.Preview
     $approval = $null -ne $roundtable.Preview
     $hasBrief = $null -ne $state.Source -and $controls.BriefText.Text.Length -gt 0
@@ -50,14 +54,14 @@ function Update-PoeRoundtable {
     $controls.SessionApproval.Visibility = if ($approval) { 'Visible' } else { 'Collapsed' }
     $controls.SessionResults.Visibility = if ($room) { 'Visible' } else { 'Collapsed' }
     $controls.NewSession.Visibility = $controls.SessionResults.Visibility
-    $controls.NewSession.IsEnabled = $idle -and !$roundtable.Active
+    $controls.NewSession.IsEnabled = $idle -and $online -and !$roundtable.Active
 
     $controls.Participants.IsEnabled = $idle -and $online
     $eligible = @($controls.Participants.Children | Where-Object IsEnabled -EQ $true)
     $participants = @($controls.Participants.Children | Where-Object { $_.IsEnabled -and $_.IsChecked })
     $controls.RefreshParticipants.IsEnabled = $idle -and $online
     $controls.PreviewSession.IsEnabled = $idle -and $online -and $setup -and $hasBrief -and $participants.Count -eq 2
-    $controls.BackToParticipants.IsEnabled = $idle
+    $controls.BackToParticipants.IsEnabled = $idle -and !$roundtable.Closing
     $controls.ApproveSession.IsEnabled = $idle -and $online
     $controls.StartSession.IsEnabled = $idle -and $online -and $approval -and $controls.ApproveSession.IsChecked
 
@@ -75,11 +79,24 @@ function Update-PoeRoundtable {
     $controls.RefreshHistory.IsEnabled = $idle -and $online
     $controls.HistoryStatus.Text = $roundtable.HistoryStatus
     $controls.SessionStatus.Text = if ($roundtable.Status) { $roundtable.Status }
-        elseif ($room) { (@([string]$room.state, [string]$room.reason) | Where-Object { $_ }) -join ' · ' }
+        elseif ($room) { (@([string]$room.state, (Get-PoeRoundtableReason $room)) | Where-Object { $_ }) -join ' · ' }
         elseif ($approval) { 'Review the full brief and sharing terms before starting.' }
         elseif (!$hasBrief) { 'Load a Git scope to prepare a review brief.' }
         elseif ($eligible.Count -ge 2) { 'Choose two eligible participants to review this snapshot.' }
         else { '' }
+}
+
+function Get-PoeRoundtableReason {
+    param($Room)
+
+    $reason = [string]$Room.reason
+    # The host sends plain text. Never show an internal reason code if one arrives anyway.
+    if ($reason -cmatch '\A[a-z][A-Za-z]*\.[A-Za-z_.]+\z') {
+        $reason = if ($Room.actions -contains 'resume') { 'Resume to continue, or cancel.' }
+            elseif ($Room.actions -contains 'cancel') { 'Only cancel is available.' }
+            else { '' }
+    }
+    $reason
 }
 
 function Clear-PoeRoundtableApproval {
@@ -120,7 +137,15 @@ function Set-PoeRoundtableStatus {
     foreach ($agent in $Response.agents) {
         $option = [Windows.Controls.CheckBox]::new()
         $option.Tag = [string]$agent.id
-        $option.Content = (@([string]$agent.provider, [string]$agent.model, [string]$agent.reason) | Where-Object { $_ }) -join ' · '
+        $label = [Windows.Controls.TextBlock]::new()
+        $label.TextWrapping = 'Wrap'
+        $label.Text = (@([string]$agent.provider, [string]$agent.model) | Where-Object { $_ }) -join ' · '
+        if ($agent.ready -ne $true) {
+            $note = [string]$agent.note
+            $label.Text += "`n" + $(if ($note) { $note } else { 'Not available right now. Check availability again later.' })
+        }
+        $option.Content = $label
+        [Windows.Automation.AutomationProperties]::SetName($option, $label.Text)
         $option.IsEnabled = $agent.ready -eq $true
         $option.Margin = [Windows.Thickness]::new(0,8,0,0)
         $option.add_Checked({ Reset-PoeRoundtableSelection })
@@ -128,8 +153,11 @@ function Set-PoeRoundtableStatus {
         [void]$controls.Participants.Children.Add($option)
     }
     $ready = @($Response.agents | Where-Object ready -EQ $true).Count
+    $held = @($Response.agents | Where-Object held -EQ $true).Count
     $controls.ParticipantStatus.Text = if (!$Response.agents.Count) {
         'Live participants are disabled in this build. You can still inspect Git changes and the review brief.'
+    } elseif ($held) {
+        'A reviewer is held. Its note below explains why and what you can do. Local review is available.'
     } elseif ($ready -lt 2) {
         'Two eligible participants are required. Check the status below. Local review is available.'
     } else {
@@ -165,7 +193,7 @@ function Set-PoeRoundtableRoom {
     if ($null -eq $Room -or !$Room.id -or $Room.version -lt 1) { throw 'The review response is incomplete.' }
     $previous = $roundtable.Room
     $roundtable.Room = $Room
-    $roundtable.Active = ($roundtable.Active -or $Op -in 'start','resume') -and
+    $roundtable.Active = ($roundtable.Active -or $Op -in 'start','resume') -and !$roundtable.Closing -and
         $Room.state -eq 'Running' -and $Room.actions -contains 'step'
     if ($Op -eq 'get') { $roundtable.Active = $false }
     $roundtable.NextStep = [Environment]::TickCount64 + 750
@@ -194,12 +222,16 @@ function Set-PoeRoundtableRoom {
 }
 
 function Set-PoeRoundtableFailure {
+    param([switch]$Busy)
+
     Close-PoeRoundtableExchange
     $roundtable.Request = $null
     $roundtable.Active = $false
     $roundtable.Queued = ''
     Clear-PoeRoundtableApproval
-    $roundtable.Status = 'Review host unavailable. Local Git review is still available.'
+    $roundtable.Status = if ($Busy) {
+        'Another Poe Desktop window is still using private history. Close it, then reopen Poe. Local Git review is still available.'
+    } else { 'Review host unavailable. Local Git review is still available.' }
     $roundtable.HistoryStatus = 'Private history is unavailable. Reopen Poe to reconnect.'
     $controls.ParticipantStatus.Text = 'Check the Poe Desktop installation and reopen the app.'
 }
@@ -208,7 +240,10 @@ function Send-PoeRoundtableRequest {
     param([System.Collections.IDictionary]$Request, [string]$Status)
 
     if ($null -ne $roundtable.Request -or $roundtable.Disconnected) { return }
-    $roundtable.Request = [pscustomobject]@{ Op = $Request.op; Generation = $roundtable.Generation }
+    if ($roundtable.Closing -and $Request.op -notin 'pause','cancel') { return }
+    $roundtable.Request = [pscustomobject]@{
+        Op = $Request.op; Generation = $roundtable.Generation; Body = $Request; RetryAt = 0L; RetryUntil = 0L
+    }
     try {
         Start-PoeRoundtableExchange $Request
         if ($Request.op -eq 'status') {
@@ -225,6 +260,7 @@ function Invoke-PoeRoundtableAction {
 
     $room = $roundtable.Room
     if ($null -eq $room -or $room.actions -notcontains $Op -or $roundtable.Disconnected) { return }
+    if ($roundtable.Closing -and $Op -notin 'pause','cancel') { return }
     if ($null -ne $roundtable.Request) {
         if ($roundtable.Request.Op -eq 'step' -and $Op -in 'pause','cancel') {
             $roundtable.Queued = $Op
@@ -251,17 +287,63 @@ function Invoke-PoeRoundtableAction {
     Send-PoeRoundtableRequest $request $status
 }
 
+function Request-PoeRoundtableClose {
+    # True when the window can close now. A second close detaches, as before, and the next launch retries.
+    if ($roundtable.Closing -or !(Test-PoeRoundtableHostRunning)) { return $true }
+    $roundtable.Closing = $true
+    $roundtable.Active = $false
+    $roundtable.Status = if ($null -ne $roundtable.Request) {
+        'Finishing the current turn before closing. Nothing new will be sent.'
+    } else { 'Saving the review before closing…' }
+    Update-PoeRoundtable
+    $false
+}
+
+function Complete-PoeRoundtableClose {
+    if (!$roundtable.CloseBy) {
+        Stop-PoeRoundtableHost
+        $roundtable.CloseBy = [Environment]::TickCount64 + 15000
+        $roundtable.Status = 'Saving the review before closing…'
+        Update-PoeRoundtable
+        return
+    }
+    if ((Test-PoeRoundtableHostRunning) -and [Environment]::TickCount64 -lt $roundtable.CloseBy) { return }
+    Close-PoeRoundtableExchange
+    $window.Close()
+}
+
 function Complete-PoeRoundtableRequest {
-    if ($null -eq $roundtable.Request) {
-        if ($roundtable.Active -and [Environment]::TickCount64 -ge $roundtable.NextStep) {
+    $request = $roundtable.Request
+    if ($null -eq $request) {
+        if ($roundtable.Closing) { Complete-PoeRoundtableClose }
+        elseif ($roundtable.Active -and [Environment]::TickCount64 -ge $roundtable.NextStep) {
             Invoke-PoeRoundtableAction 'step'
         }
         return
     }
     try {
+        if ($request.RetryAt) {
+            if ([Environment]::TickCount64 -lt $request.RetryAt) { return }
+            $request.RetryAt = 0L
+            Start-PoeRoundtableExchange $request.Body
+            return
+        }
         $response = Receive-PoeRoundtableExchange
         if ($null -eq $response) { return }
-        $request = $roundtable.Request
+        if ($response -is [string]) {
+            # The busy host read nothing, so the same request is sent again once that host has exited.
+            Reset-PoeRoundtableHost
+            $now = [Environment]::TickCount64
+            if (!$request.RetryUntil) { $request.RetryUntil = $now + $roundtableRetryMilliseconds }
+            if ($now -ge $request.RetryUntil) { Set-PoeRoundtableFailure -Busy }
+            else {
+                $request.RetryAt = $now + 1000
+                $roundtable.Status = 'Another Poe Desktop window is finishing a review turn. Poe will reconnect when it stops.'
+                $roundtable.HistoryStatus = 'Waiting for private history to become available…'
+            }
+            Update-PoeRoundtable
+            return
+        }
         $roundtable.Request = $null
         $roundtable.Pending = $null
         if ($request.Op -ne 'preview' -or $request.Generation -eq $roundtable.Generation) {
@@ -353,6 +435,10 @@ $controls.ReviewTabs.add_SelectionChanged({
     }
 })
 $roundtablePoll.add_Tick({ Complete-PoeRoundtableRequest })
+$window.add_Closing({
+    param($sender, $eventArgs)
+    if (!(Request-PoeRoundtableClose)) { $eventArgs.Cancel = $true }
+})
 $window.add_Closed({
     $roundtablePoll.Stop()
     Close-PoeRoundtableExchange

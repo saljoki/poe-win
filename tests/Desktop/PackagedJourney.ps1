@@ -59,6 +59,26 @@ function Send-Request([hashtable]$Request, [switch]$Refuse) {
     }
     $reply
 }
+function Get-Launches([string]$Parent = $root.FullName) {
+    $log = Join-Path $Parent 'launches.txt'
+    if (![IO.File]::Exists($log)) { return 0 }
+    # Share writes so polling never blocks a stand-in that is appending its launch.
+    $reader = [IO.StreamReader]::new([IO.FileStream]::new($log, 'Open', 'Read', 'ReadWrite'))
+    try { @($reader.ReadToEnd().Split("`n", [StringSplitOptions]::RemoveEmptyEntries)).Count }
+    finally { $reader.Dispose() }
+}
+function Wait-Launches([string]$Parent, [int]$Count) {
+    for ($i = 0; $i -lt 600 -and (Get-Launches $Parent) -lt $Count; $i++) { Start-Sleep -Milliseconds 50 }
+    if ((Get-Launches $Parent) -ne $Count) { throw "Expected $Count stand-in launches." }
+}
+function Send-Step($Room) {
+    # Leave the turn in flight so the journey can close or kill the host before it settles.
+    $client.StandardInput.WriteLine((ConvertTo-Json -Compress -InputObject @{op='step';id=$Room.id;version=$Room.version}))
+    $client.StandardOutput.ReadLineAsync()
+}
+function Assert-Plain($Room) {
+    $Room.reason -cnotmatch '\b(peer|engine|desktop|provider)\.[A-Za-z]'
+}
 function Send-Room([string]$Operation, $Room, [string]$Text) {
     $cmd = @{op=$Operation;id=$Room.id;version=$Room.version}
     if ($Text) { $cmd.text = $Text }
@@ -98,8 +118,9 @@ try {
     Assert-Review ($status.agents.Count -eq 2 -and $status.history.Count -eq 0) 'empty private history and two test reviewers'
     $other = Start-SessionFixture 'normal'
     try {
-        $other.StandardInput.Close()
-        Assert-Review ($other.WaitForExit(10000) -and $other.ExitCode -ne 0) 'duplicate host cannot acquire the active room store'
+        # Stdin stays open: a busy host exits before reading any request.
+        Assert-Review ($other.WaitForExit(10000) -and $other.ExitCode -eq 5 -and
+            !$other.StandardOutput.ReadToEnd()) 'duplicate host reports busy without reading or answering'
     } finally {
         if (!$other.HasExited) { $other.Kill($true) }
         $other.Dispose()
@@ -134,6 +155,14 @@ try {
     Send-Request @{op='start';digest=$preview.digest} -Refuse
     $room = Send-Room step $room
     Assert-Review ($room.messages.Count -eq 1 -and $room.messages[0].author -eq 'Claude') 'first assessment attributed to the selected reviewer'
+    $launches = Get-Launches
+    Assert-Review ($room.state -eq 'Running' -and ($room.actions -join ',') -eq 'step,pause,cancel' -and
+        $launches -eq 1) 'running review offers no follow-up focus'
+    Send-Request @{op='steer';id=$room.id;version=$room.version;text='Explain the precise boundary.'} -Refuse
+    $same = (Send-Request @{op='get';id=$room.id}).room
+    Assert-Review ($same.state -eq 'Running' -and $same.version -eq $room.version -and
+        (ConvertTo-Json -Compress -Depth 6 -InputObject $same.messages) -ceq (ConvertTo-Json -Compress -Depth 6 -InputObject $room.messages) -and
+        (Get-Launches) -eq $launches) 'direct follow-up refused while running with version, transcript and launches unchanged'
     Invoke-RepoGit add -- limit.cs
     $room = Send-Room step $room
     Assert-Review ($room.state -eq 'Paused' -and $room.messages.Count -eq 1 -and $room.reason -match 'Restore') 'changed index pauses before the next reviewer'
@@ -175,7 +204,8 @@ try {
         if ($mode -eq 'unknown') {
             $preview = (Send-Request $request).preview
             $room = Send-Room step (Send-Request @{op='start';digest=$preview.digest}).room
-            Assert-Review ($room.state -eq 'Paused' -and ($room.actions -join ',') -eq 'cancel') 'unknown result cannot resume or dispatch'
+            Assert-Review ($room.state -eq 'Paused' -and ($room.actions -join ',') -eq 'cancel' -and (Assert-Plain $room) -and
+                $room.reason -ceq "Claude's turn ended without a confirmed result. That reviewer is held and nothing will be sent again. Only cancel is available.") 'unknown result cannot resume or dispatch and says so plainly'
             Stop-SessionFixture
             $client = Start-SessionFixture normal $root.CreateSubdirectory($mode).FullName
             $reopened = (Send-Request @{op='get';id=$room.id}).room
@@ -187,6 +217,79 @@ try {
         }
         Stop-SessionFixture
     }
+    # Window closed during a turn: the host finishes the turn headless, a relaunch is told it is busy, then reconnects.
+    $closing = $root.CreateSubdirectory('closing').FullName
+    $client = Start-SessionFixture 'gated' $closing
+    $preview = (Send-Request $request).preview
+    $room = (Send-Request @{op='start';digest=$preview.digest}).room
+    $reply = Send-Step $room
+    Wait-Launches $closing 1
+    $client.StandardInput.Close()
+    $busy = Start-SessionFixture 'normal' $closing
+    try {
+        Assert-Review ($busy.WaitForExit(10000) -and $busy.ExitCode -eq 5 -and !$busy.StandardOutput.ReadToEnd()) 'relaunch during a closed window''s turn is busy and reads nothing'
+    } finally {
+        if (!$busy.HasExited) { $busy.Kill($true) }
+        $busy.Dispose()
+    }
+    [IO.File]::WriteAllText((Join-Path $closing 'release'), '')
+    Assert-Review ($reply.Wait(60000) -and (ConvertFrom-Json -InputObject $reply.Result).room.messages.Count -eq 1 -and
+        $client.WaitForExit(30000) -and $client.ExitCode -eq 0) 'the closed window''s turn settles once and its host exits'
+    $client.Dispose()
+    $client = Start-SessionFixture 'normal' $closing
+    $reopened = (Send-Request @{op='get';id=$room.id}).room
+    Assert-Review ($reopened.state -eq 'Paused' -and (Assert-Plain $reopened) -and
+        $reopened.reason -ceq 'Paused when Poe closed. Finished turns are saved. Resume to continue, add a follow-up, or cancel.' -and
+        ($reopened.actions -join ',') -eq 'resume,steer,cancel' -and $reopened.messages.Count -eq 1 -and
+        (Get-Launches $closing) -eq 1) 'retry after the host exits reopens the paused review without replay'
+    $room = Send-Room step (Send-Room resume $reopened)
+    Assert-Review ($room.messages.Count -eq 2 -and $room.messages[1].author -eq 'Codex' -and
+        (Get-Launches $closing) -eq 2) 'resume sends only the next turn'
+    # Graceful close: the window waits for the answer, then ends stdin. The host exits and a relaunch connects at once.
+    Stop-SessionFixture
+    $client = Start-SessionFixture 'normal' $closing
+    $reopened = (Send-Request @{op='get';id=$room.id}).room
+    Assert-Review ($reopened.state -eq 'Paused' -and $reopened.messages.Count -eq 2 -and
+        (Get-Launches $closing) -eq 2) 'graceful close pauses between turns and reopens at once'
+    $null = Send-Room cancel $reopened
+    Stop-SessionFixture
+
+    # Forced termination during a turn: the claim is Unknown, the reviewer is held and nothing is sent again.
+    $killed = $root.CreateSubdirectory('killed').FullName
+    $client = Start-SessionFixture 'gated' $killed
+    $preview = (Send-Request $request).preview
+    $room = (Send-Request @{op='start';digest=$preview.digest}).room
+    $null = Send-Step $room
+    Wait-Launches $killed 1
+    $client.Kill($true)
+    if (!$client.WaitForExit(10000)) { throw 'The fixture host did not stop.' }
+    $client.Dispose()
+    $client = Start-SessionFixture 'normal' $killed
+    $reopened = (Send-Request @{op='get';id=$room.id}).room
+    Assert-Review ($reopened.state -eq 'Paused' -and ($reopened.actions -join ',') -eq 'cancel' -and !$reopened.messages.Count -and
+        (Assert-Plain $reopened) -and
+        $reopened.reason -ceq "Claude's turn ended without a confirmed result. That reviewer is held and nothing will be sent again. Only cancel is available.") 'forced termination leaves the review held and cancel-only'
+    $agents = (Send-Request @{op='status'}).agents
+    $held = @($agents | Where-Object provider -EQ 'Claude')
+    $free = @($agents | Where-Object provider -EQ 'Codex')
+    Assert-Review ($held.Count -eq 1 -and !$held[0].ready -and $held[0].held -and
+        $held[0].note -clike 'Held: a turn ended without a confirmed result, so Poe will not send it again.*' -and
+        $held[0].note -clike '*Cancel any paused review*Local Git review stays available*' -and
+        $free.Count -eq 1 -and $free[0].ready -and !$free[0].held -and !$free[0].note) 'held reviewer is listed with a plain explanation and next safe step'
+    foreach ($op in 'resume','step','steer') {
+        $cmd = @{op=$op;id=$room.id;version=$reopened.version}
+        if ($op -eq 'steer') { $cmd.text = 'Try the turn again.' }
+        Send-Request $cmd -Refuse
+    }
+    Send-Request $request -Refuse
+    $cancelled = Send-Room cancel $reopened
+    Stop-SessionFixture
+    $client = Start-SessionFixture 'normal' $killed
+    $after = (Send-Request @{op='get';id=$room.id}).room
+    Send-Request $request -Refuse
+    Assert-Review ($cancelled.state -eq 'Cancelled' -and $after.state -eq 'Cancelled' -and !$after.messages.Count -and
+        (Get-Launches $killed) -eq 1) 'restart after forced termination replays nothing and keeps the hold'
+    Stop-SessionFixture
     Assert-Review ((Get-FileHash -LiteralPath $index).Hash -ceq $before -and
         (Get-FileHash -LiteralPath $file).Hash -ceq $worktree) 'review kept index and worktree unchanged'
 } finally {

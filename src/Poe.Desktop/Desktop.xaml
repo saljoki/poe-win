@@ -406,14 +406,19 @@
                                     <Button x:Name="ResumeSession" Style="{StaticResource Primary}" Content="Res_ume" Margin="0,0,8,4" />
                                     <Button x:Name="CancelSession" Style="{StaticResource Action}" Content="_Cancel review" Margin="0,0,0,4" />
                                 </WrapPanel>
-                                <DockPanel x:Name="SteerPanel" Margin="0,4,0,0">
-                                    <Label Content="Follow-up _focus" DockPanel.Dock="Left" Target="{Binding ElementName=SteerText}"
-                                           Margin="0,0,8,0" />
-                                    <Button x:Name="SteerSession" DockPanel.Dock="Right" Style="{StaticResource Action}"
-                                            Content="_Save focus" Margin="8,0,0,0" />
-                                    <TextBox x:Name="SteerText" MaxLength="4096" MinHeight="32" VerticalContentAlignment="Center"
-                                             BorderBrush="{StaticResource Rule}" Padding="8,3" AutomationProperties.Name="Follow-up focus" />
-                                </DockPanel>
+                                <StackPanel x:Name="SteerPanel" Margin="0,4,0,0">
+                                    <DockPanel>
+                                        <Label Content="Follow-up _focus" DockPanel.Dock="Left" Target="{Binding ElementName=SteerText}"
+                                               Margin="0,0,8,0" />
+                                        <Button x:Name="SteerSession" DockPanel.Dock="Right" Style="{StaticResource Action}"
+                                                Content="_Save focus" Margin="8,0,0,0" />
+                                        <TextBox x:Name="SteerText" MaxLength="4096" MinHeight="32" VerticalContentAlignment="Center"
+                                                 BorderBrush="{StaticResource Rule}" Padding="8,3" AutomationProperties.Name="Follow-up focus"
+                                                 AutomationProperties.HelpText="{Binding Text, ElementName=SteerNote}" />
+                                    </DockPanel>
+                                    <TextBlock x:Name="SteerNote" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
+                                               Text="Both reviewers receive your follow-up word for word, and it is kept in private history on this device. Leave out passwords, keys and other secrets." />
+                                </StackPanel>
                             </StackPanel>
                             <Grid Grid.Row="1">
                                 <Grid.ColumnDefinitions>

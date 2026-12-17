@@ -25,5 +25,6 @@ internal sealed record DesktopReview(Guid RoomId, Guid OwnerId, string Title, st
     internal string ConsentDigest => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
 }
 
+// Held means a durable account hold from a settled turn, not a live status. This build has no way to release it.
 internal sealed record DesktopSeatView(Guid AgentId, Guid ProviderId, string ModelId, NativeSeatProvider Provider,
-    long Revision, NativeSeatAvailability Availability);
+    long Revision, NativeSeatAvailability Availability, bool Held = false);

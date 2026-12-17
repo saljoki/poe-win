@@ -65,8 +65,32 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
         return null;
     }
 
+    // The window retries this exit for a bounded time. A busy host has read no request, so resending is safe.
+    internal const int BusyExitCode = 5;
+    const string LeaseName = "desktop-host.lock";
+
+    // One host per private history. The lease outlives the store, so a second host can never open a store that a
+    // closing window's host is still settling. It is taken before reading any request.
+    static FileStream? AcquireLease(string directory)
+    {
+        var file = new FileInfo(Path.Combine(directory, LeaseName));
+        if (file.Exists || file.LinkTarget != null)
+        {
+            if ((file.Attributes & FileAttributes.Directory) != 0) throw new UnauthorizedAccessException();
+            RoomsPilot.CheckPrivate(file);
+        }
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        try { return new FileStream(file.FullName, options); }
+        // Sharing or lock violation on Windows, EWOULDBLOCK from the advisory lock elsewhere.
+        catch (IOException e) when (OperatingSystem.IsWindows() ? (e.HResult & 0xFFFF) is 32 or 33 : e.HResult is 11 or 35)
+        { return null; }
+    }
+
     internal static async Task<int> RunAsync(string directory, Caller owner, DesktopSeatEnrollment[] enrollments)
     {
+        using var lease = AcquireLease(directory);
+        if (lease is null) return BusyExitCode;
         using var host = await DesktopRoundtable.OpenAsync(directory, owner, enrollments, CaptureAsync, default);
         var session = new DesktopSession(host, owner);
         using var input = new StreamReader(Console.OpenStandardInput(), Utf8, false);
@@ -179,7 +203,8 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
         {
             ok = true, preview, room = result is null ? null : View(result),
             agents = agents.Select(s => new { id = s.AgentId, provider = s.Provider.ToString(), model = s.ModelId,
-                ready = s.Availability == NativeSeatAvailability.Ready, reason = s.Availability.ToString() }),
+                ready = s.Availability == NativeSeatAvailability.Ready, reason = s.Availability.ToString(),
+                held = s.Held, note = Note(s) }),
             history = rooms.OrderByDescending(r => r.Events[^1].AtUtc).Select(r => new
                 { id = r.Room.RoomId, r.Room.Title, state = r.State.State.ToString() })
         };
@@ -207,10 +232,69 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
             var kind = item.Kind == PeerWorkKind.Question ? "Peer reply" : item.Kind.ToString();
             messages.Add(new { author, kind, text = e.Answer, disagreements = e.Disagreements.IsDefault ? [] : e.Disagreements });
         }
+        var actions = Actions(room.State);
         return new { id = room.Room.RoomId, room.Room.Title, state = room.State.State.ToString(), room.State.Version,
-            reason = room.State.State == PeerRoomState.Paused && room.Events[^1].Reason == PeerReasons.Interrupted
-                ? "Turn interrupted. Restore the approved Git selection to resume, or cancel."
-                : room.State.StateReason ?? "", actions = Actions(room.State), messages };
+            reason = Explain(room, actions), actions, messages };
+    }
+
+    // Plain language for the window. Internal reason codes never reach the operator.
+    static string Explain(AlphaRoomSnapshot room, string[] actions)
+    {
+        var state = room.State;
+        string Reviewer(TurnStatus status)
+        {
+            var settled = room.Events.LastOrDefault(e => e.Kind == PeerEventKind.Settled && e.Status == status);
+            var item = state.Items.FirstOrDefault(i => i.Item.ItemId == settled?.ItemId)?.Item;
+            return room.Room.Participants.FirstOrDefault(p => p.AgentId == item?.To)?.Role ?? "A reviewer";
+        }
+        const string Held = "That reviewer is held and nothing will be sent again.";
+        string next = actions switch
+        {
+            ["resume", "steer", "cancel"] => " Resume to continue, add a follow-up, or cancel.",
+            ["cancel"] => " Only cancel is available.",
+            _ => ""
+        };
+        return state.State switch
+        {
+            PeerRoomState.Paused when room.Events[^1].Reason == PeerReasons.Interrupted =>
+                "Turn interrupted. Restore the approved Git selection to resume, or cancel.",
+            PeerRoomState.Paused => state.StateReason switch
+            {
+                PeerReasons.TurnUnknown => $"{Reviewer(TurnStatus.Unknown)}'s turn ended without a confirmed result. {Held}",
+                PeerReasons.HostStopped => "Paused when Poe closed. Finished turns are saved.",
+                PeerReasons.Operator => "You paused this review.",
+                PeerReasons.AuthRequired => $"{Reviewer(TurnStatus.AuthRequired)} needs to sign in again. {Held}",
+                PeerReasons.UsageLimited => $"{Reviewer(TurnStatus.UsageLimited)} reached a usage limit. {Held}",
+                PeerReasons.DispatchDenied => "A reviewer could not take the turn. Nothing will be sent again.",
+                _ => "This review is paused."
+            } + next,
+            PeerRoomState.Completed => state.StateReason switch
+            {
+                PeerReasons.Deadline => "Stopped at the review time limit.",
+                PeerReasons.Budget => "Stopped at the turn limit.",
+                _ => "All scheduled turns have finished."
+            },
+            PeerRoomState.Cancelled => "Nothing more will be sent.",
+            _ => ""
+        };
+    }
+
+    // The window shows this beside each participant. It explains a hold and the next safe step, never a way around it.
+    static string Note(DesktopSeatView seat)
+    {
+        const string held = " Cancel any paused review that uses this reviewer. Local Git review stays available. " +
+            "The hold stays in place in this version of Poe.";
+        return (seat.Availability, seat.Held) switch
+        {
+            (NativeSeatAvailability.Ready, _) => "",
+            (NativeSeatAvailability.AuthRequired, true) => "Held: a turn stopped because sign-in was needed." + held,
+            (NativeSeatAvailability.UsageHeld, true) => "Held: a turn stopped at a usage limit." + held,
+            (_, true) => "Held: a turn ended without a confirmed result, so Poe will not send it again." + held,
+            (NativeSeatAvailability.AuthRequired, false) => "Sign-in needed. Sign in outside Poe, then check availability again.",
+            (NativeSeatAvailability.UsageHeld, false) => "Usage limit reached. Check availability again later.",
+            (NativeSeatAvailability.Denied, false) => "Not permitted for reviews on this device.",
+            _ => "Not available right now. Check availability again later."
+        };
     }
 
     // A recapture always uses the scripts next to the running host. No scripts or executable names
