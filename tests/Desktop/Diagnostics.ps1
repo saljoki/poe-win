@@ -137,6 +137,9 @@ function Get-Snapshot([string[]]$Roots) {
         $items = @(Get-Item -LiteralPath $root -Force)
         if ($items[0].PSIsContainer) { $items += @(Get-ChildItem -LiteralPath $root -Recurse -Force) }
         foreach ($item in $items) {
+            # A listing on NTFS can give a folder's times from its parent's cached entry, which can lag behind the
+            # folder itself. Reading the item's own record makes a file added and removed inside a folder show.
+            $item.Refresh()
             $line = "$($item.FullName)|$($item.PSIsContainer)|$($item.LastWriteTimeUtc.Ticks)"
             # Links are recorded, not followed, and pipes are never opened.
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $line += "|link $($item.LinkTarget)" }
@@ -563,7 +566,8 @@ try {
         Start-Sleep -Milliseconds 60
         @(Compare-Object $quiet @(Get-Snapshot $roots) -SyncWindow 0).Count -ne 0
     }
-    Assert-Diagnostics (!(Test-WriteShows $logs) -and (Test-WriteShows $installed)) 'a lookup log leaves the snapshot unchanged, and a write under the install still changes it'
+    Assert-Diagnostics (!(Test-WriteShows $logs)) 'writing and deleting a lookup log leaves the snapshot unchanged'
+    Assert-Diagnostics (Test-WriteShows $installed) 'writing and deleting a file in the test install still changes the snapshot'
 } finally {
     # Remove links first, so nothing below follows them.
     foreach ($link in $links) { if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force } }
