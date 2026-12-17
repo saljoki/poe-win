@@ -39,7 +39,7 @@ function Invoke-PoeReviewGit {
     $nullDevice = if ($IsWindows) { 'NUL' } else { '/dev/null' }
     if ($ReadAutoCrlf) {
         # Only this config query can read the operator's system and global files.
-        $Arguments = @('config', '--includes', '--null', '--get', 'core.autocrlf')
+        $Arguments = @('config', '--includes', '--null', '--type=bool-or-str', '--get', 'core.autocrlf')
         $AllowNoMatch = $true
     } else {
         $start.Environment['GIT_CONFIG_NOSYSTEM'] = '1'
