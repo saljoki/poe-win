@@ -117,6 +117,19 @@ if (@($found).Count) { throw "The diagnostics script can write, reach the networ
 if ([IO.File]::ReadAllText($tool) -match 'Unblock-File|Bypass|Unrestricted|Set-ExecutionPolicy') { throw 'The diagnostics script relaxes the execution policy.' }
 'PASS diagnostics script only reads: allowed commands, no redirection, environment, writing members or network types'
 
+# The acceptance guide runs the tool as documented and, like the package guide, never relaxes the policy or a mark.
+$guide = [IO.File]::ReadAllText((Join-Path $repository 'docs/collaboration/desktop-acceptance.md'))
+$commands = @([regex]::Matches($guide, '(?ms)^```powershell\r?\n(.*?)^```') | ForEach-Object { $_.Groups[1].Value })
+$relaxed = 'ExecutionPolicy|Unblock-File|Bypass|Unrestricted|Remove-Item[^\r\n]*-Stream|Clear-Content[^\r\n]*-Stream'
+$documented = './tools/Desktop/Get-PoeDesktopDiagnostics.ps1 -PackageDirectory $destination -Archive $archive'
+$parameters = (Get-Command -Name $tool).Parameters
+if (!$commands.Count -or @($commands | Where-Object { $_ -match $relaxed }).Count -or
+    !@($commands | Where-Object { $_.Split("`n").Trim() -ccontains $documented }).Count -or
+    !$parameters.ContainsKey('PackageDirectory') -or !$parameters.ContainsKey('Archive')) {
+    throw 'The acceptance guide relaxes the execution policy or a mark, or no longer runs the diagnostics as documented.'
+}
+'PASS acceptance guide commands keep the execution policy and run the diagnostics as documented'
+
 $work = $profileRoot = $localRoot = $outside = $null
 try {
     if ($IsWindows) {
