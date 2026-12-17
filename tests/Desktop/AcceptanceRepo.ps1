@@ -1,0 +1,256 @@
+#Requires -Version 7.4
+# Offline checks for the disposable repository commands in docs/collaboration/desktop-acceptance.md. The commands are
+# read from the guide's step 3 and step 9 blocks, not copied, and run one top-level statement at a time, carrying on
+# after an error, as a console does with pasted lines. Each case uses a fake profile and starts in another repository
+# with staged work. Step 3 must only ever create a new folder, stop at the first failure and change nothing that
+# already existed, and step 9 must remove only the folder that step 3 created. Runs on Linux and Windows.
+[CmdletBinding()]
+param()
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).ProviderPath
+$guide = [IO.File]::ReadAllText((Join-Path $repository 'docs/collaboration/desktop-acceptance.md'))
+$realGit = (Get-Command -Name git -CommandType Application -TotalCount 1).Source
+$pattern = '\APoeAcceptanceRepo-[0-9a-f]{8}\z'
+$env:GIT_OPTIONAL_LOCKS = '0'
+
+function Assert-Steps([bool]$Condition, [string]$Label) {
+    if (!$Condition) { throw "Acceptance repository check failed: $Label" }
+    "PASS $Label"
+}
+
+function Get-StepBlock([string]$Step, [string]$Contains) {
+    $section = [regex]::Match($guide, "(?ms)^### $Step\. .*?(?=^##|\z)").Value
+    $blocks = @([regex]::Matches($section, '(?ms)^```powershell\r?\n(.*?)^```') | ForEach-Object { $_.Groups[1].Value } |
+        Where-Object { $_.Contains($Contains) })
+    if ($blocks.Count -ne 1) { throw "Expected one step $Step block containing $Contains, found $($blocks.Count)." }
+    $blocks[0]
+}
+
+function Invoke-FixtureGit([string]$Directory) {
+    $output = & $realGit -C $Directory -c commit.gpgsign=false -c core.autocrlf=false -c user.name=Fixture `
+        -c user.email=fixture@example.invalid @args
+    if ($LASTEXITCODE) { throw "Fixture git $($args[0]) failed in $Directory." }
+    $output
+}
+
+function New-StagedRepository([string]$Directory) {
+    [void][IO.Directory]::CreateDirectory($Directory)
+    Invoke-FixtureGit $Directory init -q
+    [IO.File]::WriteAllText((Join-Path $Directory 'keep.txt'), "committed`n")
+    Invoke-FixtureGit $Directory add -- keep.txt
+    Invoke-FixtureGit $Directory commit -qm 'Existing work'
+    [IO.File]::WriteAllText((Join-Path $Directory 'keep.txt'), "staged work`n")
+    Invoke-FixtureGit $Directory add -- keep.txt
+    [IO.File]::WriteAllText((Join-Path $Directory 'notes.txt'), 'keepme')
+}
+
+function Get-Tree([string]$Root, [string[]]$Skip = @()) {
+    # Names, sizes, write times and SHA-256 of every file and folder, including .git.
+    $prefix = $Root.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    @(foreach ($item in Get-ChildItem -LiteralPath $Root -Recurse -Force) {
+        $relative = $item.FullName.Substring($prefix.Length)
+        if (@($Skip | Where-Object { $relative -eq $_ -or $relative.StartsWith($_ + [IO.Path]::DirectorySeparatorChar) }).Count) { continue }
+        if ($item.PSIsContainer) { "D $relative" }
+        else { "F $relative $($item.Length) $($item.LastWriteTimeUtc.Ticks) $((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash)" }
+    }) | Sort-Object
+}
+
+function Get-GitState([string]$Directory) {
+    # Read-only with GIT_OPTIONAL_LOCKS=0: HEAD, the staged index and the repository's own config.
+    @(Invoke-FixtureGit $Directory rev-parse HEAD) + @(Invoke-FixtureGit $Directory diff --cached --name-status) +
+        @(Invoke-FixtureGit $Directory config --local --list)
+}
+
+function Test-Same($Before, $After) {
+    (Compare-Object @($Before) @($After) -SyncWindow 0 -CaseSensitive | Measure-Object).Count -eq 0
+}
+
+$runner = @'
+param([string]$Result, [Parameter(ValueFromRemainingArguments)][string[]]$Blocks)
+# A console runs each pasted statement and carries on after an error.
+$ErrorActionPreference = 'Continue'
+$profileRoot = $env:USERPROFILE
+$results = foreach ($block in $Blocks) {
+    $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($block), [ref]$null, [ref]$parseErrors)
+    if ($parseErrors) { throw "The block does not parse: $($parseErrors -join '; ')" }
+    $output = [Collections.Generic.List[string]]::new()
+    $failures = [Collections.Generic.List[string]]::new()
+    foreach ($statement in $ast.EndBlock.Statements) {
+        try {
+            foreach ($line in @(. ([scriptblock]::Create($statement.Extent.Text)) 2>&1)) {
+                if ($line -is [Management.Automation.ErrorRecord]) { $failures.Add([string]$line) } else { $output.Add([string]$line) }
+            }
+        } catch { $failures.Add([string]$_) }
+    }
+    [ordered]@{
+        Repo = if ($null -eq (Get-Variable repo -ValueOnly -ErrorAction SilentlyContinue)) { $null } else { $repo }
+        RepoIsText = (Get-Variable repo -ValueOnly -ErrorAction SilentlyContinue) -is [string]
+        Head = [string](Get-Variable head -ValueOnly -ErrorAction SilentlyContinue)
+        Before = @(Get-Variable before -ValueOnly -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ }).Count
+        Output = @($output)
+        Failures = @($failures)
+        Tree = @(Get-ChildItem -LiteralPath $profileRoot -Recurse -Force -File | ForEach-Object {
+            "$($_.FullName.Substring($profileRoot.Length + 1))|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)|$((Get-FileHash -LiteralPath $_.FullName).Hash)"
+        } | Sort-Object)
+    }
+}
+[IO.File]::WriteAllText($Result, (ConvertTo-Json -InputObject @($results) -Depth 4))
+'@
+
+$work = [IO.Directory]::CreateTempSubdirectory('poe-acceptance-repo-').FullName
+try {
+    $runnerPath = Join-Path $work 'runner.ps1'
+    [IO.File]::WriteAllText($runnerPath, $runner)
+    function Get-BlockFile([string]$Name, [string]$Step, [string]$Contains) {
+        $path = Join-Path $work "$Name.ps1"
+        [IO.File]::WriteAllText($path, (Get-StepBlock $Step $Contains))
+        $path
+    }
+    $blockFiles = @{ create = Get-BlockFile 'create' 3 'PoeAcceptanceRepo'; compare = Get-BlockFile 'compare' 9 'Compare-Object' }
+
+    function New-Case([string]$Name) {
+        $root = Join-Path $work $Name
+        $case = [pscustomobject]@{ Root = $root; Profile = (Join-Path $root 'profile'); Current = (Join-Path $root 'current repo') }
+        [void][IO.Directory]::CreateDirectory($case.Profile)
+        New-StagedRepository $case.Current
+        $case
+    }
+
+    function Invoke-Steps($Case, [string[]]$Blocks) {
+        $result = Join-Path $Case.Root 'result.json'
+        $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+        foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $runnerPath, '-Result', $result) + $Blocks) {
+            $info.ArgumentList.Add($argument)
+        }
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+        $info.WorkingDirectory = $Case.Current
+        foreach ($name in 'USERPROFILE', 'HOME') { $info.Environment[$name] = $Case.Profile }
+        foreach ($name in 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME') { $info.Environment[$name] = Join-Path $Case.Root $name }
+        $info.Environment['GIT_CONFIG_NOSYSTEM'] = '1'
+        $info.Environment['GIT_TERMINAL_PROMPT'] = '0'
+        $info.Environment['POWERSHELL_TELEMETRY_OPTOUT'] = '1'
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (!$process.WaitForExit(120000)) { throw 'The documented commands timed out.' }
+            [void]$stdout.GetAwaiter().GetResult()
+            $errors = $stderr.GetAwaiter().GetResult()
+            if ($process.ExitCode -ne 0 -or ![IO.File]::Exists($result)) { throw "The runner failed ($($process.ExitCode)): $errors" }
+        } finally {
+            if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+            $process.Dispose()
+        }
+        @(Get-Content -LiteralPath $result -Raw | ConvertFrom-Json)
+    }
+
+    function Get-NewFolders($Case, [string[]]$Known) {
+        @(Get-ChildItem -LiteralPath $Case.Profile -Force -Directory | Where-Object { $_.Name -cnotin $Known } | ForEach-Object Name)
+    }
+
+    # A first run beside an old PoeAcceptanceRepo that holds a repository with staged work.
+    $case = New-Case 'first run'
+    $old = Join-Path $case.Profile 'PoeAcceptanceRepo'
+    New-StagedRepository $old
+    $oldTree = Get-Tree $old
+    $oldGit = Get-GitState $old
+    $currentTree = Get-Tree $case.Current
+    $runs = Invoke-Steps $case $blockFiles.create, $blockFiles.compare
+    $new = @(Get-NewFolders $case @('PoeAcceptanceRepo'))
+    Assert-Steps ($runs[0].RepoIsText -and $new.Count -eq 1 -and $new[0] -cmatch $pattern -and
+        $runs[0].Repo -ceq (Join-Path $case.Profile $new[0]) -and !$runs[0].Failures.Count) 'step 3 creates one new PoeAcceptanceRepo-<8 hex> folder and returns its path'
+    $repo = $runs[0].Repo
+    $staged = @(Invoke-FixtureGit $repo diff --cached --numstat)
+    $patch = (Invoke-FixtureGit $repo diff --cached) -join "`n"
+    Assert-Steps ($runs[0].Head -ceq (Invoke-FixtureGit $repo rev-parse HEAD) -and $runs[0].Before -gt 0 -and
+        $staged.Count -eq 1 -and $staged[0] -ceq "2`t2`tlimit.cs" -and $patch.Contains('@@ -1,4 +1,4 @@') -and $patch.Contains('@@ -9,4 +9,4 @@') -and
+        @(Invoke-FixtureGit $repo diff --numstat)[0] -ceq "1`t0`tlimit.cs" -and
+        @(Invoke-FixtureGit $repo ls-files --others --exclude-standard) -ceq 'notes.txt' -and
+        @(Invoke-FixtureGit $repo config --local user.email) -ceq 'acceptance@example.invalid') 'the new repository has the staged two-hunk change, one unstaged line and one untracked file'
+    Assert-Steps (!$runs[1].Output.Count -and !$runs[1].Failures.Count) 'the step 9 comparison prints nothing after an unchanged repository'
+    Assert-Steps ((Test-Same $oldTree (Get-Tree $old)) -and (Test-Same $oldGit (Get-GitState $old)) -and
+        (Test-Same $currentTree (Get-Tree $case.Current))) 'an old PoeAcceptanceRepo and the current repository keep their contents, index, HEAD and config'
+
+    $blockFiles.cleanup = Get-BlockFile 'cleanup' 9 'Remove-Item'
+
+    # A taken name: step 3 stops before Git and leaves the existing repository alone.
+    $case = New-Case 'name taken'
+    $taken = Join-Path $case.Profile 'PoeAcceptanceRepo-0123abcd'
+    New-StagedRepository $taken
+    $takenTree = Get-Tree $taken
+    $takenGit = Get-GitState $taken
+    $profileTree = Get-Tree $case.Profile
+    $currentTree = Get-Tree $case.Current
+    $prelude = Join-Path $case.Root 'prelude.ps1'
+    [IO.File]::WriteAllText($prelude, "function New-Guid { [guid]'00000000-0000-4000-8000-00000123abcd' }")
+    $runs = Invoke-Steps $case $prelude, $blockFiles.create, $blockFiles.cleanup
+    Assert-Steps ($null -eq $runs[1].Repo -and !$runs[1].Head -and !$runs[1].Before -and
+        ($runs[1].Failures -join ' ') -match 'already exists') 'a taken folder name stops step 3 with no path, revision or fingerprint'
+    Assert-Steps ((Test-Same $takenTree (Get-Tree $taken)) -and (Test-Same $takenGit (Get-GitState $taken)) -and
+        (Test-Same $profileTree (Get-Tree $case.Profile)) -and (Test-Same $currentTree (Get-Tree $case.Current))) 'the taken repository keeps its contents, index, HEAD and config, and nothing else changed'
+    Assert-Steps ($runs[2].Output -join ' ' -match 'Not removed') 'step 9 removes nothing after step 3 stopped'
+
+    # A Git failure inside a profile that is itself a repository: nothing may fall through to the profile.
+    $case = New-Case 'git fails'
+    New-StagedRepository $case.Profile
+    $profileTree = Get-Tree $case.Profile
+    $profileGit = Get-GitState $case.Profile
+    $currentTree = Get-Tree $case.Current
+    $prelude = Join-Path $case.Root 'prelude.ps1'
+    [IO.File]::WriteAllText($prelude, @'
+$fixtureGit = (Get-Command -Name git -CommandType Application -TotalCount 1).Source
+function git {
+    if ($args -contains 'init') { $global:LASTEXITCODE = 128; return }
+    & $fixtureGit @args
+}
+'@)
+    $runs = Invoke-Steps $case $prelude, $blockFiles.create, $blockFiles.cleanup
+    $new = @(Get-NewFolders $case @('.git'))
+    Assert-Steps ($null -eq $runs[1].Repo -and !$runs[1].Head -and ($runs[1].Failures -join ' ') -match 'exit code 128' -and
+        $new.Count -eq 1 -and $new[0] -cmatch $pattern -and !@(Get-ChildItem -LiteralPath (Join-Path $case.Profile $new[0]) -Force).Count) 'a failed git init stops step 3 and leaves only an empty new folder'
+    Assert-Steps ((Test-Same $profileTree (Get-Tree $case.Profile @($new[0]))) -and (Test-Same $profileGit (Get-GitState $case.Profile)) -and
+        (Test-Same $currentTree (Get-Tree $case.Current))) 'no commit, config or file reached the surrounding profile repository or the current one'
+    Assert-Steps ($runs[2].Output -join ' ' -match 'Not removed') 'step 9 removes nothing after a failed init'
+
+    # A second run in the same window makes a second folder and leaves the first alone. Step 9 removes only the second.
+    $case = New-Case 'second run'
+    $currentTree = Get-Tree $case.Current
+    $runs = Invoke-Steps $case $blockFiles.create, $blockFiles.create, $blockFiles.compare, $blockFiles.cleanup
+    $first = $runs[0].Repo
+    $second = $runs[1].Repo
+    Assert-Steps ($first -and $second -and $first -cne $second -and (Split-Path -Leaf $second) -cmatch $pattern -and
+        !$runs[2].Output.Count -and !$runs[3].Failures.Count -and ![IO.Directory]::Exists($second) -and [IO.Directory]::Exists($first) -and
+        @(Get-NewFolders $case @()).Count -eq 1) 'a second run makes a new folder, and step 9 removes only that one'
+    $firstName = (Split-Path -Leaf $first) + [IO.Path]::DirectorySeparatorChar
+    $firstAfterOne = @($runs[0].Tree | Where-Object { $_.StartsWith($firstName) })
+    Assert-Steps ($firstAfterOne.Count -gt 0 -and (Test-Same $firstAfterOne @($runs[3].Tree | Where-Object { $_.StartsWith($firstName) })) -and
+        (Invoke-FixtureGit $first rev-parse HEAD) -ceq $runs[0].Head -and @(Invoke-FixtureGit $first diff --cached --numstat)[0] -ceq "2`t2`tlimit.cs" -and
+        (Test-Same $currentTree (Get-Tree $case.Current))) 'the first folder keeps every file, its commit and its staged change'
+
+    # Step 9 refuses any $repo that step 3 could not have made.
+    $case = New-Case 'cleanup guard'
+    $elsewhere = Join-Path $case.Root 'PoeAcceptanceRepo-0123abcd'
+    $old = Join-Path $case.Profile 'PoeAcceptanceRepo'
+    $upper = Join-Path $case.Profile 'PoeAcceptanceRepo-0123ABCD'
+    $nested = Join-Path (Join-Path $case.Profile 'PoeAcceptanceRepo-fedcba98') 'PoeAcceptanceRepo-89abcdef'
+    foreach ($folder in $elsewhere, $old, $upper, $nested) { New-StagedRepository $folder }
+    $profileTree = Get-Tree $case.Profile
+    $elsewhereTree = Get-Tree $elsewhere
+    $targets = @($elsewhere, $old, $upper, $nested, $case.Profile, '')
+    $blocks = for ($index = 0; $index -lt $targets.Count; $index++) {
+        $set = Join-Path $case.Root "set $index.ps1"
+        [IO.File]::WriteAllText($set, "`$repo = '$($targets[$index].Replace("'", "''"))'")
+        $set
+        $blockFiles.cleanup
+    }
+    $runs = Invoke-Steps $case $blocks
+    $refusals = @(for ($index = 1; $index -lt $runs.Count; $index += 2) { $runs[$index].Output -join ' ' -match 'Not removed' })
+    Assert-Steps ($refusals.Count -eq 6 -and !@($refusals | Where-Object { !$_ }).Count -and (Test-Same $profileTree (Get-Tree $case.Profile)) -and
+        (Test-Same $elsewhereTree (Get-Tree $elsewhere))) 'step 9 refuses a folder outside the profile, the old name, other cases, nested folders, the profile and an empty value'
+} finally {
+    Remove-Item -LiteralPath $work -Recurse -Force
+}

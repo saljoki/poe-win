@@ -49,30 +49,48 @@ Record whether the verifier succeeded. If it refused the candidate, record its m
 
 ### 3. Prepare a disposable Git change (OWNER GATE)
 
-This creates a small made-up repository in your user folder. It has one staged change in two places, one line that is not staged, and one untracked file. Only the staged change should reach the review brief.
+This creates a small made-up repository in a new folder in your user folder. It has one staged change in two places, one line that is not staged, and one untracked file. Only the staged change should reach the review brief.
+
+Paste the whole block at once. It runs as one unit and stops at the first error. It always makes a new folder named `PoeAcceptanceRepo-` and eight random letters and digits, and it stops before using Git if that name is already taken, so it never changes a folder or repository that already exists.
 
 ```powershell
-$repo = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'PoeAcceptanceRepo'
-New-Item -Path $repo -ItemType Directory | Out-Null
-git -C $repo init -q
-git -C $repo config core.autocrlf false
-git -C $repo config user.name 'Acceptance check'
-git -C $repo config user.email 'acceptance@example.invalid'
-$file = Join-Path $repo 'limit.cs'
-$lines = @('return x < 16;') + (2..11 | ForEach-Object { "// note $_" }) + @('return y < 8;')
-[IO.File]::WriteAllText($file, ($lines -join "`n") + "`n")
-git -C $repo add -- limit.cs
-git -C $repo -c commit.gpgsign=false commit -qm 'Baseline'
-$lines[0] = 'return x <= 16;'
-$lines[11] = 'return y <= 8;'
-[IO.File]::WriteAllText($file, ($lines -join "`n") + "`n")
-git -C $repo add -- limit.cs
-[IO.File]::AppendAllText($file, "// not staged`n")
-[IO.File]::WriteAllText((Join-Path $repo 'notes.txt'), 'Untracked and never shared.')
-$head = git -C $repo rev-parse HEAD
+$repo = $head = $before = $null
 $fingerprint = { Get-ChildItem -LiteralPath $repo -Recurse -Force -File | Get-FileHash | ForEach-Object { "$($_.Hash) $($_.Path)" } }
-$before = & $fingerprint
+$repo = & {
+    $ErrorActionPreference = 'Stop'
+    # The last eight characters of a new GUID are random in every PowerShell version.
+    $path = Join-Path $env:USERPROFILE ('PoeAcceptanceRepo-' + (New-Guid).ToString('N').Substring(24))
+    # New-Item stops here if the folder already exists.
+    $null = New-Item -Path $path -ItemType Directory
+    function Invoke-StepGit {
+        $null = git -C $path -c commit.gpgsign=false @args
+        if ($LASTEXITCODE) { throw "git $($args[0]) stopped with exit code $LASTEXITCODE. Step 3 stopped here." }
+    }
+    Invoke-StepGit init -q
+    Invoke-StepGit config core.autocrlf false
+    Invoke-StepGit config user.name 'Acceptance check'
+    Invoke-StepGit config user.email 'acceptance@example.invalid'
+    $file = Join-Path $path 'limit.cs'
+    $lines = @('return x < 16;') + (2..11 | ForEach-Object { "// note $_" }) + @('return y < 8;')
+    [IO.File]::WriteAllText($file, ($lines -join "`n") + "`n")
+    Invoke-StepGit add -- limit.cs
+    Invoke-StepGit commit -qm 'Baseline'
+    $lines[0] = 'return x <= 16;'
+    $lines[11] = 'return y <= 8;'
+    [IO.File]::WriteAllText($file, ($lines -join "`n") + "`n")
+    Invoke-StepGit add -- limit.cs
+    [IO.File]::AppendAllText($file, "// not staged`n")
+    [IO.File]::WriteAllText((Join-Path $path 'notes.txt'), 'Untracked and never shared.')
+    $path
+}
+if ($repo) {
+    $head = git -C $repo rev-parse HEAD
+    $before = & $fingerprint
+    "Created $repo"
+}
 ```
+
+It prints the new folder's path. Use that folder in step 5. If it shows an error instead, record the message and stop. It may leave an empty new folder, which you can delete.
 
 `$before` is a fingerprint of every file in the repository, including Git's own files. Do not run any Git command in this folder until step 9, because some Git commands rewrite the index.
 
@@ -87,7 +105,7 @@ Run the command in [Launch](desktop-package.md#launch).
 
 In the Poe window:
 
-1. Select **Choose folder…** and pick `PoeAcceptanceRepo` in your user folder.
+1. Select **Choose folder…** and pick the `PoeAcceptanceRepo-` folder that step 3 printed, in your user folder.
 2. Set **Scope** to **Staged changes** and choose **Load changes**.
 3. On **Changes**, check that **Changed files** shows `1` and only `M limit.cs`. Above the diff the counts should read `+2` and `−2`. The diff should show two hunks, starting `@@ -1,4 +1,4 @@` and `@@ -9,4 +9,4 @@`. It should show `+return x <= 16;` and `+return y <= 8;` in green, and the old lines in red.
 4. On **Review brief**, check that the text starts with the review instructions, then `Scope: Staged at` and the value of `$head`, then the same patch. It must not contain `// not staged` or `notes.txt`.
@@ -125,7 +143,17 @@ With the Poe window closed, run:
 Compare-Object $before (& $fingerprint)
 ```
 
-It should print nothing. Anything printed is a file that changed during the review. Record it and stop. After this you can use Git in the folder again, or remove it with `Remove-Item -LiteralPath $repo -Recurse -Force`.
+It should print nothing. Anything printed is a file that changed during the review. Record it and stop.
+
+After this you can use Git in the folder again, or remove it. This removes only the folder that step 3 created in this window, and prints `Not removed` for anything else:
+
+```powershell
+if ($repo -and (Split-Path -Parent $repo) -eq $env:USERPROFILE -and (Split-Path -Leaf $repo) -cmatch '\APoeAcceptanceRepo-[0-9a-f]{8}\z') {
+    Remove-Item -LiteralPath $repo -Recurse -Force
+} else {
+    'Not removed: $repo is not a folder that step 3 created in this window.'
+}
+```
 
 ### 10. Collect the offline diagnostic summary (OWNER GATE)
 
@@ -139,7 +167,7 @@ Record whether each removal succeeded and any message. Collect the diagnostic su
 
 ### 12. Reinstall (OWNER GATE)
 
-Run [Verify and install](desktop-package.md#verify-and-install) again with the same candidate. The destination must be new or removed. Then repeat steps 4, 5 and 6. If you removed the disposable repository, create it again with step 3 first.
+Run [Verify and install](desktop-package.md#verify-and-install) again with the same candidate. The destination must be new or removed. Then repeat steps 4, 5 and 6. If you removed the disposable repository, run step 3 again first. It makes a new folder.
 
 Record whether the reinstall and the relaunch worked, and whether the brief matched the first install.
 

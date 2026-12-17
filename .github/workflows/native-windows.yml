@@ -36,6 +36,7 @@ jobs:
           ./tests/Desktop/ReviewJourney.ps1
           ./tests/Desktop/ReviewDiff.ps1
           ./tests/Desktop/Diagnostics.ps1
+          ./tests/Desktop/AcceptanceRepo.ps1
           pwsh -NoProfile -NonInteractive -STA -File ./tests/Desktop/SessionUi.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pwsh -NoProfile -NonInteractive -STA -File ./src/Poe.Desktop/Start-PoeDesktop.ps1 -CheckLayout
@@ -65,6 +66,7 @@ jobs:
           ./tests/AcceptancePlan.ps1
           ./tests/OvernightEnrollment.ps1
           ./tests/Desktop/Diagnostics.ps1
+          ./tests/Desktop/AcceptanceRepo.ps1
   fixture:
     if: github.event_name == 'workflow_dispatch' && ((inputs.runner == 'windows-2025' && startsWith(github.ref, 'refs/heads/')) || (inputs.runner == 'poe-win11-disposable' && github.ref == 'refs/heads/main'))
     needs: portable
