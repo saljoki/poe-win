@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/../../src/Poe.Desktop/ReviewSource.ps1"
 . "$PSScriptRoot/../../src/Poe.Desktop/ReviewBrief.ps1"
+. "$PSScriptRoot/../../src/Poe.Desktop/ReviewDiff.ps1"
 . "$PSScriptRoot/../../src/Poe.Desktop/BackgroundReview.ps1"
 $repo = [IO.Directory]::CreateTempSubdirectory('desktop project ')
 try {
@@ -37,6 +38,13 @@ try {
         throw 'The staged preview did not match the index.'
     }
     'PASS actual staged diff to cited check'
+    $files = @(ConvertTo-PoeDiffFiles $staged.Patch)
+    if ($files.Count -ne 1 -or $files[0].Path -cne 'calc.js' -or $files[0].Added -ne 1 -or
+        $files[0].Removed -ne 0 -or $files[0].Rows[-1].New -cne '2' -or
+        $files[0].Rows[-1].Text -cne '+debugger;') {
+        throw 'The staged Git patch did not map to its file and line in the diff.'
+    }
+    'PASS actual staged diff to file navigation'
     $full = Get-PoeReviewSource -Repository $repo.FullName -Scope WorkingTree
     $review = New-PoeReviewBrief -Source $full
     if ($review.Blocked -or !$review.Text.Contains('+const next') -or $staged.Sha256 -eq $full.Sha256) {
