@@ -4,12 +4,56 @@ The Windows host supplies the authenticated operator, an approved enrollment ros
 
 The room, ordered events, command receipts and account holds are stored in the existing protected Rooms SQLite directory. Each assessment, peer reply and synthesis is claimed and committed before provider dispatch. Alpha scheduling uses room input and authorized transcript context. Initial assessments receive the operator's input independently. The host bounds the context sent to its adapter. The transcript retains the seats, roles, outcomes, synthesis and dissent; credentials screened by the host never enter it. The Alpha Rooms API exposes data only to the authenticated room owner.
 
-Running and paused rooms share one host slot. A canceled room with an unresolved claim retains the slot until the turn settles or startup recovery closes the claim. Pause requests cancellation and an acknowledgement can precede completion of that cancellation. An adapter which confirms it stopped cleanly can leave work queued for explicit resumption. A result arriving after an interrupt does not publish its answer, dissent or proposed work. A turn whose effect is uncertain is recorded as Unknown and the durable account hold applies to subsequent rooms for the same account. The interrupted item is never dispatched again. A clean host shutdown pauses between claims. After an abrupt shutdown startup records an open claim as Unknown once before any new dispatch, and pauses a running room even if no claim was open. An ordinary pause requires explicit resumption. The integrated host permits only cancellation when a failed settlement prevents the Roundtable from continuing. Resolving an uncertain account requires an owner-directed incident process. This release has no control to remove an account hold.
+Running and paused rooms share one host slot. A canceled room with an unresolved claim retains the slot until the turn settles or startup recovery closes the claim. Pause requests cancellation and an acknowledgement can precede completion of that cancellation. An adapter which confirms it stopped cleanly can leave work queued for explicit resumption. A result arriving after an interrupt does not publish its answer, dissent or proposed work. A turn whose effect is uncertain is recorded as Unknown and the durable account hold applies to subsequent rooms for the same account. The interrupted item is never dispatched again. A clean host shutdown pauses between claims. After an abrupt shutdown startup records an open claim as Unknown once before any new dispatch, and pauses a running room even if no claim was open. An ordinary pause requires explicit resumption. The integrated host permits only cancellation when a failed settlement prevents the Roundtable from continuing. Resolving an uncertain account requires an owner-directed incident process. The owner can release a verified usage or sign-in hold on the operator route (below). Unknown holds are not covered by it.
 
-A settled usage limit or sign-in failure also holds the affected seat and account across cancellation, renaming and restart. The store records the hold in the same transaction as settlement and restores missing holds from retained history during startup. Other accounts remain available. Keep the host stopped if its history has been rolled back and account state is uncertain. Never retire history to bypass a hold.
+A settled usage limit or sign-in failure also holds the affected seat and account across cancellation, renaming and restart. The store records the hold in the same transaction as settlement and restores missing holds from retained history during startup. Other accounts remain available. Keep the host stopped if its history has been rolled back and account state is uncertain. Never retire history to bypass a hold. Release a verified usage or sign-in hold as described below.
 
 The local database accepts at most 32 alpha rooms, at most 16 dispatch attempts per room and 32 operator brief or steer edits per room. There is also a pause and resume limit, with space reserved for a final cancellation or settlement. Retained history persists until the administrator retires the private data directory. There is no per-room deletion, automatic expiration or external transcript export. To retire this history, stop the host, remove the entire private data directory according to the organization's data retention process, and account for backups and provider-side retention separately. This also retires any legacy state in that directory. File removal does not guarantee physical erasure. Keep production and client material out of the alpha.
 
 Follow the [Rooms backup and restore procedure](storage.md#backup-and-restore) for the entire stopped private data directory, including SQLite sidecars and the registry and usage files if present. Keep the same protected ownership and access controls when restoring. The alpha schema is additive and leaves the legacy application ID, format version, event bytes and v1 reads intact. Before rolling back a host binary, cancel and drain the active alpha room or preserve the stopped directory for repair with an alpha-capable build. An older host can read legacy rooms from an upgraded database. The database continues to block any legacy Start while an alpha slot remains held. Upgrading again retains the alpha transcript and its receipts. Restore the latest stopped backup to retain account holds. If a backup predates a possibly launched turn, hold the affected account outside Poe before using the backup and use the owner's reconciliation process.
 
-The offline store suite exercises two- and three-seat transcripts, backup and restore, foreign-room access, stale and repeated commands, the host slot, interrupted claims and fault-injected settlement recovery. Windows installation, live seat isolation and provider use require their own acceptance checks.
+## Release a usage or sign-in hold
+
+The owner decision on #176 says a usage limit or failed sign-in must not remove an account permanently. The owner releases one specific hold after verification. An Unknown outcome stays held and keeps its incident process.
+
+The release exists only on the operator-certificate route of an Alpha Rooms host, under `/api/v2/collaboration/account-holds`. That route group already checks the loopback peer, the exact Host and scheme, and the operator certificate. On writes it also requires the exact `Origin` and `X-Poe-Operator: 1`, the same as every Alpha command. There is no dashboard button, general API or desktop control. The host lists only native seats it enrolled itself, by their `SeatHoldKey.Id`: the provider and the Windows account SID, for example `codex-S-1-5-21-…`. The current Alpha profile composes no native seat, so the list stays empty until native seats are enabled under #174.
+
+1. Read `GET /api/v2/collaboration/account-holds`. For each account it shows:
+   - the `accountKey`
+   - the seat's availability and its A02 usage hold state: `held`, `clear`, `unended` or `unreadable`
+   - each current hold's `roomId`, `sequence`, `reason`, `heldUtc` and whether it is `releasable`, with a `blockedReason` when it is not
+
+   The blocked reasons are:
+   - `hold.unknown`: the hold, or another hold on the account, is Unknown
+   - `hold.multiple`: the account has more than one current hold
+   - `seat.unended_launch`: the seat record has an unended launch
+   - `seat.usage_hold_unreadable`: the seat record cannot be read
+   - `seat.not_ready`: a sign-in hold's seat is not Ready
+
+   Earlier releases appear under `releases`.
+2. **Usage limit.**
+   1. Wait until the provider's plan page shows that the limit has reset.
+   2. Note the time you saw the reset, in UTC. It must be later than `heldUtc` and not in the future.
+   3. Post to `/api/v2/collaboration/account-holds/release` with `{"schemaVersion":1,"data":{"idempotencyKey":"<new UUID>","accountKey":"…","roomId":"…","sequence":N,"reason":"usageLimited","limitResetObservedUtc":"…Z"}}`.
+
+   The host refuses the request if the seat record has an unended launch. Otherwise it clears the A02 seat hold with your reset time and reads the record again. It records the release only if the record now reads clear with nothing pending.
+3. **Sign-in failure.**
+   1. Sign the seat's Windows account in to its provider again, as in [alpha-providers.md](alpha-providers.md) step 13.
+   2. Restart the Rooms host. A seat that reported a sign-in failure refuses further turns until the host restarts.
+   3. Check that the seat now reports `ready`.
+   4. Post the release with `"reason":"authRequired"` and `"signInConfirmed":true`.
+
+   The host reads the seat status again and records the release only if it is Ready. Starting or resuming a room also requires a fresh Ready from each native seat.
+4. Read the list again. The hold should be gone and the release should appear under `releases`. The room that stopped on the hold stays cancel-only, and its interrupted turn is never sent again. Cancel it and create a new room.
+
+**Retries and errors.**
+- **Lost response:** retry with the same key and data. You get the original record and the seat is not cleared twice. Reusing the key with changed data returns a conflict.
+- **HTTP 409:** the hold was already released, a newer or second hold exists, or the seat is not Ready. Read the list again before acting.
+- **HTTP 403:** the request named another account or provider, an early or future reset, no sign-in confirmation, an Unknown hold, or a seat with an unended launch.
+- **HTTP 503:** the host could not complete or verify a write. The seat hold is always cleared before the store release is recorded. If the host stops or the store write fails in between, the account stays held, and the seat is admitted only once both are done. Retry the same request.
+
+Each release is an appended, immutable record. It names the room and sequence of the settlement it releases, and holds your attestation, the time the host cleared the seat or saw it Ready, and the release time. Room history and the earlier hold index are never edited. A later limit or sign-in failure is a new hold, including after a restart or a rebuild of the hold index from history. Restoring a backup taken before a release, or running a build without release support, enforces the hold again until the release is repeated.
+
+## Testing
+
+The offline store suite exercises two- and three-seat transcripts, backup and restore, foreign-room access, stale and repeated commands, the host slot, interrupted claims and fault-injected settlement recovery. It also covers every hold release guard, the rebuild of the hold index and the immutability of release records. `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-holds` drives the release over the in-memory route with fixture seats bound to real A02 seat hold records. It covers the refusals, a fault after the seat clearance, a restart between the two writes, duplicate and stale requests, a new hold after release, Unknown holds and the absence of replay. `pwsh tests/HoldRecoveryMutations.ps1` weakens each store, host and route guard and requires a suite to fail. Windows installation, live seat isolation and provider use require their own acceptance checks.

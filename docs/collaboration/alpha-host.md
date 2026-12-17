@@ -25,7 +25,7 @@ This profile is separate from the one-shot `SyntheticRoom` exercise, the optiona
 
 ## Dashboard contract
 
-Use the enrolled operator's same-origin HTTPS connection. The base path is `/api/v2/collaboration`. Each JSON request and response uses the local dashboard envelope `{"schemaVersion":1,"data":...}`. The envelope version is independent of the endpoint path. The browser never supplies an owner ID, provider executable, credential, policy grant or quota clearance.
+Use the enrolled operator's same-origin HTTPS connection. The base path is `/api/v2/collaboration`. Each JSON request and response uses the local dashboard envelope `{"schemaVersion":1,"data":...}`. The envelope version is independent of the endpoint path. The browser never supplies an owner ID, provider executable, credential or policy grant. For a hold release it supplies only the owner's attestation. The host resolves the seat, clears the seat hold and checks every condition. See [hold release](alpha-room-recovery.md#release-a-usage-or-sign-in-hold).
 
 | Request | Result or request data |
 | --- | --- |
@@ -36,12 +36,14 @@ Use the enrolled operator's same-origin HTTPS connection. The base path is `/api
 | GET /rooms/{id} | Current revision, state and reason, roster, brief, deadline, update time, synthesis and disagreements |
 | GET /rooms/{id}/messages?after=0&limit=100 | Ordered public messages. Continue from `nextAfter` until null. Sequence numbers can have gaps. |
 | POST /rooms/{id}/{command} | UUID `idempotencyKey`, current `expectedRevision`, and `text` only for `edit-brief` or `steer` |
+| GET /account-holds | Enrolled native seat accounts, their current holds and earlier releases. Empty in the synthetic profile |
+| POST /account-holds/release | UUID `idempotencyKey`, `accountKey`, `roomId`, `sequence`, `reason`, and `limitResetObservedUtc` or `signInConfirmed` |
 
 Use JSON with the exact origin and `X-Poe-Operator: 1` for every POST. Requests are bounded to 65,536 bytes. Choose two or three distinct eligible IDs from the catalog. Each participant supplies `agentId` and a nonblank `role` of at most 128 UTF-8 bytes. Keep the title within 256 UTF-8 bytes and the brief and each steering message within 4,096 UTF-8 bytes. The deadline is 1–60 minutes from start. A draft has no active deadline. Commands are `edit-brief`, `start`, `steer`, `pause`, `resume` and `cancel`.
 
 Choose agents only when the server reports `selectable` and the agent is enrolled, eligible and authorized with quota available. Use the returned `allowedActions` for the controls. The action `editBrief` maps to the URL suffix `edit-brief`. Always read the latest state after an uncertain response. A revision can advance during a turn.
 
-A pause between turns or a confirmed stop that returns a turn to the queue can allow resume. Once a turn has a final unsuccessful settlement, an active room can only be cancelled. A settled quota limit, sign-in failure or unknown outcome holds the affected account across cancellation and host restart. The catalog reports `usageHeld`, `authRequired` or `peer.turnUnknown`, and the host refuses to start or create a room that uses that account. The synthetic profile has no hold-clear command.
+A pause between turns or a confirmed stop that returns a turn to the queue can allow resume. Once a turn has a final unsuccessful settlement, an active room can only be cancelled. A settled quota limit, sign-in failure or unknown outcome holds the affected account across cancellation and host restart. The catalog reports `usageHeld`, `authRequired` or `peer.turnUnknown`, and the host refuses to start or create a room that uses that account. Fixture seats have no seat hold record, so the synthetic profile cannot release their holds. Only enrolled native seats can be released, through the [verified procedure](alpha-room-recovery.md#release-a-usage-or-sign-in-hold). Unknown is never released there.
 
 Keep a request's key and original data together until the response arrives. If a response is lost, retry that exact request. A changed command needs a new key and a fresh revision. On HTTP 409 refresh the room and ask the operator before acting again. On authentication loss, malformed data or an unavailable host, clear protected views. Render returned text as plain text. A missing endpoint means the feature is unavailable.
 
