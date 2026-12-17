@@ -39,20 +39,84 @@ foreach ($unsafe in @($patch.Replace('debugger;', $marker), $patch.Replace('my t
 Check ((New-PoeReviewBrief $s $marker).Blocked) 'screen operator focus'
 Check (!(New-PoeReviewBrief $s ('é'*2048)).Blocked) 'exact focus byte limit'
 Check ((New-PoeReviewBrief $s ('é'*2049)).Blocked) 'oversized focus'
-$full = $patch.PadRight(262144, 'x')
-Check (!(New-PoeReviewBrief (Source $full)).Blocked) 'exact patch byte limit'
-Check ((New-PoeReviewBrief (Source ($full+'x'))).Blocked) 'oversized patch'
+
+function Check-Refused($Brief, [string]$Reason, [string]$Marker, [string]$Name) {
+    Check ($Brief.Blocked -and !$Brief.Text -and !$Brief.Checks.Count -and
+        $Brief.Reason.StartsWith($Reason) -and !$Brief.Reason.Contains($Marker)) $Name
+}
+
+foreach ($codePoint in 0x061C, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x202E, 0x2060, 0x2064, 0x2069, 0xFEFF, 0xE0001, 0xE0049, 0xE0047, 0xE007F) {
+    $character = [char]::ConvertFromUtf32($codePoint)
+    $unsafe = 'display' + $character + 'text'
+    $r = New-PoeReviewBrief (Source $patch.Replace('debugger;', $unsafe))
+    Check-Refused $r 'Control or invisible format' $unsafe ('refuses U+{0:X4} in patch' -f $codePoint)
+}
+$r = New-PoeReviewBrief $s "display`u{200B}text"
+Check-Refused $r 'Control or invisible format' "display`u{200B}text" 'refuses invisible format in focus'
+
+$credentialFixtures = [ordered]@{
+    'AWS access key' = 'AKIA' + ('0' * 16)
+    'Slack bot token' = 'xoxb-' + ('0' * 20)
+    'JWT' = 'eyJzdWIiOiJmaXh0dXJlIn0.eyJzdWIiOiJmaXh0dXJlIn0.fixture_signature'
+    'Azure account key' = 'AccountKey=fixture-only-key=='
+    'client secret' = 'client_secret: "fixture-only-secret"'
+    'Authorization bearer' = 'Authorization: Bearer fixture-only-token'
+}
+foreach ($fixture in $credentialFixtures.GetEnumerator()) {
+    $r = New-PoeReviewBrief (Source $patch.Replace('debugger;', $fixture.Value))
+    Check-Refused $r 'Possible sensitive' $fixture.Value "refuses $($fixture.Key) in patch"
+}
+foreach ($path in '.git-credentials', '.aws/credentials', 'id_ecdsa', 'fixture.p12', '.netrc', '.pypirc') {
+    $r = New-PoeReviewBrief (Source $patch.Replace('my test.js', $path))
+    Check-Refused $r 'Possible sensitive' $path "refuses credential path $path"
+}
+$r = New-PoeReviewBrief (Source "diff --git a/.git-credentials b/ordinary.txt`nsimilarity index 100%`nrename from .git-credentials`nrename to ordinary.txt")
+Check-Refused $r 'Possible sensitive' '.git-credentials' 'refuses renamed credential file without hunks'
+
+$focus = 'Check escaping'
+$base = $patch.Replace('<<<<<<< HEAD', '')
+$r = New-PoeReviewBrief (Source $base) $focus
+$encoder = [Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
+$baseSize = [Text.Encoding]::UTF8.GetByteCount([Text.Json.JsonEncodedText]::Encode($r.Text, $encoder).Value)
+$remaining = 16384 - $baseSize
+$fill = ('"\' * [int][Math]::Floor($remaining / 4)) + ('x' * ($remaining % 4))
+$exact = Source ($base + $fill)
+$r = New-PoeReviewBrief $exact $focus
+Check (!$r.Blocked -and $r.Text.EndsWith($fill) -and
+    [Text.Encoding]::UTF8.GetByteCount([Text.Json.JsonEncodedText]::Encode($r.Text, $encoder).Value) -eq 16384) 'exact encoded message limit'
+$r = New-PoeReviewBrief (Source ($exact.Patch + 'x')) $focus
+Check-Refused $r 'The complete review context exceeds the 16 KiB' $fill 'refuses escaped content one byte over the message limit'
+$r = New-PoeReviewBrief $exact ($focus + 'x')
+Check-Refused $r 'The complete review context exceeds the 16 KiB' $fill 'focus adds to the encoded message limit'
+$r = New-PoeReviewBrief (Source ($base.PadRight(16384, 'x')))
+Check-Refused $r 'The complete review context exceeds the 16 KiB' $base 'raw size includes the instructions and scope'
 $s.Patch += 'a'
 Check ((New-PoeReviewBrief $s).Blocked) 'hash mismatch'
 $original = $env:PATH
+$originalModulePath = $env:PSModulePath
 $tmp = [IO.Directory]::CreateTempSubdirectory('poe-cli-fixture-')
 try {
     [IO.File]::WriteAllText((Join-Path $tmp.FullName 'codex.ps1'), 'throw "must not launch"')
+    $requiredModule = [IO.Directory]::CreateDirectory((Join-Path $tmp.FullName 'PoeReviewRequired'))
+    $usingModule = Join-Path $tmp.FullName 'PoeReviewUsing.psm1'
+    foreach ($module in $usingModule, (Join-Path $requiredModule.FullName 'PoeReviewRequired.psm1')) {
+        $markerPath = ($module + '.loaded').Replace("'", "''")
+        [IO.File]::WriteAllText($module, "[IO.File]::WriteAllText('$markerPath', 'loaded')")
+    }
+    [IO.File]::WriteAllText((Join-Path $tmp.FullName 'claude.ps1'), @'
+using module ./PoeReviewUsing.psm1
+#requires -Modules PoeReviewRequired
+throw 'must not launch'
+'@)
     $env:PATH = $tmp.FullName
+    $env:PSModulePath = $tmp.FullName + [IO.Path]::PathSeparator + $originalModulePath
     $clients = @(Get-PoeDesktopClients)
-    Check ($clients.Count -eq 3 -and $clients[1].Contains('launcher found, not enrolled') -and
-        $clients[0].Contains('not on PATH')) 'finds local launcher without starting it'
+    Check ($clients.Count -eq 3 -and $clients[0].Contains('launcher found, not enrolled') -and
+        $clients[1].Contains('launcher found, not enrolled') -and $clients[2].Contains('not on PATH')) 'finds local launchers without starting them'
+    Check (!(Get-ChildItem -LiteralPath $tmp.FullName -Recurse -Filter '*.loaded') -and
+        !(Get-Module PoeReviewUsing, PoeReviewRequired)) 'launcher detection does not load declared modules'
 } finally {
     $env:PATH = $original
+    $env:PSModulePath = $originalModulePath
     $tmp.Delete($true)
 }

@@ -138,8 +138,9 @@ $controls.LoadContext.add_Click({
     catch {
         $message = switch -Wildcard ($_.Exception.Message) {
             'There are no changes*' { 'No tracked changes in this scope. Try Last commit.' }
-            'Git review source exceeds*' { 'The change is too large. Stage a smaller selection (up to 256 KiB).' }
+            'Git review source exceeds*' { 'The change is too large. Stage a smaller selection for the 16 KiB review context.' }
             'Working tree review requires*' { 'Git filters are configured. Choose Staged changes or Last commit.' }
+            'Last commit review requires*' { 'Last commit requires complete Git history without grafts. Choose Working tree or Staged changes.' }
             'Git is required*' { 'Git for Windows was not found on PATH.' }
             'Select the absolute root*' { 'Choose the root of a standard local Git checkout.' }
             default { 'Could not read this scope. Check the local repository and refresh.' }

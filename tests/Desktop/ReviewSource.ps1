@@ -134,6 +134,44 @@ try {
     Assert-That (!(Test-Path (Join-Path $repository 'filter-ran'))) 'Review must not execute a configured filter.'
     $null = Invoke-FixtureGit -Arguments @('config', '--unset', 'filter.fixture.clean')
 
+    $filterMarker = Join-Path $repository 'filter-ran'
+    $filterCommand = 'echo invoked > filter-ran'
+    $include = Join-Path $repository '.git/review-filter.config'
+    [System.IO.File]::WriteAllText($include, "[filter `"fixture`"]`n`tclean = $filterCommand`n")
+    $null = Invoke-FixtureGit -Arguments @('config', 'include.path', 'review-filter.config')
+    Assert-ReviewError { Get-PoeReviewSource -Repository $repository -Scope WorkingTree } '*configured Git filters*'
+    Assert-That (!(Test-Path -LiteralPath $filterMarker)) 'Review must not execute a filter from an included Git config.'
+    $null = Invoke-FixtureGit -Arguments @('config', '--unset', 'include.path')
+
+    $null = Invoke-FixtureGit -Arguments @('config', 'extensions.worktreeConfig', 'true')
+    $null = Invoke-FixtureGit -Arguments @('config', '--worktree', 'filter.fixture.clean', $filterCommand)
+    Assert-ReviewError { Get-PoeReviewSource -Repository $repository -Scope WorkingTree } '*configured Git filters*'
+    Assert-That (!(Test-Path -LiteralPath $filterMarker)) 'Review must not execute a filter from the worktree config.'
+    $null = Invoke-FixtureGit -Arguments @('config', '--worktree', '--unset', 'filter.fixture.clean')
+    $null = Invoke-FixtureGit -Arguments @('config', '--unset', 'extensions.worktreeConfig')
+
+    $null = Invoke-FixtureGit -Arguments @('config', 'filter.fixture.process', $filterCommand)
+    Assert-ReviewError { Get-PoeReviewSource -Repository $repository -Scope WorkingTree } '*configured Git filters*'
+    Assert-That (!(Test-Path -LiteralPath $filterMarker)) 'Review must not execute a process filter.'
+    $null = Invoke-FixtureGit -Arguments @('config', '--unset', 'filter.fixture.process')
+
+    $grafts = Join-Path $repository '.git/info/grafts'
+    [System.IO.File]::WriteAllText($grafts, "$head`n")
+    Assert-ReviewError { Get-PoeReviewSource -Repository $repository -Scope LastCommit } '*without Git grafts*'
+    Assert-That ((Get-PoeReviewSource -Repository $repository -Scope Staged).Patch.Contains('+staged café')) 'Grafts must only block last-commit review.'
+    Remove-Item -LiteralPath $grafts
+
+    $shallow = Join-Path $temp 'shallow'
+    $null = Invoke-FixtureGit -Arguments @('-c', 'protocol.file.allow=always', 'clone', '--quiet', '--no-local', '--depth=1', $repository, $shallow)
+    Assert-ReviewError { Get-PoeReviewSource -Repository $shallow -Scope LastCommit } '*complete history*'
+
+    foreach ($alternateName in 'alternates', 'http-alternates') {
+        $alternate = Join-Path $repository ".git/objects/info/$alternateName"
+        [System.IO.File]::WriteAllText($alternate, (Join-Path $shallow '.git/objects') + "`n")
+        Assert-ReviewError { Get-PoeReviewSource -Repository $repository -Scope Staged } '*standard local Git repository*'
+        Remove-Item -LiteralPath $alternate
+    }
+
     [System.IO.File]::WriteAllText((Join-Path $repository '.gitattributes'), "tracked.txt diff`n")
     [System.IO.File]::WriteAllBytes($tracked, [byte[]]@(0x66, 0x6f, 0x80, 0x0a))
     Assert-ReviewError { Get-PoeReviewSource -Repository $repository -Scope WorkingTree } '*valid UTF-8*'

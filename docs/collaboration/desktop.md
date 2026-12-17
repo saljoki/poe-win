@@ -9,12 +9,12 @@ pwsh -NoProfile -STA -File .\src\Poe.Desktop\Start-PoeDesktop.ps1
 ```
 
 1. Choose the root of a trusted, local Git checkout with a normal `.git` directory. Avoid network paths, worktrees, linked directories and repositories from untrusted parties. Poe runs Git with your current permissions. This is not a sandbox.
-2. Pick **Working tree** for tracked staged and unstaged edits against HEAD, **Staged changes** for just the index, or **Last commit** for the commit against its first parent (or the initial tree). Untracked files are excluded.
+2. Pick **Working tree** for tracked staged and unstaged edits against HEAD, **Staged changes** for just the index, or **Last commit** for the commit against its first parent (or the initial tree). Untracked files are excluded. Last commit requires complete history without Git grafts.
 3. Choose **Load / Refresh**. Review the source revision, patch digest and actual context. Add a review focus to change the instructions without reading Git again. The view is a snapshot. Refresh after editing, staging or changing branches.
 4. Local checks cite added lines containing possible merge markers, focused tests, debugger statements and trailing whitespace. Inspect these suggestions yourself. The counts and locations are heuristics. There is no simulated reviewer or approval.
 5. Close the window when done. The app does not create a transcript or retain patches. Git and the operating system may have their own records.
 
-Poe refuses oversized patches (over 256 KiB), non-UTF-8 data and unsupported binary changes. Its local filter also withholds some credential-like text, including deletions. This filter is incomplete and cannot authorize sharing. Use a smaller staged selection for large or mixed changes.
+Poe limits Git reads to 256 KiB and refuses a complete review context over the 16 KiB room message limit. That limit includes the JSON-escaped instructions, revision, scope, focus and patch. Poe also refuses the selection when it finds unsupported binary changes, invalid UTF-8, invisible format characters, or certain credential-like values or file paths. It checks deleted lines and the review focus for credential-like values. Use a smaller staged selection for large or mixed changes, and inspect the full preview before sharing it.
 
 ## Native provider boundary
 

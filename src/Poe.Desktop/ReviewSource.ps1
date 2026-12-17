@@ -212,6 +212,9 @@ function Get-PoeReviewSource {
             $arguments = @('diff', '--cached') + $diffOptions + @($head, '--')
         }
         'LastCommit' {
+            if ([System.IO.File]::Exists([System.IO.Path]::Combine($gitDirectory.FullName, 'info', 'grafts'))) {
+                throw 'Last commit review requires a repository without Git grafts.'
+            }
             $shallow = Invoke-PoeReviewGit @call -Arguments @('rev-parse', '--is-shallow-repository') -Limit 32
             if ($utf8.GetString($shallow.Bytes).TrimEnd("`r", "`n") -ne 'false') {
                 throw 'Last commit review requires a repository with complete history.'
