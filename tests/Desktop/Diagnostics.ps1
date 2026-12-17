@@ -2,7 +2,9 @@
 # Offline checks for tools/Desktop/Get-PoeDesktopDiagnostics.ps1. The summary compares installed files with
 # package.json, shows paths only from %USERPROFILE% or %LOCALAPPDATA%, never shows history, environment values,
 # download addresses or unexpected names, and changes nothing. It refuses links, network and device paths and private
-# history before opening them, and a manifest with a repeated field matches nothing. Runs on Linux and Windows.
+# history before opening them, and a manifest with a repeated field matches nothing. Every run records the tool's file
+# system cmdlet calls, and fails on any lookup below a link, below a folder that could not be inspected, or in private
+# history beyond the presence check. Runs on Linux and Windows.
 # Windows cannot redirect the profile, so there the fake install sits in LocalAppData, the real private history
 # folder is never touched, a stand-in folder holds the link targets and the path rule covers private history.
 # Windows needs the right to create symbolic links, as the runner's administrator has.
@@ -18,6 +20,7 @@ $revision = 'b' * 40
 $userCanary = 'poe-diagnostics-user'
 $canaries = @($userCanary, 'CANARY-HISTORY', 'CANARY-ENVIRONMENT', 'CANARY-DOWNLOAD-ADDRESS', 'CANARY-MANIFEST', 'CANARY-OUTSIDE')
 $sep = [IO.Path]::DirectorySeparatorChar
+$pathRule = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
 
 function Assert-Diagnostics([bool]$Condition, [string]$Label) {
     if (!$Condition) { throw "Desktop diagnostics check failed: $Label" }
@@ -40,9 +43,63 @@ function Write-FakeManifest([string]$Folder, $Hashes, [string]$Revision = $revis
     [IO.File]::WriteAllText((Join-Path $Folder 'package.json'), ($manifest | ConvertTo-Json -Compress))
 }
 
-function Invoke-Diagnostics([string[]]$Arguments, [int]$Seconds = 120) {
+# Runs the tool with every file system cmdlet it can call replaced by a recorder that logs the command and path, and
+# then forwards the call unchanged. -Fail makes the recorder refuse one path, as an inspection error would. The
+# recorder sees Get-Item, Get-ChildItem, Get-Content and Get-FileHash. It cannot see .NET calls or the system calls
+# a cmdlet makes inside, so the static check above keeps .NET file system calls inside the tool's one inspection
+# function, which reads a link without following it before it asks Get-Item about the same path.
+$spyText = @'
+param([string]$Tool, [string]$Log, [string]$Fail, [string]$PackageDirectory, [string]$Archive)
+$global:PoeSpyLog = $Log
+$global:PoeSpyFail = $Fail
+function global:Write-PoeSpy([string]$Command, [object[]]$Arguments) {
+    $path = ''
+    for ($index = 0; $index -lt $Arguments.Count - 1; $index++) {
+        if ([string]$Arguments[$index] -match '\A-(?:Literal)?Path\z') { $path = [string]$Arguments[$index + 1]; break }
+    }
+    [IO.File]::AppendAllText($global:PoeSpyLog, "$Command|$path`n")
+    if ($global:PoeSpyFail -and $path -eq $global:PoeSpyFail) { throw [UnauthorizedAccessException]::new('Inspection refused by the check.') }
+}
+function global:Get-Item { Write-PoeSpy 'Get-Item' $args; Microsoft.PowerShell.Management\Get-Item @args }
+function global:Get-ChildItem { Write-PoeSpy 'Get-ChildItem' $args; Microsoft.PowerShell.Management\Get-ChildItem @args }
+function global:Get-Content { Write-PoeSpy 'Get-Content' $args; Microsoft.PowerShell.Management\Get-Content @args }
+function global:Get-FileHash { Write-PoeSpy 'Get-FileHash' $args; Microsoft.PowerShell.Utility\Get-FileHash @args }
+$forward = @{}
+foreach ($name in 'PackageDirectory', 'Archive') { if ($PSBoundParameters.ContainsKey($name)) { $forward[$name] = $PSBoundParameters[$name] } }
+& $Tool @forward
+'@
+
+function Test-Under([string]$Path, [string]$Folder) {
+    $Path.StartsWith($Folder.TrimEnd($sep) + $sep, $pathRule)
+}
+
+function Assert-Lookups([string[]]$Lookups, [string]$Fail, [string[]]$Private) {
+    # Nothing below a link, a folder that failed inspection or private history may be looked up. A link itself may
+    # only be asked about with Get-Item on Windows, which reads its own attributes there; .NET on Linux would follow it.
+    foreach ($entry in $Lookups) {
+        $command, $path = $entry.Split('|', 2)
+        foreach ($link in $redirects) {
+            if (Test-Under $path $link) { throw "The diagnostics looked up $path below the link $link." }
+            if ($path.Equals($link, $pathRule) -and !($IsWindows -and $command -ceq 'Get-Item')) { throw "The diagnostics used $command on the link $link." }
+        }
+        if ($Fail -and ((Test-Under $path $Fail) -or ($path.Equals($Fail, $pathRule) -and $command -cne 'Get-Item'))) {
+            throw "The diagnostics used $command on $path at or below $Fail, which could not be inspected."
+        }
+        foreach ($root in $Private) {
+            $allowed = @('', "$($sep)Rooms", "$($sep)Rooms$($sep)desktop-host.lock", "$($sep)Rooms$($sep)rooms.lock") | ForEach-Object { $root + $_ }
+            if (($path.Equals($root, $pathRule) -or (Test-Under $path $root)) -and !($command -ceq 'Get-Item' -and @($allowed | Where-Object { $_.Equals($path, $pathRule) }).Count)) {
+                throw "The diagnostics used $command on $path in private history."
+            }
+        }
+    }
+}
+
+function Invoke-Diagnostics([string[]]$Arguments, [int]$Seconds = 120, [string]$LocalRoot = $localRoot, [string]$Fail = '') {
+    $log = Join-Path $work ('lookups-' + [guid]::NewGuid().ToString('N') + '.txt')
     $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
-    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $tool) + $Arguments) { $info.ArgumentList.Add($argument) }
+    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $spy, '-Tool', $tool, '-Log', $log, '-Fail', $Fail) + $Arguments) {
+        $info.ArgumentList.Add($argument)
+    }
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     $info.WorkingDirectory = $work
@@ -50,7 +107,7 @@ function Invoke-Diagnostics([string[]]$Arguments, [int]$Seconds = 120) {
     $info.Environment['POWERSHELL_TELEMETRY_OPTOUT'] = '1'
     if (!$IsWindows) {
         $info.Environment['HOME'] = $profileRoot
-        $info.Environment['XDG_DATA_HOME'] = $localRoot
+        $info.Environment['XDG_DATA_HOME'] = $LocalRoot
     }
     $process = [Diagnostics.Process]::Start($info)
     try {
@@ -64,10 +121,14 @@ function Invoke-Diagnostics([string[]]$Arguments, [int]$Seconds = 120) {
         foreach ($canary in $canaries + $privateDigests + @($work, $profileRoot)) {
             if ($text.Contains($canary, [StringComparison]::OrdinalIgnoreCase)) { throw "The diagnostics output contains $canary." }
         }
+        $script:lookups = @(if ([IO.File]::Exists($log)) { [IO.File]::ReadAllLines($log) })
+        if (!$script:lookups.Count) { throw 'The lookup recorder saw nothing.' }
+        Assert-Lookups $script:lookups $Fail @(Join-Path ([IO.Path]::TrimEndingDirectorySeparator($LocalRoot)) 'PoeDesktop')
         $text
     } finally {
         if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
         $process.Dispose()
+        if ([IO.File]::Exists($log)) { [IO.File]::Delete($log) }
     }
 }
 
@@ -105,16 +166,19 @@ function Get-Section([string]$Text, [string]$Title) {
 function New-Link([string]$Path, [string]$Target, [string]$Type) {
     $null = New-Item -ItemType $Type -Path $Path -Target $Target
     $script:links += $Path
+    # A hard link is the file itself, so asking about it follows nothing. The others redirect.
+    if ($Type -cne 'HardLink') { $script:redirects += $Path }
 }
 
 function Get-Digest([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 
 function Assert-Refused([string]$Text, [string]$Title, [string]$Label) {
-    # One generic line: no location, digest or match, and no private path beyond the fixed presence line.
+    # The section is one generic line, so it has no location, digest or match. No private path appears beyond the
+    # fixed presence line.
     $section = @(Get-Section $Text $Title)
     $private = @($Text.Split("`n") | Where-Object { $_ -match "PoeDesktop[\\/]" -or $_.Contains('CANARY') })
-    Assert-Diagnostics ($section.Count -eq 1 -and $section[0] -ceq $refused -and $Text -cnotmatch '(?m)^  SHA-256: ' -and
-        $Text -cnotmatch 'matches package\.json' -and $private.Count -eq 1 -and $private[0] -cmatch '^  %LOCALAPPDATA%.PoeDesktop.Rooms: ') $Label
+    Assert-Diagnostics ($section.Count -eq 1 -and $section[0] -ceq $refused -and
+        $private.Count -eq 1 -and $private[0] -cmatch '^  %LOCALAPPDATA%.PoeDesktop.Rooms: ') $Label
 }
 
 # The tool may only read: an allow-list of commands, no redirection, no environment and no writing members.
@@ -145,6 +209,28 @@ $found = $ast.FindAll({ param($node)
 if (@($found).Count) { throw "The diagnostics script can write, reach the network or read the environment: $(@($found)[0].Extent.Text)" }
 if ([IO.File]::ReadAllText($tool) -match 'Unblock-File|Bypass|Unrestricted|Set-ExecutionPolicy') { throw 'The diagnostics script relaxes the execution policy.' }
 'PASS diagnostics script only reads: allowed commands, no redirection, environment, writing members or network types'
+
+# The recorder below sees file system cmdlets only. .NET file system types are allowed in exactly two places: the
+# inspection function reads a link without following it, and the input check asks for a drive's type. Nothing may
+# resolve a link's final target.
+$owners = @{ 'IO.FileInfo' = 'Get-PoeDiagnosticEntry'; 'IO.DriveInfo' = 'Test-PoeDiagnosticInput' }
+$stray = @($ast.FindAll({ param($node)
+    $type = if ($node -is [Management.Automation.Language.TypeExpressionAst] -or $node -is [Management.Automation.Language.TypeConstraintAst]) {
+        $node.TypeName.FullName -replace '(?i)\ASystem\.', '' }
+    $member = if ($node -is [Management.Automation.Language.MemberExpressionAst] -and $node.Member -is [Management.Automation.Language.StringConstantExpressionAst]) {
+        $node.Member.Value }
+    $owner = $node.Parent
+    while ($owner -and $owner -isnot [Management.Automation.Language.FunctionDefinitionAst]) { $owner = $owner.Parent }
+    $function = if ($owner) { $owner.Name } else { '' }
+    ($type -match '(?i)\AIO\.(?:File|Directory|FileInfo|DirectoryInfo|FileSystemInfo|DriveInfo|Enumeration\..+)\z' -and
+        $owners[$type] -cne $function) -or
+    ($member -match '\A(?:LinkTarget|ResolveLinkTarget)\z' -and $function -cne 'Get-PoeDiagnosticEntry') -or
+    $member -match '\A(?:ResolvedTarget|Target)\z'
+}, $true))
+if ($stray.Count -or !@($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -ceq 'Get-PoeDiagnosticEntry' }, $true)).Count) {
+    throw "The diagnostics script looks up files outside its inspection function: $(@($stray | ForEach-Object { $_.Extent.Text }) -join '; ')"
+}
+'PASS file system lookups go through cmdlets the recorder sees, apart from one inspection function'
 
 # The acceptance guide runs the tool as documented and, like the package guide, never relaxes the policy or a mark.
 $guide = [IO.File]::ReadAllText((Join-Path $repository 'docs/collaboration/desktop-acceptance.md'))
@@ -203,7 +289,9 @@ $work = $profileRoot = $localRoot = $outside = $null
 $pipes = @()
 $links = @()
 $privateDigests = @()
-$refused = '  Not checked: a link, a network or device path, or private review history. It was not read.'
+$refused = '  Not checked: a link, a network or device path, private review history, or a folder that could not be inspected. It was not read.'
+$notChecked = 'not checked (a link, or could not be inspected)'
+$redirects = @()
 try {
     if ($IsWindows) {
         $profileRoot = [Environment]::GetFolderPath('UserProfile')
@@ -221,6 +309,8 @@ try {
         $outside = Join-Path $work 'elsewhere'
     }
     [void][IO.Directory]::CreateDirectory($downloads)
+    $spy = Join-Path $work 'spy.ps1'
+    [IO.File]::WriteAllText($spy, $spyText)
     $installRoot = if ($IsWindows) { $work } else { Join-Path $localRoot 'PoeDesktopPackages' }
     $installed = Join-Path $installRoot 'Poe Desktop preview'
     Write-FakeManifest $installed (New-FakeInstall $installed)
@@ -276,6 +366,10 @@ try {
         $privateFile = Join-Path $privateFolder 'CANARY-HISTORY.txt'
         $privateOther = Join-Path $privateFolder 'rooms.sqlite'
         foreach ($name in $privateFile, $privateOther) { [IO.File]::WriteAllText($name, "CANARY-HISTORY $(Split-Path -Leaf $name)") }
+        # A folder below the link, so the inputs below it are under a linked parent, as on Linux.
+        $nested = Join-Path $privateFolder 'nested'
+        Write-FakeManifest $nested (New-FakeInstall $nested)
+        [IO.File]::Copy($privateFile, (Join-Path $nested 'CANARY-HISTORY.txt'))
     }
     $privateDigests = @(Get-Digest $privateFile) + @(Get-Digest $privateOther)
 
@@ -336,7 +430,7 @@ try {
     Assert-Diagnostics ((Test-Line $text "  Location: $location") -and
         (Test-Line $text "  Manifest: schema 1, runtime win-x64, revision $revision") -and
         (Test-Line $text "  Files matching package.json: $($desktopFiles.Count) of $($desktopFiles.Count)") -and
-        (Test-Line $text '  Other items in the folder: 0') -and
+        (Test-Line $text "  Other items in the folder: $(if ($IsWindows) { '0' } else { 'Windows only' })") -and
         (Test-Line $text '  Poe.Desktop.Host processes from this folder: 0')) 'healthy install matches package.json and is shown from %LOCALAPPDATA%'
     $archiveLocation = if ($IsWindows) { "%LOCALAPPDATA%$sep$(Split-Path $work -Leaf)$($sep)Downloads$($sep)candidate.zip" } else { "%USERPROFILE%$($sep)Downloads$($sep)candidate.zip" }
     Assert-Diagnostics ((Test-Line $text "  Location: $archiveLocation") -and (Test-Line $text "  SHA-256: $archiveSha256")) 'archive digest and profile-relative location'
@@ -364,7 +458,7 @@ try {
         (Test-Line $text '  Manifest entries this checkout does not expect: 1') -and
         $text -cmatch '(?m)^  Capture\.ps1: SHA-256 differs from package\.json' -and (Test-Line $text '  Desktop.xaml: missing') -and
         (Test-Line $text "  Files matching package.json: $($desktopFiles.Count - 2) of $($desktopFiles.Count)") -and
-        (Test-Line $text '  Other items in the folder: 1')) 'changed, missing and unexpected files are reported without their names or values'
+        (Test-Line $text "  Other items in the folder: $(if ($IsWindows) { '1' } else { 'Windows only' })")) 'changed, missing and unexpected files are reported without their names or values'
     Assert-Diagnostics (Test-Line $text '  Location: a folder outside your user profile (not shown)') 'a path outside the profile is not shown'
 
     $text = Invoke-Diagnostics @('-PackageDirectory', $broken)
@@ -380,21 +474,21 @@ try {
     }
 
     $text = Invoke-Diagnostics @('-PackageDirectory', $linked) 30
-    Assert-Diagnostics ((Test-Line $text '  Capture.ps1: not checked (a link)') -and (Test-Line $text '  ReviewSource.ps1: not checked (a link)') -and
+    Assert-Diagnostics ((Test-Line $text "  Capture.ps1: $notChecked") -and (Test-Line $text "  ReviewSource.ps1: $notChecked") -and
         (Test-Line $text "  Files matching package.json: $($desktopFiles.Count - 2) of $($desktopFiles.Count)") -and
         (Test-Line $text "  Location: $(Split-Path $location)$($sep)linked preview")) 'a symbolic or hard link to private history inside the install is not read and does not match'
     $text = Invoke-Diagnostics @('-PackageDirectory', $manifestLinked) 30
-    Assert-Diagnostics ((Test-Line $text '  Manifest: not checked (a link)') -and (Test-Line $text '  package.json: not checked (a link)') -and
+    Assert-Diagnostics ((Test-Line $text "  Manifest: $notChecked") -and (Test-Line $text "  package.json: $notChecked") -and
         (Test-Line $text "  Files matching package.json: 0 of $($desktopFiles.Count)")) 'a linked package.json is not read'
     $locks = @(if ($IsWindows) { [IO.File]::Open($locked, 'Open', 'Read', 'None') })
     try { $text = Invoke-Diagnostics @('-PackageDirectory', $piped) 30 }
     finally { $locks | ForEach-Object Dispose }
-    Assert-Diagnostics ((Test-Line $text '  Capture.ps1: not checked (a link)') -and
+    Assert-Diagnostics ((Test-Line $text "  Capture.ps1: $notChecked") -and
         (Test-Line $text "  Files matching package.json: $($desktopFiles.Count - $(if ($IsWindows) { 1 } else { 2 })) of $($desktopFiles.Count)")) 'a link target that must not be opened is never opened'
     $text = Invoke-Diagnostics @('-PackageDirectory', $linkedHealthy, '-Archive', (Join-Path $linkedHealthy 'Capture.ps1')) 30
     Assert-Refused $text 'Installed preview' 'an install folder that is a link is refused without its path'
     Assert-Refused $text 'Candidate archive' 'an archive under a linked folder is refused without its path or digest'
-    $inside = if ($IsWindows) { $linkedFolder } else { Join-Path $linkedFolder 'Rooms' }
+    $inside = Join-Path $linkedFolder $(if ($IsWindows) { 'nested' } else { 'Rooms' })
     $text = Invoke-Diagnostics @('-PackageDirectory', $inside, '-Archive', (Join-Path $inside (Split-Path -Leaf $privateFile))) 30
     Assert-Refused $text 'Installed preview' 'a folder reached through a link to private history is refused'
     Assert-Refused $text 'Candidate archive' 'a private file reached through a linked parent is refused'
@@ -406,6 +500,48 @@ try {
             (Join-Path $localRoot "PoeDesktopPackages$($sep)..$($sep)PoeDesktop$($sep)Rooms$($sep)CANARY-HISTORY.txt")) 30
         Assert-Refused $text 'Installed preview' 'the private history parent is refused'
         Assert-Refused $text 'Candidate archive' 'a private file named through .. is refused without its digest'
+    }
+
+    # An inspection error fails closed and nothing below the folder is looked up. The recorder refuses the folder.
+    $text = Invoke-Diagnostics @('-PackageDirectory', $installed, '-Archive', $archive) -Fail $downloads
+    Assert-Refused $text 'Candidate archive' 'an archive below a folder that cannot be inspected is not checked'
+    Assert-Diagnostics (Test-Line $text "  Files matching package.json: $($desktopFiles.Count) of $($desktopFiles.Count)") 'the other sections carry on after a refusal'
+    $text = Invoke-Diagnostics @('-PackageDirectory', $installed) -Fail $installed
+    Assert-Refused $text 'Installed preview' 'an install folder that cannot be inspected is not checked'
+    $text = Invoke-Diagnostics @('-PackageDirectory', $installed) -Fail (Join-Path $installed 'Capture.ps1')
+    Assert-Diagnostics ((Test-Line $text "  Capture.ps1: $notChecked") -and
+        (Test-Line $text "  Files matching package.json: $($desktopFiles.Count - 1) of $($desktopFiles.Count)")) 'a package file that cannot be inspected is not hashed and does not match'
+    $history = Join-Path $localRoot 'PoeDesktop'
+    $text = Invoke-Diagnostics @('-PackageDirectory', $installed) -Fail $history
+    Assert-Diagnostics ((Test-Line $text "  %LOCALAPPDATA%$($sep)PoeDesktop$($sep)Rooms: $notChecked") -and
+        (Test-Line $text "  desktop-host.lock: $notChecked") -and (Test-Line $text "  rooms.lock: $notChecked")) 'history presence fails closed when its parent cannot be inspected'
+
+    if (!$IsWindows) {
+        # Linked history folders, in a LocalAppData of their own. The recorder fails any lookup below the link.
+        $linkedHistory = Join-Path $work 'local with linked history'
+        [void][IO.Directory]::CreateDirectory($linkedHistory)
+        New-Link (Join-Path $linkedHistory 'PoeDesktop') $history 'SymbolicLink'
+        $linkedRooms = Join-Path $work 'local with linked rooms'
+        [void][IO.Directory]::CreateDirectory((Join-Path $linkedRooms 'PoeDesktop'))
+        New-Link (Join-Path $linkedRooms "PoeDesktop$($sep)Rooms") $rooms 'SymbolicLink'
+        foreach ($local in $linkedHistory, $linkedRooms) {
+            $text = Invoke-Diagnostics @('-PackageDirectory', $installed) -LocalRoot $local
+            Assert-Diagnostics ((Test-Line $text "  %LOCALAPPDATA%$($sep)PoeDesktop$($sep)Rooms: $notChecked") -and
+                (Test-Line $text "  desktop-host.lock: $notChecked") -and (Test-Line $text "  rooms.lock: $notChecked")) "history presence stops at a link: $(Split-Path -Leaf $local)"
+        }
+        $linkedLock = Join-Path $work 'local with a linked lock'
+        $lockRooms = Join-Path $linkedLock "PoeDesktop$($sep)Rooms"
+        [void][IO.Directory]::CreateDirectory($lockRooms)
+        [IO.File]::WriteAllText((Join-Path $lockRooms 'rooms.lock'), '')
+        New-Link (Join-Path $lockRooms 'desktop-host.lock') $historyPipe 'SymbolicLink'
+        $text = Invoke-Diagnostics @('-PackageDirectory', $installed) -LocalRoot $linkedLock 30
+        Assert-Diagnostics ((Test-Line $text "  %LOCALAPPDATA%$($sep)PoeDesktop$($sep)Rooms: present") -and
+            (Test-Line $text "  desktop-host.lock: $notChecked") -and (Test-Line $text '  rooms.lock: present')) 'a lock file that is a link is not checked, and the other lock still is'
+        $emptyLocal = Join-Path $work 'local without history'
+        [void][IO.Directory]::CreateDirectory($emptyLocal)
+        $text = Invoke-Diagnostics @('-PackageDirectory', $installed) -LocalRoot $emptyLocal
+        Assert-Diagnostics ((Test-Line $text "  %LOCALAPPDATA%$($sep)PoeDesktop$($sep)Rooms: absent") -and
+            (Test-Line $text '  desktop-host.lock: absent') -and (Test-Line $text '  rooms.lock: absent')) 'absent history is still reported as absent'
     }
 
     $difference = @(Compare-Object $before @(Get-Snapshot $roots) -SyncWindow 0 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
