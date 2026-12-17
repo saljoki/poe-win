@@ -95,7 +95,7 @@ function Assert-Lookups([string[]]$Lookups, [string]$Fail, [string[]]$Private) {
 }
 
 function Invoke-Diagnostics([string[]]$Arguments, [int]$Seconds = 120, [string]$LocalRoot = $localRoot, [string]$Fail = '') {
-    $log = Join-Path $work ('lookups-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $log = Join-Path $logs ('lookups-' + [guid]::NewGuid().ToString('N') + '.txt')
     $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $spy, '-Tool', $tool, '-Log', $log, '-Fail', $Fail) + $Arguments) {
         $info.ArgumentList.Add($argument)
@@ -285,7 +285,7 @@ $wrong = @(foreach ($case in $shapes) {
 if ($wrong.Count) { throw "The diagnostics path rule is wrong for: $($wrong -join '; ')" }
 "PASS path rule refuses network, device, extended, stream, short-name and private history paths ($($shapes.Count) cases)"
 
-$work = $profileRoot = $localRoot = $outside = $null
+$work = $profileRoot = $localRoot = $outside = $logs = $null
 $pipes = @()
 $links = @()
 $privateDigests = @()
@@ -309,6 +309,8 @@ try {
         $outside = Join-Path $work 'elsewhere'
     }
     [void][IO.Directory]::CreateDirectory($downloads)
+    # Lookup logs go outside every folder the snapshot covers, because writing one changes its folder's time.
+    $logs = [IO.Directory]::CreateTempSubdirectory('poe-diagnostics-lookups-').FullName
     $spy = Join-Path $work 'spy.ps1'
     [IO.File]::WriteAllText($spy, $spyText)
     $installRoot = if ($IsWindows) { $work } else { Join-Path $localRoot 'PoeDesktopPackages' }
@@ -550,7 +552,7 @@ try {
 } finally {
     # Remove links first, so nothing below follows them.
     foreach ($link in $links) { if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force } }
-    foreach ($folder in @($work, $outside)) {
+    foreach ($folder in @($work, $outside, $logs)) {
         if ($folder -and (Test-Path -LiteralPath $folder)) { Remove-Item -LiteralPath $folder -Recurse -Force }
     }
 }
