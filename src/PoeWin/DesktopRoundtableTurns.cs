@@ -1,0 +1,150 @@
+using System.Collections.Immutable;
+using Poe.Collaboration.Engine.Modes;
+using Poe.Collaboration.Engine.Peer;
+using Poe.Contracts;
+using Poe.Contracts.V2;
+
+namespace PoeWin;
+
+internal sealed partial class DesktopRoundtable
+{
+    static readonly ImmutableArray<Capability> TurnCapabilities = [Capability.StructuredResponse];
+
+    static RoomSpec Spec(AlphaRoomCreate room) =>
+        new(room.RoomId, room.RoomId, room.Title, StrategyRef.Roundtable,
+            [.. room.Participants.Select((p, i) => new Seat(p.AgentId, p.Role, room.Revisions[i]))],
+            new(DesktopReview.Rounds, DesktopReview.Turns, DesktopReview.TurnSeconds,
+                room.DeadlineMinutes * 60, RoomLimits.Pilot.ContextBytes),
+            Classification.NonSensitive, DesktopReview.PolicyVersion, 0, []);
+
+    static PeerSchedule? Schedule(AlphaRoomCreate room, PeerState state) =>
+        RoundtableSchedule.NextPeerWork(Spec(room), state);
+
+    static bool HasUnsuccessfulSettlement(PeerState state) =>
+        state.Items.Any(i => i.State == PeerItemState.Settled && i.Status != TurnStatus.Success);
+
+    IEnumerable<IPeerAgent> BindAgents(Caller caller, AlphaRoomCreate room)
+    {
+        RequireOwner(caller);
+        return room.Participants.Select(p => new DesktopPeerSeat(this, p.AgentId));
+    }
+
+    async Task<PeerOutcome> RunAsync(Guid agentId, PeerWork work, CancellationToken ct)
+    {
+        TurnRequest request;
+        SeatBinding seat;
+        try
+        {
+            var snapshot = await service.GetAsync(owner, work.RoomId, ct);
+            if (!MatchesClaim(snapshot.State, work) || !seats.TryGetValue(agentId, out var binding) || work.Item.To != agentId)
+                return Stop(TurnStatus.Denied, "desktop.claim_refused");
+            seat = binding;
+            var review = Review(snapshot.Room);
+            var slot = RoundtableSchedule.NextSlot(Spec(snapshot.Room), snapshot.State);
+            if (slot?.AgentId != agentId || RoundtableSchedule.Kind(slot.Purpose) != work.Item.Kind)
+                return Stop(TurnStatus.Denied, "desktop.slot_refused");
+            await RequireCurrentSnapshotAsync(review, ct);
+            await RequireRosterAsync(review, ct);
+            var current = await service.GetAsync(owner, work.RoomId, ct);
+            if (!MatchesClaim(current.State, work))
+                return Stop(TurnStatus.Denied, "desktop.claim_refused");
+            var now = clock.GetUtcNow();
+            var deadline = now.AddSeconds(review.TurnTimeoutSeconds);
+            if (deadline > work.DeadlineUtc) deadline = work.DeadlineUtc;
+            if (deadline <= now) return Stop(TurnStatus.TimedOut, "turn.timed_out");
+            request = new(review.RoomId, work.Item.ItemId, agentId, slot.Round, slot.Purpose, RoomMode.Roundtable,
+                slot.Role, Context(review, snapshot, work, slot, now), deadline, TurnCapabilities);
+            request.Validate();
+        }
+        catch (ContractException error)
+        {
+            return Stop(TurnStatus.Denied, error.Code == ErrorCode.StaleVersion ? "desktop.stale_selection" : "desktop.admission_refused");
+        }
+        ct.ThrowIfCancellationRequested();
+
+        // Pass the seat the deadline and wait for its cleanup result. An unconfirmed exception must stay Unknown.
+        var remaining = request.DeadlineUtc - clock.GetUtcNow();
+        if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut, "turn.timed_out");
+        using var timeout = new CancellationTokenSource(remaining, clock);
+        using var turn = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+        var result = await seat.InvokeAsync(request, turn.Token);
+        if (result is null) return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic);
+        try { result.Validate(); }
+        catch (ContractException) { return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic); }
+        if (result.Reply is not null) return Stop(TurnStatus.Denied, "desktop.provider_routing_refused");
+        if (result.Status == TurnStatus.Cancelled) ct.ThrowIfCancellationRequested();
+        if ((result.Status is TurnStatus.Success or TurnStatus.Cancelled) && clock.GetUtcNow() >= request.DeadlineUtc)
+            return Stop(TurnStatus.TimedOut, "turn.timed_out");
+        return result.Status == TurnStatus.Success
+            ? new(result.Status, result.Answer, result.Disagreements, [], result.DiagnosticCode)
+            : Stop(result.Status, result.DiagnosticCode);
+    }
+
+    static bool MatchesClaim(PeerState state, PeerWork work) =>
+        state.State == PeerRoomState.Running && state.Version == work.ClaimVersion &&
+        state.OpenClaim == work.Item.ItemId && state.OpenToken == work.ClaimToken;
+
+    static ContextSnapshot OutgoingBase(DesktopReview review, DateTimeOffset at) =>
+        new([
+            new(review.RoomId, review.RoomId, 1, SenderKind.Operator, review.OwnerId, [], MessageKind.Question,
+                null, null, at, review.Brief, [], DesktopReview.PolicyVersion, Visibility.Room),
+            new(Guid.NewGuid(), review.RoomId, 2, SenderKind.Operator, review.OwnerId, [], MessageKind.Evidence,
+                null, null, at, review.Snapshot.Context, [], DesktopReview.PolicyVersion, Visibility.Room)
+        ], false, null);
+
+    static ContextSnapshot Context(DesktopReview review, AlphaRoomSnapshot snapshot, PeerWork work, Slot slot, DateTimeOffset now)
+    {
+        var required = OutgoingBase(review, snapshot.Events[0].AtUtc).Messages.ToList();
+        var optional = new List<Message>();
+        var visible = work.Context.Where(n => n.Visibility == PeerVisibility.Room).ToDictionary(n => n.ItemId);
+        foreach (var e in snapshot.Events)
+        {
+            if (e.Sequence >= work.ClaimVersion) break;
+            // Offset the event sequence to leave room for the two immutable operator inputs.
+            if (e.Kind == PeerEventKind.Steered && e.Text is { } steer)
+                optional.Add(new(Guid.NewGuid(), work.RoomId, e.Sequence + 2, SenderKind.Operator, review.OwnerId, [],
+                    MessageKind.Question, null, null, e.AtUtc, steer, [], DesktopReview.PolicyVersion, Visibility.Room));
+            else if (slot.Purpose != TurnPurpose.InitialAssessment &&
+                e is { Kind: PeerEventKind.Settled, Status: TurnStatus.Success, ItemId: { } id } &&
+                visible.TryGetValue(id, out var note))
+            {
+                var target = note.ItemId == work.Item.ParentId ||
+                    (slot.Purpose == TurnPurpose.Synthesis && note.Kind == PeerWorkKind.Assessment) ? required : optional;
+                var provider = review.Seats.Single(s => s.Participant.AgentId == note.To);
+                target.Add(new(id, work.RoomId, e.Sequence + 2, SenderKind.Agent, note.To, [],
+                    note.Kind == PeerWorkKind.Assessment ? MessageKind.Proposal : MessageKind.Review,
+                    null, id, e.AtUtc, note.Answer, [], provider.ExecutionProfile, Visibility.Room));
+            }
+        }
+        if (slot.Purpose != TurnPurpose.InitialAssessment)
+            required.Add(new(work.Item.ItemId, work.RoomId, work.ClaimVersion + 2, SenderKind.System, Message.SystemSenderId,
+                [], MessageKind.System, work.Item.ParentId, null, now, work.Item.Content, [],
+                DesktopReview.PolicyVersion, Visibility.Room));
+
+        for (bool truncated = false; ; truncated = true)
+        {
+            var context = new ContextSnapshot([.. required.Concat(optional).OrderBy(m => m.Sequence)], truncated,
+                truncated ? "Older room context was omitted to meet the turn limit." : null);
+            try { context.Validate(); return context; }
+            catch (ContractException error) when (error.Code == ErrorCode.TooLarge && optional.Count > 0)
+            { optional.RemoveAt(0); }
+        }
+    }
+
+    static PeerOutcome Stop(TurnStatus status, string? diagnostic) => new(status, null, [], [], diagnostic);
+
+    sealed class DesktopPeerSeat(DesktopRoundtable host, Guid agentId) : IPeerAgent
+    {
+        public Guid AgentId => agentId;
+        public Task<PeerOutcome> RunAsync(PeerWork work, CancellationToken ct) => host.RunAsync(agentId, work, ct);
+    }
+
+    sealed class DesktopPolicy : IPeerPolicy
+    {
+        public ImmutableArray<string> Effective(Guid roomId, Guid agentId) => [];
+        public bool AuthorizeDispatch(Guid roomId, Guid agentId, WorkItem item, ImmutableArray<string> effective) =>
+            item.To == agentId && item.From == Guid.Empty && item.Kind is PeerWorkKind.Assessment or PeerWorkKind.Question or PeerWorkKind.Synthesis &&
+            item.Visibility == PeerVisibility.Room && item.Audience.IsEmpty && item.Capabilities.IsEmpty && effective.IsEmpty;
+        public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) => false;
+    }
+}

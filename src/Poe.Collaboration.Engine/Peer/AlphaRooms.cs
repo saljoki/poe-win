@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text;
+using System.Text.Json.Serialization;
 using Poe.Contracts;
 
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Poe.Collaboration.Store")]
@@ -10,7 +11,8 @@ namespace Poe.Collaboration.Engine.Peer;
 // the seat revisions and stable account identities before passing a request to the service.
 public sealed record AlphaRoomCreate(Guid RoomId, string Title, ImmutableArray<Participant> Participants, string Brief,
     PeerBudget Budget, string Mode = "roundtable", ImmutableArray<long> Revisions = default, int DeadlineMinutes = 0,
-    ImmutableArray<Guid> AccountIds = default);
+    ImmutableArray<Guid> AccountIds = default,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? HostBinding = null);
 
 public enum AlphaRoomCommand { EditBrief, Start, Pause, Resume, Cancel, Steer }
 
