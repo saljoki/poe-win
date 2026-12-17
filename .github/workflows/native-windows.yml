@@ -20,6 +20,22 @@ permissions:
 env:
   ALPHA_RELEASE_SDK: '10.0.115'
 jobs:
+  desktop:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise offline desktop review against a disposable repository
+        shell: pwsh
+        run: |
+          ./tests/Desktop/ReviewSource.ps1
+          ./tests/Desktop/ReviewBrief.ps1
+          ./tests/Desktop/ReviewJourney.ps1
+          pwsh -NoProfile -NonInteractive -STA -File ./src/Poe.Desktop/Start-PoeDesktop.ps1 -CheckLayout
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
   portable:
     runs-on: ubuntu-latest
     steps:
