@@ -51,7 +51,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $fixture = Join-Path $env:RUNNER_TEMP 'poe-desktop-fixture'
           Push-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'poe-desktop-sdk')
-          dotnet publish (Join-Path $env:GITHUB_WORKSPACE 'tests/Poe.Desktop.Host.Tests') -r win-x64 -c Release -o $fixture --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded
+          dotnet publish (Join-Path $env:GITHUB_WORKSPACE 'tests/Poe.Desktop.Host.Tests') -r win-x64 -c Release -o $fixture --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -p:NuGetLockFilePath=obj/desktop.packages.lock.json
           Pop-Location
           ./tests/Desktop/PackageWindows.ps1 -Archive $env:POE_DESKTOP_ARCHIVE -Sha256 $env:POE_DESKTOP_SHA256 `
             -Revision $env:GITHUB_SHA -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe')

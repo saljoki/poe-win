@@ -25,7 +25,7 @@ $staged = $null
 try {
     $published = Join-Path $build.FullName 'publish'
     & dotnet publish (Join-Path $repository 'src/Poe.Desktop.Host') -m:1 -r win-x64 -c Release -o $published `
-        --self-contained true '-p:PublishSingleFile=true' '-p:DebugType=embedded' '-p:ContinuousIntegrationBuild=true' | Out-Host
+        --self-contained true '-p:PublishSingleFile=true' '-p:DebugType=embedded' '-p:ContinuousIntegrationBuild=true' '-p:NuGetLockFilePath=obj/desktop.packages.lock.json' | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Desktop host publish failed.' }
     # PoeWin's console runtime configuration and the IIS hosting shim are build outputs for other entry points.
     $hostFile = Join-Path $published 'Poe.Desktop.Host.exe'
