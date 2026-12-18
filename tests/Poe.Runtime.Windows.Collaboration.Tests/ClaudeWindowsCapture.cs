@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO.Compression;
@@ -27,7 +28,10 @@ namespace Poe.Rooms.BoundaryFixture;
 //     with the runner account's own empty profile, and its real output goes through the production reader;
 //   - every turn runs with the shipped vector and the attended environment, plus only a loopback base URL and a fake key,
 //     against a mock of the Messages API. No vendor endpoint is configured and no credential exists.
-// It writes the fixtures and the environment evidence to the output folder and compares them with the committed ones.
+// Its log carries fixed text and counts only: no client output, request text, path or exception message (Codex review of #206,
+// finding 2). Every model request of every run is read raw by the fixtures' reader before anything is dropped (finding 1). The
+// fixtures and the environment evidence are written to the output folder only when every one passes its pinned checks and
+// reproduces the committed capture.
 [SupportedOSPlatform("windows")]
 internal static class ClaudeWindowsCapture
 {
@@ -57,10 +61,25 @@ internal static class ClaudeWindowsCapture
     sealed record TurnRun(string Name, int ExitCode, string Stdout, string Stderr, Request[] Requests, int CanaryAccesses, bool CanaryUnchanged, Blocked[] Blocked);
     sealed record Blocked(string Application, string Destination);
 
-    static void Require(bool passed, string check) => Program.Require(passed, check);
+    static void Require(bool passed, string check)
+    {
+        if (!passed) throw new Stopped(check);
+        Console.WriteLine("PASS " + check);
+    }
+
+    // A failed check, with its fixed text. Any other exception is reported by its type alone: its message may quote what the
+    // client sent or printed.
+    sealed class Stopped(string check) : Exception(check);
+
     static string Canary = "";
 
     internal static async Task<int> Run(string package, string output)
+    {
+        try { return await Capture(package, output); }
+        catch (Exception e) when (e is not Stopped) { throw new Stopped("windows capture: stopped by " + e.GetType().Name + "; its message is not shown"); }
+    }
+
+    static async Task<int> Capture(string package, string output)
     {
         if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" || Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
         {
@@ -105,9 +124,19 @@ internal static class ClaudeWindowsCapture
         runs.Add(await Turn(root, exe, "win32-defaults-agents", defaults, text, agents: true, switches: false, canary, canaryHash));
         runs.Add(await Turn(root, exe, "win32-granted-read", Granted, read, agents: false, switches: true, canary, canaryHash));
 
+        // Codex review of #206, finding 1: every model request of every run, the tool-call scenarios included, is read raw.
+        var surfaces = runs.ToDictionary(r => r.Name, Surface, StringComparer.Ordinal);
+        string[] shipped = ["win32-production-text", "win32-production-read", "win32-production-bash", "win32-production-agents", "win32-unswitched-claude",
+            "win32-unswitched-agents"];
+        string[] clientDefaults = ["win32-defaults-read", "win32-defaults-claude", "win32-defaults-agents"];
+        Require(shipped.All(n => surfaces[n].Declared.SequenceEqual(surfaces[shipped[0]].Declared)),
+            "windows capture: every run of the shipped vector declares the same surface, the tool-call scenarios included");
+        Require(clientDefaults.All(n => surfaces[n].Declared.SequenceEqual(surfaces[clientDefaults[0]].Declared)),
+            "windows capture: every run under the client's defaults declares the same surface");
+
         string captured = DateTime.UtcNow.ToString("yyyy-MM-dd");
-        var production = Fixture(pin, captured, "production", args, runs[0], [(runs[1], "Read of the canary file"), (runs[2], "Bash cat of the canary file")], root);
-        var control = Fixture(pin, captured, "defaults", defaults, runs[6], [(runs[6], "Read of the canary file")], root);
+        var production = Fixture(pin, captured, "production", args, surfaces[shipped[0]], [(runs[1], "Read of the canary file"), (runs[2], "Bash cat of the canary file")], root);
+        var control = Fixture(pin, captured, "defaults", defaults, surfaces[clientDefaults[0]], [(runs[6], "Read of the canary file")], root);
         environment["init"] = Init(runs[0]);
         environment["memory"] = Memory(runs);
         environment["network"] = Network(runs);
@@ -131,23 +160,21 @@ internal static class ClaudeWindowsCapture
         {
             [$"claude-{pin.Version}-win32-production.json"] = ClaudeCaptureReduction.Write(production),
             [$"claude-{pin.Version}-win32-defaults.json"] = ClaudeCaptureReduction.Write(control),
-            [Path.Combine("windows", $"claude-{pin.Version}-environment.json")] = ClaudeCaptureReduction.Write(evidence),
+            [$"windows/claude-{pin.Version}-environment.json"] = ClaudeCaptureReduction.Write(evidence),
         };
-        bool same = true;
-        foreach (var (name, content) in outputs)
-        {
-            string target = Path.Combine(output, name);
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.WriteAllText(target, content);
-            Console.WriteLine("==== " + name.Replace('\\', '/') + " ====");
-            Console.WriteLine(content);
-            string committed = Path.Combine(AppContext.BaseDirectory, "Qualification", name);
-            bool match = File.Exists(committed) && ClaudeCaptureReduction.SameCapture(File.ReadAllText(committed), content);
-            Console.WriteLine((match ? "MATCH " : "DIFFERS ") + name.Replace('\\', '/') + (File.Exists(committed) ? "" : " (no committed capture)"));
-            same &= match;
-        }
-        Require(same, "windows capture: this run reproduces the committed Windows captures");
+        string committed = Path.Combine(AppContext.BaseDirectory, "Qualification");
+        Require(ClaudeCaptureReduction.Publish(outputs, name => File.Exists(Path.Combine(committed, name)) ? File.ReadAllText(Path.Combine(committed, name)) : null,
+            output, Console.Out), "windows capture: every capture passes its pinned checks and reproduces the committed one, and only then is written");
         return 0;
+    }
+
+    // Every model request of one run, read raw and in full: the first by the fixtures' reader before anything is dropped, each
+    // later one for the same fields.
+    static (JsonObject Request, ImmutableArray<string> Declared) Surface(TurnRun run)
+    {
+        var turn = ClaudeCaptureReduction.Turn([.. run.Requests.Where(r => r.Method == "POST" && r.Path == "/v1/messages").Select(r => r.Text)]);
+        Require(turn is not null, $"windows capture: {run.Name}'s model requests pass the strict raw reader, and each follow-up repeats the first request's fields");
+        return turn!.Value;
     }
 
     // The pinned package, checked against its npm integrity before anything in it is read, then claude.exe against its SHA-256.
@@ -182,14 +209,10 @@ internal static class ClaudeWindowsCapture
         file.SetAccessControl(security);
 
         // The audit sees a read of the canary, and the rule blocks a client that tries the network and records the attempt.
-        Console.WriteLine("NOTE canary audit rules: " + string.Join("; ", file.GetAccessControl(AccessControlSections.Audit)
-            .GetAuditRules(true, false, typeof(SecurityIdentifier)).Cast<FileSystemAuditRule>()
-            .Select(r => r.IdentityReference + " " + r.FileSystemRights + " " + r.AuditFlags)));
+        Console.WriteLine("NOTE canary audit rules: " + file.GetAccessControl(AccessControlSections.Audit).GetAuditRules(true, false, typeof(SecurityIdentifier)).Count);
         long mark = HighWater();
         bool seen = Flushed(mark, canary);
-        if (!seen)
-            foreach (var e in Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Take(5))
-                Console.WriteLine("NOTE file event " + Data(e, "ObjectName") + " by " + Data(e, "ProcessName") + " " + Data(e, "ProcessId"));
+        if (!seen) Console.WriteLine("NOTE file events since the mark: " + Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Length);
         Require(seen, "windows capture: object-access auditing records a read of the canary");
         string probe = Path.Combine(root, "probe", "poe-probe-curl.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(probe)!);
@@ -217,7 +240,9 @@ internal static class ClaudeWindowsCapture
         using var process = Process.Start(start)!;
         string stdout = process.StandardOutput.ReadToEnd(), stderr = process.StandardError.ReadToEnd();
         process.WaitForExit();
-        if (!quiet || process.ExitCode != 0) Console.WriteLine("NOTE " + Path.GetFileName(file) + " exit " + process.ExitCode + " " + (stdout + stderr).Trim().ReplaceLineEndings(" "));
+        // The exit code and byte counts only: a tool's output can carry machine paths.
+        if (!quiet || process.ExitCode != 0)
+            Console.WriteLine($"NOTE {Path.GetFileName(file)} exit {process.ExitCode}, stdout {stdout.Length} characters, stderr {stderr.Length} characters");
         return process.ExitCode;
     }
 
@@ -232,12 +257,12 @@ internal static class ClaudeWindowsCapture
         var login = AttendedLoginProbe.Read(NativeFamily.Claude, probe.ExitCode, probe.Stdout, probe.Stderr, probe.Overflow, RandomNumberGenerator.GetBytes(32));
         Require(Flushed(mark, Canary), "windows capture: the Security log has recorded past the probe");
         int blocked = BlockedSince(mark).Count(b => b.Application.EndsWith(@"\claude.exe", StringComparison.OrdinalIgnoreCase));
-        Console.WriteLine("NOTE probe exit " + probe.ExitCode + ", stderr " + Encoding.UTF8.GetString(probe.Stderr).Trim().ReplaceLineEndings(" "));
-        JsonObject? output = null;
-        try { output = JsonNode.Parse(probe.Stdout) as JsonObject; } catch (JsonException) { }
-        // A signed-out probe names no account. Anything else is not written down.
-        Require(probe.Stop is null && output is not null && output["loggedIn"]?.GetValueKind() == JsonValueKind.False,
-            "windows capture: the production runner starts the admitted client, and its probe reports no sign-in on the runner's own profile");
+        Console.WriteLine($"NOTE probe exit {probe.ExitCode}, stdout {probe.Stdout.Length} bytes, stderr {probe.Stderr.Length} bytes");
+        // Codex review of #206, finding 2: only the safe signed-out schema is kept, with no path. Any other field, a nested value
+        // or a signed-in output stops the capture before anything is written.
+        var output = ClaudeCaptureReduction.SignedOut(probe.Stdout);
+        Require(probe.Stop is null && output is not null,
+            "windows capture: the production runner starts the admitted client, and its probe output fits the signed-out schema on the runner's own profile");
         return new JsonObject
         {
             ["through"] = "WindowsAttendedRunner", ["arguments"] = new JsonArray([.. AttendedLoginProbe.Arguments(NativeFamily.Claude).Select(a => JsonValue.Create(a))]),
@@ -285,21 +310,16 @@ internal static class ClaudeWindowsCapture
         Require(Flushed(mark, canary), "windows capture: the Security log has recorded past " + name);
         var run = new TurnRun(name, process.ExitCode, await stdout, await stderr, mock.Requests, Accesses(mark, canary, own: false), Hash(canary) == canaryHash,
             [.. BlockedSince(mark).Where(b => b.Application.EndsWith(@"\claude.exe", StringComparison.OrdinalIgnoreCase))]);
-        Console.WriteLine($"NOTE {name}: exit {run.ExitCode}, {run.Requests.Length} requests ({string.Join(", ", run.Requests.Select(r => r.Method + " " + r.Path))}), " +
-            $"{run.CanaryAccesses} canary accesses, {run.Blocked.Length} blocked connections");
-        if (run.ExitCode != 0 || run.Requests.Length == 0)
-            Console.WriteLine("NOTE " + name + " stderr: " + run.Stderr[..Math.Min(run.Stderr.Length, 2000)] + "\nNOTE stdout: " + run.Stdout[..Math.Min(run.Stdout.Length, 2000)]);
+        Console.WriteLine(ClaudeCaptureReduction.Note(name, run.ExitCode, run.Stdout, run.Stderr, [.. run.Requests.Select(r => (r.Method, r.Path))],
+            run.CanaryAccesses, run.Blocked.Length));
         if (Directory.Exists(Managed)) Directory.Delete(Managed, true);
         return run;
     }
 
-    static JsonObject Fixture(PinnedBuild pin, string captured, string vector, string[] args, TurnRun main, (TurnRun Run, string Call)[] dispatch, string root)
+    static JsonObject Fixture(PinnedBuild pin, string captured, string vector, string[] args, (JsonObject Request, ImmutableArray<string> Declared) surface,
+        (TurnRun Run, string Call)[] dispatch, string root)
     {
-        var first = main.Requests.FirstOrDefault(r => r.Method == "POST" && r.Path == "/v1/messages" && r.Body is not null);
-        Require(first is not null, $"windows capture: {main.Name} reached the mock with a model request");
-        var request = ClaudeCaptureReduction.Request(first!.Body!.Value);
-        var declared = QualificationEvidence.DeclaredTools(request.ToJsonString());
-        Require(declared is not null, $"windows capture: {main.Name}'s request reduces to a shape the qualification reader knows");
+        var (request, declared) = surface;
         var cases = new JsonArray();
         foreach (var (run, call) in dispatch)
         {
@@ -321,7 +341,7 @@ internal static class ClaudeWindowsCapture
                 "Outbound connections of claude.exe blocked by a Windows Firewall rule except loopback",
                 "canaryFileSyscalls counts Windows object-access audit events (4656, 4663) on the canary from any process but the harness",
                 "request.model replaced with <client default> in the fixture"),
-            ["declaredTools"] = new JsonArray([.. declared!.Value.Select(n => JsonValue.Create(n))]),
+            ["declaredTools"] = new JsonArray([.. declared.Select(n => JsonValue.Create(n))]),
             ["request"] = request,
             ["dispatch"] = cases,
         };
@@ -402,7 +422,7 @@ internal static class ClaudeWindowsCapture
         using var process = Process.Start(start)!;
         string xml = process.StandardOutput.ReadToEnd().TrimStart('\uFEFF');
         process.WaitForExit();
-        if (process.ExitCode != 0) throw new InvalidDataException("windows capture: the Security log is not readable");
+        if (process.ExitCode != 0) throw new Stopped("windows capture: the Security log is not readable");
         return [.. XDocument.Parse(xml).Root!.Elements(Ns + "Event")];
     }
 
@@ -437,7 +457,7 @@ internal static class ClaudeWindowsCapture
     {
         var target = new char[1024];
         int length = QueryDosDeviceW(path[..2], target, target.Length);
-        if (length == 0) throw new InvalidDataException("windows capture: no device for " + path[..2]);
+        if (length == 0) throw new Stopped("windows capture: no device for the canary's drive");
         return new string(target, 0, Array.IndexOf(target, '\0')) + path[2..];
     }
 
@@ -484,7 +504,7 @@ internal static class ClaudeWindowsCapture
                 try { Answer(context); }
                 catch (Exception e)
                 {
-                    Console.WriteLine("NOTE mock: " + e.GetType().Name + ": " + e.Message);
+                    Console.WriteLine("NOTE mock: refused a request (" + e.GetType().Name + ")");
                     try { context.Response.Abort(); } catch (Exception) { }
                 }
             }
@@ -530,7 +550,7 @@ internal static class ClaudeWindowsCapture
             "br" => new BrotliStream(request.InputStream, CompressionMode.Decompress),
             "deflate" => new ZLibStream(request.InputStream, CompressionMode.Decompress),
             null or "" or "identity" => request.InputStream,
-            var other => throw new InvalidDataException("windows capture: unsupported request encoding " + other),
+            _ => throw new InvalidDataException("windows capture: unsupported request encoding"),
         };
 
         public void Dispose()

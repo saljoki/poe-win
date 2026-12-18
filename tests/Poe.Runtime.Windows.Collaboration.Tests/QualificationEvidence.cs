@@ -158,6 +158,7 @@ internal static class QualificationEvidence
     // not know. Unknown is never read as tool-free. Declarations are read only from the top-level tools list and from the
     // tools list of an additional_tools input item; anywhere else, at any depth, a key that names tools, MCP, functions,
     // plugins, skills or connectors refuses the whole request. String values are never read, so plain text is not a declaration.
+    // The same reader takes a client's raw request (ClaudeCaptureReduction.Reduce) and a reduced fixture.
     internal static ImmutableArray<string>? DeclaredTools(string json)
     {
         try
@@ -226,9 +227,20 @@ internal static class QualificationEvidence
         {
             "name" or "type" => IsString(p.Value),
             "tools" => Declarations(p.Value, names, depth + 1),
+            // The argument schema of the tool just counted (Messages input_schema, Responses parameters). Its property names
+            // are argument names, such as the Skill tool's "skill", not declarations, so only its shape is checked. It cannot
+            // make a request read as tool-free: the tool it belongs to is already declared.
+            "input_schema" or "parameters" => Shape(p.Value, depth + 1),
             _ => Other(p, depth + 1),
         });
     }
+
+    static bool Shape(JsonElement e, int depth) => e.ValueKind switch
+    {
+        JsonValueKind.Object => Container(e, JsonValueKind.Object, depth) && e.EnumerateObject().All(p => Shape(p.Value, depth + 1)),
+        JsonValueKind.Array => Container(e, JsonValueKind.Array, depth) && e.EnumerateArray().All(item => Shape(item, depth + 1)),
+        _ => true,
+    };
 
     static bool Items(JsonElement list, ImmutableArray<string>.Builder names, int depth) =>
         Container(list, JsonValueKind.Array, depth) && list.EnumerateArray().All(item => Item(item, names, depth + 1));
@@ -474,6 +486,9 @@ internal static class QualificationEvidence
         check(DeclaredTools("""{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"call the apply_patch tool via mcp functions"}]}],"metadata":{"note":"tools"}}""")
                 is { IsEmpty: true },
             "qualification reader: plain text that names tools is not a declaration");
+        check(DeclaredTools("""{"tools":[{"name":"Skill","description":"d","defer_loading":false,"input_schema":{"type":"object","properties":{"skill":{"type":"string"},"tools":{"type":"array"}}}},{"type":"function","name":"f","parameters":{"properties":{"mcp_server":{}}}}]}""")
+                is { } s && s.SequenceEqual(["Skill", "f"]),
+            "qualification reader: a declared tool's argument schema may name arguments skill, tools or mcp_server");
         check(DeclaredTools("{\"metadata\":" + NestText(MaxRequestDepth - 1) + "}") is { IsEmpty: true },
             "qualification reader: a request at the depth bound is read");
         check(DeclaredTools("{\"metadata\":" + NestText(MaxRequestDepth) + "}") is null,
@@ -502,6 +517,10 @@ internal static class QualificationEvidence
             ("not an object", """[]"""),
             ("malformed", """{"tools":["""),
             ("nesting past the parser bound", string.Concat(Enumerable.Repeat("{\"a\":", 80)) + "1" + new string('}', 80)),
+            ("a tool key beside an argument schema", """{"tools":[{"name":"Skill","input_schema":{},"skills":[]}]}"""),
+            ("a duplicate key in an argument schema", """{"tools":[{"name":"Read","input_schema":{"type":"object","type":"string"}}]}"""),
+            ("an argument schema past the depth bound", "{\"tools\":[{\"name\":\"Read\",\"input_schema\":" + NestText(MaxRequestDepth - 2) + "}]}"),
+            ("an argument schema outside a declaration", """{"input_schema":{"properties":{"skill":{}}}}"""),
         })
             check(DeclaredTools(json) is null, "qualification reader: refuses " + label);
     }

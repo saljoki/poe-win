@@ -9,6 +9,8 @@ on:
       - tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeWindowsCapture.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeCaptureReduction.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/QualificationEvidence.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureEvidence.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/Program.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/Qualification/**
       - src/Poe.Providers/NativeInvocation.cs
       - src/Poe.Providers/NativeTranscript.cs
@@ -47,10 +49,12 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'claude-capture-out'
           dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release -- --claude-windows-capture $env:POE_CLAUDE_PACKAGE $out
           exit $LASTEXITCODE
+      # The capture writes its files only after every one passed its pinned checks and matched the committed capture, so a
+      # failed run has nothing to keep and uploads nothing.
       - name: Keep the reduced captures
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: claude-windows-capture
           path: ${{ runner.temp }}/claude-capture-out
-          if-no-files-found: ignore
+          if-no-files-found: error

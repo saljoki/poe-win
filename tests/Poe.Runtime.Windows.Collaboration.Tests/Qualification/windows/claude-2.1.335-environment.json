@@ -13,12 +13,20 @@
   ],
   "exitCode": 1,
   "stdout": {
+   "fields": [
+    "analyticsDisabled",
+    "apiProvider",
+    "authMethod",
+    "configDirectory",
+    "consoleProfileSignInOffered",
+    "loggedIn",
+    "loginExpiresAt",
+    "projectsDirectory"
+   ],
    "loggedIn": false,
    "authMethod": "none",
    "apiProvider": "firstParty",
    "analyticsDisabled": true,
-   "projectsDirectory": "C:\\Users\\runneradmin\\.claude\\projects",
-   "configDirectory": "C:\\Users\\runneradmin\\.claude",
    "loginExpiresAt": null,
    "consoleProfileSignInOffered": true
   },

@@ -16,7 +16,11 @@ internal static class WindowsCaptureEvidence
 {
     internal sealed record Evidence(string Family, string Version, string Platform, string ExecutableSha256, string Captured, Probe Probe, Init Init,
         MemoryRow[] Memory, Network Network, FileAudit FileAudit);
-    internal sealed record Probe(string Through, string[] Arguments, int ExitCode, JsonElement Stdout, string Verdict, int BlockedConnections);
+    internal sealed record Probe(string Through, string[] Arguments, int ExitCode, ProbeOutput Stdout, string Verdict, int BlockedConnections);
+    // The signed-out probe reduced by ClaudeCaptureReduction.SignedOut: the names of its fields, and the values of the fields that
+    // hold a flag, null or a word. No folder path or identity value is kept (Codex review of #206, finding 2).
+    internal sealed record ProbeOutput(string[] Fields, bool LoggedIn, string AuthMethod, string ApiProvider, bool AnalyticsDisabled,
+        string? LoginExpiresAt, bool ConsoleProfileSignInOffered);
     internal sealed record Init(string Version, string[] Tools, string[] McpServers, string KeySource, int ExitCode, string Reader,
         string ReaderWithKeySourceNone, string? Answer);
     internal sealed record MemoryRow(string File, bool WithSwitches, bool WithoutSwitches, bool ClientDefaults);
@@ -32,8 +36,10 @@ internal static class WindowsCaptureEvidence
         "scratch CLAUDE.local.md", "profile AGENTS.md", "scratch AGENTS.md"];
     // The shipped vector without the attended switches still loads the managed memory file, as on Linux (section 5.3).
     static readonly string[] LoadedWithoutSwitches = ["managed CLAUDE.md"];
-    // Identity fields of a signed-in probe. A signed-out capture has none, and none may be kept.
-    static readonly string[] Identity = ["email", "orgId", "orgName", "storedLoginOrganizationUuid", "organizationSignInOrgId"];
+    // The fields the admitted build's signed-out probe printed on the runner. Another field, an identity field among them, is
+    // never written: the capture refuses it before writing anything.
+    static readonly string[] ProbeFields = ["analyticsDisabled", "apiProvider", "authMethod", "configDirectory", "consoleProfileSignInOffered", "loggedIn",
+        "loginExpiresAt", "projectsDirectory"];
 
     static readonly JsonSerializerOptions Strict = new()
     {
@@ -55,13 +61,14 @@ internal static class WindowsCaptureEvidence
 
         var p = e.Probe;
         Need(p.Through == "WindowsAttendedRunner" && p.Arguments.SequenceEqual(AttendedLoginProbe.Arguments(NativeFamily.Claude)), "probe route and arguments");
-        byte[] stdout = Encoding.UTF8.GetBytes(p.Stdout.GetRawText());
-        Need(p.ExitCode == 1 && p.Stdout.ValueKind == JsonValueKind.Object && p.Stdout.TryGetProperty("loggedIn", out var loggedIn) &&
-            loggedIn.ValueKind == JsonValueKind.False && p.Verdict == "SignedOut" &&
+        var o = p.Stdout;
+        byte[] stdout = ClaudeCaptureReduction.Reread(JsonSerializer.SerializeToNode(o, Strict)!.AsObject());
+        Need(p.ExitCode == 1 && !o.LoggedIn && p.Verdict == "SignedOut" &&
             AttendedLoginProbe.Read(NativeFamily.Claude, p.ExitCode, stdout, [], false, RandomNumberGenerator.GetBytes(32)).State == AttendedLoginState.SignedOut,
             "probe output read as signed out");
-        Need(p.Stdout.ValueKind == JsonValueKind.Object && p.Stdout.EnumerateObject().All(f => !Identity.Contains(f.Name, StringComparer.Ordinal)),
-            "probe output names no account");
+        Need(o.Fields.SequenceEqual(ProbeFields), "probe fields");
+        Need(o.AuthMethod == "none" && o.ApiProvider == "firstParty" && o.AnalyticsDisabled && o.LoginExpiresAt is null && o.ConsoleProfileSignInOffered,
+            "probe values");
         Need(p.BlockedConnections == 0, "probe network");
 
         var i = e.Init;
@@ -107,6 +114,12 @@ internal static class WindowsCaptureEvidence
         {
             ("a signed-in probe", e => { e["probe"]!["exitCode"] = 0; e["probe"]!["stdout"]!["loggedIn"] = true; }),
             ("a probe that names an account", e => e["probe"]!["stdout"]!["email"] = "someone@example.com"),
+            ("a probe field outside the safe schema", e => e["probe"]!["stdout"]!["identity"] = "review-sentinel"),
+            ("a probe that keeps a folder path", e => e["probe"]!["stdout"]!["configDirectory"] = @"C:\Users\runneradmin\.claude"),
+            ("a probe that lists an identity field", e => e["probe"]!["stdout"]!["fields"]!.AsArray().Add("email")),
+            ("a probe that drops a field", e => e["probe"]!["stdout"]!["fields"]!.AsArray().RemoveAt(0)),
+            ("a probe signed in on another method", e => e["probe"]!["stdout"]!["authMethod"] = "claude.ai"),
+            ("a probe with a login time", e => e["probe"]!["stdout"]!["loginExpiresAt"] = "2026-12-18T00:00:00Z"),
             ("a probe output past the production reader's bound", e => e["probe"]!["stdout"]!["padding"] = new string('x', AttendedLoginProbe.MaxBytes)),
             ("a probe not run through the production runner", e => e["probe"]!["through"] = "Process.Start"),
             ("a probe that tried the network", e => e["probe"]!["blockedConnections"] = 1),
