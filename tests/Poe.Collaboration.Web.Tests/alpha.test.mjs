@@ -203,6 +203,8 @@ function account(extra = {}) {
 const usageRelease = (sequence, roomId, holdSequence) => ({ sequence, roomId, holdSequence, reason: 'usageLimited', agentId: AGENTS.b,
   heldUtc: '2026-12-17T10:00:00Z', releasedUtc: '2026-12-17T12:00:00Z', limitResetObservedUtc: '2026-12-17T11:00:00Z',
   seatHoldClearedUtc: '2026-12-17T12:00:00Z', signInConfirmed: false, readyObservedUtc: null });
+const signInRelease = (sequence, roomId, holdSequence) => ({ ...usageRelease(sequence, roomId, holdSequence), reason: 'authRequired',
+  limitResetObservedUtc: null, seatHoldClearedUtc: null, signInConfirmed: true, readyObservedUtc: '2026-12-17T11:59:30Z' });
 const nativeStatus = () => parseStatus({ ...availability(), mode: 'native' }, nativeCatalog());
 
 test('account holds: every field is checked, and only a lone explained hold may be releasable (#177)', () => {
@@ -231,9 +233,39 @@ test('account holds: every field is checked, and only a lone explained hold may 
     d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), limitResetObservedUtc: '2026-12-17T09:00:00Z' }]; },
     d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), reason: 'authRequired' }]; },
     d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), reason: 'unknown' }]; },
-    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), releasedUtc: '2026-12-17T09:00:00Z' }]; }
+    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), releasedUtc: '2026-12-17T09:00:00Z' }]; },
+    // Codex review of #205, finding 2: the store's order of events (AlphaHoldPersistence), to .NET's seven fractional digits.
+    // Usage: held < reset <= cleared <= released. Sign-in: held <= ready <= released.
+    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), limitResetObservedUtc: '2026-12-17T10:00:00Z' }]; },
+    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), limitResetObservedUtc: '2026-12-17T12:00:00.0000001Z' }]; },
+    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), seatHoldClearedUtc: '2026-12-17T10:59:59.9999999Z' }]; },
+    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), seatHoldClearedUtc: '2026-12-17T12:00:00.0000001+00:00' }]; },
+    d => { d.accounts[0].releases = [{ ...signInRelease(1, ROOM, 1), readyObservedUtc: '2026-12-17T09:59:59.9999999Z' }]; },
+    d => { d.accounts[0].releases = [{ ...signInRelease(1, ROOM, 1), readyObservedUtc: '2026-12-17T12:00:00.0000001Z' }]; },
+    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), heldUtc: 'December 17, 2026 10:00 UTC' }]; },
+    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), heldUtc: '2026-12-17T10:00:00.12345678Z' }]; },
+    d => { d.accounts[0].holds[0].heldUtc = '2026-12-18T10:00:00.1234567'; },
+    // Finding 3: a releasable row must agree with the seat the host observed (AlphaHoldRecovery.SeatBlocked).
+    d => { d.accounts[0].seat.usageHold = 'unended'; }, d => { d.accounts[0].seat.usageHold = 'unreadable'; },
+    d => { d.accounts[0].seat.availability = 'unknown'; }, d => { Object.assign(d.accounts[0].seat, { availability: 'unknown', usageHold: 'unended' }); },
+    d => { Object.assign(d.accounts[0].seat, { availability: 'unavailable', code: 'seat.unavailable' }); }
   ];
   for (const change of breaks) { const d = { accounts: [account()] }; change(d); invalid(() => parseAccountHolds(d, nativeStatus())); }
+  // The same instants in another offset, and a usage hold that stays releasable after a fault between the seat clearance and the
+  // store write (seat record clear), or while the seat reports anything but Unknown.
+  parseAccount(account({ releases: [{ ...usageRelease(1, ROOM, 1), limitResetObservedUtc: '2026-12-17T12:00:00+01:00',
+    seatHoldClearedUtc: '2026-12-17T11:00:00.0000001+00:00', releasedUtc: '2026-12-17T07:00:00-05:00' }, signInRelease(2, ROOM, 2)] }));
+  for (const seat of [{ availability: 'ready', code: null, usageHold: 'clear' }, { availability: 'unavailable', code: 'provider.down' },
+    { availability: 'authRequired', code: 'seat.auth_required' }])
+    parseAccountHolds({ accounts: [account({ seat: { ...account().seat, ...seat } })] }, nativeStatus());
+  // A sign-in hold is releasable only while every seat reports Ready; the usage record is not part of that decision.
+  const signIn = (availability, releasable) => account({ seat: { availability, code: availability === 'ready' ? null : 'seat.x', usageHold: 'clear' },
+    holds: [{ ...account().holds[0], reason: 'authRequired', releasable, blockedReason: releasable ? null : 'seat.not_ready' }] });
+  parseAccountHolds({ accounts: [signIn('ready', true)] }, nativeStatus());
+  for (const availability of ['authRequired', 'usageHeld', 'denied', 'unavailable', 'unknown']) {
+    parseAccountHolds({ accounts: [signIn(availability, false)] }, nativeStatus());
+    invalid(() => parseAccountHolds({ accounts: [signIn(availability, true)] }, nativeStatus()));
+  }
   // A synthetic host composes no native seat, and a catalog entry for an account's seat must be native.
   invalid(() => parseAccountHolds({ accounts: [account()] }, parseStatus(availability(), syntheticCatalog())));
   // A synthetic host lists no account at all, even one whose seat is not in its catalog.
@@ -272,7 +304,14 @@ test('release receipt: must answer the request sent, list the release and drop t
     account: account({ seat: { availability: 'ready', code: null, usageHold: 'clear' }, holds: [],
       releases: [{ ...usageRelease(4, ROOM, 7), heldUtc: HELD, limitResetObservedUtc: '2026-12-18T11:00:00Z', seatHoldClearedUtc: '2026-12-18T12:00:00Z',
         releasedUtc: '2026-12-18T12:00:00Z' }] }) });
-  parseReleaseReceipt(after(), request, nativeStatus());
+  const hold = account().holds[0];
+  parseReleaseReceipt(after(), request, hold, nativeStatus());
+  // The same instants written with another offset or precision are the same receipt.
+  const equivalent = after();
+  equivalent.release.heldUtc = '2026-12-18T10:00:00.1234567Z';
+  equivalent.release.releasedUtc = equivalent.account.releases[0].releasedUtc = '2026-12-18T12:00:00.0000000+00:00';
+  equivalent.account.releases[0].limitResetObservedUtc = '2026-12-18T12:00:00+01:00';
+  parseReleaseReceipt(equivalent, request, hold, nativeStatus());
   for (const change of [d => { d.extra = 1; }, d => { d.release.extra = 1; }, d => { d.release.roomId = '62000000-0000-4000-8000-000000000002'; },
     d => { d.release.holdSequence = 6; }, d => { d.release.reason = 'authRequired'; }, d => { d.account.accountKey = 'codex-' + SIDS.two; },
     d => { d.account.releases = []; }, d => { d.account.releases[0].sequence = 5; },
@@ -282,9 +321,41 @@ test('release receipt: must answer the request sent, list the release and drop t
     d => { d.release.holdSequence = 6; d.account.releases[0].holdSequence = 6; },
     d => { d.release.roomId = d.account.releases[0].roomId = '62000000-0000-4000-8000-000000000002'; },
     d => { d.release.reason = 'authRequired'; Object.assign(d.account.releases[0], { reason: 'authRequired', limitResetObservedUtc: null, seatHoldClearedUtc: null,
-      signInConfirmed: true, readyObservedUtc: '2026-12-18T12:00:00Z' }); }]) {
-    const d = after(); change(d); invalid(() => parseReleaseReceipt(d, request, nativeStatus()));
+      signInConfirmed: true, readyObservedUtc: '2026-12-18T12:00:00Z' }); },
+    // Codex review of #205, finding 2: every field the receipt shares with its history entry, with the hold the operator acted
+    // on and with the attestation sent. Each edit alone.
+    d => { d.release.agentId = AGENTS.a; }, d => { d.account.releases[0].agentId = AGENTS.a; },
+    d => { d.release.agentId = d.account.releases[0].agentId = AGENTS.a; },
+    d => { d.release.heldUtc = '2021-01-01T00:00:00Z'; }, d => { d.release.heldUtc = '2026-12-18T10:00:00.1234568+00:00'; },
+    d => { d.account.releases[0].heldUtc = '2026-12-18T10:00:00.1234568+00:00'; },
+    d => { d.release.heldUtc = d.account.releases[0].heldUtc = '2026-12-18T10:00:00.1234568+00:00'; },
+    d => { d.release.releasedUtc = '2026-12-18T11:59:59.9999999Z'; }, d => { d.account.releases[0].releasedUtc = '2026-12-18T12:00:00.0000001Z'; },
+    d => { d.account.releases[0].limitResetObservedUtc = '2090-01-01T00:00:00Z'; },
+    d => { d.account.releases[0].limitResetObservedUtc = '2026-12-18T11:30:00Z'; },
+    d => { d.account.releases[0].limitResetObservedUtc = '2026-12-18T11:00:00.0000001Z'; },
+    d => { d.account.releases[0].seatHoldClearedUtc = '2020-01-01T00:00:00Z'; },
+    // Finding 3: the account in the receipt is checked like a listed one: a later sign-in hold offered while its seat is not Ready.
+    d => { d.account.seat.availability = 'authRequired'; d.account.holds = [{ roomId: '62000000-0000-4000-8000-000000000003', sequence: 9, reason: 'authRequired',
+      agentId: AGENTS.b, heldUtc: '2026-12-18T12:30:00Z', releasable: true, blockedReason: null }]; }]) {
+    const d = after(); change(d); invalid(() => parseReleaseReceipt(d, request, hold, nativeStatus()));
   }
+  // A sign-in receipt: the operator's confirmation, and Ready seen between the hold and the release.
+  const signIn = { ...request, reason: 'authRequired', limitResetObservedUtc: undefined, signInConfirmed: true };
+  const signInHold = { ...hold, reason: 'authRequired' };
+  const signedIn = (ready = '2026-12-18T11:59:30Z') => {
+    const d = after(); d.release.reason = 'authRequired';
+    Object.assign(d.account.releases[0], { reason: 'authRequired', limitResetObservedUtc: null, seatHoldClearedUtc: null, signInConfirmed: true, readyObservedUtc: ready });
+    return d;
+  };
+  parseReleaseReceipt(signedIn(), signIn, signInHold, nativeStatus());
+  parseReleaseReceipt(signedIn(HELD), signIn, signInHold, nativeStatus());
+  for (const ready of ['2026-12-18T10:00:00.1234566+00:00', '2026-12-18T12:00:00.0000001Z'])
+    invalid(() => parseReleaseReceipt(signedIn(ready), signIn, signInHold, nativeStatus()));
+  invalid(() => parseReleaseReceipt(signedIn(), { ...signIn, signInConfirmed: false }, signInHold, nativeStatus()));
+  invalid(() => parseReleaseReceipt(signedIn(), signIn, hold, nativeStatus()));
+  // The receipt answers the request, whatever hold the caller names: another room, turn, reason or account was not asked for.
+  for (const other of [{ roomId: '62000000-0000-4000-8000-000000000002' }, { sequence: 6 }, { reason: 'authRequired' }, { accountKey: 'codex-' + SIDS.two }])
+    invalid(() => parseReleaseReceipt(after(), { ...request, ...other }, hold, nativeStatus()));
 });
 
 test('released rooms: only a room whose hold is released and that no current hold names', () => {
@@ -359,7 +430,7 @@ test('mock hold routes: list, verified release, replay, conflict, stale, restart
   assert.equal((await host.list())[0].holds.length, 1, 'refusals leave the hold');
   const first = await host.call('POST', RELEASE_PATH, body);
   assert.equal(first.status, 200);
-  parseReleaseReceipt(first.data, body);
+  parseReleaseReceipt(first.data, body, hold);
   const replay = await host.call('POST', RELEASE_PATH, body);
   assert.deepEqual(replay.data.release, first.data.release);
   assert.equal((await host.call('POST', RELEASE_PATH, { ...body, limitResetObservedUtc: hold.heldUtc.replace(/\.\d+Z$/, '.999Z') })).status, 409, 'changed retry conflicts');
@@ -405,7 +476,7 @@ test('mock hold routes: fault after the seat clearance, sign-in, Unknown, legacy
   assert.equal((await signIn.call('POST', RELEASE_PATH, { ...request, idempotencyKey: signIn.id(), signInConfirmed: false })).status, 403);
   const done = await signIn.call('POST', RELEASE_PATH, request);
   assert.equal(done.status, 200);
-  assert.equal(parseReleaseReceipt(done.data, request).account.releases[0].signInConfirmed, true);
+  assert.equal(parseReleaseReceipt(done.data, request, claude.holds[0]).account.releases[0].signInConfirmed, true);
 
   const unknown = await holdHost();
   const unknownRoom = await unknown.stop('peer.turnUnknown');
@@ -439,7 +510,21 @@ test('contract sample from the real hold route parses with the dashboard validat
   assert.equal(sample.usageHeld.data.accounts[0].holds[0].releasable, true);
   assert.equal(sample.signInNotReady.data.accounts[0].holds[0].blockedReason, 'seat.not_ready');
   assert.equal(sample.unknownHeld.data.accounts.find(a => a.provider === 'codex').holds[0].blockedReason, 'hold.unknown');
-  parseReleaseReceipt(sample.usageRelease.data, sample.usageRelease.request, native);
-  parseReleaseReceipt(sample.signInRelease.data, sample.signInRelease.request, native);
+  const usageHold = sample.usageHeld.data.accounts[0].holds[0], signInHold = sample.signInNotReady.data.accounts[0].holds[0];
+  parseReleaseReceipt(sample.usageRelease.data, sample.usageRelease.request, usageHold, native);
+  parseReleaseReceipt(sample.signInRelease.data, sample.signInRelease.request, signInHold, native);
+  // Codex review of #205, findings 2 and 3, on the real host's JSON: each edit alone is refused.
+  for (const change of [d => { d.release.agentId = '5f187d9b-7efd-48b5-a2de-d9f6e96f71a2'; }, d => { d.release.heldUtc = '2021-01-01T00:00:00Z'; },
+    d => { d.account.releases[0].limitResetObservedUtc = '2090-01-01T00:00:00Z'; }, d => { d.account.releases[0].limitResetObservedUtc = '2026-12-18T07:49:21Z'; },
+    d => { d.account.releases[0].seatHoldClearedUtc = '2020-01-01T00:00:00Z'; }]) {
+    const d = structuredClone(sample.usageRelease.data); change(d);
+    invalid(() => parseReleaseReceipt(d, sample.usageRelease.request, usageHold, native));
+  }
+  for (const change of [a => { a.seat.availability = 'unknown'; }, a => { a.seat.usageHold = 'unended'; }, a => { a.seat.usageHold = 'unreadable'; }]) {
+    const d = structuredClone(sample.usageHeld.data); change(d.accounts[0]); invalid(() => parseAccountHolds(d, native));
+  }
+  const signedOut = structuredClone(sample.signInNotReady.data);
+  Object.assign(signedOut.accounts[0].holds[0], { releasable: true, blockedReason: null });
+  invalid(() => parseAccountHolds(signedOut, native));
   for (const name of ['staleRelease', 'earlyReset']) assert.ok(Object.hasOwn(RELEASE_ERROR_TEXT, sample[name].data.code), name);
 });

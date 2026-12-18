@@ -78,7 +78,10 @@ and sends the owner's release. The host decides what can be released and checks 
   and the agents on the account. Each current hold shows its reason, its room and event, the seat and when it began.
   Release history lists every earlier release, newest first, with the attestation and the host's evidence: when the
   seat hold was cleared, or when the seat was seen Ready.
-- **Release.** Only a hold the host marks `releasable` gets a form.
+- **Release.** Only a hold the host marks `releasable` gets a form. The mark must agree with the seat listed beside it,
+  as the host decides both from one observation: a releasable usage hold needs a readable seat record with no unended
+  launch and no Unknown seat, and a releasable sign-in hold needs the seat Ready. Neither may come with the host's own
+  `seat.unavailable` (a status it could not read). A list that breaks this is a malformed answer.
   - **Usage limit.** Enter the time you saw the limit reset on the provider's plan page, in your local time, and
     confirm that you checked. The page refuses a time before the hold or in the future and sends the time as UTC.
   - **Sign-in failure.** Confirm that the seat account signed in again and that the host was restarted.
@@ -90,8 +93,13 @@ and sends the owner's release. The host decides what can be released and checks 
   reply). Releasing again then repeats the same request, and the host returns the original record instead of clearing
   twice. A 503 means the account stays held: release again. On 409 the page refreshes and never retries on its own.
   403, 404 and 400 get fixed text.
-- **Receipt.** The answer must name the account, room, event and reason that were sent, and list the release in the
-  account's history with the hold no longer current. Anything else counts as a malformed answer and withholds the page.
+- **Receipt.** The answer must name the account, room, event and reason that were sent, and the seat and start time of
+  the hold the operator acted on. The account's history must list the same record (seat, hold time and release time
+  included) with the attestation that was sent, and the hold must no longer be current. Anything else counts as a
+  malformed answer: the page withholds and does not apply the release.
+- **Times.** Hold and release times are compared as instants to .NET's seven fractional digits, so the same instant
+  written with another offset is equal. Every history entry must keep the store's order: the hold, then the attested
+  reset, then the seat hold cleared, then the release; or the hold, then Ready seen, then the release.
 - **Seats offered again.** This page keeps seats of a room that stopped on a usage or sign-in hold unselectable for the
   session. Once the host lists a release for that room and no current hold names it, they are offered again, if the
   catalog also reports them available. The stopped room stays cancel-only and keeps the host's slot: cancel it, then
@@ -106,6 +114,11 @@ and sends the owner's release. The host decides what can be released and checks 
 - **Validate, then render.** Each 3-second cycle reads and validates availability, catalog, room list, the selected
   room and its new transcript pages before anything is drawn. Transcript pages are applied all together or not at
   all, and the cursor never moves back.
+- **Superseded reads.** A cycle that was under way when the page withheld, or when a release receipt arrived, shows
+  nothing it read: an answer begun before a 401 cannot bring the page back, and one begun before a release cannot
+  bring the hold back. After a withholding, only the next poll reads again. A refresh asked for while a cycle runs
+  (after a receipt, a 409 or a command) is queued and runs as soon as that cycle ends. A release answered after the
+  page withheld is not applied or announced; the next validated cycle shows what the host recorded.
 - **Consistency checks.** Several mismatches count as malformed answers (account holds add their own, above): a synthetic host listing a native agent (or
   the reverse), a room whose execution disagrees with its seats' catalog entries, a message or disagreement attributed
   to a non-seat, a steer with an author, or an answer without one.

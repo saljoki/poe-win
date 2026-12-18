@@ -43,6 +43,10 @@ const WITHHELD = {
 
 export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval = 3000 }) {
   let status = null, rooms = [], selected = null, pending = false, busy = false, active = false, handedOff = false, timer = null;
+  // Codex review of #205, finding 1. A read cycle applies what it read only if nothing superseded it while it ran: a
+  // withholding or a release receipt. A refresh asked for while a cycle runs is queued and runs when it ends, so it is
+  // never dropped.
+  let generation = 0, queued = false;
   // Account holds (#177/#199): the last validated list, or null when withheld, not read yet or not mapped by the host.
   let holds = null, holdsSupported = null, holdsShown = null;
   const holdForms = new Map();
@@ -83,6 +87,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   // Remove every piece of protected content from the page and from memory. Selection is kept only as an id, so a
   // later valid response reloads the room from the start of its transcript.
   function withhold(reason) {
+    generation++;
     status = null; rooms = [];
     if (reason !== 'transport' && reason !== 'unavailable') el('prompt').value = '';
     el('create').reset(); el('ready-count').textContent = '';
@@ -254,10 +259,16 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (built.error) { error.textContent = built.error; return; }
     error.textContent = '';
     const { signature, body } = attempts.body(RELEASE_PATH, built.fields, undefined);
+    const sent = generation;
     pending = true; toggle();
     try {
-      const receipt = parseReleaseReceipt(await alphaRequest(RELEASE_PATH, body, fetcher), body, status);
+      const answer = await alphaRequest(RELEASE_PATH, body, fetcher);
+      // Withheld while the release was in flight: its answer restores and announces nothing, and the key is kept, so a later
+      // release of the same hold repeats this request. Only a new validated read brings the page back.
+      if (generation !== sent) return;
+      const receipt = parseReleaseReceipt(answer, body, hold, status);
       attempts.settle(signature);
+      generation++;
       if (holds) {
         holds = holds.map(a => a.accountKey === receipt.account.accountKey ? receipt.account : a);
         applyReleases(holds);
@@ -427,9 +438,10 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   // Every read of a cycle is validated before anything from it is rendered, so a failure part-way through never shows
   // a fresh list beside a withheld room (or the reverse).
   async function refresh() {
-    if (busy || handedOff) return;
-    busy = true;
-    const view = selected;
+    if (handedOff) return;
+    if (busy) { queued = true; return; }
+    busy = true; queued = false;
+    const view = selected, started = generation;
     try {
       const availability = await read('/availability');
       if (availability === null) { handOff(); return; }
@@ -448,6 +460,9 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         const data = await read(HOLDS_PATH);
         accounts = data === null ? null : parseAccountHolds(data, nextStatus);
       }
+      // Superseded while it ran: nothing it read is shown. A withholding stays until the next poll reads again; a receipt
+      // queued its own refresh.
+      if (generation !== started) return;
       if (accounts !== undefined) {
         holdsSupported = accounts !== null; holds = accounts;
         if (accounts) applyReleases(accounts);
@@ -475,7 +490,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       withhold(failureReason(error));
     } finally {
       busy = false;
-      if (!handedOff && selected !== view) void refresh();
+      if (!handedOff && (queued || selected !== view)) void refresh();
     }
   }
 

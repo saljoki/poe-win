@@ -713,18 +713,23 @@ const shots = process.env.ALPHA_SHOTS;
       assert.equal(service.store.releases.length, 1);
       await close();
 
-      for (const [failure, message] of [['receipt', 'The host sent an unexpected response'], ['401', 'Operator authorization was lost'],
+      for (const [failure, message] of [['receipt', 'The host sent an unexpected response'], ['receiptAgent', 'The host sent an unexpected response'],
+        ['receiptReset', 'The host sent an unexpected response'], ['401', 'Operator authorization was lost'],
         ['malformedList', 'The host sent an unexpected response'], ['syntheticAccounts', 'The host sent an unexpected response']]) {
         const s = failure === 'syntheticAccounts'
           ? await open(1280, { accounts: [fake.seatAccount('codex', fake.SIDS.one, [AGENTS.b])] }, { ready: false }) : await open(1280, holdOptions());
-        if (failure === 'receipt') {
+        if (failure.startsWith('receipt')) {
           await stopOnHold(s.page, 'Receipt');
           const h = await review(s.page);
           await attest(s.page, h, s.service);
-          // The host's answer names another turn: the page cannot trust it and withholds.
+          // The host's answer names another turn, another seat (in the receipt and its history alike), or a reset inside the
+          // hold's interval that is not the one sent (Codex review of #205, finding 2): the page cannot trust it and withholds.
           await s.page.route('**/account-holds/release', async route => {
             const response = await route.fetch(); const json = await response.json();
-            json.data.release.holdSequence += 1;
+            const history = json.data.account.releases.at(-1);
+            if (failure === 'receipt') json.data.release.holdSequence += 1;
+            else if (failure === 'receiptAgent') json.data.release.agentId = history.agentId = AGENTS.a;
+            else history.limitResetObservedUtc = new Date(Date.parse(history.heldUtc) + 1000).toISOString();
             await route.fulfill({ response, json });
           }, { times: 1 });
           await releaseUsage(h).click();
@@ -750,6 +755,159 @@ const shots = process.env.ALPHA_SHOTS;
       }
       pass('hold recovery: a release made elsewhere is refused as stale without retry; bad receipts, 401 and malformed or mislabelled lists withhold everything');
     }
+
+    // Codex review of #205, finding 1: a read begun before a release receipt, a refusal or a withholding never restores or
+    // rolls back what followed it; a refresh asked for while a read is under way is queued, not dropped; nothing is sent twice.
+    {
+      const unauthorized = route => route.fulfill({ status: 401, json: { schemaVersion: 1, data: { code: 'unauthorized', message: 'x' } } });
+      // The next account-holds read: the host answers it at once, and the page sees that answer only when it is let go.
+      async function holdNextRead(page) {
+        let open, seen;
+        const gate = new Promise(r => { open = r; }), started = new Promise(r => { seen = r; });
+        await page.route('**/api/v2/collaboration/account-holds', async route => {
+          const response = await route.fetch(); seen(); await gate; await route.fulfill({ response });
+        }, { times: 1 });
+        return { started, open };
+      }
+      // The page as the next read cycle begins. A cycle starts only after the one before it has finished.
+      async function atNextCycle(page) {
+        let seen;
+        const snapshot = new Promise(r => { seen = r; });
+        await page.route('**/api/v2/collaboration/availability', async route => {
+          seen({ connection: await page.locator('#connection').innerText(), notice: await page.locator('#notice').textContent(),
+            forms: await page.locator('.release-form').count(), released: await page.locator('.release-list li').count(),
+            text: await page.locator('main').innerText() });
+          await route.fallback();
+        }, { times: 1 });
+        return snapshot;
+      }
+      async function within(promise, what, ms = 5000) {
+        let timer;
+        try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(what + ': nothing within ' + ms + ' ms')), ms); })]); }
+        finally { clearTimeout(timer); }
+      }
+
+      for (const outcome of ['unauthorized', 'released']) {
+        const { page, service, posts, close } = await open(1280, holdOptions());
+        await stopOnHold(page, 'Protected sentinel');
+        const hold = await review(page);
+        await attest(page, hold, service);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        const stale = await holdNextRead(page);
+        await tick(page);
+        await within(stale.started, 'the poll');
+        if (outcome === 'unauthorized') {
+          await page.route('**/account-holds/release', unauthorized, { times: 1 });
+          await releaseUsage(hold).click();
+          await page.locator('#connection').getByText('Withheld').waitFor();
+        } else {
+          await releaseUsage(hold).click();
+          await page.locator('#notice').getByText('Released the usage hold', { exact: false }).waitFor();
+          assert.equal(await account(page).locator('.release-list li').count(), 1);
+        }
+        assert.equal(await page.locator('.release-form').count(), 0);
+        const next = atNextCycle(page);
+        stale.open();
+        // After a withholding only the next poll reads again; after a receipt the refresh it asked for runs at once.
+        if (outcome === 'unauthorized') await tick(page);
+        const seen = await within(next, 'the next read');
+        if (outcome === 'unauthorized') {
+          assert.deepEqual([seen.connection, seen.forms, /Protected sentinel/.test(seen.text)], ['Withheld', 0, false], 'the earlier read restored nothing');
+          assert.match(seen.notice, /Operator authorization was lost/);
+          // Only a newly validated cycle brings the page back: the release never reached the host, so the hold is still listed.
+          await page.locator('#connection').getByText('Connected').waitFor();
+          await releaseUsage(account(page).locator('.hold-list li')).waitFor();
+        } else {
+          assert.deepEqual([seen.forms, seen.released], [0, 1], 'the earlier read did not roll the receipt back');
+          assert.match(seen.notice, /Released the usage hold/);
+          await page.locator('#connection').getByText('Connected').waitFor();
+          assert.deepEqual([await page.locator('.release-form').count(), await account(page).locator('.release-list li').count()], [0, 1]);
+        }
+        assert.equal(releases(posts).length, 1, 'no automatic second release');
+        await close();
+      }
+
+      // A release answered only after a poll lost authorization: the late answer restores and announces nothing.
+      {
+        const { page, service, posts, close } = await open(1280, holdOptions());
+        await stopOnHold(page, 'Protected sentinel');
+        const hold = await review(page);
+        await attest(page, hold, service);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        let answer, reached;
+        const gate = new Promise(r => { answer = r; }), recorded = new Promise(r => { reached = r; });
+        await page.route('**/account-holds/release', async route => { const response = await route.fetch(); reached(); await gate; await route.fulfill({ response }); }, { times: 1 });
+        await releaseUsage(hold).click();
+        await within(recorded, 'the release');
+        await page.route('**/api/v2/collaboration/account-holds', unauthorized, { times: 1 });
+        await tick(page);
+        await page.locator('#connection').getByText('Withheld').waitFor();
+        const answered = page.waitForResponse(r => r.url().endsWith('/account-holds/release'));
+        answer();
+        await answered;
+        const next = atNextCycle(page);
+        await tick(page);
+        const seen = await within(next, 'the next poll');
+        assert.deepEqual([seen.connection, seen.forms, /Protected sentinel|Released the|codex-S-1-5/.test(seen.text + seen.notice)], ['Withheld', 0, false]);
+        assert.match(seen.notice, /Operator authorization was lost/);
+        // The next validated cycle shows what the host recorded; the late answer added no notice of its own.
+        await account(page).locator('.release-list li').waitFor();
+        assert.doesNotMatch(await page.locator('#notice').textContent(), /Released/);
+        assert.equal(await page.locator('.release-form').count(), 0);
+        assert.equal(releases(posts).length, 1, 'no automatic second release');
+        await close();
+      }
+
+      // Refused as stale (409) while a poll is under way: the refresh it asks for is queued and replaces that poll's answer.
+      {
+        const { page, service, posts, instance, close } = await open(1280, holdOptions());
+        const roomId = await stopOnHold(page, 'Elsewhere, busy');
+        const hold = await review(page);
+        await attest(page, hold, service);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        const stale = await holdNextRead(page);
+        await tick(page);
+        await within(stale.started, 'the poll');
+        const elsewhere = await page.evaluate(async ({ url, data }) => (await fetch(url, { method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Poe-Operator': '1' }, body: JSON.stringify({ schemaVersion: 1, data }) })).status,
+          { url: instance.origin + '/api/v2/collaboration/account-holds/release', data: { idempotencyKey: '83000000-0000-4000-8000-000000000002', accountKey: CODEX,
+            roomId, sequence: service.store.holds[0].sequence, reason: 'usageLimited', limitResetObservedUtc: new Date(Date.parse(service.store.holds[0].heldUtc) + 60000).toISOString() } });
+        assert.equal(elsewhere, 200);
+        await releaseUsage(hold).click();
+        await hold.locator('.release-error').getByText('The holds changed. Review the refreshed list', { exact: false }).waitFor();
+        stale.open();
+        await account(page).locator('.hold-list li').waitFor({ state: 'detached', timeout: 5000 });
+        await account(page).locator('.release-list li').waitFor({ timeout: 5000 });
+        assert.equal(releases(posts).filter(p => p.body.data.idempotencyKey !== '83000000-0000-4000-8000-000000000002').length, 1, 'no automatic retry');
+        await close();
+      }
+      pass('hold recovery: reads begun before a withholding, a receipt or a stale refusal are dropped, refreshes queue, and nothing is sent twice');
+    }
+
+    // Codex review of #205, finding 3: a hold offered for release that the seat it lists contradicts is never rendered as a
+    // control. The page withholds, sends nothing and recovers on the next valid list.
+    for (const reason of ['peer.usageLimited', 'peer.authRequired']) {
+      const { page, posts, close } = await open(1280, holdOptions({ holdReason: reason }));
+      await stopOnHold(page, 'Contradiction');
+      await review(page);
+      await page.route('**/api/v2/collaboration/account-holds', async route => {
+        const response = await route.fetch(); const json = await response.json();
+        const codex = json.data.accounts.find(a => a.accountKey === CODEX);
+        if (reason === 'peer.usageLimited') Object.assign(codex.seat, { availability: 'unknown', usageHold: 'unended' });
+        else Object.assign(codex.holds[0], { releasable: true, blockedReason: null });
+        await route.fulfill({ response, json });
+      }, { times: 1 });
+      await tick(page);
+      await page.locator('#notice').getByText('The host sent an unexpected response', { exact: false }).waitFor();
+      assert.equal(await page.locator('#hold-accounts *').count(), 0);
+      await tick(page);
+      const hold = account(page).locator('.hold-list li');
+      await hold.waitFor();
+      assert.equal(await hold.locator('form').count(), reason === 'peer.usageLimited' ? 1 : 0);
+      assert.deepEqual(releases(posts), []);
+      await close();
+    }
+    pass('hold recovery: a releasable hold its seat contradicts withholds the page with no control or release, then recovers');
 
     // Blocked holds: Unknown and a seat that is not Ready get fixed text and no control; an unknown code a neutral one.
     // After the seat signs in again (and the host restarts), the sign-in hold is released by keyboard.

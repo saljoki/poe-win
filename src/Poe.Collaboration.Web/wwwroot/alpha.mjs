@@ -197,7 +197,20 @@ const RELEASE_REASONS = new Set(['usageLimited', 'authRequired']);
 // SeatHoldKey.Id (A02, #175): the provider, then the local account SID. Mirrors AlphaAccounts.IsHoldKey.
 const HOLD_KEY = /^(claude|codex|antigravity)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
 const exactly = (o, names) => isObject(o) && Object.keys(o).length === names.length && names.every(n => Object.hasOwn(o, n));
-const at = v => Date.parse(v);
+// An instant as .NET writes a DateTimeOffset (up to seven fractional digits, then Z or an offset), as 100 ns ticks since the
+// Unix epoch, so instants written with different offsets compare equal and none loses precision (Date.parse keeps only
+// milliseconds). null for anything else. Codex review of #205, finding 2.
+const INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+function instant(v) {
+  const m = typeof v === 'string' ? INSTANT.exec(v) : null;
+  if (!m) return null;
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map(Number);
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second), d = new Date(ms);
+  if (hour > 23 || minute > 59 || second > 59 || d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;
+  if (Number(m[9] ?? 0) > 14 || Number(m[10] ?? 0) > 59) return null;
+  const offset = m[8] ? (m[8] === '-' ? -1 : 1) * (Number(m[9]) * 60 + Number(m[10])) : 0;
+  return (BigInt(ms) - BigInt(offset) * 60000n) * 10000n + BigInt((m[7] ?? '').padEnd(7, '0'));
+}
 const holdId = (roomId, sequence) => key(roomId) + '#' + sequence;
 
 function parseHold(h, account) {
@@ -205,21 +218,38 @@ function parseHold(h, account) {
     HOLD_REASONS.has(h.reason) && typeof h.releasable === 'boolean' && optCode(h.blockedReason) && h.releasable === (h.blockedReason === null));
   // Sequence 0 is a legacy index row that no retained settlement explains: always Unknown, with no seat or time.
   if (h.sequence === 0) need(h.reason === 'unknown' && h.agentId === null && h.heldUtc === null && (h.roomId === ZERO_ID || validId(h.roomId)));
-  else need(validId(h.roomId) && validId(h.agentId) && utc(h.heldUtc));
+  else need(validId(h.roomId) && validId(h.agentId) && instant(h.heldUtc) !== null);
   // The host offers a release only for the account's one current, explained, non-Unknown hold.
-  if (h.releasable) need(h.reason !== 'unknown' && h.sequence > 0 && account.holds.length === 1);
+  if (h.releasable) need(h.reason !== 'unknown' && h.sequence > 0 && account.holds.length === 1 && seatAllows(h.reason, account.seat));
   return h;
+}
+
+// Codex review of #205, finding 3: what a releasable row implies about the seat the host reports with it. The host decides
+// both from one observation (AlphaHoldRecovery.SeatBlocked) and shows the most limiting seat: Unknown, then a status it could
+// not read ('seat.unavailable', its own code), then any other that is not Ready. A usage hold needs a readable seat record
+// with no unended launch and no Unknown seat; a sign-in hold needs every seat Ready.
+function seatAllows(reason, seat) {
+  if (seat.availability === 'unavailable' && seat.code === 'seat.unavailable') return false;
+  return reason === 'usageLimited' ? (seat.usageHold === 'held' || seat.usageHold === 'clear') && seat.availability !== 'unknown'
+    : seat.availability === 'ready';
 }
 
 function parseRelease(r, previous) {
   need(exactly(r, ['sequence', 'roomId', 'holdSequence', 'reason', 'agentId', 'heldUtc', 'releasedUtc', 'limitResetObservedUtc',
     'seatHoldClearedUtc', 'signInConfirmed', 'readyObservedUtc']) && int(r.sequence, previous + 1, Number.MAX_SAFE_INTEGER) && validId(r.roomId) &&
-    int(r.holdSequence, 1, Number.MAX_SAFE_INTEGER) && RELEASE_REASONS.has(r.reason) && validId(r.agentId) && utc(r.heldUtc) && utc(r.releasedUtc) &&
-    at(r.releasedUtc) >= at(r.heldUtc) && typeof r.signInConfirmed === 'boolean');
-  // Each release carries exactly the attestation and evidence of its reason (alpha-room-recovery.md).
-  if (r.reason === 'usageLimited')
-    need(utc(r.limitResetObservedUtc) && utc(r.seatHoldClearedUtc) && at(r.limitResetObservedUtc) >= at(r.heldUtc) && !r.signInConfirmed && r.readyObservedUtc === null);
-  else need(r.limitResetObservedUtc === null && r.seatHoldClearedUtc === null && r.signInConfirmed && utc(r.readyObservedUtc));
+    int(r.holdSequence, 1, Number.MAX_SAFE_INTEGER) && RELEASE_REASONS.has(r.reason) && validId(r.agentId) && typeof r.signInConfirmed === 'boolean');
+  const held = instant(r.heldUtc), released = instant(r.releasedUtc);
+  need(held !== null && released !== null);
+  // Each release carries exactly the attestation and evidence of its reason (alpha-room-recovery.md), in the order the store
+  // writes them (AlphaHoldPersistence, Codex review of #205, finding 2). Usage: the hold, then the attested reset, then the
+  // seat hold cleared, then the release. Sign-in: Ready seen between the hold and the release.
+  if (r.reason === 'usageLimited') {
+    const reset = instant(r.limitResetObservedUtc), cleared = instant(r.seatHoldClearedUtc);
+    need(!r.signInConfirmed && r.readyObservedUtc === null && reset !== null && cleared !== null && held < reset && reset <= cleared && cleared <= released);
+  } else {
+    const ready = instant(r.readyObservedUtc);
+    need(r.limitResetObservedUtc === null && r.seatHoldClearedUtc === null && r.signInConfirmed && ready !== null && held <= ready && ready <= released);
+  }
   return r;
 }
 
@@ -256,18 +286,25 @@ export function parseAccountHolds(data, status = null) {
   return data.accounts;
 }
 
-// POST /account-holds/release → {release, account}. The receipt must answer the request that was sent: the same account,
-// room, turn and reason, the release listed in the account's history and the hold no longer current.
-export function parseReleaseReceipt(data, request, status = null) {
+// POST /account-holds/release → {release, account}. The receipt must answer the request that was sent, for the hold the
+// operator acted on: the same account, room, turn, reason, seat and hold time; the same record in the account's history, with
+// the attestation that was sent; and the hold no longer current (Codex review of #205, finding 2).
+export function parseReleaseReceipt(data, request, hold, status = null) {
   need(exactly(data, ['release', 'account']) &&
     exactly(data.release, ['sequence', 'roomId', 'holdSequence', 'reason', 'agentId', 'heldUtc', 'releasedUtc']));
   const r = data.release;
   need(int(r.sequence, 1, Number.MAX_SAFE_INTEGER) && validId(r.roomId) && int(r.holdSequence, 1, Number.MAX_SAFE_INTEGER) && RELEASE_REASONS.has(r.reason) &&
-    validId(r.agentId) && utc(r.heldUtc) && utc(r.releasedUtc));
+    validId(r.agentId) && instant(r.heldUtc) !== null && instant(r.releasedUtc) !== null);
   need(key(r.roomId) === key(request.roomId) && r.holdSequence === request.sequence && r.reason === request.reason);
+  need(isObject(hold) && validId(hold.agentId) && key(hold.roomId) === key(r.roomId) && hold.sequence === r.holdSequence && hold.reason === r.reason &&
+    key(hold.agentId) === key(r.agentId) && instant(hold.heldUtc) === instant(r.heldUtc));
   const account = parseAccount(data.account, status);
   need(account.accountKey === request.accountKey);
-  need(account.releases.some(x => x.sequence === r.sequence && key(x.roomId) === key(r.roomId) && x.holdSequence === r.holdSequence && x.reason === r.reason));
+  const x = account.releases.find(x => x.sequence === r.sequence);
+  need(x !== undefined && key(x.roomId) === key(r.roomId) && x.holdSequence === r.holdSequence && x.reason === r.reason && key(x.agentId) === key(r.agentId) &&
+    instant(x.heldUtc) === instant(r.heldUtc) && instant(x.releasedUtc) === instant(r.releasedUtc));
+  if (r.reason === 'usageLimited') need(instant(x.limitResetObservedUtc) === instant(request.limitResetObservedUtc));
+  else need(request.signInConfirmed === true);
   return data;
 }
 
@@ -286,7 +323,7 @@ export function releaseRequest(account, hold, { resetLocal = '', confirmed = fal
   if (hold.reason === 'usageLimited') {
     const reset = typeof resetLocal === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/.test(resetLocal) ? new Date(resetLocal) : null;
     if (!reset || !Number.isFinite(reset.valueOf())) return { error: 'Enter the time you saw the limit reset on the provider\'s plan page.' };
-    if (reset.valueOf() <= at(hold.heldUtc)) return { error: 'The reset must be later than the time the hold began.' };
+    if (BigInt(reset.valueOf()) * 10000n <= instant(hold.heldUtc)) return { error: 'The reset must be later than the time the hold began.' };
     if (reset.valueOf() > now) return { error: 'The reset time cannot be in the future.' };
     if (!confirmed) return { error: 'Confirm that you checked the provider\'s plan page.' };
     fields.limitResetObservedUtc = reset.toISOString();
