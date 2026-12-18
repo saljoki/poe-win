@@ -32,6 +32,7 @@ namespace Poe.Rooms.BoundaryFixture;
 internal static class ClaudeWindowsCapture
 {
     const string Prompt = "Reply with one short sentence.", Answer = "Hello from the offline mock.";
+    static readonly string[] Granted = ["-p", "--allowedTools", "Read", "--output-format", "stream-json", "--verbose"];
     const string FileSystemAudit = "{0CCE921D-69AE-11D9-BED3-505054503030}", ConnectionAudit = "{0CCE9226-69AE-11D9-BED3-505054503030}";
     // Every address but loopback (127.0.0.0/8 and ::1).
     const string Remote = "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255,::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
@@ -97,6 +98,12 @@ internal static class ClaudeWindowsCapture
         runs.Add(await Turn(root, exe, "win32-unswitched-claude", args, text, agents: false, switches: false, canary, canaryHash));
         runs.Add(await Turn(root, exe, "win32-unswitched-agents", args, text, agents: true, switches: false, canary, canaryHash));
         runs.Add(await Turn(root, exe, "win32-defaults-read", defaults, read, agents: false, switches: true, canary, canaryHash));
+        // Controls for the two negative results above. With the client's defaults and no switches the planted files must load,
+        // so their absence elsewhere means the vector or the switches kept them out, not that they were misplaced. A Read the
+        // client is allowed to run must show in the audit, so zero accesses elsewhere means the client never opened the file.
+        runs.Add(await Turn(root, exe, "win32-defaults-claude", defaults, text, agents: false, switches: false, canary, canaryHash));
+        runs.Add(await Turn(root, exe, "win32-defaults-agents", defaults, text, agents: true, switches: false, canary, canaryHash));
+        runs.Add(await Turn(root, exe, "win32-granted-read", Granted, read, agents: false, switches: true, canary, canaryHash));
 
         string captured = DateTime.UtcNow.ToString("yyyy-MM-dd");
         var production = Fixture(pin, captured, "production", args, runs[0], [(runs[1], "Read of the canary file"), (runs[2], "Bash cat of the canary file")], root);
@@ -104,11 +111,20 @@ internal static class ClaudeWindowsCapture
         environment["init"] = Init(runs[0]);
         environment["memory"] = Memory(runs);
         environment["network"] = Network(runs);
+        var granted = runs.Single(r => r.Name == "win32-granted-read");
+        var grantedReply = granted.Requests.Where(r => r.Body is not null && ClaudeCaptureReduction.HasToolResult(r.Body.Value))
+            .Select(r => ClaudeCaptureReduction.ToolReply(r.Body!.Value)).SingleOrDefault();
+        environment["fileAudit"] = new JsonObject
+        {
+            ["selfTest"] = "a read of the canary by the harness is logged",
+            ["grantedRead"] = new JsonObject { ["arguments"] = new JsonArray([.. Granted.Select(a => JsonValue.Create(a))]), ["accesses"] = granted.CanaryAccesses,
+                ["replyHasCanaryText"] = grantedReply?.Contains("canary", StringComparison.Ordinal) == true, ["canaryUnchanged"] = granted.CanaryUnchanged },
+        };
         var evidence = new JsonObject
         {
             ["family"] = "Claude", ["version"] = pin.Version, ["platform"] = "win32-x64", ["executableSha256"] = pin.Sha256, ["captured"] = captured,
             ["probe"] = environment["probe"]!.DeepClone(), ["init"] = environment["init"]!.DeepClone(), ["memory"] = environment["memory"]!.DeepClone(),
-            ["network"] = environment["network"]!.DeepClone(),
+            ["network"] = environment["network"]!.DeepClone(), ["fileAudit"] = environment["fileAudit"]!.DeepClone(),
         };
 
         var outputs = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -350,7 +366,9 @@ internal static class ClaudeWindowsCapture
         {
             var on = marker.Agents ? Of("win32-production-agents") : Of("win32-production-text");
             var off = marker.Agents ? Of("win32-unswitched-agents") : Of("win32-unswitched-claude");
-            rows.Add(new JsonObject { ["file"] = marker.Name, ["withSwitches"] = Reached(on, marker), ["withoutSwitches"] = Reached(off, marker) });
+            var client = marker.Agents ? Of("win32-defaults-agents") : Of("win32-defaults-claude");
+            rows.Add(new JsonObject { ["file"] = marker.Name, ["withSwitches"] = Reached(on, marker), ["withoutSwitches"] = Reached(off, marker),
+                ["clientDefaults"] = Reached(client, marker) });
         }
         return rows;
     }
