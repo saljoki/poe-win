@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Poe · Local review" Width="1200" Height="790" MinWidth="900" MinHeight="660"
+        Title="Poe · Local review" Width="1200" Height="790" MinWidth="800" MinHeight="450"
         WindowStartupLocation="CenterScreen" Background="#FFFFFF"
         FontFamily="Segoe UI" FontSize="13" Foreground="#182130"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
@@ -126,7 +126,13 @@
         </Style>
     </Window.Resources>
 
-    <Grid>
+    <!-- Preserve legible text and the full consent layout when display scaling
+         leaves fewer logical pixels than the review surface needs. -->
+    <ScrollViewer x:Name="ReviewViewport" HorizontalScrollBarVisibility="Auto"
+                  VerticalScrollBarVisibility="Auto" CanContentScroll="False" Focusable="False">
+    <Grid MinWidth="900" MinHeight="660"
+          Width="{Binding ViewportWidth, ElementName=ReviewViewport}"
+          Height="{Binding ViewportHeight, ElementName=ReviewViewport}">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="252" />
             <ColumnDefinition Width="*" />
@@ -484,4 +490,5 @@
             </Border>
         </Grid>
     </Grid>
+    </ScrollViewer>
 </Window>
