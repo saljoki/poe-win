@@ -4,9 +4,10 @@
 // message and catalog entry held, in the page and in memory.
 import { ApiError, validId } from './api.mjs';
 import {
-  ACTION_TEXT, AUTHORIZATION_TEXT, AlphaAttempts, AlphaFeed, CLOSED, ELIGIBILITY_TEXT, ENROLLMENT_TEXT, KIND_TEXT, LIMITS, NATIVE_TEXT,
-  QUOTA_TEXT, REASON_TEXT, RUNTIME_TAG, RUNTIME_TEXT, SEAT_HOLD_REASONS, STUCK_REASONS, actionsOf, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, humanize,
-  parseRoom, parseRoomList, parseStatus, utf8Bytes
+  ACTION_TEXT, AUTHORIZATION_TEXT, AlphaAttempts, AlphaFeed, BLOCKED_GENERIC, BLOCKED_TEXT, CLOSED, ELIGIBILITY_TEXT, ENROLLMENT_TEXT, HOLDS_PATH,
+  HOLD_REASON_TEXT, KIND_TEXT, LIMITS, NATIVE_TEXT, PROVIDER_TEXT, QUOTA_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, RUNTIME_TAG, RUNTIME_TEXT,
+  SEAT_HOLD_REASONS, SEAT_TEXT, STUCK_REASONS, USAGE_HOLD_TEXT, actionsOf, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, humanize,
+  parseAccountHolds, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest, releasedRooms, utf8Bytes
 } from './alpha.mjs';
 
 const el = id => document.getElementById(id);
@@ -20,6 +21,17 @@ const time = value => {
   const date = new Date(value);
   return Number.isFinite(date.valueOf()) ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Unknown time';
 };
+// Audit times: date, time to the second and zone, in the operator's locale.
+const when = value => {
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) ? date.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit',
+    minute: '2-digit', second: '2-digit', timeZoneName: 'short' }) : 'Unknown time';
+};
+// A datetime-local value (the operator's local time, to the minute) for a UTC instant.
+const localMinute = ms => {
+  const d = new Date(ms), pad = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+};
 const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 const WITHHELD = {
   unauthorized: 'Operator authorization was lost. Rooms, briefs and messages are hidden until the host authenticates you again.',
@@ -31,6 +43,9 @@ const WITHHELD = {
 
 export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval = 3000 }) {
   let status = null, rooms = [], selected = null, pending = false, busy = false, active = false, handedOff = false, timer = null;
+  // Account holds (#177/#199): the last validated list, or null when withheld, not read yet or not mapped by the host.
+  let holds = null, holdsSupported = null, holdsShown = null;
+  const holdForms = new Map();
   const attempts = new AlphaAttempts();
   const initialEmptyText = el('empty').textContent;
   const read = path => alphaRequest(path, undefined, fetcher);
@@ -42,10 +57,28 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function notice(message) { el('notice').textContent = message; el('notice').hidden = !message; }
   function fresh(id) { return { id, room: null, feed: new AlphaFeed(), rows: [], count: 0 }; }
   const agentOf = id => status?.agents.find(a => same(a.id, id)) ?? null;
-  // Seats of any room seen paused on a usage limit or sign-in failure, kept for this page session (fail closed:
-  // a later cancel of that room does not clear it).
-  const heldSeats = new Set();
-  const selectable = a => canSelect(a) && !heldSeats.has(a.id.toLowerCase());
+  // Seats of any room seen paused on a usage limit or sign-in failure (agent id → those rooms), kept for this page
+  // session (fail closed: a later cancel of that room does not clear it). Only the host's own release record for that
+  // room, with no current hold naming it, lifts the mark (#177/#199).
+  const heldSeats = new Map();
+  let released = new Set();
+  const isHeld = id => heldSeats.has(id.toLowerCase());
+  const selectable = a => canSelect(a) && !isHeld(a.id);
+  function markHeld(room) {
+    if (room.state !== 'paused' || !SEAT_HOLD_REASONS.has(room.reason) || released.has(room.id.toLowerCase())) return;
+    for (const p of room.participants) {
+      const id = p.agentId.toLowerCase();
+      if (!heldSeats.has(id)) heldSeats.set(id, new Set());
+      heldSeats.get(id).add(room.id.toLowerCase());
+    }
+  }
+  function applyReleases(accounts) {
+    released = releasedRooms(accounts);
+    for (const [agent, from] of heldSeats) {
+      for (const room of from) if (released.has(room)) from.delete(room);
+      if (!from.size) heldSeats.delete(agent);
+    }
+  }
 
   // Remove every piece of protected content from the page and from memory. Selection is kept only as an id, so a
   // later valid response reloads the room from the start of its transcript.
@@ -57,6 +90,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (selected) Object.assign(selected, fresh(selected.id));
     el('room-list').replaceChildren(); el('more-rooms').hidden = true;
     el('alpha-agents').replaceChildren(); el('alpha-roster').hidden = true; el('alpha-banner').hidden = true;
+    holds = null; holdsShown = null; holdForms.clear();
+    el('hold-accounts').replaceChildren(); el('alpha-holds').hidden = true; el('holds-count').textContent = '';
     el('alpha-banner').textContent = ''; delete el('alpha-banner').dataset.runtime;
     clearRoomView();
     el('room-title').textContent = selected ? 'Room withheld' : 'Your workspace';
@@ -72,7 +107,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-content').hidden = true; el('actions').replaceChildren(); el('room-mode').textContent = ''; el('room-state').hidden = true;
     delete el('actions').dataset.roomId;
     el('room-state').textContent = ''; el('compose-state').textContent = ''; delete el('compose').dataset.closed;
-    el('room-hold').hidden = true; el('room-hold').textContent = '';
+    el('room-hold').hidden = true; el('room-hold').textContent = ''; el('room-recovery').hidden = true;
     for (const id of ['messages', 'participants', 'budget', 'events', 'disagreements']) el(id).replaceChildren();
     el('synthesis').textContent = ''; el('outcome').hidden = true; el('brief-text').textContent = ''; el('brief-edit').value = '';
     el('brief-form').hidden = true; el('edit-brief').hidden = true; el('count').textContent = ''; el('messages-note').textContent = '';
@@ -95,7 +130,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   }
   function guidance(a) {
     if (selectable(a)) return '';
-    const codes = [heldSeats.has(a.id.toLowerCase()) ? 'seatHeld' : null, a.reason, a.enrollment === 'eligible' ? 'enrollmentRequired' : null, a.quota === 'held' ? 'usageHeld' : null].filter(Boolean);
+    const codes = [isHeld(a.id) ? 'seatHeld' : null, a.reason, a.enrollment === 'eligible' ? 'enrollmentRequired' : null, a.quota === 'held' ? 'usageHeld' : null].filter(Boolean);
     return codes.length ? [...new Set(codes)].map(c => fixed(REASON_TEXT, c)).join(' ') : 'Not available to take a seat now.';
   }
   function renderRoster() {
@@ -116,6 +151,128 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     }));
     if (!status.agents.length) el('alpha-agents').append(node('li', 'No agents are registered on this host yet. Follow the alpha onboarding guide to enrol one.'));
     el('alpha-roster').hidden = Boolean(selected);
+    renderHolds();
+  }
+
+  // Account holds. Re-rendered only when the validated data changes, so an attestation being typed is not lost; a form
+  // for the same hold is reused and keeps its values, focus and last message.
+  const roomName = id => { const room = rooms.find(r => same(r.id, id)); return room ? '"' + room.title + '"' : 'room ' + id.slice(0, 8); };
+  const agentName = id => agentOf(id)?.displayName ?? 'an agent not in the current catalog';
+  function renderHolds() {
+    const section = el('alpha-holds'), list = el('hold-accounts');
+    if (!holds) { section.hidden = true; list.replaceChildren(); holdForms.clear(); holdsShown = null; return; }
+    section.hidden = false;
+    const ids = holds.flatMap(a => [...a.agentIds, ...a.holds.map(h => h.agentId), ...a.releases.map(r => r.agentId)]).filter(Boolean);
+    const roomIds = holds.flatMap(a => [...a.holds, ...a.releases].map(h => h.roomId));
+    const signature = JSON.stringify([holds, ids.map(agentName), roomIds.map(roomName)]);
+    if (signature === holdsShown) return;
+    holdsShown = signature;
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    const current = holds.reduce((n, a) => n + a.holds.length, 0);
+    el('holds-count').textContent = current === 1 ? '1 current hold' : current + ' current holds';
+    const kept = new Map();
+    list.replaceChildren(...(holds.length ? holds.map((a, i) => accountView(a, i, kept))
+      : [node('p', 'No native seat accounts are enrolled on this host, so there is no hold to release here.', 'placeholder')]));
+    holdForms.clear();
+    for (const [k, form] of kept) holdForms.set(k, form);
+    if (focused && list.contains(focused)) focused.focus({ preventScroll: true });
+    toggle();
+  }
+  function accountView(a, index, kept) {
+    const article = node('article', '', 'hold-account'); article.dataset.account = a.accountKey;
+    const heading = node('h3', PROVIDER_TEXT[a.provider] + ' seat account'); heading.id = 'hold-account-' + index; heading.tabIndex = -1;
+    article.setAttribute('aria-labelledby', heading.id);
+    const key = node('p', '', 'account-key'); key.append(node('code', a.accountKey));
+    const seat = fixed(SEAT_TEXT, a.seat.availability) + (a.seat.code ? ' (' + humanize(a.seat.code) + ')' : '') + ', ' + fixed(USAGE_HOLD_TEXT, a.seat.usageHold);
+    article.append(heading, key, node('p', 'Seat: ' + seat + '. Agents: ' + a.agentIds.map(agentName).join(', ') + '.', 'guidance'));
+    article.append(node('h4', 'Current holds'));
+    if (!a.holds.length) article.append(node('p', 'No current hold.', 'placeholder'));
+    else {
+      const ul = node('ul', '', 'plain-list hold-list');
+      ul.append(...a.holds.map((h, j) => holdView(a, h, index + '-' + j, kept)));
+      article.append(ul);
+    }
+    article.append(node('h4', 'Release history'));
+    if (!a.releases.length) article.append(node('p', 'No release recorded.', 'placeholder'));
+    else {
+      const ol = node('ol', '', 'plain-list release-list');
+      ol.append(...[...a.releases].reverse().map(r => {
+        const li = node('li', ''); li.dataset.room = r.roomId.toLowerCase(); li.dataset.release = String(r.sequence);
+        li.append(node('strong', fixed(HOLD_REASON_TEXT, r.reason) + ' released ' + when(r.releasedUtc)));
+        li.append(node('small', ['In ' + roomName(r.roomId), 'turn ' + r.holdSequence, 'seat ' + agentName(r.agentId), 'held ' + when(r.heldUtc)].join(' · ')));
+        li.append(node('small', r.reason === 'usageLimited'
+          ? 'You saw the limit reset at ' + when(r.limitResetObservedUtc) + '. The host cleared the seat hold at ' + when(r.seatHoldClearedUtc) + '.'
+          : 'You confirmed the seat signed in again. The host saw it Ready at ' + when(r.readyObservedUtc) + '.'));
+        return li;
+      }));
+      article.append(ol);
+    }
+    return article;
+  }
+  function holdView(a, h, id, kept) {
+    const li = node('li', ''); li.dataset.room = h.roomId.toLowerCase(); li.dataset.hold = String(h.sequence);
+    li.append(node('strong', fixed(HOLD_REASON_TEXT, h.reason)));
+    li.append(node('small', h.sequence === 0 ? 'Recorded by an earlier build, with no room settlement.'
+      : ['In ' + roomName(h.roomId), 'turn ' + h.sequence, 'seat ' + agentName(h.agentId), 'held ' + when(h.heldUtc)].join(' · ')));
+    if (!h.releasable) {
+      li.append(node('small', Object.hasOwn(BLOCKED_TEXT, h.blockedReason) ? BLOCKED_TEXT[h.blockedReason] : BLOCKED_GENERIC, 'guidance'));
+      return li;
+    }
+    const formKey = [a.accountKey, h.roomId.toLowerCase(), h.sequence, h.reason].join('|');
+    const form = holdForms.get(formKey) ?? releaseForm(a, h, id);
+    form.onsubmit = event => { event.preventDefault(); void submitRelease(form, a, h); };
+    kept.set(formKey, form);
+    li.append(form);
+    return li;
+  }
+  function releaseForm(a, h, id) {
+    const usage = h.reason === 'usageLimited';
+    const form = document.createElement('form'); form.className = 'release-form'; form.noValidate = true;
+    form.setAttribute('aria-label', (usage ? 'Release the usage hold on ' : 'Release the sign-in hold on ') + PROVIDER_TEXT[a.provider] + ' ' + a.accountKey);
+    if (usage) {
+      const input = document.createElement('input'); input.type = 'datetime-local'; input.name = 'reset'; input.id = 'release-reset-' + id; input.step = '60';
+      input.min = localMinute(Math.floor(Date.parse(h.heldUtc) / 60000) * 60000 + 60000);
+      const label = node('label', 'When you saw the limit reset on the provider\'s plan page (your local time)'); label.htmlFor = input.id;
+      form.append(label, input);
+    }
+    const box = document.createElement('input'); box.type = 'checkbox'; box.name = 'confirm'; box.id = 'release-confirm-' + id;
+    const attest = document.createElement('label'); attest.className = 'attest'; attest.htmlFor = box.id;
+    attest.append(box, document.createTextNode(usage ? 'I checked the provider\'s plan page and the limit has reset.'
+      : 'I signed this seat\'s Windows account in to its provider again and restarted the host.'));
+    const error = node('p', '', 'release-error'); error.setAttribute('role', 'alert');
+    const button = node('button', usage ? 'Release usage hold' : 'Release sign-in hold', 'primary'); button.type = 'submit';
+    const row = node('div', '', 'submit-row'); row.append(node('span', 'No provider is contacted.'), button);
+    form.append(attest, error, row);
+    return form;
+  }
+  // One release at a time. The key and exact body survive only an ambiguous outcome (transport loss, 503, malformed reply),
+  // so releasing again repeats the same request and the host returns the original record instead of clearing twice.
+  async function submitRelease(form, account, hold) {
+    if (pending || !status) return;
+    const error = form.querySelector('.release-error');
+    const built = releaseRequest(account, hold, { resetLocal: form.elements.reset?.value ?? '', confirmed: form.elements.confirm.checked });
+    if (built.error) { error.textContent = built.error; return; }
+    error.textContent = '';
+    const { signature, body } = attempts.body(RELEASE_PATH, built.fields, undefined);
+    pending = true; toggle();
+    try {
+      const receipt = parseReleaseReceipt(await alphaRequest(RELEASE_PATH, body, fetcher), body, status);
+      attempts.settle(signature);
+      if (holds) {
+        holds = holds.map(a => a.accountKey === receipt.account.accountKey ? receipt.account : a);
+        applyReleases(holds);
+        renderRoster();
+        el('hold-accounts').querySelector('article[data-account="' + account.accountKey + '"] h3')?.focus();
+      }
+      notice('Released the ' + (hold.reason === 'usageLimited' ? 'usage' : 'sign-in') + ' hold on ' + PROVIDER_TEXT[account.provider] + ' ' +
+        account.accountKey + '. The room that stopped on it stays cancel-only: cancel it, then create a new room.');
+      void refresh();
+    } catch (e) {
+      attempts.settle(signature, e);
+      if (!(e instanceof ApiError) || ['invalidResponse', 'unauthorized'].includes(e.code)) { withhold(failureReason(e)); return; }
+      error.textContent = Object.hasOwn(RELEASE_ERROR_TEXT, e.code) ? RELEASE_ERROR_TEXT[e.code] : e.message;
+      if (['staleVersion', 'conflict', 'invalidState', 'notFound'].includes(e.code)) void refresh();
+    } finally { pending = false; toggle(); }
   }
   function renderList() {
     // The detail read follows the history read. A room may finish between them.
@@ -194,6 +351,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     }
     el('room-hold').textContent = lines.join(' ');
     el('room-hold').hidden = !lines.length;
+    // A room stopped on a usage or sign-in hold links to its account's recovery when the host offers it (#199).
+    el('room-recovery').hidden = !(room.state === 'paused' && SEAT_HOLD_REASONS.has(room.reason) && holdsSupported === true);
 
     const actions = actionsOf(room);
     const controls = el('actions');
@@ -262,6 +421,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('actions').querySelectorAll('button').forEach(n => { n.disabled = pending; });
     el('brief-form').querySelectorAll('button,textarea').forEach(n => { n.disabled = pending; });
     el('create').querySelector('button[type=submit]').disabled = pending || !status;
+    el('hold-accounts').querySelectorAll('.release-form button, .release-form input').forEach(n => { n.disabled = pending || !status; });
   }
 
   // Every read of a cycle is validated before anything from it is rendered, so a failure part-way through never shows
@@ -281,8 +441,18 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         catch (error) { if (error instanceof ApiError && error.code === 'notFound') missing = true; else throw error; }
         if (room) transcript = await view.feed.read(alphaRoomPath(view.id) + '/messages', room, read);
       }
-      for (const r of [...list, ...(room ? [room] : [])])
-        if (r.state === 'paused' && SEAT_HOLD_REASONS.has(r.reason)) r.participants.forEach(p => heldSeats.add(p.agentId.toLowerCase()));
+      // Account holds are read for the overview, and for a room stopped on a hold so it can link to its recovery. A 404
+      // (a host without #199) hides the section; anything else invalid withholds the page like every other read.
+      let accounts;
+      if (!view || (room?.state === 'paused' && SEAT_HOLD_REASONS.has(room.reason))) {
+        const data = await read(HOLDS_PATH);
+        accounts = data === null ? null : parseAccountHolds(data, nextStatus);
+      }
+      if (accounts !== undefined) {
+        holdsSupported = accounts !== null; holds = accounts;
+        if (accounts) applyReleases(accounts);
+      }
+      for (const r of [...list, ...(room ? [room] : [])]) markHeld(r);
       status = nextStatus;
       if (!active) activate();
       rooms = list;
@@ -319,7 +489,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       // A command receipt must move the room past the revision it was sent against; anything else is stale.
       if (room && updated.revision <= body.expectedRevision) throw new ApiError('invalidResponse');
       attempts.settle(signature);
-      if (updated.state === 'paused' && SEAT_HOLD_REASONS.has(updated.reason)) updated.participants.forEach(p => heldSeats.add(p.agentId.toLowerCase()));
+      markHeld(updated);
       notice(''); if (form) form.textContent = '';
       if (room) { if (view === selected && view?.room && updated.revision >= view.room.revision) { view.room = updated; renderRoom(view); } }
       else select(updated.id);
@@ -416,6 +586,15 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       if (!status) return;
       workspace?.selectSurface('collaborate', false);
       showList(); el('prompt').focus();
+      void refresh();
+    };
+    el('review-holds').onclick = () => {
+      const roomId = selected?.id;
+      if (!status || !roomId) return;
+      showList(); renderRoster();
+      const target = el('hold-accounts').querySelector('li[data-room="' + roomId + '"]')?.closest('article')?.querySelector('h3') ?? el('holds-title');
+      target.focus();
+      void refresh();
     };
     el('prompt').maxLength = LIMITS.briefBytes;
     const starters = {

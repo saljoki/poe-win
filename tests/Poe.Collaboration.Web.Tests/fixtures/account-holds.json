@@ -1,0 +1,260 @@
+{
+  "usageHeld": {
+    "status": 200,
+    "data": {
+      "accounts": [
+        {
+          "accountKey": "codex-S-1-5-21-100-200-300-1001",
+          "provider": "codex",
+          "agentIds": [
+            "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1"
+          ],
+          "seat": {
+            "availability": "usageHeld",
+            "code": "fixture.status",
+            "usageHold": "held"
+          },
+          "holds": [
+            {
+              "roomId": "6e207865-eacb-49b8-967e-f571e2466850",
+              "sequence": 6,
+              "reason": "usageLimited",
+              "agentId": "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1",
+              "heldUtc": "2026-12-18T07:49:02.7422785\u002B00:00",
+              "releasable": true,
+              "blockedReason": null
+            }
+          ],
+          "releases": []
+        }
+      ]
+    }
+  },
+  "earlyReset": {
+    "status": 403,
+    "data": {
+      "code": "denied",
+      "message": "Denied"
+    }
+  },
+  "usageRelease": {
+    "status": 200,
+    "request": {
+      "idempotencyKey": "3d4b13b7-64e1-4ccb-b746-b845f9b78167",
+      "accountKey": "codex-S-1-5-21-100-200-300-1001",
+      "roomId": "6e207865-eacb-49b8-967e-f571e2466850",
+      "sequence": 6,
+      "reason": "usageLimited",
+      "limitResetObservedUtc": "2026-12-18T07:49:27.7422785\u002B00:00",
+      "signInConfirmed": null
+    },
+    "data": {
+      "release": {
+        "sequence": 1,
+        "roomId": "6e207865-eacb-49b8-967e-f571e2466850",
+        "holdSequence": 6,
+        "reason": "usageLimited",
+        "agentId": "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1",
+        "heldUtc": "2026-12-18T07:49:02.7422785\u002B00:00",
+        "releasedUtc": "2026-12-18T07:49:32.7422785\u002B00:00"
+      },
+      "account": {
+        "accountKey": "codex-S-1-5-21-100-200-300-1001",
+        "provider": "codex",
+        "agentIds": [
+          "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1"
+        ],
+        "seat": {
+          "availability": "ready",
+          "code": null,
+          "usageHold": "clear"
+        },
+        "holds": [],
+        "releases": [
+          {
+            "sequence": 1,
+            "roomId": "6e207865-eacb-49b8-967e-f571e2466850",
+            "holdSequence": 6,
+            "reason": "usageLimited",
+            "agentId": "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1",
+            "heldUtc": "2026-12-18T07:49:02.7422785\u002B00:00",
+            "releasedUtc": "2026-12-18T07:49:32.7422785\u002B00:00",
+            "limitResetObservedUtc": "2026-12-18T07:49:27.7422785\u002B00:00",
+            "seatHoldClearedUtc": "2026-12-18T07:49:32.7422785\u002B00:00",
+            "signInConfirmed": false,
+            "readyObservedUtc": null
+          }
+        ]
+      }
+    }
+  },
+  "usageReleased": {
+    "status": 200,
+    "data": {
+      "accounts": [
+        {
+          "accountKey": "codex-S-1-5-21-100-200-300-1001",
+          "provider": "codex",
+          "agentIds": [
+            "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1"
+          ],
+          "seat": {
+            "availability": "ready",
+            "code": null,
+            "usageHold": "clear"
+          },
+          "holds": [],
+          "releases": [
+            {
+              "sequence": 1,
+              "roomId": "6e207865-eacb-49b8-967e-f571e2466850",
+              "holdSequence": 6,
+              "reason": "usageLimited",
+              "agentId": "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1",
+              "heldUtc": "2026-12-18T07:49:02.7422785\u002B00:00",
+              "releasedUtc": "2026-12-18T07:49:32.7422785\u002B00:00",
+              "limitResetObservedUtc": "2026-12-18T07:49:27.7422785\u002B00:00",
+              "seatHoldClearedUtc": "2026-12-18T07:49:32.7422785\u002B00:00",
+              "signInConfirmed": false,
+              "readyObservedUtc": null
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "staleRelease": {
+    "status": 409,
+    "data": {
+      "code": "staleVersion",
+      "message": "StaleVersion"
+    }
+  },
+  "signInNotReady": {
+    "status": 200,
+    "data": {
+      "accounts": [
+        {
+          "accountKey": "codex-S-1-5-21-100-200-300-1001",
+          "provider": "codex",
+          "agentIds": [
+            "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1"
+          ],
+          "seat": {
+            "availability": "authRequired",
+            "code": "fixture.status",
+            "usageHold": "clear"
+          },
+          "holds": [
+            {
+              "roomId": "3064b02f-d5a6-44e9-b5e0-43dd9519713f",
+              "sequence": 6,
+              "reason": "authRequired",
+              "agentId": "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1",
+              "heldUtc": "2026-12-18T07:49:23.2458833\u002B00:00",
+              "releasable": false,
+              "blockedReason": "seat.not_ready"
+            }
+          ],
+          "releases": []
+        }
+      ]
+    }
+  },
+  "signInRelease": {
+    "status": 200,
+    "request": {
+      "idempotencyKey": "9568ccbd-046c-4a0c-97d6-b7d83702986b",
+      "accountKey": "codex-S-1-5-21-100-200-300-1001",
+      "roomId": "3064b02f-d5a6-44e9-b5e0-43dd9519713f",
+      "sequence": 6,
+      "reason": "authRequired",
+      "limitResetObservedUtc": null,
+      "signInConfirmed": true
+    },
+    "data": {
+      "release": {
+        "sequence": 1,
+        "roomId": "3064b02f-d5a6-44e9-b5e0-43dd9519713f",
+        "holdSequence": 6,
+        "reason": "authRequired",
+        "agentId": "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1",
+        "heldUtc": "2026-12-18T07:49:23.2458833\u002B00:00",
+        "releasedUtc": "2026-12-18T07:49:53.2458833\u002B00:00"
+      },
+      "account": {
+        "accountKey": "codex-S-1-5-21-100-200-300-1001",
+        "provider": "codex",
+        "agentIds": [
+          "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1"
+        ],
+        "seat": {
+          "availability": "ready",
+          "code": null,
+          "usageHold": "clear"
+        },
+        "holds": [],
+        "releases": [
+          {
+            "sequence": 1,
+            "roomId": "3064b02f-d5a6-44e9-b5e0-43dd9519713f",
+            "holdSequence": 6,
+            "reason": "authRequired",
+            "agentId": "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1",
+            "heldUtc": "2026-12-18T07:49:23.2458833\u002B00:00",
+            "releasedUtc": "2026-12-18T07:49:53.2458833\u002B00:00",
+            "limitResetObservedUtc": null,
+            "seatHoldClearedUtc": null,
+            "signInConfirmed": true,
+            "readyObservedUtc": "2026-12-18T07:49:53.2458833\u002B00:00"
+          }
+        ]
+      }
+    }
+  },
+  "unknownHeld": {
+    "status": 200,
+    "data": {
+      "accounts": [
+        {
+          "accountKey": "claude-S-1-5-21-100-200-300-1001",
+          "provider": "claude",
+          "agentIds": [
+            "de651a99-648c-4e4f-ab71-a1a142dc80a9"
+          ],
+          "seat": {
+            "availability": "ready",
+            "code": null,
+            "usageHold": "clear"
+          },
+          "holds": [],
+          "releases": []
+        },
+        {
+          "accountKey": "codex-S-1-5-21-100-200-300-1001",
+          "provider": "codex",
+          "agentIds": [
+            "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1"
+          ],
+          "seat": {
+            "availability": "unknown",
+            "code": "fixture.status",
+            "usageHold": "unended"
+          },
+          "holds": [
+            {
+              "roomId": "6de7d85f-c0df-4d0b-b662-98e2efad2e52",
+              "sequence": 6,
+              "reason": "unknown",
+              "agentId": "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1",
+              "heldUtc": "2026-12-18T07:49:23.8196752\u002B00:00",
+              "releasable": false,
+              "blockedReason": "hold.unknown"
+            }
+          ],
+          "releases": []
+        }
+      ]
+    }
+  }
+}

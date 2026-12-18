@@ -29,6 +29,7 @@
         <div id="actions" class="actions"></div>
       </div>
       <p id="room-hold" class="room-hold" role="status" hidden></p>
+      <p id="room-recovery" hidden><button type="button" id="review-holds">Review account holds</button></p>
       <p id="empty" hidden>Select a room or create one to start a conversation.</p>
       <div id="alpha-roster" hidden>
         <form id="start-brief">
@@ -47,6 +48,11 @@
         <section aria-labelledby="roster-title">
           <div class="section-heading"><h2 id="roster-title">Agents on this host</h2><span id="ready-count"></span></div>
           <ul id="alpha-agents" class="plain-list"></ul>
+        </section>
+        <section id="alpha-holds" aria-labelledby="holds-title" hidden>
+          <div class="section-heading"><h2 id="holds-title" tabindex="-1">Account holds</h2><span id="holds-count"></span></div>
+          <p id="holds-intro" class="placeholder">A usage limit or sign-in failure holds that seat account in every room. Release a hold only after you have checked it yourself. Unknown outcomes are never released here.</p>
+          <div id="hold-accounts"></div>
         </section>
       </div>
       <div id="room-content" class="room-content" hidden>

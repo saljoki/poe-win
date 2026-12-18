@@ -23,7 +23,20 @@ export function syntheticCatalog({ blocked = true } = {}) {
       agent(AGENTS.held, 'Held fixture', 'synthetic', 'enrolled', 'blocked', 'unverified', 'held', 'usageHeld')] : [])
   ];
 }
-export function newStore() { return { rooms: new Map(), receipts: new Map(), generation: 0 }; }
+export function newStore() {
+  return { rooms: new Map(), receipts: new Map(), generation: 0, accounts: null, holds: [], releases: [], releaseReceipts: new Map() };
+}
+
+// #199 account holds. A native seat account is keyed by SeatHoldKey.Id (provider + Windows SID). Accounts, holds, releases
+// and release receipts live in the store, so a restart keeps them, as the host's SQLite store and A02 records do.
+export const SIDS = { one: 'S-1-5-21-100-200-300-1001', two: 'S-1-5-21-100-200-300-1002' };
+export const nativeCatalog = () => syntheticCatalog().map(a => ({ ...a, mode: 'native', modelId: 'native-model' }));
+export function seatAccount(provider, sid, agentIds, seat = {}) {
+  return { accountKey: provider + '-' + sid, provider, agentIds, legacy: false,
+    seat: { availability: 'ready', code: null, usageHold: 'clear', ...seat } };
+}
+const HOLD_KEY = /^(claude|codex|antigravity)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
+const HOLD_OF = { 'peer.usageLimited': 'usageLimited', 'peer.authRequired': 'authRequired', 'peer.turnUnknown': 'unknown' };
 void randomUUID;
 
 const exact = (o, keys) => o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
@@ -36,8 +49,12 @@ export function alphaService(options = {}) {
   const agents = options.agents ?? syntheticCatalog();
   const execution = options.execution ?? 'synthetic';
   const calls = [];
-  const now = () => new Date().toISOString();
+  // options.clock (ms) lets a test move the host's clock; options.heldBefore records a hold that long before now.
+  const clock = options.clock ?? (() => Date.now());
+  const now = () => new Date(clock()).toISOString();
   store.generation++;
+  if (store.accounts === null) store.accounts = (options.accounts ?? []).map(a => structuredClone(a));
+  if (store.faults === undefined) store.faults = options.releaseFaults ?? 0;
   // A restart: no turn survives the host, so every running room comes back paused with the host-stopped reason.
   if (store.generation > 1) for (const r of store.rooms.values()) if (r.state === 'running') pause(r, 'peer.hostStopped');
 
@@ -68,9 +85,20 @@ export function alphaService(options = {}) {
     const seat = r.participants[i];
     const a = catalogue(seat.agentId);
     if (options.holdAt === r.at && a) {
+      const reason = options.holdReason ?? 'peer.usageLimited';
       // agentStaysAvailable mirrors the #184 defect: the catalog keeps the seat available and resume stays listed.
-      if (!options.agentStaysAvailable) Object.assign(a, { quota: 'held', selectable: false, eligibility: 'blocked', authorization: 'unverified', reason: 'usageHeld' });
-      pause(r, options.holdReason ?? 'peer.usageLimited'); return;
+      if (!options.agentStaysAvailable) Object.assign(a, { quota: reason === 'peer.authRequired' ? 'unverified' : 'held', selectable: false, eligibility: 'blocked',
+        authorization: 'unverified', reason: reason === 'peer.authRequired' ? 'authRequired' : reason === 'peer.turnUnknown' ? 'peer.turnUnknown' : 'usageHeld' });
+      pause(r, reason);
+      // The settlement holds the seat's account in the same transaction (#176), and the A02 seat record follows.
+      const account = store.accounts.find(x => x.agentIds.includes(seat.agentId));
+      if (account && HOLD_OF[reason]) {
+        store.holds.push({ accountKey: account.accountKey, roomId: r.id, sequence: r.revision, reason: HOLD_OF[reason], agentId: seat.agentId,
+          heldUtc: new Date(clock() - (options.heldBefore ?? 0)).toISOString() });
+        Object.assign(account.seat, reason === 'peer.usageLimited' ? { availability: 'usageHeld', code: 'seat.usage_hold', usageHold: 'held' }
+          : reason === 'peer.authRequired' ? { availability: 'authRequired', code: 'seat.auth_required' } : { availability: 'unknown', code: null, usageHold: 'unended' });
+      }
+      return;
     }
     r.at++;
     if (kind === 'assessment') post(r, 'assessment', seat.agentId, null, seat.role + ' independent assessment of the brief.');
@@ -87,6 +115,79 @@ export function alphaService(options = {}) {
   const reply = (status, data) => Response.json({ schemaVersion: 1, data }, { status });
   const fail = (status, code) => reply(status, { code, message: code });
 
+  // Account holds, after AlphaHoldRecovery (src/PoeWin/AlphaHoldRecovery.cs at #199): the same blocked reasons for the list
+  // and the route, the same order of refusals, and the seat hold cleared before the release is recorded.
+  const isReleased = h => store.releases.some(r => r.roomId === h.roomId && r.holdSequence === h.sequence);
+  const outstanding = account => store.holds.filter(h => h.accountKey === account.accountKey && !isReleased(h));
+  function seatBlocked(reason, seat) {
+    if (reason === 'usageLimited') {
+      if (seat.usageHold === 'unreadable') return ['seat.usage_hold_unreadable', 503, 'unavailable'];
+      if (seat.usageHold === 'unended') return ['seat.unended_launch', 403, 'denied'];
+      if (seat.availability === 'unknown') return ['seat.unknown', 409, 'invalidState'];
+      if (seat.code === 'seat.unavailable') return ['seat.unavailable', 503, 'unavailable'];
+      return null;
+    }
+    if (seat.code === 'seat.unavailable') return ['seat.unavailable', 503, 'unavailable'];
+    if (seat.availability !== 'ready') return ['seat.not_ready', 409, 'invalidState'];
+    return null;
+  }
+  function blocked(hold, account, current) {
+    if (hold.reason === 'unknown' || current.some(h => h.reason === 'unknown')) return 'hold.unknown';
+    if (account.legacy) return 'hold.legacy';
+    if (current.length !== 1) return 'hold.multiple';
+    return seatBlocked(hold.reason, account.seat)?.[0] ?? null;
+  }
+  function accountView(account) {
+    const current = outstanding(account);
+    return { accountKey: account.accountKey, provider: account.provider, agentIds: [...account.agentIds], seat: { ...account.seat },
+      holds: current.map(h => { const b = blocked(h, account, current);
+        return { roomId: h.roomId, sequence: h.sequence, reason: h.reason, agentId: h.sequence === 0 ? null : h.agentId,
+          heldUtc: h.sequence === 0 ? null : h.heldUtc, releasable: b === null, blockedReason: b }; }),
+      releases: store.releases.filter(r => r.accountKey === account.accountKey).map(r => { const { accountKey, ...view } = r; void accountKey; return { ...view }; }) };
+  }
+  function readmit(account) {
+    for (const id of account.agentIds) {
+      const a = catalogue(id);
+      if (a) Object.assign(a, { quota: 'available', selectable: a.enrollment === 'enrolled', eligibility: 'eligible', authorization: 'permitted', reason: null });
+    }
+  }
+  function release(data, fingerprint) {
+    const receipt = store.releaseReceipts.get(data.idempotencyKey);
+    const account = store.accounts.find(a => a.accountKey === data.accountKey);
+    if (receipt) return receipt.fingerprint === fingerprint ? reply(200, { release: receipt.release, account: accountView(account) }) : fail(409, 'conflict');
+    if (!account) return fail(404, 'notFound');
+    const hold = store.holds.find(h => h.roomId === data.roomId && h.sequence === data.sequence && h.sequence > 0);
+    if (!hold) return fail(404, 'notFound');
+    if (hold.accountKey !== account.accountKey || hold.reason !== data.reason) return fail(403, 'denied');
+    if (isReleased(hold)) return fail(409, 'staleVersion');
+    const current = outstanding(account);
+    if (current.some(h => h.reason === 'unknown') || account.legacy) return fail(403, 'denied');
+    if (current.length !== 1) return fail(409, 'staleVersion');
+    const seatRefusal = seatBlocked(hold.reason, account.seat);
+    if (seatRefusal) return fail(seatRefusal[1], seatRefusal[2]);
+    const evidence = { limitResetObservedUtc: null, seatHoldClearedUtc: null, signInConfirmed: false, readyObservedUtc: null };
+    if (hold.reason === 'usageLimited') {
+      const reset = Date.parse(data.limitResetObservedUtc);
+      if (!(reset > Date.parse(hold.heldUtc) && reset <= clock())) return fail(403, 'denied');
+      Object.assign(account.seat, { availability: 'ready', code: null, usageHold: 'clear' });
+      // A fault after the seat clearance: the account stays held in the store until a retry records the release.
+      if (store.faults > 0) { store.faults--; return fail(503, 'unavailable'); }
+      Object.assign(evidence, { limitResetObservedUtc: new Date(reset).toISOString(), seatHoldClearedUtc: now() });
+    } else {
+      if (data.signInConfirmed !== true) return fail(403, 'denied');
+      Object.assign(evidence, { signInConfirmed: true, readyObservedUtc: now() });
+    }
+    const sequence = (store.releases.at(-1)?.sequence ?? 0) + 1;
+    const record = { accountKey: account.accountKey, sequence, roomId: hold.roomId, holdSequence: hold.sequence, reason: hold.reason, agentId: hold.agentId,
+      heldUtc: hold.heldUtc, releasedUtc: now(), ...evidence };
+    store.releases.push(record);
+    readmit(account);
+    const summary = { sequence, roomId: hold.roomId, holdSequence: hold.sequence, reason: hold.reason, agentId: hold.agentId, heldUtc: hold.heldUtc,
+      releasedUtc: record.releasedUtc };
+    store.releaseReceipts.set(data.idempotencyKey, { fingerprint, release: summary });
+    return reply(200, { release: summary, account: accountView(account) });
+  }
+
   const handle = async function (req, authorized) {
     const url = new URL(req.url);
     const path = url.pathname.slice(alphaPath.length), parts = path.split('/').filter(Boolean);
@@ -99,6 +200,7 @@ export function alphaService(options = {}) {
       if (path === '/availability') return reply(200, { mode: execution, native: { state: 'disabled', reason: 'runtimeNotEnabled' }, modes: ['roundtable'] });
       if (path === '/agents') return reply(200, agents.map(a => ({ ...a })));
       if (path === '/rooms') return reply(200, [...store.rooms.values()].map(view));
+      if (path === '/account-holds') return options.holdRoutes === false ? new Response('', { status: 404 }) : reply(200, { accounts: store.accounts.map(accountView) });
       if (record && parts.length === 2) { step(record); return reply(200, view(record)); }
       if (record && parts.length === 3 && parts[2] === 'messages') {
         const after = Number(url.searchParams.get('after') ?? '0'), limit = Number(url.searchParams.get('limit') ?? '100');
@@ -117,6 +219,16 @@ export function alphaService(options = {}) {
     if (body.schemaVersion !== 1) return fail(400, 'unsupportedVersion');
     const data = body.data;
     if (!uuid(data?.idempotencyKey)) return fail(400, 'invalidInput');
+    if (path === '/account-holds/release') {
+      if (options.holdRoutes === false) return new Response('', { status: 404 });
+      const usage = data.reason === 'usageLimited';
+      if (!['usageLimited', 'authRequired'].includes(data.reason) ||
+        !exact(data, ['idempotencyKey', 'accountKey', 'roomId', 'sequence', 'reason', usage ? 'limitResetObservedUtc' : 'signInConfirmed']) ||
+        typeof data.accountKey !== 'string' || !HOLD_KEY.test(data.accountKey) || !uuid(data.roomId) || !Number.isSafeInteger(data.sequence) || data.sequence < 1 ||
+        (usage ? typeof data.limitResetObservedUtc !== 'string' || !data.limitResetObservedUtc.endsWith('Z') || !Number.isFinite(Date.parse(data.limitResetObservedUtc))
+          : typeof data.signInConfirmed !== 'boolean')) return fail(400, 'invalidInput');
+      return release(data, JSON.stringify(data));
+    }
     const fingerprint = JSON.stringify([path, data]), receipt = store.receipts.get(data.idempotencyKey);
     if (receipt) return receipt.fingerprint === fingerprint ? reply(receipt.status, view(store.rooms.get(receipt.roomId))) : fail(409, 'conflict');
     let target, code = 200;
