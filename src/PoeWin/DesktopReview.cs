@@ -7,7 +7,7 @@ using Poe.Runtime.Windows.Collaboration;
 namespace PoeWin;
 
 internal enum DesktopSnapshotKind { TrackedWorkingTree, StagedChanges, LastCommit }
-internal sealed record DesktopSnapshotSource(string RepositoryPath, DesktopSnapshotKind Kind);
+internal sealed record DesktopSnapshotSource(string RepositoryPath, DesktopSnapshotKind Kind, string Focus = "");
 
 // The trusted local snapshot reader supplies a fingerprint that includes Git state relevant to the selection.
 // Context is the exact reviewed outbound text, including any omission markers inserted by the snapshot reader.
@@ -25,5 +25,6 @@ internal sealed record DesktopReview(Guid RoomId, Guid OwnerId, string Title, st
     internal string ConsentDigest => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
 }
 
+// Held means a durable account hold from a settled turn, not a live status. This build has no way to release it.
 internal sealed record DesktopSeatView(Guid AgentId, Guid ProviderId, string ModelId, NativeSeatProvider Provider,
-    long Revision, NativeSeatAvailability Availability);
+    long Revision, NativeSeatAvailability Availability, bool Held = false);

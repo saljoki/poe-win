@@ -22,6 +22,14 @@
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="FontSize" Value="15" />
         </Style>
+        <Style x:Key="SessionText" TargetType="TextBox">
+            <Setter Property="IsReadOnly" Value="True" />
+            <Setter Property="IsUndoEnabled" Value="False" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="BorderBrush" Value="{StaticResource Rule}" />
+            <Setter Property="Padding" Value="11,8" />
+        </Style>
         <Style x:Key="Action" TargetType="Button">
             <Setter Property="Background" Value="#FFFFFF" />
             <Setter Property="Foreground" Value="{StaticResource Ink}" />
@@ -311,6 +319,156 @@
                             <TextBlock x:Name="ClientText" Margin="0,6,0,0" TextWrapping="Wrap" />
                         </StackPanel>
                     </ScrollViewer>
+                </TabItem>
+                <TabItem x:Name="RoundtableTab" Header="_Roundtable">
+                    <Grid Margin="22,16,22,18">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <Grid Margin="0,0,0,12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Margin="0,0,12,0">
+                                <TextBlock x:Name="SessionHeading" Text="Review session" Style="{StaticResource Heading}"
+                                           TextWrapping="Wrap" />
+                                <TextBlock x:Name="SessionStatus" Margin="0,5,0,0" TextWrapping="Wrap"
+                                           Foreground="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite" />
+                            </StackPanel>
+                            <Button x:Name="NewSession" Grid.Column="1" Content="_New review" VerticalAlignment="Top"
+                                    Style="{StaticResource Action}" Visibility="Collapsed" />
+                        </Grid>
+
+                        <ScrollViewer x:Name="SessionSetup" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                            <StackPanel>
+                                <Border CornerRadius="5" BorderThickness="1" BorderBrush="{StaticResource Rule}"
+                                        Background="{StaticResource Surface}" Padding="14,12" Margin="0,0,0,10">
+                                    <StackPanel>
+                                        <TextBlock Text="Participants" Style="{StaticResource Heading}" />
+                                        <TextBlock x:Name="ParticipantStatus" Margin="0,5,0,0" TextWrapping="Wrap"
+                                                   Foreground="{StaticResource Muted}" />
+                                        <StackPanel x:Name="Participants" />
+                                    </StackPanel>
+                                </Border>
+                                <WrapPanel>
+                                    <Button x:Name="RefreshParticipants" Style="{StaticResource Action}" Content="Check _availability"
+                                            Margin="0,0,8,4" />
+                                    <Button x:Name="PreviewSession" Style="{StaticResource Primary}" Content="_Review sharing"
+                                            Margin="0,0,0,4" IsEnabled="False" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+
+                        <Grid x:Name="SessionApproval" Grid.Row="1" Visibility="Collapsed">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Border Background="{StaticResource Surface}" BorderBrush="{StaticResource Rule}" BorderThickness="1"
+                                    CornerRadius="5" Padding="14,10" Margin="0,0,0,8">
+                                <StackPanel>
+                                    <TextBlock Text="Recipients and limits" Style="{StaticResource Heading}" />
+                                    <TextBlock x:Name="ApprovalRecipients" Margin="0,5,0,0" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="ApprovalBrief" Margin="0,3,0,0" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="ApprovalLimits" Margin="0,3,0,0" TextWrapping="Wrap"
+                                               Foreground="{StaticResource Muted}" />
+                                    <TextBlock Text="Private history on this device keeps the brief, repository location and responses."
+                                               Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}" />
+                                </StackPanel>
+                            </Border>
+                            <TextBox x:Name="ApprovalContext" Grid.Row="1" Style="{StaticResource SessionText}"
+                                     FontFamily="Consolas, Courier New" TextWrapping="NoWrap"
+                                     HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="Exact context for approval" />
+                            <StackPanel Grid.Row="2" Margin="0,10,0,0">
+                                <CheckBox x:Name="ApproveSession" AutomationProperties.Name="Approve this exact review"
+                                          Padding="4,0" Margin="0,0,0,8">
+                                    <TextBlock Text="I approve sharing this exact context with these participants within the listed limits."
+                                               TextWrapping="Wrap" />
+                                </CheckBox>
+                                <WrapPanel>
+                                    <Button x:Name="BackToParticipants" Style="{StaticResource Action}" Content="_Back" Margin="0,0,8,0" />
+                                    <Button x:Name="StartSession" Style="{StaticResource Primary}" Content="_Start review" IsEnabled="False" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid x:Name="SessionResults" Grid.Row="1" Visibility="Collapsed">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <StackPanel Margin="0,0,0,10">
+                                <WrapPanel>
+                                    <Button x:Name="PauseSession" Style="{StaticResource Action}" Content="_Pause" Margin="0,0,8,4" />
+                                    <Button x:Name="ResumeSession" Style="{StaticResource Primary}" Content="Res_ume" Margin="0,0,8,4" />
+                                    <Button x:Name="CancelSession" Style="{StaticResource Action}" Content="_Cancel review" Margin="0,0,0,4" />
+                                </WrapPanel>
+                                <StackPanel x:Name="SteerPanel" Margin="0,4,0,0">
+                                    <DockPanel>
+                                        <Label Content="Follow-up _focus" DockPanel.Dock="Left" Target="{Binding ElementName=SteerText}"
+                                               Margin="0,0,8,0" />
+                                        <Button x:Name="SteerSession" DockPanel.Dock="Right" Style="{StaticResource Action}"
+                                                Content="_Save focus" Margin="8,0,0,0" />
+                                        <TextBox x:Name="SteerText" MaxLength="4096" MinHeight="32" VerticalContentAlignment="Center"
+                                                 BorderBrush="{StaticResource Rule}" Padding="8,3" AutomationProperties.Name="Follow-up focus"
+                                                 AutomationProperties.HelpText="{Binding Text, ElementName=SteerNote}" />
+                                    </DockPanel>
+                                    <TextBlock x:Name="SteerNote" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
+                                               Text="Both reviewers receive your follow-up word for word, and it is kept in private history on this device. Leave out passwords, keys and other secrets." />
+                                </StackPanel>
+                            </StackPanel>
+                            <Grid Grid.Row="1">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="175" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <ListBox x:Name="SessionMessages" AutomationProperties.Name="Review responses"
+                                         BorderBrush="{StaticResource Rule}" Background="{StaticResource Surface}" DisplayMemberPath="Label"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemContainerStyle>
+                                        <Style TargetType="ListBoxItem">
+                                            <Setter Property="Padding" Value="9,7" />
+                                            <Setter Property="ToolTip" Value="{Binding Label}" />
+                                        </Style>
+                                    </ListBox.ItemContainerStyle>
+                                </ListBox>
+                                <TextBox x:Name="SessionMessageText" Grid.Column="1" Margin="8,0,0,0" Style="{StaticResource SessionText}"
+                                         AutomationProperties.Name="Selected response and remaining disagreements" />
+                            </Grid>
+                        </Grid>
+                    </Grid>
+                </TabItem>
+                <TabItem x:Name="HistoryTab" Header="_History">
+                    <Grid Margin="22,16,22,18">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <StackPanel Margin="0,0,0,12">
+                            <TextBlock Text="Private review history" Style="{StaticResource Heading}" />
+                            <TextBlock x:Name="HistoryStatus" Margin="0,5,0,0" TextWrapping="Wrap"
+                                       Foreground="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                        <ListBox x:Name="SessionHistory" Grid.Row="1" AutomationProperties.Name="Saved review sessions"
+                                 BorderBrush="{StaticResource Rule}" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="7,5">
+                                        <TextBlock Text="{Binding title}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding state}" Foreground="{StaticResource Muted}" FontSize="12" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <WrapPanel Grid.Row="2" Margin="0,10,0,0">
+                            <Button x:Name="RefreshHistory" Style="{StaticResource Action}" Content="_Refresh history" Margin="0,0,8,0" />
+                            <Button x:Name="OpenSession" Style="{StaticResource Primary}" Content="_Open review" IsEnabled="False" />
+                        </WrapPanel>
+                    </Grid>
                 </TabItem>
             </TabControl>
 

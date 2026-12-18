@@ -124,7 +124,13 @@ try {
         throw 'The local autocrlf value must override global and system settings.'
     }
     RunGit config --local --unset core.autocrlf
-    foreach ($value in 'yes', '"true\n-c diff.context=0"') {
+    foreach ($key in 'autocrlf', 'autocrlf = yes', 'autocrlf = 1', 'autocrlf = on') {
+        [IO.File]::WriteAllText($globalConfig, "[core]`n`t$key`n")
+        if ((Read-WithLineEndingConfig).Sha256 -cne $normalized.Sha256) {
+            throw "Git boolean spelling must preserve the one-line edit for $key."
+        }
+    }
+    foreach ($value in 'unsupported', '"true\n-c diff.context=0"') {
         [IO.File]::WriteAllText($globalConfig, "[core]`n`tautocrlf = $value`n")
         if ((Read-WithLineEndingConfig).Sha256 -cne $rewrite.Sha256) {
             throw 'A config value outside true, false, or input must not be forwarded to the diff.'

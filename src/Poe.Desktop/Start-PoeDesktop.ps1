@@ -59,6 +59,7 @@ $state = [pscustomobject]@{
 . (Join-Path $PSScriptRoot 'ReviewBrief.ps1')
 . (Join-Path $PSScriptRoot 'ReviewDiff.ps1')
 . (Join-Path $PSScriptRoot 'DesktopDiff.ps1')
+. (Join-Path $PSScriptRoot 'RoundtableUi.ps1')
 
 function Show-PoeDesktopEmpty {
     param([string]$Heading, [string]$Description)
@@ -84,6 +85,7 @@ function Show-PoeDesktopEmpty {
     $controls.DigestText.Text = '—'
     $controls.CheckText.Text = $Description
     $controls.ContextStatus.Text = $Heading
+    Reset-PoeRoundtableSelection
 }
 
 function Clear-PoeDesktopContext {
@@ -133,6 +135,7 @@ function Show-PoeDesktopBrief {
             $controls.Files.SelectedIndex = 0
         }
         $controls.ContextStatus.Text = "Snapshot loaded · $($controls.ScopePicker.SelectedItem.Content)"
+        Reset-PoeRoundtableSelection
     }
     catch {
         Show-PoeDesktopEmpty 'Preview unavailable' 'Could not prepare the review context.'
@@ -371,6 +374,7 @@ new file mode 100644
         throw 'Switching repositories retained the previous review context.'
     }
 
+    $roundtablePoll.Stop()
     'Poe Desktop layout check passed.'
     return
 }

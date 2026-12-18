@@ -1,10 +1,10 @@
 # Desktop Roundtable host
 
-This development milestone exercises the in-process host and private history with two offline reviewers. The desktop window does not start this host yet. The installed Alpha room, its synthetic seats, and the isolated Windows pilot retain their existing profiles.
+The packaged window opens a foreground host over private standard streams when you visit Roundtable or History. The production host has no enrolled reviewers. A separate test executable exercises the same session with two offline reviewers. The installed Alpha room, its synthetic seats, and the isolated Windows pilot retain their existing profiles.
 
 ## Run the offline journey
 
-From the root of a trusted checkout with .NET 10, Git and PowerShell 7.4 or later, use a normal user account. The Git journey requires the desktop reader from #188 in the same checkout. The host-only checks run independently.
+From the root of a trusted checkout with .NET 10, Git and PowerShell 7.4 or later, use a normal user account. The session test creates its own disposable repository and test host. It does not need any CLI login.
 
 ```powershell
 dotnet build tests/Poe.Collaboration.Integration.Tests -c Release
@@ -13,9 +13,21 @@ dotnet run --no-build -c Release --project tests/Poe.Collaboration.Integration.T
 if ($LASTEXITCODE) { throw 'Host checks failed' }
 pwsh -NoProfile -File ./tests/Desktop/GitRoom.ps1
 if ($LASTEXITCODE) { throw 'Combined drill failed' }
+dotnet run --project tests/Poe.Desktop.Host.Tests -c Release
+if ($LASTEXITCODE) { throw 'Session drill failed' }
+# Windows only
+pwsh -NoProfile -NonInteractive -STA -File ./tests/Desktop/SessionUi.ps1
+if ($LASTEXITCODE) { throw 'Session controls failed' }
 ```
 
 The combined drill creates a disposable repository and stages an inclusive upper bound in place of an exclusive comparison. It leaves a second change unstaged and a private file untracked. Only the staged change should appear in the five turns. The reviewers are deterministic test implementations of INativeSeat. The drill checks the approved context in each turn, reopens synthesis without providers, verifies the index and tracked file hashes and removes the fixture. It cannot validate a real model's ability to find the defect.
+
+## Closing, reopening and held reviewers
+
+- Closing the window during a turn keeps it open with "Finishing the current turn before closing". Nothing new is sent. Once the turn settles, the window ends the host's input. The host pauses a running review and exits, and then the window closes. Closing again detaches straight away.
+- Only one host can use a private history at a time. A second host exits with code 5 before reading any request. The window sends the same request again once a second for up to two minutes, then asks you to close the other window.
+- If the host is stopped by force during a turn (Task Manager, a crash or a restart), the result of that turn is unknown. On reopening, the review is paused and only cancel is available. That reviewer is shown as held, with a plain explanation. Poe never sends the uncertain turn again, and this version has no way to release the hold.
+- The window shows plain sentences instead of internal reason codes. The follow-up panel says that both reviewers receive a follow-up word for word.
 
 ## Integration requirements
 
@@ -25,4 +37,4 @@ The combined drill creates a disposable repository and stages an inclusive upper
 - Start with two independent assessments. Each participant then replies to the other's assessment before synthesis. The host limits each turn to 45 seconds and the room to five scheduled turns with at most eight attempts including confirmed interruptions. An uncertain launch stays quarantined. Steer a paused room explicitly before resuming. Reopen saved history without reissuing completed work.
 - Before enabling any provider, wire the attended approval callback to previously recorded consent for that exact turn. Refuse unknown eligibility, changed context, unsupported client capabilities and unverified billing. Never block a provider approval callback on a user dialog.
 
-Desktop UI controls, production seat provisioning, interactive Windows 11 installation and authorized live review remain release checks. Green fixture tests do not enable a client.
+Production seat provisioning, interactive Windows 11 installation and authorized live review remain release checks. Green fixture tests do not enable a client.

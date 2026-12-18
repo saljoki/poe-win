@@ -1,0 +1,272 @@
+#Requires -Version 7.4
+# Run on Windows with pwsh -NoProfile -NonInteractive -STA -File tests/Desktop/SessionUi.ps1.
+# The fixture loads the same WPF controls without starting the sidecar or opening an interactive window.
+. (Join-Path $PSScriptRoot '../../src/Poe.Desktop/Start-PoeDesktop.ps1') -CheckLayout
+
+$roundtablePoll.Stop()
+$sessionFixture = [pscustomobject]@{
+    Requests = [Collections.Generic.List[System.Collections.IDictionary]]::new()
+    Answers = [Collections.Generic.Queue[object]]::new()
+    Reply = $null
+    HostRunning = $false
+    StdinClosed = $false
+    Closed = $false
+}
+$window.add_Closed({ $sessionFixture.Closed = $true })
+function Start-PoeRoundtableExchange {
+    param([System.Collections.IDictionary]$Request)
+    $sessionFixture.Requests.Add($Request)
+    if (!$sessionFixture.Answers.Count) {
+        throw "Unexpected fixture request: $($Request.op)"
+    }
+    $response = $sessionFixture.Answers.Dequeue()
+    if ($Request.op -ne $response.Op) { throw "Expected $($response.Op), received $($Request.op)." }
+    $sessionFixture.Reply = $response.Answer
+}
+function Receive-PoeRoundtableExchange {
+    $response = $sessionFixture.Reply
+    $sessionFixture.Reply = $null
+    $response
+}
+function Test-PoeRoundtableHostRunning { $sessionFixture.HostRunning }
+function Stop-PoeRoundtableHost { $sessionFixture.StdinClosed = $true }
+
+function Click-SessionFixture {
+    param($Button)
+    $Button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+}
+function Stage-SessionReply {
+    param([string]$Op, $Reply)
+    $sessionFixture.Answers.Enqueue([pscustomobject]@{ Op = $Op; Answer = $Reply })
+}
+function Assert-SessionFixture {
+    param([bool]$Condition, [string]$Failure)
+    if (!$Condition) { throw $Failure }
+}
+function New-SessionFixturePreview {
+    [pscustomobject]@{ ok = $true; preview = [pscustomobject]@{
+        digest = 'a' * 64
+        context = $controls.BriefText.Text
+        brief = 'Find incorrect behavior and missing tests.'
+        recipients = @('Claude Code / Reviewer A', 'Codex / Reviewer B')
+        sharing = 'room-only-after-independent-assessments'
+        turns = 5
+        turnSeconds = 45
+        deadlineMinutes = 10
+        maxAttempts = 8
+    } }
+}
+function New-SessionFixtureRoom {
+    param([string]$State, [long]$Version, [string[]]$Actions, [object[]]$Messages = @(), [string]$Id = 'fixture-room',
+        [string]$Reason = '')
+    [pscustomobject]@{ ok = $true; room = [pscustomobject]@{
+        id = $Id; title = 'Fixture review'; state = $State; version = $Version
+        reason = $Reason; actions = $Actions; messages = $Messages
+    } }
+}
+function New-SessionFixtureAgent {
+    param([string]$Id, [string]$Provider, [bool]$Ready = $true, [bool]$Held = $false, [string]$Note = '')
+    [pscustomobject]@{ id = $Id; provider = $Provider; model = 'Fixture'; ready = $Ready
+        reason = $(if ($Ready) { 'Ready' } else { 'Unknown' }); held = $Held; note = $Note }
+}
+
+$controls.ScopePicker.SelectedIndex = 0
+Click-SessionFixture $controls.LoadContext
+Assert-SessionFixture ($state.Pending.Result.AsyncWaitHandle.WaitOne(10000)) 'The session fixture could not load Git changes.'
+Complete-PoeLoad
+Assert-SessionFixture ($sessionFixture.Requests.Count -eq 0) 'Local review opened the sidecar.'
+
+# A closed window's host can still be settling its turn. The new window waits and sends the same request again.
+Stage-SessionReply status 'busy'
+$controls.ReviewTabs.SelectedItem = $controls.RoundtableTab
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($roundtable.Request.Op -eq 'status' -and $roundtable.Request.RetryAt -gt 0 -and !$roundtable.Disconnected -and
+    $controls.SessionStatus.Text -like 'Another Poe Desktop window is finishing a review turn*' -and
+    !$controls.RefreshParticipants.IsEnabled) 'A busy host was reported as a failure or left the controls enabled.'
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($sessionFixture.Requests.Count -eq 1) 'The busy request was resent before the retry delay.'
+$roundtable.Request.RetryAt = 1
+Stage-SessionReply status ([pscustomobject]@{ ok = $true; agents = @(); history = @() })
+Complete-PoeRoundtableRequest
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($sessionFixture.Requests.Count -eq 2 -and $roundtable.Loaded -and $null -eq $roundtable.Request -and
+    $controls.SessionStatus.Text -notlike '*finishing*') 'The window did not reconnect after the busy host exited.'
+Assert-SessionFixture ($sessionFixture.Requests[-1].op -eq 'status' -and
+    !$controls.PreviewSession.IsEnabled -and $controls.ParticipantStatus.Text -like '*Live participants are disabled*' -and
+    $controls.BriefText.Text.Contains('+debugger;')) 'The disabled roster blocked local review or enabled sharing.'
+
+$heldNote = 'Held: a turn ended without a confirmed result, so Poe will not send it again. Cancel any paused review that uses this reviewer.'
+Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @(
+    New-SessionFixtureAgent claude 'Claude Code' -Ready $false -Held $true -Note $heldNote
+    New-SessionFixtureAgent codex Codex
+) })
+Click-SessionFixture $controls.RefreshParticipants
+Complete-PoeRoundtableRequest
+$heldOption = $controls.Participants.Children[0]
+Assert-SessionFixture (!$heldOption.IsEnabled -and $heldOption.Content.Text -ceq "Claude Code · Fixture`n$heldNote" -and
+    [Windows.Automation.AutomationProperties]::GetName($heldOption) -ceq $heldOption.Content.Text -and
+    $controls.Participants.Children[1].Content.Text -ceq 'Codex · Fixture' -and
+    $controls.ParticipantStatus.Text -like 'A reviewer is held*' -and !$controls.PreviewSession.IsEnabled) 'A held participant was selectable or shown without its explanation.'
+
+$agents = @(
+    New-SessionFixtureAgent claude 'Claude Code'
+    New-SessionFixtureAgent codex Codex
+)
+Stage-SessionReply status ([pscustomobject]@{ ok = $true; agents = $agents; history = @() })
+Click-SessionFixture $controls.RefreshParticipants
+Complete-PoeRoundtableRequest
+$controls.Participants.Children[0].IsChecked = $true
+Assert-SessionFixture (!$controls.PreviewSession.IsEnabled) 'One participant was sufficient to preview sharing.'
+$controls.Participants.Children[1].IsChecked = $true
+Assert-SessionFixture $controls.PreviewSession.IsEnabled 'The selected pair did not enable the sharing preview.'
+
+Stage-SessionReply preview (New-SessionFixturePreview)
+Click-SessionFixture $controls.PreviewSession
+$controls.FocusInput.Text = 'Check fixture behavior'
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($controls.SessionApproval.Visibility -eq 'Collapsed' -and !$controls.StartSession.IsEnabled) 'A late preview survived a focus change.'
+
+Stage-SessionReply preview (New-SessionFixturePreview)
+Click-SessionFixture $controls.PreviewSession
+Complete-PoeRoundtableRequest
+Update-FixtureLayout
+Assert-SessionFixture ($controls.ApprovalContext.ActualHeight -gt 0 -and
+    $controls.ApprovalContext.Text -ceq $controls.BriefText.Text -and
+    $controls.ApprovalRecipients.Text -like '*Claude Code*Codex*' -and
+    $controls.ApprovalBrief.Text -ceq 'Find incorrect behavior and missing tests.' -and
+    $controls.ApprovalLimits.Text -like '*5 turns*45s*10 min*8 attempts*' -and
+    !$controls.ApproveSession.IsChecked -and !$controls.StartSession.IsEnabled) 'The consent view omitted context, recipients, limits or explicit approval.'
+$request = $sessionFixture.Requests[-1]
+Assert-SessionFixture ($request.context -ceq $controls.BriefText.Text -and $request.scope -ceq 'WorkingTree' -and
+    $request.focus -ceq 'Check fixture behavior' -and ($request.agents -join ',') -ceq 'claude,codex') 'The preview request differed from the visible selection.'
+Click-SessionFixture $controls.StartSession
+Assert-SessionFixture ($sessionFixture.Requests[-1].op -eq 'preview') 'The start button dispatched without consent.'
+$controls.ApproveSession.IsChecked = $true
+Assert-SessionFixture $controls.StartSession.IsEnabled 'Explicit checkbox approval did not enable the start button.'
+$controls.FocusInput.Text = 'Updated focus'
+Assert-SessionFixture (!$controls.StartSession.IsEnabled -and !$controls.ApproveSession.IsChecked -and
+    !$controls.ApprovalContext.Text) 'Changing the brief retained the previous consent.'
+
+Stage-SessionReply preview (New-SessionFixturePreview)
+Click-SessionFixture $controls.PreviewSession
+Complete-PoeRoundtableRequest
+$controls.ApproveSession.IsChecked = $true
+Stage-SessionReply start ([pscustomobject]@{ ok = $false; error = 'Snapshot changed. Refresh the changes.' })
+Click-SessionFixture $controls.StartSession
+Complete-PoeRoundtableRequest
+Assert-SessionFixture (!$controls.StartSession.IsEnabled -and !$roundtable.Active -and
+    $controls.SessionStatus.Text -like '*Snapshot changed*') 'A stale start request retained approval or armed dispatch.'
+
+Stage-SessionReply preview (New-SessionFixturePreview)
+Click-SessionFixture $controls.PreviewSession
+Complete-PoeRoundtableRequest
+$controls.ApproveSession.IsChecked = $true
+Stage-SessionReply start (New-SessionFixtureRoom Running 1 @('step','pause','cancel'))
+Click-SessionFixture $controls.StartSession
+Assert-SessionFixture ($sessionFixture.Requests[-1].digest -ceq ('a' * 64)) 'Start did not use the approved digest.'
+Complete-PoeRoundtableRequest
+
+$assessment = [pscustomobject]@{ author = 'Claude Code'; kind = 'Assessment'; text = 'Inspect the fixture condition.'; disagreements = @() }
+Assert-SessionFixture ($controls.SteerPanel.Visibility -eq 'Collapsed') 'A running review offered follow-up focus.'
+Stage-SessionReply step (New-SessionFixtureRoom Running 2 @('step','pause','cancel') @($assessment))
+Stage-SessionReply pause (New-SessionFixtureRoom Paused 3 @('resume','steer','cancel') @($assessment))
+$roundtable.NextStep = 0
+Complete-PoeRoundtableRequest
+Click-SessionFixture $controls.PauseSession
+Assert-SessionFixture ($roundtable.Queued -eq 'pause' -and $sessionFixture.Requests[-1].op -eq 'step') 'Pause raced with the in-flight turn.'
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($sessionFixture.Requests[-1].op -eq 'pause' -and $sessionFixture.Requests[-1].version -eq 2) 'Pause used the version from before the settled turn.'
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($controls.SessionMessageText.Text -like '*Claude Code*Assessment*Inspect the fixture condition*' -and
+    !$roundtable.Active) 'The review did not show the attributed assessment after pausing.'
+Update-FixtureLayout
+Assert-SessionFixture ($controls.SteerPanel.Visibility -eq 'Visible' -and $controls.SteerNote.ActualHeight -gt 0 -and
+    $controls.SteerNote.Text -like 'Both reviewers receive your follow-up word for word*private history*') 'The follow-up panel did not explain who receives the text.'
+
+Stage-SessionReply steer (New-SessionFixtureRoom Paused 4 @('resume','steer','cancel') @($assessment))
+$controls.SteerText.Text = 'Check the boundary case'
+Click-SessionFixture $controls.SteerSession
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($sessionFixture.Requests[-1].text -ceq 'Check the boundary case' -and
+    !$controls.SteerText.Text -and !$roundtable.Active) 'Saving follow-up focus dispatched or retained the sent input.'
+Stage-SessionReply resume (New-SessionFixtureRoom Running 5 @('step','pause','cancel') @($assessment))
+Click-SessionFixture $controls.ResumeSession
+Complete-PoeRoundtableRequest
+Assert-SessionFixture $roundtable.Active 'The explicit resume did not re-arm stepping.'
+Stage-SessionReply cancel (New-SessionFixtureRoom Cancelled 6 @() @($assessment))
+Click-SessionFixture $controls.CancelSession
+Complete-PoeRoundtableRequest
+Assert-SessionFixture (!$roundtable.Active -and $controls.SessionStatus.Text -eq 'Cancelled') 'Cancel left dispatch armed.'
+
+$history = @([pscustomobject]@{ id = 'saved-room'; title = 'Saved review'; state = 'Paused' })
+Stage-SessionReply status ([pscustomobject]@{ ok = $true; agents = @(); history = $history })
+$controls.ReviewTabs.SelectedItem = $controls.HistoryTab
+Complete-PoeRoundtableRequest
+Update-FixtureLayout
+$controls.SessionHistory.SelectedIndex = 0
+$synthesis = [pscustomobject]@{
+    author = 'Codex'; kind = 'Synthesis'; text = 'The boundary case needs coverage.'
+    disagreements = @('Claude Code and Codex disagree on severity.')
+}
+Stage-SessionReply get (New-SessionFixtureRoom Paused 7 @('resume','cancel') @($assessment,$synthesis) 'saved-room')
+Click-SessionFixture $controls.OpenSession
+Complete-PoeRoundtableRequest
+$roundtable.NextStep = 0
+Complete-PoeRoundtableRequest
+Assert-SessionFixture (!$roundtable.Active -and $sessionFixture.Requests[-1].op -ceq 'get' -and
+    $sessionFixture.Requests[-1].id -ceq 'saved-room' -and $controls.ReviewTabs.SelectedItem -eq $controls.RoundtableTab -and
+    $controls.SessionMessageText.Text -like '*Codex*Synthesis*Remaining disagreements*disagree on severity*') 'History did not reopen the attributed synthesis without dispatching.'
+
+# Reasons are plain language. A code that reaches the window is never shown.
+$unknown = "Claude's turn ended without a confirmed result. That reviewer is held and nothing will be sent again. Only cancel is available."
+foreach ($case in @(
+    @{ Reason = 'peer.turnUnknown'; Actions = @('cancel'); Expected = 'Paused · Only cancel is available.' }
+    @{ Reason = 'peer.hostStopped'; Actions = @('resume','steer','cancel'); Expected = 'Paused · Resume to continue, or cancel.' }
+    @{ Reason = $unknown; Actions = @('cancel'); Expected = "Paused · $unknown" }
+)) {
+    Stage-SessionReply get (New-SessionFixtureRoom Paused 8 $case.Actions @($assessment) 'saved-room' -Reason $case.Reason)
+    Click-SessionFixture $controls.OpenSession
+    Complete-PoeRoundtableRequest
+    Assert-SessionFixture ($controls.SessionStatus.Text -ceq $case.Expected -and $controls.SessionStatus.Text -notlike '*peer.*' -and
+        ($controls.ResumeSession.Visibility -eq 'Visible') -eq ($case.Actions -contains 'resume')) "The window showed $($case.Reason) without plain language."
+}
+
+# Closing during a turn keeps the window until the turn settles and the host has stopped. Nothing new is sent.
+Stage-SessionReply get (New-SessionFixtureRoom Paused 9 @('resume','steer','cancel') @($assessment) 'saved-room')
+Click-SessionFixture $controls.OpenSession
+Complete-PoeRoundtableRequest
+Stage-SessionReply resume (New-SessionFixtureRoom Running 10 @('step','pause','cancel') @($assessment) 'saved-room')
+Click-SessionFixture $controls.ResumeSession
+Complete-PoeRoundtableRequest
+Stage-SessionReply step (New-SessionFixtureRoom Running 11 @('step','pause','cancel') @($assessment,$synthesis) 'saved-room')
+$roundtable.NextStep = 0
+Complete-PoeRoundtableRequest
+$sent = $sessionFixture.Requests.Count
+$sessionFixture.HostRunning = $true
+Assert-SessionFixture ($sessionFixture.Requests[-1].op -eq 'step' -and $null -ne $roundtable.Request) 'The close fixture did not start a turn.'
+$window.Close()
+Assert-SessionFixture (!$sessionFixture.Closed -and $roundtable.Closing -and !$roundtable.Active -and !$sessionFixture.StdinClosed -and
+    $controls.SessionStatus.Text -ceq 'Finishing the current turn before closing. Nothing new will be sent.' -and
+    !$controls.PauseSession.IsEnabled -and !$controls.CancelSession.IsEnabled) 'Closing during a turn did not wait for it or left controls enabled.'
+Complete-PoeRoundtableRequest
+$roundtable.NextStep = 0
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($sessionFixture.StdinClosed -and !$sessionFixture.Closed -and $sessionFixture.Requests.Count -eq $sent -and
+    !$roundtable.Active -and $controls.SessionStatus.Text -ceq 'Saving the review before closing…') 'The window dispatched again or did not end host input after the turn settled.'
+Complete-PoeRoundtableRequest
+Assert-SessionFixture (!$sessionFixture.Closed) 'The window closed before the host stopped.'
+$sessionFixture.HostRunning = $false
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($sessionFixture.Closed -and $sessionFixture.Requests.Count -eq $sent) 'The window did not close once the host stopped.'
+
+# The busy retry is bounded. This reuses the closed fixture's state with a zero retry window.
+$roundtable.Disconnected = $false
+$roundtable.Closing = $false
+$roundtableRetryMilliseconds = 0
+Stage-SessionReply status 'busy'
+Send-PoeRoundtableRequest @{ op = 'status' }
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($roundtable.Disconnected -and $null -eq $roundtable.Request -and
+    $controls.SessionStatus.Text -like 'Another Poe Desktop window is still using private history*') 'A busy host was retried without a bound.'
+
+'Poe Desktop session layout and interaction checks passed.'

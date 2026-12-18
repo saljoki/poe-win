@@ -104,7 +104,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
                 _ => Availability(status)
             };
             result.Add(new(seat.Seat.AgentId, seat.Approved.ProviderId, seat.Approved.ModelId, seat.Seat.Provider,
-                status?.Entry.Revision ?? 0, availability));
+                status?.Entry.Revision ?? 0, availability, hold is not null));
         }
         return result.ToImmutable();
     }
