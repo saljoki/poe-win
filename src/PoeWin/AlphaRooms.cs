@@ -24,7 +24,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     const string Disabled = "Unavailable in this Alpha Rooms profile.";
     const int MaxTurnsSeconds = 45;
     internal const int MaxOperatorTextBytes = 4096;
-    static readonly ICollaborationModeStrategy Strategy = ModeStrategyRegistry.Default.Resolve(StrategyRef.Roundtable);
+    static readonly ICollaborationModeStrategy Strategy = RoundtableSchedule.Strategy;
     static readonly ImmutableArray<Capability> TurnCapabilities = [Capability.StructuredResponse];
     static readonly (Guid Agent, Guid Provider)[] FixtureIds =
     [
@@ -67,8 +67,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
 
     internal async Task InitializeAsync(CancellationToken ct)
     {
-        registryDb = OpenPrivateDatabase(data, "alpha-registry.sqlite");
-        usageDb = OpenPrivateDatabase(data, "alpha-usage.sqlite");
+        registryDb = RoomHostFiles.OpenPrivateDatabase(data, "alpha-registry.sqlite");
+        usageDb = RoomHostFiles.OpenPrivateDatabase(data, "alpha-usage.sqlite");
         registry = new AgentInventory(registryDb, owner.ActorId,
             id => seats.TryGetValue(id, out var seat) ? seat.Enrollment : null, SecretScan.Matches, 3);
         usage = new UsageLedger(usageDb);
@@ -84,37 +84,6 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
             if (enrolled.Revision == 1 && !enrolled.Enabled)
                 await registry.SetEnabledAsync(owner, agentId, enrolled.Revision, true, ct);
         }
-    }
-
-    static SqliteConnection OpenPrivateDatabase(string directory, string name)
-    {
-        foreach (string suffix in new[] { "", "-wal", "-shm", "-journal" })
-        {
-            var file = new FileInfo(Path.Combine(directory, name + suffix));
-            try
-            {
-                if ((File.GetAttributes(file.FullName) & FileAttributes.Directory) != 0)
-                    throw new UnauthorizedAccessException("Unexpected Alpha Rooms data entry.");
-                RoomsPilot.CheckPrivate(file);
-                SyntheticReport.RequireSingleLink(file.FullName);
-            }
-            catch (FileNotFoundException) { }
-        }
-        string path = Path.Combine(directory, name);
-        if (!OperatingSystem.IsWindows() && !File.Exists(path))
-        {
-            using var privateFile = new FileStream(path, new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew, Access = FileAccess.Write,
-                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-            });
-        }
-        var database = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = path, Pooling = false, DefaultTimeout = 5
-        }.ToString());
-        try { database.Open(); return database; }
-        catch { database.Dispose(); throw; }
     }
 
     internal async Task<AlphaRoomSnapshot> CreateAsync(Caller caller, Guid key, string title, string brief,
@@ -314,43 +283,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     static bool HasUnsuccessfulSettlement(PeerState state) =>
         state.Items.Any(i => i.State == PeerItemState.Settled && i.Status != TurnStatus.Success);
 
-    static Slot? NextSlot(RoomSpec spec, PeerState state)
-    {
-        var settled = ImmutableArray.CreateBuilder<SettledSlot>();
-        foreach (var item in state.Items.Where(i => i.State == PeerItemState.Settled))
-        {
-            var slot = Strategy.Next(spec, settled.ToImmutable());
-            if (slot is null || item.Status != TurnStatus.Success || slot.AgentId != item.Item.To ||
-                Kind(slot.Purpose) != item.Item.Kind)
-                return null;
-            settled.Add(new(slot, TurnStatus.Success));
-        }
-        return Strategy.Next(spec, settled.ToImmutable());
-    }
-
-    static PeerWorkKind Kind(TurnPurpose purpose) => purpose switch
-    {
-        TurnPurpose.InitialAssessment => PeerWorkKind.Assessment,
-        TurnPurpose.PeerReply => PeerWorkKind.Question,
-        TurnPurpose.Synthesis => PeerWorkKind.Synthesis,
-        _ => throw new ContractException(ErrorCode.InvalidState)
-    };
-
-    static PeerSchedule? Schedule(AlphaRoomCreate room, PeerState state)
-    {
-        var slot = NextSlot(Spec(room), state);
-        if (slot?.Purpose == TurnPurpose.Synthesis)
-            return new(slot.AgentId, PeerWorkKind.Synthesis, Guid.Empty, null,
-                "Synthesize the room's assessments and peer discussion. Preserve unresolved disagreements.");
-        if (slot?.Purpose != TurnPurpose.PeerReply) return null;
-
-        // Each participant reviews the previous participant's assessment in seat order.
-        int index = state.Room.Seats.IndexOf(slot.AgentId);
-        var previous = state.Room.Seats[(index + state.Room.Seats.Length - 1) % state.Room.Seats.Length];
-        var parent = state.Items.Single(i => i.Item.Kind == PeerWorkKind.Assessment && i.Item.To == previous);
-        return new(slot.AgentId, PeerWorkKind.Question, Guid.Empty, parent.Item.ItemId,
-            "Respond to this participant's assessment and identify any remaining disagreement.");
-    }
+    static PeerSchedule? Schedule(AlphaRoomCreate room, PeerState state) =>
+        RoundtableSchedule.NextPeerWork(Spec(room), state);
 
     async Task<PeerOutcome> RunAsync(Guid agentId, PeerWork work, CancellationToken ct)
     {
@@ -362,8 +296,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
 
         var room = snapshot.Room;
         var spec = Spec(room, SyntheticTurnAuthority.RegistryWatermark(registry, owner));
-        var slot = NextSlot(spec, state);
-        if (slot?.AgentId != agentId || Kind(slot.Purpose) != work.Item.Kind || work.Item.To != agentId)
+        var slot = RoundtableSchedule.NextSlot(spec, state);
+        if (slot?.AgentId != agentId || RoundtableSchedule.Kind(slot.Purpose) != work.Item.Kind || work.Item.To != agentId)
             return Stop(TurnStatus.Denied, "host.slot_refused");
         var now = clock.GetUtcNow();
         var deadline = now.AddSeconds(spec.Limits.TurnTimeoutSeconds);

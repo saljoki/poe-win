@@ -234,6 +234,11 @@ public sealed class AlphaRoomService : IAlphaRoomService
     {
         Require(room is not null && room.RoomId != Guid.Empty && key != Guid.Empty);
         Require(room!.Title is { Length: <= 256 } && !string.IsNullOrWhiteSpace(room.Title) && room.Brief is { Length: <= 4096 });
+        if (room.HostBinding is { } binding)
+        {
+            AlphaRoomText.Validate(binding, Wire.MaxFrameBytes);
+            Screen(binding);
+        }
         Require(room.Mode == "roundtable" && room.DeadlineMinutes is >= 0 and <= 60);
         Require(!room.Participants.IsDefault && room.Participants.Length is >= 2 and <= 3);
         foreach (var participant in room.Participants)
