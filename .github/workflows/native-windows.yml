@@ -37,6 +37,23 @@ jobs:
           ./tests/Desktop/ReviewDiff.ps1
           pwsh -NoProfile -NonInteractive -STA -File ./src/Poe.Desktop/Start-PoeDesktop.ps1 -CheckLayout
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  operator-browser:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the browser driver
+        run: npm install --prefix "$RUNNER_TEMP/operator" --ignore-scripts --no-audit --no-fund playwright@1.56.1
+      - name: Exercise the operator console against offline fixtures
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/operator/node_modules"
+          CHROMIUM_EXECUTABLE="$(command -v google-chrome)" node --test tests/PoeWin.Tests/operator-console-browser.cjs
   portable:
     runs-on: ubuntu-latest
     steps:
