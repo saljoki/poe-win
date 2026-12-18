@@ -90,6 +90,55 @@ public sealed class AlphaRoomService : IAlphaRoomService
         return await store.AlphaAccountHoldAsync(accountId, ct);
     }
 
+    /// <summary>Unreleased holds on an account from the caller's rooms, including Unknown (#176).</summary>
+    public async Task<ImmutableArray<AlphaAccountHold>> GetAccountHoldsAsync(Caller owner, Guid accountId, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Require(accountId != Guid.Empty);
+        await RecoverAsync(ct);
+        return await store.AlphaAccountHoldsAsync(actor, accountId, ct);
+    }
+
+    /// <summary>The caller's appended release records for an account, oldest first.</summary>
+    public async Task<ImmutableArray<AlphaHoldRelease>> GetHoldReleasesAsync(Caller owner, Guid accountId, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Require(accountId != Guid.Empty);
+        await RecoverAsync(ct);
+        return await store.AlphaHoldReleasesAsync(actor, accountId, ct);
+    }
+
+    /// <summary>The original record for a retried release, or null. A changed request with the same key conflicts.</summary>
+    public async Task<AlphaHoldRelease?> FindHoldReleaseAsync(Caller owner, Guid idempotencyKey, AlphaHoldReleaseRequest request,
+        CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Require(idempotencyKey != Guid.Empty && request is not null);
+        await RecoverAsync(ct);
+        return await store.AlphaFindReleaseAsync(actor, idempotencyKey, request!, ct);
+    }
+
+    /// <summary>Every store guard for a release, without writing. The host calls it before touching the seat.</summary>
+    public async Task<AlphaAccountHold> CheckHoldReleaseAsync(Caller owner, AlphaHoldReleaseRequest request, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Require(request is not null);
+        await RecoverAsync(ct);
+        return await store.AlphaCheckReleaseAsync(actor, request!, clock.GetUtcNow(), ct);
+    }
+
+    /// <summary>Appends the owner's release of exactly one usage or sign-in hold (#176). The host must already have
+    /// cleared the A02 seat hold (UsageLimited) or read a fresh Ready status (AuthRequired); the store re-checks every
+    /// guard and the evidence in one transaction. Unknown is never released.</summary>
+    public async Task<AlphaHoldRelease> ReleaseHoldAsync(Caller owner, Guid idempotencyKey, AlphaHoldReleaseRequest request,
+        AlphaHoldEvidence evidence, CancellationToken ct)
+    {
+        var actor = Owner(owner);
+        Require(idempotencyKey != Guid.Empty && request is not null && evidence is not null);
+        await RecoverAsync(ct);
+        return await store.AlphaReleaseAsync(actor, idempotencyKey, request!, evidence!, clock.GetUtcNow(), ct);
+    }
+
     public async Task<AlphaRoomSnapshot> CommandAsync(Caller owner, Guid roomId, long expectedVersion, Guid idempotencyKey,
         AlphaRoomCommand command, string? note, CancellationToken ct)
     {

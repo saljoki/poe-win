@@ -11,6 +11,7 @@ using Poe.Contracts;
 using Poe.Contracts.V2;
 using Poe.Policy;
 using Poe.Providers;
+using Poe.Runtime.Windows.Collaboration;
 using Poe.Usage;
 
 namespace PoeWin;
@@ -32,6 +33,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         (new("de651a99-648c-4e4f-ab71-a1a142dc80a9"), new("8d591814-4b0e-454a-86ef-cc4ed66489a0"))
     ];
 
+    internal static Guid FixtureAgent(int index) => FixtureIds[index].Agent;
+
     readonly Caller owner;
     readonly Uri origin;
     readonly string data;
@@ -44,8 +47,10 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     AgentInventory registry = null!;
     UsageLedger usage = null!;
     readonly AlphaRoomService service;
+    readonly AlphaHoldRecovery holds;
 
     internal IAlphaRoomService Rooms => service;
+    internal AlphaHoldRecovery Holds => holds;
 
     internal AlphaRooms(Caller owner, Uri origin, string data, SqliteRoomStore store, AlphaHostHooks? hooks)
     {
@@ -56,6 +61,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         clock = hooks?.Clock ?? TimeProvider.System;
         service = new(store, new FixturePolicy(), Bind, SecretScan.Matches, clock, Schedule, AuthorizeStartAsync,
             cancelOnly: HasUnsuccessfulSettlement);
+        // Alpha composes no native seats yet (A01, #174), so production binds none; tests bind fixture seats to A02 records.
+        holds = new(owner, service, clock, hooks?.SeatAccounts ?? [], ProviderOf);
     }
 
     internal async Task InitializeAsync(CancellationToken ct)
@@ -110,9 +117,10 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                 seats.ContainsKey(p.AgentId) && inventory.TryGetValue(p.AgentId, out var entry) && entry.Enabled
                     ? entry : throw new ContractException(ErrorCode.Denied)).ToArray();
             revisions = [.. selected.Select(s => s.Revision)];
-            accounts = [.. selected.Select(s => s.ProviderId)];
-            foreach (var account in accounts)
+            accounts = [.. selected.Select(s => holds.AccountFor(s.AgentId, s.ProviderId))];
+            foreach (var account in selected.SelectMany(s => holds.AccountsFor(s.AgentId, s.ProviderId)))
                 if (await service.IsQuarantinedAsync(account, ct)) throw new ContractException(ErrorCode.Denied);
+            await RequireReadyAsync(participants, ct);
         }
 
         var room = new AlphaRoomCreate(key, title, participants, brief,
@@ -136,21 +144,32 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         foreach (var entry in entries)
         {
             if (!seats.TryGetValue(entry.AgentId, out var seat)) continue;
-            var hold = await service.GetHoldAsync(entry.ProviderId, ct);
+            var hold = await HoldAsync(entry, ct);
             AgentStatus? observed = null;
+            NativeSeatAvailability? native = null;
             if (entry.Enabled && hold is null)
             {
                 try { observed = await registry.InspectAsync(owner, entry.AgentId, ct); }
                 catch (ContractException) { }
+                native = await holds.AvailabilityAsync(entry.AgentId, ct);
             }
             var health = hold switch
             {
                 TurnStatus.UsageLimited => ProviderHealth.UsageLimited,
                 TurnStatus.AuthRequired => ProviderHealth.AuthRequired,
                 TurnStatus.Unknown => ProviderHealth.Unknown,
-                _ => observed?.Health
+                _ => native switch
+                {
+                    NativeSeatAvailability.AuthRequired => ProviderHealth.AuthRequired,
+                    NativeSeatAvailability.UsageHeld => ProviderHealth.UsageLimited,
+                    NativeSeatAvailability.Unknown => ProviderHealth.Unknown,
+                    NativeSeatAvailability.Denied => ProviderHealth.Denied,
+                    NativeSeatAvailability.Unavailable => ProviderHealth.Unavailable,
+                    _ => observed?.Health
+                }
             };
-            bool eligible = observed is { Health: ProviderHealth.Ready, Registration.Enabled: true, Registration.PolicyStatus: Entitlement.Permitted };
+            bool eligible = native is null or NativeSeatAvailability.Ready &&
+                observed is { Health: ProviderHealth.Ready, Registration.Enabled: true, Registration.PolicyStatus: Entitlement.Permitted };
             var authorization = eligible ? "permitted" : !entry.Enabled || health is ProviderHealth.Denied or ProviderHealth.AuthRequired
                 ? "denied" : "unverified";
             bool quotaHeld = hold == TurnStatus.Unknown || health == ProviderHealth.UsageLimited;
@@ -184,7 +203,9 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         foreach (var selection in Selections(room.Room))
         {
             if (!inventory.TryGetValue(selection.Participant.AgentId, out var entry) || !entry.Enabled ||
-                entry.Revision != selection.ExpectedRevision || await service.IsQuarantinedAsync(entry.ProviderId, ct))
+                entry.Revision != selection.ExpectedRevision ||
+                await HoldAsync(entry, ct) is not null ||
+                await holds.AvailabilityAsync(entry.AgentId, ct) is not (null or NativeSeatAvailability.Ready))
                 return controls;
         }
         if (state.State == PeerRoomState.Draft && (active ?? (await service.ListAsync(owner, ct)).Any(other =>
@@ -214,12 +235,42 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
             throw new ContractException(ErrorCode.InvalidState);
         foreach (var account in room.AccountIds)
             if (await service.IsQuarantinedAsync(account, ct)) throw new ContractException(ErrorCode.Denied);
+        // The seat may have been bound to a hold key, or re-enrolled, since the room was created (#176): check its accounts now.
+        var inventory = registry.List(owner, null, RoomApi.MaxPageSize).ToDictionary(s => s.AgentId);
+        foreach (var participant in room.Participants)
+            if (inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)
+                throw new ContractException(ErrorCode.Denied);
+        // Re-admission after a released sign-in hold needs a fresh Ready from every bound native seat (#176).
+        await RequireReadyAsync(room.Participants, ct);
         try
         {
             await registry.PrepareRosterAsync(owner, room.RoomId, Selections(room), ct);
         }
         catch (ContractException error) when (error.Code is ErrorCode.NotFound or ErrorCode.StaleVersion)
         { throw new ContractException(ErrorCode.Denied); }
+    }
+
+    // The strongest current hold on any account the seat is or was held under (#176).
+    async Task<TurnStatus?> HoldAsync(InventoryEntry entry, CancellationToken ct)
+    {
+        TurnStatus? strongest = null;
+        foreach (var account in holds.AccountsFor(entry.AgentId, entry.ProviderId))
+            if (await service.GetHoldAsync(account, ct) is { } hold && Rank(hold) > Rank(strongest)) strongest = hold;
+        return strongest;
+        static int Rank(TurnStatus? hold) => hold switch
+        {
+            TurnStatus.Unknown => 3, TurnStatus.AuthRequired => 2, TurnStatus.UsageLimited => 1, _ => 0
+        };
+    }
+
+    Guid? ProviderOf(Guid agentId) =>
+        registry?.List(owner, null, RoomApi.MaxPageSize).FirstOrDefault(s => s.AgentId == agentId)?.ProviderId;
+
+    async Task RequireReadyAsync(IEnumerable<Participant> participants, CancellationToken ct)
+    {
+        foreach (var participant in participants)
+            if (await holds.AvailabilityAsync(participant.AgentId, ct) is not (null or NativeSeatAvailability.Ready))
+                throw new ContractException(ErrorCode.Denied);
     }
 
     static ImmutableArray<AgentSelection> Selections(AlphaRoomCreate room) =>
@@ -430,7 +481,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
 }
 
 internal sealed record AlphaHostHooks(Func<IProviderAdapter, IProviderAdapter>? Decorate = null,
-    Func<AlphaDispatch, CancellationToken, Task>? BeforeDispatch = null, TimeProvider? Clock = null);
+    Func<AlphaDispatch, CancellationToken, Task>? BeforeDispatch = null, TimeProvider? Clock = null,
+    IReadOnlyList<IAlphaSeatAccount>? SeatAccounts = null);
 
 internal sealed record AlphaDispatch(PeerWork Work, TurnRequest Request, AgentInventory Registry, InMemoryGrantAuthority Grants,
     UsageLedger Usage, Caller Owner);

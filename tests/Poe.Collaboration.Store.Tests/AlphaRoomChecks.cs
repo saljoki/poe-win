@@ -12,6 +12,7 @@ internal static partial class Program
         await AlphaTranscript(3);
         await AlphaRecovery();
         await AlphaAccountHolds();
+        await AlphaHoldReleases();
         await AlphaLateAndConfirmedStops();
         await AlphaCommandBoundaries();
         await VerifyAlphaGuards();

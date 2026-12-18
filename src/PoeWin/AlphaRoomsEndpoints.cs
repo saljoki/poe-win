@@ -119,6 +119,41 @@ internal static class AlphaRoomsEndpoints
                 return Envelope(await ViewAsync(host, room, h.RequestAborted));
             });
         }
+        MapAccountHolds(group, host);
+    }
+
+    // #176: the owner's verified release of one usage or sign-in hold. Only in this group, so it has the same loopback,
+    // Host, operator-certificate, Origin and X-Poe-Operator checks as every other Alpha command. The body carries the
+    // owner's attestation; the host supplies the seat key, the clearance, the evidence and every check.
+    static void MapAccountHolds(RouteGroupBuilder group, AlphaRooms host)
+    {
+        group.MapGet("/account-holds", (Delegate)(async (HttpContext h) =>
+            Envelope(new { accounts = await host.Holds.ListAsync(Actor(h), h.RequestAborted) })));
+        group.MapPost("/account-holds/release", (Delegate)(async (HttpContext h) =>
+        {
+            var input = await ReadAsync<ReleaseRequest>(h);
+            var reason = input.Reason switch
+            {
+                "usageLimited" => AlphaHoldReason.UsageLimited,
+                "authRequired" => AlphaHoldReason.AuthRequired,
+                _ => throw new ContractException(ErrorCode.InvalidInput)
+            };
+            if (input.IdempotencyKey == Guid.Empty || input.RoomId == Guid.Empty || input.Sequence is < 1 or > Wire.MaxExactInteger ||
+                (reason == AlphaHoldReason.UsageLimited ? input.SignInConfirmed is not null : input.LimitResetObservedUtc is not null))
+                throw new ContractException(ErrorCode.InvalidInput);
+            var (release, account) = await host.Holds.ReleaseAsync(Actor(h), input.IdempotencyKey,
+                new(input.AccountKey, input.RoomId, input.Sequence, reason, input.LimitResetObservedUtc, input.SignInConfirmed ?? false),
+                h.RequestAborted);
+            return Envelope(new
+            {
+                release = new
+                {
+                    release.Sequence, roomId = release.Request.RoomId, holdSequence = release.Request.Sequence,
+                    reason = Code(release.Request.Reason), release.AgentId, release.HeldUtc, release.ReleasedUtc
+                },
+                account
+            });
+        }));
     }
 
     static Caller Actor(HttpContext h) => (Caller)h.Items[typeof(Caller)]!;
@@ -220,5 +255,8 @@ internal static class AlphaRoomsEndpoints
         [property: JsonRequired] string Brief, [property: JsonRequired] string Mode,
         [property: JsonRequired] ImmutableArray<Participant> Participants, [property: JsonRequired] int DeadlineMinutes);
     sealed record CommandRequest([property: JsonRequired] Guid IdempotencyKey, [property: JsonRequired] long ExpectedRevision, string? Text);
+    sealed record ReleaseRequest([property: JsonRequired] Guid IdempotencyKey, [property: JsonRequired] string AccountKey,
+        [property: JsonRequired] Guid RoomId, [property: JsonRequired] long Sequence, [property: JsonRequired] string Reason,
+        DateTimeOffset? LimitResetObservedUtc = null, bool? SignInConfirmed = null);
     sealed record TranscriptMessage(long Sequence, string Kind, Guid? AgentId, Guid? ToAgentId, string Text, DateTimeOffset AtUtc);
 }

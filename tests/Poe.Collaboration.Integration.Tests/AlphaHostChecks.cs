@@ -196,7 +196,7 @@ internal static class AlphaHostChecks
         finally { Directory.Delete(data, true); }
     }
 
-    sealed class InMemoryServer : IServer
+    internal sealed class InMemoryServer : IServer
     {
         public IFeatureCollection Features { get; } = new FeatureCollection();
         public Func<IFeatureCollection, Task> Dispatch { get; private set; } = null!;

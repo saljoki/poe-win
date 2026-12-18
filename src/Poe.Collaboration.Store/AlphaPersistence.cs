@@ -37,6 +37,15 @@ public sealed partial class SqliteRoomStore
                       OR (type='trigger' AND name IN ('alpha_events_replace','alpha_events_update','alpha_events_delete') AND tbl_name='alpha_events')
                       OR (type='trigger' AND name='alpha_guard_legacy_slot' AND tbl_name='rooms')
                     """) == 10, ErrorCode.Unavailable);
+                ApplySchema(q, "alpha-holds.sql");
+                Require(q.Number("""
+                    SELECT count(*) FROM sqlite_schema WHERE
+                      (type='table' AND name IN ('alpha_holds','alpha_releases'))
+                      OR (type='index' AND name IN ('alpha_holds_account','alpha_holds_seat') AND tbl_name='alpha_holds')
+                      OR (type='trigger' AND name IN ('alpha_holds_update','alpha_holds_delete') AND tbl_name='alpha_holds')
+                      OR (type='trigger' AND name IN ('alpha_releases_replace','alpha_releases_update','alpha_releases_delete')
+                          AND tbl_name='alpha_releases')
+                    """) == 9, ErrorCode.Unavailable);
                 return true;
             });
         }
@@ -227,13 +236,19 @@ public sealed partial class SqliteRoomStore
         throw new ContractException(ErrorCode.Unavailable);
     }
 
-    static bool AlphaSeatQuarantined(Queries q, AlphaRoomCreate config, Guid seat) =>
-        q.Number("SELECT EXISTS(SELECT 1 FROM alpha_quarantine WHERE (kind=0 AND id=$1) OR (kind=1 AND id=$2))",
-            seat, AlphaAccount(config, seat)) != 0;
+    // #176: a seat is held by any unreleased hold on the seat or its account, or by a legacy index row that no retained
+    // settlement explains (never released).
+    static bool AlphaSeatQuarantined(Queries q, AlphaRoomCreate config, Guid seat)
+    {
+        var account = AlphaAccount(config, seat);
+        return q.Number($"SELECT EXISTS(SELECT 1 FROM alpha_holds h WHERE (h.seat=$1 OR h.account=$2) AND {AlphaUnreleased})",
+            seat, account) != 0 || AlphaUnexplained(q, seat, account);
+    }
 
     // Keep the old seat (0) and account (1) rows so a rollback still enforces every
     // hold. Reason rows are ordered by precedence: usage (2), sign-in (3),
     // uncertain execution (4). An older usage stop must never hide an Unknown.
+    // alpha_holds names the settlement itself, so a release (#176) applies to that one hold only.
     static void AlphaRecordHold(Queries q, AlphaRoomCreate config, PeerState state, PeerEvent entry)
     {
         if (entry is not { Kind: PeerEventKind.Settled, ItemId: { } itemId,
@@ -248,16 +263,22 @@ public sealed partial class SqliteRoomStore
             q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(3,$1)", account);
         if (entry.Status == TurnStatus.Unknown)
             q.Execute("INSERT OR IGNORE INTO alpha_quarantine VALUES(4,$1)", account);
+        q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,
+            (long)AlphaReason(entry.Status.Value), entry.AtUtc.UtcTicks);
     }
 
     internal Task<TurnStatus?> AlphaAccountHoldAsync(Guid account, CancellationToken ct) => Transaction<TurnStatus?>(ct, false, q =>
-        q.Number("SELECT coalesce(max(kind),0) FROM alpha_quarantine WHERE id=$1 AND kind BETWEEN 1 AND 4", account) switch
+    {
+        long reason = AlphaUnexplained(q, null, account) ? (long)AlphaHoldReason.Unknown
+            : q.Number($"SELECT coalesce(max(reason),0) FROM alpha_holds h WHERE h.account=$1 AND {AlphaUnreleased}", account);
+        return reason switch
         {
-            3 => TurnStatus.AuthRequired,
-            2 => TurnStatus.UsageLimited,
-            1 or 4 => TurnStatus.Unknown,
+            (long)AlphaHoldReason.Unknown => TurnStatus.Unknown,
+            (long)AlphaHoldReason.AuthRequired => TurnStatus.AuthRequired,
+            (long)AlphaHoldReason.UsageLimited => TurnStatus.UsageLimited,
             _ => null
-        });
+        };
+    });
 
     internal bool AlphaCanDispatch(Guid owner, Guid roomId, Guid seat) => Transaction(CancellationToken.None, false, q =>
     {

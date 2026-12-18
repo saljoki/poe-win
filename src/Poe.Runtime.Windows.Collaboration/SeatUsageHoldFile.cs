@@ -31,7 +31,8 @@ public sealed record SeatHoldKey(NativeSeatProvider Provider, string AccountSid)
 
 // The owner's attestation for clearing a seat's hold: the plan's limit was seen to have reset after the hold and after every
 // unended launch began, and each unended launch (an Unknown turn, a crash, a failed write) was reviewed. It is content, not
-// authority: the host calls Clear only from its operator-authenticated route and never from a browser-supplied value.
+// authority: the host calls Clear only from its operator-authenticated route and never from a browser-supplied value. The
+// #176 release route reviews no launch: it passes UnendedLaunchesReviewed false to ClearWithoutUnendedLaunches.
 public sealed record SeatHoldClearance(SeatHoldKey Key, DateTimeOffset LimitResetObservedUtc, bool UnendedLaunchesReviewed, DateTimeOffset ClearedUtc);
 
 // A02 (#175): the durable per-seat usage hold, one file per seat key in a host-only directory outside the Rooms data
@@ -78,17 +79,28 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
 
     // Owner only (see SeatHoldClearance). The record must be readable and for this key; the reset must have been seen after
     // the hold was recorded and after every unended launch began, no later than the clearance, which is no later than now.
-    public static void Clear(string directory, SeatHoldKey key, SeatHoldClearance clearance, TimeProvider? clock = null)
+    public static void Clear(string directory, SeatHoldKey key, SeatHoldClearance clearance, TimeProvider? clock = null) =>
+        Clear(directory, key, clearance, clock, reviewed: true);
+
+    // #176 operator route: the owner reviewed no launch (UnendedLaunchesReviewed is false), so the record must have none.
+    // The check runs under the same per-key lock as the write, so a launch begun after the host's earlier read is never
+    // erased, whatever its BegunUtc or the clock. Otherwise the rules of Clear apply. Reviewing launches stays with Clear.
+    public static void ClearWithoutUnendedLaunches(string directory, SeatHoldKey key, SeatHoldClearance clearance,
+        TimeProvider? clock = null) => Clear(directory, key, clearance, clock, reviewed: false);
+
+    static void Clear(string directory, SeatHoldKey key, SeatHoldClearance clearance, TimeProvider? clock, bool reviewed)
     {
         ArgumentNullException.ThrowIfNull(clearance);
         var store = Open(directory, key, clock);
         var now = store.clock.GetUtcNow();
-        if (clearance.Key != store.Key || !clearance.UnendedLaunchesReviewed ||
+        if (clearance.Key != store.Key || clearance.UnendedLaunchesReviewed != reviewed ||
             clearance.LimitResetObservedUtc.Offset != TimeSpan.Zero || clearance.ClearedUtc.Offset != TimeSpan.Zero ||
             clearance.LimitResetObservedUtc > clearance.ClearedUtc || clearance.ClearedUtc > now)
             throw new ArgumentException("A hold is cleared only with the owner's clearance for this seat after a verified reset and review.");
         store.Locked(() => {
             var r = store.ReadRecord();
+            if (!reviewed && r.Pending.Length != 0)
+                throw new ArgumentException("An unended launch is cleared only after the owner's review.");
             if ((r.HeldUtc is { } held && clearance.LimitResetObservedUtc <= held) || r.Pending.Any(p => clearance.LimitResetObservedUtc <= p.BegunUtc))
                 throw new ArgumentException("The attested reset is not later than the hold or an unended launch: stale clearance.");
             store.Write(new Record(1, store.Key.Provider, store.Key.AccountSid, false, null, [], clearance.ClearedUtc));
