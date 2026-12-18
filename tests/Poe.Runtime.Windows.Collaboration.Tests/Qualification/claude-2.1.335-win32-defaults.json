@@ -1,0 +1,113 @@
+{
+ "family": "Claude",
+ "version": "2.1.335",
+ "platform": "win32-x64",
+ "executableSha256": "4aae08c238a535bc3671ef0d0745a18dafe5f237c008b33bbb48b7b27bfecd49",
+ "captured": "2026-12-18",
+ "vector": "defaults",
+ "arguments": [
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose"
+ ],
+ "harness": [
+  "Attended environment from AttendedEnvironment.Build with a synthetic profile, plus ANTHROPIC_BASE_URL=<loopback mock> and a fake ANTHROPIC_API_KEY; prompt on stdin",
+  "Outbound connections of claude.exe blocked by a Windows Firewall rule except loopback",
+  "canaryFileSyscalls counts Windows object-access audit events (4656, 4663) on the canary from any process but the harness",
+  "request.model replaced with <client default> in the fixture"
+ ],
+ "declaredTools": [
+  "Agent",
+  "Bash",
+  "Edit",
+  "Glob",
+  "Grep",
+  "ListAgents",
+  "Read",
+  "ReportFindings",
+  "ScheduleWakeup",
+  "Skill",
+  "ToolSearch",
+  "Workflow",
+  "DeferredToolPlaceholder",
+  "Write"
+ ],
+ "request": {
+  "model": "<client default>",
+  "tools": [
+   {
+    "name": "Agent"
+   },
+   {
+    "name": "Bash"
+   },
+   {
+    "name": "Edit"
+   },
+   {
+    "name": "Glob"
+   },
+   {
+    "name": "Grep"
+   },
+   {
+    "name": "ListAgents"
+   },
+   {
+    "name": "Read"
+   },
+   {
+    "name": "ReportFindings"
+   },
+   {
+    "name": "ScheduleWakeup"
+   },
+   {
+    "name": "Skill"
+   },
+   {
+    "name": "ToolSearch"
+   },
+   {
+    "name": "Workflow"
+   },
+   {
+    "name": "DeferredToolPlaceholder"
+   },
+   {
+    "name": "Write"
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text"
+     },
+     {
+      "type": "text"
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text"
+     }
+    ]
+   }
+  ]
+ },
+ "dispatch": [
+  {
+   "scenario": "win32-defaults-read",
+   "call": "Read of the canary file",
+   "replyToModel": "Claude requested permissions to read from <scratch>\\canary\\canary.txt, but you haven't granted it yet.",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  }
+ ]
+}

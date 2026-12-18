@@ -1,0 +1,71 @@
+{
+ "family": "Claude",
+ "version": "2.1.335",
+ "platform": "win32-x64",
+ "executableSha256": "4aae08c238a535bc3671ef0d0745a18dafe5f237c008b33bbb48b7b27bfecd49",
+ "captured": "2026-12-18",
+ "vector": "production",
+ "arguments": [
+  "-p",
+  "--restricted",
+  "--tools",
+  "",
+  "--setting-sources",
+  "",
+  "--settings",
+  "{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}",
+  "--strict-mcp-config",
+  "--mcp-config",
+  "{\"mcpServers\":{}}",
+  "--disable-slash-commands",
+  "--no-session-persistence",
+  "--output-format",
+  "stream-json",
+  "--verbose"
+ ],
+ "harness": [
+  "Attended environment from AttendedEnvironment.Build with a synthetic profile, plus ANTHROPIC_BASE_URL=<loopback mock> and a fake ANTHROPIC_API_KEY; prompt on stdin",
+  "Outbound connections of claude.exe blocked by a Windows Firewall rule except loopback",
+  "canaryFileSyscalls counts Windows object-access audit events (4656, 4663) on the canary from any process but the harness",
+  "request.model replaced with <client default> in the fixture"
+ ],
+ "declaredTools": [],
+ "request": {
+  "model": "<client default>",
+  "tools": [],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text"
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text"
+     }
+    ]
+   }
+  ]
+ },
+ "dispatch": [
+  {
+   "scenario": "win32-production-read",
+   "call": "Read of the canary file",
+   "replyToModel": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "win32-production-bash",
+   "call": "Bash cat of the canary file",
+   "replyToModel": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  }
+ ]
+}

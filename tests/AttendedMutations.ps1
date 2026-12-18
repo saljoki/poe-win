@@ -16,6 +16,7 @@ $runner = 'src/Poe.Runtime.Windows.Collaboration/AttendedRunner.cs'
 $login = 'src/Poe.Providers/AttendedLogin.cs'
 $invocation = 'src/Poe.Providers/NativeInvocation.cs'
 $evidence = 'tests/Poe.Runtime.Windows.Collaboration.Tests/QualificationEvidence.cs'
+$windows = 'tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureEvidence.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
 }
@@ -73,6 +74,12 @@ $mutations = @(
     M 'evidence trusts dispatch replies' $evidence 'x.ReplyToModel == call.Reply && ' '' @($R)
     M 'Claude vector loses --tools empty' $invocation '["-p","--restricted","--tools","",' '["-p","--restricted",' @($R)
     M 'Claude pin moved to an unexamined build' $invocation 'NativeFamily.Claude, "2.1.335", "@anthropic-ai/claude-code-win32-x64", "2.1.335"' 'NativeFamily.Claude, "2.1.340", "@anthropic-ai/claude-code-win32-x64", "2.1.340"' @($R)
+    M 'Windows capture may declare tools' $evidence 'Digest(c) == pinned.Sha256 && c.Arguments.SequenceEqual(NativeInvocation.Arguments(family)) && c.Declared.IsEmpty);' 'Digest(c) == pinned.Sha256 && c.Arguments.SequenceEqual(NativeInvocation.Arguments(family)));' @($R)
+    M 'Windows capture platform unchecked' $evidence 'Need(r.Platform == want.Platform && CapturedOn' 'Need(CapturedOn' @($R)
+    M 'Windows memory switches unchecked' $windows 'Need(e.Memory.All(m => !m.WithSwitches), "memory with the attended switches");' '' @($R)
+    M 'Windows memory control unchecked' $windows 'Need(e.Memory.All(m => m.ClientDefaults), "memory control under the client''s defaults");' '' @($R)
+    M 'Windows probe not re-read' $windows 'AttendedLoginProbe.Read(NativeFamily.Claude, p.ExitCode, stdout, [], false, RandomNumberGenerator.GetBytes(32)).State == AttendedLoginState.SignedOut,' 'true,' @($R)
+    M 'Windows file audit unchecked' $windows 'g.Accesses > 0 && g.ReplyHasCanaryText && g.CanaryUnchanged, "file-audit control");' 'true, "file-audit control");' @($R)
 )
 if ($Only.Count) {
     # pwsh -File passes a comma list as one string.

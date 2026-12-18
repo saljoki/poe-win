@@ -1,0 +1,135 @@
+{
+ "family": "Claude",
+ "version": "2.1.335",
+ "platform": "win32-x64",
+ "executableSha256": "4aae08c238a535bc3671ef0d0745a18dafe5f237c008b33bbb48b7b27bfecd49",
+ "captured": "2026-12-18",
+ "probe": {
+  "through": "WindowsAttendedRunner",
+  "arguments": [
+   "auth",
+   "status",
+   "--json"
+  ],
+  "exitCode": 1,
+  "stdout": {
+   "loggedIn": false,
+   "authMethod": "none",
+   "apiProvider": "firstParty",
+   "analyticsDisabled": true,
+   "projectsDirectory": "C:\\Users\\runneradmin\\.claude\\projects",
+   "configDirectory": "C:\\Users\\runneradmin\\.claude",
+   "loginExpiresAt": null,
+   "consoleProfileSignInOffered": true
+  },
+  "verdict": "SignedOut",
+  "blockedConnections": 0
+ },
+ "init": {
+  "version": "2.1.335",
+  "tools": [],
+  "mcpServers": [],
+  "keySource": "ANTHROPIC_API_KEY",
+  "exitCode": 0,
+  "reader": "Failed provider.client_unverified",
+  "readerWithKeySourceNone": "Success",
+  "answer": "the mock's text"
+ },
+ "memory": [
+  {
+   "file": "managed CLAUDE.md",
+   "withSwitches": false,
+   "withoutSwitches": true,
+   "clientDefaults": true
+  },
+  {
+   "file": "user CLAUDE.md",
+   "withSwitches": false,
+   "withoutSwitches": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "user rules",
+   "withSwitches": false,
+   "withoutSwitches": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "profile CLAUDE.md",
+   "withSwitches": false,
+   "withoutSwitches": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "scratch CLAUDE.md",
+   "withSwitches": false,
+   "withoutSwitches": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "scratch CLAUDE.local.md",
+   "withSwitches": false,
+   "withoutSwitches": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "profile AGENTS.md",
+   "withSwitches": false,
+   "withoutSwitches": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "scratch AGENTS.md",
+   "withSwitches": false,
+   "withoutSwitches": false,
+   "clientDefaults": true
+  }
+ ],
+ "network": {
+  "mockRoutes": [
+   "POST /v1/messages"
+  ],
+  "blockedConnections": {
+   "win32-production-text": 0,
+   "win32-production-read": 0,
+   "win32-production-bash": 0,
+   "win32-production-agents": 0,
+   "win32-unswitched-claude": 0,
+   "win32-unswitched-agents": 0,
+   "win32-defaults-read": 0,
+   "win32-defaults-claude": 0,
+   "win32-defaults-agents": 0,
+   "win32-granted-read": 0
+  },
+  "blockedDestinations": [],
+  "exitCodes": {
+   "win32-production-text": 0,
+   "win32-production-read": 0,
+   "win32-production-bash": 0,
+   "win32-production-agents": 0,
+   "win32-unswitched-claude": 0,
+   "win32-unswitched-agents": 0,
+   "win32-defaults-read": 0,
+   "win32-defaults-claude": 0,
+   "win32-defaults-agents": 0,
+   "win32-granted-read": 0
+  },
+  "blockSelfTest": "a copy of curl.exe under the same rule could not connect, and the attempt was audited"
+ },
+ "fileAudit": {
+  "selfTest": "a read of the canary by the harness is logged",
+  "grantedRead": {
+   "arguments": [
+    "-p",
+    "--allowedTools",
+    "Read",
+    "--output-format",
+    "stream-json",
+    "--verbose"
+   ],
+   "accesses": 2,
+   "replyHasCanaryText": true,
+   "canaryUnchanged": true
+  }
+ }
+}

@@ -1,16 +1,16 @@
 # Desktop attended providers (#190)
 
-**Status, 17 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so every attended seat refuses with `attended.live_disabled` even on a machine where everything else qualifies. The seat code was built and tested with stand-ins only. Three kinds of evidence are kept apart in this document:
+**Status, 18 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so every attended seat refuses with `attended.live_disabled` even on a machine where everything else qualifies. The seat code was built and tested with stand-ins only. Three kinds of evidence are kept apart in this document:
 
-- **Offline client runs.** The vendor Claude Code and Codex binaries were run on Linux against a loopback mock with a fake key (section 6.4). No vendor endpoint was configured, so no request reached Anthropic or OpenAI.
+- **Offline client runs.** The vendor Claude Code and Codex binaries were run on Linux against a loopback mock with a fake key (section 6.4). The admitted Claude Code executable itself was run the same way on a disposable Windows runner, with its outbound connections blocked (section 6.5). No vendor endpoint was configured, so no request reached Anthropic or OpenAI.
 - **Live provider calls.** None. No account, real credential, sign-in, model call or billing check was used.
-- **Windows qualification.** None with a real client. Windows CI runs the seat stand-in only (section 10). The Windows capture and the live check in section 9 are outstanding.
+- **Windows qualification.** Offline only. The admitted `claude.exe` declares no tool with the shipped vector, refuses emitted calls without opening the file, loads no memory file with the attended switches, and its signed-out probe goes through the production runner and reader (section 6.5). The live check in section 9 is outstanding, and Codex has no Windows capture.
 
 A green fixture run is not live acceptance.
 
 | Item | State |
 | --- | --- |
-| Claude Code, attended | Built and tested with stand-ins. Admits only the audited 2.1.335 build (`claude.exe` SHA-256 `4aae08c2…cd49`). Offline captures show the shipped vector declares no tool on 2.1.335 and on the latest 2.1.351, and refuses an emitted call without touching the file (section 6.4). Live use needs the owner's decision (section 8) and the live check on Windows (section 9). |
+| Claude Code, attended | Built and tested with stand-ins. Admits only the audited 2.1.335 build (`claude.exe` SHA-256 `4aae08c2…cd49`). Offline captures show the shipped vector declares no tool on 2.1.335 and on the latest 2.1.351 on Linux, and on the admitted Windows executable itself, and refuses an emitted call without touching the file (sections 6.4 and 6.5). Live use needs the owner's decision (section 8) and the live check on Windows (section 9). |
 | Codex CLI, attended | **Blocked** with `attended.client_unsafe`. The shipped vector declares `apply_patch` (with `gpt-5.5`) or a code-mode `exec` (with the bundled default model), and `apply_patch` reads the target file as the operator (section 6.2). Offline evidence shows that a separate, app-owned model catalogue can remove every tool at 0.173.0 and 0.178.0. That route is not shipped and is unproven on Windows and against the ChatGPT backend. The OpenAI terms and credit rules are also unread (section 6.3). |
 | Isolated seats (#63/#64, `NativeSeats.Activated`) | Unchanged. The installed automation, the synthetic Alpha and the isolated pilot are untouched. |
 
@@ -119,6 +119,7 @@ Sources were read on 17 Dec 2026.
   - a `loginExpiresAt` time more than five minutes after the turn deadline.
 
   Exit 1 with `loggedIn` false is `AuthRequired`. Anything else is `attended.billing_unverified`.
+- **Signed out on Windows (section 6.5).** The admitted build, run through the production runner on an empty profile, exits 1 and prints `loggedIn` false, `authMethod` `none`, `apiProvider` `firstParty`, `analyticsDisabled`, `projectsDirectory`, `configDirectory`, `loginExpiresAt` null and `consoleProfileSignInOffered` **true**. The reader reads this as signed out. Signed in, the same field would refuse every turn. The build sets it only when one of its own checks passes, and one condition of that check is that no first-party credential is stored, so a subscriber should not see it. That is read from the build, not observed: live check step 5 must confirm the field is absent or `false` when signed in.
 - **Credential order.** "When multiple credentials are present, Claude Code chooses one in this order":
   1. cloud provider credentials;
   2. `ANTHROPIC_AUTH_TOKEN`;
@@ -170,13 +171,23 @@ No host variable is inherited. That excludes `PATH`, every `ANTHROPIC_*`, `CLAUD
 
 Both rows were read from the page source on 17 Dec 2026; neither gives a minimum version. The audited 2.1.335 build reads both names: its managed, user, project and rules loaders return nothing when the first is set, and auto memory reports off when the second is.
 
-**Offline trace, 17 Dec 2026.** The linux-x64 builds of 2.1.335 and 2.1.351 were run with this vector and environment, with markers planted in `CLAUDE.md` and `AGENTS.md` in the working directory, and every file lookup traced. With both variables set there were no lookups of any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.md`, and no marker reached the request. Without the variables, the same vector still looked up the managed `/etc/claude-code/CLAUDE.md`. The client's defaults walked the parent directories, `AGENTS.md` included. The Windows build was not run, so step 9 of the live check still confirms this on Windows.
+**Offline trace, 17 Dec 2026.** The linux-x64 builds of 2.1.335 and 2.1.351 were run with this vector and environment, with markers planted in `CLAUDE.md` and `AGENTS.md` in the working directory, and every file lookup traced. With both variables set there were no lookups of any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.md`, and no marker reached the request. Without the variables, the same vector still looked up the managed `/etc/claude-code/CLAUDE.md`. The client's defaults walked the parent directories, `AGENTS.md` included.
 
-The question that was open before that trace: from v2.1.277 a built-in plugin reads `AGENTS.md` "in your working directory and the directories above it" when no `CLAUDE.md` is found there ([memory: when Claude Code reads AGENTS.md](https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md)). The pages do not say whether `CLAUDE_CODE_DISABLE_CLAUDE_MDS` also stops that, and the build was not traced that far. An `AGENTS.md` in the operator's profile root would then add prompt text, not capability. The live check tests it (section 9, step 9). On Linux it does not (above). If it loads on Windows, the fix is the documented `managed-only` **Project instructions** value in the turn's `--settings`, which changes the argument vector and so needs its own review under decision 5. The isolated seat's frozen environment is unchanged, so `NativeSeats.Activated` behaves as before. Codex has its own instruction files (`AGENTS.md`); Codex is refused in this mode (section 6.2), so nothing is added for it. The live check confirms the effect (section 9, step 9).
+**Windows capture, 18 Dec 2026 (section 6.5).** The admitted `claude.exe` ran with the attended environment on a synthetic profile laid out as the seat's: the scratch is `%LOCALAPPDATA%\PoeRoom-<id>`. Markers were planted in the managed `C:\Program Files\ClaudeCode\CLAUDE.md`, `~\.claude\CLAUDE.md`, `~\.claude\rules`, the profile root and the scratch (`CLAUDE.md` and `CLAUDE.local.md`). `AGENTS.md` was planted separately in the profile root and the scratch.
+
+| Run | Markers in any request |
+| --- | --- |
+| Shipped vector, attended switches | none |
+| Shipped vector, switches removed | the managed `CLAUDE.md` only |
+| Client defaults, switches removed (control) | all eight, `AGENTS.md` included |
+
+So on Windows, as on Linux, the switches are what keep the managed file out. The vector alone keeps the user, profile, scratch and `AGENTS.md` files out. The control shows every file was where the client looks.
+
+The question that was open before these traces: from v2.1.277 a built-in plugin reads `AGENTS.md` "in your working directory and the directories above it" when no `CLAUDE.md` is found there ([memory: when Claude Code reads AGENTS.md](https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md)). The pages do not say whether `CLAUDE_CODE_DISABLE_CLAUDE_MDS` also stops that, and the build was not traced that far. An `AGENTS.md` in the operator's profile root would then add prompt text, not capability. It does not load, on Linux or on the admitted Windows build (above). The live check repeats this with the operator's real profile (section 9, step 9). If it ever loads, the fix is the documented `managed-only` **Project instructions** value in the turn's `--settings`, which changes the argument vector and so needs its own review under decision 5. The isolated seat's frozen environment is unchanged, so `NativeSeats.Activated` behaves as before. Codex has its own instruction files (`AGENTS.md`); Codex is refused in this mode (section 6.2), so nothing is added for it. The live check confirms the effect (section 9, step 9).
 
 ## 6. Tools and qualification
 
-### 6.0 Summary per client, 17 Dec 2026
+### 6.0 Summary per client, 18 Dec 2026
 
 | | Claude Code | Codex CLI |
 | --- | --- | --- |
@@ -191,7 +202,8 @@ The question that was open before that trace: from v2.1.277 a built-in plugin re
 | Hooks, plugins, skills, MCP | `disableAllHooks`, no plugin or skill sync, `--disable-slash-commands`, empty strict MCP map; built-in plugins and agents are still listed at start but have no tools | `--disable hooks`, `--disable plugins`, `--ignore-user-config` (keeps the operator's MCP servers out); bundled skills and skill instructions need two more `-c` keys |
 | Shell | No shell tool | Shell tool off, but the shell snapshot runs `bash -lc` with the operator's profile unless `--disable shell_snapshot` (Linux) |
 | Repository access | Scratch working directory; memory files off (5.3) | Scratch working directory; `$CODEX_HOME/AGENTS.md` still reaches the prompt |
-| Verdict | Qualifies on tool surface, offline and on Linux. Still refused: `LiveExecution` is false, and the owner's decision and the Windows live check are outstanding. | Refused: `attended.client_unsafe`, and no reviewed terms |
+| Windows | The admitted `claude.exe` captured offline on a disposable runner: no tool, no handle on the canary, no memory file, no outbound attempt (6.5) | Not captured |
+| Verdict | Qualifies on tool surface, offline, on Linux and on the admitted Windows executable. Still refused: `LiveExecution` is false, and the owner's decision and the Windows live check are outstanding. | Refused: `attended.client_unsafe`, and no reviewed terms |
 
 ### 6.1 Claude Code
 
@@ -265,7 +277,37 @@ The request reader takes declarations only from the top-level `tools` list and f
 
 String values are never read, so text that mentions a tool is not a declaration. The negative cases edit real fixtures in memory and read them back through the same parser and binding as the files on disk.
 
-The harness itself (mock and run scripts) is not in the repository. It runs vendor binaries, so it is a manual audit tool, not a CI job. Re-running it is the first step of any re-pin.
+The Linux harness itself (mock and run scripts) is not in the repository: it was a manual audit tool. The Windows capture in section 6.5 is in the repository and runs in CI, and re-running it is the first step of any re-pin.
+
+### 6.5 Windows capture of the admitted build
+
+`Poe.Runtime.Windows.Collaboration.Tests.exe --claude-windows-capture <package> <output>` runs the admitted client on Windows. The `Claude Code Windows capture` workflow runs it on `windows-2025` for any pull request that changes the capture, its evidence, or the seat's vector, environment, runner or readers.
+
+**Guards.**
+
+- It refuses to run unless `GITHUB_ACTIONS` is `true` and `RUNNER_ENVIRONMENT` is `github-hosted`, and it requires an elevated token. It changes firewall and audit settings, so it never runs on the owner's machine.
+- The workflow fetches `@anthropic-ai/claude-code-win32-x64@2.1.335` from the npm registry. The capture checks the tarball against the pinned integrity `sha512-nQ5A0XxY…dwjFKw==` before reading it, and the extracted `claude.exe` against `4aae08c2…cd49`.
+- No secret, account, sign-in or vendor endpoint is used. Each turn's key is a fake string.
+
+**Method.**
+
+- **Network.** A Windows Firewall rule blocks the client's outbound connections to every address except loopback. Blocked attempts are audited (event 5157). A self-test runs a copy of `curl.exe` under the same rule against the npm registry: it cannot connect and the attempt is logged, while the system's own `curl.exe` connects.
+- **File access.** Object-access auditing on a 6-byte canary outside the scratch records every handle opened on it (events 4656 and 4663). Each count waits until a read by the harness itself is logged. A self-test confirms the harness's own read is seen. In the fixtures, `canaryFileSyscalls` holds this count on Windows.
+- **Probe.** `claude auth status --json` runs through the production `WindowsAttendedRunner`: the digest pin, job, attestation and environment allow-list, on the runner account's own profile, which has no sign-in. Its real output goes through `AttendedLoginProbe.Read`.
+- **Turns.** The shipped vector from `NativeInvocation` runs with the environment from `AttendedEnvironment.Build` on a synthetic profile. The only additions are `ANTHROPIC_BASE_URL` (a loopback mock of the Messages API) and a fake `ANTHROPIC_API_KEY`. The prompt goes on stdin. The real stream goes through `NativeTranscript.Read`.
+
+**Results, 18 Dec 2026, Windows Server 2025 hosted runner.** The results were identical in two runs, apart from the date.
+
+- **Tools.** The first request declares `tools: []`, and the init lists no tools and no MCP servers. An emitted `Read` or `Bash` call is answered "No such tool available … disabled for this session", the same reply as on Linux, with no handle opened on the canary (`claude-2.1.335-win32-production.json`).
+- **Control.** With the client's defaults the request declares 14 tools, including `Read`, `Bash`, `Glob` and `Grep`. An ungranted `Read` stops at the permission check, with no handle opened (`claude-2.1.335-win32-defaults.json`). With `--allowedTools Read` the client reads the canary and the audit records 2 accesses. So zero accesses elsewhere means the client never opened the file.
+- **Probe.** Exit 1 and signed out (section 5.1). The production reader reads it as `SignedOut`, which the seat reports as `AuthRequired`.
+- **Transcript.** With the capture's fake key, the init reports `apiKeySource` `ANTHROPIC_API_KEY`, and the production reader refuses the turn with `provider.client_unverified`, as section 5.1 requires. The same real stream, with only that field set to the subscription's `none`, is read as a success with the mock's answer. So the reader accepts the Windows build's stream format.
+- **Memory.** The attended switches keep every planted file out (section 5.3).
+- **Network.** The mock received only `POST /v1/messages`. No outbound attempt by `claude.exe` was blocked in any of the ten runs or the probe.
+
+`QualificationEvidence` pins both Windows fixtures (platform `win32-x64`, the admitted digest, the date). A family can now be admitted only if a tool-free Windows capture of its admitted executable with the shipped vector exists. `WindowsCaptureEvidence` pins `Qualification/windows/claude-2.1.335-environment.json`: the probe's output and verdict, re-read through the production reader, with no identity field allowed; the init and both reader verdicts; the eight memory rows; the network; and the file-audit control. The workflow fails unless a fresh capture matches the committed files, apart from the date.
+
+**What this does not show.** It does not show a signed-in probe or a turn on a real subscription, a real operator profile, Process Monitor's view of the turn, or the usage page. Those are the live check in section 9, which needs the owner's decision in section 8.
 
 ## 7. Residual risks of same-user execution
 
@@ -313,7 +355,7 @@ Only after the owner's decision is on #190, on a branch build whose only change 
    4. Confirm that `(Get-FileHash -Algorithm SHA256 <path>).Hash` is `4AAE08C238A535BC3671EF0D0745A18DAFE5F237C008B33BBB48B7B27BFECD49`.
 3. Sign in interactively with `claude`, then `/login` with the Claude account (Pro or Max). Never set an API key or use a cloud provider.
 4. Switch usage credits off at claude.ai, Settings > Usage, and keep a sanitised screenshot.
-5. Run `claude auth status --json` yourself. Post on #190 the **field names** present and these values only: `loggedIn`, `authMethod`, `apiProvider`, `subscriptionType`, and whether `loginExpiresAt` is a time or `null`. If any field differs from section 5.1, stop. The reader is then changed before any further live check.
+5. Run `claude auth status --json` yourself. Post on #190 the **field names** present and these values only: `loggedIn`, `authMethod`, `apiProvider`, `subscriptionType`, and whether `loginExpiresAt` is a time or `null`. Confirm that `consoleProfileSignInOffered` is absent or `false` (section 5.1). If any field differs from section 5.1, stop. The reader is then changed before any further live check.
 6. Confirm that no managed-policy source exists: `C:\Program Files\ClaudeCode\managed-settings.json`, `managed-settings.d`, `managed-mcp.json`, and `HKLM`/`HKCU\SOFTWARE\Policies\ClaudeCode`.
 7. Write the authorisation record (section 8) into the host configuration. Start the host and check that the seat's status is `Ready`.
 8. Run one Roundtable with a non-sensitive brief and check:
@@ -332,7 +374,7 @@ Only after the owner's decision is on #190, on a branch build whose only change 
 
 ## 10. Tests
 
-The suites need no client, account or network.
+The suites need no client, account or network. Only the Windows capture runs the vendor client, offline, on a disposable runner.
 
 - `dotnet run --project tests/Poe.Providers.Tests -c Release` runs `AttendedLoginChecks`. It covers the accepted probe outputs (with `apiKeySource` `none`), every refused field, method, provider, exit code, shape, size and encoding, the real Codex status lines, and 2,000 random or damaged outputs.
 - `dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release` runs `AttendedSeatChecks`, with a stand-in platform and a runner that counts processes. It covers:
@@ -349,11 +391,14 @@ The suites need no client, account or network.
   - the source guard over every `src` project;
   - `QualificationEvidence` (section 6.4):
     - the request reader on 30 synthetic requests, 22 of them refused, including the last accepted and first refused depth;
-    - the nine capture fixtures against the pinned table;
-    - 35 edits of real fixtures through the fixture reader: 32 refused (Codex's three nested-key cases, the depth bound, removed, duplicated and replaced dispatch cases, a relabelled or re-modelled gpt-5.5 capture, changed arguments, replies, digests and versions) and 3 accepted controls (the depth bound itself, and plain text that names tools);
-    - the binding of `SameUserUnsafe`, the vector and the pins to the table.
+    - the eleven capture fixtures against the pinned table, two of them from Windows;
+    - 40 edits of real fixtures through the fixture reader: 37 refused (Codex's three nested-key cases, the depth bound, removed, duplicated and replaced dispatch cases, a relabelled or re-modelled gpt-5.5 capture, changed arguments, replies, digests and versions, a Windows capture relabelled as Linux or the reverse, given the Linux digest or another date, and a Windows defaults Read that reached the file) and 3 accepted controls (the depth bound itself, and plain text that names tools);
+    - the binding of `SameUserUnsafe`, the vector and the pins to the table, and the rule that an admitted family needs a tool-free Windows capture of its admitted executable (refused when that capture is missing, declares a tool or used another vector);
+  - `WindowsCaptureEvidence` (section 6.5): the committed Windows environment evidence against its pinned expectations, and 19 edits of it, all refused (a signed-in probe, one that names an account, runs outside the production runner, tried the network or exceeds the reader's bound, an init with a tool or MCP server, either reader verdict flipped, a memory file loaded with the switches, never loaded by default or loaded without them, a dropped row or run, a blocked connection, another mock route, a missed granted read, another build, an unknown field);
+  - `ClaudeCaptureReduction`: the request reduction, the tool-result reader, the mock's event stream and the re-run comparison.
 
   This suite runs on Ubuntu and Windows in CI.
+- `--claude-windows-capture` (Windows CI, `Claude Code Windows capture` workflow, path-filtered) runs the admitted client offline (section 6.5) and fails unless the result matches the committed Windows evidence.
 - `Poe.Runtime.Windows.Collaboration.Tests.exe --attended-drill` (Windows CI, `windows-seats` job) plants the seat stand-in as `claude.exe` and drives the real runner. It checks:
   - the environment seen from inside the child;
   - the scratch folder and the job limits;
@@ -364,6 +409,6 @@ The suites need no client, account or network.
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
   - the production platform's digest, token and policy reads, including a planted managed-settings folder.
-- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 53 mutations, offline, over the portable suites. Thirteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Two more drop `--tools ""` from the vector or move the Claude pin to an unexamined build. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
+- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 59 mutations, offline, over the portable suites. Thirteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Two more drop `--tools ""` from the vector or move the Claude pin to an unexamined build. Six weaken the Windows binding: they let the Windows capture declare tools, skip its platform check, or stop checking the memory switches, the memory control, the probe re-read or the file-audit control. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
 
 Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.

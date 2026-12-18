@@ -105,10 +105,10 @@ internal static class ClaudeCaptureReduction
         ["input_tokens"] = 10, ["output_tokens"] = output, ["cache_creation_input_tokens"] = 0, ["cache_read_input_tokens"] = 0
     };
 
-    // Fixture text as the Linux captures were written: one-space indentation, LF line ends, no trailing newline.
+    // Fixture text as the Linux captures were written: one-space indentation, LF line ends, one final newline.
     internal static string Write(JsonNode node) =>
         node.ToJsonString(new JsonSerializerOptions { WriteIndented = true, IndentSize = 1, IndentCharacter = ' ', NewLine = "\n",
-            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }) + "\n";
 
     // Two fixtures are the same capture when they differ at most in the capture date.
     internal static bool SameCapture(string a, string b)
@@ -151,7 +151,7 @@ internal static class ClaudeCaptureReduction
             sse.Contains("\"stop_reason\":\"tool_use\"", StringComparison.Ordinal) && sse.Contains(@"C:\\\\x\\\\canary.txt", StringComparison.Ordinal),
             "windows capture mock: a scripted tool call streams as six server-sent events");
         string fixture = Write(new JsonObject { ["family"] = "Claude", ["captured"] = "2026-12-18", ["arguments"] = new JsonArray("-p", "") });
-        check(fixture == "{\n \"family\": \"Claude\",\n \"captured\": \"2026-12-18\",\n \"arguments\": [\n  \"-p\",\n  \"\"\n ]\n}" &&
+        check(fixture == "{\n \"family\": \"Claude\",\n \"captured\": \"2026-12-18\",\n \"arguments\": [\n  \"-p\",\n  \"\"\n ]\n}\n" &&
             SameCapture(fixture, fixture.Replace("2026-12-18", "2027-01-02", StringComparison.Ordinal)) &&
             !SameCapture(fixture, fixture.Replace("\"-p\"", "\"-P\"", StringComparison.Ordinal)),
             "windows capture comparison: a re-run matches the committed fixture except for its date");

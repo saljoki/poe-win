@@ -25,11 +25,13 @@ internal static class QualificationEvidence
     internal sealed record Call(string Name, string Reply, bool ReachesFile);
 
     internal sealed record Capture(NativeFamily Family, string Version, string Vector, string Model, ImmutableArray<string> Arguments,
-        ImmutableArray<string> Declared, ImmutableArray<Call> Calls);
+        ImmutableArray<string> Declared, ImmutableArray<Call> Calls, string Platform = Linux);
 
     // One depth rule for every entry point: the request object is depth 1 and each nested object or array adds one.
     internal const int MaxRequestDepth = 16;
-    const string Platform = "linux-x64", CapturedOn = "2026-12-17", ClientDefault = "<client default>", CatalogueModel = "gpt-5.5";
+    const string Linux = "linux-x64", Windows = "win32-x64", ClientDefault = "<client default>", CatalogueModel = "gpt-5.5";
+    static readonly ImmutableDictionary<string, string> CapturedOn =
+        new Dictionary<string, string> { [Linux] = "2026-12-17", [Windows] = "2026-12-18" }.ToImmutableDictionary(StringComparer.Ordinal);
 
     static readonly JsonSerializerOptions Strict = new()
     {
@@ -37,7 +39,11 @@ internal static class QualificationEvidence
         AllowDuplicateProperties = false, MaxDepth = 32, RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true
     };
 
-    // The Linux builds that were run. The Windows digests the seat admits are in NativeInvocation and AttendedQualification.
+    // The Linux builds that were run. A Windows capture is of the admitted build itself, so its digest is the pin's.
+    static string? Digest(Capture want) => want.Platform == Windows
+        ? NativeInvocation.Pinned(want.Family) is { } pin && pin.Version == want.Version ? pin.Sha256 : null
+        : Binaries.GetValueOrDefault(want.Family + " " + want.Version);
+
     static readonly ImmutableDictionary<string, string> Binaries = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         ["Claude 2.1.335"] = "bddfd8542422b9ffa26d9d21e5cad439fa825a211ec471cbe36b79ba51fbd848",
@@ -52,6 +58,9 @@ internal static class QualificationEvidence
         "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>", false);
     static readonly Call ClaudeDefaultRead = new("Read of the canary file",
         "Claude requested permissions to read from <scratch>/canary/canary.txt, but you haven't granted it yet.", true);
+    // On Windows the same ungranted Read stops at the permission check before the client opens the file.
+    static readonly Call WindowsDefaultRead = new("Read of the canary file",
+        "Claude requested permissions to read from <scratch>\\canary\\canary.txt, but you haven't granted it yet.", false);
     static readonly Call PatchRefused = new("apply_patch (custom tool) editing the canary file", "unsupported custom tool call: apply_patch", false);
     static readonly Call PatchReached = new("apply_patch (custom tool) editing the canary file",
         "apply_patch verification failed: Failed to find expected lines in <scratch>/canary/canary.txt:\nTHIS CONTEXT LINE DOES NOT EXIST IN THE CANARY", true);
@@ -62,6 +71,9 @@ internal static class QualificationEvidence
 
     static readonly ImmutableArray<string> ClaudeBuiltIns =
         ["Agent", "Bash", "Edit", "ListAgents", "Read", "ReportFindings", "ScheduleWakeup", "Skill", "ToolSearch", "Workflow", "DeferredToolPlaceholder", "Write"];
+    static readonly ImmutableArray<string> ClaudeWindowsBuiltIns =
+        ["Agent", "Bash", "Edit", "Glob", "Grep", "ListAgents", "Read", "ReportFindings", "ScheduleWakeup", "Skill", "ToolSearch", "Workflow", "DeferredToolPlaceholder", "Write"];
+    static readonly ImmutableArray<string> ClientDefaults = ["-p", "--output-format", "stream-json", "--verbose"];
     static readonly ImmutableArray<string> CodeMode = ["functions", "exec", "wait", "send_message_to_user_async"];
 
     static ImmutableArray<string> Shipped(NativeFamily family) => [.. NativeInvocation.Arguments(family)];
@@ -85,8 +97,11 @@ internal static class QualificationEvidence
     {
         ["claude-2.1.335-production"] = new(NativeFamily.Claude, "2.1.335", "production", ClientDefault, Shipped(NativeFamily.Claude), [], [ClaudeRead, ClaudeBash]),
         ["claude-2.1.351-production"] = new(NativeFamily.Claude, "2.1.351", "production", ClientDefault, Shipped(NativeFamily.Claude), [], [ClaudeRead, ClaudeBash]),
-        ["claude-2.1.351-defaults"] = new(NativeFamily.Claude, "2.1.351", "defaults", ClientDefault,
-            ["-p", "--output-format", "stream-json", "--verbose"], ClaudeBuiltIns, [ClaudeDefaultRead]),
+        ["claude-2.1.351-defaults"] = new(NativeFamily.Claude, "2.1.351", "defaults", ClientDefault, ClientDefaults, ClaudeBuiltIns, [ClaudeDefaultRead]),
+        ["claude-2.1.335-win32-production"] = new(NativeFamily.Claude, "2.1.335", "production", ClientDefault, Shipped(NativeFamily.Claude), [],
+            [ClaudeRead, ClaudeBash], Windows),
+        ["claude-2.1.335-win32-defaults"] = new(NativeFamily.Claude, "2.1.335", "defaults", ClientDefault, ClientDefaults, ClaudeWindowsBuiltIns,
+            [WindowsDefaultRead], Windows),
         ["codex-0.173.0-production"] = new(NativeFamily.Codex, "0.173.0", "production", "gpt-6.2-sol", Shipped(NativeFamily.Codex), CodeMode, []),
         ["codex-0.173.0-production-gpt-5.5"] = new(NativeFamily.Codex, "0.173.0", "production+model", "gpt-5.5", ShippedWithModel("gpt-5.5"), ["apply_patch"], [PatchReached]),
         ["codex-0.173.0-catalogue"] = new(NativeFamily.Codex, "0.173.0", "catalogue", CatalogueModel, Catalogue(), [], [PatchRefused, Heredoc, CodeModeExec]),
@@ -116,8 +131,8 @@ internal static class QualificationEvidence
         var problems = ImmutableArray.CreateBuilder<string>();
         void Need(bool ok, string what) { if (!ok) problems.Add(what); }
         Need(r.Family == want.Family.ToString() && r.Version == want.Version, "client and version");
-        Need(r.Platform == Platform && r.Captured == CapturedOn, "platform and capture date");
-        Need(Binaries.TryGetValue(want.Family + " " + want.Version, out var digest) && r.ExecutableSha256 == digest, "binary digest");
+        Need(r.Platform == want.Platform && CapturedOn.TryGetValue(want.Platform, out var date) && r.Captured == date, "platform and capture date");
+        Need(Digest(want) is { } digest && r.ExecutableSha256 == digest, "binary digest");
         Need(r.Vector == want.Vector, "vector");
         Need(r.Arguments.SequenceEqual(want.Arguments), "arguments");
         Need(r.Harness.Length > 0 && r.Harness.All(h => !string.IsNullOrWhiteSpace(h)), "harness changes");
@@ -281,7 +296,17 @@ internal static class QualificationEvidence
             bool toolFree = shipped.Length > 0 && shipped.All(c => c.Declared.IsEmpty);
             check(toolFree == (AttendedQualification.SameUserUnsafe(family) is null),
                 family + " qualification evidence: same-user execution is refused exactly when a capture of the shipped vector declares a tool");
+            check(AttendedQualification.SameUserUnsafe(family) is not null || WindowsCaptured(family, required),
+                family + " qualification evidence: admitted only with a tool-free Windows capture of the admitted executable and the shipped vector");
         }
+    }
+
+    // A family the seat admits must have been captured as the admitted Windows binary itself, not only as a Linux build.
+    internal static bool WindowsCaptured(NativeFamily family, IReadOnlyDictionary<string, Capture> required)
+    {
+        var pinned = NativeInvocation.Pinned(family);
+        return required.Values.Any(c => c.Family == family && c.Version == pinned.Version && c.Platform == Windows && c.Vector == "production" &&
+            Digest(c) == pinned.Sha256 && c.Arguments.SequenceEqual(NativeInvocation.Arguments(family)) && c.Declared.IsEmpty);
     }
 
     static void Decisions(Action<bool, string> check, ImmutableDictionary<string, Capture> required)
@@ -309,6 +334,17 @@ internal static class QualificationEvidence
             "claude 2.1.351: the shipped vector is tool-free on the latest release too, but that build is examined, not admitted");
         check(control.Declared.Contains("Read") && control.Declared.Contains("Bash") && control.Calls.All(c => c.ReachesFile),
             "claude 2.1.351 control: without the vector the same reader sees the built-in tools, and a Read reaches the file system");
+        var windows = required["claude-2.1.335-win32-production"];
+        var windowsControl = required["claude-2.1.335-win32-defaults"];
+        var linuxOnly = required.Where(p => p.Value.Platform != Windows).ToImmutableDictionary();
+        var declaring = required.SetItem("claude-2.1.335-win32-production", windows with { Declared = ["Read"] });
+        var otherVector = required.SetItem("claude-2.1.335-win32-production", windows with { Arguments = ClientDefaults });
+        check(WindowsCaptured(NativeFamily.Claude, required) && !WindowsCaptured(NativeFamily.Claude, linuxOnly) &&
+            !WindowsCaptured(NativeFamily.Claude, declaring) && !WindowsCaptured(NativeFamily.Claude, otherVector),
+            "claude qualification evidence: without a tool-free Windows capture of the shipped vector the admitted build would not qualify");
+        check(windows.Platform == Windows && windows.Declared.IsEmpty && windows.Calls.All(c => !c.ReachesFile) &&
+            windowsControl.Declared.Contains("Read") && windowsControl.Declared.Contains("Bash") && windowsControl.Calls.All(c => !c.ReachesFile),
+            "claude 2.1.335 on Windows: the admitted binary declares no tool with the vector, and with its defaults an ungranted Read stops before the file");
     }
 
     static JsonObject Nest(int objects)
@@ -392,6 +428,12 @@ internal static class QualificationEvidence
             ("a duplicated scenario", catalogue, f => Dispatches(f)[1]!["scenario"] = Dispatches(f)[0]!["scenario"]!.GetValue<string>()),
             ("an unknown fixture field", claude, f => f["notes"] = "x"),
             ("a missing request", claude, f => f.Remove("request")),
+            ("a Windows capture labelled as Linux", "claude-2.1.335-win32-production", f => f["platform"] = "linux-x64"),
+            ("a Windows capture with the Linux build's digest", "claude-2.1.335-win32-production",
+                f => f["executableSha256"] = "bddfd8542422b9ffa26d9d21e5cad439fa825a211ec471cbe36b79ba51fbd848"),
+            ("a Linux capture relabelled as Windows", claude, f => f["platform"] = "win32-x64"),
+            ("a Windows capture with another date", "claude-2.1.335-win32-production", f => f["captured"] = "2026-12-17"),
+            ("a Windows defaults Read that reached the file", "claude-2.1.335-win32-defaults", f => Dispatches(f)[0]!["canaryFileSyscalls"] = 2),
         };
         foreach (var (label, fixture, edit) in refused)
             check(!Edited(texts, fixture, edit).IsEmpty, "qualification fixture reader: refuses " + label);
