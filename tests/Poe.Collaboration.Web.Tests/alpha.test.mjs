@@ -236,6 +236,10 @@ test('account holds: every field is checked, and only a lone explained hold may 
   for (const change of breaks) { const d = { accounts: [account()] }; change(d); invalid(() => parseAccountHolds(d, nativeStatus())); }
   // A synthetic host composes no native seat, and a catalog entry for an account's seat must be native.
   invalid(() => parseAccountHolds({ accounts: [account()] }, parseStatus(availability(), syntheticCatalog())));
+  // A synthetic host lists no account at all, even one whose seat is not in its catalog.
+  const unlisted = '72000000-0000-4000-8000-0000000000ff';
+  parseAccountHolds({ accounts: [account({ agentIds: [unlisted], holds: [], releases: [] })] }, nativeStatus());
+  invalid(() => parseAccountHolds({ accounts: [account({ agentIds: [unlisted], holds: [], releases: [] })] }, parseStatus(availability(), syntheticCatalog())));
   const mixed = parseStatus({ ...availability(), mode: 'mixed' }, syntheticCatalog());
   invalid(() => parseAccountHolds({ accounts: [account()] }, mixed));
 });
@@ -273,7 +277,12 @@ test('release receipt: must answer the request sent, list the release and drop t
     d => { d.release.holdSequence = 6; }, d => { d.release.reason = 'authRequired'; }, d => { d.account.accountKey = 'codex-' + SIDS.two; },
     d => { d.account.releases = []; }, d => { d.account.releases[0].sequence = 5; },
     d => { d.account.holds = [{ roomId: ROOM, sequence: 7, reason: 'usageLimited', agentId: AGENTS.b, heldUtc: HELD, releasable: true, blockedReason: null }]; },
-    d => { d.release.sequence = 0; }, d => { d.account = null; }]) {
+    d => { d.release.sequence = 0; }, d => { d.account = null; },
+    // A receipt for another hold, even one the history lists consistently, is not the answer to this request.
+    d => { d.release.holdSequence = 6; d.account.releases[0].holdSequence = 6; },
+    d => { d.release.roomId = d.account.releases[0].roomId = '62000000-0000-4000-8000-000000000002'; },
+    d => { d.release.reason = 'authRequired'; Object.assign(d.account.releases[0], { reason: 'authRequired', limitResetObservedUtc: null, seatHoldClearedUtc: null,
+      signInConfirmed: true, readyObservedUtc: '2026-12-18T12:00:00Z' }); }]) {
     const d = after(); change(d); invalid(() => parseReleaseReceipt(d, request, nativeStatus()));
   }
 });

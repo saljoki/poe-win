@@ -608,10 +608,10 @@ const shots = process.env.ALPHA_SHOTS;
       const expected = await attest(page, hold, service);
       if (width === 390) await noOverflow(page);
       await shot(page, tag + '-10-hold-release-form');
-      // One release at a time: a double click sends one request.
-      await releaseUsage(hold).dblclick();
+      // One release at a time: two submits in the same task send one request.
+      await hold.locator('form').evaluate(f => { f.requestSubmit(); f.requestSubmit(); });
       await page.locator('#notice').getByText('Released the usage hold on Codex ' + CODEX + '. The room that stopped on it stays cancel-only', { exact: false }).waitFor();
-      assert.equal(releases(posts).length, 1, 'a double click sends one release');
+      assert.equal(releases(posts).length, 1, 'two submits send one release');
       const [sent] = releases(posts);
       assert.deepEqual(Object.keys(sent.body.data), ['idempotencyKey', 'accountKey', 'roomId', 'sequence', 'reason', 'limitResetObservedUtc']);
       assert.deepEqual({ ...sent.body.data, idempotencyKey: null }, { idempotencyKey: null, accountKey: CODEX, roomId, sequence: service.store.holds[0].sequence,
@@ -702,8 +702,12 @@ const shots = process.env.ALPHA_SHOTS;
         { url: instance.origin + '/api/v2/collaboration/account-holds/release', data: { idempotencyKey: '83000000-0000-4000-8000-000000000001', accountKey: CODEX,
           roomId, sequence, reason: 'usageLimited', limitResetObservedUtc: new Date(Date.parse(service.store.holds[0].heldUtc) + 60000).toISOString() } });
       assert.equal(elsewhere, 200);
+      // Stop the poll, so only the refusal itself can refresh the list.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
       await releaseUsage(hold).click();
       await hold.locator('.release-error').getByText('The holds changed. Review the refreshed list', { exact: false }).waitFor();
+      // The refusal refreshes the list at once, without waiting for the next poll: the stale hold goes and the other release shows.
+      await account(page).locator('.hold-list li').waitFor({ state: 'detached' });
       await account(page).locator('.release-list li').waitFor();
       assert.equal(releases(posts).filter(p => p.body.data.idempotencyKey !== '83000000-0000-4000-8000-000000000001').length, 1, 'no automatic retry');
       assert.equal(service.store.releases.length, 1);
