@@ -211,9 +211,9 @@ public static class OperatorConsole
     <button id="cancel" disabled>Cancel current run</button></div></header>
     <nav><a href="#overview">Overview</a><a href="#pipeline">Pipeline</a><a href="#runs">Runs</a><a href="#scorecard">Scorecard</a><a href="#health">Health</a></nav>
     <main>
-    <section id="overview"><h2>Needs you</h2><ul id="needs"></ul><h2>Plans awaiting approval</h2><div id="plans"></div>
+    <section id="overview"><h2 tabindex="-1">Needs you</h2><ul id="needs"></ul><h2 id="plans-title" tabindex="-1">Plans awaiting approval</h2><p id="decision" role="status"></p><div id="plans"></div>
       <h2>Health</h2><div id="strip" class="strip"></div><h2>Scheduled tasks</h2><ul id="schedule"></ul></section>
-    <section id="pipeline"><h2>Pipeline</h2><div id="board" class="board"></div></section>
+    <section id="pipeline"><h2 tabindex="-1">Pipeline</h2><div id="board" class="board"></div></section>
     <section id="runs"><h2>Recent runs</h2><label>Repository <select id="runrepo"><option value="">All repositories</option></select></label><div class="scroll"><table><thead><tr><th>Run</th><th>Repository</th><th>Status</th><th>Summary</th><th>Diff</th><th>PR</th></tr></thead><tbody id="runrows"></tbody></table></div></section>
     <dialog id="runlog" aria-labelledby="runname"><form method="dialog"><button autofocus>Close</button></form>
       <h2 id="runname"></h2><h3>Coordinator log</h3><ol id="runevents"></ol></dialog>
@@ -253,18 +253,34 @@ public static class OperatorConsole
     const link=u=>{if(!gh(u))return make('span','');const a=make('a','#'+u.split('/').pop());a.href=u;a.rel='noreferrer';a.target='_blank';return a;};
     let current=null;
     const LABELS={ready:'Ready',awaiting_plan:'Plan review',building:'Building',review:'Review',revise:'Revise',awaiting_human:'Awaiting you',failed:'Failed',held:'Held',done:'Done',closed:'Closed',withdrawn:'Withdrawn'};
-    function list(id,items){el(id).replaceChildren(...(items.length?items:[make('li','Nothing here','muted')]));}
-    function needs(q){return list('needs',q.filter(x=>['awaiting_human','failed','held','awaiting_plan'].includes(x.state)).map(x=>{
-      const li=make('li');li.append(make('span',(LABELS[x.state]||x.state)+' · '+(x.repo?x.repo+' · ':'')+x.spec+' '),link(x.pr));return li;}));}
-    function board(q){const week=Date.now()-7*864e5;el('board').replaceChildren(...Object.keys(LABELS).map(state=>{
+    function queueView(id,items){
+      const host=el(id),active=document.activeElement;
+      const href=host.contains(active)?active.href:null;
+      if(host.childNodes.length===items.length&&items.every((node,i)=>node.isEqualNode(host.childNodes[i])))return;
+      host.replaceChildren(...items);
+      if(href)([...host.querySelectorAll('a')].find(a=>a.href===href)||host.previousElementSibling).focus();
+    }
+    function needs(q){
+      const items=q.filter(x=>['awaiting_human','failed','held','awaiting_plan'].includes(x.state)).map(x=>{
+        const li=make('li');li.append(make('span',(LABELS[x.state]||x.state)+' · '+(x.repo?x.repo+' · ':'')+x.spec+' '),link(x.pr));return li;});
+      queueView('needs',items.length?items:[make('li','Nothing here','muted')]);
+    }
+    function unavailableQueue(){
+      queueView('needs',[make('li','Queue unavailable','stale')]);
+      queueView('board',[make('p','Queue unavailable','stale')]);
+    }
+    function board(q){const week=Date.now()-7*864e5;queueView('board',Object.keys(LABELS).map(state=>{
       const items=q.filter(x=>x.state===state&&(!['done','closed','withdrawn'].includes(state)||Date.parse(x.updated)>week));
       const col=make('div',null,'col');col.append(make('h3',LABELS[state]+' ('+items.length+')'+(['done','closed','withdrawn'].includes(state)?' · last 7 days':'')));
       for(const x of items){const c=make('div',null,'card');c.append(make('div',(x.repo?x.repo+' · ':'')+x.spec),make('div','attempts '+x.attempts+(x.verdict?' · '+x.verdict:''),'muted'),link(x.pr));col.append(c);}
       return col;}));}
-    function runButton(x){
-      const cell=make('td'),button=make('button',x.id);button.type='button';button.setAttribute('aria-haspopup','dialog');
+    function runButton(id){
+      const cell=make('td'),button=make('button',id);button.type='button';button.setAttribute('aria-haspopup','dialog');
+      button.dataset.runId=id;
       button.onclick=()=>{
-        el('runname').textContent=x.id;
+        const x=latestRuns.find(run=>run.id===id);
+        if(!x)return;
+        el('runname').textContent=id;
         const events=Array.isArray(x.events)?x.events:[];
         el('runevents').replaceChildren(...(events.length?events.map(e=>{
           const line=make('li'),time=make('time',new Date(e.at).toLocaleString());time.dateTime=e.at;
@@ -275,16 +291,49 @@ public static class OperatorConsole
       cell.append(button);return cell;
     }
     let latestRuns=[];
+    function focusRun(id){
+      const button=[...el('runrows').querySelectorAll('button[data-run-id]')].find(b=>b.dataset.runId===id);
+      (button||el('runrepo')).focus({preventScroll:!!button});
+    }
     function runs(r){latestRuns=r;const select=el('runrepo'),selected=select.value;
+      const rows=el('runrows'),active=document.activeElement;
+      const focusedRow=rows.contains(active)?active.closest('tr'):null;
       const names=[...new Set(r.map(x=>x.repo).filter(Boolean))].sort();
       const option=(name,value)=>{const o=make('option',name);o.value=value;return o;};
       select.replaceChildren(option('All repositories',''),...names.map(n=>option(n,n)));
       if(names.includes(selected))select.value=selected;
-      el('runrows').replaceChildren(...r.filter(x=>!select.value||x.repo===select.value).map(x=>{const tr=make('tr');
-      const d=x.diff&&Number.isFinite(x.diff.insertions)&&Number.isFinite(x.diff.deletions)?('+'+x.diff.insertions+' −'+x.diff.deletions):'';
-      tr.append(runButton(x),make('td',x.repo||'—'),make('td',x.status+(x.verdict?' · '+x.verdict:''),x.status==='ok'?'ok':x.status==='fail'?'bad':''),make('td',x.summary),make('td',d));
-      const td=make('td');td.append(link(x.pr));tr.append(td);return tr;}));}
+      // Keep controls mounted across polls. Insert new rows around the focused row.
+      const existing=new Map([...rows.children].map(row=>[row.dataset.id,row]));
+      const visible=r.filter(x=>!select.value||x.repo===select.value);
+      const wanted=new Set(visible.map(x=>x.id));
+      for(const [id,row] of existing)if(!wanted.has(id))row.remove();
+      let next=rows.firstElementChild;
+      for(const x of visible){
+        let tr=existing.get(x.id);
+        if(!tr){
+          tr=make('tr');tr.dataset.id=x.id;
+          tr.append(runButton(x.id),...Array.from({length:5},()=>make('td')));
+        }
+        const [,repo,status,summary,diff,pr]=tr.cells;
+        repo.textContent=x.repo||'—';
+        status.textContent=x.status+(x.verdict?' · '+x.verdict:'');
+        status.className=x.status==='ok'?'ok':x.status==='fail'?'bad':'';
+        summary.textContent=x.summary||'';
+        diff.textContent=x.diff&&Number.isFinite(x.diff.insertions)&&Number.isFinite(x.diff.deletions)?('+'+x.diff.insertions+' −'+x.diff.deletions):'';
+        if(pr.firstChild?.href!==(gh(x.pr)?x.pr:undefined))pr.replaceChildren(link(x.pr));
+        if(tr!==next)rows.insertBefore(tr,next);
+        next=tr.nextElementSibling;
+      }
+      if(focusedRow&&active!==document.activeElement){
+        const target=active.tagName==='A'&&focusedRow.isConnected&&focusedRow.querySelector('a');
+        if(target)target.focus();else focusRun(focusedRow.dataset.id);
+      }
+    }
     el('runrepo').onchange=()=>runs(latestRuns);
+    el('runlog').addEventListener('close',()=>{
+      const active=document.activeElement;
+      if(active===document.body||el('runlog').contains(active))focusRun(el('runname').textContent);
+    });
     function scorecard(v){const n=v.scorecard||[],t=v.scorecard_totals||{};const max=Math.max(1,...n.map(x=>x.builds_ok+x.builds_fail));
       el('bars').replaceChildren(...n.map(x=>{const b=make('div',null,'bar');b.setAttribute('aria-label',x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed');b.title=x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed, '+x.reviews+' reviews';
         for(const [k,c] of [['builds_ok','seg-ok'],['builds_fail','seg-fail']]){const s=make('div',null,c);s.style.height=(100*x[k]/max)+'%';b.append(s);}return b;}));
@@ -311,41 +360,96 @@ public static class OperatorConsole
       el('strip').replaceChildren(...pills);
       for(const [k,v] of Object.entries(h)){dl.push(make('dt',k),make('dd',typeof v==='object'?JSON.stringify(v):v));}
       el('healthlist').replaceChildren(...dl);}
+    let refreshVersion=0,appliedRefreshVersion=0;
     async function refresh(){
       if(document.visibilityState==='hidden')return;
+      const version=++refreshVersion;
       try {
         const r=await fetch('/overview',{cache:'no-store'}); if(!r.ok)throw Error('Overview unavailable ('+r.status+')');
-        const v=await r.json();current=v.current;el('cancel').disabled=!current;
+        const v=await r.json();
+        if(version<appliedRefreshVersion)return;
+        appliedRefreshVersion=version;
+        current=v.current;el('cancel').disabled=!current;
         const t=Date.parse(v.updated),age=isNaN(t)?null:Math.round((Date.now()-t)/60000);
         el('status').replaceChildren(make('span',(v.paused?'Paused':'Running')+' · '+(current||'Idle')+' · '+
           (age==null?'update time unknown':age<1?'updated just now':'updated '+age+' min ago')));
         if(age==null||age>15)el('status').append(make('span',' · stale: the coordinator may not be running','stale'));
         const reason=el('pausereason');reason.textContent=v.hardPauseReason||'';reason.hidden=!reason.textContent;
-        if(v.queueOk===false)el('status').append(make('span',' · queue unreadable','stale'));
-        const q=v.queue||[];
-        for(const [f,arg] of [[plans,q.filter(x=>x.state==='awaiting_plan'&&x.plan)],[needs,q],[board,q],[runs,v.runs||[]],[scorecard,v],[health,v.health]]){
+        const queueReadable=v.queueOk===true&&Array.isArray(v.queue);
+        if(queueReadable){
+          for(const [id,until] of pendingDecisions)if(version>until)pendingDecisions.delete(id);
+          plans(v.queue.filter(x=>x.state==='awaiting_plan'&&x.plan));
+          setPlanDecisionsEnabled(true);
+        }else{
+          el('status').append(make('span',' · queue unreadable','stale'));
+          setPlanDecisionsEnabled(false);
+          unavailableQueue();
+        }
+        if(queueReadable){needs(v.queue);board(v.queue);}
+        for(const [f,arg] of [[runs,v.runs||[]],[scorecard,v],[health,v.health]]){
           try{f(arg);}catch(e){console.error(e);}
         }
-      } catch(e){el('status').textContent=e.message;el('cancel').disabled=true;}
+      } catch(e){
+        if(version<appliedRefreshVersion)return;
+        appliedRefreshVersion=version;
+        el('status').textContent=e.message;el('cancel').disabled=true;
+        setPlanDecisionsEnabled(false);
+        unavailableQueue();
+      }
+    }
+    // Infinity during submission, then the last poll that could predate the reply.
+    const pendingDecisions=new Map();
+    function setPlanDecisionsEnabled(enabled,host=el('plans')){
+      for(const button of host.querySelectorAll('button')){
+        const box=button.closest('section.plan');
+        const blocked=!enabled||pendingDecisions.has(box.dataset.id);
+        if(blocked&&document.activeElement===button)box.querySelector('textarea').focus({preventScroll:true});
+        button.disabled=blocked;
+      }
     }
     // Reconciled per plan digest, so a refresh never wipes a note that is being typed.
     function plans(items){
       const host=el('plans'),want=new Map(items.map(x=>[x.plan.id,x]));
-      for(const box of [...host.querySelectorAll('section.plan')]) if(!want.has(box.dataset.id)) box.remove();
+      const before=[...host.querySelectorAll('section.plan')];
+      const lost=before.findIndex(box=>!want.has(box.dataset.id)&&box.contains(document.activeElement));
+      const existing=new Set();
+      for(const box of before){
+        if(want.has(box.dataset.id))existing.add(box.dataset.id);
+        else box.remove();
+      }
       for(const [id,x] of want){
-        if(host.querySelector('section.plan[data-id="'+id+'"]')) continue;
+        if(existing.has(id))continue;
         const box=make('section',null,'plan');box.dataset.id=id;
         const pre=make('pre',x.plan.text);
         const note=document.createElement('textarea');note.maxLength=4000;note.rows=3;note.placeholder='What should change? (required to request changes)';
         const buttons=['approve','reject'].map(kind=>{const b=make('button',kind==='approve'?'Approve plan':'Request changes');
           b.onclick=async()=>{
-            if(kind==='reject'&&!note.value.trim()){el('status').textContent='Write what should change first';return;}
+            if(b.disabled||!box.isConnected)return;
+            const result=el('decision'),submitted=note.value;
+            if(kind==='reject'&&!submitted.trim()){result.textContent='Write what should change first';note.focus();return;}
             const init={method:'POST',headers:{'X-Poe-Operator':'1'}};
-            if(kind==='reject'){init.headers['Content-Type']='application/json';init.body=JSON.stringify({note:note.value});}
-            const r=await fetch('/'+kind+'-plan?id='+encodeURIComponent(id),init);
-            el('status').textContent=r.ok?'Plan decision recorded; applied on the next run':'Request refused ('+r.status+')';
-            if(r.ok)note.value='';};return b;});
+            if(kind==='reject'){init.headers['Content-Type']='application/json';init.body=JSON.stringify({note:submitted});}
+            pendingDecisions.set(id,Infinity);
+            setPlanDecisionsEnabled(false,box);
+            result.textContent='Sending decision…';
+            let recorded=false;
+            try{
+              const r=await fetch('/'+kind+'-plan?id='+encodeURIComponent(id),init);
+              recorded=r.ok;
+              result.textContent=recorded?'Plan decision recorded; applied on the next run':'Request refused ('+r.status+')';
+              if(recorded&&note.value===submitted)note.value='';
+            }catch{
+              result.textContent='Could not confirm the decision. Check the queue before retrying.';
+            }finally{
+              pendingDecisions.set(id,refreshVersion);
+            }
+            if(!recorded)await refresh();
+          };return b;});
         box.append(make('h3',x.repo?x.repo+' · '+x.spec:x.spec),pre,note,...buttons);host.append(box);
+      }
+      if(lost>=0){
+        const notes=host.querySelectorAll('textarea');
+        (notes[Math.min(lost,notes.length-1)]||el('plans-title')).focus();
       }
       const none=host.querySelector('p.none');
       if(!want.size&&!none)host.append(make('p','None','none muted'));else if(want.size&&none)none.remove();
