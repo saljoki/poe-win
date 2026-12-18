@@ -116,13 +116,15 @@ internal static class RevisionChecks
     static TurnResult Cleanup()=>new(TurnStatus.Unknown,null,null,"runtime.cleanup_unverified",[]);
 
     // Fixed time and a deadline timer that fires only when the test asks.
-    sealed class ManualClock : TimeProvider
+    internal sealed class ManualClock : TimeProvider
     {
         readonly DateTimeOffset now=DateTimeOffset.UtcNow;
         internal Action? Expire;
+        internal TimeSpan DueTime { get; private set; }
         public override DateTimeOffset GetUtcNow()=>now;
         public override ITimer CreateTimer(TimerCallback callback,object? state,TimeSpan dueTime,TimeSpan period)
         {
+            DueTime=dueTime;
             Expire=()=>callback(state);
             return TimeProvider.System.CreateTimer(_=>{},null,Timeout.InfiniteTimeSpan,Timeout.InfiniteTimeSpan);
         }

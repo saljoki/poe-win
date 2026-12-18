@@ -36,6 +36,16 @@ finally {
     $reader.Dispose()
 }
 
+# WPF reports both the work area (excluding the taskbar) and the window size
+# in device-independent units. Limit only the initial size, so a larger monitor
+# can still use the entire window after a move or a maximize.
+function Set-PoeInitialWindowSize {
+    param([Windows.Window]$Target, [Windows.Rect]$WorkArea)
+    $Target.Width = [Math]::Min($Target.Width, $WorkArea.Width)
+    $Target.Height = [Math]::Min($Target.Height, $WorkArea.Height)
+}
+Set-PoeInitialWindowSize $window ([Windows.SystemParameters]::WorkArea)
+
 $controls = @{}
 foreach ($name in @(
     'ChooseRepository', 'RepositoryPath', 'ScopePicker', 'LoadContext', 'FocusInput',

@@ -36,7 +36,7 @@ Use the enrolled operator's same-origin HTTPS connection. The base path is `/api
 | GET /rooms/{id} | Current revision, state and reason, roster, brief, deadline, update time, synthesis and disagreements |
 | GET /rooms/{id}/messages?after=0&limit=100 | Ordered public messages. Continue from `nextAfter` until null. Sequence numbers can have gaps. |
 | POST /rooms/{id}/{command} | UUID `idempotencyKey`, current `expectedRevision`, and `text` only for `edit-brief` or `steer` |
-| GET /account-holds | Enrolled native seat accounts, their current holds and earlier releases. Empty in the synthetic profile |
+| GET /account-holds | Enrolled native seat accounts, their current holds and earlier releases. Empty in the synthetic profile. The dashboard's [Account holds](alpha-ui.md#account-holds) section uses it |
 | POST /account-holds/release | UUID `idempotencyKey`, `accountKey`, `roomId`, `sequence`, `reason`, and `limitResetObservedUtc` or `signInConfirmed` |
 
 Use JSON with the exact origin and `X-Poe-Operator: 1` for every POST. Requests are bounded to 65,536 bytes. Choose two or three distinct eligible IDs from the catalog. Each participant supplies `agentId` and a nonblank `role` of at most 128 UTF-8 bytes. Keep the title within 256 UTF-8 bytes and the brief and each steering message within 4,096 UTF-8 bytes. The deadline is 1–60 minutes from start. A draft has no active deadline. Commands are `edit-brief`, `start`, `steer`, `pause`, `resume` and `cancel`.

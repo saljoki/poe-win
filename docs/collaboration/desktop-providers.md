@@ -1,6 +1,6 @@
 # Desktop attended providers (#190)
 
-**Status, 18 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so every attended seat refuses with `attended.live_disabled` even on a machine where everything else qualifies. The seat code was built and tested with stand-ins only. Three kinds of evidence are kept apart in this document:
+**Status, 18 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so a seat that passes the preceding static checks still refuses with `attended.live_disabled`. The seat code was built and tested with stand-ins only. Three kinds of evidence are kept apart in this document:
 
 - **Offline client runs.** The vendor Claude Code and Codex binaries were run on Linux against a loopback mock with a fake key (section 6.4). The admitted Claude Code executable itself was run the same way on a disposable Windows runner, with its outbound connections blocked (section 6.5). No vendor endpoint was configured, so no request reached Anthropic or OpenAI.
 - **Live provider calls.** None. No account, real credential, sign-in, model call or billing check was used.
@@ -11,7 +11,7 @@ A green fixture run is not live acceptance.
 | Item | State |
 | --- | --- |
 | Claude Code, attended | Built and tested with stand-ins. Admits only the audited 2.1.335 build (`claude.exe` SHA-256 `4aae08c2…cd49`). Offline captures show the shipped vector declares no tool on 2.1.335 and on the latest 2.1.351 on Linux, and on the admitted Windows executable itself, and refuses an emitted call without touching the file (sections 6.4 and 6.5). Live use needs the owner's decision (section 8) and the live check on Windows (section 9). |
-| Codex CLI, attended | **Blocked** with `attended.client_unsafe`. The shipped vector declares `apply_patch` (with `gpt-5.5`) or a code-mode `exec` (with the bundled default model), and `apply_patch` reads the target file as the operator (section 6.2). Offline evidence shows that a separate, app-owned model catalogue can remove every tool at 0.173.0 and 0.178.0. That route is not shipped and is unproven on Windows and against the ChatGPT backend. The OpenAI terms and credit rules are also unread (section 6.3). |
+| Codex CLI, attended | **Blocked** with `attended.client_unsafe`. The shipped vector declares `apply_patch` (with `gpt-5.5`) or a code-mode `exec` (with the bundled default model), and `apply_patch` reads the target file as the operator (section 6.2). Offline evidence shows that a separate, app-owned model catalogue can remove every tool at 0.173.0 and 0.178.0. That capture used `gpt-5.5`, which OpenAI has retired for ChatGPT sign-in. Windows, backend, and account qualification remain open (sections 6.2 and 6.3). |
 | Isolated seats (#63/#64, `NativeSeats.Activated`) | Unchanged. The installed automation, the synthetic Alpha and the isolated pilot are untouched. |
 
 ## 1. What attended mode is
@@ -148,9 +148,9 @@ Sources: the `openai/codex` source at the tags `rust-v0.173.0` and `rust-v0.178.
 
   It loads the sign-in with the `CODEX_API_KEY` variable switched off (`enable_codex_api_key_env` false), so the probe cannot see a key the turn could use. The allow-list keeps that variable out. The seat accepts only empty stdout and exactly `Logged in using ChatGPT` with exit 0. The masked key is never kept or repeated.
 - **No forced login method.** `-c forced_login_method="chatgpt"` logs the user out when an API key is stored ([manager.rs L1468-L1491](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/login/src/auth/manager.rs#L1468-L1491)), so the seat never passes it.
-- **No account identity.** The status line has no account identity, so a Codex seat has no account binding.
+- **No account or plan verdict.** At both examined builds, `Chatgpt` and `ChatgptAuthTokens` produce the same line. The probe exposes no account identity, plan, or expiry. Poe’s `chatgpt` value denotes the reported auth mode. A future account check needs a reviewed interface that identifies the native login, account, workspace and plan without Poe opening or copying the credential store. The `account/read` schema offers a plan and optional user ID, with workspace routing marked experimental. Its runtime behaviour and suitability for a bounded probe need separate qualification. [Login status at 0.178.0](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/cli/src/login.rs#L565-L604) · [Account response at 0.178.0](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L646-L676)
 - **Offline check of the probe.** With an empty `CODEX_HOME`, `codex login status` (0.178.0, linux-x64) exits 1 and writes `Not logged in`. After `codex login --with-api-key` with a fake key it exits 0 with `API key configured - <masked>` and `Authentication is checked when you send a request.`, which the seat refuses. The ChatGPT line cannot be produced offline.
-- **Billing.** The only first-party text reachable on 17 Dec 2026 is the [README at rust-v0.178.0](https://github.com/openai/codex/blob/rust-v0.178.0/README.md#L68-L72): "We recommend signing into your ChatGPT account to use Codex as part of your Plus, Pro, Business, Edu, or Enterprise plan" and "You can also use Codex with an API key, but this requires additional setup". The repository's `docs/authentication.md` is a stub that points to developers.openai.com. Credits and overage are not described anywhere in the repository, and the OpenAI pages were unreachable (section 6.3). `OverageOff` cannot be grounded for Codex.
+- **Billing.** OpenAI documents ChatGPT sign-in for subscription access and separate metered Platform billing for API-key sessions. Codex is included across ChatGPT plans, including Free and Go, with plan-specific limits and feature availability. A successful login status cannot identify the plan, entitled model, or credit controls. Section 6.3 records the unresolved billing gate. [Authentication](https://learn.chatgpt.com/docs/auth) · [Using Codex with your ChatGPT plan](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
 - **Versions.** The latest release is 0.178.0 (npm `latest`, tag `rust-v0.178.0`, 15 Dec 2026). Newer tags are pre-releases only (`0.180.0-alpha.2`). The isolated seat pins 0.173.0. No Codex build is admitted for attended use.
 
 ### 5.3 Environment
@@ -187,23 +187,23 @@ The question that was open before these traces: from v2.1.277 a built-in plugin 
 
 ## 6. Tools and qualification
 
-### 6.0 Summary per client, 18 Dec 2026
+### 6.0 Summary per client
 
 | | Claude Code | Codex CLI |
 | --- | --- | --- |
 | Admitted build | 2.1.335 `claude.exe`, SHA-256 `4aae08c2…cd49` | None |
 | Latest examined | 2.1.351 (`latest`), also `stable` 2.1.345 and `next` 2.1.352 listed | 0.178.0 (`latest`) and the pinned 0.173.0 |
-| Official sources read | code.claude.com: CLI reference, authentication, costs, legal and compliance, settings, environment variables, memory, headless, changelog | The `openai/codex` repository at `rust-v0.178.0` (README, docs stubs, source). developers.openai.com and openai.com unreachable. |
+| Official sources read | code.claude.com: CLI reference, authentication, costs, legal and compliance, settings, environment variables, memory, headless, changelog | Pinned `openai/codex` source and public OpenAI documentation, read 18 Dec 2026 (sections 5.2, 6.2 and 6.3) |
 | Native login | `claude auth status` JSON, subscription sign-in only (5.1) | `codex login status`, only `Logged in using ChatGPT` (5.2) |
-| Subscription versus overage | Usage credits switch at Settings > Usage; `OverageOff` is the owner's attestation | Plans named in the README; credits and overage rules unread |
+| Subscription versus overage | Usage credits switch at Settings > Usage; `OverageOff` is the owner's attestation | Available credits can be used automatically with reload off (6.3) |
 | Account binding | Keyed digest of the organisation per host run (5.1) | None: the status line has no identity |
-| Attended-use terms | Consumer Terms and the legal page quoted for the owner's decision (section 8) | Unread: every Codex authorisation is stale |
+| Attended-use terms | Consumer Terms and the legal page quoted for the owner's decision (section 8) | Consumer terms reviewed for evidence (6.3). Poe’s use still needs a resolution and an owner decision. |
 | Tools | Shipped vector declares no tool; an emitted `Read` or `Bash` is refused with no file access (6.1, 6.4) | Shipped vector declares `apply_patch` or code-mode `exec`; only a separate catalogue route declares none (6.2) |
 | Hooks, plugins, skills, MCP | `disableAllHooks`, no plugin or skill sync, `--disable-slash-commands`, empty strict MCP map; built-in plugins and agents are still listed at start but have no tools | `--disable hooks`, `--disable plugins`, `--ignore-user-config` (keeps the operator's MCP servers out); bundled skills and skill instructions need two more `-c` keys |
 | Shell | No shell tool | Shell tool off, but the shell snapshot runs `bash -lc` with the operator's profile unless `--disable shell_snapshot` (Linux) |
 | Repository access | Scratch working directory; memory files off (5.3) | Scratch working directory; `$CODEX_HOME/AGENTS.md` still reaches the prompt |
 | Windows | The admitted `claude.exe` captured offline on a disposable runner: no tool, no handle on the canary, no memory file, no outbound attempt (6.5) | Not captured |
-| Verdict | Qualifies on tool surface, offline, on Linux and on the admitted Windows executable. Still refused: `LiveExecution` is false, and the owner's decision and the Windows live check are outstanding. | Refused: `attended.client_unsafe`, and no reviewed terms |
+| Verdict | Qualifies on tool surface, offline, on Linux and on the admitted Windows executable. Still refused: `LiveExecution` is false, and the owner's decision and the Windows live check are outstanding. | Refused with `attended.client_unsafe`. The captured model is retired for subscription sign-in. Billing and authorisation remain open. |
 
 ### 6.1 Claude Code
 
@@ -235,17 +235,21 @@ Calls the mock emitted anyway (`apply_patch` as a custom or function tool, `exec
 
 **Why it stays refused.** `SameUserUnsafe(Codex)` stays set, and the runtime tests bind it to the captures: the value may be cleared only when every capture of the shipped vector at the pinned build declares no tool. Adopting the catalogue route needs all of these:
 
-1. **Windows evidence.** Only linux-x64 builds were run. The Windows build's shell, sandbox and snapshot paths differ, so it needs its own request capture and dispatch trace.
-2. **Backend acceptance.** Nobody has checked whether the ChatGPT backend accepts a pinned slug with an app-supplied catalogue and no tools, whether the operator's plan offers that model, or how hosted tools behave server-side. A static catalogue must also be regenerated for each Codex build.
-3. **Guarantee.** The refusal of an unregistered call is ordinary registry behaviour, not a documented contract. Every build needs the capture again.
-4. **Managed configuration.** "Managed config wins over CLI config" ([loader/mod.rs L399](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs#L399)). `--ignore-user-config` blanks only the user layer. Codex's managed and requirements sources on Windows are not established, so the policy screen cannot yet refuse them.
-5. **Operator files.** `$CODEX_HOME/AGENTS.md` still reaches the prompt (text, not capability), and the client writes its state databases into the operator's `CODEX_HOME` even with `--ephemeral`.
-6. **Terms and billing** (section 6.3).
+1. **Windows evidence.** Capture the exact Windows x64 executable and attended vector with a supported replacement slug on a loopback mock. Record the digest, requests and dispatch traces, including unexpected tool calls and whether any handler touches the canary. The existing Linux evidence uses a different executable and cannot qualify Windows.
+2. **Backend acceptance.** OpenAI retired `gpt-5.5` for ChatGPT sign-in on 14 Oct 2026 at 19:00 UTC. The documented replacement for eligible Plus and Pro accounts is `gpt-6.2-sol` when available. Select an entitled replacement and regenerate the catalogue per build. Acceptance with an app-supplied catalogue, account entitlement, and hosted tool behaviour still need an authorised check. [Codex model retirement](https://learn.chatgpt.com/docs/models?surface=cli#gpt-55-retirement)
+3. **Guarantee.** `model_catalog_json` is documented as a startup catalogue. The zero-tool declaration and unsupported-call results are observations about the pinned registry and model entry. Require fresh captures whenever the build, model, catalogue or vector changes. [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
+4. **Managed configuration.** At both examined builds the loader resolves the ProgramData known folder (fallback `C:\ProgramData`) and reads `OpenAI\Codex\config.toml` and `requirements.toml`. The native 64-bit `HKLM\SOFTWARE\Policies\OpenAI\Codex` value `RequirementsPath` can redirect the requirements file. The pinned Windows loader warns about deprecated `$CODEX_HOME/managed_config.toml` and skips the default file. Supported workspaces can also receive identity-matched signed cloud policy via cache or fetch. `--ignore-user-config` leaves these policy paths in place. Establish an audited refusal for present or unreadable policy, including account-linked sources, before dispatch. [Windows loader at 0.178.0](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs#L884-L940) · [Windows loader at 0.173.0](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/config/src/loader/mod.rs#L853-L909) · [Legacy Windows file](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/layer_io.rs#L65-L118) · [Cloud-managed requirements](https://learn.chatgpt.com/docs/enterprise/managed-configuration#cloud-managed-requirements)
+5. **Operator files.** Linux runs still included `$CODEX_HOME/AGENTS.md` in the prompt and wrote databases in Codex home. OpenAI documents `--ephemeral` for session rollout files and `sqlite_home` for runtime state. Trace the proposed Windows profile for instructions, state and logs, while allowing the client to use its own sign-in. [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode) · [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
+6. **Terms and billing.** Obtain an applicable decision on the exact attended flow, including how Poe consumes output. Verify the native login, account, plan and no-credit-spend condition before dispatch (sections 5.2 and 6.3).
 7. **Shared vector.** The isolated seat uses the same `NativeInvocation` vector, so changing it is a separate reviewed change under decision 5 with its own capture.
 
-### 6.3 OpenAI terms
+### 6.3 OpenAI terms and credit rules
 
-`developers.openai.com`, `help.openai.com` and `openai.com` did not resolve from the build environment on 17 Dec 2026. A second attempt the same evening at `https://developers.openai.com/codex` and `https://openai.com/policies/terms-of-use` was refused by the environment's proxy. No Codex terms or credit rules were reviewed, so `ReviewedTerms(Codex)` is null and every Codex authorisation is stale. This gate is recorded, not filled from memory. Lifting it needs someone to read the current OpenAI terms, the Codex sign-in page and the ChatGPT credits rules and record a revision here.
+Public sources read on 18 Dec 2026. The owner’s decision under section 8 remains outstanding. `ReviewedTerms(Codex)` is null.
+
+- The Terms of Use effective 1 Jan 2026 and the Europe Terms of Use updated 16 Jan 2026 restrict automated or programmatic extraction of data or output, sharing account credentials, and circumventing limits or protections. Section 4 of the Service Terms, updated 14 Dec 2026, covers third-party licences for Codex-generated output. [Terms of Use](https://openai.com/policies/terms-of-use/) · [Europe Terms of Use](https://openai.com/policies/eu-terms-of-use/) · [Service Terms](https://openai.com/policies/service-terms/)
+- OpenAI documents ChatGPT sign-in for local subscription work and recommends API keys for programmatic CLI use. It describes advanced saved-account auth for trusted private CI and distinct Enterprise access tokens. It also documents explicit plan sharing in participating third-party apps. Poe for Windows does not appear in the published partner list. These pages establish no permission for Poe to launch a personal subscription turn and ingest its output. [Authentication](https://learn.chatgpt.com/docs/auth) · [Non-interactive authentication](https://learn.chatgpt.com/docs/non-interactive-mode#authenticate-in-automation) · [Partner apps](https://learn.chatgpt.com/docs/sign-in-with-chatgpt#partners)
+- For Plus and Pro, included usage comes first. At the limit, continuing can automatically spend existing credits. Turning off automatic reload only stops new automatic purchases. Eligible Business seats may use a workspace pool, and legacy Codex-only seats use workspace credits from their first billable request. The CLI login probe cannot verify a balance or an enforceable limit on spending it. Partner-app credit preferences apply to participating apps. Treat `OverageOff` as unverified for Codex until an applicable control is established. [ChatGPT credit rate card](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business) · [Plan sharing](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites) · [Service Credit Terms, updated 12 Nov 2026](https://openai.com/policies/service-credit-terms/)
 
 ### 6.4 Evidence and how it was captured
 
@@ -337,8 +341,8 @@ The host loads it from owner-controlled configuration, never from the UI or a re
 | `Family` | Must match the seat. |
 | `TermsRevision` | Must equal the revision this build reviewed: Claude `anthropic.consumer-2025-10-08.code-legal-2026-12-17` (Consumer Terms effective 8 Oct 2025, and the Claude Code legal page as read on 17 Dec 2026). Codex: none. |
 | `DecidedUtc`, `RecheckUtc` | UTC. Decided in the past, recheck in the future, and at most 90 days apart. |
-| `OverageOff` | `true`: the owner attests that usage credits (Claude) or ChatGPT credits (Codex) are off for the account. |
-| `Plans` | 1 to 8 lower-case codes the client may report, for example `pro` or `max` (Claude `subscriptionType`), or `chatgpt` (Codex). |
+| `OverageOff` | `true` attests that Claude usage credits are off for the account. Codex still needs an applicable control under section 6.3. |
+| `Plans` | 1 to 8 lower-case codes the client may report, for example `pro` or `max` (Claude `subscriptionType`). The Codex probe supplies `chatgpt` as an auth-mode label, so it cannot enforce a plan allow-list. |
 
 What the terms say, for the decision. This is not a legal opinion.
 

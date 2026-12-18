@@ -135,12 +135,25 @@ internal static class NativeSeatChecks
             check(r.Status == TurnStatus.Cancelled && broker.Calls == 1 && store.Read().Pending.Count == 0 && !store.Read().Held,
                 family + ": cancellation stops the one launch, records its end and does not retry");
         }
-        // Deadline during a turn.
+        // Fire the adapter's deadline inside the broker, after durable admission. A slow
+        // file system must not turn this into the separate pre-launch deadline case.
         {
             var a = Activation(family); var dir = NewDirectory(); var store = Store(dir, a);
-            var broker = new Broker(async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return R(TurnStatus.Success, null, "late"); });
-            var r = await NativeSeats.ForCheck(a, broker.Run, store).InvokeAsync(Turn(a.Seat.AgentId, seconds: 0.3), default);
-            check(r.Status == TurnStatus.TimedOut && broker.Calls == 1 && store.Read().Pending.Count == 0, family + ": the deadline stops the one launch without retry");
+            var clock = new RevisionChecks.ManualClock();
+            var turn = Turn(a.Seat.AgentId);
+            var broker = new Broker(async (_, ct) =>
+            {
+                var pending = Task.Delay(Timeout.Infinite, ct);
+                check(!ct.IsCancellationRequested && store.Read().Pending.Count == 1 && clock.Expire is not null &&
+                    clock.DueTime == turn.DeadlineUtc - clock.GetUtcNow(),
+                    family + ": the deadline is armed for the remaining budget before the broker starts work");
+                clock.Expire!();
+                await pending;
+                return R(TurnStatus.Success, null, "late");
+            });
+            var r = await NativeSeats.ForCheck(a, broker.Run, store, clock).InvokeAsync(turn, default).WaitAsync(TimeSpan.FromSeconds(10));
+            check(r.Status == TurnStatus.TimedOut && broker.Calls == 1 && store.Read() is { Pending.Count: 0, Held: false },
+                family + ": the deadline stops the one launch without retry");
         }
         // Unknown (cleanup unverified) holds the seat across restart; never replayed.
         {

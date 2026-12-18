@@ -29,6 +29,7 @@
         <div id="actions" class="actions"></div>
       </div>
       <p id="room-hold" class="room-hold" role="status" hidden></p>
+      <p id="room-recovery" hidden><button type="button" id="review-holds">Review account holds</button></p>
       <p id="empty" hidden>Select a room or create one to start a conversation.</p>
       <div id="alpha-roster" hidden>
         <form id="start-brief">
@@ -47,6 +48,11 @@
         <section aria-labelledby="roster-title">
           <div class="section-heading"><h2 id="roster-title">Agents on this host</h2><span id="ready-count"></span></div>
           <ul id="alpha-agents" class="plain-list"></ul>
+        </section>
+        <section id="alpha-holds" aria-labelledby="holds-title" hidden>
+          <div class="section-heading"><h2 id="holds-title" tabindex="-1">Account holds</h2><span id="holds-count"></span></div>
+          <p id="holds-intro" class="placeholder">A usage limit or sign-in failure holds that seat account in every room. Release a hold only after you have checked it yourself. Unknown outcomes are never released here.</p>
+          <div id="hold-accounts"></div>
         </section>
       </div>
       <div id="room-content" class="room-content" hidden>
@@ -82,19 +88,21 @@
 </div>
 <dialog id="create-dialog" aria-labelledby="create-title">
   <form id="create"><header class="dialog-heading"><h2 id="create-title">New room</h2><button type="button" id="dismiss">Close</button></header>
-    <label for="title">Room name</label><input id="title" required maxlength="256" autocomplete="off">
-    <label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option></select>
-    <p id="create-runtime" class="placeholder" hidden></p>
-    <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="4" autocomplete="off" placeholder="What should the agents assess? Non-sensitive text only: no keys, tokens or client data."></textarea></div>
-    <fieldset><legend id="participants-legend">Participants</legend><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
-    <div id="deadline-field" data-alpha-only><label for="deadline">Deadline (minutes after start)</label><input type="number" id="deadline" min="1" max="60" value="30"></div>
-    <fieldset id="budget-fields" data-v1-only><legend>Room budget</legend><div class="form-grid">
-      <label>Rounds<input type="number" id="rounds" min="1" max="3" value="3" required></label>
-      <label>Total turns<input type="number" id="turns" min="2" max="7" value="7" required></label>
-      <label>Seconds per turn<input type="number" id="turn-seconds" min="1" max="720" value="720" required></label>
-      <label>Seconds per room<input type="number" id="room-seconds" min="1" max="3600" value="3600" required></label>
-      <label>Context bytes<input type="number" id="context-bytes" min="32768" max="65536" value="65536" required></label>
-    </div></fieldset>
+    <div class="create-fields">
+      <label for="title">Room name</label><input id="title" required maxlength="256" autocomplete="off">
+      <label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option></select>
+      <p id="create-runtime" class="placeholder" hidden></p>
+      <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="4" autocomplete="off" placeholder="What should the agents assess? Non-sensitive text only: no keys, tokens or client data."></textarea></div>
+      <fieldset><legend id="participants-legend">Participants</legend><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
+      <div id="deadline-field" data-alpha-only><label for="deadline">Deadline (minutes after start)</label><input type="number" id="deadline" min="1" max="60" value="30"></div>
+      <fieldset id="budget-fields" data-v1-only><legend>Room budget</legend><div class="form-grid">
+        <label>Rounds<input type="number" id="rounds" min="1" max="3" value="3" required></label>
+        <label>Total turns<input type="number" id="turns" min="2" max="7" value="7" required></label>
+        <label>Seconds per turn<input type="number" id="turn-seconds" min="1" max="720" value="720" required></label>
+        <label>Seconds per room<input type="number" id="room-seconds" min="1" max="3600" value="3600" required></label>
+        <label>Context bytes<input type="number" id="context-bytes" min="32768" max="65536" value="65536" required></label>
+      </div></fieldset>
+    </div>
     <p id="create-error" role="alert"></p><div class="submit-row"><span>Private · Non-sensitive</span><button type="submit" class="primary">Create room</button></div>
   </form>
 </dialog>

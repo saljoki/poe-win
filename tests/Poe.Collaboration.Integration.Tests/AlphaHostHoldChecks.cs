@@ -43,6 +43,7 @@ internal static class AlphaHostHoldChecks
         await CheckWrongAccountAsync(server, peer);
         await CheckInterruptedRequestAsync(server, peer);
         if (listener) await CheckMutualTlsAsync(server, peer, stranger);
+        AlphaHoldContractSample.Check();
     }
 
     static RoomsPilot.Options Options(X509Certificate2 server, X509Certificate2 peer, int port = 8741) =>
@@ -297,6 +298,7 @@ internal static class AlphaHostHoldChecks
             hold = await HoldOf(host, owner, CodexKey);
             int launches = bench.Launches;
             var listed = await Send(listener, peer, Holds);
+            AlphaHoldContractSample.Record("usageHeld", listed.Status, listed.Data);
             var account = listed.Data.GetProperty("accounts").EnumerateArray().Single();
             var shown = account.GetProperty("holds").EnumerateArray().Single();
             Check(hold.Reason == AlphaHoldReason.UsageLimited && seat.Record().Held && !await Selectable(host, owner, agent) &&
@@ -323,6 +325,8 @@ internal static class AlphaHostHoldChecks
             await Refused(403, "a missing Origin", valid, origin: null);
             await Refused(403, "a missing operator intent header", valid, control: null);
             await Refused(403, "an early reset", Request(key, CodexKey, hold, hold.HeldUtc.AddSeconds(-1)));
+            var early = await Send(listener, peer, Release, Request(key, CodexKey, hold, hold.HeldUtc.AddSeconds(-1)));
+            AlphaHoldContractSample.Record("earlyReset", early.Status, early.Data);
             await Refused(403, "a reset at the hold time", Request(key, CodexKey, hold, hold.HeldUtc));
             await Refused(403, "a future reset", Request(key, CodexKey, hold, now.AddMinutes(1)));
             await Refused(403, "a missing reset", Request(key, CodexKey, hold));
@@ -335,6 +339,9 @@ internal static class AlphaHostHoldChecks
                     new(CodexKey.Id, hold.RoomId, hold.Sequence, hold.Reason, now), default));
 
             var released = await Send(listener, peer, Release, valid);
+            AlphaHoldContractSample.Record("usageRelease", released.Status, released.Data, valid);
+            var after = await Send(listener, peer, Holds);
+            AlphaHoldContractSample.Record("usageReleased", after.Status, after.Data);
             releaseSequence = released.Data.GetProperty("release").GetProperty("sequence").GetInt64();
             Check(released.Status == 200 && seat.Clears == 1 && seat.Record() is { Held: false, Pending.Count: 0 } &&
                 await host.Holds.ListAsync(owner, default) is [{ Holds.Length: 0, Releases.Length: 1 }] &&
@@ -347,6 +354,7 @@ internal static class AlphaHostHoldChecks
                 "hold recovery (usage): a duplicate request returns the original release without clearing again");
             var changed = await Send(listener, peer, Release, Request(key, CodexKey, hold, now.AddSeconds(-4)));
             var stale = await Send(listener, peer, Release, Request(Guid.NewGuid(), CodexKey, hold, now.AddSeconds(-5)));
+            AlphaHoldContractSample.Record("staleRelease", stale.Status, stale.Data);
             Check(changed.Status == 409 && stale.Status == 409 && seat.Clears == 1,
                 "hold recovery (usage): a changed retry conflicts and a stale release of a released hold is refused");
 
@@ -822,6 +830,8 @@ internal static class AlphaHostHoldChecks
             var room = await RunUntilStoppedAsync(host, owner, [agent, partner], pump: true);
             await host.Rooms.CommandAsync(owner, room.Room.RoomId, room.State.Version, Guid.NewGuid(), AlphaRoomCommand.Cancel, null, default);
             hold = await HoldOf(host, owner, CodexKey);
+            var shown = await Send(listener, peer, Holds);
+            AlphaHoldContractSample.Record("signInNotReady", shown.Status, shown.Data);
             var listed = (await host.Holds.ListAsync(owner, default)).Single();
             Check(hold.Reason == AlphaHoldReason.AuthRequired && listed.Holds.Single() is { Releasable: false, BlockedReason: "seat.not_ready" } &&
                 listed.Seat.Availability == "authRequired" && !await Selectable(host, owner, agent),
@@ -855,7 +865,9 @@ internal static class AlphaHostHoldChecks
             var host = app.Services.GetRequiredService<AlphaRooms>();
             Check(await HoldOf(host, owner, CodexKey) == hold && !await Selectable(host, owner, agent),
                 "hold recovery (sign-in): a restart alone does not release the hold");
-            var released = await Send(listener, peer, Release, Request(Guid.NewGuid(), CodexKey, hold, signedIn: true));
+            var signInRequest = Request(Guid.NewGuid(), CodexKey, hold, signedIn: true);
+            var released = await Send(listener, peer, Release, signInRequest);
+            AlphaHoldContractSample.Record("signInRelease", released.Status, released.Data, signInRequest);
             var record = (await host.Holds.ListAsync(owner, default)).Single().Releases.Single();
             Check(released.Status == 200 && seat.Clears == 0 && record.SignInConfirmed && record.ReadyObservedUtc is not null &&
                 record.SeatHoldClearedUtc is null && await Selectable(host, owner, agent),
@@ -896,6 +908,8 @@ internal static class AlphaHostHoldChecks
         var usage = await Send(listener, peer, Release, Request(Guid.NewGuid(), CodexKey, hold, now, reason: "usageLimited"));
         var signIn = await Send(listener, peer, Release, Request(Guid.NewGuid(), CodexKey, hold, signedIn: true, reason: "authRequired"));
         var view = (await host.Holds.ListAsync(owner, default)).Single(a => a.AccountKey == CodexKey.Id);
+        var unknownList = await Send(listener, peer, Holds);
+        AlphaHoldContractSample.Record("unknownHeld", unknownList.Status, unknownList.Data);
         Check(hold.Reason == AlphaHoldReason.Unknown && usage.Status == 403 && signIn.Status == 403 && seat.Clears == 0 &&
             seat.Record().Pending.Count == 1 && view.Holds.Single() is { Reason: "unknown", Releasable: false, BlockedReason: "hold.unknown" } &&
             view.Seat.UsageHold == "unended" && await HoldOf(host, owner, CodexKey) == hold,
