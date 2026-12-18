@@ -266,7 +266,6 @@ test('one decision per digest stays locked during the POST and through older pol
     await page.evaluate(() => refresh());
     await locked();
     assert.equal(await page.locator('#plans section').last().locator('button').first().isEnabled(), true);
-    await buttons.evaluateAll(bs => bs.forEach(b => b.onclick()));
     assert.equal(decisions.length, 1);
     await note.fill('edited while waiting');
     setOverview(() => { polling.resolve(); return pending.promise; });
@@ -314,3 +313,20 @@ for (const failure of ['refused', 'disconnected']) {
     assert.match(await page.locator('#status').innerText(), /Running/);
   });
 }
+
+test('disabled and detached decision handlers refuse even direct calls', async t => {
+  const { page, setOverview, decisions } = await openConsole(t);
+  const button = await page.getByRole('button', { name: 'Approve plan' }).elementHandle();
+  setOverview(() => ({ json: { ...snapshot, queueOk: false } }));
+  await page.evaluate(() => refresh());
+  // Native click() skips disabled controls. Invoke the handler to exercise its own guard.
+  await button.evaluate(b => b.onclick());
+  assert.deepEqual(decisions, []);
+  setOverview(() => ({ json: snapshot }));
+  await page.evaluate(() => refresh());
+  assert.equal(await button.isEnabled(), true);
+  setOverview(() => ({ json: { ...snapshot, queue: [planB] } }));
+  await page.evaluate(() => refresh());
+  await button.evaluate(b => b.onclick());
+  assert.deepEqual(decisions, []);
+});

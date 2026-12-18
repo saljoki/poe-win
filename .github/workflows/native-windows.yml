@@ -54,6 +54,31 @@ jobs:
         run: |
           export NODE_PATH="$RUNNER_TEMP/operator/node_modules"
           CHROMIUM_EXECUTABLE="$(command -v google-chrome)" node --test tests/PoeWin.Tests/operator-console-browser.cjs
+      - name: Check the three review mutations against isolated copies
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/operator/node_modules"
+          export CHROMIUM_EXECUTABLE="$(command -v google-chrome)"
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil, subprocess, tempfile
+          source = Path("src/PoeWin/OperatorConsole.cs")
+          suite = Path("tests/PoeWin.Tests/operator-console-browser.cjs")
+          original = source.read_text()
+          for name, needle, pattern in [
+              ("unreadable queue", "          setPlanDecisionsEnabled(false);", "failed overview blocks"),
+              ("failure version", "catch(e){\n        if(version<appliedRefreshVersion)return;", "late overview failure"),
+              ("disabled handler", "b.disabled||", "disabled and detached"),
+          ]:
+              assert original.count(needle) == 1
+              with tempfile.TemporaryDirectory() as tmp:
+                  for path in (source, suite):
+                      (Path(tmp) / path.parent).mkdir(parents=True)
+                  shutil.copy(suite, Path(tmp) / suite)
+                  (Path(tmp) / source).write_text(original.replace(needle, "catch(e){" if name=="failure version" else ""))
+                  run = subprocess.run(["node","--test","--test-reporter=tap","--test-name-pattern",pattern,str(suite)], cwd=tmp, capture_output=True, text=True)
+                  print(name, run.stdout, run.stderr)
+                  assert run.returncode == 1 and "ERR_ASSERTION" in run.stdout and pattern in run.stdout
+          PY
   portable:
     runs-on: ubuntu-latest
     steps:
