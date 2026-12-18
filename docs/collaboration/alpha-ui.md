@@ -25,6 +25,7 @@ text) and `alpha-ui.mjs` (DOM controller). They use:
 - `GET /rooms/{id}/messages?after&limit=100`, following `nextAfter` until it is null
 - `POST /rooms`
 - `POST /rooms/{id}/{edit-brief|start|steer|pause|resume|cancel}`
+- `GET /account-holds` and `POST /account-holds/release` (#199, see [Account holds](#account-holds))
 
 All requests use the `{schemaVersion:1,data}` envelope, the exact origin and `X-Poe-Operator: 1`. Field names are
 checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, rather than falling back to v1.
@@ -57,8 +58,55 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
 7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
    back paused. Selecting it reopens its brief, transcript and outcome.
 
+8. **Account holds.** Below the agents, the overview lists each enrolled native seat account and lets the owner release
+   a verified usage or sign-in hold. See [Account holds](#account-holds).
+
 The banner always states the host runtime (synthetic, native or mixed). When native providers are off, it gives the
 host's reason.
+
+## Account holds
+
+A settled usage limit or sign-in failure holds that seat's account in every room until the owner releases it
+([procedure](alpha-room-recovery.md#release-a-usage-or-sign-in-hold), #176/#199). The dashboard shows the host's list
+and sends the owner's release. The host decides what can be released and checks every guard again on release.
+
+- **Where.** The **Account holds** section of the overview. A room that stopped on `peer.usageLimited` or
+  `peer.authRequired` shows **Review account holds**, which opens the overview with focus on that room's account.
+  The list is read in the same validate-then-render cycle as the rest of the overview. It is also read while such a
+  stopped room is open.
+- **Per account.** The provider and account key (`codex-S-1-5-21-…`), the seat's availability and its A02 seat record,
+  and the agents on the account. Each current hold shows its reason, its room and event, the seat and when it began.
+  Release history lists every earlier release, newest first, with the attestation and the host's evidence: when the
+  seat hold was cleared, or when the seat was seen Ready.
+- **Release.** Only a hold the host marks `releasable` gets a form. The mark must agree with the seat listed beside it,
+  as the host decides both from one observation: a releasable usage hold needs a readable seat record with no unended
+  launch and no Unknown seat, and a releasable sign-in hold needs the seat Ready. Neither may come with the host's own
+  `seat.unavailable` (a status it could not read). A list that breaks this is a malformed answer.
+  - **Usage limit.** Enter the time you saw the limit reset on the provider's plan page, in your local time, and
+    confirm that you checked. The page refuses a time before the hold or in the future and sends the time as UTC.
+  - **Sign-in failure.** Confirm that the seat account signed in again and that the host was restarted.
+  - Nothing is pre-filled, and nothing is sent until the attestation is complete. No provider is contacted.
+- **Blocked holds.** An Unknown, earlier-build or second hold, or a seat with an unended launch, an unreadable record,
+  an Unknown or unavailable status, or a sign-in seat that is not Ready, gets fixed text and no control. An
+  unrecognised code gets a neutral "cannot be released from the dashboard".
+- **Retry.** The idempotency key and exact body survive only an ambiguous outcome (transport loss, 503, malformed
+  reply). Releasing again then repeats the same request, and the host returns the original record instead of clearing
+  twice. A 503 means the account stays held: release again. On 409 the page refreshes and never retries on its own.
+  403, 404 and 400 get fixed text.
+- **Receipt.** The answer must name the account, room, event and reason that were sent, and the seat and start time of
+  the hold the operator acted on. The account's history must list the same record (seat, hold time and release time
+  included) with the attestation that was sent, and the hold must no longer be current. Anything else counts as a
+  malformed answer: the page withholds and does not apply the release.
+- **Times.** Hold and release times are compared as instants to .NET's seven fractional digits, so the same instant
+  written with another offset is equal. Every history entry must keep the store's order: the hold, then the attested
+  reset, then the seat hold cleared, then the release; or the hold, then Ready seen, then the release.
+- **Seats offered again.** This page keeps seats of a room that stopped on a usage or sign-in hold unselectable for the
+  session. Once the host lists a release for that room and no current hold names it, they are offered again, if the
+  catalog also reports them available. The stopped room stays cancel-only and keeps the host's slot: cancel it, then
+  create a new room.
+- **Not shown.** A host without the #199 routes (404) shows no section and nothing else changes. A synthetic host lists
+  no account. A synthetic host that lists one, or an account whose seat the catalog lists as synthetic, is a malformed
+  answer.
 
 ## Safety behaviour
 
@@ -66,7 +114,12 @@ host's reason.
 - **Validate, then render.** Each 3-second cycle reads and validates availability, catalog, room list, the selected
   room and its new transcript pages before anything is drawn. Transcript pages are applied all together or not at
   all, and the cursor never moves back.
-- **Consistency checks.** Several mismatches count as malformed answers: a synthetic host listing a native agent (or
+- **Superseded reads.** A cycle that was under way when the page withheld, or when a release receipt arrived, shows
+  nothing it read: an answer begun before a 401 cannot bring the page back, and one begun before a release cannot
+  bring the hold back. After a withholding, only the next poll reads again. A refresh asked for while a cycle runs
+  (after a receipt, a 409 or a command) is queued and runs as soon as that cycle ends. A release answered after the
+  page withheld is not applied or announced; the next validated cycle shows what the host recorded.
+- **Consistency checks.** Several mismatches count as malformed answers (account holds add their own, above): a synthetic host listing a native agent (or
   the reverse), a room whose execution disagrees with its seats' catalog entries, a message or disagreement attributed
   to a non-seat, a steer with an author, or an answer without one.
 - **Withhold on failure.** On 401, 403, 503, transport loss, a malformed answer, or a command receipt whose revision
@@ -89,7 +142,8 @@ while turns are quick. The operator then acts again on the refreshed view.
 ```bash
 node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs   # includes alpha.test.mjs
 dotnet run --project tests/Poe.Collaboration.Web.Tests -c Release                                                   # asset serving
-node tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs        # Chromium + installed Playwright, mock A01; ALPHA_SHOTS=<dir> saves screenshots
+node tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs        # Chromium + installed Playwright, mock A01 and #199 holds; ALPHA_SHOTS=<dir> saves screenshots
+dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-holds      # real hold route, contract sample
 node tests/Poe.Collaboration.Web.Tests/browser.cjs              # v1 regression
 node tests/Poe.Collaboration.Web.Tests/workspace-browser.mjs    # C24 regression
 # Against a real A01 host started with Features.AlphaRoom (opt-in; never in CI):
@@ -101,7 +155,15 @@ ALPHA_PHASE=reopen ... node tests/Poe.Collaboration.Web.Tests/alpha-host-browser
 `alpha-fake.mjs` mocks the A01 routes in memory. It is synthetic and deterministic, with no model or network calls,
 and has the same paths, envelopes, view fields, paging and command bodies as #184. It enforces operator headers,
 exact bodies, receipt replay and conflict, stale revisions, one active room, and refusal of disabled or held seats
-and of secret-like text. It also simulates usage holds and restart recovery. `alpha-host-browser.cjs` drives the real
+and of secret-like text. It also simulates usage holds and restart recovery, and the #199 account-hold routes: blocked
+reasons, the release guards and their order, replay and conflict, a failure after the seat clearance, and holds and
+releases that survive a restart.
+
+The hold routes have a contract sample, `tests/Poe.Collaboration.Web.Tests/fixtures/account-holds.json`. It holds the
+real route's JSON from the `--alpha-holds` integration run: list, release, refusal and stale cases. That run fails if
+the route's property names, value kinds, status or codes drift from the sample, and `alpha.test.mjs` fails if the
+dashboard's validators stop accepting it. After a reviewed contract change, regenerate it with
+`POE_ALPHA_HOLD_SAMPLE=<file> dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-holds`. `alpha-host-browser.cjs` drives the real
 host over mTLS. It fails if the dashboard does not discover the alpha routes. `ALPHA_CONTROLS=1` requires steering,
 pause and resume, which needs turns slow enough to act between them.
 
