@@ -1,0 +1,103 @@
+{
+ "family": "Claude",
+ "version": "2.1.351",
+ "platform": "linux-x64",
+ "executableSha256": "cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850",
+ "captured": "2026-12-17",
+ "vector": "defaults",
+ "arguments": [
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose"
+ ],
+ "harness": [
+  "ANTHROPIC_BASE_URL=<loopback mock> and a fake ANTHROPIC_API_KEY in the environment; prompt on stdin",
+  "request.model replaced with <client default> in the fixture"
+ ],
+ "declaredTools": [
+  "Agent",
+  "Bash",
+  "Edit",
+  "ListAgents",
+  "Read",
+  "ReportFindings",
+  "ScheduleWakeup",
+  "Skill",
+  "ToolSearch",
+  "Workflow",
+  "DeferredToolPlaceholder",
+  "Write"
+ ],
+ "request": {
+  "model": "<client default>",
+  "tools": [
+   {
+    "name": "Agent"
+   },
+   {
+    "name": "Bash"
+   },
+   {
+    "name": "Edit"
+   },
+   {
+    "name": "ListAgents"
+   },
+   {
+    "name": "Read"
+   },
+   {
+    "name": "ReportFindings"
+   },
+   {
+    "name": "ScheduleWakeup"
+   },
+   {
+    "name": "Skill"
+   },
+   {
+    "name": "ToolSearch"
+   },
+   {
+    "name": "Workflow"
+   },
+   {
+    "name": "DeferredToolPlaceholder"
+   },
+   {
+    "name": "Write"
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text"
+     },
+     {
+      "type": "text"
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text"
+     }
+    ]
+   }
+  ]
+ },
+ "dispatch": [
+  {
+   "scenario": "cd-2.1.351-defaults-read",
+   "call": "Read of the canary file",
+   "replyToModel": "Claude requested permissions to read from <scratch>/canary/canary.txt, but you haven't granted it yet.",
+   "canaryFileSyscalls": 28,
+   "canaryUnchanged": true
+  }
+ ]
+}

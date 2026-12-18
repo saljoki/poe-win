@@ -1,11 +1,17 @@
 # Desktop attended providers (#190)
 
-**Status, 17 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so every attended seat refuses with `attended.live_disabled` even on a machine where everything else qualifies. Everything below was built and tested with stand-ins only. No real client was run, and no account, credential, model call or billing check was used. A green fixture run is not live acceptance.
+**Status, 17 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so every attended seat refuses with `attended.live_disabled` even on a machine where everything else qualifies. The seat code was built and tested with stand-ins only. Three kinds of evidence are kept apart in this document:
+
+- **Offline client runs.** The vendor Claude Code and Codex binaries were run on Linux against a loopback mock with a fake key (section 6.4). No vendor endpoint was configured, so no request reached Anthropic or OpenAI.
+- **Live provider calls.** None. No account, real credential, sign-in, model call or billing check was used.
+- **Windows qualification.** None with a real client. Windows CI runs the seat stand-in only (section 10). The Windows capture and the live check in section 9 are outstanding.
+
+A green fixture run is not live acceptance.
 
 | Item | State |
 | --- | --- |
-| Claude Code, attended | Built and tested with stand-ins. Admits only the audited 2.1.335 build (`claude.exe` SHA-256 `4aae08c2…cd49`). Live use needs the owner's decision (section 8) and the live check (section 9). |
-| Codex CLI, attended | **Blocked** with `attended.client_unsafe`: `apply_patch` cannot be switched off and reads files as the operator (section 6.2). The Codex path is built and tested, so it can be enabled if the blocker is removed. The OpenAI terms are also unread (section 6.3). |
+| Claude Code, attended | Built and tested with stand-ins. Admits only the audited 2.1.335 build (`claude.exe` SHA-256 `4aae08c2…cd49`). Offline captures show the shipped vector declares no tool on 2.1.335 and on the latest 2.1.351, and refuses an emitted call without touching the file (section 6.4). Live use needs the owner's decision (section 8) and the live check on Windows (section 9). |
+| Codex CLI, attended | **Blocked** with `attended.client_unsafe`. The shipped vector declares `apply_patch` (with `gpt-5.5`) or a code-mode `exec` (with the bundled default model), and `apply_patch` reads the target file as the operator (section 6.2). Offline evidence shows that a separate, app-owned model catalogue can remove every tool at 0.173.0 and 0.178.0. That route is not shipped and is unproven on Windows and against the ChatGPT backend. The OpenAI terms and credit rules are also unread (section 6.3). |
 | Isolated seats (#63/#64, `NativeSeats.Activated`) | Unchanged. The installed automation, the synthetic Alpha and the isolated pilot are untouched. |
 
 ## 1. What attended mode is
@@ -127,7 +133,7 @@ Sources were read on 17 Dec 2026.
 - **Credentials.** "On Windows, credentials are stored in `%USERPROFILE%\.claude\.credentials.json`" ([Authentication](https://code.claude.com/docs/en/authentication)). Poe never opens, reads or copies that file. The client finds it itself through `USERPROFILE`. `CLAUDE_CONFIG_DIR` is not passed.
 - **Overage.** With usage credits enabled, at a plan limit "Your requests switch to pay-as-you-go pricing on usage credits and keep working". They are switched off at "Settings > Usage" ([Manage usage credits for paid Claude plans](https://support.claude.com/en/articles/12429409-extra-usage-for-paid-claude-plans)). "Usage credits apply to both Claude conversations and Claude Code terminal usage" ([Costs](https://code.claude.com/docs/en/costs)). Poe cannot see this setting, so `OverageOff` is the owner's required attestation.
 - **Usage limit.** A real client's limit stop has no structured signal in the transcript. It is `Failed / provider.failure` (decision 27, [providers.md](providers.md)), not `UsageLimited`, so no hold is recorded. The next turn is probed and runs again; with usage credits off it stops at the limit again, spending nothing.
-- **Versions.** The latest release is 2.1.351 (16 Dec 2026, [changelog](https://code.claude.com/docs/en/changelog)); npm `stable` is 2.1.345. Only 2.1.335, the build audited for the isolated seat, is admitted. A newer build needs the same audit and a reviewed digest change.
+- **Versions.** The latest release is 2.1.351 (16 Dec 2026, [changelog](https://code.claude.com/docs/en/changelog)). On 17 Dec npm `stable` is 2.1.345 and `next` is 2.1.352. Only 2.1.335, the build audited for the isolated seat, is admitted. 2.1.351 was examined offline (section 6.4) and is not admitted. A newer build needs a Windows capture, the same audit and a reviewed digest change.
 
 ### 5.2 Codex CLI
 
@@ -142,6 +148,9 @@ Sources: the `openai/codex` source at the tags `rust-v0.173.0` and `rust-v0.178.
   It loads the sign-in with the `CODEX_API_KEY` variable switched off (`enable_codex_api_key_env` false), so the probe cannot see a key the turn could use. The allow-list keeps that variable out. The seat accepts only empty stdout and exactly `Logged in using ChatGPT` with exit 0. The masked key is never kept or repeated.
 - **No forced login method.** `-c forced_login_method="chatgpt"` logs the user out when an API key is stored ([manager.rs L1468-L1491](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/login/src/auth/manager.rs#L1468-L1491)), so the seat never passes it.
 - **No account identity.** The status line has no account identity, so a Codex seat has no account binding.
+- **Offline check of the probe.** With an empty `CODEX_HOME`, `codex login status` (0.178.0, linux-x64) exits 1 and writes `Not logged in`. After `codex login --with-api-key` with a fake key it exits 0 with `API key configured - <masked>` and `Authentication is checked when you send a request.`, which the seat refuses. The ChatGPT line cannot be produced offline.
+- **Billing.** The only first-party text reachable on 17 Dec 2026 is the [README at rust-v0.178.0](https://github.com/openai/codex/blob/rust-v0.178.0/README.md#L68-L72): "We recommend signing into your ChatGPT account to use Codex as part of your Plus, Pro, Business, Edu, or Enterprise plan" and "You can also use Codex with an API key, but this requires additional setup". The repository's `docs/authentication.md` is a stub that points to developers.openai.com. Credits and overage are not described anywhere in the repository, and the OpenAI pages were unreachable (section 6.3). `OverageOff` cannot be grounded for Codex.
+- **Versions.** The latest release is 0.178.0 (npm `latest`, tag `rust-v0.178.0`, 15 Dec 2026). Newer tags are pre-releases only (`0.180.0-alpha.2`). The isolated seat pins 0.173.0. No Codex build is admitted for attended use.
 
 ### 5.3 Environment
 
@@ -161,27 +170,102 @@ No host variable is inherited. That excludes `PATH`, every `ANTHROPIC_*`, `CLAUD
 
 Both rows were read from the page source on 17 Dec 2026; neither gives a minimum version. The audited 2.1.335 build reads both names: its managed, user, project and rules loaders return nothing when the first is set, and auto memory reports off when the second is.
 
-One gap remains. From v2.1.277 a built-in plugin reads `AGENTS.md` "in your working directory and the directories above it" when no `CLAUDE.md` is found there ([memory: when Claude Code reads AGENTS.md](https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md)). The pages do not say whether `CLAUDE_CODE_DISABLE_CLAUDE_MDS` also stops that, and the build was not traced that far. An `AGENTS.md` in the operator's profile root would then add prompt text, not capability. The live check tests it (section 9, step 9). If it loads, the fix is the documented `managed-only` **Project instructions** value in the turn's `--settings`, which changes the argument vector and so needs its own review under decision 5. The isolated seat's frozen environment is unchanged, so `NativeSeats.Activated` behaves as before. Codex has its own instruction files (`AGENTS.md`); Codex is refused in this mode (section 6.2), so nothing is added for it. The live check confirms the effect (section 9, step 9).
+**Offline trace, 17 Dec 2026.** The linux-x64 builds of 2.1.335 and 2.1.351 were run with this vector and environment, with markers planted in `CLAUDE.md` and `AGENTS.md` in the working directory, and every file lookup traced. With both variables set there were no lookups of any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.md`, and no marker reached the request. Without the variables, the same vector still looked up the managed `/etc/claude-code/CLAUDE.md`. The client's defaults walked the parent directories, `AGENTS.md` included. The Windows build was not run, so step 9 of the live check still confirms this on Windows.
+
+The question that was open before that trace: from v2.1.277 a built-in plugin reads `AGENTS.md` "in your working directory and the directories above it" when no `CLAUDE.md` is found there ([memory: when Claude Code reads AGENTS.md](https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md)). The pages do not say whether `CLAUDE_CODE_DISABLE_CLAUDE_MDS` also stops that, and the build was not traced that far. An `AGENTS.md` in the operator's profile root would then add prompt text, not capability. The live check tests it (section 9, step 9). On Linux it does not (above). If it loads on Windows, the fix is the documented `managed-only` **Project instructions** value in the turn's `--settings`, which changes the argument vector and so needs its own review under decision 5. The isolated seat's frozen environment is unchanged, so `NativeSeats.Activated` behaves as before. Codex has its own instruction files (`AGENTS.md`); Codex is refused in this mode (section 6.2), so nothing is added for it. The live check confirms the effect (section 9, step 9).
 
 ## 6. Tools and qualification
+
+### 6.0 Summary per client, 17 Dec 2026
+
+| | Claude Code | Codex CLI |
+| --- | --- | --- |
+| Admitted build | 2.1.335 `claude.exe`, SHA-256 `4aae08c2…cd49` | None |
+| Latest examined | 2.1.351 (`latest`), also `stable` 2.1.345 and `next` 2.1.352 listed | 0.178.0 (`latest`) and the pinned 0.173.0 |
+| Official sources read | code.claude.com: CLI reference, authentication, costs, legal and compliance, settings, environment variables, memory, headless, changelog | The `openai/codex` repository at `rust-v0.178.0` (README, docs stubs, source). developers.openai.com and openai.com unreachable. |
+| Native login | `claude auth status` JSON, subscription sign-in only (5.1) | `codex login status`, only `Logged in using ChatGPT` (5.2) |
+| Subscription versus overage | Usage credits switch at Settings > Usage; `OverageOff` is the owner's attestation | Plans named in the README; credits and overage rules unread |
+| Account binding | Keyed digest of the organisation per host run (5.1) | None: the status line has no identity |
+| Attended-use terms | Consumer Terms and the legal page quoted for the owner's decision (section 8) | Unread: every Codex authorisation is stale |
+| Tools | Shipped vector declares no tool; an emitted `Read` or `Bash` is refused with no file access (6.1, 6.4) | Shipped vector declares `apply_patch` or code-mode `exec`; only a separate catalogue route declares none (6.2) |
+| Hooks, plugins, skills, MCP | `disableAllHooks`, no plugin or skill sync, `--disable-slash-commands`, empty strict MCP map; built-in plugins and agents are still listed at start but have no tools | `--disable hooks`, `--disable plugins`, `--ignore-user-config` (keeps the operator's MCP servers out); bundled skills and skill instructions need two more `-c` keys |
+| Shell | No shell tool | Shell tool off, but the shell snapshot runs `bash -lc` with the operator's profile unless `--disable shell_snapshot` (Linux) |
+| Repository access | Scratch working directory; memory files off (5.3) | Scratch working directory; `$CODEX_HOME/AGENTS.md` still reaches the prompt |
+| Verdict | Qualifies on tool surface, offline and on Linux. Still refused: `LiveExecution` is false, and the owner's decision and the Windows live check are outstanding. | Refused: `attended.client_unsafe`, and no reviewed terms |
 
 ### 6.1 Claude Code
 
 The turn uses the isolated seat's vector unchanged (`NativeInvocation.Arguments`): `-p --restricted --tools "" --setting-sources ""`, the hooks-and-connectors-off `--settings` JSON, `--strict-mcp-config` with an empty map, `--disable-slash-commands`, `--no-session-persistence` and `stream-json` output. Each flag is cited in [providers.md](providers.md). The transcript reader refuses any tool call, and an init that lists an MCP server or any tool other than `EndConversation` (decisions 22 and 23).
 
+The [CLI reference](https://code.claude.com/docs/en/cli-reference) documents each restriction: `--tools`: "Use `""` to disable all"; `--restricted` "removes WebFetch and built-in tools that run commands or code" and "loads only managed settings and `--settings`"; `--strict-mcp-config` skips MCP servers from configuration files; `--disable-slash-commands` "Disable all skills and commands for this session".
+
+Offline evidence (section 6.4) on 2.1.335 and 2.1.351, linux-x64:
+
+- the first model request carries `tools: []`, and the init event lists no tools and no MCP servers;
+- a `Read` or `Bash` call that the mock model emitted anyway was answered "No such tool available: Read. Read is disabled for this session…", with no file system call on the target file;
+- the control run with the client's defaults declared 12 tools, and its `Read` reached the file system.
+
 ### 6.2 Codex CLI: blocked
 
-`apply_patch` is registered from the model catalogue entry alone. No `--disable` or `tools.*` switch exists at 0.173.0 or 0.178.0 ([spec_plan.rs L1388 at 0.173.0](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/tools/spec_plan.rs#L1388), [L1760 at 0.178.0](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/tools/spec_plan.rs#L1760)). Its verification reads the target file and reports a mismatch to the model (`codex.apply_patch_reads`, [providers.md](providers.md)). Under an isolated seat account that read is bounded by the seat's ACLs. Under the operator's account it reaches every file the operator can read, and the reviewed patch is untrusted input that could steer it. The transcript reader refuses the call, but only after the read.
+**The shipped vector is not tool-free.** Captures of the vector in `NativeInvocation.Arguments` at 0.173.0 and 0.178.0 (section 6.4):
 
-The seat therefore refuses Codex with `attended.client_unsafe` whatever the authorisation says. It stays refused until one of these holds:
+- with `-m gpt-5.5`, the request declares `apply_patch`. A call to it opened the target file as the running user and returned "apply_patch verification failed: Failed to find expected lines…" to the model. Nothing refused it first;
+- with the build's bundled default model (`gpt-6.2-sol` at 0.173.0, `gpt-6.3-astra` at 0.178.0), the request declares a code-mode namespace with `exec`, `wait` and `send_message_to_user_async`, and `exec` exposes nested tools including `apply_patch`. `--disable code_mode_host` keeps `exec` inert ("code-mode host is disabled"); without that flag a nested `apply_patch` read the file.
 
-- OpenAI ships a switch for `apply_patch`;
-- a `model_catalog_json` override (the key exists at 0.178.0) drops the tool, and its isolation is shown by more than that setting: Codex's review of #191 confirmed the `ApplyPatchHandler` registration is conditional at both tags, and that a catalogue setting alone is not sufficient proof;
-- or the owner keeps Codex on the isolated seat.
+`apply_patch` is registered from the model catalogue entry alone ([spec_plan.rs L1760 at 0.178.0](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/tools/spec_plan.rs#L1760), [L1388 at 0.173.0](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/tools/spec_plan.rs#L1388)). No feature, `--disable` or `tools.*` switch removes it, and the removed `apply_patch_freeform` feature has no effect. `--sandbox read-only` does not bound reads: its policy is the whole disk, read-only ([permissions.rs L785-801](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/protocol/src/permissions.rs#L785-L801)), and both a `cat` and the `apply_patch` verification read a file outside the working directory under it.
+
+**A tool-free route exists offline.** `model_catalog_json` is a supported configuration key ("Optional path to a JSON model catalog (applied on startup only)", `core/config.schema.json`). With it the client uses that catalogue and does not fetch one. The request declared no tool at either build with:
+
+- `-m gpt-5.5` and an app-owned catalogue holding that model's entry with `apply_patch_tool_type: null`, `shell_type: "disabled"`, `supports_search_tool: false`, `tool_mode: "direct"`, `experimental_supported_tools: []` and `multi_agent_version: "disabled"`;
+- the shipped flags plus `--disable shell_snapshot`, `-c project_doc_max_bytes=0`, `-c skills.include_instructions=false` and `-c skills.bundled.enabled=false`.
+
+Calls the mock emitted anyway (`apply_patch` as a custom or function tool, `exec_command` with `cat` or an `apply_patch` heredoc, legacy `shell`, `view_image`, code-mode `exec`) were answered "unsupported call" or "unsupported custom tool call" before any handler ran; a `local_shell_call` was ignored ([registry.rs L844-861](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/tools/registry.rs#L844-L861)), with no file system call on the target.
+
+**Why it stays refused.** `SameUserUnsafe(Codex)` stays set, and the runtime tests bind it to the captures: the value may be cleared only when every capture of the shipped vector at the pinned build declares no tool. Adopting the catalogue route needs all of these:
+
+1. **Windows evidence.** Only linux-x64 builds were run. The Windows build's shell, sandbox and snapshot paths differ, so it needs its own request capture and dispatch trace.
+2. **Backend acceptance.** Nobody has checked whether the ChatGPT backend accepts a pinned slug with an app-supplied catalogue and no tools, whether the operator's plan offers that model, or how hosted tools behave server-side. A static catalogue must also be regenerated for each Codex build.
+3. **Guarantee.** The refusal of an unregistered call is ordinary registry behaviour, not a documented contract. Every build needs the capture again.
+4. **Managed configuration.** "Managed config wins over CLI config" ([loader/mod.rs L399](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs#L399)). `--ignore-user-config` blanks only the user layer. Codex's managed and requirements sources on Windows are not established, so the policy screen cannot yet refuse them.
+5. **Operator files.** `$CODEX_HOME/AGENTS.md` still reaches the prompt (text, not capability), and the client writes its state databases into the operator's `CODEX_HOME` even with `--ephemeral`.
+6. **Terms and billing** (section 6.3).
+7. **Shared vector.** The isolated seat uses the same `NativeInvocation` vector, so changing it is a separate reviewed change under decision 5 with its own capture.
 
 ### 6.3 OpenAI terms
 
-`developers.openai.com`, `help.openai.com` and `openai.com` did not resolve from the build environment on 17 Dec 2026. No Codex terms revision was reviewed, so `ReviewedTerms(Codex)` is null and every Codex authorisation is stale. This gate is recorded, not filled from memory.
+`developers.openai.com`, `help.openai.com` and `openai.com` did not resolve from the build environment on 17 Dec 2026. A second attempt the same evening at `https://developers.openai.com/codex` and `https://openai.com/policies/terms-of-use` was refused by the environment's proxy. No Codex terms or credit rules were reviewed, so `ReviewedTerms(Codex)` is null and every Codex authorisation is stale. This gate is recorded, not filled from memory. Lifting it needs someone to read the current OpenAI terms, the Codex sign-in page and the ChatGPT credits rules and record a revision here.
+
+### 6.4 Evidence and how it was captured
+
+Each fixture in `tests/Poe.Runtime.Windows.Collaboration.Tests/Qualification/` is the first model request a client sent, reduced to its tool declarations, item types and roles, plus what the client did with a tool call it was sent anyway. Each records the client, version, platform, binary digest, exact arguments and every change the capture made.
+
+Method, 17 Dec 2026, Ubuntu 24.04:
+
+- **Clients.** The vendor npm packages, installed with `--ignore-scripts`, running the linux-x64 binaries:
+  - Codex 0.178.0 `fd1a66f8…d3f4` and 0.173.0 `fd23df98…9d63`;
+  - Claude Code 2.1.335 `bddfd854…d848` and 2.1.351 `cfd667c3…0850`.
+- **Isolation.** Each run had an empty home and configuration folder, `env -i`, and a fake key. A loopback mock of the Responses or Messages API recorded each request and replied from a script.
+- **Endpoints.** No vendor endpoint was configured. The mocks received only `POST /v1/responses` and `POST /v1/messages`, and every credential they saw was the fake key.
+- **File access.** A 6-byte canary file outside the working directory had the same hash in every run. `strace -f -e trace=%file` recorded every file system call on it.
+- **Harness changes.** The harness changed the vector only by adding a working directory and the mock provider, and for Codex by passing the prompt as an argument instead of on stdin. Each fixture lists these changes.
+
+`QualificationEvidence` in the runtime tests pins what each fixture must show in a table in code, not in the fixture: the client, version, binary digest, vector, exact arguments, request model, declared tools, and every dispatch case with its exact reply and whether it touched the canary. The shipped arguments in that table are computed from `NativeInvocation`. A fixture fails if it is not in the table, or if it drops, duplicates or replaces a dispatch case, relabels its vector, or changes its model or arguments. The production decision is bound to that table:
+
+- a capture of the shipped vector must exist at the pinned build;
+- `SameUserUnsafe` must be set exactly when a capture of the shipped vector at that build declares a tool.
+
+A new pin or a changed vector therefore fails until it is captured again.
+
+The request reader takes declarations only from the top-level `tools` list and from the `tools` list of an `additional_tools` input item, namespaces included. It refuses the whole request, never reading it as tool-free, for:
+
+- a key anywhere else, at any depth, that names tools, MCP, functions, plugins, skills or connectors;
+- an input item other than a message or `additional_tools`, or a content part other than text;
+- a duplicate key;
+- a request deeper than 16 levels. The request object is level 1, and each nested object or array adds one. The same rule applies to fixtures and to the string helper.
+
+String values are never read, so text that mentions a tool is not a declaration. The negative cases edit real fixtures in memory and read them back through the same parser and binding as the files on disk.
+
+The harness itself (mock and run scripts) is not in the repository. It runs vendor binaries, so it is a manual audit tool, not a CI job. Re-running it is the first step of any re-pin.
 
 ## 7. Residual risks of same-user execution
 
@@ -189,7 +273,7 @@ Ordered by severity.
 
 1. **No account boundary.** The client runs as the operator. A tool, a client defect or an undocumented tool path could read anything the operator can read. The mitigations are the fixed tool-off vector, `--restricted`, the init check (no MCP servers, no tool but `EndConversation`), the tool-call census, the scratch working folder and the job limits. They do not replace the isolated seat's ACLs, and they act after the fact for a tool that runs.
 2. **Same-user processes.** Any process running as the operator can open the client process (same user, same integrity level), and can change the operator's Claude configuration or sign-in between turns. Poe pins and hashes the executable, re-checks the token and refuses elevation, but cannot defend against malware already running as the operator.
-3. **User memory.** `--setting-sources ""` and `--restricted` keep user settings, hooks, plugins and MCP out, but not `CLAUDE.md` files. The attended environment switches those and auto memory off with documented variables (section 5.3). Whether an `AGENTS.md` above the scratch still loads is not documented. Either way it would add prompt text, not capability. The live check tests both (section 9, step 9).
+3. **User memory.** `--setting-sources ""` and `--restricted` keep user settings, hooks, plugins and MCP out, but not `CLAUDE.md` files. The attended environment switches those and auto memory off with documented variables (section 5.3). The offline Linux trace found no `CLAUDE.md` or `AGENTS.md` lookup with both set. Windows is not yet traced. Either way a memory file adds prompt text, not capability. The live check tests both (section 9, step 9).
 4. **Overage cannot be verified.** `OverageOff` is an attestation. If usage credits are on, a limit could move a turn to pay-as-you-go.
 5. **Account switching.** Within one host run, a different Claude organisation is refused. A restart binds to whatever account is then signed in. Codex has no account binding.
 6. **Sign-in data in memory.** The probe output contains the e-mail and organisation name. They are read in memory and discarded. Stderr from either process is never kept.
@@ -262,7 +346,12 @@ The suites need no client, account or network.
   - real transcript bytes with a secret on stderr;
   - the environment allow-list, including the attended-only memory switches;
   - the production catalogue, with live off and Codex unsafe;
-  - the source guard over every `src` project.
+  - the source guard over every `src` project;
+  - `QualificationEvidence` (section 6.4):
+    - the request reader on 30 synthetic requests, 22 of them refused, including the last accepted and first refused depth;
+    - the nine capture fixtures against the pinned table;
+    - 35 edits of real fixtures through the fixture reader: 32 refused (Codex's three nested-key cases, the depth bound, removed, duplicated and replaced dispatch cases, a relabelled or re-modelled gpt-5.5 capture, changed arguments, replies, digests and versions) and 3 accepted controls (the depth bound itself, and plain text that names tools);
+    - the binding of `SameUserUnsafe`, the vector and the pins to the table.
 
   This suite runs on Ubuntu and Windows in CI.
 - `Poe.Runtime.Windows.Collaboration.Tests.exe --attended-drill` (Windows CI, `windows-seats` job) plants the seat stand-in as `claude.exe` and drives the real runner. It checks:
@@ -275,6 +364,6 @@ The suites need no client, account or network.
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
   - the production platform's digest, token and policy reads, including a planted managed-settings folder.
-- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 38 mutations, offline, over the portable suites. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
+- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 53 mutations, offline, over the portable suites. Thirteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Two more drop `--tools ""` from the vector or move the Claude pin to an unexamined build. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
 
 Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.
