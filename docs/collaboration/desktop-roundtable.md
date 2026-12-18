@@ -1,0 +1,28 @@
+# Desktop Roundtable host
+
+This development milestone exercises the in-process host and private history with two offline reviewers. The desktop window does not start this host yet. The installed Alpha room, its synthetic seats, and the isolated Windows pilot retain their existing profiles.
+
+## Run the offline journey
+
+From the root of a trusted checkout with .NET 10, Git and PowerShell 7.4 or later, use a normal user account. The Git journey requires the desktop reader from #188 in the same checkout. The host-only checks run independently.
+
+```powershell
+dotnet build tests/Poe.Collaboration.Integration.Tests -c Release
+if ($LASTEXITCODE) { throw 'Build failed' }
+dotnet run --no-build -c Release --project tests/Poe.Collaboration.Integration.Tests -- --desktop-roundtable
+if ($LASTEXITCODE) { throw 'Host checks failed' }
+pwsh -NoProfile -File ./tests/Desktop/GitRoom.ps1
+if ($LASTEXITCODE) { throw 'Combined drill failed' }
+```
+
+The combined drill creates a disposable repository and stages an inclusive upper bound in place of an exclusive comparison. It leaves a second change unstaged and a private file untracked. Only the staged change should appear in the five turns. The reviewers are deterministic test implementations of INativeSeat. The drill checks the approved context in each turn, reopens synthesis without providers, verifies the index and tracked file hashes and removes the fixture. It cannot validate a real model's ability to find the defect.
+
+## Integration requirements
+
+- Open one DesktopRoundtable per private desktop data directory with a stable operator identity. Keep this directory separate from the installed service. It retains the reviewed content, repository location, participants and replies. Use disposable non-sensitive content for the pilot.
+- Bind one attended seat per provider using its reviewed registration and enrollment fingerprint. Use the seat account hold for quarantine and query status without invoking a client. The desktop rejects isolated worker profiles.
+- The shell supplies a trusted capture callback. Display the exact preview to the operator with recipients, roles, discussion scope, deadline and limits. Store the digest from that explicit approval separately. Changes require a fresh preview and consent. The digest detects a mismatch and cannot authenticate a user by itself.
+- Start with two independent assessments. Each participant then replies to the other's assessment before synthesis. The host limits each turn to 45 seconds and the room to five scheduled turns with at most eight attempts including confirmed interruptions. An uncertain launch stays quarantined. Steer a paused room explicitly before resuming. Reopen saved history without reissuing completed work.
+- Before enabling any provider, wire the attended approval callback to previously recorded consent for that exact turn. Refuse unknown eligibility, changed context, unsupported client capabilities and unverified billing. Never block a provider approval callback on a user dialog.
+
+Desktop UI controls, production seat provisioning, interactive Windows 11 installation and authorized live review remain release checks. Green fixture tests do not enable a client.

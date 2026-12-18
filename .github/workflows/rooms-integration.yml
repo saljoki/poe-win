@@ -36,6 +36,9 @@ jobs:
             dotnet run --project $project.FullName -c Release
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Review a staged Git change and reopen the recorded Roundtable
+        shell: pwsh
+        run: ./tests/Desktop/GitRoom.ps1
       - name: Run collaboration mode strategies and turn-boundary checks
         run: dotnet run --project tests/Poe.Collaboration.Engine.Tests/Modes/Poe.Collaboration.Engine.Modes.Tests.csproj -c Release
       - uses: actions/setup-node@v4
