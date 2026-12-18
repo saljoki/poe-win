@@ -71,6 +71,23 @@ const shots = process.env.ALPHA_SHOTS;
       await page.getByRole('button', { name: 'Find risks' }).click();
       assert.match(await prompt.inputValue(), /^Identify the highest risks[\s\S]*Plan: Release on Friday\?$/);
       await page.getByRole('button', { name: 'Choose participants' }).click();
+      await page.setViewportSize({ width, height: 720 });
+      const actionsVisible = async () => {
+        for (const selector of ['#dismiss', '#create button[type=submit]']) {
+          assert.ok(await page.locator(selector).evaluate(button => {
+            const r = button.getBoundingClientRect();
+            return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth &&
+              document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === button;
+          }), selector + ' must stay visible at ' + width + 'px');
+        }
+      };
+      await actionsVisible();
+      await page.locator('#deadline').focus();
+      await actionsVisible();
+      assert.ok(await page.locator('#deadline').evaluate(input => {
+        const r = input.getBoundingClientRect();
+        return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === input;
+      }), 'focused deadline unobscured by the action bar');
       assert.equal(await page.locator('#brief').inputValue(), await prompt.inputValue());
       await page.locator('#brief').fill('Draft for Friday');
       await page.locator('#dismiss').click();
