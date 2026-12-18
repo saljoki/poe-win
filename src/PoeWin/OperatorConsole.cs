@@ -263,6 +263,7 @@ public static class OperatorConsole
       return col;}));}
     function runButton(x){
       const cell=make('td'),button=make('button',x.id);button.type='button';button.setAttribute('aria-haspopup','dialog');
+      button.dataset.runId=x.id;
       button.onclick=()=>{
         el('runname').textContent=x.id;
         const events=Array.isArray(x.events)?x.events:[];
@@ -275,16 +276,28 @@ public static class OperatorConsole
       cell.append(button);return cell;
     }
     let latestRuns=[];
+    function focusRun(id){
+      const button=[...el('runrows').querySelectorAll('button[data-run-id]')].find(b=>b.dataset.runId===id);
+      (button||el('runrepo')).focus({preventScroll:!!button});
+    }
     function runs(r){latestRuns=r;const select=el('runrepo'),selected=select.value;
+      const rows=el('runrows'),active=document.activeElement;
+      const focusedRun=rows.contains(active)?active.dataset.runId:null;
       const names=[...new Set(r.map(x=>x.repo).filter(Boolean))].sort();
       const option=(name,value)=>{const o=make('option',name);o.value=value;return o;};
       select.replaceChildren(option('All repositories',''),...names.map(n=>option(n,n)));
       if(names.includes(selected))select.value=selected;
-      el('runrows').replaceChildren(...r.filter(x=>!select.value||x.repo===select.value).map(x=>{const tr=make('tr');
+      rows.replaceChildren(...r.filter(x=>!select.value||x.repo===select.value).map(x=>{const tr=make('tr');
       const d=x.diff&&Number.isFinite(x.diff.insertions)&&Number.isFinite(x.diff.deletions)?('+'+x.diff.insertions+' −'+x.diff.deletions):'';
       tr.append(runButton(x),make('td',x.repo||'—'),make('td',x.status+(x.verdict?' · '+x.verdict:''),x.status==='ok'?'ok':x.status==='fail'?'bad':''),make('td',x.summary),make('td',d));
-      const td=make('td');td.append(link(x.pr));tr.append(td);return tr;}));}
+      const td=make('td');td.append(link(x.pr));tr.append(td);return tr;}));
+      if(focusedRun)focusRun(focusedRun);
+    }
     el('runrepo').onchange=()=>runs(latestRuns);
+    el('runlog').addEventListener('close',()=>{
+      const active=document.activeElement;
+      if(active===document.body||el('runlog').contains(active))focusRun(el('runname').textContent);
+    });
     function scorecard(v){const n=v.scorecard||[],t=v.scorecard_totals||{};const max=Math.max(1,...n.map(x=>x.builds_ok+x.builds_fail));
       el('bars').replaceChildren(...n.map(x=>{const b=make('div',null,'bar');b.setAttribute('aria-label',x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed');b.title=x.date+': '+x.builds_ok+' ok, '+x.builds_fail+' failed, '+x.reviews+' reviews';
         for(const [k,c] of [['builds_ok','seg-ok'],['builds_fail','seg-fail']]){const s=make('div',null,c);s.style.height=(100*x[k]/max)+'%';b.append(s);}return b;}));
@@ -311,22 +324,45 @@ public static class OperatorConsole
       el('strip').replaceChildren(...pills);
       for(const [k,v] of Object.entries(h)){dl.push(make('dt',k),make('dd',typeof v==='object'?JSON.stringify(v):v));}
       el('healthlist').replaceChildren(...dl);}
+    let refreshVersion=0,appliedRefreshVersion=0;
     async function refresh(){
       if(document.visibilityState==='hidden')return;
+      const version=++refreshVersion;
       try {
         const r=await fetch('/overview',{cache:'no-store'}); if(!r.ok)throw Error('Overview unavailable ('+r.status+')');
-        const v=await r.json();current=v.current;el('cancel').disabled=!current;
+        const v=await r.json();
+        if(version<appliedRefreshVersion)return;
+        appliedRefreshVersion=version;
+        current=v.current;el('cancel').disabled=!current;
         const t=Date.parse(v.updated),age=isNaN(t)?null:Math.round((Date.now()-t)/60000);
         el('status').replaceChildren(make('span',(v.paused?'Paused':'Running')+' · '+(current||'Idle')+' · '+
           (age==null?'update time unknown':age<1?'updated just now':'updated '+age+' min ago')));
         if(age==null||age>15)el('status').append(make('span',' · stale: the coordinator may not be running','stale'));
         const reason=el('pausereason');reason.textContent=v.hardPauseReason||'';reason.hidden=!reason.textContent;
-        if(v.queueOk===false)el('status').append(make('span',' · queue unreadable','stale'));
-        const q=v.queue||[];
-        for(const [f,arg] of [[plans,q.filter(x=>x.state==='awaiting_plan'&&x.plan)],[needs,q],[board,q],[runs,v.runs||[]],[scorecard,v],[health,v.health]]){
+        const queueReadable=v.queueOk===true&&Array.isArray(v.queue);
+        if(queueReadable){
+          plans(v.queue.filter(x=>x.state==='awaiting_plan'&&x.plan));
+          setPlanDecisionsEnabled(true);
+        }else{
+          el('status').append(make('span',' · queue unreadable','stale'));
+          setPlanDecisionsEnabled(false);
+        }
+        const q=queueReadable?v.queue:[];
+        for(const [f,arg] of [[needs,q],[board,q],[runs,v.runs||[]],[scorecard,v],[health,v.health]]){
           try{f(arg);}catch(e){console.error(e);}
         }
-      } catch(e){el('status').textContent=e.message;el('cancel').disabled=true;}
+      } catch(e){
+        if(version<appliedRefreshVersion)return;
+        appliedRefreshVersion=version;
+        el('status').textContent=e.message;el('cancel').disabled=true;
+        setPlanDecisionsEnabled(false);
+      }
+    }
+    function setPlanDecisionsEnabled(enabled){
+      for(const button of el('plans').querySelectorAll('section.plan button')){
+        if(!enabled&&document.activeElement===button)button.closest('section.plan').querySelector('textarea').focus({preventScroll:true});
+        button.disabled=!enabled;
+      }
     }
     // Reconciled per plan digest, so a refresh never wipes a note that is being typed.
     function plans(items){
@@ -339,6 +375,7 @@ public static class OperatorConsole
         const note=document.createElement('textarea');note.maxLength=4000;note.rows=3;note.placeholder='What should change? (required to request changes)';
         const buttons=['approve','reject'].map(kind=>{const b=make('button',kind==='approve'?'Approve plan':'Request changes');
           b.onclick=async()=>{
+            if(b.disabled)return;
             if(kind==='reject'&&!note.value.trim()){el('status').textContent='Write what should change first';return;}
             const init={method:'POST',headers:{'X-Poe-Operator':'1'}};
             if(kind==='reject'){init.headers['Content-Type']='application/json';init.body=JSON.stringify({note:note.value});}
