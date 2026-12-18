@@ -384,7 +384,7 @@ internal static class ClaudeWindowsCapture
         using var process = Process.Start(start)!;
         string xml = process.StandardOutput.ReadToEnd().TrimStart('\uFEFF');
         process.WaitForExit();
-        Require(process.ExitCode == 0, "windows capture: the Security log is readable");
+        if (process.ExitCode != 0) throw new InvalidDataException("windows capture: the Security log is not readable");
         return [.. XDocument.Parse(xml).Root!.Elements(Ns + "Event")];
     }
 
@@ -404,13 +404,27 @@ internal static class ClaudeWindowsCapture
     }
 
     // Handle requests and accesses on the canary after mark: the harness's own (own) or every other process's.
+    // The log names a file by its NT device path (\Device\HarddiskVolumeN\...), so the drive letter is mapped first.
     static int Accesses(long mark, string canary, bool own)
     {
         int self = Environment.ProcessId;
+        string device = DevicePath(canary);
         return Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Count(e =>
-            string.Equals(Data(e, "ObjectName"), canary, StringComparison.OrdinalIgnoreCase) &&
+            Data(e, "ObjectName") is { } name && (string.Equals(name, canary, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, device, StringComparison.OrdinalIgnoreCase)) &&
             (Convert.ToInt32(Data(e, "ProcessId") ?? "0x0", 16) == self) == own);
     }
+
+    static string DevicePath(string path)
+    {
+        var target = new char[1024];
+        int length = QueryDosDeviceW(path[..2], target, target.Length);
+        if (length == 0) throw new InvalidDataException("windows capture: no device for " + path[..2]);
+        return new string(target, 0, Array.IndexOf(target, '\0')) + path[2..];
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern int QueryDosDeviceW(string device, char[] target, int max);
 
     static Blocked[] BlockedSince(long mark) =>
         [.. Query($"/q:*[System[EventID=5157 and EventRecordID>{mark}]]").Select(e => new Blocked(Data(e, "Application") ?? "", Data(e, "DestAddress") + ":" + Data(e, "DestPort")))];
