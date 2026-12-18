@@ -13,17 +13,17 @@ const shots = process.env.ALPHA_SHOTS;
   let passed = 0;
   const pass = name => { passed++; console.log('PASS ' + name); };
 
-  async function open(width, options = {}) {
+  async function open(width, options = {}, { ready = true, ...pageOptions } = {}) {
     const service = fake.alphaService(options);
     const instance = await demo({ alpha: service });
-    const page = await browser.newPage({ viewport: { width, height: 900 } });
+    const page = await browser.newPage({ viewport: { width, height: 900 }, ...pageOptions });
     const errors = [], external = [], posts = [];
     page.on('pageerror', e => errors.push(e.message));
     page.on('request', r => { if (r.method() === 'POST') posts.push({ url: r.url(), body: r.postDataJSON() }); });
     await page.route('**/*', route => new URL(route.request().url()).origin === instance.origin ? route.continue() : (external.push(route.request().url()), route.abort()));
     await page.clock.install();
     await page.goto(instance.url);
-    await page.locator('#alpha-banner').waitFor();
+    if (ready) await page.locator('#alpha-banner').waitFor();
     const close = async () => {
       assert.deepEqual(errors, []); assert.deepEqual(external, []);
       // No credential entry and no token-shaped text anywhere on the page.
@@ -38,7 +38,7 @@ const shots = process.env.ALPHA_SHOTS;
   const noOverflow = async page => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), 'horizontal overflow');
   const xss = '<img src=x onerror="document.body.dataset.injected=1">';
   const noInjection = async page => {
-    assert.equal(await page.locator('#messages img, #brief-text img, #room-list img, #disagreements img, #alpha-agents img, main b, #room-list b').count(), 0);
+    assert.equal(await page.locator('#messages img, #brief-text img, #room-list img, #disagreements img, #alpha-agents img, #hold-accounts img, main b, #room-list b').count(), 0);
     assert.equal(await page.evaluate(() => document.body.dataset.injected), undefined);
   };
   const start = page => page.getByRole('button', { name: 'Start', exact: true });
@@ -58,6 +58,8 @@ const shots = process.env.ALPHA_SHOTS;
   const two = [['Planner fixture', 'Planner'], ['Reviewer fixture', 'Reviewer']];
 
   try {
+    // ALPHA_ONLY=holds runs only section 10, for quick mutation checks of the hold recovery controls.
+    if (process.env.ALPHA_ONLY !== 'holds') {
     for (const width of [390, 1280]) {
       const { page, posts, close } = await open(width);
       const prompt = page.getByLabel('Discussion brief');
@@ -534,6 +536,304 @@ const shots = process.env.ALPHA_SHOTS;
       assert.deepEqual(errors, []);
       await page.close(); await instance.close();
       pass('feature off after a failed poll: v1 dashboard restores its controls');
+    }
+    }
+
+    // 10. Account hold recovery (#177 against the #199 routes): an account-specific release with the operator's
+    // attestation, release history, refusals, retry after a failure or lost response, restart, blocked holds, a host
+    // without the routes and a synthetic host.
+    const holdOptions = extra => ({ execution: 'native', agents: fake.nativeCatalog(), holdAt: 1, heldBefore: 10 * 60000,
+      accounts: [fake.seatAccount('codex', fake.SIDS.one, [AGENTS.b]), fake.seatAccount('claude', fake.SIDS.one, [AGENTS.c])], ...extra });
+    const CODEX = 'codex-' + fake.SIDS.one;
+    const account = page => page.locator('article[data-account="' + CODEX + '"]');
+    const releases = posts => posts.filter(p => p.url.endsWith('/api/v2/collaboration/account-holds/release'));
+    // The datetime-local value for an instant, in the page's own time zone.
+    const localInput = (page, ms) => page.evaluate(ms => {
+      const d = new Date(ms), p = n => String(n).padStart(2, '0');
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+    }, ms);
+    async function stopOnHold(page, title) {
+      await createRoom(page, { title, brief: 'Check hold recovery.', seats: two });
+      await start(page).click();
+      await tick(page, 3);
+      await page.locator('#room-hold').getByText('can only be cancelled', { exact: false }).waitFor();
+      return new URL(page.url()).hash.slice(1);
+    }
+    async function review(page) {
+      await page.getByRole('button', { name: 'Review account holds' }).click();
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
+      return account(page).locator('.hold-list li');
+    }
+    const resetField = hold => hold.getByLabel('When you saw the limit reset', { exact: false });
+    const usageConfirm = hold => hold.getByLabel('I checked the provider', { exact: false });
+    const releaseUsage = hold => hold.getByRole('button', { name: 'Release usage hold' });
+    async function attest(page, hold, service, minutes = 5) {
+      const held = Date.parse(service.store.holds.at(-1).heldUtc);
+      await resetField(hold).fill(await localInput(page, held + minutes * 60000));
+      await usageConfirm(hold).check();
+      return new Date(Math.floor((held + minutes * 60000) / 60000) * 60000).toISOString();
+    }
+
+    for (const width of [390, 1280]) {
+      const tag = width === 390 ? 'narrow' : 'desktop';
+      // An operator east of UTC by a non-whole hour: the reset is entered in local time and sent as UTC.
+      const { page, service, posts, close } = await open(width, holdOptions(), { timezoneId: 'Asia/Kolkata' });
+      await page.locator('#alpha-holds').waitFor();
+      assert.equal(await page.locator('#holds-count').innerText(), '0 current holds');
+      assert.equal(await page.locator('#hold-accounts article').count(), 2);
+      assert.match(await account(page).innerText(), /^Codex seat account\s+codex-S-1-5-21-100-200-300-1001\s+Seat: Ready, seat record clear\. Agents: Reviewer fixture\.\s+Current holds\s+No current hold\.\s+Release history\s+No release recorded\.$/i);
+      const roomId = await stopOnHold(page, xss + ' quota');
+      assert.ok(await page.locator('#room-recovery').isVisible());
+      const hold = await review(page);
+      assert.match(await hold.innerText(), /^Usage limit\s+In "<img src=x onerror="document\.body\.dataset\.injected=1"> quota" · event \d+ · seat Reviewer fixture · held /);
+      await noInjection(page);
+      assert.equal(await page.locator('#holds-count').innerText(), '1 current hold');
+      // Nothing is sent until the attestation is complete and plausible.
+      const error = hold.locator('.release-error');
+      await releaseUsage(hold).click();
+      await error.getByText('Enter the time you saw the limit reset', { exact: false }).waitFor();
+      const held = Date.parse(service.store.holds[0].heldUtc);
+      await resetField(hold).fill(await localInput(page, held - 60000));
+      await usageConfirm(hold).check();
+      await releaseUsage(hold).click();
+      await error.getByText('later than the time the hold began', { exact: false }).waitFor();
+      await resetField(hold).fill(await localInput(page, Date.now() + 3600000));
+      await releaseUsage(hold).click();
+      await error.getByText('cannot be in the future', { exact: false }).waitFor();
+      await resetField(hold).fill(await localInput(page, held + 5 * 60000));
+      await usageConfirm(hold).uncheck();
+      await releaseUsage(hold).click();
+      await error.getByText('Confirm that you checked', { exact: false }).waitFor();
+      assert.deepEqual(releases(posts), []);
+      const expected = await attest(page, hold, service);
+      if (width === 390) await noOverflow(page);
+      await shot(page, tag + '-10-hold-release-form');
+      // One release at a time: a double click sends one request.
+      await releaseUsage(hold).dblclick();
+      await page.locator('#notice').getByText('Released the usage hold on Codex ' + CODEX + '. The room that stopped on it stays cancel-only', { exact: false }).waitFor();
+      assert.equal(releases(posts).length, 1, 'a double click sends one release');
+      const [sent] = releases(posts);
+      assert.deepEqual(Object.keys(sent.body.data), ['idempotencyKey', 'accountKey', 'roomId', 'sequence', 'reason', 'limitResetObservedUtc']);
+      assert.deepEqual({ ...sent.body.data, idempotencyKey: null }, { idempotencyKey: null, accountKey: CODEX, roomId, sequence: service.store.holds[0].sequence,
+        reason: 'usageLimited', limitResetObservedUtc: expected });
+      assert.notEqual(expected.slice(11, 16), (await localInput(page, Date.parse(expected))).slice(11, 16), 'the zone differs from UTC');
+      // The hold is gone, the account's history records it, and focus lands on the account.
+      assert.equal(await page.locator('#holds-count').innerText(), '0 current holds');
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
+      assert.match(await account(page).locator('.release-list li').innerText(),
+        /^Usage limit released .+\s+In "<img src=x onerror="document\.body\.dataset\.injected=1"> quota" · event \d+ · seat Reviewer fixture · held .+\s+You saw the limit reset at .+\. The host cleared the seat hold at .+\.$/);
+      await noInjection(page);
+      await shot(page, tag + '-11-hold-released');
+      // The released seats are offered again; the stopped room keeps the host's slot until it is cancelled.
+      await tick(page);
+      await page.locator('#ready-count').getByText('3 of 6 ready').waitFor();
+      await page.getByRole('button', { name: 'New room' }).click();
+      assert.ok(await page.getByRole('checkbox', { name: 'Reviewer fixture' }).isEnabled());
+      assert.ok(await page.getByRole('checkbox', { name: 'Planner fixture' }).isEnabled());
+      await page.getByRole('button', { name: 'Close' }).click();
+      if (width === 390) await noOverflow(page);
+      await close();
+      pass('hold recovery: account-specific usage release with a local-time attestation, release history and re-offered seats at ' + width + 'px');
+    }
+
+    // Failure after the seat clearance (503): the account stays held, the form keeps its values and focus across refreshes,
+    // and releasing again repeats the exact request.
+    {
+      const { page, service, posts, close } = await open(1280, holdOptions({ releaseFaults: 1 }));
+      await stopOnHold(page, 'Fault');
+      const hold = await review(page);
+      await attest(page, hold, service);
+      await releaseUsage(hold).click();
+      await hold.locator('.release-error').getByText('could not complete or check the release, so the account stays held', { exact: false }).waitFor();
+      const value = await resetField(hold).inputValue();
+      await resetField(hold).focus();
+      await tick(page);
+      await account(page).getByText('seat record clear', { exact: false }).waitFor();
+      assert.equal(await page.locator('#holds-count').innerText(), '1 current hold');
+      assert.equal(await resetField(hold).inputValue(), value);
+      assert.equal(await page.evaluate(() => document.activeElement.name), 'reset', 'focus survives the refresh');
+      await releaseUsage(hold).click();
+      await page.locator('#notice').getByText('Released the usage hold', { exact: false }).waitFor();
+      const sent = releases(posts);
+      assert.equal(sent.length, 2);
+      assert.deepEqual(sent[1].body, sent[0].body, 'the retry repeats the exact request and key');
+      assert.equal(service.store.releases.length, 1);
+      await close();
+      pass('hold recovery: a failure after the seat clearance keeps the account held and the retry repeats the same request once');
+    }
+
+    // Transport loss before the host, and a response lost after the host recorded the release.
+    {
+      const { page, service, posts, close } = await open(1280, holdOptions());
+      await stopOnHold(page, 'Lost');
+      let hold = await review(page);
+      await attest(page, hold, service);
+      await page.route('**/account-holds/release', route => route.abort(), { times: 1 });
+      await releaseUsage(hold).click();
+      await page.locator('#notice').getByText('Connection interrupted', { exact: false }).waitFor();
+      assert.ok(await page.locator('#alpha-holds').isHidden());
+      assert.equal(await page.locator('#hold-accounts *').count(), 0);
+      await tick(page);
+      hold = account(page).locator('.hold-list li');
+      await attest(page, hold, service);
+      await page.route('**/account-holds/release', async route => { await route.fetch(); await route.abort(); }, { times: 1 });
+      await releaseUsage(hold).click();
+      await page.locator('#notice').getByText('Connection interrupted', { exact: false }).waitFor();
+      await tick(page);
+      await account(page).locator('.release-list li').waitFor();
+      assert.equal(await account(page).locator('.release-form').count(), 0);
+      const sent = releases(posts);
+      assert.equal(sent.length, 2);
+      assert.deepEqual(sent[1].body, sent[0].body, 'the same request after transport loss');
+      assert.equal(service.store.releases.length, 1);
+      await close();
+      pass('hold recovery: transport loss withholds the panel, the retry repeats the request, and a lost response shows the recorded release');
+    }
+
+    // Another tab released it first (409); an unexpected receipt, 401 and a malformed list withhold everything.
+    {
+      const { page, service, posts, instance, close } = await open(1280, holdOptions());
+      const roomId = await stopOnHold(page, 'Elsewhere');
+      const hold = await review(page);
+      await attest(page, hold, service);
+      const sequence = service.store.holds[0].sequence;
+      const elsewhere = await page.evaluate(async ({ url, data }) => (await fetch(url, { method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Poe-Operator': '1' }, body: JSON.stringify({ schemaVersion: 1, data }) })).status,
+        { url: instance.origin + '/api/v2/collaboration/account-holds/release', data: { idempotencyKey: '83000000-0000-4000-8000-000000000001', accountKey: CODEX,
+          roomId, sequence, reason: 'usageLimited', limitResetObservedUtc: new Date(Date.parse(service.store.holds[0].heldUtc) + 60000).toISOString() } });
+      assert.equal(elsewhere, 200);
+      await releaseUsage(hold).click();
+      await hold.locator('.release-error').getByText('The holds changed. Review the refreshed list', { exact: false }).waitFor();
+      await account(page).locator('.release-list li').waitFor();
+      assert.equal(releases(posts).filter(p => p.body.data.idempotencyKey !== '83000000-0000-4000-8000-000000000001').length, 1, 'no automatic retry');
+      assert.equal(service.store.releases.length, 1);
+      await close();
+
+      for (const [failure, message] of [['receipt', 'The host sent an unexpected response'], ['401', 'Operator authorization was lost'],
+        ['malformedList', 'The host sent an unexpected response'], ['syntheticAccounts', 'The host sent an unexpected response']]) {
+        const s = failure === 'syntheticAccounts'
+          ? await open(1280, { accounts: [fake.seatAccount('codex', fake.SIDS.one, [AGENTS.b])] }, { ready: false }) : await open(1280, holdOptions());
+        if (failure === 'receipt') {
+          await stopOnHold(s.page, 'Receipt');
+          const h = await review(s.page);
+          await attest(s.page, h, s.service);
+          // The host's answer names another turn: the page cannot trust it and withholds.
+          await s.page.route('**/account-holds/release', async route => {
+            const response = await route.fetch(); const json = await response.json();
+            json.data.release.holdSequence += 1;
+            await route.fulfill({ response, json });
+          }, { times: 1 });
+          await releaseUsage(h).click();
+        } else if (failure === '401') {
+          await s.page.route('**/api/v2/collaboration/account-holds', route => route.fulfill({ status: 401, json: { schemaVersion: 1, data: { code: 'unauthorized', message: 'x' } } }), { times: 1 });
+          await tick(s.page);
+        } else if (failure === 'malformedList') {
+          await s.page.route('**/api/v2/collaboration/account-holds', async route => {
+            const response = await route.fetch(); const json = await response.json();
+            json.data.accounts[0].seat.usageHold = '<b>held</b>';
+            await route.fulfill({ response, json });
+          }, { times: 1 });
+          await tick(s.page);
+        }
+        await s.page.locator('#notice').getByText(message, { exact: false }).waitFor();
+        assert.ok(await s.page.locator('#alpha-holds').isHidden());
+        for (const id of ['hold-accounts', 'alpha-agents', 'room-list']) assert.equal(await s.page.locator('#' + id).locator('*').count(), 0, failure + ' ' + id);
+        if (failure !== 'syntheticAccounts') {
+          await tick(s.page);
+          await account(s.page).waitFor();
+        }
+        await s.close();
+      }
+      pass('hold recovery: a release made elsewhere is refused as stale without retry; bad receipts, 401 and malformed or mislabelled lists withhold everything');
+    }
+
+    // Blocked holds: Unknown and a seat that is not Ready get fixed text and no control; an unknown code a neutral one.
+    // After the seat signs in again (and the host restarts), the sign-in hold is released by keyboard.
+    {
+      const unknown = await open(1280, holdOptions({ holdReason: 'peer.turnUnknown' }));
+      await stopOnHold(unknown.page, 'Unknown');
+      assert.ok(await unknown.page.locator('#room-recovery').isHidden(), 'no recovery link for an Unknown outcome');
+      await unknown.page.locator('#overview').click();
+      const unknownHold = account(unknown.page).locator('.hold-list li');
+      await unknownHold.waitFor();
+      assert.match(await unknownHold.innerText(), /^Unknown outcome\s+In "Unknown" · event \d+ · seat Reviewer fixture · held .+\s+An Unknown outcome holds this account\. It is never released here; it needs the owner's incident process\.$/);
+      assert.equal(await unknown.page.locator('#hold-accounts form, #hold-accounts button').count(), 0);
+      await unknown.page.route('**/api/v2/collaboration/account-holds', async route => {
+        const response = await route.fetch(); const json = await response.json();
+        json.data.accounts[0].holds[0].blockedReason = 'seat.futureCheck';
+        await route.fulfill({ response, json });
+      }, { times: 1 });
+      await tick(unknown.page);
+      await unknownHold.getByText('This hold cannot be released from the dashboard.').waitFor();
+      await unknown.close();
+
+      const { page, service, posts, close } = await open(1280, holdOptions({ holdReason: 'peer.authRequired' }));
+      await stopOnHold(page, 'Signed out');
+      const hold = await review(page);
+      assert.match(await hold.innerText(), /^Sign-in failure\s+.+\s+A seat on this account is not Ready\. Sign the seat account in again and restart the host first\.$/);
+      assert.equal(await account(page).locator('form').count(), 0);
+      Object.assign(service.store.accounts[0].seat, { availability: 'ready', code: null });
+      await tick(page);
+      const confirm = hold.getByLabel('I signed this seat\'s Windows account in to its provider again and restarted the host.');
+      await confirm.waitFor();
+      assert.equal(await hold.locator('input[type=datetime-local]').count(), 0);
+      await shot(page, 'desktop-12-sign-in-release');
+      await hold.getByRole('button', { name: 'Release sign-in hold' }).click();
+      await hold.locator('.release-error').getByText('Confirm that the seat account signed in again', { exact: false }).waitFor();
+      await confirm.focus();
+      await page.keyboard.press('Space');
+      await page.keyboard.press('Tab');
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Release sign-in hold');
+      await page.keyboard.press('Enter');
+      await page.locator('#notice').getByText('Released the sign-in hold', { exact: false }).waitFor();
+      const [sent] = releases(posts);
+      assert.deepEqual(Object.keys(sent.body.data), ['idempotencyKey', 'accountKey', 'roomId', 'sequence', 'reason', 'signInConfirmed']);
+      assert.equal(sent.body.data.signInConfirmed, true);
+      assert.match(await account(page).locator('.release-list li').innerText(), /^Sign-in failure released .+\s+.+\s+You confirmed the seat signed in again\. The host saw it Ready at .+\.$/);
+      await close();
+      pass('hold recovery: Unknown and not-Ready holds offer no control, unknown codes stay neutral, and a sign-in release works by keyboard');
+    }
+
+    // Restart: a hold survives a host restart and is released afterwards; the release survives the next restart.
+    {
+      const store = fake.newStore();
+      let s = await open(1280, holdOptions({ store }));
+      await stopOnHold(s.page, 'Across restarts');
+      await s.close();
+      s = await open(390, holdOptions({ store }));
+      const hold = account(s.page).locator('.hold-list li');
+      await hold.waitFor();
+      assert.match(await hold.innerText(), /^Usage limit\s+In "Across restarts"/);
+      await attest(s.page, hold, s.service);
+      await releaseUsage(hold).click();
+      await s.page.locator('#notice').getByText('Released the usage hold', { exact: false }).waitFor();
+      await s.close();
+      s = await open(1280, holdOptions({ store }));
+      await account(s.page).locator('.release-list li').waitFor();
+      assert.equal(await s.page.locator('#holds-count').innerText(), '0 current holds');
+      assert.equal(await account(s.page).locator('.release-list li').count(), 1);
+      await shot(s.page, 'desktop-13-release-history-after-restart');
+      await s.close();
+      pass('hold recovery: holds and the release history survive host restarts');
+    }
+
+    // A host without the #199 routes, and a synthetic host.
+    {
+      const old = await open(1280, holdOptions({ holdRoutes: false }));
+      await stopOnHold(old.page, 'Old host');
+      assert.ok(await old.page.locator('#room-recovery').isHidden());
+      await old.page.locator('#overview').click();
+      await old.page.locator('#alpha-roster').waitFor();
+      await tick(old.page);
+      await old.page.locator('#alpha-agents li').first().waitFor();
+      assert.ok(await old.page.locator('#alpha-holds').isHidden());
+      assert.equal(await old.page.locator('#connection').innerText(), 'Connected');
+      await old.close();
+      const synthetic = await open(390);
+      await synthetic.page.locator('#alpha-holds').waitFor();
+      assert.equal(await synthetic.page.locator('#hold-accounts').innerText(), 'No native seat accounts are enrolled on this host, so there is no hold to release here.');
+      await synthetic.close();
+      pass('hold recovery: hidden on a host without the routes; a synthetic host lists no accounts');
     }
     console.log('alpha browser: ' + passed + ' passed');
   } finally {

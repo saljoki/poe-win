@@ -199,7 +199,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       ol.append(...[...a.releases].reverse().map(r => {
         const li = node('li', ''); li.dataset.room = r.roomId.toLowerCase(); li.dataset.release = String(r.sequence);
         li.append(node('strong', fixed(HOLD_REASON_TEXT, r.reason) + ' released ' + when(r.releasedUtc)));
-        li.append(node('small', ['In ' + roomName(r.roomId), 'turn ' + r.holdSequence, 'seat ' + agentName(r.agentId), 'held ' + when(r.heldUtc)].join(' · ')));
+        li.append(node('small', ['In ' + roomName(r.roomId), 'event ' + r.holdSequence, 'seat ' + agentName(r.agentId), 'held ' + when(r.heldUtc)].join(' · ')));
         li.append(node('small', r.reason === 'usageLimited'
           ? 'You saw the limit reset at ' + when(r.limitResetObservedUtc) + '. The host cleared the seat hold at ' + when(r.seatHoldClearedUtc) + '.'
           : 'You confirmed the seat signed in again. The host saw it Ready at ' + when(r.readyObservedUtc) + '.'));
@@ -213,7 +213,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const li = node('li', ''); li.dataset.room = h.roomId.toLowerCase(); li.dataset.hold = String(h.sequence);
     li.append(node('strong', fixed(HOLD_REASON_TEXT, h.reason)));
     li.append(node('small', h.sequence === 0 ? 'Recorded by an earlier build, with no room settlement.'
-      : ['In ' + roomName(h.roomId), 'turn ' + h.sequence, 'seat ' + agentName(h.agentId), 'held ' + when(h.heldUtc)].join(' · ')));
+      : ['In ' + roomName(h.roomId), 'event ' + h.sequence, 'seat ' + agentName(h.agentId), 'held ' + when(h.heldUtc)].join(' · ')));
     if (!h.releasable) {
       li.append(node('small', Object.hasOwn(BLOCKED_TEXT, h.blockedReason) ? BLOCKED_TEXT[h.blockedReason] : BLOCKED_GENERIC, 'guidance'));
       return li;
