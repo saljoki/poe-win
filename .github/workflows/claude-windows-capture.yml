@@ -1,0 +1,60 @@
+name: Claude Code Windows capture
+# #190: the offline capture of the admitted Claude Code build on Windows (desktop-providers.md section 6.5). It runs the vendor
+# client against a loopback mock with a fake key, so it runs only when the capture, its evidence or the seat's vector,
+# environment or readers change. No secret, account or vendor endpoint is used.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/claude-windows-capture.yml
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeWindowsCapture.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeCaptureReduction.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/QualificationEvidence.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureEvidence.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/Program.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/Qualification/**
+      - src/Poe.Providers/NativeInvocation.cs
+      - src/Poe.Providers/NativeTranscript.cs
+      - src/Poe.Providers/NativeCensus.cs
+      - src/Poe.Providers/AttendedLogin.cs
+      - src/Poe.Runtime.Windows.Collaboration/AttendedRunner.cs
+      - src/Poe.Runtime.Windows.Collaboration/WindowsSeat.cs
+      - src/Poe.Runtime.Windows.Collaboration/SeatJob.Attended.cs
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Fetch the pinned package from the npm registry
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); .NET $(dotnet --version); $(git rev-parse HEAD)"
+          # The capture checks this file against the pinned npm integrity before reading anything in it.
+          $package = Join-Path $env:RUNNER_TEMP 'claude-code-win32-x64-2.1.335.tgz'
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/@anthropic-ai/claude-code-win32-x64/-/claude-code-win32-x64-2.1.335.tgz' -OutFile $package
+          "POE_CLAUDE_PACKAGE=$package" | Out-File $env:GITHUB_ENV -Append
+      - name: Capture the admitted client offline and compare with the committed evidence
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'claude-capture-out'
+          dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release -- --claude-windows-capture $env:POE_CLAUDE_PACKAGE $out
+          exit $LASTEXITCODE
+      # The capture writes its files only after every one passed its pinned checks and matched the committed capture, so a
+      # failed run has nothing to keep and uploads nothing.
+      - name: Keep the reduced captures
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-windows-capture
+          path: ${{ runner.temp }}/claude-capture-out
+          if-no-files-found: error

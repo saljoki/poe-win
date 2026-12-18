@@ -16,6 +16,8 @@ $runner = 'src/Poe.Runtime.Windows.Collaboration/AttendedRunner.cs'
 $login = 'src/Poe.Providers/AttendedLogin.cs'
 $invocation = 'src/Poe.Providers/NativeInvocation.cs'
 $evidence = 'tests/Poe.Runtime.Windows.Collaboration.Tests/QualificationEvidence.cs'
+$windows = 'tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureEvidence.cs'
+$reduction = 'tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeCaptureReduction.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
 }
@@ -71,8 +73,29 @@ $mutations = @(
     M 'evidence trusts the request model' $evidence 'model.GetString() == want.Model, "request model");' 'model.GetString() is not null, "request model");' @($R)
     M 'evidence skips dispatch cases' $evidence 'Need(r.Dispatch.Select(x => x.Call).Order(StringComparer.Ordinal).SequenceEqual(' 'Need(true || r.Dispatch.Select(x => x.Call).Order(StringComparer.Ordinal).SequenceEqual(' @($R)
     M 'evidence trusts dispatch replies' $evidence 'x.ReplyToModel == call.Reply && ' '' @($R)
+    M 'evidence reads argument schemas as data' $evidence '"input_schema" or "parameters" => Shape(p.Value, depth + 1),' '"input_schema" or "parameters" => Plain(p.Value, depth + 1),' @($R)
+    M 'argument schemas unbounded' $evidence 'JsonValueKind.Object => Container(e, JsonValueKind.Object, depth) && e.EnumerateObject().All(p => Shape(p.Value, depth + 1)),' 'JsonValueKind.Object => e.EnumerateObject().All(p => Shape(p.Value, depth + 1)),' @($R)
+    M 'capture reduced before the raw read' $reduction 'if (QualificationEvidence.DeclaredTools(raw) is not { } declared) return null;' 'if (QualificationEvidence.DeclaredTools("{}") is not { } declared) return null;' @($R)
+    M 'reduction not read again' $reduction 'again.SequenceEqual(declared) ? (reduced, declared) : null;' 'true ? (reduced, declared) : null;' @($R)
+    M 'follow-up requests trusted' $reduction 'if (Fields(raw) is not { } next || !JsonNode.DeepEquals(head, next)) return null;' 'if (Fields(raw) is not { } next) return null;' @($R)
+    M 'follow-up duplicates allowed' $reduction 'static readonly JsonDocumentOptions Exact = new() { AllowDuplicateProperties = false, MaxDepth = 64 };' 'static readonly JsonDocumentOptions Exact = new() { AllowDuplicateProperties = true, MaxDepth = 64 };' @($R)
+    M 'probe keeps unknown fields' $reduction 'if (!ProbeValues.Contains(field.Name, StringComparer.Ordinal)) return null;' 'if (!ProbeValues.Contains(field.Name, StringComparer.Ordinal)) continue;' @($R)
+    M 'probe keeps any text' $reduction 'JsonValueKind.String when Word.IsMatch(field.Value.GetString()!) => field.Value.GetString(),' 'JsonValueKind.String => field.Value.GetString(),' @($R)
+    M 'probe keeps a nested value' $reduction '_ => throw new JsonException(),' '_ => field.Value.GetRawText(),' @($R)
+    M 'signed-in probe kept' $reduction 'if (!values.TryGetValue("loggedIn", out var loggedIn) || loggedIn?.GetValueKind() != JsonValueKind.False) return null;' 'if (!values.TryGetValue("loggedIn", out var loggedIn)) return null;' @($R)
+    M 'turn note prints output' $reduction 'stderr {Encoding.UTF8.GetByteCount(stderr)} bytes";' 'stderr {stderr}";' @($R)
+    M 'captures written before they match' $reduction 'if (!same) return false;' '' @($R)
+    M 'pinned checks skipped before writing' $reduction 'bool match = before is not null && failed.IsEmpty && SameCapture(before, content);' 'bool match = before is not null && SameCapture(before, content);' @($R)
+    M 'difference log shows text' $reduction 'JsonValue v when v.GetValueKind() == JsonValueKind.String => "text",' 'JsonValue v when v.GetValueKind() == JsonValueKind.String => v.ToJsonString(),' @($R)
     M 'Claude vector loses --tools empty' $invocation '["-p","--restricted","--tools","",' '["-p","--restricted",' @($R)
     M 'Claude pin moved to an unexamined build' $invocation 'NativeFamily.Claude, "2.1.335", "@anthropic-ai/claude-code-win32-x64", "2.1.335"' 'NativeFamily.Claude, "2.1.340", "@anthropic-ai/claude-code-win32-x64", "2.1.340"' @($R)
+    M 'Windows capture may declare tools' $evidence 'Digest(c) == pinned.Sha256 && c.Arguments.SequenceEqual(NativeInvocation.Arguments(family)) && c.Declared.IsEmpty);' 'Digest(c) == pinned.Sha256 && c.Arguments.SequenceEqual(NativeInvocation.Arguments(family)));' @($R)
+    M 'Windows capture platform unchecked' $evidence 'Need(r.Platform == want.Platform && CapturedOn' 'Need(CapturedOn' @($R)
+    M 'Windows memory switches unchecked' $windows 'Need(e.Memory.All(m => !m.WithSwitches), "memory with the attended switches");' '' @($R)
+    M 'Windows memory control unchecked' $windows 'Need(e.Memory.All(m => m.ClientDefaults), "memory control under the client''s defaults");' '' @($R)
+    M 'Windows probe fields unchecked' $windows 'Need(o.Fields.SequenceEqual(ProbeFields), "probe fields");' '' @($R)
+    M 'Windows probe values unchecked' $windows 'Need(o.AuthMethod == "none" && o.ApiProvider == "firstParty" && o.AnalyticsDisabled && o.LoginExpiresAt is null && o.ConsoleProfileSignInOffered,' 'Need(true,' @($R)
+    M 'Windows file audit unchecked' $windows 'g.Accesses > 0 && g.ReplyHasCanaryText && g.CanaryUnchanged, "file-audit control");' 'true, "file-audit control");' @($R)
 )
 if ($Only.Count) {
     # pwsh -File passes a comma list as one string.
