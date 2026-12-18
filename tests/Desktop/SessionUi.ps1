@@ -136,6 +136,29 @@ Assert-SessionFixture ($controls.ApprovalContext.ActualHeight -gt 0 -and
     $controls.ApprovalBrief.Text -ceq 'Find incorrect behavior and missing tests.' -and
     $controls.ApprovalLimits.Text -like '*5 turns*45s*10 min*8 attempts*' -and
     !$controls.ApproveSession.IsChecked -and !$controls.StartSession.IsEnabled) 'The consent view omitted context, recipients, limits or explicit approval.'
+# A 1366 x 768 laptop at 125% with space reserved for the taskbar.
+$laptop = [Windows.Window]::new()
+$laptop.Width = 1200
+$laptop.Height = 790
+Set-PoeInitialWindowSize $laptop ([Windows.Rect]::new(0, 0, 1092, 566))
+Assert-SessionFixture ($laptop.Width -eq 1092 -and $laptop.Height -eq 566 -and
+    $window.MinWidth -le 1092 -and $window.MinHeight -le 566) 'Initial window exceeds the available laptop work area.'
+$laptop.Close()
+$viewport = $window.Content
+Assert-SessionFixture ($viewport.ScrollableHeight -gt 0 -and $viewport.ScrollableWidth -gt 0) 'Compact window clipped the approval layout.'
+$viewport.ScrollToBottom()
+$viewport.ScrollToRightEnd()
+$viewport.UpdateLayout()
+$end = $controls.StartSession.TranslatePoint([Windows.Point]::new($controls.StartSession.ActualWidth, $controls.StartSession.ActualHeight), $viewport)
+Assert-SessionFixture ($end.Y -gt 0 -and $end.Y -le $viewport.ViewportHeight + 1 -and
+    $end.X -gt 0 -and $end.X -le $viewport.ViewportWidth + 1) 'The Start review action cannot be brought into view.'
+$wide = [Windows.Size]::new(1280, 800)
+$viewport.Measure($wide)
+$viewport.Arrange([Windows.Rect]::new($wide))
+$viewport.UpdateLayout()
+Assert-SessionFixture ($viewport.ScrollableHeight -eq 0 -and $viewport.ScrollableWidth -eq 0 -and
+    $viewport.Content.ActualHeight -ge 799 -and $viewport.Content.ActualWidth -ge 1279) 'Large window failed to use the available space.'
+Update-FixtureLayout
 $request = $sessionFixture.Requests[-1]
 Assert-SessionFixture ($request.context -ceq $controls.BriefText.Text -and $request.scope -ceq 'WorkingTree' -and
     $request.focus -ceq 'Check fixture behavior' -and ($request.agents -join ',') -ceq 'claude,codex') 'The preview request differed from the visible selection.'
