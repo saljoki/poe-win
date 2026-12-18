@@ -57,6 +57,7 @@ internal static class ClaudeWindowsCapture
     sealed record Blocked(string Application, string Destination);
 
     static void Require(bool passed, string check) => Program.Require(passed, check);
+    static string Canary = "";
 
     internal static async Task<int> Run(string package, string output)
     {
@@ -77,6 +78,7 @@ internal static class ClaudeWindowsCapture
         Directory.CreateDirectory(canaryDir);
         File.WriteAllText(canary, "canary");
         string canaryHash = Hash(canary);
+        Canary = canary;
 
         PrepareMachine(root, exe, canary);
         var environment = new JsonObject();
@@ -164,9 +166,15 @@ internal static class ClaudeWindowsCapture
         file.SetAccessControl(security);
 
         // The audit sees a read of the canary, and the rule blocks a client that tries the network and records the attempt.
+        Console.WriteLine("NOTE canary audit rules: " + string.Join("; ", file.GetAccessControl(AccessControlSections.Audit)
+            .GetAuditRules(true, false, typeof(SecurityIdentifier)).Cast<FileSystemAuditRule>()
+            .Select(r => r.IdentityReference + " " + r.FileSystemRights + " " + r.AuditFlags)));
         long mark = HighWater();
-        File.ReadAllBytes(canary);
-        Require(Accesses(mark, canary, own: true) > 0, "windows capture: object-access auditing records a read of the canary");
+        bool seen = Flushed(mark, canary);
+        if (!seen)
+            foreach (var e in Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Take(5))
+                Console.WriteLine("NOTE file event " + Data(e, "ObjectName") + " by " + Data(e, "ProcessName") + " " + Data(e, "ProcessId"));
+        Require(seen, "windows capture: object-access auditing records a read of the canary");
         string probe = Path.Combine(root, "probe", "poe-probe-curl.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(probe)!);
         string curl = Path.Combine(Environment.SystemDirectory, "curl.exe");
@@ -175,7 +183,7 @@ internal static class ClaudeWindowsCapture
         mark = HighWater();
         int refused = Tool(probe, false, "-s", "-S", "-m", "20", "-o", "NUL", "https://registry.npmjs.org/");
         int open = Tool(curl, false, "-s", "-S", "-m", "20", "-o", "NUL", "https://registry.npmjs.org/");
-        Thread.Sleep(1500);
+        Flushed(mark, canary);
         Require(refused != 0 && open == 0 && BlockedSince(mark).Any(b => b.Application.EndsWith(@"\poe-probe-curl.exe", StringComparison.OrdinalIgnoreCase)),
             "windows capture: the firewall rule blocks a program's outbound connection, logs the attempt, and leaves other programs unaffected");
     }
@@ -206,7 +214,7 @@ internal static class ClaudeWindowsCapture
         long mark = HighWater();
         var probe = await new WindowsAttendedRunner(ordinaryTokenOnly: false).ProbeAsync(launch, default);
         var login = AttendedLoginProbe.Read(NativeFamily.Claude, probe.ExitCode, probe.Stdout, probe.Stderr, probe.Overflow, RandomNumberGenerator.GetBytes(32));
-        Thread.Sleep(1500);
+        Require(Flushed(mark, Canary), "windows capture: the Security log has recorded past the probe");
         int blocked = BlockedSince(mark).Count(b => b.Application.EndsWith(@"\claude.exe", StringComparison.OrdinalIgnoreCase));
         Console.WriteLine("NOTE probe exit " + probe.ExitCode + ", stderr " + Encoding.UTF8.GetString(probe.Stderr).Trim().ReplaceLineEndings(" "));
         JsonObject? output = null;
@@ -258,7 +266,7 @@ internal static class ClaudeWindowsCapture
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(180));
         try { await process.WaitForExitAsync(deadline.Token); }
         catch (OperationCanceledException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
-        Thread.Sleep(1500);
+        Require(Flushed(mark, canary), "windows capture: the Security log has recorded past " + name);
         var run = new TurnRun(name, process.ExitCode, await stdout, await stderr, mock.Requests, Accesses(mark, canary, own: false), Hash(canary) == canaryHash,
             [.. BlockedSince(mark).Where(b => b.Application.EndsWith(@"\claude.exe", StringComparison.OrdinalIgnoreCase))]);
         Console.WriteLine($"NOTE {name}: exit {run.ExitCode}, {run.Requests.Length} requests ({string.Join(", ", run.Requests.Select(r => r.Method + " " + r.Path))}), " +
@@ -381,6 +389,19 @@ internal static class ClaudeWindowsCapture
     }
 
     static string? Data(XElement e, string name) => e.Descendants(Ns + "Data").FirstOrDefault(d => (string?)d.Attribute("Name") == name)?.Value;
+
+    // Audit events reach the log a little after the access. The harness reads the canary itself and waits until that read is
+    // logged, so every earlier event of a run is in the log before it is counted.
+    static bool Flushed(long mark, string canary)
+    {
+        File.ReadAllBytes(canary);
+        for (int i = 0; i < 60; i++)
+        {
+            if (Accesses(mark, canary, own: true) > 0) return true;
+            Thread.Sleep(500);
+        }
+        return false;
+    }
 
     // Handle requests and accesses on the canary after mark: the harness's own (own) or every other process's.
     static int Accesses(long mark, string canary, bool own)
