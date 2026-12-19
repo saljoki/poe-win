@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Poe.Collaboration.Engine.Modes;
 using Poe.Collaboration.Engine.Peer;
@@ -9,6 +10,35 @@ namespace PoeWin;
 internal sealed partial class DesktopRoundtable
 {
     static readonly ImmutableArray<Capability> TurnCapabilities = [Capability.StructuredResponse];
+    readonly ConcurrentDictionary<Guid, ActiveTurn> activeTurns = new();
+
+    sealed record ActiveTurn(TurnRequest Request, PeerWork Work, string ConsentDigest);
+
+    // Called by the attended seat before its sign-in probe and again before launch.
+    internal async ValueTask<bool> ApproveTurnAsync(Caller caller, TurnRequest request, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (caller != owner || request is null || !activeTurns.TryGetValue(request.TurnId, out var active) ||
+            !ReferenceEquals(active.Request, request) || request.DeadlineUtc <= clock.GetUtcNow())
+            return false;
+        try
+        {
+            var snapshot = await service.GetAsync(owner, request.RoomId, ct);
+            if (!MatchesClaim(snapshot.State, active.Work)) return false;
+            var review = Review(snapshot.Room);
+            if (review.ConsentDigest != active.ConsentDigest) return false;
+
+            await RequireCurrentSnapshotAsync(review, ct);
+            await RequireRosterAsync(review, ct);
+
+            var current = await service.GetAsync(owner, request.RoomId, ct);
+            ct.ThrowIfCancellationRequested();
+            return MatchesClaim(current.State, active.Work) && current.Room.HostBinding == snapshot.Room.HostBinding &&
+                request.DeadlineUtc > clock.GetUtcNow() && activeTurns.TryGetValue(request.TurnId, out var stillActive) &&
+                ReferenceEquals(stillActive, active);
+        }
+        catch (ContractException) { return false; }
+    }
 
     static RoomSpec Spec(AlphaRoomCreate room) =>
         new(room.RoomId, room.RoomId, room.Title, StrategyRef.Roundtable,
@@ -33,6 +63,7 @@ internal sealed partial class DesktopRoundtable
     {
         TurnRequest request;
         SeatBinding seat;
+        string consentDigest;
         try
         {
             var snapshot = await service.GetAsync(owner, work.RoomId, ct);
@@ -40,6 +71,7 @@ internal sealed partial class DesktopRoundtable
                 return Stop(TurnStatus.Denied, "desktop.claim_refused");
             seat = binding;
             var review = Review(snapshot.Room);
+            consentDigest = review.ConsentDigest;
             var slot = RoundtableSchedule.NextSlot(Spec(snapshot.Room), snapshot.State);
             if (slot?.AgentId != agentId || RoundtableSchedule.Kind(slot.Purpose) != work.Item.Kind)
                 return Stop(TurnStatus.Denied, "desktop.slot_refused");
@@ -76,7 +108,11 @@ internal sealed partial class DesktopRoundtable
         if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut, "turn.timed_out");
         using var timeout = new CancellationTokenSource(remaining, clock);
         using var turn = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
-        var result = await seat.InvokeAsync(request, turn.Token);
+        if (!activeTurns.TryAdd(request.TurnId, new(request, work, consentDigest)))
+            return Stop(TurnStatus.Denied, "desktop.claim_refused");
+        TurnResult result;
+        try { result = await seat.InvokeAsync(request, turn.Token); }
+        finally { activeTurns.TryRemove(request.TurnId, out _); }
         if (result is null) return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic);
         try { result.Validate(); }
         catch (ContractException) { return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic); }

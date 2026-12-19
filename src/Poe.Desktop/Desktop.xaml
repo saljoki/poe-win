@@ -356,6 +356,7 @@
                                         <TextBlock x:Name="ParticipantStatus" Margin="0,5,0,0" TextWrapping="Wrap"
                                                    Foreground="{StaticResource Muted}" />
                                         <StackPanel x:Name="Participants" />
+                                        <StackPanel x:Name="EnrollmentOptions" />
                                     </StackPanel>
                                 </Border>
                                 <WrapPanel>

@@ -109,6 +109,41 @@ try {
     if (Test-Path -LiteralPath (Join-Path $root 'escaped.ps1')) { throw 'An archive entry escaped the install directory.' }
     # A required signer refuses the unsigned placeholders, and the check needs Windows' Authenticode support.
     Assert-PackageRefused $candidate $(if ($IsWindows) { 'BackgroundReview.ps1 is not signed' } else { 'requires Windows' }) $sha256 -Signer ('a' * 64)
+
+    & {
+        . (Join-Path $ToolsDirectory 'PackageFiles.ps1')
+        . (Join-Path $ToolsDirectory 'PackageDelivery.ps1')
+        . (Join-Path $ToolsDirectory 'PackageInstallerBuilder.ps1')
+        $installPin = 'd' * 64
+        $standalone = Join-Path $root "Install-PoeDesktop-preview-win-x64-$revision.ps1"
+        New-PoeDesktopInstaller $standalone $sha256 $revision $installPin
+        $standaloneText = [IO.File]::ReadAllText($standalone).Replace("`r`n", "`n")
+        foreach ($source in 'PackageFiles.ps1', 'PackageDelivery.ps1') {
+            $helpers = [IO.File]::ReadAllText((Join-Path $ToolsDirectory $source)).Replace("`r`n", "`n")
+            if (!$standaloneText.Contains($helpers)) { throw "The detached installer differs from the shared $source helpers." }
+        }
+        foreach ($pin in $sha256, $revision, $installPin) {
+            if (!$standaloneText.Contains("'$pin'")) { throw 'The detached installer lost a release pin.' }
+        }
+        $tokens = $null
+        $errors = $null
+        $null = [Management.Automation.Language.Parser]::ParseFile($standalone, [ref]$tokens, [ref]$errors)
+        if ($errors) { throw "The detached installer failed to parse: $errors" }
+        Assert-PoeDesktopInstallerSignature 'Valid' $installPin $installPin $true
+        foreach ($case in @(
+            @{ Status = 'NotSigned'; Signer = ''; Trusted = $false; Reason = 'not signed by the expected publisher' }
+            @{ Status = 'Valid'; Signer = 'e' * 64; Trusted = $true; Reason = 'not signed by the expected publisher' }
+            @{ Status = 'HashMismatch'; Signer = $installPin; Trusted = $true; Reason = 'does not trust the Desktop installer signature' }
+            @{ Status = 'UnknownError'; Signer = $installPin; Trusted = $false; Reason = 'does not trust the Desktop installer signature' }
+            @{ Status = 'Valid'; Signer = $installPin; Trusted = $false; Reason = 'not in Trusted Publishers' }
+        )) {
+            $failure = ''
+            try { Assert-PoeDesktopInstallerSignature $case.Status $case.Signer $installPin $case.Trusted }
+            catch { $failure = $_.Exception.Message }
+            if (!$failure.Contains($case.Reason)) { throw "The detached installer signature rule gave: $failure" }
+        }
+        Write-Host 'PASS standalone installer composition, release pins and recorded signature decisions'
+    }
     Write-Host 'PASS Desktop package inventory, integrity, path and refusal checks'
 } finally { [IO.Directory]::Delete($root, $true) }
 
@@ -156,7 +191,7 @@ try {
 
 # Nothing in the supported path relaxes the execution policy or strips the download mark.
 $relaxed = 'ExecutionPolicy|Unblock-File|Bypass|Unrestricted|Remove-Item[^\r\n]*-Stream|Clear-Content[^\r\n]*-Stream'
-foreach ($tool in 'Install-PoeDesktopPackage.ps1', 'PackageFiles.ps1', 'New-PoeDesktopPackage.ps1') {
+foreach ($tool in 'Install-PoeDesktopPackage.ps1', 'PackageFiles.ps1', 'New-PoeDesktopPackage.ps1', 'PackageDelivery.ps1', 'PackageInstallerBuilder.ps1') {
     if ([IO.File]::ReadAllText((Join-Path $ToolsDirectory $tool)) -cmatch $relaxed) { throw "$tool relaxes the execution policy or a download mark." }
 }
 $guide = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Documentation).ProviderPath)

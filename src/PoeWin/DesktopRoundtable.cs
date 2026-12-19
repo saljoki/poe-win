@@ -14,6 +14,7 @@ namespace PoeWin;
 /// <summary>In-process composition for an attended local operator. Use a dedicated private directory.</summary>
 internal sealed partial class DesktopRoundtable : IDisposable
 {
+    internal const string EnrollmentChanged = "desktop.enrollment_changed";
     readonly Caller owner;
     readonly SqliteRoomStore store;
     readonly SqliteConnection registryDatabase;
@@ -103,8 +104,16 @@ internal sealed partial class DesktopRoundtable : IDisposable
                 TurnStatus.UsageLimited => NativeSeatAvailability.UsageHeld,
                 _ => Availability(status)
             };
+            NativeSeatStatus? native = null;
+            if (hold is null && availability != NativeSeatAvailability.Ready)
+            {
+                try { native = await seat.StatusAsync(ct); }
+                catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { }
+            }
+            string? diagnostic = native is { Availability: var observed } && observed == availability ? native.Code : null;
+            bool held = hold is not null || diagnostic is NativeSeats.HoldCode or NativeSeats.HoldUnreadableCode or NativeSeats.UnendedCode;
             result.Add(new(seat.Seat.AgentId, seat.Approved.ProviderId, seat.Approved.ModelId, seat.Seat.Provider,
-                status?.Entry.Revision ?? 0, availability, hold is not null));
+                status?.Entry.Revision ?? 0, availability, held, diagnostic, seat.VerifyEnrollment is not null));
         }
         return result.ToImmutable();
     }
@@ -250,6 +259,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
         foreach (var reviewed in review.Seats)
         {
             if (reviewed != ReviewedSeat(reviewed.Participant, reviewed.Revision) ||
+                !seats[reviewed.Participant.AgentId].EnrollmentCurrent ||
                 await service.IsQuarantinedAsync(reviewed.AccountId, ct))
                 throw new ContractException(ErrorCode.Denied);
         }
@@ -315,7 +325,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
 
     static SeatBinding BindEnrollment(DesktopSeatEnrollment enrollment)
     {
-        var (seat, approved, fingerprint) = enrollment;
+        var (seat, approved, fingerprint, verifyEnrollment) = enrollment;
         var provider = seat.Provider switch
         {
             NativeSeatProvider.Claude => "claude",
@@ -330,7 +340,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
             throw new ContractException(ErrorCode.Denied);
         // The existing durable quarantine index accepts GUIDs. Derive its key from the seat's provider/account identity.
         var accountId = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes("desktop-seat:" + key.Id)).AsSpan(0, 16));
-        return new(seat, approved, fingerprint, accountId);
+        return new(seat, approved, fingerprint, accountId, verifyEnrollment);
     }
 
     public void Dispose()
@@ -341,14 +351,25 @@ internal sealed partial class DesktopRoundtable : IDisposable
 
     sealed record Consent(DesktopReview Review, string Digest);
 
-    sealed record SeatBinding(INativeSeat Seat, AgentRegistration Approved, string EnrollmentFingerprint, Guid AccountId) : IProviderAdapter
+    sealed record SeatBinding(INativeSeat Seat, AgentRegistration Approved, string EnrollmentFingerprint, Guid AccountId,
+        Func<bool>? VerifyEnrollment) : IProviderAdapter
     {
+        internal bool EnrollmentCurrent => VerifyEnrollment?.Invoke() ?? true;
+
         public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => Seat.DiscoverAsync(ct);
+
+        internal async Task<NativeSeatStatus> StatusAsync(CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!EnrollmentCurrent) return new(Seat.AgentId, Seat.Provider, NativeSeatAvailability.Denied, EnrollmentChanged);
+            var status = await Seat.StatusAsync(ct);
+            return status.AgentId == Seat.AgentId && status.Provider == Seat.Provider
+                ? status : new(Seat.AgentId, Seat.Provider, NativeSeatAvailability.Denied, null);
+        }
 
         public async Task<ProviderHealth> HealthAsync(CancellationToken ct)
         {
-            var status = await Seat.StatusAsync(ct);
-            if (status.AgentId != Seat.AgentId || status.Provider != Seat.Provider) return ProviderHealth.Denied;
+            var status = await StatusAsync(ct);
             return status.Availability switch
             {
                 NativeSeatAvailability.Ready => ProviderHealth.Ready,

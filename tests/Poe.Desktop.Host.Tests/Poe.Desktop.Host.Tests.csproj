@@ -14,6 +14,8 @@
   <ItemGroup>
     <ProjectReference Include="../../src/PoeWin/PoeWin.csproj" />
     <Compile Include="../../src/Poe.Desktop.Host/DesktopSession.cs" Link="DesktopSession.cs" />
+    <Compile Include="../../src/Poe.Desktop.Host/DesktopProviderEnrollment.cs" Link="DesktopProviderEnrollment.cs" />
+    <Compile Include="../../src/Poe.Desktop.Host/EnrollmentSelection.cs" Link="EnrollmentSelection.cs" />
   </ItemGroup>
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
     <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.13" ExcludeAssets="all" />

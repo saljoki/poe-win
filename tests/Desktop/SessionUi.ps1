@@ -95,6 +95,30 @@ Assert-SessionFixture ($sessionFixture.Requests[-1].op -eq 'status' -and
     !$controls.PreviewSession.IsEnabled -and $controls.ParticipantStatus.Text -like '*Live participants are disabled*' -and
     $controls.BriefText.Text.Contains('+debugger;')) 'The disabled roster blocked local review or enabled sharing.'
 
+# The chooser can save only an executable path. It cannot promote a reviewer or send context.
+$notices = @(
+    [pscustomobject]@{ provider = 'Claude'; canEnroll = $true; note = 'Choose the installed client.' }
+    [pscustomobject]@{ provider = 'Codex'; canEnroll = $false; note = 'Enrollment unavailable.' }
+)
+Stage-SessionReply status ([pscustomobject]@{ ok = $true; agents = @(); history = @(); providerNotices = $notices })
+Click-SessionFixture $controls.RefreshParticipants
+Complete-PoeRoundtableRequest
+$rows = $controls.EnrollmentOptions.Children
+Assert-SessionFixture ($rows.Count -eq 2 -and $rows[0].Children[0].Tag -ceq 'Claude' -and
+    $rows[1].Children.Count -eq 1 -and $rows[1].Children[0].Text -like '*Enrollment unavailable*') 'Only a missing enrollment may be selected.'
+$beforePick = $sessionFixture.Requests.Count
+function Select-PoeReviewerExecutable { param($Provider) }
+Click-SessionFixture $rows[0].Children[0]
+Assert-SessionFixture ($sessionFixture.Requests.Count -eq $beforePick) 'Cancelling the file dialog contacted the host.'
+function Select-PoeReviewerExecutable { param($Provider) 'C:\fixture\claude.exe' }
+Stage-SessionReply enroll ([pscustomobject]@{ ok = $true; agents = @(); history = @(); providerNotices = @() })
+Click-SessionFixture $rows[0].Children[0]
+$selection = $sessionFixture.Requests[-1]
+Assert-SessionFixture ($selection.Count -eq 3 -and $selection.op -ceq 'enroll' -and $selection.provider -ceq 'Claude' -and
+    $selection.executable -ceq 'C:\fixture\claude.exe' -and !$controls.EnrollmentOptions.IsEnabled) 'Enrollment sent extra fields or allowed duplicate selection.'
+Complete-PoeRoundtableRequest
+Assert-SessionFixture (!$controls.PreviewSession.IsEnabled -and $controls.SessionStatus.Text -like '*No sign-in*') 'Recording a path implied readiness.'
+
 $heldNote = 'Held: a turn ended without a confirmed result, so Poe will not send it again. Cancel any paused review that uses this reviewer.'
 Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @(
     New-SessionFixtureAgent claude 'Claude Code' -Ready $false -Held $true -Note $heldNote

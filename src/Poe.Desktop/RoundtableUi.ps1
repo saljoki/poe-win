@@ -4,7 +4,7 @@
 
 foreach ($name in @(
     'RoundtableTab', 'HistoryTab', 'SessionHeading', 'SessionStatus', 'NewSession', 'SessionSetup',
-    'ParticipantStatus', 'Participants', 'RefreshParticipants', 'PreviewSession', 'SessionApproval',
+    'ParticipantStatus', 'Participants', 'EnrollmentOptions', 'RefreshParticipants', 'PreviewSession', 'SessionApproval',
     'ApprovalRecipients', 'ApprovalBrief', 'ApprovalLimits', 'ApprovalContext', 'ApproveSession',
     'BackToParticipants', 'StartSession', 'SessionResults', 'PauseSession', 'ResumeSession',
     'CancelSession', 'SteerPanel', 'SteerText', 'SteerSession', 'SteerNote', 'SessionMessages', 'SessionMessageText',
@@ -57,6 +57,7 @@ function Update-PoeRoundtable {
     $controls.NewSession.IsEnabled = $idle -and $online -and !$roundtable.Active
 
     $controls.Participants.IsEnabled = $idle -and $online
+    $controls.EnrollmentOptions.IsEnabled = $idle -and $online -and $setup -and !$roundtable.Active
     $eligible = @($controls.Participants.Children | Where-Object IsEnabled -EQ $true)
     $participants = @($controls.Participants.Children | Where-Object { $_.IsEnabled -and $_.IsChecked })
     $controls.RefreshParticipants.IsEnabled = $idle -and $online
@@ -117,6 +118,53 @@ function Reset-PoeRoundtableSelection {
     Update-PoeRoundtable
 }
 
+function Select-PoeReviewerExecutable {
+    param([string]$Provider)
+    $name = if ($Provider -ceq 'Claude') { 'claude.exe' } else { 'codex.exe' }
+    $picker = [Microsoft.Win32.OpenFileDialog]::new()
+    $picker.Title = "Locate $name on this PC"
+    $picker.Filter = "$name|$name"
+    $picker.CheckFileExists = $true
+    $picker.DereferenceLinks = $false
+    if ($picker.ShowDialog($window) -eq $true) { $picker.FileName }
+}
+
+function Set-PoeEnrollmentOptions {
+    param($Response)
+    $panel = $controls.EnrollmentOptions
+    $panel.Children.Clear()
+    $hasNotices = if ($Response -is [System.Dynamic.ExpandoObject]) { $Response.ContainsKey('providerNotices') }
+        else { $null -ne $Response.PSObject.Properties['providerNotices'] }
+    if (!$hasNotices) { return }
+    foreach ($notice in $Response.providerNotices) {
+        if ($notice.provider -cnotin 'Claude','Codex') { continue }
+        $row = [Windows.Controls.DockPanel]::new()
+        $row.Margin = [Windows.Thickness]::new(0,12,0,0)
+        if ($notice.canEnroll -eq $true) {
+            $choose = [Windows.Controls.Button]::new()
+            $choose.Style = $window.FindResource('Action')
+            $choose.Tag = [string]$notice.provider
+            $choose.Content = 'Locate ' + $choose.Tag + '…'
+            $choose.Margin = [Windows.Thickness]::new(14,0,0,0)
+            [Windows.Controls.DockPanel]::SetDock($choose, 'Right')
+            $choose.add_Click({
+                $provider = [string]$this.Tag
+                $path = Select-PoeReviewerExecutable $provider
+                if ($path) {
+                    # Never send an approval, account identity, secret or Git context when locating a client.
+                    Send-PoeRoundtableRequest @{ op = 'enroll'; provider = $provider; executable = $path } 'Saving the local path…'
+                }
+            })
+            [void]$row.Children.Add($choose)
+        }
+        $label = [Windows.Controls.TextBlock]::new()
+        $label.TextWrapping = 'Wrap'
+        $label.Text = [string]$notice.provider + ' · ' + [string]$notice.note
+        [void]$row.Children.Add($label)
+        [void]$panel.Children.Add($row)
+    }
+}
+
 function Set-PoeRoundtableStatus {
     param($Response)
 
@@ -133,6 +181,7 @@ function Set-PoeRoundtableStatus {
         elseif ($roundtable.Active) { 'A review is running. Return to Roundtable to manage it.' }
         else { 'Open a saved review to read its responses.' }
 
+    Set-PoeEnrollmentOptions $Response
     $controls.Participants.Children.Clear()
     foreach ($agent in $Response.agents) {
         $option = [Windows.Controls.CheckBox]::new()
@@ -140,7 +189,7 @@ function Set-PoeRoundtableStatus {
         $label = [Windows.Controls.TextBlock]::new()
         $label.TextWrapping = 'Wrap'
         $label.Text = (@([string]$agent.provider, [string]$agent.model) | Where-Object { $_ }) -join ' · '
-        if ($agent.ready -ne $true) {
+        if ($agent.ready -ne $true -or $agent.note) {
             $note = [string]$agent.note
             $label.Text += "`n" + $(if ($note) { $note } else { 'Not available right now. Check availability again later.' })
         }
@@ -352,6 +401,10 @@ function Complete-PoeRoundtableRequest {
         if ($response.ok -eq $true) {
             switch ($request.Op) {
                 'status' { Set-PoeRoundtableStatus $response }
+                'enroll' {
+                    Set-PoeRoundtableStatus $response
+                    $roundtable.Status = 'Path saved. Reopen Poe to check availability. No sign-in or billing check was run.'
+                }
                 'preview' { Set-PoeRoundtablePreview $response.preview $request }
                 default { Set-PoeRoundtableRoom $response.room $request.Op }
             }
