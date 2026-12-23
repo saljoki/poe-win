@@ -2,6 +2,8 @@
 
 This opt-in profile exercises the local collaboration host with synthetic agents. Opening the dashboard and starting the host do not create a conversation. The operator chooses the participants and starts the work. Use non-sensitive test data only. No CLI subscription, Azure account or provider credential is needed.
 
+To open the dashboard on a development machine without an installation, start the test host with `--alpha-serve`. See [the dashboard tests](alpha-ui.md#tests).
+
 ## Start on a disposable Windows installation
 
 1. Follow [the Rooms setup](release.md#enable-on-a-disposable-machine) through the protected directory and certificate steps. Stop any existing Rooms host first. Preserve the previous configuration and a private backup of the **whole** stopped data directory.

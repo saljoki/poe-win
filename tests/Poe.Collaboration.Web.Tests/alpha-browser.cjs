@@ -21,9 +21,17 @@ const shots = process.env.ALPHA_SHOTS;
     page.on('pageerror', e => errors.push(e.message));
     page.on('request', r => { if (r.method() === 'POST') posts.push({ url: r.url(), body: r.postDataJSON() }); });
     await page.route('**/*', route => new URL(route.request().url()).origin === instance.origin ? route.continue() : (external.push(route.request().url()), route.abort()));
+    await page.addInitScript(() => {
+      window.openReads = 0;
+      const count = read => function (...args) { window.openReads++; const done = () => { window.openReads--; };
+        const answer = read.apply(this, args); answer.then(done, done); return answer; };
+      window.fetch = count(window.fetch); Response.prototype.json = count(Response.prototype.json);
+    });
     await page.clock.install();
     await page.goto(instance.url);
     if (ready) await page.locator('#alpha-banner').waitFor();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+    await idle(page);
     const close = async () => {
       assert.deepEqual(errors, []); assert.deepEqual(external, []);
       // No credential entry and no token-shaped text anywhere on the page.
@@ -33,7 +41,12 @@ const shots = process.env.ALPHA_SHOTS;
     };
     return { page, service, instance, posts, close };
   }
-  const tick = async (page, n = 1) => { for (let i = 0; i < n; i++) await page.clock.runFor(3100); };
+  // The page polls only when a test fires its timer, and a tick ends when the reads it started have been rendered: openReads
+  // counts the requests whose answer the page has not read yet. The mock takes a turn on every room read, so a command sent
+  // during a read would be refused as stale.
+  const idle = page => page.waitForFunction(() => !window.openReads);
+  const poll = page => page.clock.runFor(3100);
+  const tick = async (page, n = 1) => { for (let i = 0; i < n; i++) { await poll(page); await idle(page); } };
   const shot = async (page, name) => { if (shots) await page.screenshot({ path: path.join(shots, name + '.png'), fullPage: true }); };
   const noOverflow = async page => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), 'horizontal overflow');
   const xss = '<img src=x onerror="document.body.dataset.injected=1">';
@@ -54,6 +67,7 @@ const shots = process.env.ALPHA_SHOTS;
     if (deadline) await page.getByLabel('Deadline (minutes after start)').fill(String(deadline));
     await page.getByRole('button', { name: 'Create room' }).click();
     await page.getByRole('heading', { name: title, level: 1 }).waitFor();
+    await idle(page);
   }
   const two = [['Planner fixture', 'Planner'], ['Reviewer fixture', 'Reviewer']];
 
@@ -116,6 +130,7 @@ const shots = process.env.ALPHA_SHOTS;
       await createRoom(page, { title: 'Protected room', brief: 'Protected brief', seats: two });
       await page.locator('#overview').click();
       await page.locator('#alpha-roster').waitFor();
+      await idle(page);
       const prompt = page.locator('#prompt');
       const brief = page.locator('#brief');
       await prompt.fill('Original draft');
@@ -200,6 +215,7 @@ const shots = process.env.ALPHA_SHOTS;
       await page.locator('#brief-text').getByText('Assess the release plan and its rollback.').waitFor();
       const edit = posts.find(p => p.url.endsWith('/edit-brief')).body.data;
       assert.deepEqual(Object.keys(edit), ['idempotencyKey', 'expectedRevision', 'text']);
+      await idle(page);
 
       await start(page).click();
       await page.locator('#room-state').getByText('Running').waitFor();
@@ -295,7 +311,7 @@ const shots = process.env.ALPHA_SHOTS;
         Object.assign(b.data.find(a => a.id === AGENTS.b), { authorization: 'unverified', eligibility: 'blocked', reason: 'authRequired', selectable: false });
         await route.fulfill({ response: r, json: b });
       });
-      await tick(page); await page.waitForTimeout(200);
+      await tick(page);
       await page.getByRole('button', { name: 'Create room' }).click();
       await page.locator('#create-error').getByText('An agent is no longer available.', { exact: false }).waitFor();
       assert.equal(posts.filter(p => p.url.endsWith('/rooms')).length, 0);
@@ -439,9 +455,8 @@ const shots = process.env.ALPHA_SHOTS;
       const starts = posts.filter(p => p.url.endsWith('/start'));
       assert.equal(starts.length, 2);
       assert.deepEqual(starts[0].body, starts[1].body);
-      // Let the post-start refresh land first: the mock advances the revision on each read, as real turns do.
       await page.locator('#messages article').first().waitFor();
-      await page.waitForTimeout(300);
+      await idle(page);
       await page.getByRole('textbox', { name: 'Steering message' }).fill('Once only');
       await page.evaluate(() => { const f = document.getElementById('compose'); f.requestSubmit(); f.requestSubmit(); });
       await page.locator('#messages').getByText('Once only').waitFor();
@@ -579,6 +594,7 @@ const shots = process.env.ALPHA_SHOTS;
     async function review(page) {
       await page.getByRole('button', { name: 'Review account holds' }).click();
       assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
+      await idle(page);
       return account(page).locator('.hold-list li');
     }
     const resetField = hold => hold.getByLabel('When you saw the limit reset', { exact: false });
@@ -719,8 +735,6 @@ const shots = process.env.ALPHA_SHOTS;
         { url: instance.origin + '/api/v2/collaboration/account-holds/release', data: { idempotencyKey: '83000000-0000-4000-8000-000000000001', accountKey: CODEX,
           roomId, sequence, reason: 'usageLimited', limitResetObservedUtc: new Date(Date.parse(service.store.holds[0].heldUtc) + 60000).toISOString() } });
       assert.equal(elsewhere, 200);
-      // Stop the poll, so only the refusal itself can refresh the list.
-      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
       await releaseUsage(hold).click();
       await hold.locator('.release-error').getByText('The holds changed. Review the refreshed list', { exact: false }).waitFor();
       // The refusal refreshes the list at once, without waiting for the next poll: the stale hold goes and the other release shows.
@@ -809,9 +823,8 @@ const shots = process.env.ALPHA_SHOTS;
         await stopOnHold(page, 'Protected sentinel');
         const hold = await review(page);
         await attest(page, hold, service);
-        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
         const stale = await holdNextRead(page);
-        await tick(page);
+        await poll(page);
         await within(stale.started, 'the poll');
         if (outcome === 'unauthorized') {
           await page.route('**/account-holds/release', unauthorized, { times: 1 });
@@ -850,14 +863,13 @@ const shots = process.env.ALPHA_SHOTS;
         await stopOnHold(page, 'Protected sentinel');
         const hold = await review(page);
         await attest(page, hold, service);
-        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
         let answer, reached;
         const gate = new Promise(r => { answer = r; }), recorded = new Promise(r => { reached = r; });
         await page.route('**/account-holds/release', async route => { const response = await route.fetch(); reached(); await gate; await route.fulfill({ response }); }, { times: 1 });
         await releaseUsage(hold).click();
         await within(recorded, 'the release');
         await page.route('**/api/v2/collaboration/account-holds', unauthorized, { times: 1 });
-        await tick(page);
+        await poll(page);
         await page.locator('#connection').getByText('Withheld').waitFor();
         const answered = page.waitForResponse(r => r.url().endsWith('/account-holds/release'));
         answer();
@@ -881,9 +893,8 @@ const shots = process.env.ALPHA_SHOTS;
         const roomId = await stopOnHold(page, 'Elsewhere, busy');
         const hold = await review(page);
         await attest(page, hold, service);
-        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
         const stale = await holdNextRead(page);
-        await tick(page);
+        await poll(page);
         await within(stale.started, 'the poll');
         const elsewhere = await page.evaluate(async ({ url, data }) => (await fetch(url, { method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Poe-Operator': '1' }, body: JSON.stringify({ schemaVersion: 1, data }) })).status,

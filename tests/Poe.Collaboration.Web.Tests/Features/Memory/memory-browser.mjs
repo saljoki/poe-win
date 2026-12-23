@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -397,12 +398,15 @@ function createFixtureServer() {
 }
 
 async function launchChrome() {
+  // Chrome 136 and later ignore the debugging port on the default profile.
+  const profile = mkdtempSync(path.join(tmpdir(), 'poe-browser-'));
   const proc = spawn(chromePath, [
     '--headless=new',
     '--no-sandbox',
     '--disable-gpu',
     '--disable-dev-shm-usage',
     '--remote-debugging-port=0',
+    '--user-data-dir=' + profile,
     'about:blank'
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -460,6 +464,7 @@ async function launchChrome() {
       try { ws.close(); } catch {}
       proc.kill('SIGTERM');
       await new Promise(r => proc.once('exit', r));
+      rmSync(profile, { recursive: true, force: true, maxRetries: 10 });
     }
   };
 }
