@@ -255,7 +255,7 @@ Public sources read on 18 Dec 2026. The owner’s decision under section 8 remai
 
 Each fixture in `tests/Poe.Runtime.Windows.Collaboration.Tests/Qualification/` is the first model request a client sent, reduced to its tool declarations, item types and roles, plus what the client did with a tool call it was sent anyway. Each records the client, version, platform, binary digest, exact arguments and every change the capture made.
 
-Method, 17 Dec 2026, Ubuntu 24.04:
+Method, Ubuntu 24.04. Claude Code was captured on 17 Dec 2026. Codex was captured again on 23 Dec 2026, when `analytics.enabled=false` joined the shipped vector:
 
 - **Clients.** The vendor npm packages, installed with `--ignore-scripts`, running the linux-x64 binaries:
   - Codex 0.178.0 `fd1a66f8…d3f4` and 0.173.0 `fd23df98…9d63`;
@@ -263,7 +263,8 @@ Method, 17 Dec 2026, Ubuntu 24.04:
 - **Isolation.** Each run had an empty home and configuration folder, `env -i`, and a fake key. A loopback mock of the Responses or Messages API recorded each request and replied from a script.
 - **Endpoints.** No vendor endpoint was configured. The mocks received only `POST /v1/responses` and `POST /v1/messages`, and every credential they saw was the fake key.
 - **File access.** A 6-byte canary file outside the working directory had the same hash in every run. `strace -f -e trace=%file` recorded every file system call on it.
-- **Harness changes.** The harness changed the vector only by adding a working directory and the mock provider, and for Codex by passing the prompt as an argument instead of on stdin. Each fixture lists these changes.
+- **Harness changes.** The harness changed the vector only by adding the mock provider, and for Claude Code a working directory. Each fixture lists its changes.
+- **Codex, with and without the metrics switch.** The ten Codex cases ran twice, with loopback only and a local name server that recorded every lookup. Without the switch, each matched the capture of 17 Dec in its request, reply and file result, and looked up `ab.chatgpt.com` and tried port 443. With it, the requests, replies and file results were the same, and nothing was looked up or tried.
 
 `QualificationEvidence` in the runtime tests pins what each fixture must show in a table in code, not in the fixture: the client, version, binary digest, vector, exact arguments, request model, declared tools, and every dispatch case with its exact reply and whether it touched the canary. The shipped arguments in that table are computed from `NativeInvocation`. A fixture fails if it is not in the table, or if it drops, duplicates or replaces a dispatch case, relabels its vector, or changes its model or arguments. The production decision is bound to that table:
 
@@ -322,7 +323,7 @@ The Linux harness itself (mock and run scripts) is not in the repository: it was
 
 ### 6.6 Windows capture of the pinned Codex build
 
-`Poe.Runtime.Windows.Collaboration.Tests.exe --codex-windows-capture <package> <output>` runs the pinned `codex.exe` on Windows, in the `Codex Windows capture` workflow. It shares its guards, network block, file audit, publication rule and log rule with section 6.5 (`WindowsCaptureMachine`). **It changes nothing about admission: Codex stays refused with `attended.client_unsafe`, and `NativeInvocation` is unchanged.**
+`Poe.Runtime.Windows.Collaboration.Tests.exe --codex-windows-capture <package> <output>` runs the pinned `codex.exe` on Windows, in the `Codex Windows capture` workflow. It shares its guards, network block, file audit, publication rule and log rule with section 6.5 (`WindowsCaptureMachine`). **It changes nothing about admission: Codex stays refused with `attended.client_unsafe`.**
 
 **What differs from section 6.5.**
 
@@ -332,13 +333,14 @@ The Linux harness itself (mock and run scripts) is not in the repository: it was
 - **Provider.** The mock is added as a custom provider before the prompt argument, with a fake key.
 - **Catalogue.** The capture takes the entry for `gpt-6.2-sol` from the pinned build's own `codex debug models --bundled` and changes six fields: `apply_patch_tool_type` null, `shell_type` `disabled`, `supports_search_tool` false, `tool_mode` `direct`, `experimental_supported_tools` empty, `multi_agent_version` `disabled`. A build that no longer has one of those fields stops the capture. The result's SHA-256 is pinned.
 
-**Three vectors, twelve runs.**
+**Three vectors and one control, thirteen runs.**
 
 | Vector | What it is |
 | --- | --- |
 | Shipped | `NativeInvocation.Arguments`, unchanged |
-| Attended catalogue | The shipped flags plus the catalogue and `-m gpt-6.2-sol`, `--disable shell_snapshot`, no project documents, no skills, `analytics.enabled=false`, and `sqlite_home` in the turn's scratch. Examined, not shipped |
+| Attended catalogue | The shipped flags plus the catalogue and `-m gpt-6.2-sol`, `--disable shell_snapshot`, no project documents, no skills, and `sqlite_home` in the turn's scratch. Examined, not shipped |
 | Client defaults | The control: `exec --json` with only plugins and analytics off |
+| Metrics control | One run of the shipped vector without `analytics.enabled=false` |
 
 **Results, 23 Dec 2026, Windows Server 2025 hosted runner.**
 
@@ -361,7 +363,7 @@ The Linux harness itself (mock and run scripts) is not in the repository: it was
 No argument keeps the three bold files out, so `ManagedPolicy.AttendedSources` refuses the turn while one exists. The isolated seat and the overnight author keep their own list (`SeatSources`): their profiles are not the operator's.
 
 - **Codex home.** The shipped vector leaves its state databases, `skills`, `.sandbox`, `tmp` and `installation_id` there. The attended catalogue leaves `.sandbox`, `tmp` and `installation_id`. Its databases go to the scratch and are removed with it. After the client exits, no file in the home holds the prompt, the reply or the canary's name with either vector. With the client's defaults, `sessions` and two databases do, so the search works.
-- **Outside connections.** Every shipped run tried to reach `ab.chatgpt.com`, the client's own usage metrics. `analytics.enabled=false` stops it, and no run of the other two vectors made `codex.exe` try to reach anything. The block and the count cover `codex.exe` only, not a program it might start. **The isolated seat uses the shipped arguments, so this applies to it.** The overnight author has its own list and build, and does the same (next paragraph). Changing either list is a separate reviewed change (section 6.2, item 7).
+- **Outside connections.** No run of the three vectors made `codex.exe` try to reach anything. The metrics control tried `ab.chatgpt.com`, the client's own usage metrics, so the check can see that connection and `analytics.enabled=false` is what stops it. The shipped vector made the same attempt in every run until the switch was added on 23 Dec 2026. The block and the count cover `codex.exe` only, not a program it might start. The isolated seat uses the shipped arguments. The overnight author has its own list and build, and still makes the attempt (last paragraph of this section).
 
 **Earlier Linux runs, 23 Dec 2026.** They were manual checks of 0.173.0 and 0.179.0 and are not committed as fixtures. At both builds the shipped vector ran an undeclared `apply_patch` that read the canary, and the catalogue route declared no tool and refused the calls it was sent. **The first 23 of those runs did not block outside connections.** Their traces show attempts to addresses on port 443, later identified as `ab.chatgpt.com`, and one run with the client's defaults also tried another address that was not identified. Whether any connection completed is not known. The runs used a fake key and a fixed test sentence, with no sign-in and no project data. Every later run had loopback only.
 
@@ -469,7 +471,7 @@ The suites need no client, account or network. Only the Windows capture runs the
   This suite runs on Ubuntu and Windows in CI.
 - The same suite runs the portable half of the Codex capture (section 6.6):
   - `CodexCaptureReduction`: the catalogue, with three refused inputs (the model missing or listed twice, a renamed tool field); the raw read, the reduction and the follow-up rule, with ten refused turns; the mock's stream; and the launch arguments;
-  - `CodexCaptureEvidence`: the committed evidence against its pinned expectations, and 30 edits of it, all refused;
+  - `CodexCaptureEvidence`: the committed evidence against its pinned expectations, the metrics control's arguments, and 32 edits of the evidence, all refused;
   - `CaptureWait`: when a run's events may be counted. A late harness read of the canary, an older marker, one marker alone or another process's read must not end the wait;
   - `ManagedPolicy.AttendedSources`: each source, present or unreadable, refuses an attended Codex turn on its own, and none of them refuses Claude.
 - `--codex-windows-capture` (Windows CI, `Codex Windows capture` workflow, path-filtered) runs the pinned Codex build offline (section 6.6) and fails unless the result matches the committed evidence.
@@ -484,6 +486,6 @@ The suites need no client, account or network. Only the Windows capture runs the
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
   - the production platform's digest, token and policy reads, including a planted managed-settings folder.
-- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 92 mutations, offline, over the portable suites. Fourteen of them weaken the Codex capture's reader, catalogue, evidence and attended policy sources. Fifteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, read argument schemas as plain data or without their bound, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Two more drop `--tools ""` from the vector or move the Claude pin to an unexamined build. Seven weaken the Windows binding: they let the Windows capture declare tools, skip its platform check, or stop checking the memory switches, the memory control, the file-audit control, or the probe's kept fields or values. Twelve weaken the capture's reduction and publication: they reduce before the raw read, skip the second read, trust follow-up requests or their duplicate keys, let the probe keep an unknown field, any text, a nested value or a signed-in output, print a turn's output, write before every capture matches, skip the pinned checks before writing, or show captured text in the difference log. The re-read of the kept probe values through the production reader is no longer mutated on its own: with every kept value pinned, removing it changes no result. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
+- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 94 mutations, offline, over the portable suites. Fifteen of them weaken the Codex capture's reader, catalogue, evidence and attended policy sources. Fifteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, read argument schemas as plain data or without their bound, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Three more drop `--tools ""` from the Claude vector, drop the metrics switch from the Codex vector, or move the Claude pin to an unexamined build. Seven weaken the Windows binding: they let the Windows capture declare tools, skip its platform check, or stop checking the memory switches, the memory control, the file-audit control, or the probe's kept fields or values. Twelve weaken the capture's reduction and publication: they reduce before the raw read, skip the second read, trust follow-up requests or their duplicate keys, let the probe keep an unknown field, any text, a nested value or a signed-in output, print a turn's output, write before every capture matches, skip the pinned checks before writing, or show captured text in the difference log. The re-read of the kept probe values through the production reader is no longer mutated on its own: with every kept value pinned, removing it changes no result. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
 
 Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.

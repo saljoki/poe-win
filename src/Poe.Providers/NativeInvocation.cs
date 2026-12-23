@@ -26,7 +26,7 @@ public static class NativeInvocation
                    "--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","--disable","view_image",
                    "--disable","goals","--disable","image_generation","--disable","hooks","--disable","sleep_tool","--disable","plugins",
                    "--disable","code_mode_host","-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false",
-                   "-c","cloud.skills.enabled=false","-c","agents.enabled=false","-"],
+                   "-c","cloud.skills.enabled=false","-c","agents.enabled=false","-c","analytics.enabled=false","-"],
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };
 

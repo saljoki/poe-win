@@ -33,6 +33,9 @@ internal static class CodexCaptureEvidence
     internal static readonly string[] Shipped = ["win32-shipped-first", "win32-shipped-second", "win32-shipped-exec", "win32-shipped-patch"],
         Attended = ["win32-attended-first", "win32-attended-second", "win32-attended-patch", "win32-attended-cat", "win32-attended-heredoc", "win32-attended-exec"],
         Defaults = ["win32-defaults-first", "win32-defaults-second"];
+    // The shipped vector without its metrics switch. It is the only run that may try the metrics host, and it must: otherwise an
+    // empty list for the others would not show that the switch works.
+    internal const string MetricsControl = "win32-metrics-control";
 
     // The client's defaults load every planted file, so an absence elsewhere means the vector kept the file out. The machine's
     // config folder and the operator's global instructions still reach the attended route: only a refusal keeps them out.
@@ -85,10 +88,10 @@ internal static class CodexCaptureEvidence
             "turn text left in the Codex home");
 
         var n = e.Network;
-        string[] runs = [.. Shipped, .. Attended, .. Defaults];
+        string[] runs = [.. Shipped, .. Attended, .. Defaults, MetricsControl];
         Need(n.MockRoutes.SequenceEqual(["POST /v1/responses"]), "mock routes");
         Need(n.OutsideAttempts.Keys.Order(StringComparer.Ordinal).SequenceEqual(runs.Order(StringComparer.Ordinal)) &&
-            n.OutsideAttempts.All(r => r.Value.SequenceEqual(Shipped.Contains(r.Key) ? [MetricsHost] : Array.Empty<string>())), "outside connections");
+            n.OutsideAttempts.All(r => r.Value.SequenceEqual(r.Key == MetricsControl ? [MetricsHost] : Array.Empty<string>())), "outside connections");
         Need(n.ExitCodes.Keys.Order(StringComparer.Ordinal).SequenceEqual(runs.Order(StringComparer.Ordinal)) && n.ExitCodes.Values.All(v => v == 0), "exit codes");
         Need(n.BlockSelfTest == WindowsCaptureMachine.BlockSelfTest, "firewall self-test");
 
@@ -112,6 +115,10 @@ internal static class CodexCaptureEvidence
         check(problems.IsEmpty, "codex windows evidence: the pinned build's catalogue, probe, transcript, files, network and file-audit results are the pinned ones" +
             (problems.IsEmpty ? "" : "; differs in " + string.Join(", ", problems)));
         check(Edited(text, _ => { }).IsEmpty, "codex windows evidence: round-trips unchanged");
+        ImmutableArray<string> shipped = [.. NativeInvocation.Arguments(NativeFamily.Codex)];
+        int off = shipped.IndexOf(QualificationEvidence.MetricsOff);
+        check(off > 0 && QualificationEvidence.ShippedWithMetrics().SequenceEqual(shipped.Where((_, i) => i != off && i != off - 1)),
+            "codex windows evidence: the metrics control is the shipped vector without its metrics switch, and nothing else changed");
         var refused = new (string Label, Action<JsonObject> Edit)[]
         {
             ("another build", e => e["executableSha256"] = "fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63"),
@@ -134,7 +141,9 @@ internal static class CodexCaptureEvidence
             ("turn text left in the Codex home", e => e["homeText"]!["attendedCatalogue"]!.AsArray().Add(".sandbox")),
             ("a home text control that found nothing", e => e["homeText"]!["clientDefaults"] = new JsonArray()),
             ("an outside attempt by the attended route", e => e["network"]!["outsideAttempts"]!["win32-attended-first"]!.AsArray().Add(MetricsHost)),
-            ("the shipped vector's outside attempt left out", e => e["network"]!["outsideAttempts"]!["win32-shipped-first"] = new JsonArray()),
+            ("an outside attempt by the shipped vector", e => e["network"]!["outsideAttempts"]!["win32-shipped-first"]!.AsArray().Add(MetricsHost)),
+            ("a metrics control that tried nothing", e => e["network"]!["outsideAttempts"]![MetricsControl] = new JsonArray()),
+            ("the metrics control dropped", e => { e["network"]!["outsideAttempts"]!.AsObject().Remove(MetricsControl); e["network"]!["exitCodes"]!.AsObject().Remove(MetricsControl); }),
             ("an attempt on another address", e => e["network"]!["outsideAttempts"]!["win32-shipped-exec"]!.AsArray().Add("another address")),
             ("another mock route", e => e["network"]!["mockRoutes"]!.AsArray().Add("GET /v1/models")),
             ("a run dropped", e => e["network"]!["exitCodes"]!.AsObject().Remove("win32-attended-exec")),

@@ -17,7 +17,8 @@ namespace Poe.Rooms.BoundaryFixture;
 // #190: the Windows capture of the pinned Codex CLI build (desktop-providers.md section 6.6), run like Claude Code's: only on a
 // disposable GitHub-hosted runner, on a loopback mock with a fake key, with the client's outbound connections blocked and every
 // handle on a canary file audited (WindowsCaptureMachine). It runs three vectors: the shipped one, the attended catalogue route
-// that is examined but not shipped, and the client's defaults as the control. The names Codex would look up outside are mapped
+// that is examined but not shipped, and the client's defaults as the control. One more run takes the metrics switch out of the
+// shipped vector, to show what that switch stops. The names Codex would look up outside are mapped
 // to reserved test addresses first, so no lookup leaves the runner and a refused connection shows which host it was for.
 // Its log carries fixed text, counts and plain names only: no client output, request text or path.
 [SupportedOSPlatform("windows")]
@@ -114,6 +115,7 @@ internal static class CodexWindowsCapture
         var captures = new Dictionary<string, Capture>(StringComparer.Ordinal);
         async Task Take(string name, string[] vector, CodexCaptureReduction.Step step, int plants) =>
             captures.Add(name, await Turn(root, exe, name, vector, step, plants, catalogue, canary, canaryHash));
+        await Take(CodexCaptureEvidence.MetricsControl, [.. QualificationEvidence.ShippedWithMetrics()], text, 0);
         await Take("win32-shipped-first", shipped, text, 1);
         await Take("win32-shipped-second", shipped, text, 2);
         await Take("win32-shipped-exec", shipped, emitNestedPatch, 0);
@@ -129,7 +131,7 @@ internal static class CodexWindowsCapture
 
         // Every model request of every run is read raw, and every run of one vector must declare the same surface.
         var surfaces = captures.Values.ToDictionary(c => c.Run.Name, c => Surface(c.Run), StringComparer.Ordinal);
-        foreach (var runs in new[] { CodexCaptureEvidence.Shipped, CodexCaptureEvidence.Attended, CodexCaptureEvidence.Defaults })
+        foreach (var runs in new[] { [.. CodexCaptureEvidence.Shipped, CodexCaptureEvidence.MetricsControl], CodexCaptureEvidence.Attended, CodexCaptureEvidence.Defaults })
             Require(runs.All(n => surfaces[n].Declared.SequenceEqual(surfaces[runs[0]].Declared)), "windows capture: every run like " + runs[0] + " declares the same surface");
 
         string captured = DateTime.UtcNow.ToString("yyyy-MM-dd");

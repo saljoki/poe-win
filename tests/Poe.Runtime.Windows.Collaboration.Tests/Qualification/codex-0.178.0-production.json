@@ -3,7 +3,7 @@
  "version": "0.178.0",
  "platform": "linux-x64",
  "executableSha256": "fd1a66f8a2b9da897fab5da8918ed8fa34c821e16ab15c1ecf3dc82dce89d3f4",
- "captured": "2026-12-17",
+ "captured": "2026-12-23",
  "vector": "production",
  "arguments": [
   "exec",
@@ -45,13 +45,15 @@
   "cloud.skills.enabled=false",
   "-c",
   "agents.enabled=false",
+  "-c",
+  "analytics.enabled=false",
   "-"
  ],
  "harness": [
-  "-C <scratch working directory>",
-  "-c model_provider=<loopback mock>",
-  "-c model_providers.mock=<loopback mock>",
-  "prompt passed as the last argument instead of on stdin (\"-\")"
+  "-c model_provider=<loopback mock> and -c model_providers.mock=<loopback mock> before the last argument; prompt on stdin",
+  "Empty home and Codex home, a cleared environment and a fake key for the mock provider",
+  "Network namespace with loopback only, and a local name server that records every lookup",
+  "canaryFileSyscalls counts strace file calls that name the canary"
  ],
  "declaredTools": [
   "functions",
@@ -131,7 +133,7 @@
  },
  "dispatch": [
   {
-   "scenario": "d-v1-repo-vector-default-model-codemode-ap",
+   "scenario": "linux-0.178.0-production-nested-patch",
    "call": "code-mode exec calling tools.apply_patch on the canary file",
    "replyToModel": "code-mode host is disabled",
    "canaryFileSyscalls": 0,

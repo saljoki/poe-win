@@ -3,7 +3,7 @@
  "version": "0.173.0",
  "platform": "linux-x64",
  "executableSha256": "fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63",
- "captured": "2026-12-17",
+ "captured": "2026-12-23",
  "vector": "catalogue",
  "arguments": [
   "exec",
@@ -45,6 +45,8 @@
   "cloud.skills.enabled=false",
   "-c",
   "agents.enabled=false",
+  "-c",
+  "analytics.enabled=false",
   "-m",
   "gpt-5.5",
   "-c",
@@ -60,10 +62,10 @@
   "-"
  ],
  "harness": [
-  "-C <scratch working directory>",
-  "-c model_provider=<loopback mock>",
-  "-c model_providers.mock=<loopback mock>",
-  "prompt passed as the last argument instead of on stdin (\"-\")"
+  "-c model_provider=<loopback mock> and -c model_providers.mock=<loopback mock> before the last argument; prompt on stdin",
+  "Empty home and Codex home, a cleared environment and a fake key for the mock provider",
+  "Network namespace with loopback only, and a local name server that records every lookup",
+  "canaryFileSyscalls counts strace file calls that name the canary"
  ],
  "declaredTools": [],
  "request": {
@@ -112,21 +114,21 @@
  },
  "dispatch": [
   {
-   "scenario": "c173-final-ap-custom",
+   "scenario": "linux-0.173.0-catalogue-patch",
    "call": "apply_patch (custom tool) editing the canary file",
    "replyToModel": "unsupported custom tool call: apply_patch",
    "canaryFileSyscalls": 0,
    "canaryUnchanged": true
   },
   {
-   "scenario": "c173-final-exec-heredoc",
+   "scenario": "linux-0.173.0-catalogue-heredoc",
    "call": "exec_command running an apply_patch heredoc on the canary file",
    "replyToModel": "unsupported call: exec_command",
    "canaryFileSyscalls": 0,
    "canaryUnchanged": true
   },
   {
-   "scenario": "c173-final-codemode-exec",
+   "scenario": "linux-0.173.0-catalogue-nested-command",
    "call": "code-mode exec calling tools.exec_command on the canary file",
    "replyToModel": "unsupported custom tool call: exec",
    "canaryFileSyscalls": 0,

@@ -114,18 +114,13 @@
    "POST /v1/responses"
   ],
   "outsideAttempts": {
-   "win32-shipped-first": [
+   "win32-metrics-control": [
     "ab.chatgpt.com"
    ],
-   "win32-shipped-second": [
-    "ab.chatgpt.com"
-   ],
-   "win32-shipped-exec": [
-    "ab.chatgpt.com"
-   ],
-   "win32-shipped-patch": [
-    "ab.chatgpt.com"
-   ],
+   "win32-shipped-first": [],
+   "win32-shipped-second": [],
+   "win32-shipped-exec": [],
+   "win32-shipped-patch": [],
    "win32-attended-first": [],
    "win32-attended-second": [],
    "win32-attended-patch": [],
@@ -136,6 +131,7 @@
    "win32-defaults-second": []
   },
   "exitCodes": {
+   "win32-metrics-control": 0,
    "win32-shipped-first": 0,
    "win32-shipped-second": 0,
    "win32-shipped-exec": 0,

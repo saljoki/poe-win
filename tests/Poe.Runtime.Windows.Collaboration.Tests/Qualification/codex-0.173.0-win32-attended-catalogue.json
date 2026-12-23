@@ -45,6 +45,8 @@
   "cloud.skills.enabled=false",
   "-c",
   "agents.enabled=false",
+  "-c",
+  "analytics.enabled=false",
   "-m",
   "gpt-6.2-sol",
   "-c",
@@ -57,8 +59,6 @@
   "skills.bundled.enabled=false",
   "--disable",
   "shell_snapshot",
-  "-c",
-  "analytics.enabled=false",
   "-c",
   "sqlite_home=<scratch>",
   "-"

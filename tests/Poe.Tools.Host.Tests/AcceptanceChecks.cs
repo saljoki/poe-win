@@ -334,7 +334,7 @@ internal static class AcceptanceChecks
         "--disable","apps","--disable","multi_agent","--disable","unified_exec","--disable","shell_tool","--disable","view_image",
         "--disable","goals","--disable","image_generation","--disable","hooks","--disable","sleep_tool","--disable","plugins",
         "--disable","code_mode_host","-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false",
-        "-c","cloud.skills.enabled=false","-c","agents.enabled=false","-"];
+        "-c","cloud.skills.enabled=false","-c","agents.enabled=false","-c","analytics.enabled=false","-"];
 
     // The seat environment as Poe.Runtime.Windows.Collaboration.SeatEnvironment.Build makes it (C27), per family.
     static Dictionary<string, string?> SeatEnv(ToolClient client)
