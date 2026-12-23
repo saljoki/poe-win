@@ -227,7 +227,7 @@ Still needed for a real client: its own adapter, the conformance run and live pr
 
 ## Tests
 
-`dotnet run --project tests/Poe.Sessions.Tests -c Release`: 260 checks with fakes and disposable SQLite files. Every check runs and is reported; any failure exits non-zero. Wire sizes are checked against an independent oracle (the contract's own serializer options), across a sweep of budgets and at the exact boundary.
+`dotnet run --project tests/Poe.Sessions.Tests -c Release`: 263 checks with fakes and disposable SQLite files. Every check runs and is reported; any failure exits non-zero. Wire sizes are checked against an independent oracle (the contract's own serializer options), across a sweep of budgets and at the exact boundary.
 
 - **Conformance kit:** runs in full against a reference UUID client, a reference opaque ACP client and a reference stateless client.
 - **The kit's own test:** 28 single-fault adapters (24 faults, some on several declarations), including the twelve from review 6250755886. Each must fail its **pinned** set of check IDs, so weakening or deleting any of those checks fails the self-test.

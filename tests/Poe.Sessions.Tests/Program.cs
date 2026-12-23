@@ -176,6 +176,22 @@ try
         }
     });
 
+    // A turn that ends the conversation erases its ID there and then, without waiting for the session to be closed.
+    foreach (var ending in new[] { TurnEnding.Unknown, TurnEnding.Cancelled, TurnEnding.Failed })
+        Section("erased by its turn: " + ending, () =>
+        {
+            string path = Path.Combine(root, $"turn-{ending}.db"), conversation = Guid.NewGuid().ToString("D");
+            using var registry = SessionRegistry.Open(path, clock);
+            Guid id = registry.OpenSession(binding, policy), turn = Guid.NewGuid();
+            registry.BeginTurn(id, binding, turn);
+            registry.CompleteTurn(id, turn, TurnEnding.Success, conversation);
+            registry.BeginTurn(id, binding, turn = Guid.NewGuid());
+            bool before = Readable(path, conversation);
+            registry.CompleteTurn(id, turn, ending, null);
+            Check(before && Readable(path, conversation) == (ending == TurnEnding.Failed),
+                ending == TurnEnding.Failed ? "a failed turn keeps the conversation ID it may resume" : $"a turn that ends {ending} leaves no conversation ID in the files");
+        });
+
     // Another connection that is still reading keeps the write-ahead log, and the ID in it, alive. The session ends all the
     // same, nothing claims the ID is erased, and every later chance tries again.
     foreach (var (name, state, refusal, end) in new (string, SessionState, string, Func<SessionRegistry, Guid, Guid, SessionsEnded?>)[]
