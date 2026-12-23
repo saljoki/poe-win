@@ -18,6 +18,9 @@ Set-StrictMode -Version Latest
 
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Build the Store package on Windows x64.' }
 $manifest = New-PoeStoreManifest $Name $Publisher $PublisherDisplayName $DisplayName $Version
+Add-Type -Path (Join-Path $PSScriptRoot 'Store/PackageIdentity.cs')
+$family = [PoeStoreIdentity]::Family($Name, $Publisher)
+if (!$family.StartsWith($Name + '_', [StringComparison]::Ordinal)) { throw 'Unexpected Store identity.' }
 $makeAppx = Get-PoeMakeAppx
 $csc = Join-Path ([Environment]::GetFolderPath('Windows')) 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
@@ -26,7 +29,7 @@ $work = [IO.Directory]::CreateTempSubdirectory('poe-store-')
 $staged = $null
 try {
     # Only consume the clean, revision-checked build made here. Never repackage an external download.
-    $build = & (Join-Path $PSScriptRoot 'New-PoeDesktopPackage.ps1') -Revision $Revision -OutputDirectory (Join-Path $work.FullName 'build')
+    $build = & (Join-Path $PSScriptRoot 'New-PoeDesktopPackage.ps1') -Revision $Revision -StoreFamily $family -OutputDirectory (Join-Path $work.FullName 'build')
     $layout = $work.CreateSubdirectory('layout').FullName
     $file = [IO.File]::OpenRead($build.Archive)
     try {

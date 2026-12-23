@@ -3,6 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z', Options = 'None')][string]$Revision,
+    # An MSIX build must not be able to use the unpackaged history, even after losing identity.
+    [ValidatePattern('\A[A-Za-z0-9.-]{3,50}_[a-z0-9]{13}\z', Options = 'None')][string]$StoreFamily,
     # Optional code-signing certificate with its private key, supplied by whoever builds the candidate (for example
     # Get-Item Cert:\CurrentUser\My\<thumbprint>). The repository and CI hold no publisher credential.
     [Security.Cryptography.X509Certificates.X509Certificate2]$SigningCertificate
@@ -52,7 +54,7 @@ $staged = $null
 try {
     $published = Join-Path $build.FullName 'publish'
     & dotnet publish (Join-Path $repository 'src/Poe.Desktop.Host') -m:1 -r win-x64 -c Release -o $published `
-        --self-contained true '-p:PublishSingleFile=true' '-p:DebugType=embedded' '-p:ContinuousIntegrationBuild=true' '-p:NuGetLockFilePath=obj/desktop.packages.lock.json' | Out-Host
+        --self-contained true "-p:PoeStoreFamily=$StoreFamily" '-p:PublishSingleFile=true' '-p:DebugType=embedded' '-p:ContinuousIntegrationBuild=true' '-p:NuGetLockFilePath=obj/desktop.packages.lock.json' | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Desktop host publish failed.' }
     # PoeWin's console runtime configuration and the IIS hosting shim are build outputs for other entry points.
     $hostFile = Join-Path $published 'Poe.Desktop.Host.exe'

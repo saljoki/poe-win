@@ -108,6 +108,6 @@ jobs:
           Pop-Location
           ./tests/Desktop/PackageWindows.ps1 -Archive $env:POE_DESKTOP_ARCHIVE -Sha256 $env:POE_DESKTOP_SHA256 `
             -Revision $env:POE_DESKTOP_REVISION -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe') -SigningDirectory $env:POE_DESKTOP_SIGNING -StoreLayout $env:POE_STORE_LAYOUT
-          'Unpacked MSIX under a standard account passed launcher, Git, disabled enrollment and simulated review/restart checks. Store installation and activation remain untested.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Unpacked MSIX under a standard account passed launcher, Git, missing identity refusal, ZIP history isolation and simulated review/restart checks. Store installation and activation remain untested.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           'Standard-account integrity, RemoteSigned launch and refusal of marked downloads, signer pinning refusals, WPF layout, disabled production host, offline fixture journey, installed window with a real Git change and reinstall passed.' |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY

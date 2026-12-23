@@ -55,6 +55,41 @@ foreach ($invalid in $family.Replace('_7.', 'Preview_7.'), $family.Replace('x64'
     if ([PoeStoreLauncher]::IsStableShell($invalid)) { throw 'Accepted an unrelated PowerShell package.' }
 }
 
+$storeDir = Join-Path ([IO.Path]::GetTempPath()) 'Store PowerShell'
+$storeShell = Join-Path $storeDir 'pwsh.exe'
+$standardShell = Join-Path ([IO.Path]::GetTempPath()) 'Program Files/PowerShell/7/pwsh.exe'
+$resolve = [Func[string,string]]{ param($name)
+    if ($name -cne $family) { throw 'Attempted to resolve a different package.' }
+    $storeDir
+}
+$approvedVersion = [Func[string,version]]{ param($exe)
+    if ($exe -cne $storeShell) { throw 'Unexpected shell path.' }
+    [version]'7.6'
+}
+$lookup = [Func[string]]{
+    [PoeStoreLauncher]::StoreShell(@('unrelated', $family), $resolve, $approvedVersion)
+}
+Assert-Store ([PoeStoreLauncher]::SelectShell($standardShell, { [version]'7.4' }, { throw 'Unexpected fallback.' }) -ceq $standardShell) 'PowerShell 7.4 satisfies the minimum without a Store query'
+Assert-Store ([PoeStoreLauncher]::SelectShell($standardShell, { [version]'7.2' }, $lookup) -ceq $storeShell -and
+    [PoeStoreLauncher]::SelectShell($standardShell, { $null }, $lookup) -ceq $storeShell) 'old or missing Program Files engine falls through to registered PowerShell'
+Assert-Store (![PoeStoreLauncher]::StoreShell(@($family,$family), { throw 'Ambiguous selection.' }, $approvedVersion) -and
+    ![PoeStoreLauncher]::StoreShell(@('foreign'), { throw 'Foreign selection.' }, $approvedVersion) -and
+    ![PoeStoreLauncher]::StoreShell(@($family), { $null }, $approvedVersion) -and
+    ![PoeStoreLauncher]::StoreShell(@($family), $resolve, { [version]'7.3' })) 'ambiguous, missing, foreign and obsolete packages refused'
+if ($IsWindows) {
+    Add-Type -Path (Join-Path $tools 'Store/PackageIdentity.cs')
+    $pfn = [PoeStoreIdentity]::Family('Microsoft.PowerShell', 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US')
+    Assert-Store ($pfn -ceq 'Microsoft.PowerShell_8wekyb3d8bbwe') 'Windows resolves the exact family including the publisher ID'
+    $developerMode = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue
+    Write-Host "Developer mode already enabled: $($developerMode -eq 1). No registration or policy changes."
+    $installed = [PoeStoreLauncher]::StoreShell()
+    if ($installed) {
+        Assert-Store ([IO.File]::Exists($installed) -and [IO.Path]::GetFileName($installed) -ceq 'pwsh.exe') 'native Store PowerShell discovery'
+    } else {
+        Write-Host 'SKIP registered PowerShell launch. No eligible Store release resolved on this runner.'
+    }
+}
+
 $rootDir = [IO.Directory]::CreateTempSubdirectory('Poe store fixture ')
 try {
     $layout = $rootDir.CreateSubdirectory('Program Files').FullName
@@ -92,6 +127,7 @@ try {
     Assert-PoeStorePackage $archive $layout
     [IO.File]::WriteAllText($script, 'changed')
     Assert-StoreRefusal { Assert-PoeStorePackage $archive $layout } 'payload mismatch'
+    [IO.File]::WriteAllText($script, 'fixture Start-PoeDesktop.ps1')
     foreach ($extra in 'Poe.Desktop.Host.Tests.exe','../other','Start-PoeDesktop.ps1','AppxSignature.p7x') {
         New-TestMsix ($inventory + $extra)
         Assert-StoreRefusal { Assert-PoeStorePackage $archive $layout } 'unexpected or duplicate'

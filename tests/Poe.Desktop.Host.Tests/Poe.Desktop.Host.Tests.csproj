@@ -13,6 +13,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/PoeWin/PoeWin.csproj" />
+    <Compile Include="../../src/Poe.Desktop.Host/DesktopState.cs" Link="DesktopState.cs" />
     <Compile Include="../../src/Poe.Desktop.Host/DesktopSession.cs" Link="DesktopSession.cs" />
     <Compile Include="../../src/Poe.Desktop.Host/DesktopProviderEnrollment.cs" Link="DesktopProviderEnrollment.cs" />
     <Compile Include="../../src/Poe.Desktop.Host/EnrollmentSelection.cs" Link="EnrollmentSelection.cs" />

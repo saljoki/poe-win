@@ -258,11 +258,16 @@ try {
             if ($launcher.ExitCode -ne $case.Exit) { throw "Store launcher $($case.Argument) exited $($launcher.ExitCode)." }
         } finally { $launcher.Dispose() }
     }
-    Assert-DisabledHost $storeLayout
+    $before = (Get-FileHash -LiteralPath (Join-Path $appData 'Rooms/rooms.sqlite')).Hash
+    $denied = Invoke-InstalledHost $storeLayout @('--session')
+    if ($denied.ExitCode -ne 4 -or $denied.Output) { throw 'An unregistered Store host accepted session traffic.' }
     & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -STA -File (Join-Path $PSScriptRoot 'PackagedWindow.ps1') `
-        -PackageDirectory $storeLayout -FixtureHost $fixtureHost
+        -PackageDirectory $storeLayout -FixtureHost $fixtureHost -UnregisteredStore
     if ($LASTEXITCODE) { throw "The unpacked Store window drill failed ($LASTEXITCODE)." }
-    Write-Host 'PASS unpacked MSIX launcher, Git, enrollment refusal, stand-in review and history'
+    if ((Get-FileHash -LiteralPath (Join-Path $appData 'Rooms/rooms.sqlite')).Hash -cne $before) {
+        throw 'The unregistered Store fixture changed ZIP history.'
+    }
+    Write-Host 'PASS unpacked MSIX launcher, Git, missing identity refusal, unchanged ZIP history, stand-in review and history'
 
     # A downloaded candidate keeps its Internet-zone mark, so RemoteSigned refuses the unsigned scripts. This is
     # the intended outcome until signed delivery is approved. Nothing in the supported path unblocks or bypasses it.
