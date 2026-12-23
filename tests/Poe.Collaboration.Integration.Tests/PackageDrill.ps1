@@ -22,6 +22,11 @@ try {
         throw 'Unexpected arguments must refuse before memory provisioning.'
     }
     Write-Host 'PASS rooms-memory provision rejects extra arguments before accessing Rooms state'
+    $usage = & $exe rooms-channel store telegram extra 2>&1
+    if ($LASTEXITCODE -ne 2 -or "$usage" -notmatch 'Usage: PoeWin rooms-channel status' -or (Test-Path $root)) {
+        throw 'The rooms-channel command did not reject extra arguments safely.'
+    }
+    Write-Host 'PASS rooms-channel rejects extra arguments before accessing Rooms state'
     $disabled = & $exe rooms
     if ($LASTEXITCODE -ne 0 -or $disabled -ne 'Rooms pilot disabled.' -or (Test-Path $root)) {
         throw 'Feature-off package changed state or failed.'

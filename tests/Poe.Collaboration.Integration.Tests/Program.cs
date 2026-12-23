@@ -106,6 +106,13 @@ internal static class Integration
             await SyntheticWorkspaceChecks.Run(server, peer, stranger, false);
             return;
         }
+        if (args is ["--channel-host"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await ChannelHostChecks.Run(server, peer);
+            return;
+        }
         if (args is ["--synthetic-extensions"])
         {
             using var server = Certificate(true);
@@ -391,6 +398,7 @@ internal static class Integration
         await DesktopRoundtableChecks.RunAsync();
         await SyntheticWorkspaceChecks.Run(server, peer, stranger, !offlineOnly);
         await SyntheticExtensionChecks.Run(server, peer, stranger);
+        await ChannelHostChecks.Run(server, peer);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();

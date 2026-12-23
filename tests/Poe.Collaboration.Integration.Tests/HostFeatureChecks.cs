@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or project memory maintenance alone.";
+        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or Channels or project memory maintenance alone.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -64,7 +64,7 @@ internal static class HostFeatureChecks
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true,\"SyntheticRoom\":true,\"Artifacts\":true}",
                 e => e.Message == unavailable, "synthetic reports cannot be combined with memory maintenance");
             foreach (var feature in new[] { "AgentRegistry", "Tools", "AdditionalProviders",
-                         "LiveSessions", "Engineering", "Channels", "Artifacts" })
+                         "LiveSessions", "Engineering", "Artifacts" })
                 Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"" + feature + "\":true}", e => e.Message == unavailable, "unmounted " + feature + " refused");
 
             // The preceding refusal left an enabled pilot with a true extension switch on disk.
@@ -87,6 +87,13 @@ internal static class HostFeatureChecks
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true,\"Tools\":true,\"LiveSessions\":true}",
                 e => e.Message == "Unsupported Rooms feature combination. AlphaRoom must be enabled alone.",
                 "synthetic extensions cannot be enabled in Alpha Rooms");
+            Check(Read(",\"ConfigVersion\":2,\"Features\":{\"Channels\":true}").Features == new RoomsPilot.FeatureOptions(Channels: true),
+                "the protected configuration can turn on chat channels alone");
+            foreach (var other in new[] { "SyntheticRoom", "ProjectMemory", "Tools", "Artifacts" })
+                Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"Channels\":true,\"" + other + "\":true}",
+                    e => e.Message == unavailable, "chat channels cannot be combined with " + other);
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"Channels\":true,\"AlphaRoom\":true}",
+                e => e.Message == "Unsupported Rooms feature combination. AlphaRoom must be enabled alone.", "chat channels cannot be enabled in Alpha Rooms");
             var seat = new RoomsPilot.SeatOptions("codex", Guid.NewGuid(), Guid.NewGuid(), "fixture-model",
                 "S-1-5-21-100-200-300-1001", @"C:\Fixture\codex.exe", new string('a', 64));
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
@@ -95,6 +102,9 @@ internal static class HostFeatureChecks
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"Tools\":true,\"LiveSessions\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
                 e => e.Message == "The synthetic room requires a configuration without live seats.",
                 "the protected configuration refuses either synthetic extension with a live seat");
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"Channels\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
+                e => e.Message == "Rooms chat channels require a configuration without live seats.",
+                "the protected configuration refuses a chat channel combined with a live seat");
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
                 e => e.Message == "Project memory maintenance requires a configuration without live seats.",
                 "the protected configuration refuses project memory combined with a live seat");

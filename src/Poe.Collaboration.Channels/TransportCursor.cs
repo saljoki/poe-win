@@ -1,6 +1,9 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace Poe.Collaboration.Channels;
 
@@ -126,12 +129,100 @@ public sealed class TransportCursor : IDisposable
 
     public void Dispose() { lock (gate) file.Dispose(); }
 
-    // Removes a cursor during revocation. The caller has stopped the transport.
+    // Removes a cursor during revocation. The caller has stopped the transport. False only when there is nothing there;
+    // anything in the way is an error, and nothing is removed. An administrator runs this in a folder that the host
+    // account can change, so neither a linked folder nor a linked file may lead it to a file somewhere else.
     public static bool Delete(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) || !File.Exists(path)) return false;
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new IOException("Linked cursor file");
-        File.Delete(path);
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) throw new ArgumentException("A protected absolute cursor path is required");
+        path = Path.GetFullPath(path);
+        bool folders = true;
+        for (var part = Path.GetDirectoryName(path); part != null; part = Path.GetDirectoryName(part))
+        {
+            if (Entry(part) is not { } folder) { folders = false; continue; }
+            if ((folder & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) throw new IOException("Linked cursor directory");
+        }
+        if (!folders || Entry(path) is not { } file) return false;
+        if (NotAFile(file)) throw new IOException("Linked cursor file");
+        // Elsewhere the commands run as the host's own account, so there is no other account's folder to distrust.
+        if (OperatingSystem.IsWindows()) DeleteOpened(path); else File.Delete(path);
         return true;
     }
+
+    static bool NotAFile(FileAttributes entry) => (entry & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0;
+
+    // What is at the path itself, never what a link leads to. Null only when nothing is.
+    static FileAttributes? Entry(string path)
+    {
+        try { return File.GetAttributes(path); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+    }
+
+    // The host account could change the folder between the checks above and the removal. So the folder is held, the file is
+    // opened without following a link, and that same handle removes it.
+    [SupportedOSPlatform("windows")]
+    static void DeleteOpened(string path)
+    {
+        using var folder = OpenFolder(Path.GetDirectoryName(path)!);
+        using var file = OpenFile(path);
+        Remove(folder, file, Path.GetFileName(path));
+    }
+
+    // Held open for listing and not shared for deletion, so the folder can be neither renamed nor replaced meanwhile.
+    [SupportedOSPlatform("windows")]
+    internal static SafeFileHandle OpenFolder(string path) => OpenEntry(path, ListDirectory | ReadAttributes, FileShare.ReadWrite, BackupSemantics);
+
+    // Shared with nobody: a transport that still runs holds its cursor, and the removal fails. A read-only file can only be
+    // removed through a handle that may also write attributes.
+    [SupportedOSPlatform("windows")]
+    internal static SafeFileHandle OpenFile(string path) => OpenEntry(path, DeleteAccess | ReadAttributes | WriteAttributes, FileShare.None, 0);
+
+    const uint ListDirectory = 0x1, ReadAttributes = 0x80, WriteAttributes = 0x100, DeleteAccess = 0x10000, BackupSemantics = 0x02000000;
+
+    [SupportedOSPlatform("windows")]
+    static SafeFileHandle OpenEntry(string path, uint access, FileShare share, uint flags)
+    {
+        const uint OpenExisting = 3, OpenReparsePoint = 0x00200000;
+        var handle = CreateFileW(path, access, (uint)share, 0, OpenExisting, OpenReparsePoint | flags, 0);
+        if (!handle.IsInvalid) return handle;
+        int error = Marshal.GetLastPInvokeError();
+        handle.Dispose();
+        throw new IOException("The cursor could not be opened (" + error + ")");
+    }
+
+    // An empty folder can be turned into a junction while it is held. Where the opened file really is settles it.
+    [SupportedOSPlatform("windows")]
+    internal static void Remove(SafeFileHandle folder, SafeFileHandle file, string name)
+    {
+        if ((Attributes(folder) & FileAttributes.ReparsePoint) != 0 || NotAFile(Attributes(file)) ||
+            !string.Equals(FinalPath(file), FinalPath(folder) + @"\" + name, StringComparison.OrdinalIgnoreCase)) throw new IOException("Linked cursor file");
+        const int DispositionEx = 21;
+        uint disposition = 0x13; // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+        if (!SetFileInformationByHandle(file, DispositionEx, ref disposition, sizeof(uint))) throw new IOException("The cursor could not be removed (" + Marshal.GetLastPInvokeError() + ")");
+    }
+
+    [SupportedOSPlatform("windows")]
+    static FileAttributes Attributes(SafeFileHandle handle)
+    {
+        const int AttributeTag = 9;
+        return GetFileInformationByHandleEx(handle, AttributeTag, out var tag, Marshal.SizeOf<FileTag>()) ? tag.Attributes : throw new IOException("The cursor could not be checked");
+    }
+
+    [SupportedOSPlatform("windows")]
+    static string FinalPath(SafeFileHandle handle)
+    {
+        var path = new char[1024];
+        uint length = GetFinalPathNameByHandleW(handle, path, (uint)path.Length, 0);
+        return length is > 0 and < 1024 ? new string(path, 0, (int)length).TrimEnd('\\') : throw new IOException("The cursor could not be located");
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct FileTag { public FileAttributes Attributes; public uint Tag; }
+    [DllImport("kernel32", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, uint share, nint security, uint disposition, uint flags, nint template);
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out FileTag info, int length);
+    [DllImport("kernel32", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, [Out] char[] path, uint length, uint flags);
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, ref uint info, int length);
 }

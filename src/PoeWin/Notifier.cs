@@ -42,7 +42,29 @@ public sealed class Notifier
     [StructLayout(LayoutKind.Sequential)] struct Blob { public int Size; public IntPtr Data; }
     [DllImport("crypt32.dll", SetLastError = true)]
     static extern bool CryptUnprotectData(ref Blob input, IntPtr description, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out Blob output);
+    [DllImport("crypt32.dll", SetLastError = true)]
+    static extern bool CryptProtectData(ref Blob input, IntPtr description, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out Blob output);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    // Machine scope: an elevated operator stores what the Rooms host account later reads.
+    internal static byte[] Protect(byte[] clear)
+    {
+        var handle = GCHandle.Alloc(clear, GCHandleType.Pinned);
+        try
+        {
+            var input = new Blob { Size = clear.Length, Data = handle.AddrOfPinnedObject() };
+            const int UiForbidden = 0x1, LocalMachine = 0x4;
+            if (!CryptProtectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, UiForbidden | LocalMachine, out var output))
+                throw new CryptographicException(Marshal.GetLastWin32Error());
+            try
+            {
+                var cipher = new byte[output.Size];
+                Marshal.Copy(output.Data, cipher, 0, output.Size);
+                return cipher;
+            }
+            finally { LocalFree(output.Data); }
+        }
+        finally { handle.Free(); }
+    }
     internal static byte[] Unprotect(byte[] cipher)
     {
         var handle = GCHandle.Alloc(cipher, GCHandleType.Pinned);

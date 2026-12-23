@@ -87,6 +87,8 @@ static class Program
                 { Console.Error.WriteLine("Usage: PoeWin rooms-memory provision"); return 2; }
                 return RoomsPilot.ProvisionProjectMemoryAsync(Path.Combine(Home, "rooms")).GetAwaiter().GetResult();
             }
+            if (args is ["rooms-channel", ..])
+                return ChannelCommands.RunAsync(Home, args[1..]).GetAwaiter().GetResult();
             if (args is ["rooms"])
                 return RoomsPilot.ServeAsync(Path.Combine(Home, "rooms")).GetAwaiter().GetResult();
             // Started by the seat's on-demand task as the seat account. It never opens supervisor state.
@@ -553,6 +555,9 @@ internal static class RoomsPilot
             throw new InvalidDataException("Rooms Features requires ConfigVersion 2.");
         if (options.Features.ProjectMemory && options.Seats is { Length: > 0 })
             throw new InvalidDataException("Project memory maintenance requires a configuration without live seats.");
+        // A chat reply becomes room content. It reaches no real provider until that is reviewed separately.
+        if (options.Features.Channels && options.Seats is { Length: > 0 })
+            throw new InvalidDataException("Rooms chat channels require a configuration without live seats.");
         if (options.Features.SyntheticRoom && options.Seats is { Length: > 0 })
             throw new InvalidDataException("The synthetic room requires a configuration without live seats.");
         if (options.Features.AlphaRoom && options.Seats is { Length: > 0 } seats &&
@@ -563,6 +568,7 @@ internal static class RoomsPilot
         var supported = options.Features.ProjectMemory
             ? new FeatureOptions(ProjectMemory: true)
             : options.Features.AlphaRoom ? new FeatureOptions(AlphaRoom: true)
+                : options.Features.Channels ? new FeatureOptions(Channels: true)
                 : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
                     Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts,
                     Tools: options.Features.SyntheticRoom && options.Features.Tools,
@@ -570,7 +576,7 @@ internal static class RoomsPilot
         if (options.Features != supported)
             throw new InvalidDataException(options.Features.AlphaRoom
                 ? "Unsupported Rooms feature combination. AlphaRoom must be enabled alone."
-                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or project memory maintenance alone.");
+                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or Channels or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -582,26 +588,27 @@ internal static class RoomsPilot
             throw new InvalidDataException("Rooms requires a loopback port and two distinct SHA-256 certificate pins.");
     }
 
-    internal static void CheckPrivate(FileSystemInfo item)
+    // host names the Rooms host account when an administrator checks the host's files.
+    internal static void CheckPrivate(FileSystemInfo item, string? host = null)
     {
         for (var dir = item as DirectoryInfo ?? ((FileInfo)item).Directory; dir != null; dir = dir.Parent)
             if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw new UnauthorizedAccessException("Linked Rooms configuration directory.");
         if ((item.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
             throw new UnauthorizedAccessException("Linked Rooms configuration.");
-        if (OperatingSystem.IsWindows()) CheckWindowsAcl(item);
+        if (OperatingSystem.IsWindows()) CheckWindowsAcl(item, host);
         else if ((File.GetUnixFileMode(item.FullName) & (UnixFileMode)0x3f) != 0)
             throw new UnauthorizedAccessException("Shared Rooms configuration.");
     }
 
     [SupportedOSPlatform("windows")]
-    static void CheckWindowsAcl(FileSystemInfo entry)
+    static void CheckWindowsAcl(FileSystemInfo entry, string? host)
     {
         FileSystemSecurity acl = entry is DirectoryInfo dir ? dir.GetAccessControl() : ((FileInfo)entry).GetAccessControl();
         using var identity = WindowsIdentity.GetCurrent();
         var user = identity.User ?? throw new UnauthorizedAccessException("Missing Rooms account SID.");
         bool Trusted(SecurityIdentifier sid) => sid.Equals(user) || sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
-            sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+            sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) || sid.Value == host;
         if ((entry is DirectoryInfo && !acl.AreAccessRulesProtected) ||
             new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl is null ||
             acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Trusted(owner) ||
@@ -658,10 +665,13 @@ internal static class RoomsPilot
         return new SqliteRoomStore(path);
     }
 
+    static string Installation(string data) => Path.GetDirectoryName(Path.GetFullPath(data)) ??
+        throw new InvalidDataException("Missing Rooms installation.");
+
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
         IReadOnlyList<SeatActivation>? seats = null, SyntheticWorkspaceHooks? syntheticHooks = null,
         CancellationToken syntheticCancellation = default, ProjectMemoryOperations? memoryOperations = null,
-        IServer? listenerOverride = null, AlphaHostHooks? alphaHooks = null)
+        IServer? listenerOverride = null, AlphaHostHooks? alphaHooks = null, ChannelHooks? channelHooks = null)
     {
         Validate(options);
         seats ??= [];
@@ -676,6 +686,8 @@ internal static class RoomsPilot
         var alphaNative = alphaEnabled
             ? AlphaNativeSeat.Compose(seats, data, alphaHooks?.Clock ?? TimeProvider.System, alphaHooks?.NativeFixture)
             : [];
+        // A damaged or exposed channel file stops the host before it opens a store or listener.
+        if (options.Features?.Channels == true) _ = ChannelFiles.ForHost(Installation(data)).Load();
         SelectHostSqlite();
         // Read the version from the same provider as the store, before schema initialization.
         using (var probe = new SqliteConnection("Data Source=:memory:;Pooling=False"))
@@ -739,6 +751,13 @@ internal static class RoomsPilot
             builder.Services.AddSingleton<PilotPump>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<PilotPump>());
         }
+        if (options.Features?.Channels == true)
+        {
+            // Registered after the scheduler, so on a stop no command is accepted while rooms are being paused.
+            builder.Services.AddSingleton(sp => new RoomsChannels(ChannelFiles.ForHost(Installation(data)), sp.GetRequiredService<RoomService>(), actor,
+                sp.GetRequiredService<ILogger<RoomsChannels>>(), channelHooks));
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<RoomsChannels>());
+        }
         if (options.Features?.ProjectMemory == true)
         {
             builder.Services.AddSingleton(_ => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm));
@@ -765,9 +784,10 @@ internal static class RoomsPilot
             }
             if (app.Services.GetService<ProjectMemoryRetention>() is { } retention)
             {
-                var roomsRoot = Path.GetDirectoryName(Path.GetFullPath(data)) ?? throw new InvalidDataException("Missing Rooms installation.");
-                await retention.ReopenAsync(roomsRoot, CancellationToken.None);
+                await retention.ReopenAsync(Installation(data), CancellationToken.None);
             }
+            // Open the channel routes now, so the application owns their disposal even before it starts.
+            if (options.Features?.Channels == true) _ = app.Services.GetRequiredService<RoomsChannels>();
             var engine = app.Services.GetRequiredService<RoomService>();
             ValueTask<Caller?> Authenticate(Microsoft.AspNetCore.Http.HttpContext ctx) =>
                 ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null);
