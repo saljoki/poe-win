@@ -125,7 +125,7 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
   - Claude's `system/init` listing exactly `mcp_servers` `[poe]` (connected), with tools limited to `mcp__poe__room_evidence`, `mcp__poe__room_message` and `EndConversation`;
   - Codex `mcp_tool_call` items for server `poe` and a pilot tool only.
 
-  Any other tool event stays `provider.failure`. Grok's `session/request_permission` may be allowed only for `poe` pilot tools.
+  Any other tool event stays `provider.tool_call`. Built: see [room tools in a transcript](providers.md#room-tools-in-a-transcript). Grok's `session/request_permission` may be allowed only for `poe` pilot tools.
 - **C21 (Linux):** tools stay off on the Linux host until it has per-seat account isolation equivalent to the Windows seats.
 
 ### The host's listener
@@ -139,7 +139,7 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
 
 `ToolTurn.Seat` composes a Claude or Codex launch and runs `ToolMount.Check` on the result. A refusal returns no launch.
 
-**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. **Still missing for a live seat:** the seat runtime accepts only the fixed launch without tools, the transcript reader refuses every tool event, and the owner has not approved the pilot below.
+**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. **Still missing for a live seat:** the seat runtime accepts only the fixed launch without tools, so nothing gives the transcript reader its `MountedTools`, and the owner has not approved the pilot below.
 
 Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --tool-listener`.
 

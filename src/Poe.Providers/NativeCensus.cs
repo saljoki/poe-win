@@ -9,6 +9,9 @@ namespace Poe.Providers;
 // missing or not of its documented type is null. providers.md cites the documentation for each field.
 internal sealed record ClaudeInit(string? Version, ImmutableArray<string>? Tools, ImmutableArray<string>? McpServers, string? KeySource)
 {
+    // Every listed server says it is connected. Only a turn with room tools reads it.
+    internal bool McpConnected { get; private init; }
+
     const int MaxEntries = 256;
 
     internal static ClaudeInit From(JsonElement row) => new(
@@ -16,7 +19,11 @@ internal sealed record ClaudeInit(string? Version, ImmutableArray<string>? Tools
         Strings(row, "tools", item => item.ValueKind == JsonValueKind.String ? item.GetString() : null),
         Strings(row, "mcp_servers", item => item.ValueKind == JsonValueKind.Object && item.TryGetProperty("name", out var name) &&
             name.ValueKind == JsonValueKind.String ? name.GetString() : null),
-        Text(row, "apiKeySource"));
+        Text(row, "apiKeySource"))
+    {
+        McpConnected = row.TryGetProperty("mcp_servers", out var servers) && servers.ValueKind == JsonValueKind.Array &&
+            servers.EnumerateArray().All(server => server.ValueKind == JsonValueKind.Object && Text(server, "status") == "connected")
+    };
 
     static string? Text(JsonElement row, string name) =>
         row.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
@@ -42,6 +49,9 @@ internal sealed record ClaudeInit(string? Version, ImmutableArray<string>? Tools
 internal sealed record NativeCensus(int Lines, int MalformedLines, ImmutableSortedDictionary<string, int> Events,
     ImmutableSortedDictionary<string, int> Items, int ToolCalls, ClaudeInit? Init)
 {
+    // How many of ToolCalls are the room tools this turn was started with. Every other one refuses the turn.
+    internal int MountedCalls { get; private init; }
+
     internal const int MaxKeys = 32;
     internal static readonly JsonDocumentOptions Options = new() { AllowDuplicateProperties = true, MaxDepth = 64 };
     static readonly Regex KeyShape = new(@"\A[A-Za-z0-9._/-]{1,64}\z", RegexOptions.CultureInvariant);
@@ -64,7 +74,7 @@ internal sealed record NativeCensus(int Lines, int MalformedLines, ImmutableSort
 
     // The kept bytes of standard output, decoded leniently: invalid UTF-8 becomes U+FFFD and a line cut
     // at the bound is one malformed line.
-    internal static NativeCensus Of(NativeFamily family, byte[] kept) => Of(family, Lenient.GetString(kept));
+    internal static NativeCensus Of(NativeFamily family, byte[] kept, MountedTools? mounted = null) => Of(family, Lenient.GetString(kept), mounted);
 
     // Every value of every member called name: with repeated members, each one counts.
     static IEnumerable<JsonElement> All(JsonElement value, string name) =>
@@ -72,11 +82,26 @@ internal sealed record NativeCensus(int Lines, int MalformedLines, ImmutableSort
     static IEnumerable<string> Strings(JsonElement value, string name) =>
         All(value, name).Where(v => v.ValueKind == JsonValueKind.String).Select(v => v.GetString()!);
 
-    internal static NativeCensus Of(NativeFamily family, string stdout)
+    // The value of a member that is there exactly once and is text. A call is recognised as a room tool only by such
+    // members, so a repeated name cannot hide another tool behind an accepted one.
+    static string? Only(JsonElement value, string name) =>
+        All(value, name).ToArray() is [{ ValueKind: JsonValueKind.String } only] ? only.GetString() : null;
+
+    // A Claude block or progress event of a room tool: the call itself, or something that names a call seen before.
+    static bool ClaudeMounted(JsonElement row, JsonElement block, MountedTools mounted, HashSet<string> calls) =>
+        (Only(row, "type"), Only(block, "type")) switch
+        {
+            ("assistant", "tool_use") => mounted.Claude(Only(block, "name")) && Only(block, "id") is { } id && calls.Add(id),
+            ("user", "tool_result") => Only(block, "tool_use_id") is { } id && calls.Contains(id),
+            _ => false
+        };
+
+    internal static NativeCensus Of(NativeFamily family, string stdout, MountedTools? mounted = null)
     {
         var events = new SortedDictionary<string, int>(StringComparer.Ordinal);
         var items = new SortedDictionary<string, int>(StringComparer.Ordinal);
-        int lines = 0, malformed = 0, tools = 0;
+        int lines = 0, malformed = 0, tools = 0, accepted = 0;
+        var calls = new HashSet<string>(StringComparer.Ordinal);
         ClaudeInit? init = null;
         using var reader = new StringReader(stdout);
         while (reader.ReadLine() is { } line)
@@ -99,7 +124,13 @@ internal sealed record NativeCensus(int Lines, int MalformedLines, ImmutableSort
                 if (family == NativeFamily.Claude)
                 {
                     if (key == "system/init" && init == null) init = ClaudeInit.From(row);
-                    if (types.Any(t => ClaudeToolEvents.Contains(t))) tools++;
+                    if (types.Any(t => ClaudeToolEvents.Contains(t)))
+                    {
+                        tools++;
+                        if (mounted != null && Only(row, "type") == "tool_progress" && mounted.Claude(Only(row, "tool_name")) &&
+                            Only(row, "tool_use_id") is { } running && calls.Contains(running) &&
+                            All(row, "parent_tool_use_id").All(parent => parent.ValueKind == JsonValueKind.Null)) accepted++;
+                    }
                     if (types.Any(t => t is "assistant" or "user"))
                     {
                         if (All(row, "parent_tool_use_id").Any(parent => parent.ValueKind != JsonValueKind.Null)) tools++;
@@ -111,7 +142,9 @@ internal sealed record NativeCensus(int Lines, int MalformedLines, ImmutableSort
                                         var blockTypes = Strings(block, "type").ToList();
                                         if (blockTypes.Count == 0) continue;
                                         Count(items, blockTypes[0]);
-                                        if (blockTypes.Any(ClaudeToolBlock)) tools++;
+                                        if (!blockTypes.Any(ClaudeToolBlock)) continue;
+                                        tools++;
+                                        if (mounted != null && ClaudeMounted(row, block, mounted, calls)) accepted++;
                                     }
                     }
                 }
@@ -121,12 +154,14 @@ internal sealed record NativeCensus(int Lines, int MalformedLines, ImmutableSort
                         var itemTypes = Strings(item, "type").ToList();
                         if (itemTypes.Count == 0) continue;
                         Count(items, itemTypes[0]);
-                        if (itemTypes.Any(t => CodexToolItems.Contains(t))) tools++;
+                        if (!itemTypes.Any(t => CodexToolItems.Contains(t))) continue;
+                        tools++;
+                        if (mounted != null && Only(item, "type") == "mcp_tool_call" && mounted.Codex(Only(item, "server"), Only(item, "tool"))) accepted++;
                     }
             }
         }
         return new(lines, malformed, events.ToImmutableSortedDictionary(StringComparer.Ordinal),
-            items.ToImmutableSortedDictionary(StringComparer.Ordinal), tools, init);
+            items.ToImmutableSortedDictionary(StringComparer.Ordinal), tools, init) { MountedCalls = accepted };
     }
 
     // Type names come from the client. Each key is bounded in length and shape, and the number of keys
