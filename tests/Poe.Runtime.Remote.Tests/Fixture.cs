@@ -141,6 +141,9 @@ internal sealed class Folder : IDisposable
 {
     internal readonly string Root = Directory.CreateTempSubdirectory("poe-remote-").FullName;
     internal string File(string name) => Path.Combine(Root, name);
+    // The room store accepts only a private folder, which on Windows means an access list of its own.
+    DirectoryInfo? rooms;
+    internal string Rooms() => (rooms ??= FixtureDirectory.Create()).FullName;
     // What a crash at this moment would leave on the disk: every commit so far, and nothing else.
     internal static string Crash(string database, string copy)
     {
@@ -148,7 +151,7 @@ internal sealed class Folder : IDisposable
         if (System.IO.File.Exists(database + "-wal")) System.IO.File.Copy(database + "-wal", copy + "-wal");
         return copy;
     }
-    public void Dispose() => Directory.Delete(Root, recursive: true);
+    public void Dispose() { rooms?.Delete(true); Directory.Delete(Root, recursive: true); }
 }
 
 internal sealed class Authority : IRemoteTurnAuthority

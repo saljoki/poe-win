@@ -220,9 +220,7 @@ internal static class ResourceChecks
         var localAgent = Rig.Agent with { AgentId = Guid.NewGuid(), ProviderId = Guid.NewGuid(), ExecutionProfile = "fixture.local" };
         var local = new Provider(localAgent) { Answer = (_, _) => Task.FromResult(Provider.Text("local position")) };
         rig.Provider.Answer = (_, _) => Task.FromResult(Provider.Text("remote position"));
-        var data = Directory.CreateDirectory(rig.Folder.File("rooms"));
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(data.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        using var store = new SqliteRoomStore(data.FullName, rig.Clock);
+        using var store = new SqliteRoomStore(rig.Folder.Rooms(), rig.Clock);
         var caller = new Caller(Guid.NewGuid());
         var service = new RoomService(store, new Permit(), [(Rig.Agent, rig.Seat()), (localAgent, local)], "fixture.1", c => c == caller, Rig.Screen, rig.Clock);
         var room = await service.CreateRoomAsync(caller, new(Guid.NewGuid(), null, "Remote seat", RoomMode.Roundtable,
