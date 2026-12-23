@@ -26,7 +26,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
 
     internal static async Task<SyntheticWorkspace> StartAsync(Caller owner, Uri origin, CancellationToken cancellation,
         SyntheticWorkspaceHooks? hooks = null, Func<string>? openToolDirectory = null, string? liveDirectory = null,
-        Func<string>? openSessionDirectory = null)
+        Func<string>? openSessionDirectory = null, bool connectors = false)
     {
         var clock = hooks?.Clock ?? TimeProvider.System;
         var capabilities = SyntheticTurnAuthority.Capabilities;
@@ -62,7 +62,8 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var authority = new SyntheticTurnAuthority(owner, spec, inventory, usage, agents.Select(a => (a.Entry, a.Pin)), grants, deadline, clock);
         var planner = agents[0];
         var turns = new SyntheticTurns(spec, mode, authority, clock, openToolDirectory is null ? null :
-            () => new SyntheticToolTurn(openToolDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, clock));
+            () => new SyntheticToolTurn(openToolDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, clock),
+            connectors ? new SyntheticConnector(owner, spec, planner.Pin, planner.Entry.Revision, clock) : null);
         var log = new SyntheticPeerLog((settlement, _) => turns.Settle(settlement),
             (settlement, state) => hooks?.AfterSettlement?.Invoke(state, usage.Totals(project, BudgetDimension.Room, spec.RoomId), settlement));
         var brief = new Message(Guid.NewGuid(), spec.RoomId, 1, SenderKind.Operator, owner.ActorId, [], MessageKind.Question,
@@ -94,16 +95,18 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var usageSummary = new UsageStatusSummary(UsageStates.Unknown, null, null, 0, 1,
             $"{totals.UnavailableTurns} synthetic turns without provider token measurements.");
         const string disabled = "Disabled in the synthetic room.";
+        string connect = connectors ? "One synthetic connector page, read for the Planner. No network, account or remote access." : disabled;
         var summary = new WorkspaceOverview(1, [.. WorkspaceSurfaces.All.Select(s =>
-            new SurfaceDescriptor(s, char.ToUpperInvariant(s[0]) + s[1..], s == WorkspaceSurfaces.Collaborate,
-                s == WorkspaceSurfaces.Collaborate ? "Synthetic room completed." : disabled))],
+            new SurfaceDescriptor(s, char.ToUpperInvariant(s[0]) + s[1..],
+                s == WorkspaceSurfaces.Collaborate || connectors && s == WorkspaceSurfaces.Connect, s switch {
+                    WorkspaceSurfaces.Collaborate => "Synthetic room completed.", WorkspaceSurfaces.Connect => connect, _ => disabled }))],
             capabilities, [spec.Strategy.Code], [.. agents.Select(a => new WorkspaceAgentSummary(
                 a.AgentId, a.Role, a.Pin.ExecutionProfile, "ready", capabilities, a.Entry.Enabled, "permitted"))],
             [new(spec.RoomId, spec.Title, spec.Strategy.Code, "completed", 1, spec.Limits.MaxRounds,
                 completed.Count, spec.Limits.MaxTurns, 0, state.Unresolved(agents[0].AgentId).Length)],
             usageSummary, new(false, disabled, [], []), new(false, disabled, 0, usageSummary),
-            new(false, disabled, "project-memory", false, "C29"), new(false, disabled, true, false, false,
-                origin.GetLeftPart(UriPartial.Authority), [], []));
+            new(false, disabled, "project-memory", false, "C29"), new(connectors, connect, true, false, false,
+                origin.GetLeftPart(UriPartial.Authority), [], connectors ? [SyntheticConnector.Descriptor.DisplayName + " (synthetic)"] : []));
         var reportOrigin = new ArtifactOrigin(project, spec.RoomId, completed[^1].Item.ItemId, ArtifactKind.Report);
         var live = liveDirectory is null ? null : new SyntheticLiveSessions(liveDirectory, owner, spec,
             planner.Pin, planner.Entry.Revision, clock);
@@ -133,7 +136,8 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
                 assessments.Select(m => m.SenderId).Distinct().Count() != 3 ||
                 assessments.Any(m => m.Kind != MessageKind.Proposal || m.Visibility != Visibility.Room || m.TurnId is null))
                 return new(TurnStatus.Denied, null, null, "host.assessments_incomplete", []);
-            return result with { Answer = result.Answer + " " + string.Join(" | ", assessments.Select(m => m.Content)) };
+            string answer = result.Answer + " " + string.Join(" | ", assessments.Select(m => m.Content));
+            return result with { Answer = request.Context.Messages.Any(m => m.SenderKind == SenderKind.System) ? answer + SyntheticConnector.Read : answer };
         }
     }
 

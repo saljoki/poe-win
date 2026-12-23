@@ -97,6 +97,14 @@
           "Poe.Contracts": "[1.0.0, )"
         }
       },
+      "poe.connectors": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Collaboration.Channels": "[1.0.0, )",
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Policy": "[1.0.0, )"
+        }
+      },
       "poe.contracts": {
         "type": "Project"
       },
