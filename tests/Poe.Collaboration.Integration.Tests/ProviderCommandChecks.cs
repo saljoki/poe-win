@@ -61,7 +61,7 @@ internal static class ProviderCommandChecks
         Check(Run(provider, "record-sha256", record) is { Exit: 0, Error: "" } digest && digest.Out == Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(valid))) + Environment.NewLine,
             $"{provider} record-sha256: the digest of a valid record");
         Check(Run(provider, "record-sha256", malformed) is { Exit: 1, Out: "" } bad && bad.Error == "Invalid enrollment record." + Environment.NewLine &&
-            Run(provider, "record-sha256", missing) is { Exit: 1, Out: "" } none && none.Error == "Cannot read the enrollment record: it is missing, in use, a link or not a regular file." + Environment.NewLine,
+            Run(provider, "record-sha256", missing) is { Exit: 1, Out: "" } none && none.Error == "Cannot read the enrollment record: it is missing, in use, a link, not a regular file or closed to this account." + Environment.NewLine,
             $"{provider} record-sha256: a malformed or missing record is one short line and exit 1");
         string signature = OperatingSystem.IsWindows() ? "candidate.signature-unsigned" : "candidate.signature-not-available";
         Check(Run([provider, "pin-candidate", exe, version, .. last]) is { Exit: 1, Error: "" } candidate && candidate.Out.Contains(signature, StringComparison.Ordinal),
@@ -69,14 +69,21 @@ internal static class ProviderCommandChecks
         Check(new[] { Run(provider, "enrollment-check", home), Run([provider, "draft-record", home, .. answers]) }
             .All(r => r is { Exit: 1, Out: "" } && r.Error == "Run this as the seat account, with that account's own profile directory." + Environment.NewLine),
             $"{provider}: another account's profile is refused");
-        // Windows takes the profile directory from the account's token, so only its refusal can be shown there.
-        if (OperatingSystem.IsWindows()) { Console.WriteLine($"SKIP provider commands: {provider} enrollment-check on a fixture profile needs HOME"); return; }
-        var saved = new[] { "HOME", variable }.Select(name => (name, Environment.GetEnvironmentVariable(name))).ToArray();
+        var saved = new[] { "HOME", "USERPROFILE", variable }.Select(name => (name, Environment.GetEnvironmentVariable(name))).ToArray();
         try
         {
+            // On Windows this also shows that the profile comes from the account's token: one that came from the variable would
+            // give the line above instead. Refused before anything in the real profile is read.
+            string own = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            Environment.SetEnvironmentVariable("USERPROFILE", home);
+            Check(new[] { Run(provider, "enrollment-check", own), Run([provider, "draft-record", own, .. answers]) }
+                .All(r => r is { Exit: 1, Out: "" } && r.Error == "These are another account's variables. Open the seat account's window without its caller's environment." + Environment.NewLine),
+                $"{provider}: another account's variables are refused");
+            if (OperatingSystem.IsWindows()) { Console.WriteLine($"SKIP provider commands: {provider} enrollment-check on a fixture profile needs HOME"); return; }
+            Environment.SetEnvironmentVariable("USERPROFILE", null);
             Environment.SetEnvironmentVariable("HOME", home);
             Environment.SetEnvironmentVariable(variable, Canary + "-key");
-            Check(Run(provider, "enrollment-check", home) is { Exit: 1, Error: "" } report && report.Out.Contains("client-not-verified", StringComparison.Ordinal) && report.Out.Contains(variable, StringComparison.Ordinal) &&
+            Check(Run(provider, "enrollment-check", home) is { Exit: 1 } report && report.Error == $"Examining {home}. This must be the seat account's profile." + Environment.NewLine && report.Out.Contains("client-not-verified", StringComparison.Ordinal) && report.Out.Contains(variable, StringComparison.Ordinal) &&
                 report.Out.Contains("profile-clean", StringComparison.Ordinal), $"{provider} enrollment-check: this account's variables are named, and with no reviewed pin it exits 1");
             Check(Run([provider, "draft-record", home, .. answers]) is { Exit: 1, Out: "" } draft && draft.Error.Contains("No record: the enrollment check failed.", StringComparison.Ordinal),
                 $"{provider} draft-record: with no reviewed pin nothing is drafted");

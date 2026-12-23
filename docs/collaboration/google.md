@@ -8,7 +8,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 364 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 372 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
 | One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
@@ -234,18 +234,24 @@ $version = [IO.File]::ReadAllText('C:\Program Files\PoeWin\state\version')
 "C:\Program Files\PoeWin\$version\PoeWin.exe"
 ```
 
-In each window you use, set `$poe` to that path. Then run:
+In each window you use, set `$poe` to that path, and set it again after you install another build: the old version folder stays, with the old pin and approvals. Then run:
 
 ```powershell
 & $poe rooms-provider antigravity <command> …
 ```
 
-`enrollment-check` and `draft-record` run **as the seat account**, with that account's own profile directory (`$env:USERPROFILE`). They examine the environment variables of the account that runs them, so they refuse any other account. `pin-candidate` and `record-sha256` can run as the administrator.
+`enrollment-check` and `draft-record` run **as the seat account**, because they examine the profile and the variables of the account that runs them:
+- Sign in as that account, or open its window with `runas /user:<seat> powershell`. Do not add `/env`: it carries your own variables into the window, and the commands refuse them.
+- A `runas` window starts in a folder that the account cannot write to. Change to its profile directory first.
+- Type the seat's profile directory in full, for example `C:\Users\<seat>`. The commands refuse a directory that is not the running account's own. Do not type `$env:USERPROFILE`: in the administrator's window it names the administrator's directory, which the commands would accept and could report as clean.
+- Both commands print the directory they examine on standard error. Check that it is the seat's, and leave that line out of the PR: it holds the account's name.
+
+`pin-candidate` and `record-sha256` can run as the administrator. A file name without a folder is looked for in the window's current folder.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Done: the candidate is ready for review, no finding failed, or the record or digest was printed |
-| 1 | Refused or failed. The JSON gives the fixed codes. If there is no JSON, one short line says which input could not be used, without its path or content |
+| 1 | Refused or failed. The JSON gives the fixed codes. If there is no JSON, one short line gives the reason, without a path or content |
 | 2 | Wrong arguments. The usage is printed and nothing is read |
 
 ### 1. Dedicated account and official sign-in
@@ -267,10 +273,11 @@ In each window you use, set `$poe` to that path. Then run:
 3. Run `pin-candidate <full path to agy.exe> version.txt manifest.json`. The exit code is 0 only when the candidate is ready for review.
 
 The candidate refuses with a fixed code in each of these cases:
-- the path is relative or not canonical, a link or not a regular file;
+- the path is relative, not canonical, on a network share or reached through a link;
+- the file is missing, in use, closed to your account or not a regular file;
 - the file is empty;
 - the version output is not exactly one version;
-- the manifest is missing or malformed, or its version or SHA-512 does not match;
+- the manifest is malformed, or its version or SHA-512 does not match;
 - the Authenticode signature is missing or does not verify (checked offline);
 - the signer is not **Google LLC**.
 
@@ -278,26 +285,26 @@ The signer, its subject and thumbprint, and whether the signature is timestamped
 
 Google's pages do not name the signer. A third-party analysis ([Origin](https://www.originhq.com/research/a-morning-reversing-antigravity)) reports a valid Google LLC signature and describes the manifest as `{version, url, sha512}`. Both are for the reviewer to confirm on the real file. If the manifest's SHA-512 turns out to cover an installer or archive rather than `agy.exe`, every candidate is refused and the route stays off until this package is changed in a reviewed PR.
 
-Open a PR in this package that sets `AntigravityClientPin.Pinned` to the candidate's `pinSource` line, with the candidate JSON in the body. The reviewer re-checks the hashes against the manifest and the signer. The pin is effective only once that PR merges. Nothing reads a candidate at runtime.
+Open a PR in this package that sets `AntigravityClientPin.Pinned` to the candidate's `pinSource` line, with the candidate JSON in the body. The JSON holds the full path of the executable, and so the seat account's name. You may blank that path in the PR: the pin does not use it. The reviewer re-checks the hashes against the manifest and the signer. The pin is effective only once that PR merges and a build that contains it is installed. Nothing reads a candidate at runtime.
 
 The CLI updates itself in the background. After any update, the launch check refuses with `antigravity.client-unrecognised` until this step is repeated.
 
 ### 3. Enrollment check and record
 
-1. As the seat account, run `enrollment-check <seat profile directory>`. Every finding must be `pass` or `attest`.
+1. Install a build that contains the pin. As the seat account, run `enrollment-check <seat profile directory>`. Every finding must be `pass` or `attest`.
 
    | Finding | Meaning |
    | --- | --- |
-   | `client.pin` | The reviewed pin exists |
+   | `client.pin` | A reviewed pin is compiled into this build. The installed `agy.exe` is not examined here: every launch checks it against the pin |
    | `profile.settings` | The deny-by-default profile rules; a failure names the refused entry |
    | `settings.credits` | `useG1Credits` absent or false; no `gcp`, `modelProvider` or `customModelsConfig` |
    | `environment` | Forbidden variable names, never their values |
    | `tools` | Strict permissions and every tool family denied per turn |
    | `billing.plan`, `billing.login-method`, `billing.overages`, `managed-config` | The client cannot prove these, so the operator attests them in the record |
 
-2. Wait until C27's seat runtime review is approved and bound as `AntigravityApprovals.Current.RuntimeReview`.
-3. As the seat account, run `draft-record <seat profile directory> google-ai-pro google-account never > record.json` (or `google-ai-ultra`). Windows PowerShell 5.1 saves `>` output as UTF-16, which the record check refuses, so use PowerShell 7 or Command Prompt.
-4. As the administrator, copy that file to the protected operator directory. Never edit it by hand afterwards.
+2. Wait until C27's seat runtime review is approved and bound as `AntigravityApprovals.Current.RuntimeReview`, then install a build that contains it. Until then `draft-record` gives no record, because that record could never be accepted.
+3. As the seat account, run `draft-record <seat profile directory> google-ai-pro google-account never > record.json` (or `google-ai-ultra`). Use PowerShell 7 (`pwsh`) for this step: Windows PowerShell 5.1 saves `>` output as UTF-16, which the record check refuses.
+4. As the administrator, copy that file to the protected operator directory. Do not edit it, except to add the pilot evidence (step 4).
 5. Run `record-sha256 <record>` on the copy.
 6. Open a PR that sets `AntigravityApprovals.Current.EnrollmentRecordSha256` to that digest. Put the record, the enrollment check output and the screenshots from step 1 in the PR body.
 7. The reviewer confirms that the attestations match the evidence. Only then does `EvaluatePilot` report `Eligible`.
@@ -342,7 +349,7 @@ The CLI updates itself in the background. After any update, the launch check ref
 - any prompt for a Cloud project, an API key or a purchase.
 
 **After a clean pilot:**
-1. Add `"pilot":{"runUtc":"…Z","reportedModel":"gemini-4-neon-high","creditsBefore":N,"creditsAfter":N}` to the record.
+1. In the record, replace `"pilot":null` with `"pilot":{"runUtc":"…Z","reportedModel":"gemini-4-neon-high","creditsBefore":N,"creditsAfter":N}`. Save it as UTF-8 without a byte order mark. A second `pilot` beside the first is refused.
 2. Run `record-sha256`.
 3. Open the review PR that replaces the digest.
 
@@ -357,7 +364,7 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 364 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 372 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
 
 - parity with the overnight adapter on 49 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;
@@ -369,7 +376,7 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 - client pinning (self-update, manifest hash, links), the enrollment record (every item, pilot credits, strict parsing), the C27 handoff (pilot eligibility can never supply a routine seat, checked over every friend-visible member) and the per-launch plan's order and refusals;
 - the executable path (fully qualified, canonical, no linked ancestor; relative, non-canonical and linked paths refused), the build step's namespace guard run through MSBuild on bad input, case-insensitive variable names, the record and manifest size bounds;
 - the reviewed-pin mechanism (no public call takes a pin or approvals, the pin and approvals types' own members included), the operator pin candidate, real Authenticode on Windows, the enrollment check and draft record, the reviewed billing attestation, and the overnight regression guard;
-- the operator commands: arguments, exit codes, unusable files, another account's profile, and that nothing is changed and no value, credential or path of a failed file is printed. A candidate that is ready for review is shown with a synthetic signature only: the real one can be shown only on Windows, with Google's build.
+- the operator commands: arguments, exit codes, unusable files, another account's profile or variables, a build without both reviews, and that nothing is changed, no value or credential is printed, and no one-line failure message holds a path. A candidate that is ready for review is shown with a synthetic signature only: the real one can be shown only on Windows, with Google's build.
 
 `tests/Poe.Collaboration.Integration.Tests` checks the same commands through `PoeWin`. To try a change to them without publishing the exe, add `-- <command> …` to the command above.
 

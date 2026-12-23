@@ -199,18 +199,24 @@ $version = [IO.File]::ReadAllText('C:\Program Files\PoeWin\state\version')
 "C:\Program Files\PoeWin\$version\PoeWin.exe"
 ```
 
-In each window you use, set `$poe` to that path. Then run:
+In each window you use, set `$poe` to that path, and set it again after you install another build: the old version folder stays, with the old pin and approvals. Then run:
 
 ```powershell
 & $poe rooms-provider grok <command> …
 ```
 
-`enrollment-check` and `draft-record` run **as the seat account**, with that account's own profile directory (`$env:USERPROFILE`). They examine the environment variables of the account that runs them, so they refuse any other account. `pin-candidate` and `record-sha256` can run as the administrator.
+`enrollment-check` and `draft-record` run **as the seat account**, because they examine the profile and the variables of the account that runs them:
+- Sign in as that account, or open its window with `runas /user:<seat> powershell`. Do not add `/env`: it carries your own variables into the window, and the commands refuse them.
+- A `runas` window starts in a folder that the account cannot write to. Change to its profile directory first.
+- Type the seat's profile directory in full, for example `C:\Users\<seat>`. The commands refuse a directory that is not the running account's own. Do not type `$env:USERPROFILE`: in the administrator's window it names the administrator's directory, which the commands would accept and could report as clean.
+- Both commands print the directory they examine on standard error. Check that it is the seat's, and leave that line out of the PR: it holds the account's name.
+
+`pin-candidate` and `record-sha256` can run as the administrator. A file name without a folder is looked for in the window's current folder.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Done: the candidate is ready for review, no finding failed, or the record or digest was printed |
-| 1 | Refused or failed. The JSON gives the fixed codes. If there is no JSON, one short line says which input could not be used, without its path or content |
+| 1 | Refused or failed. The JSON gives the fixed codes. If there is no JSON, one short line gives the reason, without a path or content |
 | 2 | Wrong arguments. The usage is printed and nothing is read |
 
 ### 1. Dedicated account and official sign-in
@@ -231,7 +237,8 @@ In each window you use, set `$poe` to that path. Then run:
 2. Note the model the client reports, for example from `grok` `/model`.
 3. Optionally, save xAI's published `.sha256` for the build.
 4. Run `pin-candidate <full path to grok.exe> version.txt <model> [<file>.sha256]`. The exit code is 0 only when the candidate is ready for review. It refuses with a fixed code in each of these cases:
-   - the path is relative, not canonical, a link or not a regular file;
+   - the path is relative, not canonical, on a network share or reached through a link;
+   - the file is missing, in use, closed to your account or not a regular file;
    - the file is empty;
    - the version output does not hold exactly one x.y.z;
    - the model is malformed;
@@ -239,14 +246,14 @@ In each window you use, set `$poe` to that path. Then run:
    - the signature is unsigned or invalid;
    - the signer is not **X Corp.**, the signature has no timestamp, or the signer's whole distinguished name is not the installer's accepted signer (`C=US, ST=Texas, L=Bastrop, O=X Corp., CN=X Corp.`, compared as a set of type/value pairs with each value RFC 4514-escaped, so a value holding a separator cannot impersonate separate parts). These are the checks `install.ps1` makes (`Get-SignatureRefusal`: Valid, timestamped, accepted signer). The candidate reads the signer, subject and timestamp from the same WinVerifyTrust verification of the same held handle whose hash it records, before that verification is closed.
 
-Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with the candidate JSON in the body. The pin is effective only once that PR merges. After any `grok update`, the launch check refuses with `grok.client-unrecognised` until this step is repeated.
+Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with the candidate JSON in the body. The JSON holds the full path of the executable, and so the seat account's name. You may blank that path in the PR: the pin does not use it. The pin is effective only once that PR merges and a build that contains it is installed. After any `grok update`, the launch check refuses with `grok.client-unrecognised` until this step is repeated.
 
 ### 3. Enrollment check and record
 
-1. As the seat account, run `enrollment-check <seat profile directory>`. Every finding must be `pass` or `attest`.
-2. Wait until C27's Grok seat review is bound as `GrokApprovals.Current.RuntimeReview`.
-3. As the seat account, run `draft-record <seat profile directory> supergrok grok-login false false 0 unset > record.json` (or `x-premium-plus`, and `0` for the limit if you set one). Windows PowerShell 5.1 saves `>` output as UTF-16, which the record check refuses, so use PowerShell 7 or Command Prompt.
-4. As the administrator, copy that file to the protected operator directory. Do not edit it.
+1. Install a build that contains the pin. As the seat account, run `enrollment-check <seat profile directory>`. Every finding must be `pass` or `attest`. `client.pin` shows only that a reviewed pin is compiled into this build: the installed `grok.exe` is not examined here. Every launch checks it against the pin.
+2. Wait until C27's Grok seat review is bound as `GrokApprovals.Current.RuntimeReview`, then install a build that contains it. Until then `draft-record` gives no record, because that record could never be accepted.
+3. As the seat account, run `draft-record <seat profile directory> supergrok grok-login false false 0 unset > record.json` (or `x-premium-plus`, and `0` for the limit if you set one). Use PowerShell 7 (`pwsh`) for this step: Windows PowerShell 5.1 saves `>` output as UTF-16, which the record check refuses.
+4. As the administrator, copy that file to the protected operator directory. Do not edit it, except to add the pilot evidence (step 4).
 5. Run `record-sha256 <record>` on the copy.
 6. Open a PR that sets `GrokApprovals.Current.EnrollmentRecordSha256`, with the record, the check output and the dashboard screenshots in the body.
 
@@ -287,7 +294,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 - any prompt to buy credits or enable top-ups.
 
 **After a clean pilot:**
-1. Add `"pilot":{"runUtc":"…Z","reportedModel":"<pinned model>","weeklyPoolBefore":N,"weeklyPoolAfter":M}` to the record.
+1. In the record, replace `"pilot":null` with `"pilot":{"runUtc":"…Z","reportedModel":"<pinned model>","weeklyPoolBefore":N,"weeklyPoolAfter":M}`. Save it as UTF-8 without a byte order mark. A second `pilot` beside the first is refused.
 2. Run `record-sha256`.
 3. Open the review PR that replaces the digest.
 
@@ -300,14 +307,14 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 403 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 411 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;
 - the enrollment record (schema 2), the host references, the reviewed attestation, pilot versus routine evaluation and the seat factories;
 - the executable path (relative, non-canonical, linked ancestors refused), the installer's real output accepted and every variation refused, linked profile and turn ancestors, caps, factory-only grants, the build step's namespace guard run through MSBuild;
 - the pin check, the seat profile and turn directory, the per-launch plan, the operator pin candidate, the enrollment check and the draft record;
-- the operator commands: arguments, exit codes, unusable files, another account's profile, and that nothing is changed and no value, credential or path of a failed file is printed. A candidate that is ready for review is shown with a synthetic signature only: the real one can be shown only on Windows, with xAI's build.
+- the operator commands: arguments, exit codes, unusable files, another account's profile or variables, a build without both reviews, and that nothing is changed, no value or credential is printed, and no one-line failure message holds a path. A candidate that is ready for review is shown with a synthetic signature only: the real one can be shown only on Windows, with xAI's build.
 
 `tests/Poe.Collaboration.Integration.Tests` checks the same commands through `PoeWin`. To try a change to them without publishing the exe, add `-- <command> …` to the command above.
 

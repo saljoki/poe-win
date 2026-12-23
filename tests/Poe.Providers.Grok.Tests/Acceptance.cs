@@ -327,6 +327,9 @@ internal static class Acceptance
             ("supergrok", "grok-login", false, false, 1, null, clean, "a prepaid balance of one cent"), ("supergrok", "grok-login", false, false, 0, 500, clean, "a positive monthly limit"),
             ("supergrok", "grok-login", false, false, 0, null, keyed, "a check with failures") })
             check(GrokEnrollmentCheck.DraftRecord(report, plan, login, extra, topUp, balance, limit, now, Pin, Approvals) is null, "draft record: refused for " + name);
+        check(new[] { Approvals with { RuntimeReview = null }, Approvals with { PolicyReview = null } }.All(unbound =>
+                GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, null, now, Pin, unbound) is null),
+            "draft record: refused while either review is unbound, because containment could never match it");
         check(GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, 0, now, Pin, Approvals) is not null &&
               GrokEnrollmentCheck.DraftRecord(clean, "supergrok", "grok-login", false, false, 0, null, now) is null,
             "draft record: a zero monthly limit is accepted; the public call uses the compiled-in pin, so with none reviewed no record is drafted");
@@ -391,13 +394,15 @@ internal static class Acceptance
         bool untouched = true, bounded = true;
         var variables = new Hashtable { ["PATH"] = Canary + "-path", ["ACME_TOKEN"] = Canary + "-other" };
         string profile = home;
+        var approvals = Approvals;
+        TextWriter? broken = null;
         var signature = XCorp;
         (int Exit, string Out, string Error) Run(params string[] args)
         {
             var (output, error) = (new StringWriter(), new StringWriter());
             var before = Tree();
             long allocated = GC.GetAllocatedBytesForCurrentThread();
-            int exit = GrokOperatorCommands.Run(args, output, error, Pin, Approvals, (_, _) => signature, variables, profile);
+            int exit = GrokOperatorCommands.Run(args, broken ?? output, error, Pin, approvals, (_, _) => signature, variables, profile);
             bounded &= GC.GetAllocatedBytesForCurrentThread() - allocated < 8 << 20;
             untouched &= Tree().SequenceEqual(before);
             said += output + "\n" + error + "\n";
@@ -405,7 +410,10 @@ internal static class Acceptance
         }
         // One short line that names the argument, never its path or content.
         bool Failed((int Exit, string Out, string Error) r, string message) => r is { Exit: 1, Out: "" } && r.Error == message + Environment.NewLine;
-        const string Unreadable = ": it is missing, in use, a link or not a regular file.";
+        const string Unreadable = ": it is missing, in use, a link, not a regular file or closed to this account.";
+
+        // The one line that names a folder. It is not in the JSON or the record, which go into a pull request.
+        string examining = $"Examining {home}. This must be the seat account's profile." + Environment.NewLine;
 
         // None of the files named here exists, so reading one would answer "Cannot read" instead.
         string[] answers = ["draft-record", home, "supergrok", "grok-login", "false", "false", "0", "unset"];
@@ -427,6 +435,14 @@ internal static class Acceptance
         check(Refused("candidate.unreadable", "pin-candidate", missing, version, Model) && Refused("candidate.unreadable", "pin-candidate", dir, version, Model) &&
               Refused("candidate.version-unreadable", "pin-candidate", exe, large, Model) && Refused("candidate.published-invalid", "pin-candidate", exe, version, Model, large),
             "commands: pin-candidate exits 1 with the library's code for a missing executable, a folder, and an over-long version or digest file");
+        // A digest that was read but never compared, and a folder that is missing rather than a link.
+        string nowhere = Path.Combine(missing, "bin", "grok.exe");
+        check(new[] { missing, nowhere }.All(path => Refused("candidate.unreadable", "pin-candidate", path, version, Model, digest) && Refused("not-checked", "pin-candidate", path, version, Model, digest) &&
+                Refused("not-supplied", "pin-candidate", path, version, Model)) && !Run("pin-candidate", nowhere, version, Model).Out.Contains("candidate.path-linked", StringComparison.Ordinal) &&
+              Refused("not-checked", "pin-candidate", "grok.exe", version, Model, digest),
+            "commands: pin-candidate says that a supplied digest was not checked, and does not call a missing folder a link");
+        if (OperatingSystem.IsWindows())
+            check(Refused("candidate.path-not-absolute", "pin-candidate", @"\\localhost\none\grok.exe", version, Model), "commands: pin-candidate refuses a network path without looking for it");
         signature = GrokAuthenticodeResult.NotAvailable;
         check(Refused("candidate.signature-not-available", "pin-candidate", exe, version, Model), "commands: pin-candidate exits 1 where no signature can be checked");
         check(Failed(Run("pin-candidate", exe, missing, Model), "Cannot read the version output" + Unreadable) && Failed(Run("pin-candidate", exe, dir, Model), "Cannot read the version output" + Unreadable) &&
@@ -437,11 +453,11 @@ internal static class Acceptance
         using (new FileStream(Path.Combine(home, ".grok", "auth.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             var clean = Run("enrollment-check", home + Path.DirectorySeparatorChar);
-            check(clean is { Exit: 0, Error: "" } && clean.Out.Contains("\"noFailures\": true", StringComparison.Ordinal) && clean.Out.Contains("grok.session-present", StringComparison.Ordinal),
-                "commands: enrollment-check exits 0 for a clean seat without opening its session file");
+            check(clean.Exit == 0 && clean.Error == examining && clean.Out.Contains("the installed file is not examined here", StringComparison.Ordinal) && !clean.Out.Contains(home, StringComparison.Ordinal) && clean.Out.Contains("\"noFailures\": true", StringComparison.Ordinal) && clean.Out.Contains("grok.session-present", StringComparison.Ordinal),
+                "commands: enrollment-check exits 0 for a clean seat without opening its session file, says that it did not examine the client, and names the profile outside the JSON only");
         }
         variables["XAI_API_KEY"] = Canary + "-key";
-        check(Run("enrollment-check", home) is { Exit: 1, Error: "" } keyed && keyed.Out.Contains("remove: XAI_API_KEY", StringComparison.Ordinal), "commands: enrollment-check exits 1 and names a forbidden variable");
+        check(Run("enrollment-check", home) is { Exit: 1 } keyed && keyed.Error == examining && keyed.Out.Contains("remove: XAI_API_KEY", StringComparison.Ordinal), "commands: enrollment-check exits 1 and names a forbidden variable");
         check(Run(answers) is { Exit: 1, Out: "" } unclean && unclean.Error.Contains("remove: XAI_API_KEY", StringComparison.Ordinal) && unclean.Error.Contains("No record: the enrollment check failed.", StringComparison.Ordinal),
             "commands: draft-record on a failed check exits 1, with the findings on the error stream and nothing to save as a record");
         variables.Remove("XAI_API_KEY");
@@ -449,16 +465,38 @@ internal static class Acceptance
         check(new[] { Run("enrollment-check", home), Run(answers) }.All(r => Failed(r, "Run this as the seat account, with that account's own profile directory.")),
             "commands: another account's run is refused, because it would examine that account's variables");
         profile = home;
+        // `runas /env` gives the seat's process its caller's variables, in whatever case their names were set.
+        variables["UserProfile"] = Path.Combine(root, Canary + "-caller");
+        check(new[] { Run("enrollment-check", home), Run(answers) }.All(r => Failed(r, "These are another account's variables. Open the seat account's window without its caller's environment.")),
+            "commands: the seat account's run is refused when its variables belong to another account");
+        variables["UserProfile"] = home + Path.DirectorySeparatorChar;
+        check(Run("enrollment-check", home).Exit == 0, "commands: a USERPROFILE that names the seat's own profile passes");
+        variables.Remove("UserProfile");
 
         var drafted = Run(answers);
         File.WriteAllText(Path.Combine(dir, "saved.json"), drafted.Out);
         var hashed = Run("record-sha256", Path.Combine(dir, "saved.json"));
-        check(drafted is { Exit: 0, Error: "" } && GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(drafted.Out)) is { Plan: "supergrok", AdditionalUsageLimitCents: null } &&
+        check(drafted.Exit == 0 && drafted.Error == examining && GrokEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(drafted.Out)) is { Plan: "supergrok", AdditionalUsageLimitCents: null } &&
               hashed is { Exit: 0, Error: "" } && hashed.Out == Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(drafted.Out))) + Environment.NewLine,
             "commands: draft-record's output, saved as it is, is a record that record-sha256 accepts and hashes");
+        const string Pilot = "\"pilot\":{\"runUtc\":\"2026-12-09T12:00:00Z\",\"reportedModel\":\"" + Model + "\",\"weeklyPoolBefore\":90,\"weeklyPoolAfter\":80}";
+        check(Run("record-sha256", Put("piloted.json", drafted.Out.Replace("\"pilot\":null", Pilot))).Exit == 0 &&
+              Failed(Run("record-sha256", Put("twice.json", drafted.Out.Replace("\"pilot\":null", "\"pilot\":null," + Pilot))), "Invalid enrollment record."),
+            "commands: the pilot evidence takes the place of the drafted null; added beside it, the record is refused");
         check(Run(Answer(7, "0")).Exit == 0 && new[] { Answer(2, "supergrok-lite"), Answer(3, "api-key"), Answer(4, "true"), Answer(5, "true"), Answer(6, "1"), Answer(7, "500") }
-                .All(args => Failed(Run(args), "No record: an answer is not the subscription-only value the runbook gives.")),
+                .All(args => Run(args) is { Exit: 1, Out: "" } r && r.Error == examining + "No record: an answer is not the subscription-only value the runbook gives." + Environment.NewLine),
             "commands: draft-record exits 1 and prints no record for an answer that allows another route");
+        foreach (var unbound in new[] { Approvals with { RuntimeReview = null }, Approvals with { PolicyReview = null } })
+        {
+            approvals = unbound;
+            check(Run(answers) is { Exit: 1, Out: "" } early && early.Error == examining + "No record: this build does not bind both approved reviews. Install a build of the main that does." + Environment.NewLine,
+                "commands: draft-record exits 1 while the " + (unbound.RuntimeReview is null ? "runtime" : "policy") + " review is not bound, because that record could never be accepted");
+        }
+        approvals = Approvals;
+        broken = new FullDisk();
+        check(new[] { Run("enrollment-check", home), Run(answers) }.All(r => r.Exit == 1 && r.Error == examining + "Cannot write the output." + Environment.NewLine) &&
+              Failed(Run("record-sha256", record), "Cannot write the output."), "commands: output that cannot be written is not blamed on an input");
+        broken = null;
 
         check(Run("record-sha256", record).Exit == 0 && new[] { malformed, wide, large }.All(file => Failed(Run("record-sha256", file), "Invalid enrollment record.")) &&
               Failed(Run("record-sha256", missing), "Cannot read the enrollment record" + Unreadable) && Failed(Run("record-sha256", dir), "Cannot read the enrollment record" + Unreadable),
@@ -473,6 +511,9 @@ internal static class Acceptance
             "commands: no variable's value, session content, malformed record, other account or stack trace is printed");
         check(typeof(GrokOperatorCommands).Assembly.GetReferencedAssemblies().All(a => a.Name != "System.Diagnostics.Process"), "commands: this package cannot start a process");
     }
+
+    // Standard output on a full disk.
+    sealed class FullDisk : StringWriter { public override void WriteLine(string? value) => throw new IOException("CANARY-disk"); }
 
     // ---- Review round 2: executable path, the installer's real output, profile and turn-directory links, caps, factories ----
     static void Round2(string root, Action<bool, string> check)
