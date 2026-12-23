@@ -13,8 +13,9 @@ namespace PoeWin;
 // Independent protected C27 inputs. Only the host reads these records; they are never HTTP DTOs.
 internal sealed record OllamaEnrollmentRecord(int Version, OllamaInstallation Installation, AgentPolicyPin PolicyPin);
 internal sealed record OllamaTurnConsent(int Version, long RoomVersion, int OutputTokens, ApprovalRecord Decision);
+// Consent pins the operator's exact decision and room version. Another valid approval cannot carry the same admission.
 internal sealed record OllamaAdmission(OllamaInstallation Installation, OllamaPermit Permit, UsageScope Scope,
-    long GrantRevision, int Ceiling);
+    long GrantRevision, int Ceiling, OllamaTurnConsent Consent);
 
 // One instance per dispatch. The canonical engine request is checked against the stored C02 claim.
 internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolicyEngine policy, UsageLedger usage,
@@ -95,7 +96,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
             var permit = new OllamaPermit(pin.EnrollmentId, pin.Revision, room.RoomId, turnId, agentId, pin.Agent.ProviderId,
                 requestSha256, room.Classification, consent.OutputTokens, expiry);
             // C30 counts input and output. The adapter enforces the pin's whole-context upper bound before reservation.
-            return new(pin, permit, new(project, room.RoomId, pin.Agent.ProviderId), egress.GrantRevision, pin.ContextTokens);
+            return new(pin, permit, new(project, room.RoomId, pin.Agent.ProviderId), egress.GrantRevision, pin.ContextTokens, consent);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
@@ -105,7 +106,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
         var permit = expected.Permit;
         var current = Inspect(permit.AgentId, permit.TurnId, permit.RequestSha256);
         return current != null && current.Permit == permit && current.Scope == expected.Scope &&
-            current.GrantRevision == expected.GrantRevision && current.Ceiling == expected.Ceiling &&
+            current.GrantRevision == expected.GrantRevision && current.Ceiling == expected.Ceiling && current.Consent == expected.Consent &&
             PolicyDigest.Of("ollama-installation", current.Installation) == PolicyDigest.Of("ollama-installation", expected.Installation);
     }
 

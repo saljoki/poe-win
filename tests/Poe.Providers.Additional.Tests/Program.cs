@@ -113,6 +113,29 @@ foreach(var (body,status,code,name) in new[]{
     var rejected=await Decode(body);
     Check(rejected.Status==status && rejected.DiagnosticCode==code && rejected.Answer==null,name);
 }
+// A finished reply that is refused still used the tokens it reports.
+const string input="\"prompt_eval_count\":7,", output="\"eval_count\":5,";
+foreach(var (body,code,name) in new[]{
+    (terminal.Replace("\"content\"","\"tool_calls\":[],\"content\""),"reply.tools-refused","tool field"),
+    (terminal.Replace("\"assistant\"","\"system\""),"reply.invalid-terminal","role mismatch"),
+    (terminal.Replace("\"stop\"","\"other\""),"reply.invalid-terminal","unrecognized terminal reason"),
+    (terminal.Replace("\"done_reason\"","\"reason\""),"reply.invalid-terminal","missing terminal reason"),
+    (terminal.Replace("\"message\"","\"other\""),"reply.invalid-terminal","missing message"),
+    (terminal.Replace("\"answer\"","\"\""),"reply.invalid-terminal","empty answer"),
+    (terminal.Replace("\"answer\"","\""+new string('a',8193)+"\""),"reply.invalid-terminal","answer over the visible limit")})
+{
+    Check(await Decode(body.Insert(1,input+output)) is {Answer:null} complete && complete.DiagnosticCode==code && complete.Usage==new TokenUsage(7,5),
+        name+" keeps a complete token report");
+    foreach(var partial in new[]{input,output,input+"\"eval_count\":-1,",input+"\"eval_count\":null,",output+"\"prompt_eval_count\":\"7\","})
+        Check(await Decode(body.Insert(1,partial)) is {Usage:null} refused && refused.DiagnosticCode==code,name+" reports no usage from "+partial);
+}
+Check(await Decode(terminal.Insert(1,input+"\"eval_count\":378,")) is {DiagnosticCode:"reply.invalid-terminal"} over && over.Usage==new TokenUsage(7,378),
+    "output over the room grant is refused and still reported");
+foreach(var (body,name) in new[]{
+    (terminal.Replace("true","false"),"unfinished response"),
+    (terminal.Replace(LocalProvider.Model,"other"),"model mismatch"),
+    (terminal.Replace("\"done\":","\"error\":\"private\",\"done\":"),"error in final frame")})
+    Check(await Decode(body.Insert(1,input+output)) is {DiagnosticCode:"reply.invalid-terminal",Usage:null},name+" is no complete token report");
 Check((await Decode(terminal.Insert(1,$"\"prompt_eval_count\":{approved.ContextTokens-1},"))).Usage==new TokenUsage(approved.ContextTokens-1,null),"measured input below enrollment boundary accepted");
 Check((await Decode(terminal.Insert(1,"\"eval_count\":0,"))).Usage==new TokenUsage(null,0) &&
     (await Decode(terminal.Insert(1,"\"prompt_eval_count\":-1,"))).Status==TurnStatus.Failed &&

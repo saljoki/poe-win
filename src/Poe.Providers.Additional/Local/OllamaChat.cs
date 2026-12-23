@@ -122,23 +122,21 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
 
     TurnResult ReadReply(ReadOnlyMemory<byte> bytes,int outputBudget)
     {
-        TurnResult Invalid()=>Stop(TurnStatus.Failed,"reply.invalid-terminal");
+        TokenUsage? complete=null;
+        TurnResult Invalid()=>Stop(TurnStatus.Failed,"reply.invalid-terminal",complete);
         try
         {
             using var doc=JsonDocument.Parse(bytes,new JsonDocumentOptions{MaxDepth=16,AllowDuplicateProperties=false});
             var root=doc.RootElement;
             if (root.GetProperty("model").GetString()!=model || root.GetProperty("done").ValueKind!=JsonValueKind.True ||
                 root.TryGetProperty("error",out _)) return Invalid();
+            bool counted=TryCounter(root,"prompt_eval_count",out var input) & TryCounter(root,"eval_count",out var output);
+            // The enrolled model finished, so a reply refused below still reports what it used if both counts are there.
+            if (input!=null && output!=null) complete=new(input,output);
             var message=root.GetProperty("message");
             if (message.GetProperty("role").GetString()!="assistant") return Invalid();
-            if (message.TryGetProperty("tool_calls",out _)) return Stop(TurnStatus.Denied,"reply.tools-refused");
-            long? Counter(string name)
-            {
-                if (!root.TryGetProperty(name,out var field)) return null;
-                long count=field.GetInt64();
-                return count is >=0 and <=Wire.MaxExactInteger ? count : throw new FormatException();
-            }
-            var input=Counter("prompt_eval_count");var output=Counter("eval_count");
+            if (message.TryGetProperty("tool_calls",out _)) return Stop(TurnStatus.Denied,"reply.tools-refused",complete);
+            if (!counted) return Invalid();
             TokenUsage? usage=input!=null || output!=null?new(input,output):null;
             if (input>=contextTokens) return Stop(TurnStatus.Failed,"reply.context-truncated",usage);
             var reason=root.GetProperty("done_reason").GetString();
@@ -152,5 +150,14 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
         }
         catch(Exception e) when(e is JsonException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException or ContractException)
         {return Invalid();}
+    }
+
+    // An absent count is null. One that is present but unusable is false and also null.
+    static bool TryCounter(JsonElement root,string name,out long? count)
+    {
+        count=null;
+        if (!root.TryGetProperty(name,out var field)) return true;
+        if (field.ValueKind!=JsonValueKind.Number || !field.TryGetInt64(out long value) || value is <0 or >Wire.MaxExactInteger) return false;
+        count=value;return true;
     }
 }

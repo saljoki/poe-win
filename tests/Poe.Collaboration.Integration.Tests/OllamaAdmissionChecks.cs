@@ -109,7 +109,7 @@ internal static class OllamaAdmissionChecks
             usage.SetBudget(project, BudgetDimension.Provider, agent.ProviderId, installation.ContextTokens);
             var purported = new OllamaAdmission(installation, new(installation.EnrollmentId, installation.Revision, room.RoomId,
                 turn.TurnId, agent.AgentId, agent.ProviderId, digest, room.Classification, consent.OutputTokens, consent.Decision.ExpiresUtc),
-                new(project, room.RoomId, agent.ProviderId), rev, installation.ContextTokens);
+                new(project, room.RoomId, agent.ProviderId), rev, installation.ContextTokens, consent);
             bool refusedInspection = Inspect() is null;
             bool refusedReservation = !gate.ReserveFixtureDispatch(purported);
             var roomUsage = usage.Totals(project, BudgetDimension.Room, room.RoomId);

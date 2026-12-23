@@ -17,6 +17,13 @@ internal static class OllamaTurnChecks
     static readonly UsageTotals None = new(0, 0, 0, 0, 0), Open = new(0, 0, 0, 1, Ceiling),
         Kept = new(0, 0, 1, 0, Ceiling), Measured = new(13, 0, 0, 0, 13);
 
+    // Each leaves a valid approval behind, but not the one that was inspected.
+    static readonly (string Name, Action<World> Apply)[] Replacements =
+    [
+        ("a changed approval", w => w.Approve(18)), ("a new approval of the same limits", w => w.Approve(17)),
+        ("a later message and its new approval", w => { w.Post("a later message"); w.Approve(17); })
+    ];
+
     static void Check(bool pass, string name) => OllamaAdmissionChecks.Check(pass, name);
 
     internal static async Task RunAsync()
@@ -25,13 +32,14 @@ internal static class OllamaTurnChecks
         await Restart();
         await Refusals();
         Reservation();
+        Replaced();
         await Revocations();
         await Stops();
         await Transport();
         await LastBudget();
     }
 
-    // Timers run only when a check advances the clock.
+    // Timers run only when a check advances the clock, once at most for each advance. A one-shot timer never runs again.
     sealed class StepClock(Func<DateTimeOffset> now) : TimeProvider
     {
         readonly List<Step> steps = [];
@@ -39,20 +47,28 @@ internal static class OllamaTurnChecks
         public override DateTimeOffset GetUtcNow() => now();
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan due, TimeSpan period)
         {
-            var step = new Step(steps, callback, state, now() + due);
+            var step = new Step(steps, callback, state, now() + due, period);
             lock (steps) steps.Add(step);
             return step;
         }
         internal void Run()
         {
             Step[] ready;
-            lock (steps) ready = [.. steps.Where(s => s.Due <= now())];
+            lock (steps)
+            {
+                ready = [.. steps.Where(s => s.Due <= now())];
+                foreach (var step in ready) step.Due = step.Period > TimeSpan.Zero ? now() + step.Period : DateTimeOffset.MaxValue;
+            }
             foreach (var step in ready) step.Callback(step.State);
         }
-        sealed record Step(List<Step> Steps, TimerCallback Callback, object? State, DateTimeOffset Due) : ITimer
+        sealed class Step(List<Step> steps, TimerCallback callback, object? state, DateTimeOffset due, TimeSpan period) : ITimer
         {
+            internal readonly TimerCallback Callback = callback;
+            internal readonly object? State = state;
+            internal readonly TimeSpan Period = period;
+            internal DateTimeOffset Due = due;
             public bool Change(TimeSpan due, TimeSpan period) => throw new NotSupportedException();
-            public void Dispose() { lock (Steps) Steps.RemoveAll(s => ReferenceEquals(s, this)); }
+            public void Dispose() { lock (steps) steps.Remove(this); }
             public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
         }
     }
@@ -176,11 +192,17 @@ internal static class OllamaTurnChecks
             command.ExecuteNonQuery();
         }
 
-        internal static string Reply(int? input, string answer = "synthetic answer") => Http(JsonSerializer.Serialize(new Dictionary<string, object?>
+        internal static string Reply(int? input, string answer = "synthetic answer", int output = 4, bool tools = false)
         {
-            ["model"] = LocalProvider.Model, ["done"] = true, ["done_reason"] = "stop", ["eval_count"] = 4,
-            ["message"] = new { role = "assistant", content = answer }, [input.HasValue ? "prompt_eval_count" : "unmeasured"] = input
-        }));
+            var message = new Dictionary<string, object?> { ["role"] = "assistant", ["content"] = answer };
+            if (tools) message["tool_calls"] = Array.Empty<object>();
+            var reply = new Dictionary<string, object?>
+            {
+                ["model"] = LocalProvider.Model, ["done"] = true, ["done_reason"] = "stop", ["eval_count"] = output, ["message"] = message
+            };
+            if (input.HasValue) reply["prompt_eval_count"] = input;
+            return Http(JsonSerializer.Serialize(reply));
+        }
         static string Http(string body) =>
             $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {Encoding.UTF8.GetByteCount(body)}\r\n\r\n{body}";
 
@@ -251,6 +273,28 @@ internal static class OllamaTurnChecks
         using (var w = new World { Chat = World.Reply(9, "-----BEGIN PRIVATE KEY-----") })
             Check(await w.InvokeAsync() is { Status: TurnStatus.Denied, Answer: null, DiagnosticCode: "reply.sensitive" } && w.Spent(Measured),
                 "the host screen withholds a credential in the answer and the measured tokens are still charged");
+        foreach (var (name, chat, code) in new[]
+        {
+            ("a tool call", World.Reply(9, tools: true), "reply.tools-refused"), ("an empty answer", World.Reply(9, ""), "reply.invalid-terminal")
+        })
+        {
+            using var w = new World { Chat = chat };
+            var result = await w.InvokeAsync();
+            Check(result.Status != TurnStatus.Success && result.Answer is null && result.DiagnosticCode == code && w.Spent(Measured),
+                name + " is refused and its complete token report is charged");
+        }
+        using (var w = new World { Chat = World.Reply(null, tools: true) })
+            Check((await w.InvokeAsync()).DiagnosticCode == "reply.tools-refused" && w.Spent(Kept),
+                "a refused reply with an incomplete token report keeps the whole ceiling charged");
+        using (var w = new World { Chat = World.Reply(9, output: 200_000) })
+        using (var later = new World(w))
+        {
+            // Without the overrun this budget has room for a second turn.
+            later.Fund(3 * Ceiling);
+            Check((await w.InvokeAsync()).DiagnosticCode == "reply.invalid-terminal" && w.Spent(new(200_009, 0, 0, 0, 200_009)),
+                "output reported above the reservation is charged in full although the reply is refused");
+            Check((await later.InvokeAsync()).Status == TurnStatus.Denied && later.Opens == 0, "a reported overrun stops the next turn at the provider budget");
+        }
         using (var w = new World())
         {
             w.OnLedger("CREATE TEMP TRIGGER refuse_settlement BEFORE UPDATE ON turns BEGIN SELECT RAISE(ABORT, 'fixture'); END");
@@ -302,11 +346,12 @@ internal static class OllamaTurnChecks
             w.Advance(TimeSpan.FromMinutes(10));
             Check((await w.InvokeAsync()).Status == TurnStatus.TimedOut && w.Opens == 0 && w.Spent(None), "a turn past its deadline charges nothing");
         }
-        using (var w = new World())
+        foreach (var (name, change) in Replacements.Append(("a revoked grant", w => w.RevokeGrant())))
         {
-            w.OnLedger("CREATE TEMP TRIGGER revoke_fixture AFTER INSERT ON turns BEGIN SELECT fixture_action(); END", w.RevokeGrant);
+            using var w = new World();
+            w.OnLedger("CREATE TEMP TRIGGER change_fixture AFTER INSERT ON turns BEGIN SELECT fixture_action(); END", () => change(w));
             Check((await w.InvokeAsync()).Status == TurnStatus.Denied && w.Opens == 0 && w.Spent(Open),
-                "a grant revoked during the reservation opens nothing and leaves the charge for reconciliation");
+                name + " during the reservation opens nothing and leaves the charge for reconciliation");
         }
     }
 
@@ -329,8 +374,6 @@ internal static class OllamaTurnChecks
         Check(authority.TryReserve(Guid.NewGuid(), revision, turn, digest) is null && authority.TryReserve(id, revision + 1, turn, digest) is null &&
             authority.TryReserve(id, revision, Guid.NewGuid(), digest) is null && authority.TryReserve(id, revision, turn, new('0', 64)) is null &&
             w.Spent(None), "a reservation for any other selector charges nothing");
-        w.Approve(18);
-        Check(authority.TryReserve(id, revision, turn, digest) is null && w.Spent(None), "an approval changed after inspection charges nothing");
         var current = authority.Inspect(id, revision, turn, digest);
         using (var lease = authority.TryReserve(id, revision, turn, digest))
             Check(lease is not null && lease.Permit == current && !lease.Revoked.IsCancellationRequested && w.Spent(Open) &&
@@ -338,14 +381,30 @@ internal static class OllamaTurnChecks
                 authority.Resolve(Guid.NewGuid()) is null, "the lease carries the inspected permit, is issued once and serves only its own agent");
     }
 
+    static void Replaced()
+    {
+        foreach (var (name, change) in Replacements)
+        {
+            using var w = new World();
+            var digest = OllamaPermit.Digest(w.Turn);
+            var authority = w.Authority();
+            var pin = authority.Resolve(w.Turn.AgentId) ?? throw new InvalidOperationException("FAIL current Ollama enrolment");
+            bool TryReserve() { using var lease = authority.TryReserve(pin.EnrollmentId, pin.Revision, w.Turn.TurnId, digest); return lease is not null; }
+            bool inspected = authority.Inspect(pin.EnrollmentId, pin.Revision, w.Turn.TurnId, digest) is { OutputTokens: 17 };
+            change(w);
+            Check(inspected && !TryReserve() && w.Spent(None), name + " after inspection charges nothing");
+            Check(authority.Inspect(pin.EnrollmentId, pin.Revision, w.Turn.TurnId, digest) is not null && TryReserve() && w.Spent(Open),
+                name + " is itself valid once inspected");
+        }
+    }
+
     static async Task Revocations()
     {
         foreach (var (source, revoke) in new (string, Action<World>)[]
         {
             ("a revoked grant", w => w.RevokeGrant()), ("a paused room", w => w.PauseRoom()), ("a removed enrolment", w => w.RemoveEnrollment()),
-            ("a daemon enrolled again", w => w.EnrollRestartedDaemon()), ("a changed approval", w => w.Approve(18)),
-            ("a later room message", w => w.Post("a later message"))
-        })
+            ("a daemon enrolled again", w => w.EnrollRestartedDaemon()), ("a later room message", w => w.Post("a later message"))
+        }.Concat(Replacements))
         {
             using (var w = new World())
             {
@@ -362,7 +421,8 @@ internal static class OllamaTurnChecks
             using (var w = new World())
             {
                 w.OnChat = () => revoke(w);
-                Check(await w.InvokeAsync() is { Status: TurnStatus.Unknown, Answer: null, DiagnosticCode: "turn.unknown-no-retry" } && w.Asked && w.Spent(Kept),
+                Check(await w.InvokeAsync() is { Status: TurnStatus.Unknown, Answer: null, DiagnosticCode: "turn.unknown-no-retry" } && w.Asked &&
+                    w.Opens == 1 && w.Line!.Requests.Count == 2 && w.Spent(Kept),
                     $"{source} after the prompt was sent withholds the answer as Unknown and keeps the charge");
             }
             using (var w = new World { Chat = null })
@@ -376,6 +436,20 @@ internal static class OllamaTurnChecks
 
     static async Task Stops()
     {
+        using (var w = new World { Chat = null })
+        {
+            w.OnChat = () =>
+            {
+                w.Advance(TimeSpan.FromSeconds(1));
+                w.RevokeGrant();
+                w.Advance(TimeSpan.FromSeconds(1));
+            };
+            var turn = w.InvokeAsync();
+            // A check that stopped repeating would leave the model running. The wait makes that fail here, and soon.
+            bool ended = await Task.WhenAny(turn, Task.Delay(TimeSpan.FromSeconds(10))) == turn;
+            Check(ended && await turn is { Status: TurnStatus.Unknown, Answer: null } && w.Line!.Closed && w.Clock.Live == 0 && w.Spent(Kept),
+                "a grant revoked after a passing check closes the connection at the next one");
+        }
         using (var w = new World())
         {
             using var stop = new CancellationTokenSource();
