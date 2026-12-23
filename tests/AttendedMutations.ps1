@@ -107,7 +107,7 @@ $mutations = @(
     M 'Codex follow-up not compared' $codexReduction '!JsonNode.DeepEquals(head, next) || ' '' @($R)
     M 'Codex follow-up adds any item' $codexReduction 'Added.Contains(Text(item["type"])) && ' '' @($R)
     M 'Codex follow-up item may carry tools' $codexReduction ' && !item.ContainsKey("tools")' '' @($R)
-    M 'Codex reduction not read again' $codexReduction 'again.SequenceEqual(declared) ? (reduced, declared) : null' 'true ? (reduced, declared) : null' @($R)
+    M 'Codex reduction loses a tool list' $codexReduction 'if (item.TryGetProperty("tools", out var nested) && nested.ValueKind == JsonValueKind.Array) kept["tools"] = Tools(nested);' '' @($R)
     M 'Codex planted files unchecked' $codex 'Need(e.Files.SequenceEqual(Files), "planted files");' '' @($R)
     M 'Codex home writes unchecked' $codex 'e.HomeWrites.AttendedCatalogue.SequenceEqual(AttendedWrites)' 'true' @($R)
     M 'Codex home text unchecked' $codex 'e.HomeText.AttendedCatalogue.Length == 0' 'true' @($R)
