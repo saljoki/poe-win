@@ -2,7 +2,7 @@
 
 **Status, 23 Dec 2026.** Live execution is off in this build: `AttendedQualification.LiveExecution` is the constant `false`, so a seat that passes the preceding static checks still refuses with `attended.live_disabled`. The seat code was built and tested with stand-ins only. Three kinds of evidence are kept apart in this document:
 
-- **Offline client runs.** The vendor Claude Code and Codex binaries were run on Linux against a loopback mock with a fake key (section 6.4). The admitted Claude Code executable and the pinned Codex executable were run the same way on a disposable Windows runner, with their outbound connections blocked (sections 6.5 and 6.6). No vendor endpoint was configured for a model request. Codex also contacts a metrics host on its own; section 6.6 records that, and one set of Linux runs that did not block it.
+- **Offline client runs.** The vendor Claude Code and Codex binaries were run on Linux against a loopback mock with a fake key (section 6.4). The admitted Claude Code executable and the pinned Codex executable were run the same way on a disposable Windows runner, with their outbound connections blocked (sections 6.5 to 6.7). No vendor endpoint was configured for a model request. Codex contacts a metrics host on its own unless `analytics.enabled=false` is set; sections 6.6 and 6.7 record that, and section 6.6 one set of Linux runs that did not block it.
 - **Live provider calls.** None. No account, real credential, sign-in, model call or billing check was used.
 - **Windows qualification.** Offline only. The admitted `claude.exe` declares no tool with the shipped vector, refuses emitted calls without opening the file, loads no memory file with the attended switches, and its signed-out probe goes through the production runner and reader (section 6.5). The live check in section 9 is outstanding. The pinned Codex executable is captured too, and stays refused (section 6.6).
 
@@ -363,16 +363,35 @@ The Linux harness itself (mock and run scripts) is not in the repository: it was
 No argument keeps the three bold files out, so `ManagedPolicy.AttendedSources` refuses the turn while one exists. The isolated seat and the overnight author keep their own list (`SeatSources`): their profiles are not the operator's.
 
 - **Codex home.** The shipped vector leaves its state databases, `skills`, `.sandbox`, `tmp` and `installation_id` there. The attended catalogue leaves `.sandbox`, `tmp` and `installation_id`. Its databases go to the scratch and are removed with it. After the client exits, no file in the home holds the prompt, the reply or the canary's name with either vector. With the client's defaults, `sessions` and two databases do, so the search works.
-- **Outside connections.** No run of the three vectors made `codex.exe` try to reach anything. The metrics control tried `ab.chatgpt.com`, the client's own usage metrics, so the check can see that connection and `analytics.enabled=false` is what stops it. The shipped vector made the same attempt in every run until the switch was added on 23 Dec 2026. The block and the count cover `codex.exe` only, not a program it might start. The isolated seat uses the shipped arguments. The overnight author has its own list and build, and still makes the attempt (last paragraph of this section).
+- **Outside connections.** No run of the three vectors made `codex.exe` try to reach anything. The metrics control tried `ab.chatgpt.com`, the client's own usage metrics, so the check can see that connection and `analytics.enabled=false` is what stops it. The shipped vector made the same attempt in every run until the switch was added on 23 Dec 2026. The block and the count cover `codex.exe` only, not a program it might start. The isolated seat uses the shipped arguments. The overnight author has its own list and build (section 6.7).
 
 **Earlier Linux runs, 23 Dec 2026.** They were manual checks of 0.173.0 and 0.179.0 and are not committed as fixtures. At both builds the shipped vector ran an undeclared `apply_patch` that read the canary, and the catalogue route declared no tool and refused the calls it was sent. **The first 23 of those runs did not block outside connections.** Their traces show attempts to addresses on port 443, later identified as `ab.chatgpt.com`, and one run with the client's defaults also tried another address that was not identified. Whether any connection completed is not known. The runs used a fake key and a fixed test sentence, with no sign-in and no project data. Every later run had loopback only.
 
-**The overnight author, Linux, 23 Dec 2026.** It does not use the shipped arguments. `SubscriptionCli.CodexAuthorArguments` is a separate list for 0.174.0 ([providers.md](providers.md#overnight-codex-author-issue-72-codex-01740)). That exact list was run against the linux-x64 0.174.0 build on Ubuntu 24.04 with a fake key, loopback only and a local name server. It has not been run on Windows, and nothing is committed as a fixture.
-
-- All five runs looked up `ab.chatgpt.com` and tried it on port 443. One more run with `analytics.enabled=false` added looked up nothing.
-- An undeclared `apply_patch` opened the canary, the residual risk already recorded in `providers.md`. `exec_command` and both code-mode calls were refused and did not open it.
-
 **What this does not show.** It does not show a signed-in run, whether OpenAI's service accepts an app-supplied catalogue, which hosted tools it might add, the account or plan, or any control over credits.
+
+### 6.7 Windows capture of the overnight author's Codex arguments
+
+The overnight author does not use the seat's arguments or build. `SubscriptionCli.CodexAuthorArguments` is a separate list for 0.174.0 ([providers.md](providers.md#overnight-codex-author-issue-72-codex-01740)). `--codex-author-windows-capture <package> <output>` runs it in the same workflow as section 6.6, on its own runner, with the same guards, network block, file audit, host names and mock.
+
+- **Package.** `@openai/codex@0.174.0-win32-x64` from the npm registry, checked against its integrity, and `codex.exe` against `943ad745…09c4`.
+- **Ten runs.** A plain turn and four calls that the request never declared, each with the list and with the list minus `analytics.enabled=false`.
+- **Environment.** The seat's allow-list on the runner's own profile, not the author account's inherited environment.
+
+**Results, 23 Dec 2026, Windows Server 2025 hosted runner.**
+
+| | With the switch | Without it |
+| --- | --- | --- |
+| Outside connections | None in five runs | `ab.chatgpt.com` in all five |
+| Undeclared `apply_patch` | Ran and opened the canary | The same |
+| `exec_command`, and code-mode calls to `exec_command` and `apply_patch` | Refused, canary not opened | The same |
+
+- **Tools.** Every run declares `functions`, `exec`, `wait` and `send_message_to_user_async`, and sends the same first request with and without the switch.
+- **Answer file.** `--output-last-message` holds exactly the mock's answer.
+- **The patch read** is the residual risk already recorded in `providers.md`. This change does not affect it.
+
+The evidence is `Qualification/windows/codex-0.174.0-author.json`. `PoeWin.Tests` requires the author's build and argument list to be the ones recorded there, so a changed list fails until it is captured again. Earlier Linux runs of the 0.174.0 build, with loopback only, agree: all five runs without the switch looked up `ab.chatgpt.com` and got the same answers to the four calls, and one plain turn with it looked up nothing.
+
+**What this does not show.** It does not show a signed-in run or the author account's own environment. The block and the count cover `codex.exe` only, not a program it might start.
 
 ## 7. Residual risks of same-user execution
 
@@ -472,9 +491,11 @@ The suites need no client, account or network. Only the Windows capture runs the
 - The same suite runs the portable half of the Codex capture (section 6.6):
   - `CodexCaptureReduction`: the catalogue, with three refused inputs (the model missing or listed twice, a renamed tool field); the raw read, the reduction and the follow-up rule, with ten refused turns; the mock's stream; and the launch arguments;
   - `CodexCaptureEvidence`: the committed evidence against its pinned expectations, the metrics control's arguments, and 32 edits of the evidence, all refused;
+  - `CodexAuthorEvidence` (section 6.7): the overnight author's committed evidence against its pinned expectations, and 24 edits of it, all refused;
   - `CaptureWait`: when a run's events may be counted. A late harness read of the canary, an older marker, one marker alone or another process's read must not end the wait;
   - `ManagedPolicy.AttendedSources`: each source, present or unreadable, refuses an attended Codex turn on its own, and none of them refuses Claude.
 - `--codex-windows-capture` (Windows CI, `Codex Windows capture` workflow, path-filtered) runs the pinned Codex build offline (section 6.6) and fails unless the result matches the committed evidence.
+- `--codex-author-windows-capture` (the same workflow, on its own runner) does the same for the overnight author's list and build (section 6.7).
 - `--claude-windows-capture` (Windows CI, `Claude Code Windows capture` workflow, path-filtered) runs the admitted client offline (section 6.5) and fails unless the result matches the committed Windows evidence.
 - `Poe.Runtime.Windows.Collaboration.Tests.exe --attended-drill` (Windows CI, `windows-seats` job) plants the seat stand-in as `claude.exe` and drives the real runner. It checks:
   - the environment seen from inside the child;
@@ -486,6 +507,6 @@ The suites need no client, account or network. Only the Windows capture runs the
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
   - the production platform's digest, token and policy reads, including a planted managed-settings folder.
-- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 94 mutations, offline, over the portable suites. Fifteen of them weaken the Codex capture's reader, catalogue, evidence and attended policy sources. Fifteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, read argument schemas as plain data or without their bound, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Three more drop `--tools ""` from the Claude vector, drop the metrics switch from the Codex vector, or move the Claude pin to an unexamined build. Seven weaken the Windows binding: they let the Windows capture declare tools, skip its platform check, or stop checking the memory switches, the memory control, the file-audit control, or the probe's kept fields or values. Twelve weaken the capture's reduction and publication: they reduce before the raw read, skip the second read, trust follow-up requests or their duplicate keys, let the probe keep an unknown field, any text, a nested value or a signed-in output, print a turn's output, write before every capture matches, skip the pinned checks before writing, or show captured text in the difference log. The re-read of the kept probe values through the production reader is no longer mutated on its own: with every kept value pinned, removing it changes no result. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
+- `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 98 mutations, offline, over the portable suites. Four of them weaken the overnight author's evidence. Fifteen of them weaken the Codex capture's reader, catalogue, evidence and attended policy sources. Fifteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, read argument schemas as plain data or without their bound, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Three more drop `--tools ""` from the Claude vector, drop the metrics switch from the Codex vector, or move the Claude pin to an unexamined build. Seven weaken the Windows binding: they let the Windows capture declare tools, skip its platform check, or stop checking the memory switches, the memory control, the file-audit control, or the probe's kept fields or values. Twelve weaken the capture's reduction and publication: they reduce before the raw read, skip the second read, trust follow-up requests or their duplicate keys, let the probe keep an unknown field, any text, a nested value or a signed-in output, print a turn's output, write before every capture matches, skip the pinned checks before writing, or show captured text in the difference log. The re-read of the kept probe values through the production reader is no longer mutated on its own: with every kept value pinned, removing it changes no result. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
 
 Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.

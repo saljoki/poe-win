@@ -94,14 +94,15 @@ public static class SubscriptionCli
 
     // #72: the overnight author's tool-free turn, audited against Codex rust-v0.174.0 (2d42293d1d32079068f1e4ed8aa70fdbf146ec01,
     // npm @openai/codex@0.174.0-win32-x64). The evidence for each switch is in docs/collaboration/providers.md. It is a separate
-    // list from the Rooms seat vector in NativeInvocation, which keeps its own pin.
+    // list from the Rooms seat vector in NativeInvocation, which keeps its own pin. A changed list needs a new Windows capture
+    // (tests/Poe.Runtime.Windows.Collaboration.Tests, CodexAuthorEvidence): PoeWin.Tests requires the two to be the same.
     internal static string[] CodexAuthorArguments(string output) =>
         ["exec","--strict-config","--skip-git-repo-check","--sandbox","read-only","--ephemeral","--ignore-user-config","--ignore-rules",
             "--disable","apps","--disable","plugins","--disable","multi_agent","--disable","multi_agent_v2","--disable","unified_exec",
             "--disable","shell_tool","--disable","view_image","--disable","goals","--disable","image_generation","--disable","hooks",
             "--disable","sleep_tool","--disable","code_mode_host","--disable","skill_mcp_dependency_install",
             "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","tools.update_plan.enabled=false",
-            "-c","cloud.skills.enabled=false","-c","agents.enabled=false","--output-last-message",output,"-"];
+            "-c","cloud.skills.enabled=false","-c","agents.enabled=false","-c","analytics.enabled=false","--output-last-message",output,"-"];
 
     static async Task RemoveTurnDirectory(string path)
     {

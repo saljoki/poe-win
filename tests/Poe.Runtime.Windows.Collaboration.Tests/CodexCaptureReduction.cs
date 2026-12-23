@@ -172,7 +172,8 @@ internal static class CodexCaptureReduction
         string provider = "model_providers.mock={name=\"mock\",base_url=" + Toml(mock + "/v1") +
             ",wire_api=\"responses\",env_key=\"POE_OFFLINE_FAKE_KEY\",request_max_retries=0,stream_max_retries=0,supports_websockets=false}";
         var filled = vector.Select(a => a.Replace(QualificationEvidence.CataloguePlace, Toml(catalogue), StringComparison.Ordinal)
-            .Replace(QualificationEvidence.ScratchPlace, Toml(scratch), StringComparison.Ordinal)).ToArray();
+            .Replace(QualificationEvidence.ScratchPlace, Toml(scratch), StringComparison.Ordinal)
+            .Replace(CodexAuthorEvidence.OutputPlace, Path.Combine(scratch, CodexAuthorEvidence.OutputFile), StringComparison.Ordinal)).ToArray();
         return [.. filled.Take(filled.Length - 1), "-c", "model_provider=\"mock\"", "-c", provider, filled[^1]];
     }
 

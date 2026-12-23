@@ -7,4 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../../src/PoeWin/PoeWin.csproj" /></ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../Poe.Runtime.Windows.Collaboration.Tests/Qualification/windows/codex-0.174.0-author.json" LogicalName="codex-author-evidence" />
+  </ItemGroup>
 </Project>

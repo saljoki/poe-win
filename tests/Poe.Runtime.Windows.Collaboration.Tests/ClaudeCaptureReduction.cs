@@ -146,12 +146,13 @@ internal static class ClaudeCaptureReduction
         return true;
     }
 
-    // The pinned checks for one output (QualificationEvidence, WindowsCaptureEvidence or CodexCaptureEvidence), as fixed text.
+    // The pinned checks for one output (QualificationEvidence, WindowsCaptureEvidence, CodexCaptureEvidence or CodexAuthorEvidence), as fixed text.
     static ImmutableArray<string> Pinned(string name, string? content)
     {
         if (content is null) return ["unreadable"];
         try
         {
+            if (name == $"windows/{CodexAuthorEvidence.Name}.json") return CodexAuthorEvidence.Problems(CodexAuthorEvidence.Parse(content));
             if (name.StartsWith("windows/codex-", StringComparison.Ordinal)) return CodexCaptureEvidence.Problems(CodexCaptureEvidence.Parse(content));
             if (name.StartsWith("windows/", StringComparison.Ordinal)) return WindowsCaptureEvidence.Problems(WindowsCaptureEvidence.Parse(content));
             return QualificationEvidence.Problems(Path.GetFileNameWithoutExtension(name), QualificationEvidence.Parse(content));

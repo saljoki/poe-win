@@ -1,7 +1,8 @@
 name: Codex Windows capture
-# #190: the offline capture of the pinned Codex CLI build on Windows (desktop-providers.md section 6.6). It runs the vendor
-# client against a loopback mock with a fake key, so it runs only when the capture, its evidence or the seat's vector,
-# environment or readers change. No secret, account or vendor endpoint is used. Codex stays refused whatever it shows.
+# #190: the offline captures of the two pinned Codex CLI builds on Windows: the seat's (desktop-providers.md section 6.6) and the
+# overnight author's (section 6.7). They run the vendor client against a loopback mock with a fake key, so they run only when a
+# capture, its evidence, either argument list, or the seat's environment or readers change. No secret, account or vendor endpoint
+# is used. Codex stays refused in the attended seat whatever they show.
 on:
   pull_request:
     paths:
@@ -9,6 +10,8 @@ on:
       - tests/Poe.Runtime.Windows.Collaboration.Tests/CodexWindowsCapture.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/CodexCaptureReduction.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/CodexCaptureEvidence.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/CodexAuthorWindowsCapture.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/CodexAuthorEvidence.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeCaptureReduction.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureMachine.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/QualificationEvidence.cs
@@ -21,13 +24,22 @@ on:
       - src/Poe.Runtime.Windows.Collaboration/AttendedRunner.cs
       - src/Poe.Runtime.Windows.Collaboration/WindowsSeat.cs
       - src/Poe.Runtime.Windows.Collaboration/SeatJob.Attended.cs
+      - src/PoeWin/SubscriptionCli.cs
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   capture:
+    name: capture (${{ matrix.route }})
     runs-on: windows-2025
     timeout-minutes: 30
+    # Each route needs a runner with no Codex files on it.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { route: seat, version: 0.173.0, mode: --codex-windows-capture }
+          - { route: author, version: 0.174.0, mode: --codex-author-windows-capture }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,14 +54,14 @@ jobs:
           $os = Get-CimInstance Win32_OperatingSystem
           Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); .NET $(dotnet --version); $(git rev-parse HEAD)"
           # The capture checks this file against the pinned npm integrity before reading anything in it.
-          $package = Join-Path $env:RUNNER_TEMP 'codex-0.173.0-win32-x64.tgz'
-          Invoke-WebRequest -Uri 'https://registry.npmjs.org/@openai/codex/-/codex-0.173.0-win32-x64.tgz' -OutFile $package
+          $package = Join-Path $env:RUNNER_TEMP 'codex-${{ matrix.version }}-win32-x64.tgz'
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/@openai/codex/-/codex-${{ matrix.version }}-win32-x64.tgz' -OutFile $package
           "POE_CODEX_PACKAGE=$package" | Out-File $env:GITHUB_ENV -Append
       - name: Capture the pinned client offline and compare with the committed evidence
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'codex-capture-out'
-          dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release -- --codex-windows-capture $env:POE_CODEX_PACKAGE $out
+          dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests -c Release -- ${{ matrix.mode }} $env:POE_CODEX_PACKAGE $out
           exit $LASTEXITCODE
       # The capture writes its files only after every one passed its pinned checks and matched the committed capture, so a
       # failed run has nothing to keep and uploads nothing.
@@ -57,6 +69,6 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: codex-windows-capture
+          name: codex-windows-capture-${{ matrix.route }}
           path: ${{ runner.temp }}/codex-capture-out
           if-no-files-found: error
