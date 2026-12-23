@@ -12,6 +12,10 @@ internal static partial class DesktopRoundtableChecks
         await SingleConsentAsync();
         await SingleRosterAsync();
         await SingleBoundaryAsync();
+        await SingleApprovalAsync();
+        await SingleCancelAsync();
+        await SingleUsageHoldAsync();
+        await SingleCrashAsync();
         PairDigestUnchanged();
     }
 
@@ -132,6 +136,114 @@ internal static partial class DesktopRoundtableChecks
         await Command(second, draft, AlphaRoomCommand.Start);
         while (await second.StepAsync(Owner, draft.Room.RoomId, default)) { }
         Check(failed.Turns.Count == 1, "a failed assessment is never followed by a final review");
+    }
+
+    // Both clients are enrolled in these cases, so any fallback or peer dispatch would reach Codex.
+    static async Task SingleApprovalAsync()
+    {
+        using var fixture = new Fixture();
+        bool claudeCurrent = true, codexCurrent = true;
+        using var host = await fixture.OpenAsync([fixture.Claude.Enrollment with { VerifyEnrollment = () => claudeCurrent },
+            fixture.Codex.Enrollment with { VerifyEnrollment = () => codexCurrent }]);
+        var draft = await Create(host, await SingleAsync(host, fixture, (await host.AgentsAsync(Owner, default))[0]));
+        await Command(host, draft, AlphaRoomCommand.Start);
+        fixture.Claude.Run = async (request, ct) =>
+        {
+            (codexCurrent, fixture.Codex.Availability) = (false, NativeSeatAvailability.UsageHeld);
+            Check(await host.ApproveTurnAsync(Owner, request, ct), "a single approval does not depend on the unselected reviewer");
+            Check(!await host.ApproveTurnAsync(Owner, request with { AgentId = fixture.Codex.AgentId }, ct),
+                "a single approval cannot be moved to the unselected reviewer");
+            claudeCurrent = false;
+            Check(!await host.ApproveTurnAsync(Owner, request, ct), "a single approval ends when the reviewer's enrollment changes");
+            return new(TurnStatus.Denied, null, null, AttendedSeats.ApprovalStaleCode, []);
+        };
+        await host.StepAsync(Owner, draft.Room.RoomId, default);
+        var room = await host.GetAsync(Owner, draft.Room.RoomId, default);
+        Check(room.State.State == PeerRoomState.Paused && !room.State.Items.Any(i => i.State == PeerItemState.Settled) &&
+            fixture.Turns.Count == 1, "a refused single approval pauses without a fallback");
+    }
+
+    static async Task SingleCancelAsync()
+    {
+        foreach (var outcome in new[] { TurnStatus.Cancelled, TurnStatus.Unknown })
+        {
+            using var fixture = new Fixture();
+            using var host = await fixture.OpenAsync();
+            var draft = await Create(host, await SingleAsync(host, fixture, (await host.AgentsAsync(Owner, default))[0]));
+            var roomId = draft.Room.RoomId;
+            await Command(host, draft, AlphaRoomCommand.Start);
+            await host.StepAsync(Owner, roomId, default);
+            var launched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Claude.Run = async (_, ct) =>
+            {
+                launched.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                return new(outcome, null, null, null, []);
+            };
+            var step = host.StepAsync(Owner, roomId, default);
+            await launched.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Command(host, await host.GetAsync(Owner, roomId, default), AlphaRoomCommand.Cancel);
+            await step.WaitAsync(TimeSpan.FromSeconds(10));
+            var stopped = await host.GetAsync(Owner, roomId, default);
+            Check(stopped.State.State == PeerRoomState.Cancelled && !await host.StepAsync(Owner, roomId, default) &&
+                stopped.State.Items.Single(i => i.Item.Kind == PeerWorkKind.Synthesis).Status == outcome &&
+                fixture.Turns.Count == 2 && fixture.Turns.All(t => t.AgentId == fixture.Claude.AgentId),
+                $"cancelling the final turn settles it once as {outcome} and sends nothing else");
+        }
+    }
+
+    static async Task SingleUsageHoldAsync()
+    {
+        using var fixture = new Fixture();
+        Guid roomId;
+        using (var host = await fixture.OpenAsync())
+        {
+            var draft = await Create(host, await SingleAsync(host, fixture, (await host.AgentsAsync(Owner, default))[0]));
+            roomId = draft.Room.RoomId;
+            await Command(host, draft, AlphaRoomCommand.Start);
+            fixture.Claude.Run = (_, _) => Task.FromResult(new TurnResult(TurnStatus.UsageLimited, null, null, null, []));
+            await host.StepAsync(Owner, roomId, default);
+            var held = await host.GetAsync(Owner, roomId, default);
+            await Refused(() => Command(host, held, AlphaRoomCommand.Resume), ErrorCode.Denied, "a usage limit cannot be resumed");
+            Check(!await host.StepAsync(Owner, roomId, default) && fixture.Turns.Count == 1,
+                "a usage limit stops a single review without trying the other reviewer");
+        }
+        fixture.Claude.Run = null;
+        using var reopened = await fixture.OpenAsync();
+        await Command(reopened, await reopened.GetAsync(Owner, roomId, default), AlphaRoomCommand.Cancel);
+        var agents = await reopened.AgentsAsync(Owner, default);
+        await Refused(() => SingleAsync(reopened, fixture, agents[0]), ErrorCode.Denied, "the usage hold outlives cancel and restart");
+        Check(agents[0].Held && !agents[1].Held && (await SingleAsync(reopened, fixture, agents[1])).Seats.Length == 1 &&
+            fixture.Turns.Count == 1, "the other reviewer needs its own approval");
+    }
+
+    static async Task SingleCrashAsync()
+    {
+        using var fixture = new Fixture();
+        Guid roomId;
+        using (var host = await fixture.OpenAsync())
+        {
+            var draft = await Create(host, await SingleAsync(host, fixture, (await host.AgentsAsync(Owner, default))[0]));
+            roomId = draft.Room.RoomId;
+            await Command(host, draft, AlphaRoomCommand.Start);
+            await host.StepAsync(Owner, roomId, default);
+            fixture.Claude.Run = (_, _) => throw new OutOfMemoryException("offline simulated process exit before settlement");
+            try
+            {
+                await host.StepAsync(Owner, roomId, default);
+                throw new InvalidOperationException("Expected the fixture to leave an open durable claim.");
+            }
+            catch (OutOfMemoryException) { }
+        }
+        fixture.Claude.Run = null;
+        using var reopened = await fixture.OpenAsync();
+        var room = await reopened.GetAsync(Owner, roomId, default);
+        await Refused(() => Command(reopened, room, AlphaRoomCommand.Resume), ErrorCode.Denied, "an orphaned final turn cannot be replayed");
+        Check(room.State.State == PeerRoomState.Paused && room.State.OpenClaim is null &&
+            room.State.Items.Single(i => i.Item.Kind == PeerWorkKind.Synthesis).Status == TurnStatus.Unknown &&
+            room.State.Items.Single(i => i.Item.Kind == PeerWorkKind.Assessment).Answer == Finding &&
+            (await reopened.AgentsAsync(Owner, default))[0].Held && !await reopened.StepAsync(Owner, roomId, default) && fixture.Turns.Count == 2,
+            "a crash in the final turn is Unknown after restart, keeps the assessment and holds the reviewer");
     }
 
     // Saved two-reviewer reviews store this digest. Any change to the record or its limits would lock them.
