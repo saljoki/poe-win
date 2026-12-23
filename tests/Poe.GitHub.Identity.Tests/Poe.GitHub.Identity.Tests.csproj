@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Poe.GitHub.Identity/Poe.GitHub.Identity.csproj" />
+    <ProjectReference Include="../../src/Poe.GitHub.Identity.Mcp/Poe.GitHub.Identity.Mcp.csproj" />
     <ProjectReference Include="../../src/Poe.Contracts/Poe.Contracts.csproj" />
   </ItemGroup>
 </Project>

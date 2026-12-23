@@ -38,15 +38,20 @@ internal sealed class GitHubApi(HttpMessageHandler transport, TimeSpan timeout, 
     };
 
     // A handler that follows redirects or adds credentials of its own would undo the checks below before they run.
-    public static bool Acceptable(HttpMessageHandler handler)
+    public static bool Acceptable(HttpMessageHandler handler) => Innermost(handler) switch
+    {
+        SocketsHttpHandler s => !s.AllowAutoRedirect && !s.UseCookies && s.Credentials is null,
+        HttpClientHandler c => !c.AllowAutoRedirect && !c.UseCookies && c.Credentials is null && !c.UseDefaultCredentials,
+        _ => true
+    };
+
+    // The framework's own handlers are the ones that open a connection. A test's stand-in is neither.
+    public static bool Live(HttpMessageHandler handler) => Innermost(handler) is SocketsHttpHandler or HttpClientHandler;
+
+    static HttpMessageHandler Innermost(HttpMessageHandler handler)
     {
         while (handler is DelegatingHandler { InnerHandler: { } inner }) handler = inner;
-        return handler switch
-        {
-            SocketsHttpHandler s => !s.AllowAutoRedirect && !s.UseCookies && s.Credentials is null,
-            HttpClientHandler c => !c.AllowAutoRedirect && !c.UseCookies && c.Credentials is null && !c.UseDefaultCredentials,
-            _ => true
-        };
+        return handler;
     }
 
     // ---- As the app (JWT) ----

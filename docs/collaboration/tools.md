@@ -156,7 +156,7 @@ This is a separate, owner-approved step. Offline success is not live acceptance.
 
 ## C07 read gateway
 
-The first live Rooms pilot grants zero external tools. The C07 assembly references `Poe.Contracts` v1 and provides an in-memory read gateway. It exposes no process, filesystem reader, listener, account, credential or effect executor. C11 can connect a synthetic `McpPeer` to a `ReadGateway` backed by `FixtureCatalog`. Run `dotnet run --project tests/Poe.Tools.Mcp.Tests -c Release` to exercise that configuration.
+The first live Rooms pilot grants zero external tools. The C07 assembly references `Poe.Contracts` v1 and provides an in-memory read gateway. It exposes no process, filesystem reader, listener, account, credential or effect executor. C11 can connect a synthetic `McpPeer` to a `ReadGateway` backed by `FixtureCatalog`. Run `dotnet run --project tests/Poe.Tools.Mcp.Tests -c Release` to exercise that configuration. A peer takes its tools through `IMcpTools`. `ToolHost` only ever makes one over a `ReadGateway`; the other implementation is the [GitHub front end](github-agent-identity.md#front-end-for-agents), which has no part in Rooms.
 
 | Tool | Argument | Data available |
 | --- | --- | --- |

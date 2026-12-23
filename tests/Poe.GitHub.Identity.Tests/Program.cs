@@ -14,8 +14,10 @@ using static Poe.GitHub.Identity.Tests.Check;
 using static Poe.GitHub.Identity.Tests.World;
 
 // Offline checks for the GitHub agent identity broker (#151): an in-memory GitHub, keys made for the run, no network, no
-// account. One test runs this program again as a child process and lets it be killed in the middle of a write.
+// account. Two tests run this program again as a child process: one lets it be killed in the middle of a write, the other
+// uses it as the agent at the far end of the front end.
 if (args is ["--crash", var point, var folder]) return await Crash.ChildAsync(point, folder);
+if (args is ["--agent"]) return await AgentProcess.RunAsync();
 
 (string Name, Func<Task> Run)[] tests =
 [
@@ -56,7 +58,18 @@ if (args is ["--crash", var point, var folder]) return await Crash.ChildAsync(po
     ("NoCodePathToProtectedOperations", NoCodePathToProtectedOperations),
     ("MetricsComeFromRecordedEvidence", MetricsComeFromRecordedEvidence),
     ("TheStoreHasOneOwnerAndFinalRecords", TheStoreHasOneOwnerAndFinalRecords),
-    ("CommitMetadataNamesTheBot", CommitMetadataNamesTheBot)
+    ("CommitMetadataNamesTheBot", CommitMetadataNamesTheBot),
+    ("TheFrontEndTakesABuilderAndAReviewerThroughTheirWork", FrontEnd.TheFrontEndTakesABuilderAndAReviewerThroughTheirWork),
+    ("TheFrontEndHasNoOtherTools", FrontEnd.TheFrontEndHasNoOtherTools),
+    ("ACallerCannotActForAnother", FrontEnd.ACallerCannotActForAnother),
+    ("TheBrokersRefusalsReachTheAgent", FrontEnd.TheBrokersRefusalsReachTheAgent),
+    ("BadMessagesAreRefused", FrontEnd.BadMessagesAreRefused),
+    ("TextFromGitHubIsBoundedAndMarked", FrontEnd.TextFromGitHubIsBoundedAndMarked),
+    ("NoCredentialReachesTheAgent", FrontEnd.NoCredentialReachesTheAgent),
+    ("RevocationReachesAnOpenSession", FrontEnd.RevocationReachesAnOpenSession),
+    ("TwoCallersAtOnceStayApart", FrontEnd.TwoCallersAtOnceStayApart),
+    ("TheAgentsProcessHoldsNothing", FrontEnd.TheAgentsProcessHoldsNothing),
+    ("TheFrontEndIsOffForRealUse", FrontEnd.TheFrontEndIsOffForRealUse)
 ];
 
 string? only = args.FirstOrDefault();

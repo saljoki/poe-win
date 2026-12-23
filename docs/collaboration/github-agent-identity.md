@@ -2,11 +2,11 @@
 
 [Issue #151](https://github.com/saljoki/poe-win/issues/151). `Poe.GitHub.Identity` lets each AI agent comment, open draft pull requests and review as its own GitHub App, while the owner keeps the repository and the merge.
 
-It is a library with offline tests. No host uses it, no app has been created and no real key or token has been used. Turning it on needs the host work, the owner setup and the live pilot described below. GitHub's documentation was checked on 2026-12-23; the links are beside each claim.
+It is a library and an MCP front end for agents, with offline tests. No host uses them, no app has been created and no real key or token has been used. Turning it on needs the host work, the owner setup and the live pilot described below. GitHub's documentation was checked on 2026-12-23; the links are beside each claim.
 
 ## How it works
 
-One agent is tied to one private GitHub App, one installation and one repository. The broker signs in as that app, does one fixed operation at a time, and records it. An agent never receives a key or a token. It names an assignment the owner approved, and the assignment supplies the repository, issue, branch and pull request.
+One agent is tied to one private GitHub App, one installation and one repository. The broker signs in as that app, does one fixed operation at a time, and records it. An agent never receives a key or a token. Each call is made under an assignment the owner approved, and the assignment supplies the repository, issue, branch and pull request.
 
 | Operation | Role | Token permissions it asks for |
 | --- | --- | --- |
@@ -29,6 +29,46 @@ There is no code here to merge, push, move or create a branch, change files, set
 This does not rest on the broker alone. GitHub needs [Contents write](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps?apiVersion=2022-11-28) to merge a pull request or change a branch, and Administration write to change protection. The broker cannot enrol either, and it refuses to work if the owner has given the app more than was enrolled or installed it on all repositories.
 
 Pushing stays with the protected publisher. The overnight publisher is unchanged, and its `poe/` branches cannot be assigned to an agent. The broker never falls back to `GH_TOKEN`, `gh`, stored Git credentials or SSH.
+
+## Front end for agents
+
+`GitHubAgentTools` in `Poe.GitHub.Identity.Mcp` offers the operations above as MCP tools. The host makes one for one agent and one assignment, and `ServeAsync` serves it over a stream. It has these tools and no others:
+
+| Tool | Arguments | Offered to |
+| --- | --- | --- |
+| `github_assignment`: what the agent was given to do, and the author name and email for its commits | None | Either |
+| `github_read_pull`, `github_read_reviews`, `github_read_status`: the assignment's pull request | None | Either |
+| `github_check_operation`: a lost write made under this assignment | `operationId` | Either |
+| `github_comment` | `on` (`issue` or `pull_request`), `text` | Either |
+| `github_claim` | None | Builder with an issue |
+| `github_open_draft` | `headSha`, `title`, `body` | Builder with a branch |
+| `github_review` | `headSha`, `verdict` (`approve`, `request_changes` or `comment`), `body` | Reviewer |
+
+No tool takes an agent, an assignment, a repository, a branch, a number or an address, so there is nothing to name another with. Anything else, such as a merge or a push, is not refused but missing. The audit records that the agent asked for it.
+
+**Why MCP.** Codex, Claude and Antigravity can all use an MCP server. A command would have to prove who is calling every time, and would pass long texts through a shell. There is only the one front end.
+
+**Who holds the keys.** The broker's process. The front end runs inside it. The agent's process has the other end of the stream, and no message on that stream can ask for a key or a token. A test runs the agent as a separate process that has only the stream.
+
+**Who is calling.** The host decides that before it opens the stream. The agent is whoever is at the other end, and nothing in an MCP message changes it: not the client's name, not metadata, not an extra argument. The repository already has a way to know who is at the other end. For a [Rooms seat](windows-runtime.md) the host opens a pipe with a random name that admits only the seat's Windows account, then checks the account and the program that connected. The host should do the same here. The turn token of the [room tools](tools.md) does not fit: it stands for a turn in a room, and an agent with a shell could copy it to another program.
+
+**What this does not give.** A stream does not separate two programs in the same Windows account. An agent in the broker's account can read whatever the broker can, including its store, and can use its keys. Two agents that share an account are one caller. So the constant `LiveApproved` is `false`, and until that changes the front end gives a broker with a real connection to GitHub no tools at all. This prevents a mistake. It does not stop someone who can change the program.
+
+Real use needs all of this first:
+
+1. An account for the broker that no agent uses. It alone can use the keys and read or write the store.
+2. A separate account for each agent, without administrator rights and without any GitHub credentials of the owner's.
+3. A host that opens such a pipe for one agent's account, pairs that account with its agent and an approved assignment, and closes the pipe when the assignment ends.
+4. A small relay that the agent's MCP client starts in the agent's account. It copies its standard input and output to the pipe and holds nothing.
+5. The live pilot below, and then your approval to change `LiveApproved`.
+
+**Limits.**
+
+- Messages follow the MCP stdio framing, one JSON message to a line, up to 256 KiB. A longer one ends the session. So does the 5,000th message, and the host decides whether to open another session.
+- Messages are handled one at a time. An agent that hangs up during a write does not undo it: the same request in the next session returns the recorded result.
+- Text from GitHub comes back under `untrusted`, with a note that it is data. Each text is cut at 16 Ki characters and withheld if it looks like it holds a credential. Reviews stop at 64 Ki characters: the newest are kept, and `olderReviewsLeftOut` counts the rest.
+- When the assignment ends, an open session lists no tools, and reads and new writes are refused with the broker's code. The agent can still look up what it already wrote. A revoked agent cannot do that either.
+- Recording evidence for the report is the host's job, so agents have no tool for it.
 
 ## What it refuses
 
@@ -89,10 +129,10 @@ Only the owner does this. Use a disposable repository first.
 
 Not built, and needed before any use:
 
-- Proof of who is calling. The broker trusts the `Caller` it is given.
+- Proof of who is calling. The broker and the front end trust the `Caller` they are given.
 - An `IAppKeyStore` over protected storage. The only signer here wraps an RSA key the host has already opened. It has not been tried with a non-exportable Windows key.
 - A folder for the store that no agent account can write to. Whoever can change that file can approve work.
-- A front end for agents (CLI or MCP). None is included.
+- The accounts, the pipe and the relay that connect the [front end](#front-end-for-agents) to an agent.
 
 ## Using it with each agent
 
@@ -100,7 +140,7 @@ The broker only names work that goes through it. Hosted tools keep the identity 
 
 | Agent | Today | To appear as its own app |
 | --- | --- | --- |
-| **Codex** | A local `git` or `gh` acts as whoever signed in. OpenAI's page on [GitHub reviews](https://learn.chatgpt.com/docs/third-party/github) does not say which account posts them. | Run the local CLI without GitHub credentials and give it the broker's front end. |
+| **Codex** | A local `git` or `gh` acts as whoever signed in. OpenAI's page on [GitHub reviews](https://learn.chatgpt.com/docs/third-party/github) does not say which account posts them. | Run the local CLI in an account of its own, without GitHub credentials, and give it the [front end](#front-end-for-agents). |
 | **Claude** | Cloud scheduled tasks act [as your GitHub user](https://code.claude.com/docs/en/routines), and auto-fix replies are [posted from your account](https://code.claude.com/docs/en/claude-code-on-the-web#auto-fix-pull-requests) with a label. The [GitHub Action](https://code.claude.com/docs/en/github-actions) acts as Anthropic's shared app by default, which has Contents, Actions and Workflows write. | As for Codex. The GitHub Action also accepts a custom app, but that app needs Contents write, so do not reuse the broker's. |
 | **Antigravity** | Uses whatever a local `git`, `gh` or [MCP server](https://antigravity.google/docs/ide-mcp) is given, for example a personal access token. | As for Codex, with the front end as a local MCP server. |
 
@@ -167,4 +207,4 @@ If step 6 lets anything through, or step 7 lets anyone else merge, leave the fea
 
 `dotnet run --project tests/Poe.GitHub.Identity.Tests -c Release`
 
-Everything runs offline in a few seconds, with keys made at run time. The fake GitHub checks signatures, installations, repositories and permissions for itself, and also serves the operations the broker must never use, to show that its tokens cannot reach them. One test kills a child process between recording, sending and saving a result.
+Everything runs offline in a few seconds, with keys made at run time. The fake GitHub checks signatures, installations, repositories and permissions for itself, and also serves the operations the broker must never use, to show that its tokens cannot reach them. One test kills a child process between recording, sending and saving a result. The front end is tested through its stream against the same fake GitHub.
