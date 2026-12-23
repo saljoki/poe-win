@@ -337,6 +337,17 @@ try
             "a marked store with a changed schema or marker (" + name + ") is refused with its header, schema, metadata and journal mode unchanged");
     }
 
+    string windowsBuilt = Path.Combine(root, "windows-built.db");
+    SqliteReceiptStore.Open(windowsBuilt).Dispose();
+    using (var f = new SqliteConnection("Data Source=" + windowsBuilt + ";Pooling=False"))
+    {
+        f.Open(); using var c = f.CreateCommand();
+        c.CommandText = "PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql,char(10),char(13,10)) WHERE sql NOT LIKE '%'||char(13)||'%'";
+        Check(c.ExecuteNonQuery() > 0, "the fixture gives the store another build's line endings");
+    }
+    SqliteReceiptStore.Open(windowsBuilt).Dispose();
+    Check(true, "a store made by a build with other line endings opens");
+
     string fresh = Path.Combine(root, "fresh.db");
     SqliteReceiptStore.Open(fresh).Dispose();
     var stamped = Header(fresh);
