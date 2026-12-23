@@ -185,41 +185,67 @@ internal static class ContainedChecks
         }
     }
 
+    // Every wait below ends within this, so a client or a turn that is stuck fails its own check by name.
+    static async Task<T> Soon<T>(Task<T> task,string name)
+    {
+        try{return await task.WaitAsync(TimeSpan.FromSeconds(30));}
+        catch(TimeoutException e){throw new TimeoutException(name+" did not come within 30 s",e);}
+    }
+
     // The stand-in at the far end of three real pipes. Stopping it closes them, as the end of a process does. Its own exit
-    // closes them too, unless it leaves a child behind.
+    // closes them too, unless it leaves a child behind. The turns run together, so the pipes are asynchronous named ones: on Windows
+    // each pending read or write of an anonymous pipe holds a pool thread, and the turns would wait for each other's threads.
     sealed class Running : IAsyncDisposable
     {
-        readonly AnonymousPipeServerStream input=new(PipeDirection.Out),output=new(PipeDirection.In),error=new(PipeDirection.In);
-        readonly AnonymousPipeClientStream childInput,childOutput,childError;
+        readonly NamedPipeServerStream input,output,error;
+        readonly NamedPipeClientStream childInput,childOutput,childError;
         readonly TaskCompletionSource<int> exit=new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal readonly Stopwatch Since=Stopwatch.StartNew();
-        internal readonly TaskCompletionSource<string> Prompted=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource<string?> prompted=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly Stopwatch since=Stopwatch.StartNew();
         internal int Stops;
         internal bool ExitedFirst;
-        internal TimeSpan StoppedAt;
+        // From the moment the client has its prompt, so that a slow start does not count.
+        internal TimeSpan StoppedAfter;
+        internal Exception? Fault;
+
+        static (NamedPipeServerStream,NamedPipeClientStream) Pipe(PipeDirection host)
+        {
+            string name="poe-contained-"+Guid.NewGuid().ToString("N");
+            var near=new NamedPipeServerStream(name,host,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,4096,4096);
+            var far=new NamedPipeClientStream(".",name,host==PipeDirection.In?PipeDirection.Out:PipeDirection.In,PipeOptions.Asynchronous);
+            far.Connect(TimeSpan.FromSeconds(30));
+            near.WaitForConnection();
+            return (near,far);
+        }
 
         internal Running(NativeSeatProvider provider,string cwd,string model)
         {
-            childInput=new(PipeDirection.In,input.ClientSafePipeHandle);childOutput=new(PipeDirection.Out,output.ClientSafePipeHandle);childError=new(PipeDirection.Out,error.ClientSafePipeHandle);
+            (input,childInput)=Pipe(PipeDirection.Out);(output,childOutput)=Pipe(PipeDirection.In);(error,childError)=Pipe(PipeDirection.In);
             _=Task.Run(async ()=>{
+                int code=1;
                 try
                 {
                     // More than a pipe holds: a client whose diagnostics nobody reads would stop here.
                     await childError.WriteAsync(new byte[256*1024]);
-                    Task Note(string role){Prompted.TrySetResult(role);return Task.CompletedTask;}
-                    int code=provider==NativeSeatProvider.Grok ? await ContainedStandIn.GrokAsync(childInput,childOutput,cwd,Note)
+                    string? role=null;
+                    Task Note(string given){role=given;since.Restart();prompted.TrySetResult(given);return Task.CompletedTask;}
+                    int ended=provider==NativeSeatProvider.Grok ? await ContainedStandIn.GrokAsync(childInput,childOutput,cwd,Note)
                         : await ContainedStandIn.AntigravityAsync(childInput,childOutput,cwd,model,Note,()=>exit.Task);
-                    if(await Prompted.Task!=ContainedStandIn.Orphan)Close();
-                    exit.TrySetResult(code);
+                    if(role!=ContainedStandIn.Orphan)Close();
+                    code=ended;
                 }
-                catch(Exception e) when(e is IOException or ObjectDisposedException or OperationCanceledException){exit.TrySetResult(1);}
+                // Usually its closed pipes. Whatever it was, a client that has ended gets no prompt any more.
+                catch(Exception e){Fault=e;}
+                finally{prompted.TrySetResult(null);exit.TrySetResult(code);}
             });
         }
 
         void Close(){childInput.Dispose();childOutput.Dispose();childError.Dispose();}
         internal Task<int> Exit=>exit.Task;
+        // The prompt's role, or null when the client ended without a prompt.
+        internal Task<string?> Prompted=>prompted.Task;
         internal Task<TurnResult> Turn(IContainedPlan plan,CancellationToken cancel,bool proven=true)=>ContainedTurn.RunAsync(plan,input,output,error,exit.Task,()=>{
-            Stops++;ExitedFirst=exit.Task.IsCompleted;StoppedAt=Since.Elapsed;Close();exit.TrySetResult(1);return Task.FromResult(proven);},cancel);
+            Stops++;ExitedFirst=exit.Task.IsCompleted;StoppedAfter=since.Elapsed;Close();exit.TrySetResult(1);return Task.FromResult(proven);},cancel);
         public ValueTask DisposeAsync(){Close();input.Dispose();output.Dispose();error.Dispose();return ValueTask.CompletedTask;}
     }
 
@@ -230,34 +256,40 @@ internal static class ContainedChecks
         async Task One(string mode,bool proven=true)
         {
             var (home,folder,file,client)=Place(root,provider);
-            var request=Request(seat,ContainedDrill.Role(mode),seconds:mode=="deadline"?3:60);
+            var request=Request(seat,ContainedDrill.Role(mode));
             using var stop=new CancellationTokenSource();
-            Running? running=null;
+            var clock=new RevisionChecks.ManualClock();
+            var started=new TaskCompletionSource<Running>(TaskCreationOptions.RunContinuationsAsynchronously);
             // The worker's part: render the prompt, prepare and confirm the launch, run the turn.
             var launcher=ContainedTurnLauncher.ForBoundaryDrill(seat,async (turn,ct)=>{
                 using var plan=client.Prepare(file,home,folder,new RoomPrompt(_=>false).Render(turn),out var refusal)??throw new InvalidDataException(refusal);
                 if(plan.Confirm() is {} changed)throw new InvalidDataException(changed);
-                running=new(provider,folder,Poe.Providers.Google.AntigravityInvocation.Model);
+                var opened=new Running(provider,folder,Poe.Providers.Google.AntigravityInvocation.Model);
+                started.SetResult(opened);
                 plan.Dispose();
-                return await running.Turn(plan,ct,proven);
+                return await opened.Turn(plan,ct,proven);
             });
-            var execution=ContainedDrill.Adapter(seat,launcher).InvokeAsync(request,stop.Token);
+            var execution=ContainedDrill.Adapter(seat,launcher,clock).InvokeAsync(request,stop.Token);
             string label=provider+"/"+mode+(proven?"":"/unproven");
-            if(mode is "cancel" or "ignored-cancel")
+            if(mode is "cancel" or "ignored-cancel" or "deadline")
             {
-                await Task.WhenAny(execution,Task.Run(async ()=>{while(running==null)await Task.Delay(10);await running.Prompted.Task;}));
-                stop.Cancel();
+                // The turn is stopped once the client works on it. The deadline is the adapter's, on a clock that moves only here.
+                async Task<string?> Working()=>await (await started.Task).Prompted;
+                await Soon(Task.WhenAny(execution,Working()),label+": the client's prompt");
+                if(mode=="deadline")clock.Expire!();else stop.Cancel();
             }
-            var result=await execution.WaitAsync(TimeSpan.FromSeconds(30));
+            var result=await Soon(execution,label+": the end of the turn");
             var (status,code)=proven?ContainedDrill.Expected(seat,mode):(TurnStatus.Unknown,"runtime.cleanup_unverified");
             check(result.Status==status && (code==null || result.DiagnosticCode==code) && result.Answer==(status==TurnStatus.Success?ContainedStandIn.Answer:null),
                 label+": the turn ends as "+result.Status+" ("+(result.DiagnosticCode??"ok")+")");
-            check(running!.Stops==1 && running.Exit.IsCompleted && await running.Prompted.Task==request.Role,label+": the process tree is ended exactly once");
+            await using var running=await Soon(started.Task,label+": the start of the client");
+            check(running.Stops==1 && running.Exit.IsCompleted,label+": the process tree is ended exactly once");
+            string? role=await Soon(running.Prompted,label+": the client's end");
+            check(role==request.Role,label+": the client had its prompt"+(role==null?", but it ended with "+(running.Fault?.ToString()??"exit code "+await running.Exit):""));
             if(mode=="complete" && proven)check(running.ExitedFirst && await running.Exit==0,label+": the client finished by itself once its input ended");
-            if(mode=="orphan")check(running.ExitedFirst && running.StoppedAt<TimeSpan.FromSeconds(10),label+": a child that outlives the client neither delays nor loses its answer");
-            if(mode=="tool-call")check(!running.ExitedFirst && running.StoppedAt<TimeSpan.FromSeconds(5),label+": a refused tool call ends the client within seconds");
-            if(mode=="ignored-tool-call")check(running.StoppedAt<TimeSpan.FromSeconds(10),label+": a client that carries on after a refused tool call is ended within seconds");
-            await running.DisposeAsync();
+            if(mode=="orphan")check(running.ExitedFirst && running.StoppedAfter<TimeSpan.FromSeconds(10),label+": a child that outlives the client neither delays nor loses its answer");
+            if(mode=="tool-call")check(!running.ExitedFirst && running.StoppedAfter<TimeSpan.FromSeconds(5),label+": a refused tool call ends the client within seconds");
+            if(mode=="ignored-tool-call")check(running.StoppedAfter<TimeSpan.FromSeconds(10),label+": a client that carries on after a refused tool call is ended within seconds");
         }
         await Task.WhenAll(new[]{"complete","orphan","tool-call","cancel","deadline"}.Concat(grok?["ignored-tool-call","ignored-cancel"]:Array.Empty<string>()).Select(mode=>One(mode)).Append(One("complete",proven:false)));
     }
@@ -285,7 +317,7 @@ internal static class ContainedChecks
             try
             {
                 var result=await ContainedTurn.RunAsync(new Scripted(talk),input,Stream.Null,Stream.Null,exit.Task,()=>{
-                    stops++;stopped=since.Elapsed;closed=!input.CanWrite;exit.TrySetResult(1);return Task.FromResult(proven);},cancel);
+                    stops++;stopped=since.Elapsed;closed=!input.CanWrite;exit.TrySetResult(1);return Task.FromResult(proven);},cancel).WaitAsync(TimeSpan.FromSeconds(30));
                 return (result,null,stopped,stops,closed);
             }
             catch(Exception e){return (null,e,stopped,stops,closed);}

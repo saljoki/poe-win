@@ -14,40 +14,35 @@ public static class AntigravityTranscript
 
     public static async Task<TurnResult> CaptureAsync(Stream stdout, Stream stderr, Task<int> exit, string cwd, CancellationToken cancel)
     {
-        var diagnostics = ReadTailAsync(stderr, cancel);
+        var tail = new Tail();
+        var diagnostics = tail.ReadAsync(stderr, cancel);
         var reading = AntigravityStream.ReadAsync(stdout, cwd, AntigravityInvocation.InitModels, MaxOutputBytes, cancel);
         AntigravityReading? read = null;
         AntigravityStreamException? stopped = null;
         try { read = await reading; }
         catch (AntigravityStreamException e) { stopped = e; }
         // The launcher ends the process once this returns early; a stopped reading does not wait for exit.
-        string tail;
-        int? code = null;
         if (stopped == null)
         {
             // Cancellation is observed while waiting for exit and the stderr drain too. If the launcher cannot then
             // establish that the process ended, it reports Unknown itself (runtime.cleanup_unverified), as for the
             // other native seats.
-            try
-            {
-                await Task.WhenAll(diagnostics, exit).WaitAsync(cancel);
-                tail = await diagnostics;
-                code = await exit;
-            }
-            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { tail = ""; }
+            try { await Task.WhenAll(diagnostics, exit).WaitAsync(cancel); }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         }
         else
         {
             // A sign-in or quota stop the CLI wrote to stderr before it started a session decides a setup stop,
             // so a signed-out or over-quota CLI is reported as such. Only stops from before the session are reconsidered,
             // so text the model influences cannot turn a failed turn into a provider stop.
-            var settled = Task.WhenAll(diagnostics, exit);
-            await Task.WhenAny(settled, Task.Delay(TimeSpan.FromSeconds(2), cancel));
-            tail = diagnostics.IsCompletedSuccessfully ? diagnostics.Result : "";
+            await Task.WhenAny(Task.WhenAll(diagnostics, exit), Task.Delay(TimeSpan.FromSeconds(2), cancel));
         }
-        var result = Decide(read, stopped, tail, code);
-        // A quota stop the CLI has reported outlives cancellation, so that the adapter can hold the account.
-        if (result.Status != TurnStatus.UsageLimited) cancel.ThrowIfCancellationRequested();
+        // The finished reading decides, with whatever stderr has delivered by now. Two endings outlive cancellation, because the adapter
+        // must hold the seat after them: a quota stop, and a session that ended without a result. An answer whose exit code is not
+        // known is no quota stop, whatever stderr says.
+        int? code = exit.IsCompletedSuccessfully ? exit.Result : null;
+        var result = Decide(read, stopped, tail.Text, code);
+        if (result.Status is not (TurnStatus.UsageLimited or TurnStatus.Unknown) || read?.Text != null && code == null) cancel.ThrowIfCancellationRequested();
         return result;
     }
 
@@ -88,17 +83,22 @@ public static class AntigravityTranscript
 
     static TurnResult Stop(TurnStatus status, string code, TokenUsage? usage = null) => new(status, null, usage, code, []);
 
-    static async Task<string> ReadTailAsync(Stream stream, CancellationToken cancel)
+    // The last 4 KiB of a stream. Text can be read while the stream is still open.
+    sealed class Tail
     {
-        using var reader = new StreamReader(stream, new UTF8Encoding(false, false));
-        var tail = new StringBuilder();
-        var buffer = new char[2048];
-        int n;
-        while ((n = await reader.ReadAsync(buffer, cancel)) > 0)
+        volatile string text = "";
+        internal string Text => text;
+
+        internal async Task ReadAsync(Stream stream, CancellationToken cancel)
         {
-            tail.Append(buffer, 0, n);
-            if (tail.Length > 4096) tail.Remove(0, tail.Length - 4096);
+            using var reader = new StreamReader(stream, new UTF8Encoding(false, false));
+            var buffer = new char[2048];
+            int n;
+            while ((n = await reader.ReadAsync(buffer, cancel)) > 0)
+            {
+                string all = text + new string(buffer, 0, n);
+                text = all.Length > 4096 ? all[^4096..] : all;
+            }
         }
-        return tail.ToString();
     }
 }

@@ -13,6 +13,8 @@ internal static class RevisionChecks
         await ManagedPolicyChecks(check);
         await LauncherMappingChecks(check);
         await BrokerChecks(check);
+        await SeatEndingChecks(check);
+        await WorkerReplyChecks(check);
     }
 
     sealed class Probe(Func<ManagedPolicySource,ManagedSourceState> answer) : IManagedPolicyProbe
@@ -163,6 +165,100 @@ internal static class RevisionChecks
             var result=await WindowsTurnLauncher.DispatchAsync(clock,request,TimeSpan.FromMinutes(1),Broker,caller.Token);
             check(calls==1 && result.Status==status && result.DiagnosticCode==code,"launcher mapping: "+name);
         }
+    }
+
+    // The parts of a Claude, Codex or attended seat's job that need no Windows.
+    static async Task SeatEndingChecks(Action<bool,string> check)
+    {
+        // A client is looked at every 30 ms. gone and stopped: the look during which it exits, just after it was seen running, and the turn is stopped.
+        foreach(var (name,gone,stopped,code,looks) in new (string,int,int,int?,int)[]{
+            ("a client that exits by itself gives its exit code",2,0,7,3),
+            ("a client that exits between two looks gives its exit code although the turn is stopped before the second",1,1,7,2),
+            ("a client that had exited before the first look gives its exit code although the turn is already stopped",0,0,7,1),
+            ("a client that still runs when the turn is stopped gives none, and is not waited for",9,1,null,2)})
+        {
+            using var stop=new CancellationTokenSource();
+            if(gone==0)stop.Cancel();
+            int looked=0;
+            var exit=await SeatEnding.ExitAsync(()=>{
+                bool ended=++looked>gone;
+                if(looked==stopped)stop.Cancel();
+                return ended?7:null;
+            },stop.Token).WaitAsync(TimeSpan.FromSeconds(20));
+            check(exit==code && looked==looks,"seat job: "+name);
+        }
+        foreach(var (ending,late) in new (TurnResult?,TurnStatus)[]{(Limited(),TurnStatus.UsageLimited),(new(TurnStatus.Unknown,null,null,"runtime.io_failed",[]),TurnStatus.Unknown),
+            (Success(),TurnStatus.Cancelled),(null,TurnStatus.Cancelled)})
+        {
+            string name=ending?.Status.ToString()??"no result of a turn";
+            check(SeatEnding.Replacement(true,false,ending,null) is null,"seat job: "+name+" stands when nothing stopped the turn");
+            var stopped=SeatEnding.Replacement(true,true,ending,null);
+            check(late==TurnStatus.Cancelled ? stopped is {Status:TurnStatus.Cancelled,DiagnosticCode:"runtime.cancelled",Answer:null} : stopped is null,
+                "seat job: "+name+(late==TurnStatus.Cancelled?" becomes cancelled":" stands")+" when the turn was stopped");
+            check(new[]{false,true}.All(s=>SeatEnding.Replacement(false,s,ending,Limited()) is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.cleanup_unverified",Answer:null}),
+                "seat job: "+name+" becomes unknown when the end of its process tree is not proven, stopped or not");
+        }
+        // What the client had said when its tree was ended, against an ending that did not come from it: it was stopped before it exited,
+        // or it exited without reading its whole prompt.
+        foreach(var ending in new[]{WindowsTurnLauncher.Stop(TurnStatus.Cancelled,"runtime.cancelled"),WindowsTurnLauncher.Stop(TurnStatus.Failed,"runtime.io_failed")})
+        {
+            check(new[]{false,true}.All(s=>SeatEnding.Replacement(true,s,ending,Limited())==Limited()),"seat job: a usage limit the client reported replaces "+ending.DiagnosticCode);
+            check(new[]{null,Success(),Cleanup(),WindowsTurnLauncher.Stop(TurnStatus.AuthRequired,"provider.auth_required")}.All(said=>
+                SeatEnding.Replacement(true,false,ending,said) is null && SeatEnding.Replacement(true,true,ending,said) is {Status:TurnStatus.Cancelled}),
+                "seat job: nothing else the client said replaces "+ending.DiagnosticCode);
+        }
+    }
+
+    // The host's end of a worker's pipe. The answer is there once the host has asked the worker to stop. A worker that is gone refuses that.
+    sealed class WorkerPipe(byte[] answer,bool gone) : MemoryStream(answer)
+    {
+        readonly TaskCompletionSource answered=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal List<byte> Asked {get;}=[];
+        internal void Answer()=>answered.TrySetResult();
+        public override async ValueTask<int> ReadAsync(Memory<byte> bytes,CancellationToken cancel=default)
+        {
+            await answered.Task.WaitAsync(cancel);
+            return await base.ReadAsync(bytes,cancel);
+        }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> bytes,CancellationToken cancel=default)
+        {
+            Asked.AddRange(bytes.ToArray());
+            Answer();
+            return gone?ValueTask.FromException(new IOException("synthetic closed pipe")):ValueTask.CompletedTask;
+        }
+    }
+
+    static async Task WorkerReplyChecks(Action<bool,string> check)
+    {
+        foreach(var reply in new[]{Limited(),new(TurnStatus.Unknown,null,null,"antigravity.no-result",[]),Success()})
+        {
+            byte[] payload=Wire.Encode(reply),frame=Program.Frame(payload.Length,payload);
+            var undisturbed=new WorkerPipe(frame,false);
+            undisturbed.Answer();
+            check(Same(await SeatBroker.ReplyAsync(undisturbed,TimeSpan.FromSeconds(20),default),reply) && undisturbed.Asked.Count==0,"worker reply: "+reply.Status+" is read without a stop");
+            foreach(bool gone in new[]{false,true})
+            {
+                var pipe=new WorkerPipe(frame,gone);
+                using var stop=new CancellationTokenSource();
+                var waiting=SeatBroker.ReplyAsync(pipe,TimeSpan.FromSeconds(20),stop.Token);
+                bool pending=!waiting.IsCompleted;
+                stop.Cancel();
+                TurnResult? read=null;
+                try{read=await waiting.WaitAsync(TimeSpan.FromSeconds(30));}
+                catch(IOException){}
+                check(pending && read is not null && Same(read,reply) && pipe.Asked.SequenceEqual(new byte[]{1}),
+                    $"worker reply: {reply.Status} is read after a stop{(gone?" that the worker, having answered and gone, no longer takes":"")}");
+            }
+        }
+        bool lost=false;
+        var silent=new WorkerPipe([],true);
+        using var stopped=new CancellationTokenSource();
+        var nothing=SeatBroker.ReplyAsync(silent,TimeSpan.FromSeconds(20),stopped.Token);
+        stopped.Cancel();
+        try{await nothing.WaitAsync(TimeSpan.FromSeconds(30));}
+        catch(IOException){lost=true;}
+        check(lost,"worker reply: a worker that is gone without an answer is a fault, which the host reports as an unverified cleanup");
+        static bool Same(TurnResult a,TurnResult b)=>(a.Status,a.Answer,a.DiagnosticCode)==(b.Status,b.Answer,b.DiagnosticCode);
     }
 
     static async Task BrokerChecks(Action<bool,string> check)

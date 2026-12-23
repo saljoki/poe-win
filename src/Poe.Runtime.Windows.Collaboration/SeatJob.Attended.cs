@@ -231,16 +231,8 @@ internal static partial class SeatJob
                 try { if (launch.Input.Length > 0) await input.WriteAsync(launch.Input); }
                 finally { input.Dispose(); }
             });
-            while (true)
-            {
-                cancel.ThrowIfCancellationRequested();
-                uint state = WaitForSingleObject(process, 0);
-                if (state == 0) break;
-                Require(state == 258, "wait for attended exit");
-                await Task.Delay(30, cancel);
-            }
-            Require(GetExitCodeProcess(process, out uint code), "read attended exit status");
-            exit.TrySetResult(unchecked((int)code)); exited = true;
+            if (await SeatEnding.ExitAsync(() => ExitCode(process), cancel) is { } code) { exit.TrySetResult(code); exited = true; }
+            else outcome = (Cancelled(), null);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { outcome = (Cancelled(), null); }
         // Before resume nothing ran: refuse. After it the client may have reached its provider: the turn failed, not refused.
@@ -267,7 +259,7 @@ internal static partial class SeatJob
                 if (exited) outcome = (WindowsTurnLauncher.Stop(TurnStatus.Failed, "runtime.io_failed"), null);
             }
         }
-        bool kept = (outcome.Stop ?? outcome.Value as TurnResult) is { } ending && WindowsTurnLauncher.Kept(ending.Status);
-        return !clean ? (Unknown(), null) : cancel.IsCancellationRequested && !kept ? (Cancelled(), null) : outcome;
+        var said = reading is { IsCompletedSuccessfully: true } ? reading.Result as TurnResult : null;
+        return SeatEnding.Replacement(clean, cancel.IsCancellationRequested, outcome.Stop ?? outcome.Value as TurnResult, said) is { } ended ? (ended, null) : outcome;
     }
 }

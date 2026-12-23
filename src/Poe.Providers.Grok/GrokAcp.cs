@@ -99,13 +99,18 @@ public static class GrokAcp
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
                 // Ask the agent to stop and wait briefly for it to confirm; only a confirmed stop is Cancelled.
-                await session.Notify("session/cancel", new JsonObject { ["sessionId"] = sessionId });
+                // An agent that has already gone cannot be asked, but what it said before is still read.
+                try { await session.Notify("session/cancel", new JsonObject { ["sessionId"] = sessionId }); }
+                catch (AcpStreamException) { }
                 // A tool or protocol violation outlives the cancel: a confirmed stop is Failed with it, an unconfirmed one Unknown with it.
                 try { reply = await pending.WaitAsync(CancelGrace); }
                 catch (TimeoutException) { return Stop(TurnStatus.Unknown, session.Violation ?? "grok.cancel-unconfirmed"); }
                 bool confirmed = reply.Error is null && StopReason(reply.Result) == "cancelled";
                 if (session.Violation is { } breach) return Stop(confirmed ? TurnStatus.Failed : TurnStatus.Unknown, breach);
-                return confirmed ? Stop(TurnStatus.Cancelled, null) : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
+                if (confirmed) return Stop(TurnStatus.Cancelled, null);
+                // A usage limit answers the prompt and holds the account, so the adapter must hear of it. The launcher still ends the
+                // process, or reports Unknown itself. No other error confirms the stop.
+                return reply.Error is { } late && Classify(late, true) is { Status: TurnStatus.UsageLimited } limit ? limit : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
             }
             if (session.Violation is { } violation) return Stop(TurnStatus.Failed, violation);
             if (reply.Error is { } promptError) return Classify(promptError, true);

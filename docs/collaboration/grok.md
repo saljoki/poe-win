@@ -109,7 +109,7 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 | Malformed output, an over-long line, a string that is not valid UTF-16, or end of stream | Before the prompt: Failed. After the prompt: Unknown |
 | A `result` that is not an object, or a `protocolVersion` that is not exactly the integer 1 | `initialize` / `session/new`: Failed `grok.setup.protocol-version` / `grok.setup.session`. `session/prompt`: Unknown `grok.unknown-stop`. Never an exception |
 | An agent that has not stopped 5 s after a `session/cancel` for any row above | The turn ends Unknown with that row's code |
-| Host cancellation | `session/cancel`; a confirmed `cancelled` stop (an object result, no error) is Cancelled, otherwise Unknown after 5 s |
+| Host cancellation | `session/cancel`; a confirmed `cancelled` stop (an object result, no error) is Cancelled. An error that names a usage limit is UsageLimited `grok.usage-limit`, so that the adapter records the hold. Any other reply, or none within 5 s, is Unknown `grok.cancel-unconfirmed`. An agent that has already gone cannot be asked, but what it had said is read the same way; if it said nothing more, the turn is Unknown `grok.no-result` |
 | Host cancellation, or end of stream, after a tool or protocol violation | The violation's code is kept: Failed if the stop was confirmed or came before the prompt, Unknown otherwise. Never Cancelled |
 
 ## Adapter (`GrokAdapter`)

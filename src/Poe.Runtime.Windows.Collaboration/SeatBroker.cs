@@ -119,21 +119,7 @@ internal static class SeatBroker
             sent=true;
             await WriteAsync(pipe,request,ct);
             if(tools!=null)await WriteAsync(pipe,tools,ct);
-            using var read=new CancellationTokenSource();
-            var reply=RoomPipeFrame.ReadAsync<TurnResult>(pipe,read.Token);
-            try
-            {
-                return await reply.WaitAsync(ct);
-            }
-            catch(OperationCanceledException) when(ct.IsCancellationRequested)
-            {
-                read.CancelAfter(StopVerification);
-                // Keep the connection alive until the seat returns proof of job cleanup.
-                await pipe.WriteAsync(new byte[]{1},read.Token);
-                await pipe.FlushAsync(read.Token);
-                return await reply;
-            }
-            finally { await read.CancelAsync(); }
+            return await ReplyAsync(pipe,StopVerification,ct);
         }
         catch(Exception ex) when(ex is IOException or OperationCanceledException or UnauthorizedAccessException or
             InvalidOperationException or ArgumentException or Win32Exception or ContractException)
@@ -142,6 +128,31 @@ internal static class SeatBroker
             if(ct.IsCancellationRequested) throw new OperationCanceledException(ct);
             return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
         }
+    }
+
+    // Reads the worker's answer. A stop is passed on to the worker, which then has the time in verification to answer.
+    internal static async Task<TurnResult> ReplyAsync(Stream pipe,TimeSpan verification,CancellationToken ct)
+    {
+        using var read=new CancellationTokenSource();
+        var reply=RoomPipeFrame.ReadAsync<TurnResult>(pipe,read.Token);
+        try
+        {
+            return await reply.WaitAsync(ct);
+        }
+        catch(OperationCanceledException) when(ct.IsCancellationRequested)
+        {
+            read.CancelAfter(verification);
+            // Keep the connection alive until the seat returns proof of job cleanup.
+            // A worker that has answered may be gone by now. Its answer is still in the pipe.
+            try
+            {
+                await pipe.WriteAsync(new byte[]{1},read.Token);
+                await pipe.FlushAsync(read.Token);
+            }
+            catch(IOException) { }
+            return await reply;
+        }
+        finally { await read.CancelAsync(); }
     }
 
     [SupportedOSPlatform("windows")]

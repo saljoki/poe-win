@@ -25,7 +25,7 @@ JsonObject End(JsonNode id, string reason = "end_turn") => Ok(id, new JsonObject
 
 // A scripted agent: for each client message, the script returns the raw lines to send back (or null to stop the stream).
 async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> script, CancellationToken cancel = default,
-    bool autoModel = true, string model = TestModel)
+    bool autoModel = true, string model = TestModel, Action<string, PipeStream>? sending = null)
 {
     // A conforming agent: selecting the model returns the complete option list with it current. Scripts that test model
     // selection itself pass autoModel: false and answer session/set_config_option themselves.
@@ -37,6 +37,7 @@ async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List
             : inner(m, sent);
     }
     var toAgent = new PipeStream(); var fromAgent = new PipeStream();
+    if (sending != null) toAgent.Writing = line => sending(line, fromAgent);
     var sent = new List<JsonObject>();
     var agent = Task.Run(async () =>
     {
@@ -256,6 +257,53 @@ using (var cancel = new CancellationTokenSource())
                 ["error"] = new JsonObject { ["code"] = -32000, ["message"] = "internal" } }), _ => [] });
     }, cancel.Token));
     Check(r is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.cancel-unconfirmed" }, "B1e: a cancel reply that also carries an error is not a confirmed stop");
+}
+// The agent answers the cancelled prompt with an error. A usage limit holds the account whoever stopped the turn; no other error confirms a stop.
+foreach (var (error, called, status, code) in new[] {
+    ("You have reached your weekly usage limit", false, TurnStatus.UsageLimited, "grok.usage-limit"),
+    ("You have reached your weekly usage limit", true, TurnStatus.Unknown, GrokAcp.ToolCall),
+    ("Unauthorized", false, TurnStatus.Unknown, "grok.cancel-unconfirmed"), ("internal", false, TurnStatus.Unknown, "grok.cancel-unconfirmed") })
+{
+    using var cancel = new CancellationTokenSource();
+    var scripted = new ScriptedLauncher(async stop => (await Run((m, sent) =>
+    {
+        if (M(m) == "session/prompt" && !called || called && M(m) == "session/cancel") cancel.Cancel();
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch {
+            "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), "session/prompt" when called => L(ToolCallUpdate()),
+            // After a tool call this client asks twice: once for the call and once for the host's cancel.
+            "session/cancel" when sent.Count(x => M(x) == "session/cancel") == (called ? 2 : 1) => L(new JsonObject { ["jsonrpc"] = "2.0",
+                ["id"] = sent.First(x => M(x) == "session/prompt")["id"]!.DeepClone(), ["error"] = new JsonObject { ["code"] = -32000, ["message"] = error } }), _ => [] });
+    }, stop)).Result);
+    var hold = new TestHold();
+    var who = new AgentRegistration(Guid.NewGuid(), Guid.NewGuid(), "fixture-model", [Capability.StructuredResponse], GrokAdapter.FixtureProfile, true, Entitlement.Permitted);
+    var seat = new GrokAdapter(who, id => new(id, true, true), scripted, null, hold);
+    TurnRequest Ask() => new(Guid.NewGuid(), Guid.NewGuid(), who.AgentId, 1, TurnPurpose.InitialAssessment, RoomMode.Roundtable, "critic", new([], false, null), DateTimeOffset.UtcNow.AddMinutes(5), []);
+    var seen = await seat.InvokeAsync(Ask(), cancel.Token);
+    bool limited = status == TurnStatus.UsageLimited;
+    string name = $"a cancelled prompt{(called ? " with a tool call" : "")} that ends in the error '{error}'";
+    Check(scripted.Last is { } last && last.Status == status && last.DiagnosticCode == code, $"{name} is {status} {code}");
+    Check(seen.Status == (limited ? TurnStatus.Cancelled : TurnStatus.Unknown) && hold.Held == limited && hold.Pending.Count == (limited ? 0 : 1) &&
+          (await seat.InvokeAsync(Ask(), default)) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-hold" } && scripted.Calls == 1,
+        $"usage hold: {name} is {seen.Status} for the caller, {(limited ? "holds the account at its limit" : "leaves the launch unended")}, and nothing more starts");
+}
+// The agent has answered and is gone when it is to be asked to stop. What it had said by then is still read.
+foreach (var (error, status, code) in new (string?, TurnStatus, string)[] { ("You have reached your weekly usage limit", TurnStatus.UsageLimited, "grok.usage-limit"),
+    ("internal", TurnStatus.Unknown, "grok.cancel-unconfirmed"), (null, TurnStatus.Unknown, "grok.no-result") })
+{
+    using var cancel = new CancellationTokenSource();
+    JsonNode? asked = null;
+    var gone = await Run((m, _) =>
+    {
+        if (M(m) == "session/prompt") { asked = m["id"]!.DeepClone(); cancel.Cancel(); }
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), _ => [] });
+    }, cancel.Token, sending: (line, fromAgent) =>
+    {
+        if (!line.Contains("session/cancel")) return;
+        if (error != null) fromAgent.Feed(Encoding.UTF8.GetBytes(Err(asked!, error).ToJsonString() + "\n"));
+        fromAgent.Complete();
+        throw new IOException("the agent is gone");
+    });
+    Check(gone.Result.Status == status && gone.Result.DiagnosticCode == code, $"an agent that is gone when it is to be asked to stop, having {(error is null ? "said nothing" : $"answered '{error}'")}, is {status} {code}");
 }
 // A string escape that is not valid UTF-16 (a lone surrogate) cannot be read as text. It must end the read, not fault it.
 string LoneSurrogateChunk = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + Sid +
@@ -607,6 +655,8 @@ sealed class PipeStream : Stream
 {
     readonly Channel<byte[]> chunks = Channel.CreateUnbounded<byte[]>();
     byte[] current = []; int offset;
+    // Sees each write first, and may refuse it.
+    public Action<string>? Writing;
     public void Feed(byte[] data) => chunks.Writer.TryWrite(data);
     public void Complete() => chunks.Writer.TryComplete();
     public override bool CanRead => true; public override bool CanWrite => true; public override bool CanSeek => false;
@@ -626,7 +676,7 @@ sealed class PipeStream : Stream
         return n;
     }
     public override void Write(byte[] buffer, int o, int count) => Feed(buffer.AsSpan(o, count).ToArray());
-    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) { Feed(buffer.ToArray()); return ValueTask.CompletedTask; }
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) { Writing?.Invoke(Encoding.UTF8.GetString(buffer.Span)); Feed(buffer.ToArray()); return ValueTask.CompletedTask; }
     public override long Seek(long o, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
 }
@@ -643,6 +693,13 @@ sealed class FakeLauncher : ITurnLauncher
             TurnStatus.UsageLimited => new TurnResult(TurnStatus.UsageLimited, null, null, "grok.usage-limit", []),
             var other => new TurnResult(other, null, null, "grok.auth", []) });
     }
+}
+
+sealed class ScriptedLauncher(Func<CancellationToken, Task<TurnResult>> turn) : ITurnLauncher
+{
+    public int Calls;
+    public TurnResult? Last;
+    public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation) { Calls++; return Last = await turn(cancellation); }
 }
 
 sealed class FaultingLauncher : ITurnLauncher

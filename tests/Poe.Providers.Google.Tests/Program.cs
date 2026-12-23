@@ -99,24 +99,44 @@ try
         try { capture.GetAwaiter().GetResult(); } catch (OperationCanceledException) { threw = true; }
         Check(threw, "cancellation stops a capture that is still reading");
     }
-    // A quota stop the CLI has already reported is kept when the turn is cancelled before the CLI is gone: the account is at its limit.
-    foreach (var (scenario, more, ends, kept, when) in new[] {
-        ("quota-after-init", "", false, true, "its output is still open"), ("quota-after-init", "", true, true, "it has not exited"),
-        ("quota-before-init", "", false, true, "its output is still open"), ("quota-before-init", "{}\n", true, true, "it has not exited, having written on"),
-        ("quota-after-init", "{", false, false, "it writes on after its result"), ("signin-before-init", "", false, false, "its output is still open"),
-        ("success", "", false, false, "its output is still open") })
+    // Cancelled before the CLI is gone: a finished reading and what stderr has delivered by then decide. A quota stop holds the account, and
+    // a session without a result leaves it unknown what was used. Everything else ends as cancelled.
+    const string Quota = "Error: RESOURCE_EXHAUSTED";
+    foreach (var (scenario, more, stderr, open, errorOpen, kept, when) in new[] {
+        ("quota-after-init", "", "", true, false, TurnStatus.UsageLimited, "its output is still open"),
+        ("quota-after-init", "", "", false, false, TurnStatus.UsageLimited, "it has not exited"),
+        ("quota-before-init", "", "", true, false, TurnStatus.UsageLimited, "its output is still open"),
+        ("quota-before-init", "{}\n", "", false, false, TurnStatus.UsageLimited, "it has not exited, having written on"),
+        ("no-output", "", Quota, false, false, TurnStatus.UsageLimited, "it has not exited, with the quota on stderr"),
+        ("error-usage-no-detail", "", Quota, false, false, TurnStatus.UsageLimited, "it has not exited, with the quota on stderr"),
+        ("error-usage-no-detail", "", Quota, true, false, TurnStatus.UsageLimited, "its output is still open, with the quota on stderr"),
+        ("error-usage-with-detail", "", Quota, true, true, TurnStatus.UsageLimited, "both its pipes are still open, with the quota on stderr"),
+        ("malformed-before-init", "", Quota, true, true, TurnStatus.UsageLimited, "both its pipes are still open, with the quota on stderr"),
+        ("init-only", "", "", false, false, TurnStatus.Unknown, "it has not exited, having ended its output without a result"),
+        ("init-only", "", Quota, false, false, TurnStatus.Unknown, "it has not exited, having ended its output without a result, with the quota on stderr"),
+        ("init-only", "", Quota, false, true, TurnStatus.Unknown, "stderr is still open, having ended its output without a result, with the quota on stderr"),
+        ("init-only", "", Quota, true, true, TurnStatus.Cancelled, "its session is still open, with the quota on stderr"),
+        ("no-output", "", Quota, true, true, TurnStatus.Cancelled, "its output holds no result yet, with the quota on stderr"),
+        ("no-output", "", "Error: disk full", false, false, TurnStatus.Cancelled, "it has not exited, with something else on stderr"),
+        ("error-usage-no-detail", "", "Error: RESOURCE_EXH", true, true, TurnStatus.Cancelled, "stderr has not named the quota yet"),
+        ("success", "", Quota, false, false, TurnStatus.Cancelled, "it has not exited, with an answer and the quota on stderr"),
+        ("success", "", Quota, true, true, TurnStatus.Cancelled, "its output is still open, with an answer and the quota on stderr"),
+        ("quota-after-init", "{", "", true, false, TurnStatus.Cancelled, "it writes on after its result"),
+        ("signin-before-init", "", "", true, false, TurnStatus.Cancelled, "its output is still open"),
+        ("success", "", "", true, false, TurnStatus.Cancelled, "its output is still open") })
     {
         using var cancelled = new CancellationTokenSource();
-        byte[] output = [.. Scenarios.For(scenario, cwd).Stdout, .. Encoding.UTF8.GetBytes(more)];
+        static MemoryStream Pipe(byte[] bytes, bool open) => open ? new LingeringStream(bytes) : new MemoryStream(bytes);
         // Both streams answer at once, so when the call returns the capture has read everything there is and is waiting.
-        var capture = AntigravityTranscript.CaptureAsync(ends ? new MemoryStream(output) : new LingeringStream(output), new MemoryStream(),
-            new TaskCompletionSource<int>().Task, cwd, cancelled.Token);
+        var capture = AntigravityTranscript.CaptureAsync(Pipe([.. Scenarios.For(scenario, cwd).Stdout, .. Encoding.UTF8.GetBytes(more)], open),
+            Pipe(Encoding.UTF8.GetBytes(stderr), errorOpen), new TaskCompletionSource<int>().Task, cwd, cancelled.Token);
         bool waiting = !capture.IsCompleted;
         cancelled.Cancel();
         TurnResult? ended = null;
         try { ended = capture.WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
-        Check(waiting && (kept ? ended is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.limit" } : ended is null),
-            scenario + ": cancelled while " + when + (kept ? ", the capture still reports the limit" : ", the capture ends as cancelled"));
+        Check(waiting && (kept == TurnStatus.Cancelled ? ended is null :
+                ended?.Status == kept && ended.DiagnosticCode == (kept == TurnStatus.Unknown ? "antigravity.no-result" : "antigravity.limit")),
+            $"{scenario}: cancelled while {when}, the capture ends as {kept}");
     }
 
     // ---- Invocation, settings and environment ----
@@ -285,6 +305,40 @@ try
     }
 
     static bool Throws<T>(Action action) where T : Exception { try { action(); return false; } catch (T) { return true; } }
+    // The turn is stopped while the exit of the CLI is awaited. What its finished output has already settled holds the seat for every room,
+    // in this adapter and in a rebuilt one, until the host recovers it. The stand-in would answer a second launch.
+    foreach (var (scenario, stderr, open, kept, what) in new (string, string, bool, TurnStatus?, string)[] {
+        ("no-output", "Error: RESOURCE_EXHAUSTED", false, TurnStatus.UsageLimited, "a quota stop on stderr without any output"),
+        ("error-usage-no-detail", "Error: RESOURCE_EXHAUSTED", true, TurnStatus.UsageLimited, "a quota stop on stderr with both pipes open"),
+        ("quota-after-init", "", false, TurnStatus.UsageLimited, "a quota stop in the result"),
+        ("init-then-eof-quota-stderr", "Error: RESOURCE_EXHAUSTED", false, TurnStatus.Unknown, "a session without a result and the quota on stderr"),
+        ("init-only", "", false, TurnStatus.Unknown, "a session without a result"),
+        ("init-only", "Error: RESOURCE_EXHAUSTED", true, null, "a session that is still open"),
+        ("no-output", "Error: disk full", false, null, "something else on stderr"), ("success", "", false, null, "an answer") })
+    foreach (bool expires in new[] { false, true })
+    {
+        using var caller = new CancellationTokenSource();
+        var store = new TestHold();
+        var stopping = new StoppingLauncher(root, scenario, stderr, open, () => { if (expires) clock.Advance(TimeSpan.FromSeconds(31)); else caller.Cancel(); });
+        TurnRequest Elsewhere() { var other = Guid.NewGuid(); return Turn(agent, "r", roomId: other, messages: [Said(owner, SenderKind.Operator, 1, "Another non-sensitive room.") with { RoomId = other }]); }
+        AntigravityAdapter first = new(agent, Approved, stopping, clock, store), rebuilt = new(agent, Approved, stopping, clock, store);
+        bool Refuses(AntigravityAdapter a) => a.HealthAsync(default).GetAwaiter().GetResult() == ProviderHealth.UsageLimited &&
+            Invoke(a, Elsewhere()) is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.usage-hold" };
+        var told = Invoke(first, Turn(agent, "r", deadline: TimeSpan.FromSeconds(30)), caller.Token);
+        string name = $"usage hold: {what}, {(expires ? "past its deadline" : "cancelled by its caller")} before the exit is seen,";
+        Check(stopping.Waited && (told.Status, told.DiagnosticCode) == (kept == TurnStatus.Unknown ? (TurnStatus.Unknown, "antigravity.no-result") :
+                (expires ? TurnStatus.TimedOut : TurnStatus.Cancelled, null)), name + " is " + told.Status + " for its caller");
+        if (kept is null)
+        {
+            Check(store is { Held: false, Pending.Count: 0 } && Invoke(rebuilt, Elsewhere()) is { Status: TurnStatus.Success } && stopping.Calls == 2, name + " ends the launch and holds nothing");
+            continue;
+        }
+        Check(store.Held == (kept == TurnStatus.UsageLimited) && store.Pending.Count == (kept == TurnStatus.Unknown ? 1 : 0),
+            name + (kept == TurnStatus.Unknown ? " leaves the launch unended and is no quota stop" : " records the hold"));
+        Check(Refuses(first) && Refuses(rebuilt) && stopping.Calls == 1, name + " blocks this adapter and a rebuilt one in another room, after one launch");
+        store.Recover();
+        Check(Invoke(rebuilt, Elsewhere()) is { Status: TurnStatus.Success } && stopping.Calls == 2, name + " is released only by the host's recovery");
+    }
     // Usage-limit hold: after a usage-limit stop the seat launches nothing more, in any room, until the host releases it in
     // its durable store. The native factories require that store; only the fixture route may keep it in memory.
     {
@@ -610,6 +664,24 @@ namespace GoogleProviderChecks
         }
     }
 
+    // Stops the first turn once the capture has read all there is and waits. The exit is never seen. A second launch would succeed.
+    internal sealed class StoppingLauncher(string root, string scenario, string stderr, bool open, Action stop) : ITurnLauncher
+    {
+        public int Calls;
+        public bool Waited;
+        public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
+        {
+            if (++Calls > 1) return new(TurnStatus.Success, Scenarios.Answer, null, null, []);
+            string cwd = Directory.CreateDirectory(Path.Combine(root, "launch-" + request.TurnId.ToString("N"))).FullName;
+            byte[] output = Scenarios.For(scenario, cwd).Stdout, error = Encoding.UTF8.GetBytes(stderr);
+            var capture = AntigravityTranscript.CaptureAsync(open ? new LingeringStream(output) : new MemoryStream(output),
+                open ? new LingeringStream(error) : new MemoryStream(error), new TaskCompletionSource<int>().Task, cwd, cancellation);
+            Waited = !capture.IsCompleted;
+            stop();
+            return await capture;
+        }
+    }
+
     internal sealed class TestHold : IAntigravityUsageHold
     {
         public bool Held, FailRead, FailBegin, FailEnd, LoseAdmitAckOnce, FailQuotaEnd;
@@ -698,7 +770,6 @@ namespace GoogleProviderChecks
         }
     }
 
-    // A pipe that never delivers data until its reader is cancelled.
     // Gives its bytes and then stays open, as the output of a CLI that has not exited.
     internal sealed class LingeringStream(byte[] bytes) : MemoryStream(bytes)
     {
@@ -710,6 +781,7 @@ namespace GoogleProviderChecks
         }
     }
 
+    // A pipe that never delivers data until its reader is cancelled.
     internal sealed class BlockingStream : Stream
     {
         public override bool CanRead => true; public override bool CanSeek => false; public override bool CanWrite => false;

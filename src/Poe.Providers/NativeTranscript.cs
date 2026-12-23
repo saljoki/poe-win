@@ -42,13 +42,16 @@ public static class NativeTranscript
     {
         var output=ReadBoundedAsync(stdout,cancellation,kept);
         var diagnostics=kept==null ? stderr.CopyToAsync(Stream.Null,4096,cancellation) : ReadHeadAsync(stderr,kept,cancellation);
-        await Task.WhenAll(output,diagnostics,exit);
-        cancellation.ThrowIfCancellationRequested();
+        // Nothing on stderr decides the turn, so a cancel does not wait for its end once the rest is known.
+        try { await Task.WhenAll(output,diagnostics,exit); }
+        catch (OperationCanceledException) when (output.IsCompletedSuccessfully && exit.IsCompletedSuccessfully) { }
         var (bytes,text)=await output;
         // Decision 22: the census reads the kept bytes, the first 128 KiB when the output ran over the
         // limit or was not valid UTF-8, so a tool call it can find decides the result.
         var census=NativeCensus.Of(family,bytes,mounted);
         var result=Decide(family,census,text,await exit,mounted);
+        // A limit the client has reported in full holds the account, whoever stopped the turn.
+        if (result.Status!=TurnStatus.UsageLimited) cancellation.ThrowIfCancellationRequested();
         if (kept!=null) { kept.Result=result; kept.Census=census; }
         return result;
     }

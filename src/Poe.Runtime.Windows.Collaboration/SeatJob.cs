@@ -187,17 +187,12 @@ internal static partial class SeatJob
                 try {await input.WriteAsync(Encoding.UTF8.GetBytes(prompt));}
                 finally {input.Dispose();}
             });
-            while(true)
+            if(await SeatEnding.ExitAsync(()=>ExitCode(process),cancel) is {} code)
             {
-                cancel.ThrowIfCancellationRequested();
-                uint state=WaitForSingleObject(process,0);
-                if(state==0)break;
-                Require(state==258,"wait for seat exit");
-                await Task.Delay(30,cancel);
+                if(record!=null)record.ExitCode=code;
+                exit.TrySetResult(code);exited=true;
             }
-            Require(GetExitCodeProcess(process,out uint code),"read seat exit status");
-            if(record!=null)record.ExitCode=unchecked((int)code);
-            exit.TrySetResult(unchecked((int)code));exited=true;
+            else outcome=Cancelled();
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){outcome=Cancelled();}
         catch(Exception e) when(BoundaryFailure(e)){record?.Stop("job",SeatTurnRecord.Describe(e));outcome=Refuse();}
@@ -223,7 +218,17 @@ internal static partial class SeatJob
                     outcome=WindowsTurnLauncher.Stop(TurnStatus.Failed,"runtime.io_failed");}
             }
         }
-        return !clean?Unknown():cancel.IsCancellationRequested && !WindowsTurnLauncher.Kept(outcome.Status)?Cancelled():outcome;
+        return SeatEnding.Replacement(clean,cancel.IsCancellationRequested,outcome,capture is {IsCompletedSuccessfully:true}?capture.Result:null)??outcome;
+    }
+
+    // Null while the process runs.
+    static int? ExitCode(SafeProcessHandle process)
+    {
+        uint state=WaitForSingleObject(process,0);
+        if(state==258)return null;
+        Require(state==0,"wait for client exit");
+        Require(GetExitCodeProcess(process,out uint code),"read client exit status");
+        return unchecked((int)code);
     }
 
     static async Task<bool> StopTreeAsync(SafeFileHandle job,Action<SeatMetrics>? measured)
