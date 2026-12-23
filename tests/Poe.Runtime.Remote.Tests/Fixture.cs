@@ -65,7 +65,13 @@ internal sealed class ManualClock : TimeProvider
 {
     DateTimeOffset now = new(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
     readonly List<Alarm> alarms = [];
-    public override DateTimeOffset GetUtcNow() { lock (alarms) return now; }
+    int reads;
+    Action<int>? reading;
+    // Called before each read of the time from now on, with its number, so a test can act between two steps of the code it checks.
+    internal Action<int>? Reading { set { reads = 0; reading = value; } }
+    public override DateTimeOffset GetUtcNow() { reading?.Invoke(Interlocked.Increment(ref reads)); lock (alarms) return now; }
+    // Moves the time without firing the timers that fall due, as when a machine is slow or its clock is set.
+    internal void Step(double seconds) { lock (alarms) now += TimeSpan.FromSeconds(seconds); }
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         var alarm = new Alarm(this, callback, state);
@@ -118,14 +124,14 @@ internal sealed class ManualClock : TimeProvider
 internal static class Certificates
 {
     internal static readonly X509Certificate2 Host = Create("host"), WorkerA = Create("worker a"), WorkerB = Create("worker b"),
-        Stranger = Create("stranger"), Expired = Create("expired", 2025);
+        Stranger = Create("stranger"), Expired = Create("expired", until: 2025), Future = Create("future", from: 2098);
 
     // In date by the machine's clock as well as the injected one, in case a platform's own TLS looks.
-    static X509Certificate2 Create(string name, int until = 2099)
+    static X509Certificate2 Create(string name, int from = 2024, int until = 2099)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=Poe remote fixture " + name, key, HashAlgorithmName.SHA256);
-        using var made = request.CreateSelfSigned(new(2024, 1, 1, 0, 0, 0, TimeSpan.Zero), new(until, 12, 31, 0, 0, 0, TimeSpan.Zero));
+        using var made = request.CreateSelfSigned(new(from, 1, 1, 0, 0, 0, TimeSpan.Zero), new(until, 12, 31, 0, 0, 0, TimeSpan.Zero));
         // Through PKCS#12 because Windows TLS cannot use an ephemeral key.
         return X509CertificateLoader.LoadPkcs12(made.Export(X509ContentType.Pkcs12), null);
     }
@@ -151,7 +157,7 @@ internal sealed class Authority : IRemoteTurnAuthority
     internal readonly ConcurrentQueue<RemoteTurnScope> Asked = [];
     internal volatile bool Permit = true;
     internal long Revision = 7;
-    internal ImmutableArray<string> Effective = [PolicyCapabilities.TurnText];
+    internal ImmutableArray<string> Effective = [PolicyCapabilities.TurnStructured];
     internal PolicyOutcome Outcome = PolicyOutcome.Permitted;
     internal Exception? Fault;
     internal Func<TurnRequest, Guid?>? Lookup;

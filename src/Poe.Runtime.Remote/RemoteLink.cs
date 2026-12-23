@@ -23,12 +23,14 @@ internal sealed class RemoteLink : IDisposable
     readonly SslStream tls;
     readonly RemoteLimits limits;
     readonly TimeProvider clock;
+    readonly DateTimeOffset peerEnds;
     readonly SemaphoreSlim writing = new(1, 1);
     readonly CancellationTokenSource closed = new();
     string? reason;
 
-    RemoteLink(Stream transport, SslStream tls, RemoteLimits limits, TimeProvider clock)
+    RemoteLink(Stream transport, SslStream tls, RemoteLimits limits, TimeProvider clock, DateTimeOffset peerEnds)
     {
+        this.peerEnds = peerEnds;
         this.transport = transport;
         this.tls = tls;
         this.limits = limits;
@@ -45,11 +47,16 @@ internal sealed class RemoteLink : IDisposable
         RemoteLimits limits, TimeProvider clock, CancellationToken bound)
     {
         bool? verified = null;
+        DateTimeOffset ends = default;
         // The pin is the identity. Names and issuers are not consulted, so a self-signed certificate is expected here and a
         // publicly trusted one that is not pinned is refused.
         bool Verify(object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors)
         {
-            try { verified = certificate is X509Certificate2 leaf && InDate(leaf, clock.GetUtcNow()) && pinned(RemoteIdentity.Pin(leaf)); }
+            try
+            {
+                verified = certificate is X509Certificate2 leaf && InDate(leaf, clock.GetUtcNow()) && pinned(RemoteIdentity.Pin(leaf));
+                if (verified == true) ends = ((X509Certificate2)certificate!).NotAfter.ToUniversalTime();
+            }
             catch (Exception e) when (e is not OutOfMemoryException) { verified = false; }
             return verified == true;
         }
@@ -76,7 +83,7 @@ internal sealed class RemoteLink : IDisposable
             // verified is asked for again because it proves the callback ran. Whether its certificate was used is for the host to say.
             if (tls.SslProtocol != SslProtocols.Tls13 || verified != true || (asHost && !tls.IsMutuallyAuthenticated))
                 throw new AuthenticationException();
-            return new(transport, tls, limits, clock);
+            return new(transport, tls, limits, clock, ends);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -152,16 +159,18 @@ internal sealed class RemoteLink : IDisposable
         finally { if (entered) writing.Release(); }
     }
 
-    // Proof of life for the peer's idle limit. It runs whether or not other frames are being sent.
+    // Proof of life for the peer's idle limit. It runs whether or not other frames are being sent, and ends the connection when
+    // the peer's certificate runs out: a connection may be up for months.
     internal async Task BeatAsync()
     {
         try
         {
-            while (true)
+            while (peerEnds - clock.GetUtcNow() is var left && left > TimeSpan.Zero)
             {
-                await Task.Delay(RemoteLimits.Beat, clock, Closed);
+                await Task.Delay(left < RemoteLimits.Beat ? left : RemoteLimits.Beat, clock, Closed);
                 await SendAsync(FrameKind.Beat, []);
             }
+            Close(RemoteCodes.PeerUnverified);
         }
         catch (Exception e) when (e is OperationCanceledException or RemoteFault) { }
     }

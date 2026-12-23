@@ -1,4 +1,5 @@
 using Poe.Contracts;
+using Poe.Contracts.V2;
 using Poe.Policy;
 
 namespace Poe.Runtime.Remote;
@@ -68,13 +69,21 @@ internal sealed class RemoteSeat(RemoteHost host, Guid workerId, AgentRegistrati
         if (expires <= now) return Stop(TurnStatus.TimedOut, RemoteCodes.Deadline);
         byte[] encoded = Wire.Encode(request);
         if (Claim(request) is not { } claim) return Stop(TurnStatus.Denied, RemoteCodes.ClaimMissing);
+        // The checks above leave at most the one capability a worker can be enrolled for.
+        string needed = request.AllowedCapabilities.IsEmpty ? PolicyCapabilities.TurnText : RoomProjection.Code(request.AllowedCapabilities[0]);
         var scope = new RemoteTurnScope(workerId, worker.Revision, request.RoomId, request.TurnId, request.AgentId, claim,
-            RemoteFrames.Sha256(encoded), options.Budget, expires);
+            RemoteFrames.Sha256(encoded), options.Budget, expires, needed);
         if (Authorize(scope) is not { } grantRevision) return Stop(TurnStatus.Denied, RemoteCodes.PolicyDenied);
         var grant = new RemoteGrant(Guid.NewGuid(), workerId, worker.Revision, request.RoomId, request.TurnId, request.AgentId, claim,
             scope.RequestSha256, options.Budget, now, expires);
         string grantSha = grant.Sha256();
-        try { if (host.Store.Begin(grant, grantSha, grantRevision, options.Limits) is { } refusal) return Stop(TurnStatus.Denied, refusal); }
+        // The host's own checks may have taken a while. Still nothing is recorded.
+        cancellation.ThrowIfCancellationRequested();
+        try
+        {
+            if (host.Store.Begin(grant, grantSha, grantRevision, options.Limits) is { } refusal)
+                return Stop(refusal == RemoteCodes.Deadline ? TurnStatus.TimedOut : TurnStatus.Denied, refusal);
+        }
         catch (ContractException) { return Stop(TurnStatus.Denied, RemoteCodes.StoreUnavailable); }
 
         // From here the attempt exists. Every path below ends in exactly one settlement.
@@ -83,11 +92,17 @@ internal sealed class RemoteSeat(RemoteHost host, Guid workerId, AgentRegistrati
         catch (Exception e) when (e is not OutOfMemoryException) { result = Stop(TurnStatus.Unknown, RemoteCodes.Internal); }
         if (result.Status == TurnStatus.Success && (Claim(request) != claim || Authorize(scope) != grantRevision))
             result = Stop(TurnStatus.Denied, RemoteCodes.AuthorityChanged, result.Usage);
+        // Asked last because those checks take time too. A turn that finished despite its cancel is spent, so it must not look like
+        // a confirmed stop.
+        if (result.Status == TurnStatus.Success && cancellation.IsCancellationRequested)
+            result = Stop(TurnStatus.Failed, RemoteCodes.FinishedLate, result.Usage);
         try
         {
-            var settled = host.Store.Settle(grant.AttemptId, grantSha, result.Status, result.DiagnosticCode);
-            // Something else settled it first, such as a revocation. The record stands and the answer is dropped.
-            return settled.First ? result : Stop(settled.Status == TurnStatus.Success ? TurnStatus.Unknown : settled.Status, settled.Code);
+            var settled = host.Store.Settle(grant, grantSha, result.Status, result.DiagnosticCode);
+            if (settled.First && settled.Status == result.Status) return result;
+            // The answer came too late, or something else, such as a revocation, had settled the attempt. The record stands and
+            // the answer is dropped.
+            return Stop(settled.Status == TurnStatus.Success ? TurnStatus.Unknown : settled.Status, settled.Code, settled.First ? result.Usage : null);
         }
         // An answer that cannot be recorded is not published. The next start finds the attempt open and settles it.
         catch (ContractException) { return Stop(TurnStatus.Unknown, RemoteCodes.StoreUnavailable); }
@@ -95,6 +110,8 @@ internal sealed class RemoteSeat(RemoteHost host, Guid workerId, AgentRegistrati
 
     async Task<TurnResult> ExecuteAsync(HostLink link, RemoteGrant grant, string grantSha, byte[] request, CancellationToken cancellation)
     {
+        // Nothing has been sent, so both of these are certain.
+        if (options.Clock.GetUtcNow() >= grant.ExpiresUtc) return Stop(TurnStatus.TimedOut, RemoteCodes.Deadline);
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled, null);
         if (link.Expect(grant.AttemptId, grantSha) is not { } answer) return Stop(TurnStatus.Denied, RemoteCodes.WorkerOffline);
         try { await link.Wire.SendAsync(FrameKind.Dispatch, Wire.Encode(new DispatchFrame(grant, request))); }
@@ -131,13 +148,12 @@ internal sealed class RemoteSeat(RemoteHost host, Guid workerId, AgentRegistrati
         string? code = RemoteCodes.Evidence(result.DiagnosticCode);
         if (RemoteIdentity.Sensitive(options.ContainsCredential, [code])) code = RemoteCodes.ProviderDiagnostic;
         if (result.Status == TurnStatus.Unknown) return Stop(TurnStatus.Unknown, code, result.Usage);
-        // Cancelled only when the provider confirmed the stop: a host may put a cancelled turn back in its queue. One that
-        // finished anyway has been spent, so it must not look the same.
-        if (cancelled)
-            return result.Status == TurnStatus.Cancelled ? Stop(TurnStatus.Cancelled, null, result.Usage) : Stop(TurnStatus.Failed, RemoteCodes.FinishedLate, result.Usage);
+        // Before the cancel: a caller's token usually fires at the deadline as well, and time that ran out is not a stop anyone chose.
         if (expired) return Stop(TurnStatus.TimedOut, RemoteCodes.Deadline, result.Usage);
-        // A stop the host did not ask for is not one it can call confirmed.
-        if (result.Status == TurnStatus.Cancelled) return Stop(TurnStatus.Unknown, RemoteCodes.ProviderDiagnostic, result.Usage);
+        // Cancelled only when the host asked for a stop and the provider confirmed it: a host may put a cancelled turn back in its
+        // queue. A stop it did not ask for is not one it can call confirmed.
+        if (result.Status == TurnStatus.Cancelled)
+            return cancelled ? Stop(TurnStatus.Cancelled, null, result.Usage) : Stop(TurnStatus.Unknown, RemoteCodes.ProviderDiagnostic, result.Usage);
         if (result.Status != TurnStatus.Success) return Stop(result.Status, code, result.Usage);
         if (result.Usage?.OutputTokens > grant.Budget.MaxOutputTokens) return Stop(TurnStatus.Failed, RemoteCodes.BudgetExceeded, result.Usage);
         if (RemoteIdentity.Sensitive(options.ContainsCredential, [result.Answer, .. result.Disagreements]))
@@ -152,13 +168,13 @@ internal sealed class RemoteSeat(RemoteHost host, Guid workerId, AgentRegistrati
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
 
-    // The policy's grant revision when it permits a text turn, otherwise null.
+    // The policy's grant revision when it permits this turn with the capability it needs, otherwise null.
     long? Authorize(RemoteTurnScope scope)
     {
         try
         {
             return options.Authority.Authorize(scope) is { IsPermitted: true, EffectiveCapabilities.IsDefault: false } decision &&
-                decision.EffectiveCapabilities.Contains(PolicyCapabilities.TurnText) ? decision.GrantRevision : null;
+                decision.EffectiveCapabilities.Contains(scope.Capability) ? decision.GrantRevision : null;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }

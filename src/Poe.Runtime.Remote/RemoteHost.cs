@@ -59,16 +59,18 @@ public sealed class RemoteHost : IAsyncDisposable
 
     public void SetEnabled(Guid workerId, bool enabled)
     {
-        Store.SetEnabled(workerId, enabled);
-        if (!enabled) Drop(workerId, RemoteCodes.WorkerDisabled);
+        // Its connections close even if the change cannot be recorded.
+        try { Store.SetEnabled(workerId, enabled); }
+        finally { if (!enabled) Drop(workerId, RemoteCodes.WorkerDisabled); }
     }
 
     /// <summary>Ends the worker's current enrolment for good. When this returns its connections are closed, its open attempts are
-    /// Unknown and nothing it sends can be published.</summary>
+    /// Unknown and nothing it sends can be published. If it throws, its connections are closed all the same, but the enrolment
+    /// still counts and the worker may reconnect.</summary>
     public void Revoke(Guid workerId)
     {
-        Store.Revoke(workerId);
-        Drop(workerId, RemoteCodes.WorkerRevoked);
+        try { Store.Revoke(workerId); }
+        finally { Drop(workerId, RemoteCodes.WorkerRevoked); }
     }
 
     // The record changes first, and Join checks it under the same gate, so no connection slips in between the two.
@@ -138,6 +140,8 @@ public sealed class RemoteHost : IAsyncDisposable
         WorkerEnrollment? enrollment = null;
         using var wire = await RemoteLink.AuthenticateAsync(transport, Options.Certificate, asHost: true,
             pin => (enrollment = Store.FindLive(pin)) is not null, Options.Limits, Options.Clock, bound.Token);
+        using var onCancel = cancellation.UnsafeRegister(_ => wire.Close(RemoteCodes.LinkClosed), null);
+        using var onStop = stopping.Token.UnsafeRegister(_ => wire.Close(RemoteCodes.HostStopped), null);
         // The certificate, not anything the peer says, decides which worker this is.
         await wire.SendAsync(FrameKind.HostHello, Wire.Encode(new HostHello(enrollment!.WorkerId, enrollment.Revision)));
         var (_, body) = await wire.ReadAsync(kind => kind == FrameKind.WorkerHello ? RemoteFrames.MaxHello : -1, bound.Token, RemoteCodes.HandshakeTimeout);
@@ -147,8 +151,6 @@ public sealed class RemoteHost : IAsyncDisposable
             !enrollment.Agents.Contains(new(hello.Agent.AgentId, hello.Agent.ProviderId, hello.Agent.ModelId))) return RemoteCodes.AgentRefused;
 
         var link = new HostLink(wire, enrollment, hello);
-        using var onCancel = cancellation.UnsafeRegister(_ => wire.Close(RemoteCodes.LinkClosed), null);
-        using var onStop = stopping.Token.UnsafeRegister(_ => wire.Close(RemoteCodes.HostStopped), null);
         if (!Join(link)) return RemoteCodes.WorkerRevoked;
         var beat = wire.BeatAsync();
         try { await link.ReadAsync(Options.Limits); }

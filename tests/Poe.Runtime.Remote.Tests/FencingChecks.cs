@@ -146,9 +146,9 @@ internal static class FencingChecks
         turn = rig.Turn();
         grant = rig.Grant(turn);
         Expect.Same(null, store.Begin(grant, grant.Sha256(), 7, Rig.Limits), "begin");
-        Expect.That(!store.Settle(grant.AttemptId, new string('0', 64), TurnStatus.Success, null).First && rig.Attempt(turn).Status is null, "another grant settled the attempt");
-        Expect.That(store.Settle(grant.AttemptId, grant.Sha256(), TurnStatus.Failed, "provider.one").First, "the first settlement was refused");
-        Expect.Same((false, TurnStatus.Failed, "provider.one"), store.Settle(grant.AttemptId, grant.Sha256(), TurnStatus.Success, null), "the second settlement");
+        Expect.That(!store.Settle(grant, new string('0', 64), TurnStatus.Success, null).First && rig.Attempt(turn).Status is null, "another grant settled the attempt");
+        Expect.That(store.Settle(grant, grant.Sha256(), TurnStatus.Failed, "provider.one").First, "the first settlement was refused");
+        Expect.Same((false, TurnStatus.Failed, "provider.one"), store.Settle(grant, grant.Sha256(), TurnStatus.Success, null), "the second settlement");
     }
 
     internal static async Task WorkerRefusesReplay()
@@ -278,6 +278,30 @@ internal static class FencingChecks
             await rogue.SendAsync(FrameKind.WorkerHello, new WorkerHello(Rig.A, 1, Rig.Agent, ProviderHealth.Ready));
             Expect.Same(RemoteCodes.WorkerRevoked, await Expect.Soon(link, "revoked while joining"), "a worker revoked while joining");
             Expect.That(!rig.Connected(), "a revoked worker joined");
+        }
+
+        // Enrolled again between the two: the certificate still counts, but not for this connection's revision.
+        await using (var rig = new Rig())
+        {
+            var duplex = new Duplex();
+            var link = rig.Host.RunLinkAsync(duplex.Host, default);
+            using var rogue = await Rogue.AsWorkerAsync(duplex.Worker, Certificates.WorkerA);
+            await rogue.ReadAsync<HostHello>(FrameKind.HostHello);
+            rig.Host.Enroll(Rig.A, RemoteIdentity.Pin(Certificates.WorkerA), [Rig.Enrolled], [Capability.StructuredResponse]);
+            rig.Host.SetEnabled(Rig.A, true);
+            await rogue.SendAsync(FrameKind.WorkerHello, new WorkerHello(Rig.A, 1, Rig.Agent, ProviderHealth.Ready));
+            Expect.Same(RemoteCodes.WorkerRevoked, await Expect.Soon(link, "enrolled again while joining"), "a worker enrolled again while joining");
+            Expect.That(!rig.Connected(), "an older revision joined");
+        }
+
+        // The connection closes even when the change cannot be recorded, and the caller is told that it was not.
+        foreach (var (end, code) in new (Action<Rig>, string)[] { (r => r.Host.Revoke(Rig.A), RemoteCodes.WorkerRevoked), (r => r.Host.SetEnabled(Rig.A, false), RemoteCodes.WorkerDisabled) })
+        {
+            await using var rig = new Rig();
+            var session = await rig.ConnectAsync();
+            rig.Host.Store.Dispose();
+            Expect.Refused(ErrorCode.Unavailable, () => end(rig), code + " with no records");
+            Expect.Same(code, await Expect.Soon(session.Host, code), "the connection after " + code + " could not be recorded");
         }
 
         // Revoking one worker leaves another's work alone.

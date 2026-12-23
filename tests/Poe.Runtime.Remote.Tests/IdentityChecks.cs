@@ -60,7 +60,8 @@ internal static class IdentityChecks
             attempt.ClaimToken == rig.Authority.Claims[sent.TurnId] && attempt.RequestSha256 == RemoteFrames.Sha256(Wire.Encode(sent)), "the host record is wrong");
         Expect.That(rig.Worker.Runs() is [{ Status: TurnStatus.Success } run] && run.AttemptId == attempt.AttemptId, "the worker record is wrong");
 
-        // The connection stays up and serves the next turn.
+        // The connection stays up and serves the next turn, also after the worker is switched on a second time.
+        rig.Host.SetEnabled(Rig.A, true);
         Expect.Same(TurnStatus.Success, (await Expect.Soon(seat.InvokeAsync(rig.Turn(), default), "second turn")).Status, "second turn");
         Expect.Same(2, rig.Provider.Runs, "provider runs");
         await rig.Worker.DisposeAsync();
@@ -95,6 +96,10 @@ internal static class IdentityChecks
         rig.Host.Enroll(Rig.B, RemoteIdentity.Pin(Certificates.Expired), [Rig.Enrolled], [Capability.StructuredResponse]);
         rig.Host.SetEnabled(Rig.B, true);
         await Refused(o => o with { Certificate = Certificates.Expired, WorkerId = Rig.B }, RemoteCodes.PeerUnverified, null, "an expired worker certificate");
+
+        rig.Host.Enroll(Rig.B, RemoteIdentity.Pin(Certificates.Future), [Rig.Enrolled], [Capability.StructuredResponse]);
+        rig.Host.SetEnabled(Rig.B, true);
+        await Refused(o => o with { Certificate = Certificates.Future, WorkerId = Rig.B, EnrollmentRevision = 2 }, RemoteCodes.PeerUnverified, null, "a worker certificate that is not valid yet");
 
         async Task RoguePeer(X509Certificate2? certificate, SslProtocols protocols, string code, string what)
         {
@@ -136,6 +141,71 @@ internal static class IdentityChecks
         // Positive control: the genuine pair still connects.
         await rig.ConnectAsync();
         Expect.Same(0, rig.Provider.Runs, "provider runs");
+    }
+
+    // Each side ends a connection when the other's certificate runs out, however long it has been up.
+    internal static async Task CertificateRunsOut()
+    {
+        foreach (bool atHost in new[] { true, false })
+        {
+            await using var rig = new Rig();
+            var ends = Certificates.WorkerA.NotAfter.ToUniversalTime();
+            Expect.Same(ends, Certificates.Host.NotAfter.ToUniversalTime(), "the certificates' last moment");
+            rig.Clock.Step((ends - rig.Clock.GetUtcNow().UtcDateTime).TotalSeconds - 5);
+            var duplex = new Duplex();
+            Task<string> running;
+            Rogue peer;
+            if (atHost)
+            {
+                running = rig.Host.RunLinkAsync(duplex.Host, default);
+                peer = await Rogue.JoinAsync(rig, duplex);
+                await rig.Joined(null);
+            }
+            else (peer, running) = await GrantChecks.PlayHostAsync(rig.Worker);
+            using var _ = peer;
+            await rig.Clock.Armed(5, "certificate end");
+            rig.Clock.Advance(4);
+            Expect.That(!running.IsCompleted, "ended before the certificate did");
+            rig.Clock.Advance(1);
+            Expect.Same(RemoteCodes.PeerUnverified, await Expect.Soon(running, "certificate end"), "a connection whose peer's certificate ran out");
+            if (atHost) Expect.Stopped(await rig.Seat().InvokeAsync(rig.Turn(), default), TurnStatus.Denied, RemoteCodes.WorkerOffline, "a turn after the certificate ran out");
+        }
+    }
+
+    // A worker offers nothing unless its own provider is there, switched on and permitted. It decides before it says anything.
+    internal static async Task WorkerNeedsItsProvider()
+    {
+        foreach (var (agent, what) in new[] { (Rig.Agent with { Enabled = false }, "a provider switched off"), (Rig.Agent with { PolicyStatus = Entitlement.Unknown }, "a provider not permitted"), (null, "no registration") })
+        {
+            await using var rig = new Rig();
+            rig.Provider.Registration = agent!;
+            var duplex = new Duplex();
+            Expect.Same(RemoteCodes.ProviderUnavailable, await Expect.Soon(rig.Worker.RunAsync(duplex.Worker, default), what), what);
+            Expect.Same(0L, duplex.ToHost.Written, what + ": bytes sent");
+        }
+        // One that blocks where it should wait cannot hold up the worker, whether it is timed out or stopped.
+        foreach (bool stop in new[] { true, false })
+        {
+            await using var rig = new Rig();
+            using var gate = new ManualResetEventSlim();
+            var worker = RemoteWorker.Open(rig.WorkerOptions(rig.Folder.File("blocked.sqlite")), new Blocking(gate));
+            var running = worker.RunAsync(new Duplex().Worker, default);
+            try
+            {
+                if (stop) await Expect.Soon(worker.DisposeAsync().AsTask(), "a worker whose provider blocks");
+                else { await rig.Clock.Armed(Rig.Limits.Handshake.TotalSeconds, "handshake"); rig.Clock.Advance(Rig.Limits.Handshake); }
+                Expect.Same(stop ? RemoteCodes.WorkerStopped : RemoteCodes.ProviderUnavailable, await Expect.Soon(running, "a provider that blocks"), "a provider that blocks");
+            }
+            finally { gate.Set(); }
+            await worker.DisposeAsync();
+        }
+    }
+
+    sealed class Blocking(ManualResetEventSlim gate) : IProviderAdapter
+    {
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken cancellation) { gate.Wait(CancellationToken.None); return Task.FromResult(Rig.Agent); }
+        public Task<ProviderHealth> HealthAsync(CancellationToken cancellation) => Task.FromResult(ProviderHealth.Ready);
+        public Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken cancellation) => throw new InvalidOperationException();
     }
 
     internal static async Task EnrollmentRules()
@@ -188,6 +258,8 @@ internal static class IdentityChecks
         Expect.That(rig.Host.Workers() is [{ Revision: 1, Revoked: false }, { Revision: 2, Revoked: true, Enabled: false }, { Revision: 3, Enabled: false }], "the enrolment history is wrong");
         Expect.Same(1L, rig.Host.Enroll(Rig.B, pinC, [Rig.Enrolled], text).Revision, "another worker starts at one");
         Expect.That(rig.Host.Attempts().IsEmpty && rig.Provider.Runs == 0, "a refused worker did work");
+        for (int left = 256 - rig.Host.Workers().Length; left > 0; left--) rig.Host.Enroll(Rig.B, pinC, [Rig.Enrolled], text);
+        Expect.Refused(ErrorCode.TooLarge, () => rig.Host.Enroll(Rig.B, pinC, [Rig.Enrolled], text), "one enrolment too many");
     }
 
     internal static async Task ProtocolVersion()

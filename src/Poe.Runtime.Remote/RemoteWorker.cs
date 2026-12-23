@@ -65,22 +65,26 @@ public sealed class RemoteWorker : IAsyncDisposable
         ProviderHealth health;
         try
         {
-            agent = await provider.DiscoverAsync(bound.Token).WaitAsync(bound.Token);
+            // On the pool, so a provider that blocks before its first await cannot outlast the bound.
+            agent = await Task.Run(() => provider.DiscoverAsync(bound.Token)).WaitAsync(bound.Token);
             agent.Validate();
-            health = await provider.HealthAsync(bound.Token).WaitAsync(bound.Token);
+            health = await Task.Run(() => provider.HealthAsync(bound.Token)).WaitAsync(bound.Token);
         }
-        catch (Exception e) when (e is not OutOfMemoryException) { return RemoteCodes.ProviderUnavailable; }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            return cancellation.IsCancellationRequested || stopping.IsCancellationRequested ? RemoteCodes.WorkerStopped : RemoteCodes.ProviderUnavailable;
+        }
         if (agent is not { Enabled: true, PolicyStatus: Entitlement.Permitted }) return RemoteCodes.ProviderUnavailable;
 
         using var wire = await RemoteLink.AuthenticateAsync(transport, options.Certificate, asHost: false,
             pin => pin == options.HostCertificateSha256, options.Limits, options.Clock, bound.Token);
+        using var onCancel = cancellation.UnsafeRegister(_ => wire.Close(RemoteCodes.WorkerStopped), null);
+        using var onStop = stopping.Token.UnsafeRegister(_ => wire.Close(RemoteCodes.WorkerStopped), null);
         await wire.SendAsync(FrameKind.WorkerHello, Wire.Encode(new WorkerHello(options.WorkerId, options.EnrollmentRevision, agent, health)));
         var (_, body) = await wire.ReadAsync(kind => kind == FrameKind.HostHello ? RemoteFrames.MaxHello : -1, bound.Token, RemoteCodes.HandshakeTimeout);
         var hello = RemoteFrames.Decode<HostHello>(body);
         if (hello.WorkerId != options.WorkerId || hello.EnrollmentRevision != options.EnrollmentRevision) return RemoteCodes.EnrollmentMismatch;
 
-        using var onCancel = cancellation.UnsafeRegister(_ => wire.Close(RemoteCodes.WorkerStopped), null);
-        using var onStop = stopping.Token.UnsafeRegister(_ => wire.Close(RemoteCodes.WorkerStopped), null);
         var runs = new Dictionary<Guid, Run>();
         var beat = wire.BeatAsync();
         try
@@ -114,7 +118,7 @@ public sealed class RemoteWorker : IAsyncDisposable
         string? refusal = Check(grant, dispatch.Request, agent, out var request);
         // The provider may still be busy with a run this process gave up waiting for. Its place is not free until it ends.
         if (refusal is null && Volatile.Read(ref running) >= options.Limits.MaxInFlightPerWorker) refusal = RemoteCodes.Busy;
-        try { refusal = Store.Begin(grant, grantSha, refusal, options.Limits); }
+        try { refusal = Store.Begin(grant, refusal, options.Limits); }
         catch (ContractException) { refusal = RemoteCodes.StoreUnavailable; }
         if (refusal is not null)
         {
@@ -157,8 +161,11 @@ public sealed class RemoteWorker : IAsyncDisposable
         using var onExpiry = expiry.Token.UnsafeRegister(_ => run.Stop(expired: true), null);
         // Losing the host stops the provider: nobody is left to receive its answer.
         using var onClose = wire.Closed.UnsafeRegister(_ => run.Stop(expired: false), null);
-        // On the pool, so a provider that blocks before its first await cannot hold up the frame that would cancel it.
-        var work = Task.Run(() => provider.InvokeAsync(request, run.Token), CancellationToken.None);
+        // Recording the run took time. If it was stopped or ran out meanwhile, the provider never starts and there is nothing to
+        // confirm. Otherwise it starts on the pool, so one that blocks before its first await cannot hold up the frame that would
+        // cancel it.
+        var work = run.Cancelled || run.Expired ? Task.FromResult(Stop(TurnStatus.Cancelled, null))
+            : Task.Run(() => provider.InvokeAsync(request, run.Token), CancellationToken.None);
         // The place is freed when the provider ends, however long after this run was reported. A late fault is observed and dropped.
         var freed = work.ContinueWith(ended => { _ = ended.Exception; Interlocked.Decrement(ref running); }, CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);

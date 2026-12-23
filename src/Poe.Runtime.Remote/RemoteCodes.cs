@@ -2,7 +2,8 @@ using System.Collections.Frozen;
 
 namespace Poe.Runtime.Remote;
 
-/// <summary>Every code this module reports. They are fixed text: no peer string, exception or path is ever part of one.</summary>
+/// <summary>Every code this module gives. They are fixed text. The one kind that is not from here is a provider's own provider.*
+/// code, which passes once it has been screened; no exception or path is ever part of one.</summary>
 public static class RemoteCodes
 {
     // Refused before the attempt was recorded. Nothing was sent.

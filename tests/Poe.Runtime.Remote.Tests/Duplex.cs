@@ -35,6 +35,8 @@ internal sealed class Duplex
         // Ignores the caller's token, like a stream with no cancellation support.
         internal bool Deaf;
         internal long Written { get; private set; }
+        // A writer is waiting because of Block.
+        internal volatile bool Waiting;
 
         internal void Hold() { lock (gate) held = true; }
         internal void Release()
@@ -53,7 +55,7 @@ internal sealed class Duplex
         {
             Task? wait;
             lock (gate) wait = blocked?.Task;
-            if (wait is not null) await wait.WaitAsync(Deaf ? CancellationToken.None : token);
+            if (wait is not null) { Waiting = true; await wait.WaitAsync(Deaf ? CancellationToken.None : token); }
             if (aborted.IsCancellationRequested) throw new IOException("cut");
             bool cut = false;
             lock (gate)

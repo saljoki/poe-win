@@ -22,9 +22,10 @@ public sealed record RemoteAttempt(Guid AttemptId, Guid WorkerId, long Enrollmen
 /// <summary>The worker's durable record of one run. A null status is still running.</summary>
 public sealed record RemoteRun(Guid AttemptId, Guid RoomId, Guid TurnId, DateTimeOffset ExpiresUtc, TurnStatus? Status, string? Code);
 
-/// <summary>What the host is about to let one worker do, for the policy decision.</summary>
+/// <summary>What the host is about to let one worker do, for the policy decision. <see cref="Capability"/> is the policy code the
+/// turn needs, and the decision must grant it.</summary>
 public sealed record RemoteTurnScope(Guid WorkerId, long EnrollmentRevision, Guid RoomId, Guid TurnId, Guid AgentId, Guid ClaimToken,
-    string RequestSha256, WorkBudget Budget, DateTimeOffset ExpiresUtc);
+    string RequestSha256, WorkBudget Budget, DateTimeOffset ExpiresUtc, string Capability);
 
 /// <summary>The host's own authority over a turn. Both answers come from protected host state, never from a peer. They are
 /// asked before the attempt is recorded and again before an answer is published.</summary>

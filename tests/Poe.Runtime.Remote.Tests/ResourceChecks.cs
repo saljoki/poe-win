@@ -1,6 +1,7 @@
 using Poe.Collaboration.Engine;
 using Poe.Collaboration.Store;
 using Poe.Contracts;
+using Poe.Policy;
 
 namespace Poe.Runtime.Remote.Tests;
 
@@ -121,6 +122,12 @@ internal static class ResourceChecks
         }
         await using (var rig = new Rig(worker: Rig.Limits with { MaxHistory = 1 }))
         {
+            Expect.Same(null, rig.Worker.Store.Begin(rig.Grant(rig.Turn()), null, rig.WorkerLimits), "first");
+            rig.Clock.Advance(1000);
+            Expect.Same(RemoteCodes.HistoryFull, rig.Worker.Store.Begin(rig.Grant(rig.Turn()), null, rig.WorkerLimits), "an open run in the way");
+        }
+        await using (var rig = new Rig(worker: Rig.Limits with { MaxHistory = 1 }))
+        {
             await rig.ConnectAsync();
             await Expect.Soon(rig.Seat().InvokeAsync(rig.Turn(), default), "first");
             Expect.Stopped(await Expect.Soon(rig.Seat().InvokeAsync(rig.Turn(), default), "full"), TurnStatus.Denied, RemoteCodes.HistoryFull, "a worker with a full history");
@@ -194,6 +201,9 @@ internal static class ResourceChecks
         Expect.Stopped(await rig.Seat().InvokeAsync(rig.Turn(text: "a " + Rig.Secret), default), TurnStatus.Denied, RemoteCodes.RequestSensitive, "a credential in the room's context");
         var role = rig.Turn() with { Role = "reviewer " + Rig.Secret };
         Expect.Stopped(await rig.Seat().InvokeAsync(role, default), TurnStatus.Denied, RemoteCodes.RequestSensitive, "a credential in the role");
+        var cut = rig.Turn();
+        cut = cut with { Context = cut.Context with { Truncated = true, TruncationNotice = "left out: " + Rig.Secret } };
+        Expect.Stopped(await rig.Seat().InvokeAsync(cut, default), TurnStatus.Denied, RemoteCodes.RequestSensitive, "a credential in the note about left-out context");
         Expect.Same(attempts, rig.Host.Attempts().Length, "a sensitive request was recorded");
         Expect.That(RemoteIdentity.Sensitive(_ => throw new InvalidOperationException(), ["clean"]), "a screen that throws cleared the text");
     }
@@ -204,6 +214,8 @@ internal static class ResourceChecks
         await using var rig = new Rig();
         // v1 claims a turn id once and for all, so the turn id is its claim.
         rig.Authority.Lookup = request => request.TurnId;
+        // v1 turns ask for no capability, which is plain text.
+        rig.Authority.Effective = [PolicyCapabilities.TurnText];
         await rig.ConnectAsync();
         var localAgent = Rig.Agent with { AgentId = Guid.NewGuid(), ProviderId = Guid.NewGuid(), ExecutionProfile = "fixture.local" };
         var local = new Provider(localAgent) { Answer = (_, _) => Task.FromResult(Provider.Text("local position")) };

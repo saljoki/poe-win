@@ -24,12 +24,12 @@ Provider credentials never cross. No message has a field for one, unknown fields
 
 ## How a turn runs
 
-1. The caller hands each side one end of a stream. The host is the TLS server and the worker is the client. Both must use TLS 1.3, and each accepts only the other's exact certificate. Names, issuers and revocation lists play no part, and a certificate outside its dates is refused.
+1. The caller hands each side one end of a stream. The host is the TLS server and the worker is the client. Both must use TLS 1.3, and each accepts only the other's exact certificate. Names, issuers and revocation lists play no part. A certificate outside its dates is refused, and a connection closes when the other side's certificate runs out.
 2. The worker offers one agent. The host refuses the connection unless that agent, provider and model are enrolled.
-3. For a turn, the host checks the enrolment, connection, capability and context. It then asks its own authority for the live claim token and the policy decision. Any refusal stops here with nothing recorded or sent.
+3. For a turn, the host checks the enrolment, connection, capability and context. It then asks its own authority for the live claim token and the policy decision. The decision must grant what the turn needs: `turn.structured` if the turn asks for structured output, `turn.text` if it asks for nothing. Any refusal stops here with nothing recorded or sent.
 4. The host records the attempt, then sends one grant. The grant binds the worker, enrolment revision, room, turn, agent, claim token, the SHA-256 of the exact request, budget, issue and expiry times, and a random attempt ID.
 5. The worker checks every field itself, records the attempt, then starts its provider. A grant it has seen before is refused, even after a restart and even once the old record has been removed.
-6. The host accepts one answer: on the same connection, for the same attempt and grant. It asks its authority again, records the outcome, and only then returns the text.
+6. The host accepts one answer: on the same connection, for the same attempt and grant. It asks its authority again, checks the time, records the outcome, and only then returns the text. If the deadline passes or you cancel before the outcome is recorded, the text is dropped.
 
 A claim is used once. A turn whose stop was confirmed can run again under a new claim. After any other ending, the operator must ask for a new turn. Nothing is retried, moved to another worker or sent to a paid route automatically.
 
@@ -42,13 +42,15 @@ A claim is used once. A turn whose stop was confirmed can run again under a new 
 
 A revision never changes. To change an agent or a certificate, enrol again: the old revision stops counting at once. Only plain text turns can be enrolled.
 
-`Revoke` is one durable step. When it returns, the worker's connection is closed, its open attempts are recorded as Unknown and nothing it sends can be published. The revision cannot be switched back on, and its certificate cannot be enrolled again. Turning a worker off has the same immediate effect but can be undone. If the feature itself is off, these calls are refused, so turn it on to revoke; nothing can connect until the caller supplies a stream.
+`Revoke` is one durable step. When it returns, the worker's connection is closed, its open attempts are recorded as Unknown and nothing it sends can be published. A connection that was still being set up can no longer join, and closes at the handshake limit at the latest. The revision cannot be switched back on, and its certificate cannot be enrolled again. If the record cannot be written, `Revoke` fails: the connection is closed all the same, but the worker may reconnect, so fix the disk and revoke again. Turning a worker off has the same immediate effect but can be undone. If the feature itself is off, these calls are refused, so turn it on to revoke; nothing can connect until the caller supplies a stream.
+
+**Restoring an older copy of the host's database brings back a worker revoked since then.** After any restore, check `Workers()` and revoke again.
 
 Revocation does not reach into the worker. It closes the connection, and a sound worker then stops its provider. A compromised one keeps what it has already read.
 
 ## What the operator sees
 
-Every code is fixed text. `RemoteHost.Attempts()` lists the host's records, `RemoteWorker.Runs()` the worker's, and `RunLinkAsync` and `RunAsync` return why a connection ended.
+Every `remote.` code is fixed text. A `provider.` code comes from the worker's provider and is shown once it has been screened, up to 128 characters. `RemoteHost.Attempts()` lists the host's records, `RemoteWorker.Runs()` the worker's, and `RunLinkAsync` and `RunAsync` return why a connection ended.
 
 | Result | Code | Meaning | Next step |
 | --- | --- | --- | --- |
@@ -58,14 +60,15 @@ Every code is fixed text. `RemoteHost.Attempts()` lists the host's records, `Rem
 | Denied | `remote.agent_refused`, `remote.capability_refused` | The worker is not enrolled for this agent, model or capability, or does not offer it. | Correct the enrolment. |
 | Denied | `remote.policy_denied`, `remote.claim_missing`, `remote.request_sensitive` | The host's own checks refused. | Nothing was sent. |
 | Denied | `remote.claim_used`, `remote.turn_used` | This claim or turn has had its attempt. | Ask for a new turn. |
-| Denied | `remote.busy`, `remote.history_full` | A limit was reached on either side. | Wait, or see [Limits](#limits). |
+| Denied | `remote.busy`, `remote.history_full` | A limit was reached on either side. | See [Limits](#limits). If `Attempts()` lists the turn, the worker refused it and the turn is spent: ask for a new one. Otherwise wait and try again. |
 | Denied | `remote.grant_mismatch`, `remote.grant_expired`, `remote.request_mismatch`, `remote.budget_refused`, `remote.clock_skew` | The worker refused the grant and did not start. | Compare the two machines' enrolment, ceiling and clocks. |
 | Denied | `remote.store_unavailable` | The attempt could not be recorded, so it was not started. | Fix the disk. |
 | Denied | `remote.authority_changed` | The turn ran, but the claim or policy changed meanwhile. The answer was dropped. | Decide whether to ask again. |
 | Cancelled | none | You cancelled and the provider confirmed that it stopped. | The turn may be resumed. |
 | Failed | `remote.finished_late` | You cancelled but the provider finished anyway. The answer was dropped. | The turn is spent. |
 | Failed | `remote.result_sensitive`, `remote.result_too_large`, `remote.budget_exceeded` | The answer broke a rule and was dropped. | Read the worker's record. |
-| TimedOut | `remote.deadline` | The time ran out before the turn was sent, or the grant expired and the worker confirmed that its run had ended. | Ask for a new turn. |
+| Failed, Denied, UsageLimited, AuthRequired | `provider.…` | The provider itself ended the turn this way. | Fix the cause on the worker's machine. |
+| TimedOut | `remote.deadline` | The time ran out before the turn was sent, or before its answer could be recorded, and the worker confirmed that its run had ended. | Ask for a new turn. |
 | **Unknown** | `remote.link_closed`, `remote.link_replaced`, `remote.peer_timeout`, `remote.write_timeout`, `remote.dispatch_uncertain`, `remote.host_stopped` | The connection was lost, or the host stopped, with work open. | Look at the worker's own record. |
 | **Unknown** | `remote.stop_unconfirmed` | A stop was asked for and not confirmed. | Check that the provider has really ended. |
 | **Unknown** | `remote.worker_revoked`, `remote.worker_disabled`, `remote.worker_changed` | The enrolment ended with work open. | |
@@ -109,7 +112,8 @@ Not shown by any test here:
 - Windows: TLS there uses a different implementation. The suite was developed on Linux and has not been seen to pass on Windows yet. It needs Windows 11, Windows Server 2022 or later for TLS 1.3;
 - a real process being killed, or power loss;
 - any real provider, model or sign-in;
-- a policy decision by the C28 engine. The tests use a stand-in that returns C28's own result type.
+- the desktop's own claim, grant and usage stores. The tests ask the real C28 policy engine for the grants the desktop issues, but most use a stand-in for it;
+- that TLS sessions are never resumed, that no address in a certificate is fetched, and that a commit reaches the disk. These are settings, and no test would notice if one were changed.
 
 ## Before live use
 
@@ -119,7 +123,8 @@ The host integration would need to:
 - answer `IRemoteTurnAuthority` from protected state. A v1 room has no claim token but claims each turn ID once, so the turn ID can serve. A peer room has its own token;
 - treat `RemoteHost.Recovered` like its own recovered claims;
 - keep its room store's own claim check. This module forgets a claim once its record leaves history;
-- protect both certificates' keys and both databases.
+- not count the turn's own usage reservation in the second policy answer, or a turn near its budget would be withheld;
+- protect both certificates' keys and both databases, and replace a certificate before it runs out, because work open at that moment becomes Unknown.
 
 Then the owner would authorise one test on two disposable machines, with synthetic turns and no provider sign-in:
 

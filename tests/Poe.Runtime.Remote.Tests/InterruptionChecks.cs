@@ -244,6 +244,100 @@ internal static class InterruptionChecks
             rogue.Dispose();
         }
 
+        // Time that ran out is TimedOut however the caller learns of it. Hosts usually give a token that fires at the deadline too.
+        foreach (bool both in new[] { true, false })
+        {
+            string how = both ? "the token and both limits fire" : "the token fires before the host's own limit";
+            await using var rig = new Rig();
+            await rig.ConnectAsync();
+            rig.Provider.Answer = Provider.UntilStopped;
+            using var token = new CancellationTokenSource();
+            var turn = rig.Turn(seconds: 45);
+            var pending = rig.Seat().InvokeAsync(turn, token.Token);
+            await Expect.Until(() => rig.Provider.Runs == 1, "run");
+            await rig.Clock.Armed(45, "both expiries", 2);
+            if (both) rig.Clock.Advance(45); else rig.Clock.Step(45);
+            token.Cancel();
+            Expect.Stopped(await Expect.Soon(pending, how), TurnStatus.TimedOut, RemoteCodes.Deadline, how);
+            Expect.That(rig.Attempt(turn) is { Status: TurnStatus.TimedOut, Code: RemoteCodes.Deadline }, how + ": record");
+        }
+
+        // Nor does it help that the host's clock is set back once the limit has fired.
+        await using (var rig = new Rig())
+        {
+            var (rogue, _) = await RogueAsync(rig);
+            var pending = rig.Seat().InvokeAsync(rig.Turn(seconds: 45), default);
+            var grant = (await rogue.ReadAsync<DispatchFrame>(FrameKind.Dispatch)).Grant;
+            await rig.Clock.Armed(45, "host expiry");
+            rig.Clock.Advance(45);
+            await rogue.ReadAsync<CancelFrame>(FrameKind.Cancel);
+            rig.Clock.Step(-45);
+            await rogue.SendAsync(FrameKind.Result, new ResultFrame(grant.AttemptId, grant.Sha256(), Provider.Text("late")));
+            Expect.Stopped(await Expect.Soon(pending, "clock set back"), TurnStatus.TimedOut, RemoteCodes.Deadline, "a late answer after the clock was set back");
+            rogue.Dispose();
+        }
+
+        // The host's own checks take time as well. Nothing is recorded, sent or published for a turn that ended during them.
+        foreach (bool late in new[] { true, false })
+            foreach (int check in new[] { 1, 2 })
+            {
+                string what = $"{(late ? "time ran out" : "cancelled")} during authority check {check}";
+                await using var rig = new Rig();
+                await rig.ConnectAsync();
+                using var token = new CancellationTokenSource();
+                var turn = rig.Turn(seconds: 45);
+                var claim = rig.Authority.Claims[turn.TurnId];
+                int asked = 0;
+                rig.Authority.Lookup = _ => { if (++asked == check) { if (late) rig.Clock.Step(45); else token.Cancel(); } return claim; };
+                var pending = rig.Seat().InvokeAsync(turn, token.Token);
+                if (check == 1 && !late)
+                {
+                    try { await Expect.Soon(pending, what); throw new InvalidOperationException(what + ": it went on"); }
+                    catch (OperationCanceledException e) { Expect.Same(token.Token, e.CancellationToken, what); }
+                }
+                else Expect.Stopped(await Expect.Soon(pending, what), late ? TurnStatus.TimedOut : TurnStatus.Failed, late ? RemoteCodes.Deadline : RemoteCodes.FinishedLate, what);
+                Expect.Same(check - 1, rig.Provider.Runs, what + ": provider runs");
+                Expect.That(check == 1 ? rig.Host.Attempts().IsEmpty : rig.Attempt(turn).Status == (late ? TurnStatus.TimedOut : TurnStatus.Failed), what + ": record");
+            }
+
+        // Recording takes time too. The host reads the time once to start, once to record and once before it sends.
+        foreach (bool late in new[] { true, false })
+        {
+            string what = (late ? "time ran out" : "cancelled") + " between recording and sending";
+            await using var rig = new Rig();
+            var session = await rig.ConnectAsync();
+            using var token = new CancellationTokenSource();
+            var turn = rig.Turn(seconds: 45);
+            await rig.Clock.Armed(RemoteLimits.Beat.TotalSeconds, "beats", 2);
+            long written = session.Duplex.ToWorker.Written;
+            rig.Clock.Reading = read => { if (read == 3) { if (late) rig.Clock.Step(45); else token.Cancel(); } };
+            Expect.Stopped(await Expect.Soon(rig.Seat().InvokeAsync(turn, token.Token), what), late ? TurnStatus.TimedOut : TurnStatus.Cancelled, late ? RemoteCodes.Deadline : null, what);
+            Expect.That(rig.Attempt(turn).Status == (late ? TurnStatus.TimedOut : TurnStatus.Cancelled) && session.Duplex.ToWorker.Written == written, what + ": something was sent");
+        }
+
+        // The worker reads it once to check the grant and once more when the run is recorded. Its provider starts only if there
+        // is time left and the host is still there.
+        foreach (bool late in new[] { true, false })
+        {
+            string what = "a worker whose " + (late ? "time ran out" : "connection closed") + " while it recorded the run";
+            await using var rig = new Rig();
+            using var token = new CancellationTokenSource();
+            var duplex = new Duplex();
+            var running = rig.Worker.RunAsync(duplex.Worker, token.Token);
+            using var host = await Rogue.AsHostAsync(duplex.Host, Certificates.Host);
+            await host.SendAsync(FrameKind.HostHello, new HostHello(Rig.A, 1));
+            await host.ReadAsync<WorkerHello>(FrameKind.WorkerHello);
+            var turn = rig.Turn();
+            var frame = new DispatchFrame(rig.Grant(turn), Wire.Encode(turn));
+            await rig.Clock.Armed(RemoteLimits.Beat.TotalSeconds, "beat");
+            rig.Clock.Reading = read => { if (read == 2) { if (late) rig.Clock.Step(60); else token.Cancel(); } };
+            await host.SendAsync(FrameKind.Dispatch, frame);
+            if (late) Expect.Stopped((await host.ReadAsync<ResultFrame>(FrameKind.Result)).Outcome, TurnStatus.TimedOut, RemoteCodes.Deadline, what);
+            else Expect.Same(RemoteCodes.WorkerStopped, await Expect.Soon(running, what), what);
+            Expect.Same(0, rig.Provider.Runs, what + ": provider runs");
+            Expect.That(rig.Worker.Runs() is [{ } run] && run.Status == (late ? TurnStatus.TimedOut : TurnStatus.Cancelled), what + ": record");
+        }
+
         // The worker's own wall limit holds when its clock is behind the host's.
         await using (var rig = new Rig())
         {
@@ -297,6 +391,45 @@ internal static class InterruptionChecks
         rogue.Dispose();
     }
 
+    // The caller's own token ends a connection at any stage, on either side, and so does stopping either side.
+    internal static async Task CallerEndsAConnection()
+    {
+        foreach (bool atHost in new[] { true, false })
+            foreach (bool joined in new[] { true, false })
+                foreach (bool byToken in new[] { true, false })
+                {
+                    string what = $"{(atHost ? "host" : "worker")}, {(joined ? "connected" : "handshake unfinished")}, {(byToken ? "token" : "stopped")}";
+                    await using var rig = new Rig();
+                    using var token = new CancellationTokenSource();
+                    var duplex = new Duplex();
+                    var running = atHost ? rig.Host.RunLinkAsync(duplex.Host, token.Token) : rig.Worker.RunAsync(duplex.Worker, token.Token);
+                    Task<string>? other = !joined ? null : atHost ? rig.Worker.RunAsync(duplex.Worker, default) : rig.Host.RunLinkAsync(duplex.Host, default);
+                    if (joined) await rig.Joined(null);
+                    // The worker speaks first, so by then it is waiting for the host.
+                    else if (!atHost) await Expect.Until(() => duplex.ToHost.Written > 0, "a handshake begun");
+                    Expect.That(!running.IsCompleted, what + ": ended early");
+                    if (byToken) token.Cancel();
+                    else await Expect.Soon((atHost ? rig.Host.DisposeAsync() : rig.Worker.DisposeAsync()).AsTask(), what);
+                    Expect.Same(!atHost ? RemoteCodes.WorkerStopped : byToken ? RemoteCodes.LinkClosed : RemoteCodes.HostStopped, await Expect.Soon(running, what), what);
+                    if (other is not null) await Expect.Soon(other, what + ": the other side");
+                }
+
+        // The host is stopped while its greeting waits for a peer that has stopped reading. Only the write limit would end it otherwise.
+        await using (var rig = new Rig())
+        {
+            var duplex = new Duplex();
+            // The peer's last handshake bytes are held back until nothing more can be written to it.
+            duplex.ToWorker.Tamper = chunk => { duplex.ToHost.Hold(); return [chunk]; };
+            var link = rig.Host.RunLinkAsync(duplex.Host, default);
+            using var rogue = await Rogue.AsWorkerAsync(duplex.Worker, Certificates.WorkerA);
+            duplex.ToWorker.Block();
+            duplex.ToHost.Release();
+            await Expect.Until(() => duplex.ToWorker.Waiting, "a blocked write");
+            await Expect.Soon(rig.Host.DisposeAsync().AsTask(), "a host whose greeting is blocked");
+            Expect.Same(RemoteCodes.HostStopped, await Expect.Soon(link, "blocked greeting"), "a blocked greeting");
+        }
+    }
+
     // Runs one turn over a damaged connection and checks what must be true however far it got.
     static async Task<TurnStatus> SurvivesAsync(Rig rig, Action<Duplex> damage, string what)
     {
@@ -318,7 +451,8 @@ internal static class InterruptionChecks
         var recorded = rig.Host.Attempts().Skip(attempts).ToArray();
         Expect.That(recorded.Length <= 1 && rig.Host.Attempts().All(a => a.Status is not null), what + ": an attempt was left open");
         Expect.That(recorded.All(a => a.TurnId == turn.TurnId && a.Status == result.Status && a.Code == result.DiagnosticCode), what + ": the caller and the record disagree");
-        Expect.That(rig.Worker.Runs().Length == rig.Provider.Runs && rig.Worker.Runs().All(r => r.Status is not null), what + ": the worker's records are wrong");
+        // A run that was stopped before its provider started is recorded all the same.
+        Expect.That(rig.Worker.Runs().Length >= rig.Provider.Runs && rig.Worker.Runs().All(r => r.Status is not null), what + ": the worker's records are wrong");
         if (result.Status == TurnStatus.Success) Expect.That(ran == 1 && recorded.Length == 1 && result.Answer == "synthetic answer", what + ": a success that was not one");
         else
         {
@@ -429,7 +563,8 @@ internal static class InterruptionChecks
             duplex = new Duplex();
             duplex.ToHost.Deaf = duplex.ToWorker.Deaf = deaf;
             var worker = rig.Worker.RunAsync(duplex.Worker, default);
-            await rig.Clock.Armed(handshake, "worker handshake");
+            // Its provider has answered once it speaks.
+            await Expect.Until(() => duplex.ToHost.Written > 0, "a worker's first bytes");
             rig.Clock.Advance(handshake);
             Expect.Same(RemoteCodes.HandshakeTimeout, await Expect.Soon(worker, "worker handshake"), "a silent host");
         }

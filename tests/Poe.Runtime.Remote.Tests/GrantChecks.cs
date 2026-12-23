@@ -100,7 +100,7 @@ internal static class GrantChecks
         await Denied(RemoteCodes.PolicyDenied, () => rig.Authority.Permit = false, () => rig.Authority.Permit = true, "a policy refusal");
         await Denied(RemoteCodes.PolicyDenied, () => rig.Authority.Fault = new InvalidOperationException(), () => rig.Authority.Fault = null, "a policy that throws");
         await Denied(RemoteCodes.PolicyDenied, () => rig.Authority.Outcome = PolicyOutcome.WaitingApproval, () => rig.Authority.Outcome = PolicyOutcome.Permitted, "a policy that names the capability but does not permit it yet");
-        await Denied(RemoteCodes.PolicyDenied, () => rig.Authority.Effective = [PolicyCapabilities.TurnStream], () => rig.Authority.Effective = [PolicyCapabilities.TurnText], "a policy without text turns");
+        await Denied(RemoteCodes.PolicyDenied, () => rig.Authority.Effective = [PolicyCapabilities.TurnText], () => rig.Authority.Effective = [PolicyCapabilities.TurnStructured], "a policy without the capability this turn needs");
         var unclaimed = rig.Turn();
         rig.Authority.Claims.Clear();
         Expect.Stopped(await seat.InvokeAsync(unclaimed, default), TurnStatus.Denied, RemoteCodes.ClaimMissing, "a turn the host has not claimed");
@@ -114,7 +114,7 @@ internal static class GrantChecks
         rig.Provider.Answer = (_, _) => { asked = [.. rig.Authority.Asked]; return Task.FromResult(Provider.Text("ok")); };
         Expect.Same(TurnStatus.Success, (await Expect.Soon(seat.InvokeAsync(sent, default), "permitted turn")).Status, "a permitted turn");
         var attempt = rig.Attempt(sent);
-        Expect.That(asked is [var scope] && scope == new RemoteTurnScope(Rig.A, 1, sent.RoomId, sent.TurnId, sent.AgentId, attempt.ClaimToken, attempt.RequestSha256, Rig.Budget, sent.DeadlineUtc),
+        Expect.That(asked is [var scope] && scope == new RemoteTurnScope(Rig.A, 1, sent.RoomId, sent.TurnId, sent.AgentId, attempt.ClaimToken, attempt.RequestSha256, Rig.Budget, sent.DeadlineUtc, PolicyCapabilities.TurnStructured),
             "the policy was asked about something else");
         Expect.Same(2, rig.Authority.Asked.Count, "policy decisions for one turn");
         // A long deadline is cut to the budget's wall time.
@@ -135,6 +135,42 @@ internal static class GrantChecks
         await Changed(_ => rig.Authority.Revision = 8, () => rig.Authority.Revision = 7, "a new grant revision during the turn");
         await Changed(turn => rig.Authority.Claims.TryRemove(turn.TurnId, out _), () => { }, "a claim closed during the turn");
         await Changed(turn => rig.Authority.Claims[turn.TurnId] = Guid.NewGuid(), () => { }, "a claim replaced during the turn");
+    }
+
+    // C28's own engine, asked the way the desktop's RoomTurnAuthority asks it.
+    sealed class Engine(FixturePolicyService policy, Guid room, ImmutableArray<string> granted) : IRemoteTurnAuthority
+    {
+        readonly AgentPolicyPin pin = FixturePolicyService.CreateSyntheticPin(Rig.AgentId, Rig.ProviderId, advertised: granted);
+        internal void Grant() => policy.Grants.Issue(new(room, null, Rig.AgentId), granted, [], FixturePolicyService.DefaultPolicyVersion, policy.Clock.GetUtcNow().AddHours(1));
+        internal void Withdraw() => policy.Grants.RevokeScope(room, Rig.AgentId);
+        public Guid? ClaimToken(TurnRequest request) => request.TurnId;
+        public PolicyEvaluation Authorize(RemoteTurnScope scope) => policy.Engine.AuthorizeTurn(new(policy.Operator, policy.ProjectId, scope.RoomId, scope.TurnId, 1, 1,
+            RoomMode.Roundtable, Classification.NonSensitive, FixturePolicyService.DefaultPolicyVersion, 2, 1, 1, 1, 1, pin, pin.ComputeIdentityDigest(), 1, [pin.ProviderId],
+            granted, granted, new(100_000, 0, 100_000, 0, 1000, scope.Budget.MaxOutputTokens, 0, scope.Budget.MaxWallSeconds, false)));
+    }
+
+    internal static async Task PolicyEngineDecides()
+    {
+        // The first pair is what the desktop issues for its rooms, and the kind of turn it asks for.
+        ImmutableArray<string> desktop = PolicyCapabilities.Canonical([PolicyCapabilities.ParticipantsN, PolicyCapabilities.TurnStructured]), text = [PolicyCapabilities.TurnText];
+        foreach (var (granted, asked, permitted) in new (ImmutableArray<string>, ImmutableArray<Capability>, bool)[]
+            { (desktop, [Capability.StructuredResponse], true), (desktop, [], false), (text, [], true), (text, [Capability.StructuredResponse], false) })
+        {
+            string what = $"[{string.Join(", ", granted)}] and a turn that asks for [{string.Join(", ", asked)}]";
+            await using var rig = new Rig();
+            var room = Guid.NewGuid();
+            var engine = new Engine(new(initialUtc: rig.Clock.GetUtcNow()), room, granted);
+            await rig.Host.DisposeAsync();
+            rig.Host = RemoteHost.Open(rig.HostOptions(rig.Folder.File("host.sqlite")) with { Authority = engine });
+            await rig.ConnectAsync();
+            Expect.Stopped(await rig.Seat().InvokeAsync(rig.Turn(room, capabilities: asked), default), TurnStatus.Denied, RemoteCodes.PolicyDenied, "no grant yet: " + what);
+            engine.Grant();
+            var result = await Expect.Soon(rig.Seat().InvokeAsync(rig.Turn(room, capabilities: asked), default), what);
+            if (!permitted) { Expect.Stopped(result, TurnStatus.Denied, RemoteCodes.PolicyDenied, what); continue; }
+            Expect.Same("synthetic answer", result.Answer, what);
+            rig.Provider.Answer = (_, _) => { engine.Withdraw(); return Task.FromResult(Provider.Text("withheld")); };
+            Expect.Stopped(await Expect.Soon(rig.Seat().InvokeAsync(rig.Turn(room, capabilities: asked), default), what), TurnStatus.Denied, RemoteCodes.AuthorityChanged, "a grant withdrawn during the turn");
+        }
     }
 
     internal static async Task CapabilityMatching()
@@ -164,6 +200,9 @@ internal static class GrantChecks
         rig.Worker = rig.OpenWorker(rig.Folder.File("worker.sqlite"));
         var session = await rig.ConnectAsync();
         await Refused(rig.Seat(), rig.Turn(), RemoteCodes.CapabilityRefused, "a capability the worker does not offer");
+        // A turn that asks for no capability is plain text, which the policy must grant as well.
+        await Refused(rig.Seat(), rig.Turn(capabilities: []), RemoteCodes.PolicyDenied, "plain text the policy does not grant");
+        rig.Authority.Effective = [PolicyCapabilities.TurnText];
         runs++;
         Expect.Same(TurnStatus.Success, (await Expect.Soon(rig.Seat().InvokeAsync(rig.Turn(capabilities: []), default), "plain turn")).Status, "a turn that needs no capability");
 

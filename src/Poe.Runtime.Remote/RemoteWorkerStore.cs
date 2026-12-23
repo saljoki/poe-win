@@ -14,11 +14,10 @@ internal sealed class RemoteWorkerStore : IDisposable
     const string Schema = """
         CREATE TABLE meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), floor INTEGER NOT NULL) STRICT;
         INSERT INTO meta VALUES(1,0);
-        CREATE TABLE runs(attempt TEXT PRIMARY KEY NOT NULL, claim TEXT NOT NULL UNIQUE, room TEXT NOT NULL, turn TEXT NOT NULL, grant_sha TEXT NOT NULL,
+        CREATE TABLE runs(attempt TEXT PRIMARY KEY NOT NULL, claim TEXT NOT NULL UNIQUE, room TEXT NOT NULL, turn TEXT NOT NULL,
             expires INTEGER NOT NULL, status INTEGER, code TEXT) STRICT;
         CREATE INDEX runs_turn ON runs(room,turn);
         CREATE TRIGGER runs_final BEFORE UPDATE ON runs WHEN OLD.status IS NOT NULL BEGIN SELECT RAISE(ABORT,'an ended run is final'); END;
-        CREATE TRIGGER runs_open_kept BEFORE DELETE ON runs WHEN OLD.status IS NULL BEGIN SELECT RAISE(ABORT,'an open run is kept'); END;
 
         """;
 
@@ -49,7 +48,7 @@ internal sealed class RemoteWorkerStore : IDisposable
 
     // refusal is what the other checks found, or null. A replay outranks it: every other code tells the host that nothing
     // started, which would be untrue of a grant that has already run. Returns null once the run is recorded.
-    internal string? Begin(RemoteGrant grant, string grantSha, string? refusal, RemoteLimits limits) => database.Write(q =>
+    internal string? Begin(RemoteGrant grant, string? refusal, RemoteLimits limits) => database.Write(q =>
     {
         if (q.Number("SELECT count(*) FROM runs WHERE attempt=$1 OR claim=$2 OR (room=$3 AND turn=$4 AND status IS NOT $5)",
             grant.AttemptId, grant.ClaimToken, grant.RoomId, grant.TurnId, (int)TurnStatus.Cancelled) != 0) return RemoteCodes.GrantReplayed;
@@ -65,8 +64,8 @@ internal sealed class RemoteWorkerStore : IDisposable
             q.Execute("UPDATE meta SET floor=max(floor,$1)", old.Max(row => (long)row[1]));
             foreach (var row in old) q.Execute("DELETE FROM runs WHERE rowid=$1", row[0]);
         }
-        q.Execute("INSERT INTO runs(attempt,claim,room,turn,grant_sha,expires) VALUES($1,$2,$3,$4,$5,$6)",
-            grant.AttemptId, grant.ClaimToken, grant.RoomId, grant.TurnId, grantSha, expires);
+        q.Execute("INSERT INTO runs(attempt,claim,room,turn,expires) VALUES($1,$2,$3,$4,$5)",
+            grant.AttemptId, grant.ClaimToken, grant.RoomId, grant.TurnId, expires);
         return null;
     });
 

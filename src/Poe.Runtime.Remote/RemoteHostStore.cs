@@ -24,7 +24,6 @@ internal sealed class RemoteHostStore : IDisposable
             CHECK((status IS NULL)=(settled IS NULL)), FOREIGN KEY(worker,revision) REFERENCES workers(worker,revision)) STRICT;
         CREATE INDEX attempts_turn ON attempts(room,turn);
         CREATE TRIGGER attempts_final BEFORE UPDATE ON attempts WHEN OLD.status IS NOT NULL BEGIN SELECT RAISE(ABORT,'a settled attempt is final'); END;
-        CREATE TRIGGER attempts_open_kept BEFORE DELETE ON attempts WHEN OLD.status IS NULL BEGIN SELECT RAISE(ABORT,'an open attempt is kept'); END;
 
         """;
 
@@ -117,6 +116,7 @@ internal sealed class RemoteHostStore : IDisposable
         var worker = Find(q, grant.WorkerId);
         if (worker is null || worker.Revision != grant.EnrollmentRevision || worker.Revoked) return RemoteCodes.WorkerRevoked;
         if (!worker.Enabled) return RemoteCodes.WorkerDisabled;
+        if (clock.GetUtcNow() >= grant.ExpiresUtc) return RemoteCodes.Deadline;
         if (q.Number("SELECT count(*) FROM attempts WHERE claim=$1", grant.ClaimToken) != 0) return RemoteCodes.ClaimUsed;
         // Only a confirmed stop leaves a turn free to run again, and then only under a new claim. After any other ending the
         // operator must ask for a new turn.
@@ -138,13 +138,14 @@ internal sealed class RemoteHostStore : IDisposable
         return null;
     });
 
-    // Settles an open attempt. First is false when something else, a revocation for example, had already settled it; Status and
-    // Code are then what was recorded, and the caller has nothing to publish.
-    internal (bool First, TurnStatus Status, string? Code) Settle(Guid attemptId, string grantSha, TurnStatus status, string? code) => database.Write(q =>
+    // Settles an open attempt and returns what the record says. First is false when something else, a revocation for example, had
+    // already settled it. An answer that is too late by now is recorded as that. The caller publishes only a recorded Success.
+    internal (bool First, TurnStatus Status, string? Code) Settle(RemoteGrant grant, string grantSha, TurnStatus status, string? code) => database.Write(q =>
     {
+        if (status == TurnStatus.Success && clock.GetUtcNow() >= grant.ExpiresUtc) (status, code) = (TurnStatus.TimedOut, RemoteCodes.Deadline);
         if (q.Execute("UPDATE attempts SET status=$1,code=$2,settled=$3 WHERE attempt=$4 AND grant_sha=$5 AND status IS NULL",
-            (int)status, code, Now, attemptId, grantSha) == 1) return (true, status, code);
-        var recorded = q.All($"SELECT {AttemptColumns} FROM attempts WHERE attempt=$1", attemptId).Select(Attempt).SingleOrDefault();
+            (int)status, code, Now, grant.AttemptId, grantSha) == 1) return (true, status, code);
+        var recorded = q.All($"SELECT {AttemptColumns} FROM attempts WHERE attempt=$1", grant.AttemptId).Select(Attempt).SingleOrDefault();
         return (false, recorded?.Status ?? TurnStatus.Unknown, recorded?.Code);
     });
 

@@ -274,6 +274,12 @@ internal static class RestartChecks
             Throws<UnauthorizedAccessException>(() => rig.OpenHost(Path.Combine(linked, "new.sqlite")), "a linked directory");
             File.CreateSymbolicLink(file, copy);
             Throws<UnauthorizedAccessException>(() => rig.OpenHost(file), "a linked file");
+            foreach (string suffix in new[] { "-wal", "-shm", "-journal" })
+            {
+                string beside = rig.Folder.File("beside" + suffix + ".sqlite");
+                File.CreateSymbolicLink(beside + suffix, copy);
+                Throws<UnauthorizedAccessException>(() => rig.OpenHost(beside), "a linked " + suffix);
+            }
         }
 
         // Settings that would loosen a bound are refused before anything opens.
@@ -285,6 +291,7 @@ internal static class RestartChecks
             Throws<ArgumentException>(() => RemoteHost.Open(good with { Limits = limits }), limits.ToString());
         var goodWorker = rig.WorkerOptions(rig.Folder.File("never.sqlite"));
         Throws<ArgumentException>(() => RemoteWorker.Open(goodWorker with { HostCertificateSha256 = "" }, rig.Provider), "a worker that pins no host");
+        Throws<ArgumentException>(() => RemoteWorker.Open(goodWorker with { Certificate = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificate(Certificates.WorkerA.RawData) }, rig.Provider), "a worker certificate without its key");
         Throws<ArgumentException>(() => RemoteWorker.Open(goodWorker with { EnrollmentRevision = 0 }, rig.Provider), "a worker with no revision");
         Expect.That(!File.Exists(rig.Folder.File("never.sqlite")), "refused settings created a file");
     }
