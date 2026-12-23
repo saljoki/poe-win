@@ -37,6 +37,8 @@ To keep the synthetic synthesis as a local C30 report, set both `SyntheticRoom` 
 
 Set either or both optional flags in the protected configuration alongside `"SyntheticRoom": true` and omit seats. `Tools` gives the Planner's admitted synthesis turn a C28 grant for `room_message`. The built-in fixture sends the MCP initialize, initialized and read frames in process. Its sole readable message is the built-in brief. The Planner receives the returned text with the three assessments after the host revokes the grant and closes the turn token. The broker records the completed read and audit in private `data/synthetic-tool-receipts.sqlite`. Disabling `Tools` leaves existing receipts on disk. They contain fixture content and are retained until the operator removes the file while the host is stopped, together with any associated SQLite sidecars.
 
+If startup reports “The synthetic room did not complete.” with `Tools` enabled, check `data/synthetic-tool-receipts.sqlite` and its SQLite sidecars for damage, links or permissions that allow other accounts to access them. Keep the host stopped and preserve the audit files while investigating.
+
 `LiveSessions` exposes a synthetic lifecycle under `/api/v1/collaboration/workspace/live` on the existing loopback Rooms listener. Use the pinned operator certificate. For each POST, send the listener origin in `Origin` and `X-Poe-Operator: 1` with an empty body.
 
 1. GET the Live path and read `data.proposal.bindingDigest` for the synthetic Planner.

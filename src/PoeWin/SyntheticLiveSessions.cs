@@ -40,6 +40,7 @@ internal sealed class SyntheticLiveSessions : IAsyncDisposable
             throw new ContractException(ErrorCode.Denied);
         const string account = "fixture.planner";
         // The fixture has a zero-byte write budget: it holds handles only in memory and never opens the workspace.
+        // This in-process fixture simulates egress filtering and a filesystem quota. Never copy this pin to a real adapter.
         pin = new(registration.AgentId, registration.ProviderId, account, registration.ModelId, registration.ExecutionProfile,
             Capabilities, enrollmentRevision, registration.Enabled, registration.PolicyStatus, TermsAttestation.Permitted,
             BillingMode.Fixture, false, IsolationTier.PerPairEgressFiltered, HasFilesystemQuota: true, AcceptedRisks: []);

@@ -32,6 +32,7 @@ internal sealed class SyntheticToolTurn : IDisposable
         if (room.Classification != Classification.NonSensitive || registration.ExecutionProfile != "fixture.synthetic" ||
             room.Seats[0].AgentId != registration.AgentId || room.Seats[0].ExpectedEnrollmentRevision != enrollmentRevision)
             throw new ContractException(ErrorCode.Denied);
+        // This in-process fixture simulates egress filtering. Never copy this pin to a real adapter.
         pin = new(registration.AgentId, registration.ProviderId, null, registration.ModelId, registration.ExecutionProfile,
             Capabilities, enrollmentRevision, registration.Enabled, registration.PolicyStatus, TermsAttestation.Permitted,
             BillingMode.Fixture, false, IsolationTier.PerPairEgressFiltered, false, []);
