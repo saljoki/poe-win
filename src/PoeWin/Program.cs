@@ -561,11 +561,13 @@ internal static class RoomsPilot
             ? new FeatureOptions(ProjectMemory: true)
             : options.Features.AlphaRoom ? new FeatureOptions(AlphaRoom: true)
                 : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
-                    Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts);
+                    Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts,
+                    Tools: options.Features.SyntheticRoom && options.Features.Tools,
+                    LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions);
         if (options.Features != supported)
             throw new InvalidDataException(options.Features.AlphaRoom
                 ? "Unsupported Rooms feature combination. AlphaRoom must be enabled alone."
-                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, or project memory maintenance alone.");
+                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -733,11 +735,25 @@ internal static class RoomsPilot
             builder.Services.AddSingleton(_ => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm));
             builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectMemoryRetention>());
         }
+        SyntheticWorkspace? workspace = null;
         if (options.Features?.SyntheticRoom == true)
-            builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks));
+            builder.Services.AddSingleton<IWorkspaceProvider>(_ => workspace ?? throw new InvalidOperationException("Synthetic workspace did not start."));
         var app = builder.Build();
         try
         {
+            if (options.Features is { SyntheticRoom: true } syntheticFeatures)
+            {
+                string OpenToolDirectory()
+                {
+                    _ = app.Services.GetRequiredService<IRoomStore>();
+                    return data;
+                }
+                workspace = await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks,
+                    openToolDirectory: syntheticFeatures.Tools ? OpenToolDirectory : null,
+                    liveDirectory: syntheticFeatures.LiveSessions ? data : null);
+                // Resolve the factory registration now so the application owns disposal even before serving any request.
+                _ = app.Services.GetRequiredService<IWorkspaceProvider>();
+            }
             if (app.Services.GetService<ProjectMemoryRetention>() is { } retention)
             {
                 var roomsRoot = Path.GetDirectoryName(Path.GetFullPath(data)) ?? throw new InvalidDataException("Missing Rooms installation.");
@@ -754,13 +770,14 @@ internal static class RoomsPilot
                 app.MapAlphaRooms(origin, alpha, Authenticate);
             }
             else app.MapRooms(origin, engine, Authenticate);
-            if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
+            if (workspace is not null)
             {
                 syntheticCancellation.ThrowIfCancellationRequested();
                 // Publication completes before RunMonitoredAsync can start the listener.
                 if (options.Features!.Artifacts) workspace.PublishReport(data);
                 syntheticCancellation.ThrowIfCancellationRequested();
                 app.MapWorkspace(origin, workspace, Authenticate);
+                if (workspace.Live is { } live) app.MapSyntheticLive(origin, live, Authenticate);
                 Console.WriteLine(workspace.ReadSynthesis(actor));
             }
             return app;
