@@ -7,6 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../../src/PoeWin/PoeWin.csproj" /></ItemGroup>
+  <ItemGroup><Compile Include="../Poe.Providers.Additional.Tests/LocalHttpStream.cs" Link="LocalHttpStream.cs" /></ItemGroup>
   <!-- #177: the dashboard's committed contract sample for the #199 hold routes (AlphaHoldContractSample). -->
   <ItemGroup><None Include="../Poe.Collaboration.Web.Tests/fixtures/account-holds.json" Link="fixtures/account-holds.json" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
 </Project>

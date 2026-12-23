@@ -12,13 +12,13 @@ using PoeWin;
 
 internal static class OllamaAdmissionChecks
 {
-    static void Check(bool pass, string name)
+    internal static void Check(bool pass, string name)
     {
         if (!pass) throw new InvalidOperationException("FAIL " + name);
         Console.WriteLine("PASS " + name);
     }
 
-    static void Write<T>(string path, T value)
+    internal static void Write<T>(string path, T value)
     {
         var options = new FileStreamOptions { Access = FileAccess.Write, Mode = FileMode.Create };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;

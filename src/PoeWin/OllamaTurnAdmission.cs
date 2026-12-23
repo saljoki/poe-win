@@ -21,7 +21,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
     string recordsDirectory, Caller coordinator, Guid approver, TurnRequest engineTurn,
     RuntimeCapabilityAdvertisement runtime, ImmutableArray<string> configuredCapabilities, bool enableSyntheticExercise, TimeProvider clock)
 {
-    readonly RoomPrompt prompt = new(SecretScan.Matches);
+    internal RoomPrompt Prompt { get; } = new(SecretScan.Matches);
     internal const string Destination = "local.ollama-coordinator-gateway";
     internal static readonly JsonSerializerOptions RecordFormat = new()
     {
@@ -89,7 +89,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
             var now = clock.GetUtcNow();
             var subject = Subject(enrollment, room, requestSha256, turnId, consent.OutputTokens, egress.GrantRevision);
             if (!PolicyApprovals.Verify(consent.Decision, subject, now, approver, egress.GrantRevision).IsPermitted) return null;
-            if (!pin.AcceptsPrompt(engineTurn, consent.OutputTokens, prompt.Render, prompt.ContainsCredential)) return null;
+            if (!pin.AcceptsPrompt(engineTurn, consent.OutputTokens, Prompt.Render, Prompt.ContainsCredential)) return null;
             var expiry = engineTurn.DeadlineUtc < consent.Decision.ExpiresUtc ? engineTurn.DeadlineUtc : consent.Decision.ExpiresUtc;
             if (expiry <= now) return null;
             var permit = new OllamaPermit(pin.EnrollmentId, pin.Revision, room.RoomId, turnId, agentId, pin.Agent.ProviderId,
@@ -118,5 +118,13 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
             return usage.Reserve(expected.Permit.TurnId, expected.Scope, expected.Ceiling) == Admission.Granted && IsCurrent(expected);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
+
+    // A complete report releases what the turn did not use. Without one the whole ceiling stays charged.
+    internal void SettleFixtureDispatch(OllamaAdmission admitted, TokenUsage? reported)
+    {
+        try { usage.SettleVendorUsage(admitted.Permit.TurnId, admitted.Scope, reported); }
+        // The reservation then stays open at its whole ceiling, so the turn's outcome can stand.
+        catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 }
