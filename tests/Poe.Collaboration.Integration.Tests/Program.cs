@@ -139,6 +139,15 @@ internal static class Integration
             await AlphaHostChecks.Run(server, peer, stranger, false);
             return;
         }
+        // The host process that tests/PackageDrillAlphaChecks.ps1 kills and restarts.
+        if (args is ["--alpha-drill-host", var root])
+        {
+            using var server = X509CertificateLoader.LoadPkcs12FromFile(Path.Combine(root, "server.pfx"), null, X509KeyStorageFlags.EphemeralKeySet);
+            var options = RoomsPilot.ReadOptions(new(Path.Combine(root, "pilot.json")));
+            await using var host = await RoomsPilot.BuildAsync(options, server, Path.Combine(root, "data"));
+            Environment.ExitCode = await RoomsPilot.RunMonitoredAsync(host, host.Services.GetRequiredService<AlphaRoomsPump>());
+            return;
+        }
         if (args is ["--alpha-holds"])
         {
             using var server = Certificate(true);

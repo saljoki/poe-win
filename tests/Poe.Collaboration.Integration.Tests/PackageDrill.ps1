@@ -5,6 +5,7 @@ Set-StrictMode -Version Latest
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'This drill requires a disposable GitHub-hosted Windows runner.'
 }
+. (Join-Path $PSScriptRoot 'PackageDrill.Alpha.ps1')
 $root = Join-Path $env:ProgramFiles 'PoeWin'
 if (Test-Path -LiteralPath $root) { throw 'The fixture requires an empty machine.' }
 $isolated = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
@@ -218,7 +219,15 @@ try {
         throw 'Packaged workspace did not return the verified three-agent synthesis.'
     }
     Write-Host 'PASS installed single-file v2 host serves the completed three-agent room and verified scoped synthesis'
+    $process.Kill()
+    $process.WaitForExit()
+    $process.Dispose()
+    $process = $null
 
+    # Restart on the same data with Alpha Rooms alone, and act as its operator across a hard kill.
+    $config.Features = @{ AlphaRoom = $true }
+    $config | ConvertTo-Json | Set-Content -Encoding utf8NoBOM -LiteralPath $configFile
+    Invoke-AlphaRoomDrill $handler $port { Start-Process -FilePath $exe -ArgumentList 'rooms' -WorkingDirectory $isolated -PassThru }
 } finally {
     if ($process) {
         if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }

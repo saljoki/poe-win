@@ -79,6 +79,10 @@ jobs:
           ./tests/RoomSeatsEnrollment.ps1
           ./tests/LivePilotDrillChecks.ps1
           ./tests/PackageDrillChecks.ps1
+      - name: Run the packaged Alpha room journey against the built Linux host
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: ./tests/PackageDrillAlphaChecks.ps1
   windows-package:
     runs-on: windows-2025
     timeout-minutes: 20
