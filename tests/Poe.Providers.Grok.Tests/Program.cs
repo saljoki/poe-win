@@ -435,6 +435,26 @@ Check(GrokAdapter.VerifiedClientVersion is null && launcher.Calls == 1, "no clie
         cancelSlow.Cancel();
         Check((await first).Status == TurnStatus.Cancelled && slowHold.Pending.Count == 0, "usage hold: a cancelled launch records its end");
     }
+    // An uncertain ending may have left a client running, so neither this adapter nor a reconstructed one starts another.
+    foreach (var (uncertain, name) in new (ITurnLauncher, string)[] { (new FakeLauncher { Status = TurnStatus.Unknown }, "an Unknown turn"), (new FaultingLauncher(), "a launch that throws") })
+    {
+        var openHold = new TestHold();
+        var unsure = new GrokAdapter(registration, Both, uncertain, null, openHold);
+        TurnStatus? ending = null;
+        try { ending = (await unsure.InvokeAsync(Turn(registration), default)).Status; } catch (IOException) { }
+        var never = new FakeLauncher();
+        Check(ending == (uncertain is FakeLauncher ? TurnStatus.Unknown : null) && openHold.Pending.Count == 1 && !openHold.Held && unsure.UsageHeld &&
+              (await unsure.InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } &&
+              (await new GrokAdapter(registration, Both, never, null, openHold).InvokeAsync(Turn(registration), default)) is { DiagnosticCode: "grok.usage-hold" } && never.Calls == 0,
+            "usage hold: " + name + " stays unended and holds the seat until recovery");
+        openHold.Recover();
+        Check((await new GrokAdapter(registration, Both, never, null, openHold).InvokeAsync(Turn(registration), default)).Status == TurnStatus.Success,
+            "usage hold: after the host's recovery from " + name + " a reconstructed seat launches again");
+    }
+    var refusedPrompt = new TestHold();
+    var refusing = new GrokAdapter(registration, Both, new FakeLauncher { Status = TurnStatus.Denied }, null, refusedPrompt);
+    Check((await refusing.InvokeAsync(Turn(registration), default)).Status == TurnStatus.Denied && refusedPrompt.Pending.Count == 0 && !refusing.UsageHeld,
+        "usage hold: a turn the launcher refused holds nothing");
     // Codex's case: the store commits the admission and loses its acknowledgement. Neither this adapter nor a
     // reconstructed one launches until the host recovers the store.
     var lostAck = new TestHold { LoseAdmitAckOnce = true };
@@ -603,6 +623,11 @@ sealed class FakeLauncher : ITurnLauncher
             TurnStatus.UsageLimited => new TurnResult(TurnStatus.UsageLimited, null, null, "grok.usage-limit", []),
             var other => new TurnResult(other, null, null, "grok.auth", []) });
     }
+}
+
+sealed class FaultingLauncher : ITurnLauncher
+{
+    public Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation) => throw new IOException("the launcher failed");
 }
 
 sealed class HangingLauncher : ITurnLauncher

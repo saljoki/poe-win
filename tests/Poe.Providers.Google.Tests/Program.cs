@@ -187,7 +187,8 @@ try
 
     var leakTurn = Turn(agent, "critic", messages: [Said(owner, SenderKind.Operator, 1, "token ghp_" + new string('x', 30))]);
     bool denied = false;
-    try { Invoke(adapter, leakTurn); } catch (ContractException e) when (e.Code == ErrorCode.Denied) { denied = true; }
+    // This fake throws, which holds its adapter; the seat launcher answers Denied (runtime.prompt_rejected) and holds nothing.
+    try { Invoke(new AntigravityAdapter(agent, Approved, launcher, clock), leakTurn); } catch (ContractException e) when (e.Code == ErrorCode.Denied) { denied = true; }
     Check(denied && launcher.Lines.Count == 2, "a room message holding a credential is refused before anything reaches the CLI");
 
     Check(Invoke(new AntigravityAdapter(agent with { Enabled = false }, Approved, launcher, clock), Turn(agent, "r")) is { Status: TurnStatus.Denied, DiagnosticCode: "antigravity.enable-explicitly" } &&
@@ -337,6 +338,26 @@ try
             Check(first.GetAwaiter().GetResult() is { Status: TurnStatus.Cancelled } && hangingHold.Pending.Count == 0,
                 "usage hold: a cancelled launch records its end");
         }
+        // An uncertain ending may have left a client running, so neither this adapter nor a reconstructed one starts another.
+        foreach (var (uncertain, name) in new[] { (new EndingLauncher(new(TurnStatus.Unknown, null, null, "runtime.cleanup_unverified", [])), "an Unknown turn"), (new EndingLauncher(null), "a launch that throws") })
+        {
+            var openHold = new TestHold();
+            var unsure = new AntigravityAdapter(agent, Approved, uncertain, clock, openHold);
+            TurnStatus? ending = null;
+            try { ending = Invoke(unsure, Turn(agent, "r")).Status; } catch (IOException) { }
+            var never = new FixtureLauncher(prompt, root, "success");
+            Check(ending == uncertain.Ending?.Status && openHold.Pending.Count == 1 && !openHold.Held && unsure.UsageHeld &&
+                  Invoke(unsure, Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } &&
+                  Invoke(new AntigravityAdapter(agent, Approved, never, clock, openHold), Turn(agent, "r")) is { DiagnosticCode: "antigravity.usage-hold" } && never.Lines.Count == 0,
+                "usage hold: " + name + " stays unended and holds the seat until recovery");
+            openHold.Recover();
+            Check(Invoke(new AntigravityAdapter(agent, Approved, never, clock, openHold), Turn(agent, "r")) is { Status: TurnStatus.Success },
+                "usage hold: after the host's recovery from " + name + " a reconstructed seat launches again");
+        }
+        var refusedPrompt = new TestHold();
+        var refusing = new AntigravityAdapter(agent, Approved, new EndingLauncher(new(TurnStatus.Denied, null, null, "runtime.prompt_rejected", [])), clock, refusedPrompt);
+        Check(Invoke(refusing, Turn(agent, "r")) is { Status: TurnStatus.Denied } && refusedPrompt.Pending.Count == 0 && !refusing.UsageHeld,
+            "usage hold: a turn the launcher refused holds nothing");
         // Codex's case: the store commits the admission and loses its acknowledgement. Neither this adapter nor a
         // reconstructed one launches until the host recovers the store.
         var lostAck = new TestHold { LoseAdmitAckOnce = true };
@@ -635,6 +656,14 @@ namespace GoogleProviderChecks
             }
             return new TurnResult(TurnStatus.Success, "fixture answer", null, null, []);
         }
+    }
+
+    // Ends as told, or throws when there is no ending.
+    internal sealed class EndingLauncher(TurnResult? ending) : ITurnLauncher
+    {
+        public TurnResult? Ending => ending;
+        public Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation) =>
+            ending is null ? throw new IOException("the launcher failed") : Task.FromResult(ending);
     }
 
     internal sealed class HangingLauncher : ITurnLauncher
