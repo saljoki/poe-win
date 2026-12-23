@@ -2,6 +2,19 @@
 # packaged executable on Windows. tests/PackageDrillAlphaChecks.ps1 runs the same functions against the host on Linux.
 # Only the built-in synthetic agents take part.
 
+# Windows can hold an executable or a database open for a moment after its process has ended, so the deletion is retried
+# until the limit. A folder that is still held then fails the drill.
+function Remove-DrillFolder([string]$Path, [double]$LimitSeconds = 30) {
+    $until = [DateTime]::UtcNow.AddSeconds($LimitSeconds)
+    while (Test-Path -LiteralPath $Path) {
+        try { Remove-Item -LiteralPath $Path -Force -Recurse -ErrorAction Stop }
+        catch {
+            if ([DateTime]::UtcNow -ge $until) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
 # Sends one request and returns its exact text beside the parsed data, so a later answer can be compared character by character.
 function Invoke-AlphaRequest($Http, [string]$Path, [string]$Body, [int[]]$Expect = 200) {
     $method = if ($Body) { 'POST' } else { 'GET' }

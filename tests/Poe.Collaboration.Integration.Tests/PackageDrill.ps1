@@ -236,6 +236,6 @@ try {
     if ($fixtureUser) { Remove-LocalUser -SID $fixtureUser.SID }
     if ($http) { $http.Dispose() }
     foreach ($cert in $certs) { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey -ErrorAction Continue }
-    if ($createdRoot) { Remove-Item -LiteralPath $root -Force -Recurse }
-    if (Test-Path -LiteralPath $isolated) { Remove-Item -LiteralPath $isolated -Force -Recurse }
+    if ($createdRoot) { Remove-DrillFolder $root }
+    Remove-DrillFolder $isolated
 }

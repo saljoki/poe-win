@@ -56,6 +56,24 @@ $alphaReceipts.Add(@{ Path = 'rooms'; Data = @{ id = 'another' } })
 $listing.Answers['rooms'] = @($fixture)
 Assert-Refusal 'a list without one created room' '*lists the rooms (fixture) instead of*' { Get-AlphaHistory $listing }
 
+# A file that its ended process still holds for a moment, and one that stays held.
+$held = [IO.Directory]::CreateTempSubdirectory('poe-drill-held-').FullName
+try {
+    & {
+        $script:refusals = 2
+        function Remove-Item {
+            if ($script:refusals-- -gt 0) { throw 'The process cannot access the file because it is being used by another process.' }
+            Microsoft.PowerShell.Management\Remove-Item @args
+        }
+        Remove-DrillFolder $held
+        if ((Test-Path -LiteralPath $held) -or $script:refusals -ne -1) { throw 'FAIL the drill did not retry a held folder.' }
+        Write-Host 'PASS the drill waits for a folder that is held for a moment'
+        $null = New-Item -ItemType Directory -Path $held
+        $script:refusals = [int]::MaxValue
+        Assert-Refusal 'a folder that stays held' '*used by another process*' { Remove-DrillFolder $held 0.5 }
+    }
+} finally { Remove-Item -LiteralPath $held -Recurse -Force }
+
 function New-FixtureCertificate([string]$Usage) {
     $key = [Security.Cryptography.RSA]::Create(2048)
     $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=Poe offline rooms fixture', $key,
