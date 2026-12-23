@@ -1,0 +1,274 @@
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Security.Cryptography;
+using Poe.Contracts;
+using Poe.Providers;
+using Poe.Runtime.Windows.Collaboration;
+
+namespace Poe.Rooms.BoundaryFixture;
+
+// A contained Grok or Antigravity seat (#114, #164) without Windows: who is admitted, the launch, the environment, and whole turns
+// over real pipes with the stand-in's own conversation. The account, job and process parts are the drill's turns.
+internal static class ContainedChecks
+{
+    const string Sid="S-1-5-21-1-2-3-1001";
+    static readonly NativeSeatProvider[] Providers=[NativeSeatProvider.Grok,NativeSeatProvider.Antigravity];
+    static ContainedSeat Seat(NativeSeatProvider provider)=>ContainedDrill.Seat(provider,Sid,@"C:\Program Files\Poe\client.exe",DateTimeOffset.UtcNow.AddMinutes(-1));
+    static TurnRequest Request(ContainedSeat seat,string role=ContainedStandIn.Complete,int seconds=60)=>new(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,
+        TurnPurpose.InitialAssessment,RoomMode.Roundtable,role,new([],false,null),DateTimeOffset.UtcNow.AddSeconds(seconds),[Capability.StructuredResponse]);
+    static AgentRegistration Registration(ContainedSeat seat)=>new(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],"fixture."+seat.Name,true,Entitlement.Permitted);
+    static TurnResult Answered(string text="done")=>new(TurnStatus.Success,text,null,null,[]);
+
+    internal static async Task Run(Action<bool,string> check)
+    {
+        foreach(var provider in Providers)
+        {
+            Shape(check,provider);
+            await Admission(check,provider);
+        }
+        Environments(check);
+        string root=Directory.CreateTempSubdirectory("poe-contained-").FullName;
+        try
+        {
+            Launch(check,root);
+            await Task.WhenAll(Providers.Select(provider=>Turns(check,root,provider)).Append(Decisions(check)));
+        }
+        finally {Directory.Delete(root,true);}
+    }
+
+    static void Shape(Action<bool,string> check,NativeSeatProvider provider)
+    {
+        var seat=Seat(provider);
+        seat.Validate(DateTimeOffset.UtcNow);
+        foreach(var (name,bad) in new (string,ContainedSeat)[]{
+            ("a Claude provider",seat with {Provider=NativeSeatProvider.Claude}),("a Codex provider",seat with {Provider=NativeSeatProvider.Codex}),
+            ("no agent",seat with {AgentId=Guid.Empty}),("no provider id",seat with {ProviderId=Guid.Empty}),("no model",seat with {ModelId=" "}),
+            ("a long model",seat with {ModelId=new('m',129)}),("a built-in account",seat with {AccountSid="S-1-5-18"}),("a built-in local account",seat with {AccountSid="S-1-5-21-1-2-3-500"}),
+            ("a relative executable",seat with {Executable="client.exe"}),("a network executable",seat with {Executable=@"\\server\share\client.exe"}),
+            ("an alternate stream",seat with {Executable=@"C:\client.exe:stream"}),("no consent",seat with {OperatorConsentUtc=default}),
+            ("a future consent",seat with {OperatorConsentUtc=DateTimeOffset.UtcNow.AddMinutes(5)}),("a consent in local time",seat with {OperatorConsentUtc=DateTimeOffset.UtcNow.AddDays(-1).ToOffset(TimeSpan.FromHours(1))}),
+            ("no limits",seat with {Limits=null!}),("no process limit",seat with {Limits=new(0)})})
+        {
+            bool refused=false;
+            try {bad.Validate(DateTimeOffset.UtcNow);} catch(ArgumentException){refused=true;}
+            check(refused,provider+": a seat with "+name+" is refused");
+        }
+    }
+
+    static async Task Admission(Action<bool,string> check,NativeSeatProvider provider)
+    {
+        var seat=Seat(provider);
+        int sent=0;
+        var launcher=ContainedTurnLauncher.ForBoundaryDrill(seat,(_,_)=>{sent++;return Task.FromResult(Answered());});
+        var (agent,turn)=(Registration(seat),Request(seat));
+        check((await launcher.LaunchAsync(agent,turn,default)).Status==TurnStatus.Success && sent==1,provider+": the seat's own fixture registration is sent once");
+        foreach(var (name,who,what) in new (string,AgentRegistration,TurnRequest)[]{
+            ("the native profile",agent with {ExecutionProfile="native."+seat.Name},turn),("another client's profile",agent with {ExecutionProfile="fixture.claude"},turn),
+            ("a disabled registration",agent with {Enabled=false},turn),("a policy that does not permit it",agent with {PolicyStatus=Entitlement.Unknown},turn),
+            ("another agent",agent with {AgentId=Guid.NewGuid()},turn),("a turn for another agent",agent,turn with {AgentId=Guid.NewGuid()}),
+            ("another provider id",agent with {ProviderId=Guid.NewGuid()},turn),("another model",agent with {ModelId="other"},turn),
+            ("a registration with tools",agent with {Capabilities=[Capability.StructuredResponse,Capability.ReadOnlyTools]},turn),
+            ("a turn with tools",agent,turn with {AllowedCapabilities=[Capability.ReadOnlyTools]})})
+        {
+            var result=await launcher.LaunchAsync(who,what,default);
+            check(result is {Status:TurnStatus.Denied,DiagnosticCode:"runtime.containment_unverified"} && sent==1,provider+": "+name+" is refused before the seat is contacted");
+        }
+        check((await launcher.LaunchAsync(agent,turn,new CancellationToken(true))).Status==TurnStatus.Cancelled &&
+            (await launcher.LaunchAsync(agent,turn with {DeadlineUtc=DateTimeOffset.UtcNow.AddMinutes(-1)},default)).Status==TurnStatus.TimedOut && sent==1,
+            provider+": a cancelled or expired turn is not sent");
+        check(!seat.Accepts(turn with {AgentId=Guid.NewGuid()}) && !seat.Accepts(turn with {AllowedCapabilities=[Capability.ReadOnlyTools]}) && seat.Accepts(turn),
+            provider+": the worker refuses the same requests for itself");
+
+        // The production clients check against the compiled-in pin, and there is none.
+        IContainedClient client=provider==NativeSeatProvider.Grok?new GrokClient():new AntigravityClient();
+        check(client.Prepare(Environment.ProcessPath!,Path.GetTempPath(),Path.GetTempPath(),"{}",out var refusal) is null && refusal==seat.Name+".client-not-verified",
+            provider+": production has no pinned client, so nothing can be launched");
+    }
+
+    static void Environments(Action<bool,string> check)
+    {
+        var based=SeatEnvironment.Base("win","account","roaming","local","scratch");
+        check(based.Count==8 && based["TEMP"]=="scratch" && based["TMP"]=="scratch" && Enum.GetValues<NativeFamily>().All(f=>
+            SeatEnvironment.Build(f,"win","account","roaming","local","scratch").Count==8+SeatEnvironment.Fixed(f).Count),"every isolated client starts from the same eight variables");
+        check(SeatEnvironment.Block(new Dictionary<string,string?>{["b"]="2",["A"]="1"})=="A=1\0b=2\0\0","the environment block is sorted and ends twice");
+        foreach(var (name,key,value) in new (string,string,string?)[]{("no name","","x"),("a name with =","A=B","x"),("a name with a terminator","A\0B","x"),
+            ("no value","A",null),("a value with a terminator","A","x\0B=1")})
+        {
+            bool refused=false;
+            try {SeatEnvironment.Block(new Dictionary<string,string?>{[key]=value});} catch(InvalidDataException){refused=true;}
+            check(refused,"an environment variable with "+name+" is refused");
+        }
+    }
+
+    // A home, an empty turn folder below it and a client file, with the pin that matches the file.
+    static (string Home,string Turn,string File,PinnedClient Client) Place(string root,NativeSeatProvider provider)
+    {
+        string home=Path.Combine(root,Guid.NewGuid().ToString("N")),turn=Path.Combine(home,"local","turn"),file=Path.Combine(root,Guid.NewGuid().ToString("N")+".exe");
+        Directory.CreateDirectory(turn);File.WriteAllText(file,"stand-in "+provider);
+        var bytes=File.ReadAllBytes(file);
+        return (home,turn,file,new(provider,Convert.ToHexStringLower(SHA256.HashData(bytes)),Convert.ToHexStringLower(SHA512.HashData(bytes))));
+    }
+
+    static Dictionary<string,string?> Child(IContainedPlan plan,string home,string turn)
+    {
+        var values=new Dictionary<string,string?>(StringComparer.OrdinalIgnoreCase);
+        foreach(var (key,value) in SeatEnvironment.Base("win",home,Path.Combine(home,"AppData","Roaming"),Path.Combine(home,"AppData","Local"),turn))values.Add(key,value);
+        plan.ApplyEnvironment(values);
+        return values;
+    }
+
+    static void Launch(Action<bool,string> check,string root)
+    {
+        foreach(var provider in Providers)
+        {
+            string name=Seat(provider).Name;
+            var (home,turn,file,client)=Place(root,provider);
+            using(var plan=client.Prepare(file,home,turn,"{}",out var refusal)!)
+            {
+                var values=Child(plan,home,turn);
+                check(refusal==null && plan.Confirm()==null && ContainedStandIn.Client([..plan.Arguments],k=>values.GetValueOrDefault(k),values.Keys)==provider.ToString(),
+                    provider+": the launch is the client's documented one, with only the seat's own variables");
+                values["XAI_API_KEY"]="x";
+                check(ContainedStandIn.Client([..plan.Arguments],k=>values.GetValueOrDefault(k),values.Keys)==null,provider+": the stand-in notices a variable too many");
+                File.WriteAllText(Path.Combine(turn,"planted.txt"),"x");
+                check(plan.Confirm()!=null,provider+": a turn folder that is no longer empty stops the launch at the last check");
+                File.Delete(Path.Combine(turn,"planted.txt"));
+            }
+            File.AppendAllText(file," changed");
+            check(client.Prepare(file,home,turn,"{}",out var changed)==null && changed==name+".client-unrecognised",provider+": a changed client is refused");
+        }
+    }
+
+    // The stand-in at the far end of three real pipes. Stopping it closes them, as the end of a process does.
+    sealed class Running : IAsyncDisposable
+    {
+        readonly AnonymousPipeServerStream input=new(PipeDirection.Out),output=new(PipeDirection.In),error=new(PipeDirection.In);
+        readonly AnonymousPipeClientStream childInput,childOutput,childError;
+        readonly TaskCompletionSource<int> exit=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly Stopwatch Since=Stopwatch.StartNew();
+        internal readonly TaskCompletionSource<string> Prompted=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Stops;
+        internal bool ExitedFirst;
+        internal TimeSpan StoppedAt;
+
+        internal Running(NativeSeatProvider provider,string cwd,string model)
+        {
+            childInput=new(PipeDirection.In,input.ClientSafePipeHandle);childOutput=new(PipeDirection.Out,output.ClientSafePipeHandle);childError=new(PipeDirection.Out,error.ClientSafePipeHandle);
+            _=Task.Run(async ()=>{
+                try
+                {
+                    // More than a pipe holds: a client whose diagnostics nobody reads would stop here.
+                    await childError.WriteAsync(new byte[256*1024]);
+                    Task Note(string role){Prompted.TrySetResult(role);return Task.CompletedTask;}
+                    int code=provider==NativeSeatProvider.Grok ? await ContainedStandIn.GrokAsync(childInput,childOutput,cwd,Note)
+                        : await ContainedStandIn.AntigravityAsync(childInput,childOutput,cwd,model,Note,()=>exit.Task);
+                    Close();exit.TrySetResult(code);
+                }
+                catch(Exception e) when(e is IOException or ObjectDisposedException or OperationCanceledException){exit.TrySetResult(1);}
+            });
+        }
+
+        void Close(){childInput.Dispose();childOutput.Dispose();childError.Dispose();}
+        internal Task<int> Exit=>exit.Task;
+        internal Task<TurnResult> Turn(IContainedPlan plan,CancellationToken cancel,bool proven=true)=>ContainedTurn.RunAsync(plan,input,output,error,exit.Task,()=>{
+            Stops++;ExitedFirst=exit.Task.IsCompleted;StoppedAt=Since.Elapsed;Close();exit.TrySetResult(1);return Task.FromResult(proven);},cancel);
+        public ValueTask DisposeAsync(){Close();input.Dispose();output.Dispose();error.Dispose();return ValueTask.CompletedTask;}
+    }
+
+    static async Task Turns(Action<bool,string> check,string root,NativeSeatProvider provider)
+    {
+        bool grok=provider==NativeSeatProvider.Grok;
+        var seat=Seat(provider);
+        async Task One(string mode,bool proven=true)
+        {
+            var (home,folder,file,client)=Place(root,provider);
+            var request=Request(seat,ContainedDrill.Role(mode),seconds:mode=="deadline"?3:60);
+            using var stop=new CancellationTokenSource();
+            Running? running=null;
+            // The worker's part: render the prompt, prepare and confirm the launch, run the turn.
+            var launcher=ContainedTurnLauncher.ForBoundaryDrill(seat,async (turn,ct)=>{
+                using var plan=client.Prepare(file,home,folder,new RoomPrompt(_=>false).Render(turn),out var refusal)??throw new InvalidDataException(refusal);
+                if(plan.Confirm() is {} changed)throw new InvalidDataException(changed);
+                running=new(provider,folder,Poe.Providers.Google.AntigravityInvocation.Model);
+                plan.Dispose();
+                return await running.Turn(plan,ct,proven);
+            });
+            var execution=ContainedDrill.Adapter(seat,launcher).InvokeAsync(request,stop.Token);
+            string label=provider+"/"+mode+(proven?"":"/unproven");
+            if(mode is "cancel" or "ignored-cancel")
+            {
+                await Task.WhenAny(execution,Task.Run(async ()=>{while(running==null)await Task.Delay(10);await running.Prompted.Task;}));
+                stop.Cancel();
+            }
+            var result=await execution.WaitAsync(TimeSpan.FromSeconds(30));
+            var (status,code)=proven?ContainedDrill.Expected(seat,mode):(TurnStatus.Unknown,"runtime.cleanup_unverified");
+            check(result.Status==status && (code==null || result.DiagnosticCode==code) && result.Answer==(status==TurnStatus.Success?ContainedStandIn.Answer:null),
+                label+": the turn ends as "+result.Status+" ("+(result.DiagnosticCode??"ok")+")");
+            check(running!.Stops==1 && running.Exit.IsCompleted && await running.Prompted.Task==request.Role,label+": the process tree is ended exactly once");
+            if(mode=="complete" && proven)check(running.ExitedFirst && await running.Exit==0,label+": the client finished by itself once its input ended");
+            if(mode=="tool-call")check(!running.ExitedFirst && running.StoppedAt<ContainedTurn.ExitGrace,label+": a refused tool call ends the client at once");
+            await running.DisposeAsync();
+        }
+        await Task.WhenAll(new[]{"complete","tool-call","cancel","deadline"}.Concat(grok?["ignored-cancel"]:Array.Empty<string>()).Select(mode=>One(mode)).Append(One("complete",proven:false)));
+    }
+
+    // Conversations that no client should have, to show what the turn makes of them.
+    sealed class Scripted(Func<Stream,Task<int>,CancellationToken,Task<TurnResult>> talk) : IContainedPlan
+    {
+        public IReadOnlyList<string> Arguments=>[];
+        public void ApplyEnvironment(IDictionary<string,string?> environment){}
+        public string? Confirm()=>null;
+        public Task<TurnResult> ConverseAsync(Stream input,Stream output,Stream error,Task<int> exit,CancellationToken cancel)=>talk(input,exit,cancel);
+        public void Dispose(){}
+    }
+
+    static async Task Decisions(Action<bool,string> check)
+    {
+        async Task<(TurnResult? Result,Exception? Error,TimeSpan Stopped,int Stops,bool InputClosed)> Go(Func<Stream,Task<int>,CancellationToken,Task<TurnResult>> talk,
+            CancellationToken cancel=default,bool proven=true)
+        {
+            var exit=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var input=new MemoryStream();
+            var since=Stopwatch.StartNew();
+            TimeSpan stopped=default;int stops=0;bool closed=false;
+            try
+            {
+                var result=await ContainedTurn.RunAsync(new Scripted(talk),input,Stream.Null,Stream.Null,exit.Task,()=>{
+                    stops++;stopped=since.Elapsed;closed=!input.CanWrite;exit.TrySetResult(1);return Task.FromResult(proven);},cancel);
+                return (result,null,stopped,stops,closed);
+            }
+            catch(Exception e){return (null,e,stopped,stops,closed);}
+        }
+        static TurnResult Failed()=>WindowsTurnLauncher.Stop(TurnStatus.Failed,"scripted.failed");
+        using var early=new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        using var late=new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        var never=new TaskCompletionSource<TurnResult>();
+        var slow=Go((_,_,_)=>Task.FromResult(Answered()));
+        var failed=Go((_,_,_)=>Task.FromResult(Failed()));
+        var broken=Go((_,_,_)=>Task.FromException<TurnResult>(new IOException()));
+        var bug=Go((_,_,_)=>Task.FromException<TurnResult>(new NullReferenceException()));
+        var thrown=Go((_,_,_)=>throw new NullReferenceException());
+        var stopped=Go(async (_,_,ct)=>{await Task.Delay(Timeout.Infinite,ct);return Failed();},early.Token);
+        var silent=Go((_,_,_)=>never.Task,late.Token);
+        var waits=Go(async (_,exit,_)=>{await exit;return Failed();},late.Token);
+        var unproven=Go((_,_,_)=>Task.FromResult(Failed()),proven:false);
+
+        var a=await slow;
+        check(a.Result?.Status==TurnStatus.Success && a.InputClosed && a.Stops==1 && a.Stopped>=ContainedTurn.ExitGrace-TimeSpan.FromMilliseconds(100) && a.Stopped<ContainedTurn.ExitGrace+TimeSpan.FromSeconds(5),
+            "a client that stays after its answer is ended once its input is closed and its time is up");
+        a=await failed;
+        check(a.Result?.DiagnosticCode=="scripted.failed" && a.Stopped<ContainedTurn.ExitGrace,"a failed conversation ends the client at once");
+        a=await broken;
+        check(a.Result is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.io_failed"} && a.Stops==1,"a broken pipe leaves the turn unknown, not refused");
+        foreach(var fault in new[]{await bug,await thrown})check(fault.Error is NullReferenceException && fault.Stops==1,"an error nobody expected is reported, after the client is ended");
+        a=await stopped;
+        check(a.Result is {Status:TurnStatus.Cancelled,DiagnosticCode:"runtime.cancelled"} && a.Stops==1,"a cancelled conversation is a cancelled turn");
+        a=await waits;
+        check(a.Result?.DiagnosticCode=="scripted.failed" && a.Stopped>=ContainedTurn.CancelGrace-TimeSpan.FromMilliseconds(100),"a conversation may take its time to confirm a stop, up to a limit");
+        a=await silent;
+        check(a.Result is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.io_failed"} && a.Stopped<ContainedTurn.CancelGrace+TimeSpan.FromSeconds(5),"a conversation that never returns leaves the turn unknown");
+        a=await unproven;
+        check(a.Result is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.cleanup_unverified"},"a tree whose end is not proven leaves the turn unknown");
+        check(ContainedTurn.CancelGrace<TimeSpan.FromSeconds(10),"a confirmed stop fits inside the broker's own wait");
+    }
+}

@@ -231,6 +231,22 @@ A turn with tools differs from any other turn in these places:
 
 `--seat-boundary` runs a `tools` turn for each family. The stand-in, in its seat account, checks its launch, reads one message through the real broker over loopback and reports the call in its transcript. The drill then checks that the message was read once, that it reached the answer and that the token is dead. The rest is in the portable checks. No real client has been given a tool.
 
+## Grok and Antigravity seats (#114, #164)
+
+Step 5 of the "C27 interface" in [grok.md](grok.md#c27-interface) and [google.md](google.md#c27-interface): the launcher that runs one contained turn of either client. **Only the drill's stand-in can use it.** `ContainedTurnLauncher` admits the fixture profile and nothing else, `NativeSeats` still refuses every Grok and Antigravity turn, and neither package has a client pin, so its own check refuses any real executable.
+
+The turn runs inside the same boundary as a Claude or Codex turn: the pipe and its checks, the seat's own ordinary token, no other process in the seat's account, a fresh private folder, a suspended start in the limited kill-on-close job, attestation before resume, and proof that the whole tree has ended. The differences:
+
+- **Launch.** The client's own package checks the executable against its compiled-in pin, the seat's profile and the empty turn folder, and supplies the arguments and the environment. It checks again immediately before the process is created. A refusal keeps the package's code, such as `grok.client-unrecognised`.
+- **Managed policy.** The checks of decisions 6a and 18 cover Claude and Codex sources only, so they do not run here. The profile check takes their place.
+- **Conversation.** Grok talks over standard input and output for the whole turn. Antigravity gets one line, then end of input.
+- **End.** After an answer the client has three seconds to finish by itself, because it keeps its own sign-in up to date. After anything else, a refused tool call included, it is ended at once.
+- **Cancellation and deadline.** Grok is asked to stop and has five seconds to confirm. If it does not, the turn is `Unknown / grok.cancel-unconfirmed`, even though its processes are gone, because what it used is not known. Antigravity has no such request and is ended.
+
+`--seat-boundary` runs both stand-ins, each behind its own adapter: a changed executable, a wrong account, a complete turn, a refused tool call, a cancellation, a deadline and, for Grok, an ignored cancellation. The portable checks run the same turns over real pipes without the account and the job.
+
+Still needed before a real client can run: a reviewed client pin, the runtime review each package names, an enrolment and seat task (`Enable-RoomSeats.ps1`, `rooms-seat` and `SeatActivation` know Claude and Codex only) and an owner-approved pilot. The pilot must also show that the client works with these few environment variables, with no `PATH` among them, and while the top level of its profile folder is held against renames.
+
 ## Rooms seats in the host (Revision 2, PR 3b-1)
 
 The Rooms host stays the ordinary account that runs `PoeWin.exe rooms`. It holds no seat password. For each seat in `pilot.json` it builds a `SeatActivation`: the validated seat with `OperatorConsentUtc`, the family's accepted risks and the activation settings (task name, ticket folder, installed `PoeWin.exe`, host SID). `WindowsTurnLauncher.ForActivatedSeat` is the only public route to a launch. `ForEnrolledSeat` alone still refuses with `runtime.client_policy_unverified`.

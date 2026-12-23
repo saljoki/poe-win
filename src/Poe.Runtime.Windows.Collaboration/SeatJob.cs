@@ -18,9 +18,10 @@ internal sealed record SeatMetrics(uint ProcessCount,long PeakJobBytes,long Peak
 internal sealed record SeatAttestation(string? AccountSid,bool Elevated,bool Administrator,bool UnsplitToken,string ImagePath,
     bool InJob,uint JobFlags,uint Processes,ulong ProcessBytes,ulong JobBytes)
 {
-    internal bool Allows(WindowsSeat seat)=>AccountSid==seat.AccountSid && !Elevated && !Administrator && UnsplitToken &&
-        string.Equals(ImagePath,seat.Executable,StringComparison.OrdinalIgnoreCase) && InJob && JobFlags==0x2308 &&
-        Processes==seat.Limits.Processes && ProcessBytes==(ulong)seat.Limits.ProcessBytes && JobBytes==(ulong)seat.Limits.JobBytes;
+    internal bool Allows(WindowsSeat seat)=>Allows(seat.AccountSid,seat.Executable,seat.Limits);
+    internal bool Allows(string sid,string executable,SeatLimits limits)=>AccountSid==sid && !Elevated && !Administrator && UnsplitToken &&
+        string.Equals(ImagePath,executable,StringComparison.OrdinalIgnoreCase) && InJob && JobFlags==0x2308 &&
+        Processes==limits.Processes && ProcessBytes==(ulong)limits.ProcessBytes && JobBytes==(ulong)limits.JobBytes;
 }
 
 [SupportedOSPlatform("windows")]
@@ -135,7 +136,7 @@ internal static partial class SeatJob
         return (identity.User?.Value,elevated!=0,new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator),type==1);
     }
 
-    static void Attest(SafeProcessHandle process,SafeFileHandle job,WindowsSeat seat)
+    static void Attest(SafeProcessHandle process,SafeFileHandle job,string sid,string executable,SeatLimits limits)
     {
         Require(IsProcessInJob(process,job,out bool inside),"attest create-time job membership");
         Require(OpenProcessToken(process,0xA,out var token),"open suspended process token");
@@ -148,7 +149,7 @@ internal static partial class SeatJob
         Require(QueryLimits(job,9,out var actual,Marshal.SizeOf<JobLimits>(),0),"read back kernel limits");
         var evidence=new SeatAttestation(user.Sid,user.Elevated,user.Admin,user.Unsplit,actualPath.ToString(),inside,
             actual.Basic.Flags,actual.Basic.Active,actual.ProcessMemory,actual.JobMemory);
-        if(!evidence.Allows(seat))throw new UnauthorizedAccessException("Seat attestation refused");
+        if(!evidence.Allows(sid,executable,limits))throw new UnauthorizedAccessException("Seat attestation refused");
     }
 
     static async Task<TurnResult> RunInJobAsync(WindowsSeat seat,IReadOnlyList<string> arguments,string scratch,string environment,string prompt,
@@ -175,7 +176,7 @@ internal static partial class SeatJob
         try
         {
             input.DisposeLocalCopyOfClientHandle();output.DisposeLocalCopyOfClientHandle();error.DisposeLocalCopyOfClientHandle();
-            try{Attest(process,job,seat);}
+            try{Attest(process,job,seat.AccountSid,seat.Executable,seat.Limits);}
             catch(Exception e) when(BoundaryFailure(e)){record?.Stop("attestation",SeatTurnRecord.Describe(e));throw;}
             cancel.ThrowIfCancellationRequested();
             Require(ResumeThread(thread)==1,"resume attested seat");

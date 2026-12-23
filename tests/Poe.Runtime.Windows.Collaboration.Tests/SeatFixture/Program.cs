@@ -18,6 +18,8 @@ internal static class FixedSeatProbe
         if (!OperatingSystem.IsWindows()) return 2;
         if (args is ["--fixed-descendant"]) { await Task.Delay(TimeSpan.FromMinutes(2)); return 0; }
         if (File.Exists(Path.Combine(AppContext.BaseDirectory,"attended.json"))) return await AttendedStandIn(args);
+        if (ContainedStandIn.Client(args,Environment.GetEnvironmentVariable,Environment.GetEnvironmentVariables().Keys.Cast<string>()
+            .Where(n=>!n.StartsWith('='))) is { } client) return await Contained(client,args);
         var family=Enum.GetValues<NativeFamily>().SingleOrDefault(f=>args.SequenceEqual(NativeInvocation.Arguments(f)));
         MountedStandIn? mounted=null;
         if (!args.SequenceEqual(NativeInvocation.Arguments(family)))
@@ -44,6 +46,46 @@ internal static class FixedSeatProbe
     {
         string plan=Path.Combine(AppContext.BaseDirectory,family+".observation.json");
         if (!File.Exists(plan)) return mounted==null ? await RoomsStandIn(family) : 3;
+        return await Observed(plan,async (observation,report)=>{
+            using var prompt=JsonDocument.Parse(await Console.In.ReadToEndAsync());
+            var role=prompt.RootElement.GetProperty("role").GetString();
+            if(role is not ("fixture-complete" or "fixture-hold")) throw new InvalidDataException();
+            if ((mounted!=null)!=(observation.ToolMessage!=null)) throw new InvalidDataException();
+            string? read=mounted==null ? null : await mounted.ReadAsync(observation.ToolMessage!.Value);
+            report(role=="fixture-hold");
+            if(role=="fixture-hold") {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
+            if (mounted==null) Answer(family,toolCall:false);
+            else foreach (string line in mounted.Transcript(read!)) Console.WriteLine(line);
+            return 0;
+        });
+    }
+
+    // #114, #164: the same checks and report as the other seats, inside the conversation the client's own package drives.
+    [SupportedOSPlatform("windows")]
+    static async Task<int> Contained(string client,string[] args)
+    {
+        string plan=Path.Combine(AppContext.BaseDirectory,client+".observation.json");
+        if (!File.Exists(plan)) return 3;
+        return await Observed(plan,async (_,report)=>{
+            async Task Prompted(string role)
+            {
+                if(role is not (ContainedStandIn.Complete or ContainedStandIn.Hold or ContainedStandIn.Deaf or ContainedStandIn.Tool)) throw new InvalidDataException();
+                report(role!=ContainedStandIn.Complete);
+                // A refused tool call ends the turn at once: first let the drill open both processes.
+                if(role==ContainedStandIn.Tool) await Task.Delay(TimeSpan.FromSeconds(2));
+            }
+            using var input=Console.OpenStandardInput();
+            using var output=Console.OpenStandardOutput();
+            return client=="Grok" ? await ContainedStandIn.GrokAsync(input,output,Environment.CurrentDirectory,Prompted)
+                : await ContainedStandIn.AntigravityAsync(input,output,Environment.CurrentDirectory,args[6],Prompted,()=>Task.Delay(TimeSpan.FromMinutes(2)));
+        });
+    }
+
+    // Checks what the seat gives its client, then runs the turn. report sends the job's limits and, when asked for a descendant,
+    // starts one that outlives the turn unless the job ends it.
+    [SupportedOSPlatform("windows")]
+    static async Task<int> Observed(string plan,Func<SeatObservation,Action<bool>,Task<int>> turn)
+    {
         var observation=JsonSerializer.Deserialize<SeatObservation>(File.ReadAllBytes(plan))!;
         using var report=FixtureReport.Connect(observation.ReportPipe);
         using var writer=new BinaryWriter(report);
@@ -61,7 +103,7 @@ internal static class FixedSeatProbe
                 !Guid.TryParseExact(leaf[scratchPrefix.Length..],"N",out var scratchId))throw new InvalidDataException();
             if (!string.Equals(cwd,Path.TrimEndingDirectorySeparator(Path.GetTempPath()),StringComparison.OrdinalIgnoreCase) ||
                 Directory.EnumerateFileSystemEntries(cwd).Any()) throw new InvalidDataException();
-            foreach(var key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN"})
+            foreach(var key in new[]{"GITHUB_TOKEN","GH_TOKEN","OPENAI_API_KEY","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","XAI_API_KEY","GEMINI_API_KEY","GOOGLE_API_KEY"})
                 if (Environment.GetEnvironmentVariable(key)!=null) throw new InvalidDataException();
             stage=3;
             if (File.ReadAllText(observation.OwnCanary)!="fixture") throw new InvalidDataException();
@@ -97,24 +139,17 @@ internal static class FixedSeatProbe
             catch(HttpRequestException ex) when(pinned && ex.HttpRequestError is HttpRequestError.ConnectionError or
                 HttpRequestError.SecureConnectionError or HttpRequestError.ResponseEnded or HttpRequestError.Unknown) {}
             stage=9;
-            using var prompt=JsonDocument.Parse(await Console.In.ReadToEndAsync());
-            var role=prompt.RootElement.GetProperty("role").GetString();
-            if(role is not ("fixture-complete" or "fixture-hold")) throw new InvalidDataException();
-            stage=10;
-            if (!QueryInformationJobObject(IntPtr.Zero,9,out Limits limits,(uint)Marshal.SizeOf<Limits>(),out _))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            using var child=role=="fixture-hold" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
-                {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
-            stage=11;
-            if ((mounted!=null)!=(observation.ToolMessage!=null)) throw new InvalidDataException();
-            string? read=mounted==null ? null : await mounted.ReadAsync(observation.ToolMessage!.Value);
-            writer.Write(0); writer.Write(Environment.ProcessId);writer.Write(child?.Id??0);
-            writer.Write(limits.Basic.Flags);writer.Write(limits.Basic.ActiveProcesses);
-            writer.Write((long)limits.ProcessBytes);writer.Write((long)limits.JobBytes);writer.Write(scratchId.ToByteArray());writer.Flush();
-            if(child!=null) {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
-            if (mounted==null) Answer(family,toolCall:false);
-            else foreach (string line in mounted.Transcript(read!)) Console.WriteLine(line);
-            return 0;
+            return await turn(observation,descendant=>{
+                stage=10;
+                if (!QueryInformationJobObject(IntPtr.Zero,9,out Limits limits,(uint)Marshal.SizeOf<Limits>(),out _))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                using var child=descendant ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
+                    {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
+                stage=11;
+                writer.Write(0); writer.Write(Environment.ProcessId);writer.Write(child?.Id??0);
+                writer.Write(limits.Basic.Flags);writer.Write(limits.Basic.ActiveProcesses);
+                writer.Write((long)limits.ProcessBytes);writer.Write((long)limits.JobBytes);writer.Write(scratchId.ToByteArray());writer.Flush();
+            });
         }
         catch {writer.Write(stage);writer.Flush();return 20+stage;}
     }

@@ -70,7 +70,7 @@ The host-owned references (`GrokApprovals.Current`, changed only by a reviewed c
 | --- | --- |
 | Owner decision | `https://github.com/saljoki/poe-win/issues/114#issuecomment-7508029456`, 2026-12-08T06:17:32Z |
 | C28 policy | `https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234` (approved at `c676935`) |
-| C27 seat runtime | none yet. `NativeSeats.Grok` composes the adapter and the durable usage hold, and refuses every turn (below) |
+| C27 seat runtime | none reviewed. `NativeSeats.Grok` composes the adapter and the durable usage hold, and refuses every turn (below). The contained launcher exists for the drill's stand-in only: [windows-runtime.md](windows-runtime.md#grok-and-antigravity-seats-114-164) |
 
 Each review must match its own role exactly; one review never satisfies both roles. With no C27 review, containment stays off. With no reviewed client pin, `VerifiedClientVersion` stays null. **So the native route stays off** until both exist. The decision still allows no bypass: no credential extraction, browser automation or unofficial auth.
 
@@ -143,7 +143,7 @@ Evaluation is split, and C27 calls only `EvaluatePilot(now)` and `EvaluateRoutin
 ## C27 interface
 
 Everything C27 calls is in `Poe.Providers.Grok`. `Poe.Runtime.Windows.Collaboration` is a friend assembly, so it reaches the `internal` members named here. It must not call any other internal member. In particular:
-- the overloads that take a pin or approvals exist only for the offline checks;
+- the overloads that take a pin or approvals exist only for the offline checks, which include the disposable seat drill;
 - C27 cannot construct a `GrokEnrollment` or `GrokPilotEligibility`: both constructors are private and each comes only from evaluating an enrollment record; pilot eligibility exposes no `GrokEnrollment`, so it can never supply the routine seat factory.
 
 Every public type is `Grok`-named, and the reused operator-file reader lives in `Poe.Providers.Grok.Reused`. So a file that imports both this package and `Poe.Providers.Google` is never ambiguous.
@@ -168,7 +168,7 @@ Every public type is `Grok`-named, and the reused operator-file reader lives in 
    - `roomPolicy` is `Func<Guid, GrokRoomPolicy?>` from C28. Return null for any room that is not non-sensitive and approved for export to xAI;
    - `usageHold` is the seat's `IGrokUsageHold`, backed by durable host storage that survives restarts (required; null is refused).
 
-   `NativeSeats.Grok(registration, routine, roomPolicy, usageHold, clock)` does this for a routine seat, over the seat's `SeatUsageHoldFile` record (key `grok-<SID>`, see [alpha-providers.md](alpha-providers.md#2-usage-hold)). Until step 5 exists as a contained seat launcher it launches nothing: every turn is `Denied`, with the first missing item of the enrollment or `runtime.containment_unverified`.
+   `NativeSeats.Grok(registration, routine, roomPolicy, usageHold, clock)` does this for a routine seat, over the seat's `SeatUsageHoldFile` record (key `grok-<SID>`, see [alpha-providers.md](alpha-providers.md#2-usage-hold)). Until step 5, built for the [drill's stand-in only](windows-runtime.md#grok-and-antigravity-seats-114-164), is reviewed and enrolled for a real client, it launches nothing: every turn is `Denied`, with the first missing item of the enrollment or `runtime.containment_unverified`.
 5. **Launcher** (`ITurnLauncher`), for each turn:
    1. Create a fresh, empty turn directory under the seat account's protected ACLs, outside any repository.
    2. Call `using var plan = GrokLaunch.Prepare(executable, seatHome, turnDirectory, out var refusal);`. On null, return `Denied` with `refusal` and launch nothing.
