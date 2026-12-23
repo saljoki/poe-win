@@ -89,7 +89,13 @@ public static class GrokAcp
                 ["sessionId"] = sessionId, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = prompt })
             }, CancellationToken.None);
             Reply reply;
-            try { reply = await pending.WaitAsync(cancellation); }
+            try
+            {
+                await Task.WhenAny(pending, session.Violated).WaitAsync(cancellation);
+                // A turn that is already lost waits only as long for the agent to stop as a cancelled one does.
+                reply = await pending.WaitAsync(session.Violation is null ? Timeout.InfiniteTimeSpan : CancelGrace, cancellation);
+            }
+            catch (TimeoutException) { return Stop(TurnStatus.Unknown, session.Violation); }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
                 // Ask the agent to stop and wait briefly for it to confirm; only a confirmed stop is Cancelled.
@@ -159,6 +165,8 @@ public static class GrokAcp
         internal string? SessionId;
         internal readonly StringBuilder Answer = new();
         internal string? Violation;
+        readonly TaskCompletionSource violated = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Violated => violated.Task;
 
         internal Session(Stream toAgent, Stream fromAgent)
         {
@@ -209,9 +217,9 @@ public static class GrokAcp
                 }
             }
             catch (AcpStreamException e) { FailAll(e.Code); }
-            // InvalidOperationException (which includes ObjectDisposedException) is what System.Text.Json throws for a string
-            // escape that is not valid UTF-16; it ends the read like any other malformed line instead of faulting the reader.
-            catch (Exception e) when (e is IOException or DecoderFallbackException or InvalidOperationException or OperationCanceledException) { FailAll("grok.malformed"); }
+            // System.Text.Json throws InvalidOperationException (which includes ObjectDisposedException) for a string escape that
+            // is not valid UTF-16, and ArgumentException for a repeated key. Either ends the read like any other malformed line.
+            catch (Exception e) when (e is IOException or DecoderFallbackException or InvalidOperationException or ArgumentException or OperationCanceledException) { FailAll("grok.malformed"); }
         }
 
         async Task<string?> ReadLine()
@@ -226,6 +234,16 @@ public static class GrokAcp
                 line.Append(one[0]);
                 if (line.Length > MaxLineBytes) throw new AcpStreamException("grok.line-too-long");
             }
+        }
+
+        // The first violation decides the turn. The agent gets its answer, if it asked for one, and is asked once to stop.
+        async Task Violate(string code, JsonObject? answer = null)
+        {
+            bool first = Violation is null;
+            Violation ??= code;
+            violated.TrySetResult();
+            if (answer is not null) await Write(answer);
+            if (first && SessionId is not null) await Notify("session/cancel", new JsonObject { ["sessionId"] = SessionId });
         }
 
         async Task Handle(JsonObject message)
@@ -247,7 +265,7 @@ public static class GrokAcp
             var parameters = message["params"] as JsonObject;
             if (method == "session/update")
             {
-                if (parameters?["sessionId"]?.ToString() != SessionId) { Violation ??= "grok.foreign-session"; return; }
+                if (parameters?["sessionId"]?.ToString() != SessionId) { await Violate("grok.foreign-session"); return; }
                 var update = parameters?["update"] as JsonObject;
                 switch (update?["sessionUpdate"]?.ToString())
                 {
@@ -258,12 +276,11 @@ public static class GrokAcp
                             // pass. Past that the buffer stops growing and the agent is asked once to stop.
                             string text = content["text"]?.ToString() ?? "";
                             if (Answer.Length + text.Length <= MaxAnswerBytes) Answer.Append(text);
-                            else if (Violation is null) { Violation = "grok.answer-too-large"; await Notify("session/cancel", new JsonObject { ["sessionId"] = SessionId }); }
+                            else await Violate("grok.answer-too-large");
                         }
                         break;
                     case "tool_call": case "tool_call_update":
-                        // The first tool activity fails the turn and asks the agent to stop at once.
-                        if (Violation is null) { Violation = ToolCall; await Notify("session/cancel", new JsonObject { ["sessionId"] = SessionId }); }
+                        await Violate(ToolCall);
                         break;
                 }
                 return;
@@ -272,16 +289,14 @@ public static class GrokAcp
             if (method == "session/request_permission")
             {
                 // Never allow: pick a reject_once option if offered, otherwise answer cancelled. The turn fails either way.
-                Violation ??= ToolCall;
                 string? reject = (parameters?["options"] as JsonArray)?.OfType<JsonObject>()
                     .FirstOrDefault(o => o["kind"]?.ToString() == "reject_once")?["optionId"]?.ToString();
                 var outcome = reject is null ? new JsonObject { ["outcome"] = "cancelled" } : new JsonObject { ["outcome"] = "selected", ["optionId"] = reject };
-                await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = idNode!.DeepClone(), ["result"] = new JsonObject { ["outcome"] = outcome } });
+                await Violate(ToolCall, new JsonObject { ["jsonrpc"] = "2.0", ["id"] = idNode!.DeepClone(), ["result"] = new JsonObject { ["outcome"] = outcome } });
                 return;
             }
             // fs/*, terminal/* and anything else this client did not offer.
-            Violation ??= ToolCall;
-            await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = idNode!.DeepClone(),
+            await Violate(ToolCall, new JsonObject { ["jsonrpc"] = "2.0", ["id"] = idNode!.DeepClone(),
                 ["error"] = new JsonObject { ["code"] = -32601, ["message"] = "Method not found" } });
         }
 

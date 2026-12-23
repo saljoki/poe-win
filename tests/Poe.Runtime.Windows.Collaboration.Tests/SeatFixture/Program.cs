@@ -69,10 +69,11 @@ internal static class FixedSeatProbe
         return await Observed(plan,async (_,report)=>{
             async Task Prompted(string role)
             {
-                if(role is not (ContainedStandIn.Complete or ContainedStandIn.Hold or ContainedStandIn.Deaf or ContainedStandIn.Tool)) throw new InvalidDataException();
+                if(role is not (ContainedStandIn.Complete or ContainedStandIn.Orphan or ContainedStandIn.Hold or ContainedStandIn.Deaf or
+                    ContainedStandIn.Tool or ContainedStandIn.DeafTool)) throw new InvalidDataException();
                 report(role!=ContainedStandIn.Complete);
-                // A refused tool call ends the turn at once: first let the drill open both processes.
-                if(role==ContainedStandIn.Tool) await Task.Delay(TimeSpan.FromSeconds(2));
+                // These turns end soon after this: first let the drill open both processes.
+                if(role is ContainedStandIn.Orphan or ContainedStandIn.Tool or ContainedStandIn.DeafTool) await Task.Delay(TimeSpan.FromSeconds(2));
             }
             using var input=Console.OpenStandardInput();
             using var output=Console.OpenStandardOutput();

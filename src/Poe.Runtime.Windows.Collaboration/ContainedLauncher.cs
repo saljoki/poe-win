@@ -39,19 +39,17 @@ internal sealed class ContainedTurnLauncher : ITurnLauncher
 {
     readonly ContainedSeat seat;
     readonly Func<TurnRequest, CancellationToken, Task<TurnResult>> broker;
-    readonly TimeProvider clock;
 
-    ContainedTurnLauncher(ContainedSeat seat, Func<TurnRequest, CancellationToken, Task<TurnResult>> broker, TimeProvider? clock)
+    ContainedTurnLauncher(ContainedSeat seat, Func<TurnRequest, CancellationToken, Task<TurnResult>> broker)
     {
         ArgumentNullException.ThrowIfNull(seat);
         ArgumentNullException.ThrowIfNull(broker);
-        this.clock = clock ?? TimeProvider.System;
-        seat.Validate(this.clock.GetUtcNow());
+        seat.Validate(DateTimeOffset.UtcNow);
         this.seat = seat; this.broker = broker;
     }
 
-    internal static ContainedTurnLauncher ForBoundaryDrill(ContainedSeat seat, Func<TurnRequest, CancellationToken, Task<TurnResult>> broker,
-        TimeProvider? clock = null) => new(seat, broker, clock);
+    internal static ContainedTurnLauncher ForBoundaryDrill(ContainedSeat seat, Func<TurnRequest, CancellationToken, Task<TurnResult>> broker) =>
+        new(seat, broker);
 
     public async Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation)
     {
@@ -59,9 +57,9 @@ internal sealed class ContainedTurnLauncher : ITurnLauncher
         registration.Validate();
         request.Validate();
         if (cancellation.IsCancellationRequested) return WindowsTurnLauncher.Stop(TurnStatus.Cancelled, "runtime.cancelled");
-        var remaining = request.DeadlineUtc - clock.GetUtcNow();
+        var remaining = request.DeadlineUtc - DateTimeOffset.UtcNow;
         if (remaining <= TimeSpan.Zero) return WindowsTurnLauncher.Stop(TurnStatus.TimedOut, "runtime.deadline");
         if (!seat.Admits(registration, request)) return WindowsTurnLauncher.Stop(TurnStatus.Denied, "runtime.containment_unverified");
-        return await WindowsTurnLauncher.DispatchAsync(clock, request, remaining, broker, cancellation);
+        return await WindowsTurnLauncher.DispatchAsync(TimeProvider.System, request, remaining, broker, cancellation);
     }
 }

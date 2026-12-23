@@ -115,10 +115,10 @@ internal static class WindowsSeatDrill
             foreach(var (provider,account,own,peer) in new[]{(NativeSeatProvider.Grok,first,firstProfile,secondProfile),(NativeSeatProvider.Antigravity,second,secondProfile,firstProfile)})
             {
                 var seat=ContainedDrill.Seat(provider,account.Sid.Value,fixture,DateTimeOffset.UtcNow);
-                foreach(var mode in new[]{"stale-image","wrong-sid","complete","tool-call","cancel","ignored-cancel","deadline"})
+                foreach(var mode in new[]{"stale-image","wrong-sid","complete","orphan","tool-call","ignored-tool-call","cancel","ignored-cancel","deadline"})
                 {
                     // Antigravity has no request to stop: it is ended.
-                    if(mode=="ignored-cancel" && provider!=NativeSeatProvider.Grok)continue;
+                    if(mode.StartsWith("ignored-") && provider!=NativeSeatProvider.Grok)continue;
                     var enrolled=new ContainedEnrollment(identity.User!.Value,seat,mode=="stale-image"?new string(hash[0]=='0'?'1':'0',64):hash,sha512);
                     File.WriteAllText(SeatFile(path,provider.ToString()),JsonSerializer.Serialize(enrolled));
                     await Turn(new(null,seat),account,own,peer,host,broker,mode);

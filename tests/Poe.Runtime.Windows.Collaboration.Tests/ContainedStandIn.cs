@@ -8,8 +8,9 @@ namespace Poe.Rooms.BoundaryFixture;
 internal static class ContainedStandIn
 {
     internal const string Answer="synthetic seat response";
-    // What the turn's role label asks of the stand-in. hold waits and confirms a stop where the protocol has one. deaf ignores it.
-    internal const string Complete="fixture-complete",Hold="fixture-hold",Deaf="fixture-deaf",Tool="fixture-tool";
+    // What the turn's role label asks of the stand-in. hold waits and confirms a stop where the protocol has one. The deaf ones
+    // ignore it. orphan answers and exits, and leaves a child that still holds its pipes.
+    internal const string Complete="fixture-complete",Orphan="fixture-orphan",Hold="fixture-hold",Deaf="fixture-deaf",Tool="fixture-tool",DeafTool="fixture-deaf-tool";
     static readonly string[] Shared=["APPDATA","HOME","LOCALAPPDATA","SystemRoot","TEMP","TMP","USERPROFILE","WINDIR"];
 
     // Null for any launch other than exactly the documented one. names are the variables the client can see.
@@ -66,13 +67,13 @@ internal static class ContainedStandIn
                     role=Role((string?)given["prompt"]![0]!["text"]);
                     await prompted(role);
                     waiting=message["id"];
-                    if(role==Tool)await Update(new(){["sessionUpdate"]="tool_call",["toolCallId"]="1"});
-                    if(role!=Complete)break;
+                    if(role is Tool or DeafTool)await Update(new(){["sessionUpdate"]="tool_call",["toolCallId"]="1"});
+                    if(role is not (Complete or Orphan))break;
                     await Update(new(){["sessionUpdate"]="agent_message_chunk",["content"]=new JsonObject{["type"]="text",["text"]=Answer}});
                     await Reply(waiting,new(){["stopReason"]="end_turn"});
                     break;
                 case "session/cancel":
-                    if(role!=Deaf)await Reply(waiting,new(){["stopReason"]="cancelled"});
+                    if(role is not (Deaf or DeafTool))await Reply(waiting,new(){["stopReason"]="cancelled"});
                     break;
                 default: return 63;
             }
@@ -92,7 +93,7 @@ internal static class ContainedStandIn
         var step=new JsonObject{["step_type"]="agent_response"};
         if(role==Tool)step["tool_name"]="run_command";
         await Say(output,new(){["event"]="step_update",["step_update"]=step});
-        if(role!=Complete){await hold();return 11;}
+        if(role is not (Complete or Orphan)){await hold();return 11;}
         await Say(output,new(){["event"]="result",["result"]=new JsonObject{["status"]="SUCCESS",["response"]=Answer}});
         return 0;
     }

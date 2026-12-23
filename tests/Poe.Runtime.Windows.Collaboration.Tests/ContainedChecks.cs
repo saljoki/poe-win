@@ -26,6 +26,7 @@ internal static class ContainedChecks
             Shape(check,provider);
             await Admission(check,provider);
         }
+        Nobody(check);
         Environments(check);
         string root=Directory.CreateTempSubdirectory("poe-contained-").FullName;
         try
@@ -55,6 +56,10 @@ internal static class ContainedChecks
         }
     }
 
+    // A contained client that production code could start needs a reviewed pin and an approved pilot first.
+    static void Nobody(Action<bool,string> check)=>check(!typeof(IContainedClient).Assembly.GetTypes().Any(t=>t.IsClass && t.IsAssignableTo(typeof(IContainedClient))),
+        "the runtime itself holds no client for a contained seat");
+
     static async Task Admission(Action<bool,string> check,NativeSeatProvider provider)
     {
         var seat=Seat(provider);
@@ -78,11 +83,6 @@ internal static class ContainedChecks
             provider+": a cancelled or expired turn is not sent");
         check(!seat.Accepts(turn with {AgentId=Guid.NewGuid()}) && !seat.Accepts(turn with {AllowedCapabilities=[Capability.ReadOnlyTools]}) && seat.Accepts(turn),
             provider+": the worker refuses the same requests for itself");
-
-        // The production clients check against the compiled-in pin, and there is none.
-        IContainedClient client=provider==NativeSeatProvider.Grok?new GrokClient():new AntigravityClient();
-        check(client.Prepare(Environment.ProcessPath!,Path.GetTempPath(),Path.GetTempPath(),"{}",out var refusal) is null && refusal==seat.Name+".client-not-verified",
-            provider+": production has no pinned client, so nothing can be launched");
     }
 
     static void Environments(Action<bool,string> check)
@@ -139,7 +139,8 @@ internal static class ContainedChecks
         }
     }
 
-    // The stand-in at the far end of three real pipes. Stopping it closes them, as the end of a process does.
+    // The stand-in at the far end of three real pipes. Stopping it closes them, as the end of a process does. Its own exit
+    // closes them too, unless it leaves a child behind.
     sealed class Running : IAsyncDisposable
     {
         readonly AnonymousPipeServerStream input=new(PipeDirection.Out),output=new(PipeDirection.In),error=new(PipeDirection.In);
@@ -162,7 +163,8 @@ internal static class ContainedChecks
                     Task Note(string role){Prompted.TrySetResult(role);return Task.CompletedTask;}
                     int code=provider==NativeSeatProvider.Grok ? await ContainedStandIn.GrokAsync(childInput,childOutput,cwd,Note)
                         : await ContainedStandIn.AntigravityAsync(childInput,childOutput,cwd,model,Note,()=>exit.Task);
-                    Close();exit.TrySetResult(code);
+                    if(await Prompted.Task!=ContainedStandIn.Orphan)Close();
+                    exit.TrySetResult(code);
                 }
                 catch(Exception e) when(e is IOException or ObjectDisposedException or OperationCanceledException){exit.TrySetResult(1);}
             });
@@ -206,10 +208,12 @@ internal static class ContainedChecks
                 label+": the turn ends as "+result.Status+" ("+(result.DiagnosticCode??"ok")+")");
             check(running!.Stops==1 && running.Exit.IsCompleted && await running.Prompted.Task==request.Role,label+": the process tree is ended exactly once");
             if(mode=="complete" && proven)check(running.ExitedFirst && await running.Exit==0,label+": the client finished by itself once its input ended");
-            if(mode=="tool-call")check(!running.ExitedFirst && running.StoppedAt<ContainedTurn.ExitGrace,label+": a refused tool call ends the client at once");
+            if(mode=="orphan")check(running.ExitedFirst && running.StoppedAt<TimeSpan.FromSeconds(10),label+": a child that outlives the client neither delays nor loses its answer");
+            if(mode=="tool-call")check(!running.ExitedFirst && running.StoppedAt<TimeSpan.FromSeconds(5),label+": a refused tool call ends the client within seconds");
+            if(mode=="ignored-tool-call")check(running.StoppedAt<TimeSpan.FromSeconds(10),label+": a client that carries on after a refused tool call is ended within seconds");
             await running.DisposeAsync();
         }
-        await Task.WhenAll(new[]{"complete","tool-call","cancel","deadline"}.Concat(grok?["ignored-cancel"]:Array.Empty<string>()).Select(mode=>One(mode)).Append(One("complete",proven:false)));
+        await Task.WhenAll(new[]{"complete","orphan","tool-call","cancel","deadline"}.Concat(grok?["ignored-tool-call","ignored-cancel"]:Array.Empty<string>()).Select(mode=>One(mode)).Append(One("complete",proven:false)));
     }
 
     // Conversations that no client should have, to show what the turn makes of them.
@@ -225,9 +229,10 @@ internal static class ContainedChecks
     static async Task Decisions(Action<bool,string> check)
     {
         async Task<(TurnResult? Result,Exception? Error,TimeSpan Stopped,int Stops,bool InputClosed)> Go(Func<Stream,Task<int>,CancellationToken,Task<TurnResult>> talk,
-            CancellationToken cancel=default,bool proven=true)
+            CancellationToken cancel=default,bool proven=true,bool exited=false)
         {
             var exit=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if(exited)exit.SetResult(0);
             using var input=new MemoryStream();
             var since=Stopwatch.StartNew();
             TimeSpan stopped=default;int stops=0;bool closed=false;
@@ -250,6 +255,8 @@ internal static class ContainedChecks
         var thrown=Go((_,_,_)=>throw new NullReferenceException());
         var stopped=Go(async (_,_,ct)=>{await Task.Delay(Timeout.Infinite,ct);return Failed();},early.Token);
         var silent=Go((_,_,_)=>never.Task,late.Token);
+        var gone=Go((_,_,_)=>never.Task,exited:true);
+        var reading=Go(async (_,_,_)=>{await Task.Delay(500);return Failed();},exited:true);
         var waits=Go(async (_,exit,_)=>{await exit;return Failed();},late.Token);
         var unproven=Go((_,_,_)=>Task.FromResult(Failed()),proven:false);
 
@@ -267,8 +274,11 @@ internal static class ContainedChecks
         check(a.Result?.DiagnosticCode=="scripted.failed" && a.Stopped>=ContainedTurn.CancelGrace-TimeSpan.FromMilliseconds(100),"a conversation may take its time to confirm a stop, up to a limit");
         a=await silent;
         check(a.Result is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.io_failed"} && a.Stopped<ContainedTurn.CancelGrace+TimeSpan.FromSeconds(5),"a conversation that never returns leaves the turn unknown");
+        a=await gone;
+        check(a.Result is {Status:TurnStatus.Unknown} && a.Stopped<TimeSpan.FromSeconds(8),"a client that has exited is not waited for until the deadline");
+        a=await reading;
+        check(a.Result?.DiagnosticCode=="scripted.failed" && a.Stopped>=TimeSpan.FromMilliseconds(400) && a.Stopped<TimeSpan.FromSeconds(3),"what a client wrote before it exited is read before its tree is ended");
         a=await unproven;
         check(a.Result is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.cleanup_unverified"},"a tree whose end is not proven leaves the turn unknown");
-        check(ContainedTurn.CancelGrace<TimeSpan.FromSeconds(10),"a confirmed stop fits inside the broker's own wait");
     }
 }

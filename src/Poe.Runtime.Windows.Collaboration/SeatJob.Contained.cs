@@ -13,7 +13,7 @@ internal static partial class SeatJob
     // same proof that the tree has ended. Two checks differ. The package checks the executable against its compiled-in pin, and
     // it checks the seat's own profile in place of the managed policy sources, which exist for Claude and Codex only.
     internal static async Task<TurnResult> RunContainedAsync(ContainedSeat seat,IContainedClient client,string prompt,CancellationToken cancel,
-        Action<SeatMetrics>? measured=null,Action<IReadOnlyList<SeatProcess>>? seatBusy=null)
+        Action<SeatMetrics>? measured=null)
     {
         if(cancel.IsCancellationRequested)return Cancelled();
         if(!Environment.Is64BitProcess)return Refuse();
@@ -38,7 +38,7 @@ internal static partial class SeatJob
             var local=Folder(Environment.SpecialFolder.LocalApplicationData);
             var roaming=Folder(Environment.SpecialFolder.ApplicationData);
             pins.DirectoryPath(Path.GetDirectoryName(seat.Executable)??throw new InvalidDataException("Missing image directory"));
-            if(await SeatOccupancy.CheckAsync(new WindowsSeatProcessProbe(),(uint)Environment.ProcessId,seat.AccountSid,TimeSpan.FromSeconds(3),seatBusy,cancel) is { } busy)
+            if(await SeatOccupancy.CheckAsync(new WindowsSeatProcessProbe(),(uint)Environment.ProcessId,seat.AccountSid,TimeSpan.FromSeconds(3),null,cancel) is { } busy)
                 return busy;
             lease=ScratchLease.Create(local,sid);
             using var scratchPin=lease.PinForExecution();

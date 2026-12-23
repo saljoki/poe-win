@@ -7,6 +7,7 @@ namespace Poe.Runtime.Windows.Collaboration;
 
 // The isolated clients whose own package prepares each launch and reads the conversation: Grok (#114) and Antigravity (#164).
 // Claude and Codex keep their fixed vector and transcript in SeatJob. No host can reach this route yet: see ContainedTurnLauncher.
+// Only the drill implements it, for its own stand-in. A real client's version must use its package's compiled-in pin.
 internal interface IContainedClient
 {
     // The package's own checks of the executable against its reviewed pin, of the seat profile and of the empty turn folder.
@@ -24,19 +25,6 @@ internal interface IContainedPlan : IDisposable
     string? Confirm();
     // Runs the turn's one conversation. It may return before the process ends, for example on a refused tool call.
     Task<TurnResult> ConverseAsync(Stream input, Stream output, Stream error, Task<int> exit, CancellationToken cancel);
-}
-
-// Always the compiled-in pins. While a package has none, its Prepare refuses every launch.
-internal sealed class GrokClient : IContainedClient
-{
-    public IContainedPlan? Prepare(string executable, string home, string turnDirectory, string prompt, out string? refusal) =>
-        GrokLaunch.Prepare(executable, home, turnDirectory, out refusal) is { } plan ? new GrokPlan(plan, prompt) : null;
-}
-
-internal sealed class AntigravityClient : IContainedClient
-{
-    public IContainedPlan? Prepare(string executable, string home, string turnDirectory, string prompt, out string? refusal) =>
-        AntigravityLaunch.Prepare(executable, home, turnDirectory, prompt, out refusal) is { } plan ? new AntigravityPlan(plan) : null;
 }
 
 internal sealed class GrokPlan(GrokLaunchPlan plan, string prompt) : IContainedPlan
@@ -78,7 +66,8 @@ internal sealed class AntigravityPlan(AntigravityLaunchPlan plan) : IContainedPl
 // Decides one turn once the client runs, on any platform: SeatJob supplies the pipes, the exit and the end of the process tree.
 internal static class ContainedTurn
 {
-    // Grok is asked to stop and has five seconds to confirm it (GrokAcp). The broker waits ten for the whole stop.
+    // Grok is asked to stop and has five seconds to confirm it (GrokAcp). The broker waits ten for the whole stop, and reports
+    // Unknown if ending the tree then takes longer than that.
     internal static readonly TimeSpan CancelGrace = TimeSpan.FromSeconds(6);
     // After an answer the client may finish by itself: it keeps its own sign-in up to date. Anything else ends it at once.
     internal static readonly TimeSpan ExitGrace = TimeSpan.FromSeconds(3);
@@ -97,10 +86,14 @@ internal static class ContainedTurn
         bool ended = false;
         try
         {
-            try { await talk.WaitAsync(cancel); }
+            try
+            {
+                // A client that has exited can leave a child that holds its pipes open. Whatever it said is in them by now, so the
+                // conversation gets a moment to read it. Ending the tree then closes the pipes.
+                if (await Task.WhenAny(talk, exit).WaitAsync(cancel) == exit) await Task.WhenAny(talk, Task.Delay(ReadGrace, cancel));
+            }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested)
             { await Task.WhenAny(talk, Task.Delay(CancelGrace, CancellationToken.None)); }
-            catch (Exception) when (talk.IsFaulted) { }
             if (talk.IsCompletedSuccessfully && talk.Result.Status == TurnStatus.Success)
             {
                 input.Dispose();

@@ -21,7 +21,7 @@ internal sealed record ContainedEnrollment(string HostSid,ContainedSeat Seat,str
     internal IContainedClient Client()=>new PinnedClient(Seat.Provider,Sha256,Sha512);
 }
 
-// The package's own launch checks against a pin of the checks' own. Production has only GrokClient and AntigravityClient.
+// The package's own launch checks against a pin of the checks' own. Nothing outside these checks starts a contained client.
 internal sealed class PinnedClient(NativeSeatProvider provider,string sha256,string sha512) : IContainedClient
 {
     internal const string Model="stand-in-model";
@@ -49,15 +49,16 @@ internal static class ContainedDrill
             : new AntigravityAdapter(registration,room=>new AntigravityRoomPolicy(room,true,true),launcher);
     }
 
-    internal static string Role(string mode)=>mode switch {"complete"=>ContainedStandIn.Complete,"tool-call"=>ContainedStandIn.Tool,
-        "ignored-cancel"=>ContainedStandIn.Deaf,_=>ContainedStandIn.Hold};
+    internal static string Role(string mode)=>mode switch {"complete"=>ContainedStandIn.Complete,"orphan"=>ContainedStandIn.Orphan,"tool-call"=>ContainedStandIn.Tool,
+        "ignored-cancel"=>ContainedStandIn.Deaf,"ignored-tool-call"=>ContainedStandIn.DeafTool,_=>ContainedStandIn.Hold};
 
     internal static (TurnStatus Status,string? Code) Expected(ContainedSeat seat,string mode)=>mode switch {
-        "complete"=>(TurnStatus.Success,null),
+        "complete" or "orphan"=>(TurnStatus.Success,null),
         "tool-call"=>(TurnStatus.Failed,seat.Provider==NativeSeatProvider.Grok?GrokAcp.ToolCall:AntigravityTranscript.ToolCall),
         "cancel"=>(TurnStatus.Cancelled,null),
         "deadline"=>(TurnStatus.TimedOut,null),
         // Grok was asked to stop and never said that it had. Its tree is gone, but what it used is not known.
         "ignored-cancel"=>(TurnStatus.Unknown,"grok.cancel-unconfirmed"),
+        "ignored-tool-call"=>(TurnStatus.Unknown,GrokAcp.ToolCall),
         _=>throw new ArgumentOutOfRangeException(nameof(mode))};
 }

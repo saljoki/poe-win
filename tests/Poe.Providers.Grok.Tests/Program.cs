@@ -327,6 +327,26 @@ using (var cancel = new CancellationTokenSource())
     Check(r is { Status: TurnStatus.Failed, DiagnosticCode: GrokAcp.ToolCall }, "B3: a tool request before the prompt, then a host cancel, is Failed provider.tool_call");
 }
 
+// B4: an agent that carries on after a violation is not waited for until the deadline. A second kind of violation follows each
+// first one at once, and does not change what the turn is reported for.
+foreach (var (name, message) in new (string, JsonObject)[] {
+    ("a tool call", ToolCallUpdate()),
+    ("a permission request", new() { ["jsonrpc"] = "2.0", ["id"] = 903, ["method"] = "session/request_permission", ["params"] = new JsonObject { ["sessionId"] = Sid } }),
+    ("another session", Chunk("injected", "another-session")) })
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+    var since = System.Diagnostics.Stopwatch.StartNew();
+    var next = name == "another session" ? ToolCallUpdate() : Chunk("injected", "another-session");
+    var (r, sent) = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch {
+        "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), "session/prompt" => L(message, next), _ => [] }), deadline.Token);
+    Check(r is { Status: TurnStatus.Unknown } && r.DiagnosticCode == (name == "another session" ? "grok.foreign-session" : GrokAcp.ToolCall) &&
+        since.Elapsed < TimeSpan.FromSeconds(12), $"B4: {name} an agent carries on after ends the turn within seconds, as Unknown");
+    int asked = sent.FindIndex(x => M(x) == "session/cancel"), answered = sent.FindIndex(x => x["id"]?.ToString() == "903");
+    Check(sent.Count(x => M(x) == "session/cancel") == 1 && (message["id"] is null || answered >= 0 && answered < asked), $"B4: after {name} the agent gets its answer and is asked once to stop");
+}
+Check((await Settles(() => Run(Script(m => ["{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"method\":\"y\"}", End(m["id"]!).ToJsonString()])))) is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.malformed" },
+    "N2: a message that repeats a key is Unknown grok.malformed at once, not a faulted reader left to the deadline");
+
 // S1: the answer buffer is bounded while streaming, and the client asks the agent to stop once over the cap.
 {
     var toAgent = new PipeStream(); var fromAgent = new PipeStream();
