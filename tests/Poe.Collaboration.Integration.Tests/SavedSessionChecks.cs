@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Poe.Collaboration.Engine.Peer;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
 using Poe.Contracts.V2;
@@ -167,7 +168,10 @@ internal static class SavedSessionChecks
                     using var reading = new Reading(folder);
                     end(sessions);
                     sessions.Dispose();
-                    Check(Refuses<IOException>(() => Open().Dispose()) && OnDisk(folder, conversation), "after " + name + ", the host does not start over an ID it cannot erase");
+                    string said = "";
+                    try { Open().Dispose(); }
+                    catch (IOException error) { said = error.Message; }
+                    Check(Says(said) && OnDisk(folder, conversation), "after " + name + ", the host does not start over an ID it cannot erase, and says which start does erase it");
                 }
                 Check(OnDisk(folder, conversation), "after " + name + ", the ID waits for the next start");
                 using (var sessions = Open()) Check(!OnDisk(folder, conversation) && Rows(folder).All(r => !r.Handle), "after " + name + ", the next start erases it");
@@ -255,6 +259,30 @@ internal static class SavedSessionChecks
         finally { Directory.Delete(folder, true); }
     }
 
+    // Once, with the only way to erase the ID.
+    static bool Says(string text) => text.Split("cannot be erased").Length == 2 && text.Contains("start again with SavedSessions on");
+
+    // What an action throws, and what it writes beside that.
+    static async Task<(Exception? Error, string Written)> Said(Func<Task> action)
+    {
+        var console = Console.Error;
+        using var written = new StringWriter();
+        Console.SetError(written);
+        try { await action(); return (null, written.ToString()); }
+        catch (Exception error) { return (error, written.ToString()); }
+        finally { Console.SetError(console); }
+    }
+
+    // Without its table every use of the session file fails at once, as a disk that refuses would make it fail.
+    static void Rename(string folder, string from, string to)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(folder, RoomSessions.DatabaseFile), Pooling = false }.ToString());
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = $"ALTER TABLE {from} RENAME TO {to}";
+        command.ExecuteNonQuery();
+    }
+
     sealed class Watched(IProviderAdapter inner, Func<TurnRequest, TurnResult?> before) : IProviderAdapter
     {
         public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => inner.DiscoverAsync(ct);
@@ -298,23 +326,11 @@ internal static class SavedSessionChecks
                 Check(refused && Rows(data)[^1] == (6, turns, false), $"a lost Planner {purpose} stops the exercise with its session closed");
             }
 
-            // What a start throws, and what it writes beside that.
-            async Task<(Exception? Error, string Written)> Start(bool on = true, SyntheticWorkspaceHooks? hooks = null, CancellationToken stop = default)
+            Task<(Exception? Error, string Written)> Start(bool on = true, SyntheticWorkspaceHooks? hooks = null, CancellationToken stop = default) => Said(async () =>
             {
-                var console = Console.Error;
-                using var written = new StringWriter();
-                Console.SetError(written);
-                try
-                {
-                    await using var host = await RoomsPilot.BuildAsync(on ? options : options with { Features = new(SyntheticRoom: true) }, server, data,
-                        syntheticHooks: hooks, syntheticCancellation: stop);
-                    return (null, written.ToString());
-                }
-                catch (Exception error) { return (error, written.ToString()); }
-                finally { Console.SetError(console); }
-            }
-            static bool Says(string text) => text.Split("cannot be erased").Length == 2 && text.Contains("start again with SavedSessions on");
-
+                await using var host = await RoomsPilot.BuildAsync(on ? options : options with { Features = new(SyntheticRoom: true) }, server, data,
+                    syntheticHooks: hooks, syntheticCancellation: stop);
+            });
             Reading? reading = null;
             try
             {
@@ -350,29 +366,63 @@ internal static class SavedSessionChecks
                     }
                     finally { reading?.Dispose(); }
                 }
-            void Rename(string from, string to)
-            {
-                using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = file, Pooling = false }.ToString());
-                db.Open();
-                using var command = db.CreateCommand();
-                command.CommandText = $"ALTER TABLE {from} RENAME TO {to}";
-                command.ExecuteNonQuery();
-            }
             var unusable = await Start(hooks: new(Decorate: inner => new Watched(inner, request =>
             {
                 if (request.Role != "Reviewer") return null;
-                Rename("sessions", "elsewhere");
+                Rename(data, "sessions", "elsewhere");
                 return new(TurnStatus.Unknown, null, null, "fixture.lost", []);
             })));
-            Rename("elsewhere", "sessions");
+            Rename(data, "elsewhere", "sessions");
             Check(unusable.Error is InvalidOperationException && Says(unusable.Written), "a session file that can no longer be used does not hide why the room failed");
 
+            string conversation = "";
+            var refusing = await Start(hooks: new(AfterSettlement: (state, _, _) =>
+            {
+                if (state.Items.Count(i => i.State == PeerItemState.Settled) != 4) return;
+                using (var open = new Reading(data)) conversation = open.Conversation;
+                Rename(data, "sessions", "elsewhere");
+            }));
+            Rename(data, "elsewhere", "sessions");
+            Check(refusing is { Error: IOException { InnerException: SqliteException }, Written: "" } && Says(refusing.Error.Message) && OnDisk(data, conversation),
+                "a completed room whose session cannot be closed says once that the ID is not erased, and keeps the cause");
+            Check(await Start(on: false) is (null, "") && OnDisk(data, conversation), "a start without the feature leaves that ID too");
+            Check(await Start() is (null, "") && !OnDisk(data, conversation), "and the next start with it erases the ID");
+
+            await Endings(owner, synthesis!);
             Policies(owner, synthesis!, Path.Combine(root, "policy"));
             byte[] kept = File.ReadAllBytes(file);
             await using (await RoomsPilot.BuildAsync(options with { Features = new(SyntheticRoom: true) }, server, data))
                 Check(kept.SequenceEqual(File.ReadAllBytes(file)), "turning the feature off leaves the session file untouched");
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    // The room completed and its session could not be closed. Dispose tries again, whether or not that helps.
+    static async Task Endings(Caller owner, SyntheticDispatchContext room)
+    {
+        var seat = room.Spec.Seats[0];
+        foreach (bool recovers in new[] { true, false })
+        {
+            string folder = Integration.PrivateDirectory();
+            try
+            {
+                var saved = new SyntheticSavedSessions(folder, owner, room.Spec, room.Enrollments[seat.AgentId].Approved, seat.ExpectedEnrollmentRevision,
+                    DateTimeOffset.UtcNow.AddMinutes(5), TimeProvider.System);
+                await saved.Seat(new Watched(null!, _ => new(TurnStatus.Success, "answer", null, null, []))).InvokeAsync(new(room.Spec.RoomId, Guid.NewGuid(), seat.AgentId, 1,
+                    TurnPurpose.InitialAssessment, RoomMode.Roundtable, "Planner", new([], false, null), DateTimeOffset.UtcNow.AddMinutes(1), [Capability.StructuredResponse]), default);
+                string conversation;
+                using (var reading = new Reading(folder)) conversation = reading.Conversation;
+                Rename(folder, "sessions", "elsewhere");
+                var end = await Said(() => { saved.End(); return Task.CompletedTask; });
+                if (recovers) Rename(folder, "elsewhere", "sessions");
+                var dispose = await Said(() => { saved.Dispose(); return Task.CompletedTask; });
+                if (!recovers) Rename(folder, "elsewhere", "sessions");
+                Check(end.Error is IOException && Says(end.Error.Message) && end.Written == "" && dispose is (null, "") &&
+                    Rows(folder).Single() == (recovers ? 6 : 1, 1, !recovers) && OnDisk(folder, conversation) == !recovers,
+                    recovers ? "closing the session is tried again when the exercise is disposed, and erases the ID" : "a second refusal is not said twice");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
     }
 
     // The question must be about this very seat, session revision and time.

@@ -13,8 +13,7 @@ namespace PoeWin;
 internal sealed class SyntheticSavedSessions : IDisposable
 {
     internal const string Account = "fixture.synthetic", Continued = " The Planner continued its saved conversation.";
-    const string NotErased = "The saved session is over, but its conversation ID cannot be erased from the file. Another program is probably " +
-        "using it. Close that program, then start again with SavedSessions on. No other start erases the ID.";
+    const string NotErased = "The saved session is over, but its conversation ID cannot be erased from the file. " + RoomSessions.StartAgain;
     static readonly ImmutableArray<string> Capabilities = [PolicyCapabilities.SessionResume];
     // Two turns are all this room has. No fallback: a conversation that cannot continue stops the exercise.
     static readonly SessionPolicy Limits = new(TimeSpan.FromHours(1), 2, FreshFallbackAllowed: false);
@@ -26,7 +25,7 @@ internal sealed class SyntheticSavedSessions : IDisposable
     readonly CapabilityPolicyEngine policy;
     readonly InMemoryGrantAuthority grants = new();
     readonly RoomSessions sessions;
-    bool completed;
+    bool said;
 
     internal SyntheticSavedSessions(string directory, Caller owner, RoomSpec room, AgentRegistration registration,
         long enrollmentRevision, DateTimeOffset deadline, TimeProvider clock)
@@ -65,20 +64,24 @@ internal sealed class SyntheticSavedSessions : IDisposable
     // The room completed. Its conversation is closed, and the exercise fails if the file still holds the conversation's ID.
     internal void End()
     {
-        completed = true;
-        if (!sessions.EndRoom(room.RoomId)) throw new IOException(NotErased);
+        said = true;
+        try { if (sessions.EndRoom(room.RoomId)) return; }
+        catch (SqliteException error) { throw new IOException(NotErased, error); }
+        throw new IOException(NotErased);
     }
 
     // The room is over, however it ended: its conversation is closed and forgotten. A room that did not complete is already
-    // failing with its own error. An ID that cannot be erased is written beside that error and must not replace it. The next
-    // start with SavedSessions on erases it.
+    // failing with its own error. An ID that cannot be erased is written beside that error and must not replace it. After End
+    // failed this only tries again, because End has said so. The next start with SavedSessions on erases the ID.
     public void Dispose()
     {
         try
         {
-            if (!completed && !sessions.EndRoom(room.RoomId)) Console.Error.WriteLine(NotErased);
+            bool erased = false;
+            try { erased = sessions.EndRoom(room.RoomId); }
+            catch (SqliteException) { }
+            if (!erased && !said) Console.Error.WriteLine(NotErased);
         }
-        catch (SqliteException) { Console.Error.WriteLine(NotErased); }
         finally { sessions.Dispose(); }
     }
 

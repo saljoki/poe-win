@@ -9,6 +9,9 @@ namespace PoeWin;
 internal sealed class RoomSessions : IDisposable
 {
     internal const string DatabaseFile = "saved-sessions.sqlite";
+    // A start without SavedSessions does not open the file.
+    internal const string StartAgain = "Another program is probably using it. Close that program, then start again with SavedSessions on. " +
+        "No other start erases the ID.";
     readonly SessionRegistry registry;
     readonly NativeSessionTurns turns;
     readonly Dictionary<(Guid Room, Guid Agent), (Guid Session, SessionBinding Binding)> seats = [];
@@ -26,7 +29,7 @@ internal sealed class RoomSessions : IDisposable
             // The seats above are not kept across a restart, so nothing can name an earlier session again. End them
             // here, so the file holds no conversation ID that no room uses.
             if (!registry.CloseAll().Erased) throw new IOException("The ID of an earlier conversation cannot be erased from the " +
-                "saved-session file. Another program is probably using it. Close that program, then start again.");
+                "saved-session file. " + StartAgain);
             return new(registry, new(registry, enablements, authorize, clock));
         }
         catch { registry.Dispose(); throw; }
