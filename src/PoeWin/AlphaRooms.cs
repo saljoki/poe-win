@@ -21,7 +21,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     const string FixturePolicyVersion = "host.alpha.fixture";
     const string NativePolicyVersion = "host.alpha.native";
     const string Disabled = "Unavailable in this Alpha Rooms profile.";
-    const int MaxTurnsSeconds = 45;
+    const int FixtureTurnSeconds = 45;
+    const int NativeTurnTokenReservation = 32_768;
     internal const int MaxOperatorTextBytes = 4096;
     static readonly ICollaborationModeStrategy Strategy = RoundtableSchedule.Strategy;
     static readonly ImmutableArray<Capability> TurnCapabilities = [Capability.StructuredResponse];
@@ -251,11 +252,16 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
 
     static int Turns(int seats) => 2 * seats + 1;
 
-    static RoomSpec Spec(AlphaRoomCreate room, long watermark = 0) =>
-        new(room.RoomId, room.RoomId, room.Title, StrategyRef.Roundtable,
+    static RoomSpec Spec(AlphaRoomCreate room, long watermark = 0)
+    {
+        bool native = NativeRoom(room);
+        int roomSeconds = room.DeadlineMinutes * 60;
+        int turnSeconds = native ? Math.Min(RoomLimits.Pilot.TurnTimeoutSeconds, roomSeconds) : FixtureTurnSeconds;
+        return new(room.RoomId, room.RoomId, room.Title, StrategyRef.Roundtable,
             [.. room.Participants.Select((p, i) => new Seat(p.AgentId, p.Role, room.Revisions[i]))],
-            new(2, Turns(room.Participants.Length), MaxTurnsSeconds, room.DeadlineMinutes * 60, 65536),
-            Classification.NonSensitive, NativeRoom(room) ? NativePolicyVersion : FixturePolicyVersion, watermark, RoomTurnAuthority.Capabilities);
+            new(2, Turns(room.Participants.Length), turnSeconds, roomSeconds, 65536),
+            Classification.NonSensitive, native ? NativePolicyVersion : FixturePolicyVersion, watermark, RoomTurnAuthority.Capabilities);
+    }
 
     IEnumerable<IPeerAgent> Bind(Caller caller, AlphaRoomCreate room)
     {
@@ -368,8 +374,9 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                 var enrolled = Inventory()
                     .Where(entry => room.Participants.Any(p => p.AgentId == entry.AgentId))
                     .Select(entry => (entry, seats[entry.AgentId].Enrollment.Approved));
+                int reservation = seat.Native is null ? SyntheticTurnAuthority.TokenReservation : NativeTurnTokenReservation;
                 active = new(owner, spec, registry, usage, enrolled, grants, work.DeadlineUtc, clock,
-                    PolicyPin, maxAttempts: room.Budget.MaxWorkItems, maxProviderAttempts: 6);
+                    PolicyPin, reservation, maxAttempts: room.Budget.MaxWorkItems, maxProviderAttempts: 6);
                 admissions.TryAdd(room.RoomId, active);
             }
             catch (ContractException) { return Stop(TurnStatus.Denied, "host.roster_refused"); }
@@ -387,7 +394,9 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         TokenUsage? evidence = null;
         try
         {
-            var result = await SyntheticTurns.InvokeProviderAsync(seat.Enrollment.Adapter, request, clock, ct);
+            var result = seat.Native is { } native
+                ? await InvokeNativeAsync(native, request, ct)
+                : await SyntheticTurns.InvokeProviderAsync(seat.Enrollment.Adapter, request, clock, ct);
             if (result is null) return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic);
             try { result.Validate(); }
             catch (ContractException) { return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic); }
@@ -401,6 +410,18 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                 : Stop(result.Status, result.DiagnosticCode);
         }
         finally { active.Settle(work.ClaimToken, evidence); }
+    }
+
+    async Task<TurnResult?> InvokeNativeAsync(AlphaNativeSeat seat, TurnRequest request, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var remaining = request.DeadlineUtc - clock.GetUtcNow();
+        if (remaining <= TimeSpan.Zero) return new(TurnStatus.TimedOut, null, null, "turn.timed_out", []);
+        using var deadline = new CancellationTokenSource(remaining, clock);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+        // A02's launcher bounds cleanup and confirms whether the seat stopped. Its result can arrive after cancellation.
+        try { return await seat.InvokeAsync(request, stop.Token); }
+        catch (Exception error) when (error is not OutOfMemoryException) { return null; }
     }
 
     async Task RequireNativeDispatchAsync(AlphaRoomCreate room, CancellationToken ct)

@@ -12,8 +12,6 @@ internal class RoomTurnAuthority
 {
     internal static readonly ImmutableArray<string> Capabilities =
         PolicyCapabilities.Canonical([PolicyCapabilities.ParticipantsN, PolicyCapabilities.TurnStructured]);
-    const int Ceiling = 256;
-
     sealed record SeatAdmission(string IdentityDigest, long EnrollmentRevision, Guid GrantId, long GrantRevision, UsageScope Scope);
 
     readonly Caller owner;
@@ -24,7 +22,7 @@ internal class RoomTurnAuthority
     readonly CapabilityPolicyEngine policy;
     readonly Func<AgentRegistration, long, AgentPolicyPin> policyPin;
     readonly TimeProvider clock;
-    readonly int roomBudget, providerBudget;
+    readonly int turnTokenReservation, roomBudget, providerBudget;
     readonly ImmutableArray<AgentSelection> selections;
     readonly ImmutableArray<Guid> providers;
     readonly Dictionary<Guid, SeatAdmission> seats = [];
@@ -33,7 +31,7 @@ internal class RoomTurnAuthority
     internal RoomTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
         IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants,
         DateTimeOffset deadline, TimeProvider clock, Func<AgentRegistration, long, AgentPolicyPin> policyPin,
-        int? maxAttempts = null, int maxProviderAttempts = 2)
+        int turnTokenReservation, int? maxAttempts = null, int maxProviderAttempts = 2)
     {
         this.owner = owner;
         this.spec = spec;
@@ -42,6 +40,7 @@ internal class RoomTurnAuthority
         this.grants = grants;
         this.clock = clock;
         this.policyPin = policyPin;
+        this.turnTokenReservation = turnTokenReservation;
         var project = spec.ProjectId ?? throw Denied();
         policy = new(new(PolicyProfile.V2BoundedExtension, spec.PolicyVersion, owner.ActorId,
             [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)], []), grants, clock);
@@ -49,8 +48,8 @@ internal class RoomTurnAuthority
             s.ExpectedEnrollmentRevision, [Capability.StructuredResponse]))];
         var entries = enrolled.ToDictionary(item => item.Entry.AgentId);
         if (entries.Count != selections.Length) throw Denied();
-        roomBudget = Ceiling * (maxAttempts ?? spec.Limits.MaxTurns);
-        providerBudget = Ceiling * maxProviderAttempts;
+        roomBudget = turnTokenReservation * (maxAttempts ?? spec.Limits.MaxTurns);
+        providerBudget = turnTokenReservation * maxProviderAttempts;
         usage.SetBudget(project, BudgetDimension.Room, spec.RoomId, roomBudget);
         foreach (var selection in selections)
         {
@@ -111,14 +110,14 @@ internal class RoomTurnAuthority
                 await currentRoomVersion(cancellation), RoomMode.Roundtable, spec.Classification, spec.PolicyVersion, seats.Count, 1, 1,
                 spec.RegistryRevision, RegistryWatermark(registry, owner), pin, seat.IdentityDigest, seat.EnrollmentRevision,
                 providers, Capabilities, Capabilities, new(roomBudget, (long)roomUse.BudgetConsumed,
-                    providerBudget, (long)providerUse.BudgetConsumed, Ceiling, Ceiling, 0, spec.Limits.TurnTimeoutSeconds,
+                    providerBudget, (long)providerUse.BudgetConsumed, turnTokenReservation, turnTokenReservation, 0, spec.Limits.TurnTimeoutSeconds,
                     roomUse.UnavailableTurns != 0)));
             if (!decision.IsPermitted || decision.GrantRevision != seat.GrantRevision ||
                 grants.CurrentRevision(scope.Room, agentId) != seat.GrantRevision) throw Denied();
             cancellation.ThrowIfCancellationRequested();
             lock (outstanding)
             {
-                if (usage.Reserve(attemptToken, scope, Ceiling) != Admission.Granted) throw Denied();
+                if (usage.Reserve(attemptToken, scope, turnTokenReservation) != Admission.Granted) throw Denied();
                 outstanding.Add(attemptToken, scope);
                 reserved = true;
             }
@@ -155,9 +154,11 @@ internal class RoomTurnAuthority
 internal sealed class SyntheticTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
     IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants, DateTimeOffset deadline,
     TimeProvider clock, int? maxAttempts = null, int maxProviderAttempts = 2)
-    : RoomTurnAuthority(owner, spec, registry, usage, enrolled, grants, deadline, clock, FixturePin, maxAttempts,
+    : RoomTurnAuthority(owner, spec, registry, usage, enrolled, grants, deadline, clock, FixturePin, TokenReservation, maxAttempts,
         maxProviderAttempts)
 {
+    internal const int TokenReservation = 256;
+
     internal static AgentPolicyPin FixturePin(AgentRegistration registration, long revision)
     {
         if (registration.ExecutionProfile != "fixture.synthetic" || registration.Capabilities.IsDefault ||

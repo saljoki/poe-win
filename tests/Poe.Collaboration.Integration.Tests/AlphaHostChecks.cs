@@ -292,12 +292,13 @@ internal static class AlphaHostChecks
         await ExpectCode(ErrorCode.Denied, () => authority.ReserveAsync(selected[0].Entry.AgentId, Guid.NewGuid(), Guid.NewGuid(), version,
             _ => Task.FromResult(currentVersion), default, _ =>
             {
-                checkedAfterReservation = usage.Totals(room, BudgetDimension.Room, room).OpenReservations == 1;
+                var totals = usage.Totals(room, BudgetDimension.Room, room);
+                checkedAfterReservation = totals.OpenReservations == 1 && totals.BudgetConsumed == 256;
                 currentVersion++;
                 return Task.CompletedTask;
             }));
         Check(checkedAfterReservation && usage.Totals(room, BudgetDimension.Room, room) is { OpenReservations: 0, UnavailableTurns: 1 },
-            "alpha rechecks the room revision after the final seat readiness check and settles the unused attempt");
+            "alpha rechecks the room revision after reserving 256 fixture tokens and checking final seat readiness");
     }
 
     static async Task CheckQueuedDispatchAsync(X509Certificate2 server, X509Certificate2 peer, string guard, string diagnostic,
@@ -415,8 +416,10 @@ internal static class AlphaHostChecks
         {
             var clock = new MutableClock();
             UsageLedger? ledger = null;
+            TimeSpan turnLimit = TimeSpan.Zero;
             var hooks = new AlphaHostHooks(a => new Observer(a, (request, _) =>
             {
+                turnLimit = request.DeadlineUtc - clock.GetUtcNow();
                 clock.Advance(request.DeadlineUtc - clock.GetUtcNow());
                 return Task.FromResult(new TurnResult(TurnStatus.Success, "This late answer must be withheld.", new(2, 3), null, []));
             }), (turn, _) =>
@@ -432,9 +435,9 @@ internal static class AlphaHostChecks
             await host.Rooms.StepAsync(owner, id, default);
             var stopped = await host.Rooms.GetAsync(owner, id, default);
             var usage = ledger!.Totals(id, BudgetDimension.Room, id);
-            Check(clock.GetUtcNow() < active.Room.Budget.DeadlineUtc &&
+            Check(turnLimit == TimeSpan.FromSeconds(45) && clock.GetUtcNow() < active.Room.Budget.DeadlineUtc &&
                 stopped.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.TimedOut, Answer: null },
-                "alpha withholds a result at the turn deadline before the room deadline");
+                "alpha fixture retains its 45-second turn deadline and withholds the late result");
             Check(usage is { OpenReservations: 0, UnavailableTurns: 0 } && usage.ReportedTokens == 5,
                 "alpha closes the claim's reservation with reported usage even when the answer is withheld");
         }
@@ -448,12 +451,13 @@ internal static class AlphaHostChecks
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
+            var clock = new MutableClock();
             var hooks = new AlphaHostHooks(a => new Observer(a, async (_, _) =>
             {
                 entered.SetResult();
                 await release.Task;
                 return new(TurnStatus.Success, "Late output that must never appear in history.", null, null, []);
-            }));
+            }), Clock: clock);
             await using var app = await RoomsPilot.BuildAsync(Options(server, peer), server, data, alphaHooks: hooks);
             var host = app.Services.GetRequiredService<AlphaRooms>();
             var owner = app.Services.GetRequiredService<Caller>();
@@ -462,6 +466,7 @@ internal static class AlphaHostChecks
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             room = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
             await Command(host, owner, room, interrupt);
+            await clock.OneSecondTimer.Task.WaitAsync(TimeSpan.FromSeconds(10));
             release.TrySetResult();
             await step.WaitAsync(TimeSpan.FromSeconds(10));
             var stopped = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
@@ -469,7 +474,7 @@ internal static class AlphaHostChecks
                 stopped.State.OpenClaim is null &&
                 stopped.Events.Count(e => e.Kind == PeerEventKind.Claimed) == 1 &&
                 stopped.Events.All(e => e.Answer == null) && !await host.Rooms.StepAsync(owner, room.Room.RoomId, default),
-                $"alpha {interrupt} stops dispatch and withholds the late result");
+                $"alpha fixture {interrupt} keeps the one-second grace and withholds the late result");
             if (interrupt == AlphaRoomCommand.Pause)
             {
                 await ExpectCode(ErrorCode.Denied, () => Command(host, owner, stopped, AlphaRoomCommand.Resume));
@@ -805,7 +810,15 @@ internal static class AlphaHostChecks
     sealed class MutableClock : TimeProvider
     {
         long utcTicks = DateTimeOffset.UtcNow.UtcTicks;
+        internal readonly TaskCompletionSource OneSecondTimer = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref utcTicks), TimeSpan.Zero);
         internal void Advance(TimeSpan delta) => Interlocked.Add(ref utcTicks, delta.Ticks);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromSeconds(1)) OneSecondTimer.TrySetResult();
+            return timer;
+        }
     }
 }
