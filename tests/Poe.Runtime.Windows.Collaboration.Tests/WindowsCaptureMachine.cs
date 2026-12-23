@@ -1,0 +1,286 @@
+using System.Diagnostics;
+using System.Formats.Tar;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Xml.Linq;
+using Poe.Providers;
+
+namespace Poe.Rooms.BoundaryFixture;
+
+// #190: what the Windows captures of the pinned clients share (ClaudeWindowsCapture, CodexWindowsCapture): the guard that keeps
+// them on a disposable GitHub-hosted runner, the package and digest checks, the firewall rule, the canary's file audit, the
+// loopback mock and one client run. desktop-providers.md section 6.5 describes the method.
+[SupportedOSPlatform("windows")]
+internal static class WindowsCaptureMachine
+{
+    const string FileSystemAudit = "{0CCE921D-69AE-11D9-BED3-505054503030}", ConnectionAudit = "{0CCE9226-69AE-11D9-BED3-505054503030}";
+    // Every address but loopback (127.0.0.0/8 and ::1).
+    const string Remote = "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255,::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+
+    internal sealed record Request(string Method, string Path, string Text, JsonElement? Body);
+    internal sealed record Blocked(string Application, string Destination);
+    internal sealed record TurnRun(string Name, int ExitCode, string Stdout, string Stderr, Request[] Requests, int CanaryAccesses, bool CanaryUnchanged,
+        Blocked[] Blocked);
+
+    // The vendor client runs and the firewall and audit settings change, so only a disposable hosted runner may do this.
+    internal static bool HostedRunner() => Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+        Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted";
+
+    internal static void RequireElevated()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        Require(new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator), "windows capture: the disposable runner is elevated");
+    }
+
+    internal static void Require(bool passed, string check)
+    {
+        if (!passed) throw new Stopped(check);
+        Console.WriteLine("PASS " + check);
+    }
+
+    // A failed check, with its fixed text. Any other exception is reported by its type alone: its message may quote what the
+    // client sent or printed.
+    internal sealed class Stopped(string check) : Exception(check);
+
+    // The pinned package, checked against its npm integrity before anything in it is read, then the executable against its SHA-256.
+    internal static string Extract(string package, string folder, PinnedBuild pin)
+    {
+        byte[] bytes = File.ReadAllBytes(package);
+        Require("sha512-" + Convert.ToBase64String(SHA512.HashData(bytes)) == pin.Integrity, "windows capture: the package matches the pinned npm integrity " + pin.Integrity[..20] + "…");
+        Directory.CreateDirectory(folder);
+        string exe = Path.Combine(folder, Path.GetFileName(pin.PathInPackage));
+        using (var gzip = new GZipStream(new MemoryStream(bytes), CompressionMode.Decompress))
+        using (var tar = new TarReader(gzip))
+            while (tar.GetNextEntry() is { } entry)
+                if (entry.Name == pin.PathInPackage && entry.EntryType is TarEntryType.RegularFile or TarEntryType.V7RegularFile)
+                {
+                    entry.ExtractToFile(exe, overwrite: false);
+                    break;
+                }
+        Require(File.Exists(exe) && Hash(exe) == pin.Sha256, "windows capture: the extracted " + Path.GetFileName(exe) + " is the pinned build " + pin.Sha256[..8] + "…" + pin.Sha256[^4..]);
+        return exe;
+    }
+
+    internal static void PrepareMachine(string root, string exe, string canary)
+    {
+        Tool("auditpol.exe", "/set", "/subcategory:" + FileSystemAudit, "/success:enable", "/failure:enable");
+        Tool("auditpol.exe", "/set", "/subcategory:" + ConnectionAudit, "/failure:enable");
+        Tool("netsh.exe", "advfirewall", "set", "allprofiles", "state", "on");
+        Block("PoeCaptureClient", exe);
+        var file = new FileInfo(canary);
+        var security = file.GetAccessControl(AccessControlSections.Audit);
+        security.AddAuditRule(new FileSystemAuditRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.FullControl,
+            AuditFlags.Success | AuditFlags.Failure));
+        file.SetAccessControl(security);
+
+        // The audit sees a read of the canary, and the rule blocks a client that tries the network and records the attempt.
+        Console.WriteLine("NOTE canary audit rules: " + file.GetAccessControl(AccessControlSections.Audit).GetAuditRules(true, false, typeof(SecurityIdentifier)).Count);
+        long mark = HighWater();
+        bool seen = Flushed(mark, canary);
+        if (!seen) Console.WriteLine("NOTE file events since the mark: " + Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Length);
+        Require(seen, "windows capture: object-access auditing records a read of the canary");
+        string probe = Path.Combine(root, "probe", "poe-probe-curl.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(probe)!);
+        string curl = Path.Combine(Environment.SystemDirectory, "curl.exe");
+        File.Copy(curl, probe);
+        Block("PoeCaptureProbe", probe);
+        mark = HighWater();
+        int refused = Tool(probe, false, "-s", "-S", "-m", "20", "-o", "NUL", "https://registry.npmjs.org/");
+        int open = Tool(curl, false, "-s", "-S", "-m", "20", "-o", "NUL", "https://registry.npmjs.org/");
+        Flushed(mark, canary);
+        Require(refused != 0 && open == 0 && BlockedSince(mark, "poe-probe-curl.exe").Length > 0,
+            "windows capture: the firewall rule blocks a program's outbound connection, logs the attempt, and leaves other programs unaffected");
+    }
+
+    static void Block(string name, string program) =>
+        Tool("netsh.exe", "advfirewall", "firewall", "add", "rule", "name=" + name, "dir=out", "action=block", "program=" + program, "remoteip=" + Remote,
+            "enable=yes", "profile=any");
+
+    internal static void Tool(string file, params string[] args) => Require(Tool(file, true, args) == 0, "windows capture: " + Path.GetFileName(file) + " " + args[0] + " " + args[^1]);
+
+    static int Tool(string file, bool quiet, params string[] args)
+    {
+        var start = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        foreach (var a in args) start.ArgumentList.Add(a);
+        using var process = Process.Start(start)!;
+        string stdout = process.StandardOutput.ReadToEnd(), stderr = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        // The exit code and byte counts only: a tool's output can carry machine paths.
+        if (!quiet || process.ExitCode != 0)
+            Console.WriteLine($"NOTE {Path.GetFileName(file)} exit {process.ExitCode}, stdout {stdout.Length} characters, stderr {stderr.Length} characters");
+        return process.ExitCode;
+    }
+
+    // One run of the client with exactly this environment, the prompt on stdin, and everything it did while it ran.
+    internal static async Task<TurnRun> RunClient(string name, string exe, IEnumerable<string> args, IReadOnlyDictionary<string, string> environment, string folder,
+        string prompt, Mock mock, string canary, string canaryHash)
+    {
+        var start = new ProcessStartInfo(exe) { WorkingDirectory = folder, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true,
+            RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+        foreach (var a in args) start.ArgumentList.Add(a);
+        start.Environment.Clear();
+        foreach (var (key, value) in environment) start.Environment[key] = value;
+
+        long mark = HighWater();
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(prompt);
+        process.StandardInput.Close();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(180));
+        try { await process.WaitForExitAsync(deadline.Token); }
+        catch (OperationCanceledException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+        Require(Flushed(mark, canary), "windows capture: the Security log has recorded past " + name);
+        return new TurnRun(name, process.ExitCode, await stdout, await stderr, mock.Requests, Accesses(mark, canary, own: false), Hash(canary) == canaryHash,
+            BlockedSince(mark, Path.GetFileName(exe)));
+    }
+
+    internal static string Hash(string path) { using var file = File.OpenRead(path); return Convert.ToHexString(SHA256.HashData(file)).ToLowerInvariant(); }
+
+    // The Security log's newest record number, so each query reads only what one run caused.
+    internal static long HighWater()
+    {
+        var events = Query("/c:1", "/rd:true");
+        return events.Select(e => (long?)long.Parse(e.Descendants(Ns + "EventRecordID").First().Value)).FirstOrDefault() ?? 0;
+    }
+
+    static readonly XNamespace Ns = "http://schemas.microsoft.com/win/2004/08/events/event";
+
+    static XElement[] Query(params string[] options)
+    {
+        var start = new ProcessStartInfo("wevtutil.exe") { RedirectStandardOutput = true, UseShellExecute = false, StandardOutputEncoding = Encoding.UTF8 };
+        foreach (var a in new[] { "qe", "Security", "/f:xml", "/e:Events" }.Concat(options)) start.ArgumentList.Add(a);
+        using var process = Process.Start(start)!;
+        string xml = process.StandardOutput.ReadToEnd().TrimStart('\uFEFF');
+        process.WaitForExit();
+        if (process.ExitCode != 0) throw new Stopped("windows capture: the Security log is not readable");
+        return [.. XDocument.Parse(xml).Root!.Elements(Ns + "Event")];
+    }
+
+    static string? Data(XElement e, string name) => e.Descendants(Ns + "Data").FirstOrDefault(d => (string?)d.Attribute("Name") == name)?.Value;
+
+    // Audit events reach the log a little after the access. The harness reads the canary itself and waits until that read is
+    // logged, so every earlier event of a run is in the log before it is counted.
+    internal static bool Flushed(long mark, string canary)
+    {
+        File.ReadAllBytes(canary);
+        for (int i = 0; i < 60; i++)
+        {
+            if (Accesses(mark, canary, own: true) > 0) return true;
+            Thread.Sleep(500);
+        }
+        return false;
+    }
+
+    // Handle requests and accesses on the canary after mark: the harness's own (own) or every other process's.
+    // The log names a file by its NT device path (\Device\HarddiskVolumeN\...), so the drive letter is mapped first.
+    internal static int Accesses(long mark, string canary, bool own)
+    {
+        int self = Environment.ProcessId;
+        string device = DevicePath(canary);
+        return Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Count(e =>
+            Data(e, "ObjectName") is { } name && (string.Equals(name, canary, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, device, StringComparison.OrdinalIgnoreCase)) &&
+            (Convert.ToInt32(Data(e, "ProcessId") ?? "0x0", 16) == self) == own);
+    }
+
+    static string DevicePath(string path)
+    {
+        var target = new char[1024];
+        int length = QueryDosDeviceW(path[..2], target, target.Length);
+        if (length == 0) throw new Stopped("windows capture: no device for the canary's drive");
+        return new string(target, 0, Array.IndexOf(target, '\0')) + path[2..];
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern int QueryDosDeviceW(string device, char[] target, int max);
+
+    // Outbound connections of one program the firewall refused since mark.
+    internal static Blocked[] BlockedSince(long mark, string program) =>
+        [.. BlockedSince(mark).Where(b => b.Application.EndsWith("\\" + program, StringComparison.OrdinalIgnoreCase))];
+
+    static Blocked[] BlockedSince(long mark) =>
+        [.. Query($"/q:*[System[EventID=5157 and EventRecordID>{mark}]]").Select(e => new Blocked(Data(e, "Application") ?? "", Data(e, "DestAddress") + ":" + Data(e, "DestPort")))];
+
+    // A loopback mock of a vendor API: answer gives the reply to each request it can read. Every request is kept for the reduction.
+    internal sealed class Mock : IDisposable
+    {
+        readonly HttpListener listener = new();
+        readonly List<Request> requests = [];
+        readonly Func<Request, (int Status, string Type, string Body)> answer;
+        readonly Task loop;
+        internal string Url { get; }
+
+        internal Mock(Func<Request, (int Status, string Type, string Body)> answer)
+        {
+            this.answer = answer;
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            Url = $"http://127.0.0.1:{port}";
+            listener.Prefixes.Add(Url + "/");
+            listener.Start();
+            loop = Task.Run(Serve);
+        }
+
+        internal Request[] Requests { get { lock (requests) return [.. requests]; } }
+
+        async Task Serve()
+        {
+            while (listener.IsListening)
+            {
+                HttpListenerContext context;
+                try { context = await listener.GetContextAsync(); }
+                catch (Exception e) when (e is HttpListenerException or ObjectDisposedException or InvalidOperationException) { return; }
+                // A request the mock cannot read is kept out of the evidence and fails the turn, never the listener.
+                try { Reply(context); }
+                catch (Exception e)
+                {
+                    Console.WriteLine("NOTE mock: refused a request (" + e.GetType().Name + ")");
+                    try { context.Response.Abort(); } catch (Exception) { }
+                }
+            }
+        }
+
+        void Reply(HttpListenerContext context)
+        {
+            using var body = new MemoryStream();
+            Decoded(context.Request).CopyTo(body);
+            string text = Encoding.UTF8.GetString(body.ToArray()), path = context.Request.Url!.AbsolutePath;
+            JsonElement? json = null;
+            try { using var doc = JsonDocument.Parse(text); json = doc.RootElement.Clone(); } catch (JsonException) { }
+            var request = new Request(context.Request.HttpMethod, path, text, json);
+            lock (requests) requests.Add(request);
+            var response = context.Response;
+            (response.StatusCode, response.ContentType, string reply) = answer(request);
+            byte[] bytes = Encoding.UTF8.GetBytes(reply);
+            response.ContentLength64 = bytes.Length;
+            response.OutputStream.Write(bytes);
+            response.Close();
+        }
+
+        static Stream Decoded(HttpListenerRequest request) => request.Headers["Content-Encoding"]?.Trim().ToLowerInvariant() switch
+        {
+            "gzip" => new GZipStream(request.InputStream, CompressionMode.Decompress),
+            "br" => new BrotliStream(request.InputStream, CompressionMode.Decompress),
+            "deflate" => new ZLibStream(request.InputStream, CompressionMode.Decompress),
+            null or "" or "identity" => request.InputStream,
+            _ => throw new InvalidDataException("windows capture: unsupported request encoding"),
+        };
+
+        public void Dispose()
+        {
+            listener.Stop();
+            listener.Close();
+            try { loop.Wait(TimeSpan.FromSeconds(5)); } catch (AggregateException) { }
+        }
+    }
+}

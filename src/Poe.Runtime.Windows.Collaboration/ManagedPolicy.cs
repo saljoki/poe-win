@@ -53,6 +53,17 @@ internal static class ManagedPolicy
         new("codex.home_env_file",NativeFamily.Codex,ManagedSourceRoot.UserProfile,@".codex\.env"),
     ];
 
+    // #190: an attended Codex turn runs on the operator's own profile, where an isolated seat's is empty. The client keeps an
+    // organisation's cloud policy there, and adds the global instruction files to the prompt whatever the command line says.
+    internal static readonly ImmutableArray<ManagedPolicySource> AttendedSources = [
+        ..SeatSources,
+        new("codex.home_cloud_policy",NativeFamily.Codex,ManagedSourceRoot.UserProfile,@".codex\cloud-config-bundle-cache.json"),
+        new("codex.home_instructions",NativeFamily.Codex,ManagedSourceRoot.UserProfile,@".codex\AGENTS.md"),
+        new("codex.home_instructions_override",NativeFamily.Codex,ManagedSourceRoot.UserProfile,@".codex\AGENTS.override.md"),
+    ];
+
+    internal static ManagedPolicyFinding? InspectAttended(NativeFamily family,IManagedPolicyProbe probe) => Inspect(family,probe,AttendedSources);
+
     // Returns the first source that is not proven absent, or null when every source of the family is absent.
     internal static ManagedPolicyFinding? Inspect(NativeFamily family,IManagedPolicyProbe probe) => Inspect(family,probe,Sources);
 

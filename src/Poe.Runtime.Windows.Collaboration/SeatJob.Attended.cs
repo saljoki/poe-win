@@ -35,7 +35,7 @@ internal sealed class WindowsAttendedPlatform : IAttendedPlatform
     public AttendedToken Token() => SeatJob.CurrentAttendedToken();
 
     public ManagedPolicyFinding? Policy(NativeFamily family, string operatorSid) =>
-        ManagedPolicy.Inspect(family, new WindowsManagedPolicyProbe(operatorSid), ManagedPolicy.SeatSources);
+        ManagedPolicy.InspectAttended(family, new WindowsManagedPolicyProbe(operatorSid));
 
     // Status hashes a client of several hundred MiB, so the digest is cached by path, length and write time. A launch never
     // uses this: it hashes the file again under its pin.

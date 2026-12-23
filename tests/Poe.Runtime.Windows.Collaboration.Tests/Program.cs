@@ -10,11 +10,12 @@ internal static class Program
     {
         try
         {
-            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); await RevisionChecks.Run(Require); await ActivationChecks.Run(Require); await NativeSeatChecks.Run(Require); await AttendedSeatChecks.Run(Require); QualificationEvidence.Run(Require); WindowsCaptureEvidence.Run(Require); ClaudeCaptureReduction.Run(Require); DrillChecks.Run(Require); return 0; }
+            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); await RevisionChecks.Run(Require); await ActivationChecks.Run(Require); await NativeSeatChecks.Run(Require); await AttendedSeatChecks.Run(Require); QualificationEvidence.Run(Require); WindowsCaptureEvidence.Run(Require); ClaudeCaptureReduction.Run(Require); CodexCaptureReduction.Run(Require); CodexCaptureEvidence.Run(Require); DrillChecks.Run(Require); return 0; }
             if (args is ["--seat-scratch"] && OperatingSystem.IsWindows()) { WindowsSeatDrill.RunScratch(); return 0; }
             if (args is ["--seat-boundary"] && OperatingSystem.IsWindows()) { await WindowsSeatDrill.Run(); return 0; }
             if (args is ["--attended-drill"] && OperatingSystem.IsWindows()) { await WindowsAttendedDrill.Run(); return 0; }
             if (args is ["--claude-windows-capture", var package, var output] && OperatingSystem.IsWindows()) return await ClaudeWindowsCapture.Run(package, output);
+            if (args is ["--codex-windows-capture", var codexPackage, var codexOutput] && OperatingSystem.IsWindows()) return await CodexWindowsCapture.Run(codexPackage, codexOutput);
             if (args is ["--fixture-seat-worker",var family,var ticket,var metrics] && OperatingSystem.IsWindows())
                 return await WindowsSeatDrill.Worker(family,ticket,metrics);
             if (args is ["--fixture-job-owner"] && OperatingSystem.IsWindows()) return WindowsJobDrill.Owner();
@@ -23,7 +24,7 @@ internal static class Program
                 await WindowsChecks.Run();
                 return 0;
             }
-            Console.Error.WriteLine("Use no arguments for portable checks. Native --disposable-windows, --seat-boundary, --seat-scratch, --attended-drill and --claude-windows-capture <package.tgz> <output> require elevated disposable Windows.");
+            Console.Error.WriteLine("Use no arguments for portable checks. Native --disposable-windows, --seat-boundary, --seat-scratch, --attended-drill, --claude-windows-capture and --codex-windows-capture <package.tgz> <output> require elevated disposable Windows.");
             return 2;
         }
         catch (Exception e)
