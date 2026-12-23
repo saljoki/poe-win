@@ -10,6 +10,24 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'PackageFiles.ps1')
+. (Join-Path $PSScriptRoot 'PackageInstallerBuilder.ps1')
+
+function Set-PoeDesktopSignature([string]$Path, [string]$Signer) {
+    if ($Path.EndsWith('.ps1', [StringComparison]::Ordinal)) {
+        # The BOM keeps PowerShell and the Authenticode provider in agreement on non-ASCII script text.
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+            [IO.File]::WriteAllBytes($Path, [byte[]](@(0xEF, 0xBB, 0xBF) + $bytes))
+        }
+    }
+    $null = Set-AuthenticodeSignature -LiteralPath $Path -Certificate $SigningCertificate -HashAlgorithm SHA256
+    # The build machine need not trust the publisher. Require an intact signature from the supplied certificate.
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if (!$signature.SignerCertificate -or (Get-PoeDesktopCertificateSha256 $signature.SignerCertificate) -cne $Signer -or
+        [string]$signature.Status -cin 'NotSigned', 'HashMismatch', 'NotSupportedFileFormat', 'Incompatible') {
+        throw "Authenticode signing failed for $([IO.Path]::GetFileName($Path))."
+    }
+}
 
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).ProviderPath
 $head = & git -C $repository rev-parse HEAD
@@ -25,6 +43,7 @@ if ($SigningCertificate) {
 $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 if (Test-Path -LiteralPath $outputPath) { throw 'Choose a new package output directory.' }
 $archiveName = "PoeDesktop-preview-win-x64-$Revision.zip"
+$installerName = "Install-PoeDesktop-preview-win-x64-$Revision.ps1"
 $desktopSource = Join-Path $repository 'src/Poe.Desktop'
 Assert-PoeDesktopFileNames @(Get-ChildItem -LiteralPath $desktopSource -Force -File -Filter '*.ps1' | ForEach-Object Name) $desktopScripts
 
@@ -53,24 +72,8 @@ try {
     $signerSha256 = $null
     if ($SigningCertificate) {
         $signerSha256 = Get-PoeDesktopCertificateSha256 $SigningCertificate
-        $bom = [byte[]](0xEF, 0xBB, 0xBF)
         foreach ($name in $desktopSignedFiles) {
-            $path = Join-Path $payload $name
-            if ($name.EndsWith('.ps1', [StringComparison]::Ordinal)) {
-                # PowerShell checks a script signature against the text it decoded. A byte order mark makes the
-                # signature provider decode the non-ASCII UTF-8 scripts the same way.
-                $bytes = [IO.File]::ReadAllBytes($path)
-                if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
-                    [IO.File]::WriteAllBytes($path, [byte[]]($bom + $bytes))
-                }
-            }
-            $null = Set-AuthenticodeSignature -LiteralPath $path -Certificate $SigningCertificate -HashAlgorithm SHA256
-            # The build machine need not trust the publisher, so only require an intact signature from this certificate.
-            $signature = Get-AuthenticodeSignature -LiteralPath $path
-            if (!$signature.SignerCertificate -or (Get-PoeDesktopCertificateSha256 $signature.SignerCertificate) -cne $signerSha256 -or
-                [string]$signature.Status -cin 'NotSigned', 'HashMismatch', 'NotSupportedFileFormat', 'Incompatible') {
-                throw "Authenticode signing failed for $name."
-            }
+            Set-PoeDesktopSignature (Join-Path $payload $name) $signerSha256
         }
     }
 
@@ -108,9 +111,16 @@ try {
 
     $sha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$archivePath.sha256", "$sha256  $archiveName`n")
+    $installerPath = Join-Path $staged $installerName
+    New-PoeDesktopInstaller $installerPath $sha256 $Revision $signerSha256
+    if ($SigningCertificate) { Set-PoeDesktopSignature $installerPath $signerSha256 }
+    $installerSha256 = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$installerPath.sha256", "$installerSha256  $installerName`n")
     [IO.Directory]::Move($staged, $outputPath)
     [pscustomobject]@{
         Archive = Join-Path $outputPath $archiveName
+        Installer = Join-Path $outputPath $installerName
+        InstallerSha256 = $installerSha256
         Sha256 = $sha256
         HostSha256 = $hashes['Poe.Desktop.Host.exe']
         Revision = $Revision

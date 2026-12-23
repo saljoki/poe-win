@@ -126,6 +126,84 @@ function Assert-DisabledHost([string]$Directory) {
 $parent = Join-Path $env:LOCALAPPDATA 'Poe Desktop package checks'
 [void](New-Item -Path $parent -ItemType Directory)
 $archive = Join-Path $PSScriptRoot 'candidate.zip'
+
+& {
+    . (Join-Path $PSScriptRoot 'PackageFiles.ps1')
+    . (Join-Path $PSScriptRoot 'PackageDelivery.ps1')
+
+    # The disposable profile may have been loaded without Explorer creating its Start Menu yet.
+    $null = [Environment]::GetFolderPath('Programs', 'Create')
+    $paths = Get-PoeDesktopInstallPaths $Revision
+    $signedInstaller = Join-Path $PSScriptRoot $signing.installer.file
+    if ((Get-FileHash -LiteralPath $signedInstaller -Algorithm SHA256).Hash -ine $signing.installer.sha256) {
+        throw 'The detached installer changed during staging.'
+    }
+    $downloadedInstaller = New-DownloadedCopy $signedInstaller $signing.installer.file
+    $zone = Get-PoeDesktopZone $downloadedInstaller
+    function Assert-DetachedInstallerRefused([string]$Path, [string]$Reason) {
+        try { & $Path -Archive $archive | Out-Null }
+        catch {
+            if (!$_.Exception.Message.Contains($Reason) -or (Test-Path -LiteralPath $paths.Destination) -or
+                (Test-Path -LiteralPath $paths.Shortcut)) { throw }
+            return
+        }
+        throw 'The detached installer accepted a publisher the disposable account does not trust.'
+    }
+    Assert-DetachedInstallerRefused $signedInstaller 'Windows does not trust the Desktop installer signature'
+    Assert-DetachedInstallerRefused $downloadedInstaller 'root certificate which is not trusted'
+    if ((Get-PoeDesktopZone $downloadedInstaller) -cne $zone) { throw 'The installer lost its download-zone mark.' }
+    Write-Host 'PASS detached installer refused the untrusted publisher both before installation and under RemoteSigned'
+
+    # Exercise the shared per-user install and removal actions with the local unsigned fixture. The detached
+    # entry requires trusted signing before reaching these actions, as shown by the refusal checks above.
+    $installed = Install-PoeDesktopForUser $paths $archive $Sha256 $Revision '' $zone
+    try {
+        if ($installed.Destination -cne $paths.Destination -or $installed.Shortcut -cne $paths.Shortcut -or
+            (Get-PoeDesktopZone (Join-Path $paths.Destination 'Start-PoeDesktop.ps1')) -cne $zone) {
+            throw 'The per-user install did not register the expected paths and retain the installer download mark.'
+        }
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($paths.Shortcut)
+        $expected = '-NoProfile -STA -File "' + (Join-Path $paths.Destination 'Start-PoeDesktop.ps1') + '"'
+        $expectedTarget = if ((Split-Path (Split-Path $PSHOME) -Leaf) -ieq 'WindowsApps') {
+            Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'
+        } else { Join-Path $PSHOME 'pwsh.exe' }
+        if ($link.TargetPath -ine $expectedTarget -or $link.Arguments -cne $expected -or
+            $link.WorkingDirectory -ine $paths.Destination) {
+            throw 'The per-user Start Menu shortcut points to the wrong launch.'
+        }
+        $failure = ''
+        try { Install-PoeDesktopForUser $paths $archive $Sha256 $Revision '' $null | Out-Null }
+        catch { $failure = $_.Exception.Message }
+        if (!$failure.Contains('already has a Start Menu entry')) { throw 'A duplicate per-user install was not refused.' }
+
+        # Model a shortcut left behind by an older PowerShell installation.
+        $oldTarget = Join-Path $parent 'previous powershell\pwsh.exe'
+        [void][IO.Directory]::CreateDirectory((Split-Path $oldTarget))
+        Copy-Item -LiteralPath (Join-Path $PSHOME 'pwsh.exe') -Destination $oldTarget
+        $link.TargetPath = $oldTarget
+        $link.Arguments = $expected + ' -CheckLayout'
+        $link.Save()
+        try {
+            $failure = ''
+            try { Remove-PoeDesktopInstallation $paths }
+            catch { $failure = $_.Exception.Message }
+            if (!$failure.Contains('The Start Menu entry changed') -or !(Test-Path -LiteralPath $paths.Shortcut) -or
+                !(Test-Path -LiteralPath (Join-Path $paths.Destination 'Poe.Desktop.Host.exe'))) {
+                throw 'Removal did not refuse the changed shortcut arguments and retain the installation.'
+            }
+        } finally {
+            $link.Arguments = $expected
+            $link.Save()
+        }
+        $saved = $shell.CreateShortcut($paths.Shortcut)
+        if ($saved.TargetPath -ine $oldTarget) { throw 'The previous PowerShell path was not recorded in the shortcut.' }
+    } finally { Remove-PoeDesktopInstallation $paths }
+    if ((Test-Path -LiteralPath $paths.Destination) -or (Test-Path -LiteralPath $paths.Shortcut)) {
+        throw 'Per-user removal left an installation or shortcut.'
+    }
+    Write-Host 'PASS per-user installation, download-mark fallback, Start Menu registration, duplicate refusal, and removal after a PowerShell path change'
+}
 $destination = Install-Candidate $archive $Sha256 'installed preview'
 Write-Host 'PASS installed inventory holds no test binaries'
 

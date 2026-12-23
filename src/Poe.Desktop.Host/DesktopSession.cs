@@ -11,8 +11,8 @@ using Poe.Runtime.Windows.Collaboration;
 
 namespace PoeWin;
 
-// Foreground child of one desktop window. No listener, credential probes, or background dispatch.
-internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
+// Foreground child of one desktop window. The attended seat checks sign-in only on an approved turn.
+internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owner, DesktopProviderNotice[] notices, string? providersDirectory = null)
 {
     static readonly UTF8Encoding Utf8 = new(false, true);
     static readonly JsonSerializerOptions Json = new()
@@ -87,12 +87,23 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
         { return null; }
     }
 
-    internal static async Task<int> RunAsync(string directory, Caller owner, DesktopSeatEnrollment[] enrollments)
+    internal static Task<int> RunAsync(string directory, Caller owner, DesktopSeatEnrollment[] enrollments) =>
+        RunAsync(directory, owner, _ => (enrollments, [], null));
+
+    internal static Task<int> RunAsync(string directory, Caller owner, DesktopProviderEnrollment enrollment) =>
+        RunAsync(directory, owner, enrollment.Load);
+
+    static async Task<int> RunAsync(string directory, Caller owner,
+        Func<AttendedApproval, (DesktopSeatEnrollment[] Seats, DesktopProviderNotice[] Notices, string? Directory)> load)
     {
         using var lease = AcquireLease(directory);
         if (lease is null) return BusyExitCode;
+        DesktopRoundtable? approvalHost = null;
+        var (enrollments, notices, providersDirectory) = load(
+            (request, ct) => approvalHost?.ApproveTurnAsync(owner, request, ct) ?? ValueTask.FromResult(false));
         using var host = await DesktopRoundtable.OpenAsync(directory, owner, enrollments, CaptureAsync, default);
-        var session = new DesktopSession(host, owner);
+        approvalHost = host;
+        var session = new DesktopSession(host, owner, notices, providersDirectory);
         using var input = new StreamReader(Console.OpenStandardInput(), Utf8, false);
         using var output = new StreamWriter(Console.OpenStandardOutput(), Utf8) { AutoFlush = true };
         try
@@ -110,6 +121,7 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
                     session.pending = null;
                     var message = e switch
                     {
+                        DesktopRoundtable.SlowCaptureException => "Git took at least five seconds. Choose a smaller or faster local selection before starting a review.",
                         ContractException { Code: ErrorCode.HostBusy } => "Open History and finish or cancel the active review first.",
                         ContractException { Code: ErrorCode.StaleVersion } => "The selection or room changed. Refresh and review again.",
                         ContractException { Code: ErrorCode.Unavailable } => "The snapshot or a reviewer is unavailable. Refresh and check the selection.",
@@ -127,7 +139,7 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
 
     sealed record Request(string Op, string? Repository = null, string? Scope = null, string? Focus = null,
         string? Context = null, Guid[]? Agents = null, string? Digest = null, Guid? Id = null,
-        long? Version = null, string? Text = null);
+        long? Version = null, string? Text = null, string? Provider = null, string? Executable = null);
 
     async Task<object> ExecuteAsync(Request command)
     {
@@ -138,6 +150,9 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
         switch (command.Op)
         {
             case "status": break;
+            case "enroll":
+                SaveSelection(command.Provider, command.Executable);
+                break;
             case "preview":
                 var roster = await host.AgentsAsync(owner, default);
                 if (command.Agents is not [var a, var b] || a == b || roster.Length != 2 ||
@@ -160,7 +175,7 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
                 preview = new
                 {
                     digest = review.ConsentDigest, review.Title, review.Brief, review.Snapshot.Context,
-                    recipients = ordered.Select(s => $"{s.Provider} · {s.ModelId}"),
+                    recipients = ordered.Select(s => $"{s.Provider} · {ModelLabel(s)}"),
                     sharing = "Each reviewer receives the snapshot independently. Replies and synthesis share room messages only.",
                     turns = review.TurnCount, turnSeconds = review.TurnTimeoutSeconds, review.DeadlineMinutes, review.MaxAttempts
                 };
@@ -201,8 +216,8 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
         var rooms = await host.ListAsync(owner, default);
         return new
         {
-            ok = true, preview, room = result is null ? null : View(result),
-            agents = agents.Select(s => new { id = s.AgentId, provider = s.Provider.ToString(), model = s.ModelId,
+            ok = true, preview, room = result is null ? null : View(result), providerNotices = notices,
+            agents = agents.Select(s => new { id = s.AgentId, provider = s.Provider.ToString(), model = ModelLabel(s),
                 ready = s.Availability == NativeSeatAvailability.Ready, reason = s.Availability.ToString(),
                 held = s.Held, note = Note(s) }),
             history = rooms.OrderByDescending(r => r.Events[^1].AtUtc).Select(r => new
@@ -247,6 +262,14 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
             var item = state.Items.FirstOrDefault(i => i.Item.ItemId == settled?.ItemId)?.Item;
             return room.Room.Participants.FirstOrDefault(p => p.AgentId == item?.To)?.Role ?? "A reviewer";
         }
+        string DispatchRefusal() =>
+            room.Events.LastOrDefault(e => e.Kind == PeerEventKind.Settled && e.Status == TurnStatus.Denied)?.Reason switch
+            {
+                AttendedSeats.ApprovalStaleCode => "Poe could not reverify the approved selection and reviewers before the turn.",
+                AttendedSeats.BillingUnverifiedCode => "Poe could not verify the required subscription sign-in and usage credit settings.",
+                AttendedSeats.AccountChangedCode => "The provider account changed during this Poe session.",
+                _ => "A reviewer could not take the turn. Nothing will be sent again."
+            };
         const string Held = "That reviewer is held and nothing will be sent again.";
         string next = actions switch
         {
@@ -257,7 +280,7 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
         return state.State switch
         {
             PeerRoomState.Paused when room.Events[^1].Reason == PeerReasons.Interrupted =>
-                "Turn interrupted. Restore the approved Git selection to resume, or cancel.",
+                "Turn interrupted. Check the reviewers and restore the approved Git selection to resume, or cancel.",
             PeerRoomState.Paused => state.StateReason switch
             {
                 PeerReasons.TurnUnknown => $"{Reviewer(TurnStatus.Unknown)}'s turn ended without a confirmed result. {Held}",
@@ -265,7 +288,7 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
                 PeerReasons.Operator => "You paused this review.",
                 PeerReasons.AuthRequired => $"{Reviewer(TurnStatus.AuthRequired)} needs to sign in again. {Held}",
                 PeerReasons.UsageLimited => $"{Reviewer(TurnStatus.UsageLimited)} reached a usage limit. {Held}",
-                PeerReasons.DispatchDenied => "A reviewer could not take the turn. Nothing will be sent again.",
+                PeerReasons.DispatchDenied => DispatchRefusal(),
                 _ => "This review is paused."
             } + next,
             PeerRoomState.Completed => state.StateReason switch
@@ -279,20 +302,43 @@ internal sealed class DesktopSession(DesktopRoundtable host, Caller owner)
         };
     }
 
+    static string ModelLabel(DesktopSeatView seat) =>
+        seat.ModelId == DesktopProviderEnrollment.ClientDefaultModel ? "Client default model" : seat.ModelId;
+
     // The window shows this beside each participant. It explains a hold and the next safe step, never a way around it.
     static string Note(DesktopSeatView seat)
     {
         const string held = " Cancel any paused review that uses this reviewer. Local Git review stays available. " +
             "The hold stays in place in this version of Poe.";
+        if (seat.Diagnostic == NativeSeats.HoldUnreadableCode)
+            return "Held: Poe could not verify the local usage record." + held;
+        if (!seat.Held && seat.Availability == NativeSeatAvailability.Denied)
+        {
+            return seat.Diagnostic switch
+            {
+                AttendedSeats.LiveDisabledCode => "This version of Poe disables live reviews for this client.",
+                AttendedSeats.ClientUnsafeCode => "This client has not qualified for read-only reviews under your Windows account.",
+                AttendedSeats.AuthorizationMissingCode => "The owner's provider authorization is required before a review.",
+                AttendedSeats.AuthorizationStaleCode => "The owner's provider authorization has expired or needs verification.",
+                AttendedSeats.BillingUnverifiedCode => "The provider's subscription and usage credit requirements could not be verified.",
+                AttendedSeats.ClientUnqualifiedCode => "Choose an audited version of the installed client. See the desktop provider instructions.",
+                AttendedSeats.IdentityUnsafeCode => "Run Poe under the enrolled Windows account without elevation.",
+                AttendedSeats.PolicyCode => "Managed client settings prevent Poe from verifying a read-only review.",
+                AttendedSeats.ContainmentCode => "This client requires a 64-bit Windows host.",
+                DesktopRoundtable.EnrollmentChanged => "The local enrollment changed. Reopen Poe and preview your review again.",
+                _ => "This reviewer is unavailable for reviews on this device."
+            };
+        }
         return (seat.Availability, seat.Held) switch
         {
+            (NativeSeatAvailability.Ready, _) when seat.ChecksSignIn => "Poe checks your subscription sign-in immediately before a turn.",
             (NativeSeatAvailability.Ready, _) => "",
             (NativeSeatAvailability.AuthRequired, true) => "Held: a turn stopped because sign-in was needed." + held,
             (NativeSeatAvailability.UsageHeld, true) => "Held: a turn stopped at a usage limit." + held,
             (_, true) => "Held: a turn ended without a confirmed result, so Poe will not send it again." + held,
+            (NativeSeatAvailability.AuthRequired, false) when seat.ChecksSignIn => "Sign in outside Poe, then reopen Poe to check availability.",
             (NativeSeatAvailability.AuthRequired, false) => "Sign-in needed. Sign in outside Poe, then check availability again.",
             (NativeSeatAvailability.UsageHeld, false) => "Usage limit reached. Check availability again later.",
-            (NativeSeatAvailability.Denied, false) => "Not permitted for reviews on this device.",
             _ => "Not available right now. Check availability again later."
         };
     }

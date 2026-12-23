@@ -18,6 +18,8 @@ internal static partial class DesktopRoundtableChecks
         await JourneyAsync();
         await RefusalsAsync();
         await DispatchBoundaryAsync();
+        await AttendedApprovalAsync();
+        await AttendedRecoveryAsync();
         await SensitiveReplyAsync();
         await InterruptedAsync(TurnStatus.Cancelled);
         await InterruptedAsync(TurnStatus.Unknown);
@@ -138,6 +140,48 @@ internal static partial class DesktopRoundtableChecks
         Check(fixture.Turns.Count == 2 && resumed.State.Items.Count(i => i.Status == TurnStatus.Success) == 2 &&
             resumed.Events.Last(e => e.Kind == PeerEventKind.Claimed).ItemId == stopped.Events[^1].ItemId,
             "restore and explicit resume run the same blocked item once without replaying the first answer");
+    }
+
+    static async Task AttendedApprovalAsync()
+    {
+        foreach (string change in new[] { "none", "snapshot", "recipient enrollment", "recipient hold" })
+        {
+            using var fixture = new Fixture();
+            bool recipientCurrent = true;
+            var codex = fixture.Codex.Enrollment with { VerifyEnrollment = () => recipientCurrent };
+            using var host = await fixture.OpenAsync([fixture.Claude.Enrollment, codex]);
+            var draft = await Create(host, await fixture.PreviewAsync(host));
+            await Command(host, draft, AlphaRoomCommand.Start);
+            TurnRequest? attempted = null;
+            int modelCalls = 0;
+            fixture.Claude.Run = async (request, ct) =>
+            {
+                attempted = request;
+                Check(!await host.ApproveTurnAsync(new(Guid.NewGuid()), request, ct), "approval requires the desktop owner");
+                Check(!await host.ApproveTurnAsync(Owner, request with { Role = "Another role" }, ct),
+                    "approval refuses a changed request for the same claim");
+                Check(await host.ApproveTurnAsync(Owner, request, ct), "the exact in-flight request may start the sign-in probe");
+
+                if (change == "snapshot") fixture.Snapshot = fixture.Snapshot with { Context = Patch + "\nnew edit during sign-in" };
+                if (change == "recipient enrollment") recipientCurrent = false;
+                if (change == "recipient hold") fixture.Codex.Availability = NativeSeatAvailability.UsageHeld;
+                bool approved = await host.ApproveTurnAsync(Owner, request, ct);
+                Check(approved == (change == "none"), "the second approval checks " + change);
+                if (!approved) return new(TurnStatus.Denied, null, null, AttendedSeats.ApprovalStaleCode, []);
+                modelCalls++;
+                return new(TurnStatus.Success, Finding, null, null, []);
+            };
+
+            await host.StepAsync(Owner, draft.Room.RoomId, default);
+            Check(attempted is not null && !await host.ApproveTurnAsync(Owner, attempted, default),
+                "finished claims cannot authorize further processes");
+            var room = await host.GetAsync(Owner, draft.Room.RoomId, default);
+            Check(modelCalls == (change == "none" ? 1 : 0) &&
+                (change == "none" ? room.State.Items.Any(i => i.Status == TurnStatus.Success)
+                    : room.State.State == PeerRoomState.Paused && room.Events[^1].Reason == PeerReasons.Interrupted &&
+                        !room.State.Items.Any(i => i.State == PeerItemState.Settled)),
+                "only both successful approvals permit a model turn");
+        }
     }
 
     static async Task SensitiveReplyAsync()
