@@ -31,7 +31,13 @@ public sealed class McpPeer(IMcpTools tools)
     static bool Params(JsonElement p,string[] required,params string[] optional) => Shape(p,required,[..optional,"_meta"]) &&
         (!p.TryGetProperty("_meta",out var meta) || meta.ValueKind==JsonValueKind.Object);
     internal static bool String(JsonElement e,string name)=>e.TryGetProperty(name,out var v)&&v.ValueKind==JsonValueKind.String;
-    static bool ValidId(JsonElement e)=>e.ValueKind==JsonValueKind.String || (e.ValueKind==JsonValueKind.Number && e.TryGetInt64(out _));
+    // The answer has to carry the id, and half a surrogate pair can be parsed but not written back.
+    internal static bool ValidId(JsonElement e)
+    {
+        if (e.ValueKind!=JsonValueKind.String) return e.ValueKind==JsonValueKind.Number && e.TryGetInt64(out _);
+        try { e.GetString(); return true; }
+        catch (InvalidOperationException) { return false; }
+    }
     // A revision identifier is a date, YYYY-MM-DD in ASCII digits. Anything else is refused rather than downgraded.
     static bool VersionShape(string v)=>v.Length==10 && v[4]=='-' && v[7]=='-' &&
         v.Where((c,i)=>i is not (4 or 7)).All(char.IsAsciiDigit);

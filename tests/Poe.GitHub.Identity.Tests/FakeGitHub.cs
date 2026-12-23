@@ -77,7 +77,7 @@ internal sealed record Seen(string Method, string Path, string? App, string Body
 // GitHub as the broker's tests need it: it holds the state, authenticates the app by its key and the installation by its
 // token, and enforces repository and permission itself. It also serves the calls the broker must never make, so that a
 // broker that made one with too wide a token would really merge, and the test would see the merge.
-internal sealed partial class FakeGitHub(TimeProvider clock) : HttpMessageHandler
+internal sealed partial class FakeGitHub(TimeProvider clock) : HttpMessageHandler, IOfflineTransport
 {
     sealed record Token(FakeInstallation Installation, HashSet<long> Repositories, Dictionary<string, string> Permissions, DateTimeOffset Expires);
     sealed class Answer(int status, object body) : Exception { public int Status { get; } = status; public object Body { get; } = body; }

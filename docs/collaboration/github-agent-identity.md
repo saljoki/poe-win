@@ -52,22 +52,27 @@ No tool takes an agent, an assignment, a repository, a branch, a number or an ad
 
 **Who is calling.** The host decides that before it opens the stream. The agent is whoever is at the other end, and nothing in an MCP message changes it: not the client's name, not metadata, not an extra argument. The repository already has a way to know who is at the other end. For a [Rooms seat](windows-runtime.md) the host opens a pipe with a random name that admits only the seat's Windows account, then checks the account and the program that connected. The host should do the same here. The turn token of the [room tools](tools.md) does not fit: it stands for a turn in a room, and an agent with a shell could copy it to another program.
 
-**What this does not give.** A stream does not separate two programs in the same Windows account. An agent in the broker's account can read whatever the broker can, including its store, and can use its keys. Two agents that share an account are one caller. So the constant `LiveApproved` is `false`, and until that changes the front end gives a broker with a real connection to GitHub no tools at all. This prevents a mistake. It does not stop someone who can change the program.
+**What this does not give.** A stream does not separate two programs in the same Windows account. An agent in the broker's account can read whatever the broker can, including its store, and can use its keys. Two agents that share an account are one caller. So the constant `LiveApproved` is `false`, and until that changes the front end gives a broker no tools at all, unless its connection is marked as one that cannot reach GitHub. Only the tests can make such a mark; any other connection counts as real. This prevents a mistake. It does not stop someone who can change the program.
 
 Real use needs all of this first:
 
 1. An account for the broker that no agent uses. It alone can use the keys and read or write the store.
 2. A separate account for each agent, without administrator rights and without any GitHub credentials of the owner's.
-3. A host that opens such a pipe for one agent's account, pairs that account with its agent and an approved assignment, and closes the pipe when the assignment ends.
+3. A host that opens such a pipe for one agent's account, pairs that account with its agent and an approved assignment, and closes the pipe when the assignment ends. A client may connect more than once, for example to try the server first: the host checks each connection and gives it a session of its own.
 4. A small relay that the agent's MCP client starts in the agent's account. It copies its standard input and output to the pipe and holds nothing.
 5. The live pilot below, and then your approval to change `LiveApproved`.
 
 **Limits.**
 
 - Messages follow the MCP stdio framing, one JSON message to a line, up to 256 KiB. A longer one ends the session. So does the 5,000th message, and the host decides whether to open another session.
-- Messages are handled one at a time. An agent that hangs up during a write does not undo it: the same request in the next session returns the recorded result.
-- Text from GitHub comes back under `untrusted`, with a note that it is data. Each text is cut at 16 Ki characters and withheld if it looks like it holds a credential. Reviews stop at 64 Ki characters: the newest are kept, and `olderReviewsLeftOut` counts the rest.
-- When the assignment ends, an open session lists no tools, and reads and new writes are refused with the broker's code. The agent can still look up what it already wrote. A revoked agent cannot do that either.
+- Up to 32 calls run at once, and answers come in the order the calls finish. The broker still makes an agent's writes one after another.
+- A cancelled call gets no answer. Cancelling stops a write that has not been sent yet. One that is on its way is finished and recorded. An agent that wants it after all makes the same request again: that posts it if it was never sent, and otherwise returns the earlier result.
+- Either end may close the stream at any time. Calls that are running then finish first, so an agent that hangs up during a write does not undo it: the same request in the next session returns the recorded result.
+- `ServeAsync` returns normally when the stream is closed, and throws `OperationCanceledException` when the host cancels it. Any other exception is a fault for the host to log.
+- The same request is not posted twice. The answer is then the earlier result, with a `note` that says so. To say the same thing again in the same place, the agent has to word it differently.
+- Text from GitHub comes back under `untrusted`, with a note that it is data. Hidden characters are removed, and a text that looks like it holds a credential is withheld. A text over 32,832 characters is cut, and `textCut` is then `true` for that pull request or review. The longest review an agent can submit fits whole.
+- Reviews stop at 64 Ki characters in all: the newest are kept, and `olderReviewsLeftOut` counts the rest.
+- When the assignment ends, an open session lists no tools, and reads and new writes are refused with the broker's code. That includes a read that was under way: what it found is not handed over. The agent can still look up what it already wrote. A revoked agent cannot do that either.
 - Recording evidence for the report is the host's job, so agents have no tool for it.
 
 ## What it refuses

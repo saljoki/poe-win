@@ -32,7 +32,11 @@ public enum BrokerStatus
 }
 
 // Code is always one of Codes. Nothing GitHub, a signer or the transport said is ever copied into it.
-public sealed record BrokerResult<T>(BrokerStatus Status, string Code, T? Value = null, DateTimeOffset? RetryAfterUtc = null) where T : class;
+public sealed record BrokerResult<T>(BrokerStatus Status, string Code, T? Value = null, DateTimeOffset? RetryAfterUtc = null) where T : class
+{
+    // The agent made this same request before. Nothing was posted for this one, and the result is that of the earlier one.
+    public bool Repeated { get; init; }
+}
 
 // Every refusal and outcome the broker can report. Fixed text only, so no message can carry a secret or untrusted text.
 public static class Codes
