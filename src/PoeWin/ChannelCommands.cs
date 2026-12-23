@@ -15,7 +15,7 @@ namespace PoeWin;
 // the message, and the last digits of the ID it would go to.
 internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore secrets, Func<ReservedLanes> reserved, TextWriter output,
     Func<ChannelSecret?> readSecret, bool live, HttpMessageHandler? handler = null, TimeProvider? clock = null,
-    Func<Guid, long, CancellationToken, Task<Message?>>? readMessage = null, Func<bool>? confirm = null)
+    Func<Guid, long, CancellationToken, Task<Message?>>? readMessage = null, Func<bool>? confirm = null, int width = 80)
 {
     internal const string Usage = """
         Usage: PoeWin rooms-channel status
@@ -49,7 +49,7 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
             }
             return await new ChannelCommands(files, ChannelSecretFiles.ForWindows(files.Secrets, files.CheckControlled), () => Lanes(home, Notifier.Unprotect),
                 Console.Out, ReadSecret, RoomsChannels.LiveApproved, readMessage: (room, number, ct) => ReadMessageAsync(files, room, number, ct),
-                confirm: () => Console.ReadLine() == "yes").ExecuteAsync(args, stop.Token);
+                confirm: () => Console.ReadLine() == "yes", width: approving ? Console.WindowWidth : 80).ExecuteAsync(args, stop.Token);
         }
         catch (OperationCanceledException) { Console.Error.WriteLine("Cancelled."); return 1; }
         finally
@@ -165,25 +165,56 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         string text = message.Content.Replace("\r\n", "\n");
         // Text that would hide or reorder itself on the console cannot be approved by reading it.
         if (!Pipeline.PlanTextSafe(text)) return Say(channel, "hidden-characters-refused", false);
+        if (width < 40) return Say(channel, "window-too-narrow; widen it and try again", false);
 
         output.WriteLine($"Message {sequence} of the room {alias}:");
-        // The bar keeps text in the message from passing for a line of this command.
-        foreach (string line in text.Split('\n')) output.WriteLine("  | " + line);
+        // The bar keeps text in the message from passing for a line of this command, so every row needs it. Some consoles
+        // wrap when the last column is filled, so it stays free.
+        string[] rows = [.. text.Split('\n').SelectMany(line => Rows(line, width - 5))];
+        foreach (string row in rows) output.WriteLine("  | " + row);
         output.WriteLine($"It would go through {channel} to the phone bound on {entry.Enrollment.BoundUtc.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture)}, ID ending {entry.Enrollment.CreatorId[^Math.Min(3, entry.Enrollment.CreatorId.Length)..]}.");
         output.WriteLine("It cannot be recalled, and the provider and the phone may keep it.");
-        output.Write("Type yes to approve sending it once: ");
+        // Spaces or empty lines can push text out of the window. The count gives that away.
+        output.Write($"Rows above: {rows.Length}. Characters: {text.EnumerateRunes().Count()}. Type yes to approve sending it once: ");
         if (confirm?.Invoke() != true) return Say(channel, "not-approved", false);
 
         // The approval is for what was shown. A channel changed in the meantime needs a new look.
         var settings = files.Load();
         if (settings.Find(channel) is not { } current || current.Enrollment != entry.Enrollment || !current.Rooms.Contains(room))
             return Say(channel, "changed; approve it again", false);
-        var approval = new ChannelApproval(Guid.NewGuid(), ChannelApproval.DigestOf(new(channel, entry.Enrollment.Account, entry.Enrollment.CreatorId), room.GrantId, message),
-            clock.GetUtcNow().Add(ChannelApproval.Lifetime));
+        var now = clock.GetUtcNow();
+        if (room.ExpiresUtc <= now) return Say(channel, "room-not-allowed", false);
+        // The phone cannot use the approval after the room's own grant ends.
+        var expires = room.ExpiresUtc - now < ChannelApproval.Lifetime ? room.ExpiresUtc : now + ChannelApproval.Lifetime;
+        var approval = new ChannelApproval(Guid.NewGuid(), ChannelApproval.DigestOf(new(channel, entry.Enrollment.Account, entry.Enrollment.CreatorId), room.GrantId, message), expires);
         // One approval at a time: a new one replaces the channel's last.
         files.Save(settings.With(channel, current with { Rooms = [.. current.Rooms.Select(r => r with { Approval = r == room ? approval : null })] }));
-        return Say(channel, $"approved for {ChannelApproval.Lifetime.TotalMinutes:0} minutes; on the phone select {alias}, then send /room show {sequence}", true);
+        return Say(channel, $"approved until {Time(expires)}; on the phone select {alias}, then send /room show {sequence}", true);
     }
+
+    static string Time(DateTimeOffset utc) => utc.ToString("HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+
+    // Breaks one line of a message into rows of the window, counting two columns for every character outside ASCII: a
+    // console gives none more. One that takes no space of its own, or is blank without being a space, is shown as its number.
+    static IEnumerable<string> Rows(string line, int columns)
+    {
+        var row = new StringBuilder();
+        int used = 0;
+        foreach (var rune in line.EnumerateRunes())
+        {
+            string shown = rune.Value == '\t' ? new(' ', 8) : Unseen(rune) ? $"<U+{rune.Value:X4}>" : rune.ToString();
+            int size = rune.IsAscii || shown.Length > 2 ? shown.Length : 2;
+            if (used + size > columns) { yield return row.ToString(); row.Clear(); used = 0; }
+            row.Append(shown);
+            used += size;
+        }
+        yield return row.ToString();
+    }
+
+    // The blanks are the fillers of Hangul, Braille, hieroglyphs and music. Unicode files them under letters and symbols.
+    static bool Unseen(Rune rune) => Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or
+        UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator ||
+        rune.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0 or 0x2800 or 0x13441 or 0x13442 or 0x1D159;
 
     // The rooms data folder admits only the host account, so the operator reads a message as the browser does: from the
     // running host, with the enrolled operator certificate.
@@ -236,7 +267,7 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
             foreach (var room in entry.Rooms)
                 output.WriteLine($"  {room.Alias}: {(room.ExpiresUtc <= now ? "expired" : "until " + room.ExpiresUtc.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture))}" +
                     (room.Status ? ", may send room status" : "") +
-                    (room.Approval is { } approval && approval.Live(now) ? $", one message approved until {approval.ExpiresUtc.ToString("HH:mm'Z'", CultureInfo.InvariantCulture)} unless it has been sent" : ""));
+                    (room.Approval is { } approval && approval.Live(now) ? $", one message approved until {Time(approval.ExpiresUtc)} unless it has been sent" : ""));
         }
         ChannelHealthReport? report;
         try

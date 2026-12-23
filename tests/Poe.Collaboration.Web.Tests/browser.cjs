@@ -32,7 +32,7 @@ const {chromium}=require('playwright');
         assert.match(await page.locator('article').filter({hasText:injected}).innerText(),/Operator[\s\S]*Evidence/);
         // The number that rooms-channel approve and /room show use.
         const number=(await (await posted).json()).data.version;
-        assert.equal(await page.locator('article').filter({hasText:injected}).getByText('Message '+number+' ',{exact:false}).count(),1);
+        assert.equal(await page.locator('article').filter({hasText:injected}).getByText(new RegExp('^Message '+number+' · ')).count(),1);
         assert.equal(await page.getByText('to Reviewer',{exact:true}).count(),1);
         assert.match(await page.locator('#budget').innerText(),/72/);
         await page.route('**/api/v1/collaboration/rooms/*/pause', async route=>{

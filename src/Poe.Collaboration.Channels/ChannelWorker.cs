@@ -43,7 +43,7 @@ public sealed record ChannelGrant(Guid GrantId, string DestinationId, Guid RoomI
 //                   network.egress and ResourceScope(Destination, destinationId, Export).
 //   ContainsSecret  the host's shared secret screen (SecretScan.Matches). Required.
 //   ApproveExport   the ID of the local operator's approval of one exact message for this destination, or null. The worker
-//                   accepts an ID once, ever. Default: none.
+//                   asks again just before it sends and needs the same ID. It accepts an ID once, ever. Default: none.
 public sealed record ChannelPolicy(Func<bool> Enabled, Func<string, Guid, ChannelGrant?> Access, Func<Guid, IReadOnlyList<Grant>> EgressGrants,
     Func<string, bool> ContainsSecret, Func<Destination, Caller, Message, Guid?>? ApproveExport = null);
 
@@ -110,7 +110,7 @@ public sealed class ChannelWorker : IDisposable
     readonly Dictionary<Guid, (Guid Grant, long Revision)> accessPins = [], egressPins = [];
     (Guid Room, Guid Grant, long Revision)? selectedPin;
     string? currentEvent;
-    (string Key, string Digest)? approved;
+    (Guid Approval, Caller Actor, Message Message)? approved;
     readonly SemaphoreSlim gate = new(1);
     long handled, refused, faults, lastFaultTicks;
     volatile bool running;
@@ -263,9 +263,8 @@ public sealed class ChannelWorker : IDisposable
         {
             if (policy.ApproveExport is not { } approve || SecretScreen.Matches(policy.ContainsSecret, message.Content) ||
                 approve(destination, actor, message) is not { } approval || approval == Guid.Empty) return false;
-            string key = ApprovalKey(approval);
-            if (store.FindDelivery(key) is not null) { Audit(message.RoomId, "delivery.approval-used"); return false; }
-            approved = (key, Digest(message.Content));
+            if (store.FindDelivery(ApprovalKey(approval)) is not null) { Audit(message.RoomId, "delivery.approval-used"); return false; }
+            approved = (approval, actor, message);
             return true;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
@@ -280,11 +279,19 @@ public sealed class ChannelWorker : IDisposable
         // Bound to the event being handled; the bridge sends only while handling one.
         string key = currentEvent ?? throw new InvalidOperationException("Unbound channel delivery");
         if (SecretScreen.Matches(policy.ContainsSecret, text)) { Audit(null, "delivery.secret-withheld"); throw new InvalidOperationException("Delivery withheld"); }
-        string digest = Digest(text);
-        // An approved message is claimed under its approval, so the write that allows the one attempt also uses the approval up.
-        if (approved is { } export && export.Digest == digest) key = export.Key;
+        if (approved is { } export && export.Message.Content == text)
+        {
+            // The bridge's last check passes under any approval in the room. This text needs its own, still in force.
+            if (policy.ApproveExport?.Invoke(destination, export.Actor, export.Message) != export.Approval)
+            {
+                Audit(export.Message.RoomId, "delivery.approval-withdrawn");
+                throw new InvalidOperationException("Approval withdrawn");
+            }
+            // Claimed under its approval, so the write that allows the one attempt also uses the approval up.
+            key = ApprovalKey(export.Approval);
+        }
         // Throws if this event or approval already has an attempt: an uncertain delivery is never repeated.
-        store.ClaimDelivery(key, route.Destination.Channel, digest, clock.GetUtcNow());
+        store.ClaimDelivery(key, route.Destination.Channel, Digest(text), clock.GetUtcNow());
         bool sent = false;
         try
         {

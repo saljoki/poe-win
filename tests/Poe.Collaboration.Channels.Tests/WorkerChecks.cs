@@ -420,6 +420,18 @@ internal static class WorkerChecks
                 policy.Allow(Room1);
                 check(await Do(restarted, "show 4") == ChannelResult.Delivered && transport.Sent[^1] == (frames.Creator, message.Content) && State(restarted, kept) == DeliveryState.Sent,
                     lane + ": the unused approval still sends its message");
+
+                // Between the approval and the send another one takes its place, or none does. The room still allows a message.
+                var replaced = policy.Approve(message);
+                var newer = Guid.Empty;
+                policy.AfterApproval = () => { policy.AfterApproval = null; newer = policy.Approve(message); };
+                sent = transport.Sent.Count;
+                check(await Do(restarted, "show 4") == ChannelResult.Unavailable && transport.Sent.Count == sent && State(restarted, replaced) is null && State(restarted, newer) is null &&
+                    restarted.Store.ReadAudit().Any(a => a.Code == "delivery.approval-withdrawn"), lane + ": an approval replaced before the send sends nothing");
+                policy.AfterApproval = () => { policy.AfterApproval = null; policy.Approved.Clear(); };
+                check(await Do(restarted, "show 4") == ChannelResult.Unavailable && transport.Sent.Count == sent && State(restarted, newer) is null, lane + ": an approval that ends before the send sends nothing");
+                policy.Approved[message.MessageId] = newer;
+                check(await Do(restarted, "show 4") == ChannelResult.Delivered && transport.Sent.Count == sent + 1 && State(restarted, newer) == DeliveryState.Sent, lane + ": an approval that did not send is still good");
             }
         }
         finally { Directory.Delete(root, true); }

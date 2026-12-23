@@ -28,8 +28,9 @@ internal sealed record ChannelApproval(Guid ApprovalId, string Digest, DateTimeO
 }
 
 // A room one phone may use, under the short name typed on the phone. Allowing it again issues a new grant, so the
-// creator must select the room again.
-internal sealed record ChannelRoom(string Alias, Guid RoomId, Guid GrantId, bool Status, DateTimeOffset ExpiresUtc, ChannelApproval? Approval = null);
+// creator must select the room again. A build without approvals refuses the member, so it is written only when there is one.
+internal sealed record ChannelRoom(string Alias, Guid RoomId, Guid GrantId, bool Status, DateTimeOffset ExpiresUtc,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ChannelApproval? Approval = null);
 internal sealed record ChannelEntry(ChannelEnrollmentRecord Enrollment, bool Paused, ImmutableArray<ChannelRoom> Rooms);
 
 // rooms\channels.json. It holds no credential, but it does hold the creator's phone or Telegram ID.
