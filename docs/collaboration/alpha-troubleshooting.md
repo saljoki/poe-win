@@ -108,8 +108,9 @@ Stop at once and do not accept. Then:
 
 | You see | What it means | Fix |
 | --- | --- | --- |
-| A room paused with `hostStopped` | The host stopped (or you signed out or rebooted) during a turn. | Read the transcript, then resume. The same slot is tried again with a fresh turn. |
-| A room paused with `turnUnknown` or `recoveredUnknown` | Poe could not confirm how a turn ended. | Read the transcript and the drill summary before resuming. Do not resume on a guess. |
+| A room paused with `hostStopped` | The host stopped while the room was running. | Read the transcript, then resume. A turn that was cancelled is tried again with a fresh turn. |
+| `Rooms host stop was not clean` in the host window | The host could not finish a turn or write a pause in time. | Leave the window open until it closes by itself, then start the host again and read the transcript. See [release.md: Stopping the host](release.md#stopping-the-host). |
+| A room paused with `turnUnknown` or `recoveredUnknown` | Poe could not confirm how a turn ended, for example because the host window was closed, you signed out or Windows restarted during the turn. | Read the transcript and the drill summary before resuming. Do not resume on a guess. |
 | Repeated scheduler warnings in the host window | Another process holds the database, or the store has a problem. | Stop the host, check that no other `PoeWin.exe rooms` runs, then start it again. |
 | `Rooms requires SQLite 3.37.0 or later for STRICT tables.` | Windows' built-in SQLite is too old. | Update Windows 11. The guide needs a current Windows 11 Pro. |
 

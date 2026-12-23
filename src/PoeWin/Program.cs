@@ -493,24 +493,33 @@ internal static class RoomsPilot
     // outcome. The engine cancels a provider call at its turn deadline (at most 720 s); the grace covers its cleanup.
     internal static readonly TimeSpan SettleBound = TimeSpan.FromSeconds(720 + 60);
 
+    // Kestrel stops before the scheduler and waits for its connections. One still open after this is dropped, so that a slow
+    // or silent client leaves the rest of the shutdown budget to the scheduler.
+    internal static readonly TimeSpan DrainLimit = TimeSpan.FromSeconds(5);
+
     // This owner is the only caller of StopAsync. A pump that completes before we stop it,
     // including one whose exception triggered StopApplication, is an unsuccessful service run.
     internal static async Task<int> RunMonitoredAsync(IHost host, BackgroundService pump, TimeSpan? settleBound = null)
     {
         var shutdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var registration = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping
-            .Register(() => shutdown.TrySetResult());
+        var stopping = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
+        using var registration = stopping.Register(() => shutdown.TrySetResult());
         var maintenance = host.Services.GetService<ProjectMemoryRetention>()?.Completion;
-        await host.StartAsync();
+        // A stop can arrive while the host is still starting. It cancels the startup, and with it a scheduler that has already
+        // started. That is a requested stop: what has started is stopped below as usual.
+        try { await host.StartAsync(); }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        bool stoppedWhileStarting = stopping.IsCancellationRequested;
         bool unexpectedMaintenanceStop;
         int exitCode = 0;
         try
         {
-            var execution = pump.ExecuteTask ?? throw new InvalidOperationException("Rooms scheduler did not start.");
+            var execution = pump.ExecuteTask ?? (stoppedWhileStarting ? shutdown.Task
+                : throw new InvalidOperationException("Rooms scheduler did not start."));
             if (maintenance == null) await Task.WhenAny(execution, shutdown.Task);
             else await Task.WhenAny(execution, maintenance, shutdown.Task);
             unexpectedMaintenanceStop = maintenance?.IsCompleted == true;
-            if (execution.IsCompleted)
+            if (execution.IsCompleted && (execution.IsFaulted || !stoppedWhileStarting))
             {
                 Console.Error.WriteLine("Rooms scheduler ended unexpectedly.");
                 exitCode = 1;
@@ -708,11 +717,19 @@ internal static class RoomsPilot
         builder.WebHost.UseKestrel(k => {
             k.AddServerHeader = false;
             k.Limits.MaxRequestBodySize = Wire.MaxFrameBytes;
-            k.Listen(IPAddress.Loopback, options.Port, listener => listener.UseHttps(new HttpsConnectionAdapterOptions {
-                ServerCertificate = server, ClientCertificateMode = ClientCertificateMode.RequireCertificate,
-                SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                ClientCertificateValidation = (peer, _, _) => OperatorConsole.Authorized(peer, options.OperatorCertificate)
-            }));
+            var drained = new CancellationTokenSource();
+            k.ApplicationServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() => drained.CancelAfter(DrainLimit));
+            k.Listen(IPAddress.Loopback, options.Port, listener => {
+                listener.Use(next => async connection => {
+                    using var drop = drained.Token.Register(connection.Abort);
+                    await next(connection);
+                });
+                listener.UseHttps(new HttpsConnectionAdapterOptions {
+                    ServerCertificate = server, ClientCertificateMode = ClientCertificateMode.RequireCertificate,
+                    SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    ClientCertificateValidation = (peer, _, _) => OperatorConsole.Authorized(peer, options.OperatorCertificate)
+                });
+            });
         });
         if (listenerOverride is not null) builder.Services.AddSingleton(listenerOverride);
         builder.Services.AddSingleton<IRoomStore>(_ => OpenRoomStore(data));
@@ -838,57 +855,29 @@ internal static class RoomsPilot
             Task.FromResult(PolicyDecision.Denied);
     }
 
-    internal sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor, ILogger<PilotPump> logger) : BackgroundService
+    internal sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor, ILogger<PilotPump> logger) : RoomsPump(logger)
     {
         public override async Task StartAsync(CancellationToken ct)
         {
             await store.RecoverIncompleteAsync(ct);
             await base.StartAsync(ct);
         }
-        // Amendment 4: stop dispatching (a turn in flight settles as hostStopped), then pause every room still Running so
-        // the host's downtime uses none of its budget. Report the stop as unsuccessful, by throwing, unless both happened:
-        // the scheduler finished and every pause is durable. Anything less is an unclean exit, and the host must say so.
-        public override async Task StopAsync(CancellationToken ct)
+
+        // The host's downtime uses none of a paused room's budget. Written with no cancellation, so that a pause already in
+        // progress at the deadline still lands.
+        protected override async Task PauseRunningRoomsAsync(CancellationToken budget)
         {
-            await base.StopAsync(ct);
-            // base.StopAsync returns when the shutdown budget runs out even if a turn is still settling. That turn has no
-            // durable outcome yet; the scheduler keeps running and settles it when the provider returns.
-            bool finished = ExecuteTask is null || ExecuteTask.IsCompleted;
-            int unpaused = 0;
             Guid? after = null;
             while (true)
             {
                 var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
                 foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
-                    if (!await PauseAsync(room.RoomId, ct)) unpaused++;
-                if (page.Items.Length < RoomApi.MaxPageSize) break;
+                    await engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None);
+                if (page.Items.Length < RoomApi.MaxPageSize) return;
                 after = page.Items[^1].RoomId;
             }
-            if (finished && unpaused == 0) return;
-            logger.LogError(new EventId(5102, "RoomsHostStopUnclean"),
-                "Rooms host stop was not clean: scheduler finished {Finished}, rooms left running {Unpaused}. Treat it as an unclean exit.",
-                finished, unpaused);
-            throw new InvalidOperationException("The Rooms host stop was not clean.");
         }
 
-        // The pause is written with no cancellation, so it is never torn. A busy or briefly unavailable store is retried
-        // within the shutdown budget; each attempt re-reads the room, so a write that landed before an error is not repeated.
-        async Task<bool> PauseAsync(Guid roomId, CancellationToken ct)
-        {
-            for (int attempt = 1; ; attempt++)
-            {
-                try { await engine.PauseForHostStopAsync(actor, roomId, CancellationToken.None); return true; }
-                catch (Exception e) when (e is IOException or ContractException { Code: ErrorCode.Unavailable })
-                {
-                    logger.LogWarning(new EventId(5103, "RoomsHostStopRetry"),
-                        "Rooms host-stop pause could not be written ({Reason}, attempt {Attempt}).",
-                        e is ContractException contract ? contract.Code.ToString() : "IO", attempt);
-                    if (ct.IsCancellationRequested) return false;
-                    try { await Task.Delay(TimeSpan.FromMilliseconds(100), ct); }
-                    catch (OperationCanceledException) { return false; }
-                }
-            }
-        }
         protected override async Task ExecuteAsync(CancellationToken ct)
         {
             int failures = 0;
@@ -907,7 +896,7 @@ internal static class RoomsPilot
                     // Keep prompts, raw store/provider diagnostics and private paths out of the log.
                     failures = Math.Min(failures + 1, 5);
                     delaySeconds = 1 << (failures - 1);
-                    logger.LogWarning(new EventId(5101, "RoomsPumpRetry"),
+                    Logger.LogWarning(new EventId(5101, "RoomsPumpRetry"),
                         "Rooms scheduler pass failed ({Reason}). Retrying in {DelaySeconds}s.",
                         e is ContractException contract ? contract.Code.ToString() : "Unexpected", delaySeconds);
                 }

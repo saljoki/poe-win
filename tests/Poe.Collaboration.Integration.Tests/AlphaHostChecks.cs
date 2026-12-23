@@ -23,7 +23,7 @@ using Poe.Providers;
 using Poe.Usage;
 using PoeWin;
 
-internal static class AlphaHostChecks
+internal static partial class AlphaHostChecks
 {
     const string Prefix = AlphaRoomsEndpoints.Prefix;
     const string Rooms = Prefix + "/rooms";
@@ -69,6 +69,7 @@ internal static class AlphaHostChecks
         await CheckHeldSeatAsync(server, peer, "UsageLimited", TurnStatus.UsageLimited);
         await CheckHeldSeatAsync(server, peer, "AuthRequired", TurnStatus.AuthRequired);
         await CheckStorageLinksAsync(server, peer);
+        await CheckHostStopAsync(server, peer, listener);
         if (listener) await CheckHttpAsync(server, peer, stranger);
     }
 

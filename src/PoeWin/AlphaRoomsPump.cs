@@ -1,11 +1,10 @@
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Poe.Collaboration.Engine.Peer;
 using Poe.Contracts;
 
 namespace PoeWin;
 
-internal sealed class AlphaRoomsPump(AlphaRooms host, Caller owner, ILogger<AlphaRoomsPump> logger) : BackgroundService
+internal sealed class AlphaRoomsPump(AlphaRooms host, Caller owner, ILogger<AlphaRoomsPump> logger) : RoomsPump(logger)
 {
     public override async Task StartAsync(CancellationToken ct)
     {
@@ -39,18 +38,15 @@ internal sealed class AlphaRoomsPump(AlphaRooms host, Caller owner, ILogger<Alph
             {
                 failures = Math.Min(failures + 1, 5);
                 delay = TimeSpan.FromSeconds(1 << (failures - 1));
-                logger.LogWarning("Alpha Rooms scheduler pass failed ({Reason}). Retrying in {DelaySeconds}s.",
+                Logger.LogWarning("Alpha Rooms scheduler pass failed ({Reason}). Retrying in {DelaySeconds}s.",
                     error is ContractException contract ? contract.Code.ToString() : "Unexpected", delay.TotalSeconds);
             }
             await Task.Delay(delay, ct);
         }
     }
 
-    public override async Task StopAsync(CancellationToken ct)
-    {
-        await base.StopAsync(ct);
-        if (ExecuteTask is { IsCompleted: false })
-            throw new InvalidOperationException("The Alpha Rooms scheduler did not settle before shutdown.");
-        await host.PauseForHostStopAsync(ct);
-    }
+    // One transaction pauses the only room that can be active, so the budget's token cannot tear it: a late pause is rolled
+    // back, and the next start records it. The token also bounds the wait for an operator command that holds the service.
+    // A claim that never settled is refused every time and left to startup recovery.
+    protected override Task PauseRunningRoomsAsync(CancellationToken budget) => host.PauseForHostStopAsync(budget);
 }

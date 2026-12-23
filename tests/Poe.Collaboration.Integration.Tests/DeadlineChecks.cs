@@ -64,23 +64,51 @@ internal static class DeadlineChecks
         await StopBetweenTurnsThenRestart(TimeSpan.FromMinutes(10), roomTime);
         await StopBetweenTurnsThenRestart(roomTime + TimeSpan.FromMinutes(1), roomTime);
         await StopUnderWriterContention(released: true);
+        await StopUnderWriterContention(released: true, readers: true);
         await StopUnderWriterContention(released: false);
+        await LateRelease(readers: false);
+        await LateRelease(readers: true);
+        await SpentBudget();
+        await FaultedScheduler();
         await StopPastTheShutdownBudget();
+        await DispatchEndsWithTheStop();
+        await StopDuringStartup(schedulerStarted: false, completes: false);
+        await StopDuringStartup(schedulerStarted: true, completes: false);
+        await StopDuringStartup(schedulerStarted: true, completes: true);
     }
 
-    // Records the pump's host-stop events and signals the first retry.
-    sealed class StopLog : ILogger<RoomsPilot.PilotPump>
+    // Records a pump's host-stop events and signals the first retry and the reported failure.
+    internal sealed class StopLog : ILogger<RoomsPilot.PilotPump>, ILoggerProvider
     {
         internal readonly TaskCompletionSource Retried = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Retries, Unclean;
+        internal bool RefusePassWarnings;
+        public ILogger CreateLogger(string category) => this;
+        public void Dispose() { }
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel level) => true;
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception? e, Func<TState, Exception?, string> format)
         {
             if (id.Id == 5103) { Interlocked.Increment(ref Retries); Retried.TrySetResult(); }
             if (id.Id == 5102) { Interlocked.Increment(ref Unclean); Failed.TrySetResult(); }
+            if (id.Id == 5101 && RefusePassWarnings) throw new InvalidOperationException("fixed fixture");
         }
+
+        // Well inside the 5 s that the store waits for a busy database, so the caller can still release it in the same attempt.
+        internal async Task<bool> ReportedWhileHeld() =>
+            await Task.WhenAny(Failed.Task, Task.Delay(TimeSpan.FromSeconds(2.5))) == Failed.Task;
+    }
+
+    // Another process holds the database: against writers only, or against readers too. Closing the connection releases it.
+    internal static SqliteConnection Hold(string data, bool readers)
+    {
+        var other = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(data, "rooms.sqlite"), Pooling = false }.ToString());
+        other.Open();
+        using var hold = other.CreateCommand();
+        hold.CommandText = readers ? "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;" : "BEGIN IMMEDIATE;";
+        hold.ExecuteNonQuery();
+        return other;
     }
 
     sealed class LifetimeFixture : IHostLifetime
@@ -104,9 +132,10 @@ internal static class DeadlineChecks
     // Codex review of #85: another SQLite writer holds a write transaction while the host stops. A brief hold is waited out
     // within the shutdown budget and the pause lands. A hold that outlasts the budget makes the stop unsuccessful instead of
     // reporting a clean stop with the room still Running.
-    static async Task StopUnderWriterContention(bool released)
+    static async Task StopUnderWriterContention(bool released, bool readers = false)
     {
-        string label = released ? "host stop while another writer briefly holds the database" : "host stop while another writer outlasts the shutdown budget";
+        string label = !released ? "host stop while another writer outlasts the shutdown budget"
+            : $"host stop while another writer briefly {(readers ? "locks" : "holds")} the database";
         var actor = new Caller(Guid.NewGuid());
         var clock = new ControlledTime(DateTimeOffset.UtcNow);
         string data = Integration.PrivateDirectory();
@@ -120,26 +149,25 @@ internal static class DeadlineChecks
                 roomId = room; version = (await store.GetAsync(room, default)).Version;
                 var log = new StopLog();
                 var pump = new RoomsPilot.PilotPump(store, engine, actor, log);
-                using var holder = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(data, "rooms.sqlite"), Pooling = false }.ToString());
-                holder.Open();
-                using var hold = holder.BeginTransaction(deferred: false);
+                using var holder = Hold(data, readers);
                 // The store waits up to 5 s for a busy database on each attempt.
                 using var budget = new CancellationTokenSource(released ? TimeSpan.FromSeconds(60) : TimeSpan.FromSeconds(2));
                 var stopping = pump.StopAsync(budget.Token);
                 if (released)
                 {
-                    await log.Retried.Task.WaitAsync(TimeSpan.FromSeconds(30));
-                    hold.Rollback();
-                    await stopping.WaitAsync(TimeSpan.FromSeconds(30));
+                    await Task.WhenAny(log.Retried.Task, stopping).WaitAsync(TimeSpan.FromSeconds(30));
+                    holder.Close();
+                    Exception? refused = null;
+                    try { await stopping.WaitAsync(TimeSpan.FromSeconds(30)); } catch (ContractException e) { refused = e; }
                     var after = await store.GetAsync(roomId, default);
-                    Check(log.Retries >= 1 && log.Unclean == 0 && after.State == RoomState.Paused &&
+                    Check(refused == null && log.Retries >= 1 && log.Unclean == 0 && after.State == RoomState.Paused &&
                         (await Events(store, roomId))[^1] is { State: RoomState.Paused, Reason: RoomReasons.HostStopped },
                         $"{label}: the pause is retried and lands, and the stop is clean ({log.Retries} retries)");
                     return;
                 }
                 Exception? stopError = null;
                 try { await stopping.WaitAsync(TimeSpan.FromSeconds(30)); } catch (InvalidOperationException e) { stopError = e; }
-                hold.Rollback();
+                holder.Close();
                 Check(stopError != null && log.Unclean == 1 && log.Retries >= 1, $"{label}: the stop is reported unsuccessful, not clean");
             }
             using (var reopened = new SqliteRoomStore(data, clock))
@@ -225,6 +253,177 @@ internal static class DeadlineChecks
         }
         finally { SqliteConnection.ClearAllPools(); Directory.Delete(data, true); }
     }
+
+    // The first attempt is still blocked in the store when the budget runs out, and succeeds soon after.
+    static async Task LateRelease(bool readers)
+    {
+        string label = $"host stop with the database {(readers ? "locked" : "held by another writer")} until just after the budget";
+        var actor = new Caller(Guid.NewGuid());
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            using var store = new SqliteRoomStore(data);
+            var (roomId, engine) = await BetweenTurns(store, actor, TimeProvider.System, []);
+            long version = (await store.GetAsync(roomId, default)).Version;
+            var log = new StopLog();
+            var pump = new RoomsPilot.PilotPump(store, engine, actor, log);
+            using var other = Hold(data, readers);
+            using var budget = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+            var stopping = Task.Run(() => pump.StopAsync(budget.Token));
+            bool reported = await log.ReportedWhileHeld() && !stopping.IsCompleted;
+            other.Close();
+            Exception? stopError = null;
+            try { await stopping.WaitAsync(Bound); } catch (InvalidOperationException e) { stopError = e; }
+            var room = await store.GetAsync(roomId, default);
+            Check(reported, $"{label}: the failure is reported at the deadline, while the store is still blocked");
+            Check(stopError != null && log.Unclean == 1 && log.Retries == 0, $"{label}: the late write does not make the stop clean, and the failure is reported once");
+            Check(room.State == RoomState.Paused && room.Version == version + 1 && (await Events(store, roomId))[^1].Reason == RoomReasons.HostStopped,
+                $"{label}: the write in progress is not torn, and the pause lands once");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    // Another service used the whole budget first. The store is free, so only the deadline can stop a pause from landing.
+    static async Task SpentBudget()
+    {
+        var actor = new Caller(Guid.NewGuid());
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            using var store = new SqliteRoomStore(data);
+            var (roomId, engine) = await BetweenTurns(store, actor, TimeProvider.System, []);
+            long version = (await store.GetAsync(roomId, default)).Version;
+            var log = new StopLog();
+            Exception? stopError = null;
+            try { await new RoomsPilot.PilotPump(store, engine, actor, log).StopAsync(new CancellationToken(true)).WaitAsync(Bound); }
+            catch (InvalidOperationException e) { stopError = e; }
+            Check(stopError != null && log.Unclean == 1 && await store.GetAsync(roomId, default) is { State: RoomState.Running } room && room.Version == version,
+                "host stop with the budget already spent: it is unsuccessful and starts no pause");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    // A scheduler that failed did not finish. There is no Running room at the stop, so only its own state can say so.
+    static async Task FaultedScheduler()
+    {
+        var actor = new Caller(Guid.NewGuid());
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            using var store = new SqliteRoomStore(data);
+            var (roomId, engine) = await BetweenTurns(store, actor, TimeProvider.System, []);
+            // The engine refuses a caller that is not the operator, and the log refuses the pump's warning about it.
+            using var pump = new RoomsPilot.PilotPump(store, engine, new Caller(Guid.NewGuid()), new StopLog { RefusePassWarnings = true });
+            await pump.StartAsync(default);
+            await Task.WhenAny(pump.ExecuteTask!).WaitAsync(Bound);
+            await engine.CommandAsync(actor, roomId, RoomAction.Cancel, new((await store.GetAsync(roomId, default)).Version, Guid.NewGuid()), default);
+            Exception? stopError = null;
+            try { await pump.StopAsync(default).WaitAsync(Bound); } catch (InvalidOperationException e) { stopError = e; }
+            Check(pump.ExecuteTask!.IsFaulted && stopError != null, "a scheduler that failed on its own makes the host stop unsuccessful");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    // Holds every turn until it is cancelled, and then confirms the stop. onCancel runs first, on the thread that cancels.
+    sealed class HeldSeat(IProviderAdapter adapter, TaskCompletionSource<TurnRequest> entered, TaskCompletionSource cancelled, Action? onCancel) : IProviderAdapter
+    {
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => adapter.DiscoverAsync(ct);
+        public Task<ProviderHealth> HealthAsync(CancellationToken ct) => adapter.HealthAsync(ct);
+        public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct)
+        {
+            var held = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            ct.Register(() => onCancel?.Invoke());
+            entered.TrySetResult(request);
+            try { await held; }
+            finally { cancelled.TrySetResult(); }
+            throw new InvalidOperationException("Held fixture unexpectedly resumed.");
+        }
+    }
+
+    // Another hosted service, in place of Kestrel or a channel worker.
+    internal sealed class Neighbour(Func<CancellationToken, Task> start, Func<CancellationToken, Task> stop) : IHostedService
+    {
+        public Task StartAsync(CancellationToken ct) => start(ct);
+        public Task StopAsync(CancellationToken ct) => stop(ct);
+    }
+
+    // Runs the production host with a Running room and a held turn, then reopens the store that the host owned.
+    static async Task<(int? Status, string? Error, Room Room, RoomEvent[] Events, StopLog Log)> ServeWith(Func<IServiceProvider, Neighbour> neighbour,
+        bool neighbourFirst, TaskCompletionSource<TurnRequest> entered, TaskCompletionSource cancelled, bool stopInTurn, Action? onCancel = null)
+    {
+        var actor = new Caller(Guid.NewGuid());
+        var log = new StopLog();
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            Guid roomId; int? status = null; string? error = null;
+            using (var seed = new SqliteRoomStore(data)) (roomId, _) = await BetweenTurns(seed, actor, TimeProvider.System, []);
+            var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+            builder.Services.AddSingleton<IHostLifetime, LifetimeFixture>();
+            builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data));
+            builder.Services.AddSingleton(actor);
+            builder.Services.AddSingleton(sp => Engine(sp.GetRequiredService<IRoomStore>(), actor, TimeProvider.System, [], a => new HeldSeat(a, entered, cancelled, onCancel)));
+            builder.Services.AddSingleton<ILogger<RoomsPilot.PilotPump>>(log);
+            builder.Services.AddSingleton<RoomsPilot.PilotPump>();
+            if (neighbourFirst) builder.Services.AddSingleton<IHostedService>(neighbour);
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<RoomsPilot.PilotPump>());
+            if (!neighbourFirst) builder.Services.AddSingleton<IHostedService>(neighbour);
+            using (var host = builder.Build())
+            {
+                var running = RoomsPilot.RunMonitoredAsync(host, host.Services.GetRequiredService<RoomsPilot.PilotPump>());
+                if (stopInTurn)
+                {
+                    await entered.Task.WaitAsync(Bound);
+                    host.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+                }
+                try { status = await running.WaitAsync(Bound * 3); }
+                catch (Exception e) when (e is InvalidOperationException or OperationCanceledException) { error = e.GetType().Name; }
+            }
+            using var reopened = new SqliteRoomStore(data);
+            return (status, error, await reopened.GetAsync(roomId, default), await Events(reopened, roomId), log);
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    // Kestrel stops before the pump and can wait for an open connection. That must not keep turns running.
+    static async Task DispatchEndsWithTheStop()
+    {
+        const string label = "host stop while another service is still stopping";
+        var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool first = false, reached = false;
+        // The seat's own cancellation callback blocks until the other service is asked to stop.
+        var (status, error, room, events, log) = await ServeWith(_ => new(_ => Task.CompletedTask, async _ =>
+        {
+            stopping.SetResult();
+            first = await Task.WhenAny(cancelled.Task, Task.Delay(Bound)) == cancelled.Task;
+        }), false, entered, cancelled, stopInTurn: true, () => reached = stopping.Task.Wait(Bound));
+        Check(first, $"{label}: the turn in flight is cancelled at once");
+        Check(reached, $"{label}: a slow cancellation does not hold up the other service");
+        Check(status == 0 && log.Unclean == 0 && room.State == RoomState.Paused && events[^1].Reason == RoomReasons.HostStopped &&
+            events.Count(e => e.Kind == EventKind.TurnClaimed) == 1, $"{label}: no other turn starts, the room is Paused/hostStopped and the host exits 0 ({error ?? status.ToString()})");
+    }
+
+    // The stop cancels the startup, and with it a scheduler that has already started. Neither is a failure.
+    static async Task StopDuringStartup(bool schedulerStarted, bool completes)
+    {
+        string label = "stop during startup, " + (!schedulerStarted ? "before the scheduler starts" :
+            completes ? "after the scheduler, with a startup that still completes" : "after the scheduler has started");
+        var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (status, error, room, events, log) = await ServeWith(services => new(async ct =>
+        {
+            if (schedulerStarted) await entered.Task.WaitAsync(Bound, CancellationToken.None);
+            services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+            if (completes) await Task.WhenAny(services.GetRequiredService<RoomsPilot.PilotPump>().ExecuteTask!).WaitAsync(Bound, CancellationToken.None);
+            else if (schedulerStarted) ct.ThrowIfCancellationRequested();
+        }, _ => Task.CompletedTask), !schedulerStarted, entered, cancelled, stopInTurn: false);
+        Check(status == 0 && log.Unclean == 0, $"{label}: the host stops and exits 0 ({error ?? status.ToString()})");
+        Check(room.State == RoomState.Paused && events[^1].Reason == RoomReasons.HostStopped &&
+            events.Count(e => e.Kind == EventKind.TurnClaimed) == (schedulerStarted ? 1 : 0), $"{label}: the running room is Paused/hostStopped");
+    }
+
     static async Task StopBetweenTurnsThenRestart(TimeSpan downtime, TimeSpan roomTime)
     {
         string label = $"host stop between turns, restart after {downtime.TotalMinutes:F0} min";

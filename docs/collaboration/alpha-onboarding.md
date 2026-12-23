@@ -286,13 +286,17 @@ The program opens its own window. If it refuses to start, the window shows the r
 
 **Open** `https://127.0.0.1:8741/collaboration/` in Edge or Chrome on the same machine, in your own account. When the browser asks, choose the **Poe Rooms operator** certificate.
 
-**Stop** the host by closing its window, or by running:
+**Stop** the host by pressing Ctrl+C in its window. A turn that is running is recorded as cancelled, and its room pauses (`hostStopped`). If the window reports `Rooms host stop was not clean`, leave it open until it closes by itself, which can take 13 minutes.
+
+Do not close the window to stop the host, and stop it before you sign out or restart Windows. Each of these ends the host at once, without recording anything. A turn that was running is then recorded as Unknown at the next start. In the Alpha profile that also holds the agent's account. See [release.md: Stopping the host](release.md#stopping-the-host).
+
+If the window does not respond, end the process:
 
 ```powershell
 Get-CimInstance Win32_Process -Filter "Name='PoeWin.exe'" | Where-Object CommandLine -match ' rooms$' | ForEach-Object { Stop-Process -Id $_.ProcessId }
 ```
 
-A turn that is running at the stop is recorded as cancelled, and its room pauses (`hostStopped`). The host also stops when you sign out and when Windows restarts. Start it again with the same command.
+Start the host again with the same command as before.
 
 ## Part D. Synthetic smoke tests (no accounts, no models)
 
