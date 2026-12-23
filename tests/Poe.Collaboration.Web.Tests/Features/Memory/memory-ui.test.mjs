@@ -209,7 +209,7 @@ async function withPage(body) {
   const slot = node('div');
   const all = (root = slot) => [root, ...(root.children ?? []).flatMap(all)];
   const page = {
-    slot, asked: [], fail: false, hold: null,
+    slot, asked: [], fail: false, hold: null, erased: true,
     notes: [], consent: { granted: true, revision: 1 },
     note: (noteId, title, more = {}) => ({
       noteId, title, scope: 'personal', version: 1, kind: 'note', body: `${title} body`, topicKey: null, classification: 'private',
@@ -228,8 +228,8 @@ async function withPage(body) {
       page.asked.push(url);
       if (page.fail) throw new TypeError('Failed to fetch');
       const query = new URL(url, 'https://poe.test').searchParams.get('q') ?? '';
-      const answer = structuredClone(url.endsWith('/state') ? { scopes: ['personal'], consent: page.consent, disclosures: [] }
-        : url.endsWith('/export') ? { notes: page.notes } : page.notes.filter(n => n.title.includes(query)));
+      const answer = structuredClone(url.endsWith('/state') ? { scopes: ['personal'], consent: page.consent, disclosures: [], forgottenTextErased: page.erased }
+        : url.endsWith('/export') ? { exportedUtc: page.asked.length, notes: page.notes } : page.notes.filter(n => n.title.includes(query)));
       if (page.hold && url.includes('/notes')) await page.hold;
       return { ok: true, async json() { return { schemaVersion: 1, data: answer }; } };
     }
@@ -268,6 +268,81 @@ test('a note deleted elsewhere leaves the page at the next workspace refresh, an
   page.consent = { granted: false, revision: 2 };
   await page.refresh();
   assert.match(page.text(), /Revoked/, 'consent withdrawn elsewhere is shown');
+}));
+
+// Each note goes in a way that the list alone does not show: a filter hides it, or the operator's own search reads the list first.
+for (const [name, act] of [
+  ['a note outside the search', async (page, search) => { await search('Second'); }],
+  ['a note that the next search no longer finds', async (page, search, forget) => { forget(); await search(''); }]
+]) test(`the shown export does not keep ${name}`, () => withPage(async (page, open) => {
+  page.notes = [page.note('n1', 'First'), page.note('n2', 'Second')];
+  await open();
+  const search = async text => {
+    page.type(page.find(n => n.name === 'q'), text);
+    page.find(n => n.dataset?.memorySearchForm).on.submit({ preventDefault() {} });
+    await page.settle();
+  };
+  const forget = () => { page.notes = [page.note('n2', 'Second')]; };
+  page.find(n => n.dataset?.action === 'export-personal').on.click();
+  await page.settle();
+  await act(page, search, forget);
+  const kept = page.notes.length === 2;
+  if (kept) {
+    const [drawn] = page.slot.children;
+    await page.refresh();
+    assert.equal(page.slot.children[0], drawn, 'an export that is still right is left alone');
+    assert.match(page.find(n => n.dataset?.exportOutput).textContent, /First body/);
+    forget();
+  }
+  page.fail = true;
+  await page.refresh();
+  assert.ok(page.find(n => n.dataset?.exportOutput), 'a failed check changes nothing');
+  page.fail = false;
+  await page.refresh();
+  assert.doesNotMatch(page.text(), /First/);
+  assert.deepEqual(page.listed(), ['n2']);
+
+  page.asked = [];
+  await page.refresh();
+  assert.ok(!page.asked.some(url => url.endsWith('/export')), 'without a shown export none is asked for');
+}));
+
+test('an export shown while a check is under way is not cleared by it', () => withPage(async (page, open) => {
+  page.notes = [page.note('n1', 'First')];
+  await open();
+  const show = async () => { page.find(n => n.dataset?.action === 'export-personal').on.click(); await page.settle(); };
+  await show();
+  let release;
+  page.hold = new Promise(resolve => { release = resolve; });
+  page.notes = [page.note('n1', 'First', { body: 'Changed' })];
+  await page.refresh();
+  page.hold = null;
+  await show();
+  release();
+  await page.settle();
+  assert.match(page.find(n => n.dataset?.exportOutput).textContent, /Changed/);
+}));
+
+test('the page says so while the text of a deleted note is not erased', () => withPage(async (page, open) => {
+  page.notes = [page.note('n1', 'First')];
+  await open();
+  const notice = () => page.find(n => n.dataset?.memoryStatus === 'notErased');
+  assert.equal(notice(), undefined);
+  const remove = async () => {
+    page.find(n => n.dataset?.selectNote === 'n1').on.click();
+    page.find(n => n.dataset?.action === 'request-delete').on.click();
+    page.find(n => n.dataset?.action === 'confirm-delete').on.click();
+    await page.settle();
+  };
+  page.erased = false;
+  await remove();
+  assert.match(notice().textContent, /not yet erased/);
+  assert.doesNotMatch(page.find(n => n.dataset?.memoryStatus === 'ok').textContent, /permanently/);
+  page.erased = true;
+  await page.refresh();
+  assert.equal(notice(), undefined, 'and stops when a later sweep has erased it');
+  await remove();
+  assert.match(page.find(n => n.dataset?.memoryStatus === 'ok').textContent, /permanently deleted/);
 }));
 
 test('a workspace refresh leaves a half-typed search and an unsaved edit alone', () => withPage(async (page, open) => {

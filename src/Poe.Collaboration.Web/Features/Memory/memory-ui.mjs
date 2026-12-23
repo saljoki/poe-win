@@ -299,21 +299,28 @@ function createController(slotEl, config) {
     return `/notes?${params.toString()}`;
   }
 
-  // A note deleted or expired elsewhere must not stay on this page. Nothing is redrawn while nothing has changed, and a
-  // failed check changes nothing: the next one is seconds away.
+  const requestExport = () => call('/export', { method: 'POST', body: { scope: 'personal' } });
+  // An export without the time it was made.
+  const exportContent = exported => JSON.stringify({ ...exported, exportedUtc: null });
+
+  // A note deleted or expired elsewhere must not stay on this page. A shown export is compared with a new one, because it
+  // holds notes that the list may not. Nothing is redrawn while nothing has changed, and a failed check changes nothing:
+  // the next one is seconds away.
   async function checkForChanges() {
     if (!mounted || checking || state.loading || slotEl.closest?.('[hidden]')) return;
     checking = true;
     const gen = refreshGeneration;
     const scope = state.activeScope;
+    const exported = state.exportJson;
     try {
       const serverState = await call('/state');
       const rawNotes = await call(notesPath(scope, shown));
+      const outdated = exported && exportContent(await requestExport()) !== exportContent(JSON.parse(exported));
       if (!mounted || gen !== refreshGeneration || scope !== state.activeScope) return;
       const notes = Array.isArray(rawNotes) ? rawNotes.filter(n => n && n.scope === scope) : [];
-      if (JSON.stringify([serverState, notes]) === JSON.stringify([state.serverState, state.notes])) return;
+      if (!outdated && JSON.stringify([serverState, notes]) === JSON.stringify([state.serverState, state.notes])) return;
       state.serverState = serverState;
-      state.exportJson = '';
+      if (outdated && state.exportJson === exported) state.exportJson = '';
       showNotes(notes, true);
       render();
     } catch {
@@ -332,6 +339,9 @@ function createController(slotEl, config) {
     // Defense-in-depth: never render rows whose declared scope differs from the active tab.
     showNotes(Array.isArray(rawNotes) ? rawNotes.filter(n => n && n.scope === requestedScope) : [], false);
   }
+
+  // The note is gone, but the host could not yet wipe its text from the file.
+  const notErased = () => state.serverState?.forgottenTextErased === false;
 
   function editing() {
     const n = state.selectedNote;
@@ -499,7 +509,7 @@ function createController(slotEl, config) {
       state.exportJson = '';
       await refreshAll();
       if (!mounted) return;
-      setStatus('Personal note permanently deleted and tombstoned.');
+      setStatus(notErased() ? 'Personal note deleted and tombstoned.' : 'Personal note permanently deleted and tombstoned.');
     } catch (err) {
       if (mounted) setError(err);
     }
@@ -618,10 +628,7 @@ function createController(slotEl, config) {
 
   async function handleExport() {
     try {
-      const exported = await call('/export', {
-        method: 'POST',
-        body: { scope: 'personal' }
-      });
+      const exported = await requestExport();
       if (!mounted) return;
       state.exportJson = JSON.stringify(exported, null, 2);
       setStatus(`Exported ${exported.notes?.length ?? 0} personal note(s).`);
@@ -688,6 +695,12 @@ function createController(slotEl, config) {
     consentRow.append(consentLabel, consentBtn);
     header.append(consentRow);
 
+    if (notErased()) {
+      const notice = el('p', 'Text of a deleted, expired or changed note is not yet erased from the notes file. Another program may be using that file. The host tries again every hour and when it starts.', 'memory-error');
+      notice.setAttribute('role', 'status');
+      notice.dataset.memoryStatus = 'notErased';
+      header.append(notice);
+    }
     if (state.statusMessage) {
       const banner = el('p', state.statusMessage, 'memory-status');
       banner.setAttribute('role', 'status');

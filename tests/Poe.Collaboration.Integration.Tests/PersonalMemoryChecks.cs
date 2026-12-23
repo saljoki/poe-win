@@ -53,6 +53,7 @@ internal static class PersonalMemoryChecks
         }
         using (var rooms = new Rooms(server, peer)) await Disclosures(rooms);
         using (var rooms = new Rooms(server, peer)) await Sweeps(rooms, stranger);
+        using (var rooms = new Rooms(server, peer)) await NotErased(rooms);
         using (var rooms = new Rooms(server, peer)) await Storage(rooms);
     }
 
@@ -145,6 +146,8 @@ internal static class PersonalMemoryChecks
         {
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = File, Pooling = false }.ToString());
             db.Open();
+            // Known here and not to the host, which then cannot rewrite a file that has an index sorted by it.
+            db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
             using var command = db.CreateCommand();
             command.CommandText = text;
             command.ExecuteNonQuery();
@@ -550,6 +553,46 @@ internal static class PersonalMemoryChecks
             sleep.Fire();
             await rooms.Clock.Swept();
             Check(!rooms.OnDisk("Kept body"), "the sweep still wipes them when they expire");
+        });
+    }
+
+    static async Task NotErased(Rooms rooms)
+    {
+        static async Task<bool> Erased(HttpClient http) => (await Send(http, "GET", "/state", 200)).GetProperty("forgottenTextErased").GetBoolean();
+        static string[] Failures(Log log) => [.. log.Lines.Where(l => l.Id.Id == 5130).Select(l => l.Text)];
+        Guid first = Guid.NewGuid(), second = Guid.NewGuid();
+        await rooms.Serve(async (http, _, log) =>
+        {
+            var sleep = await rooms.Clock.Swept();
+            await Consent(http, true);
+            foreach (Guid id in new[] { first, second }) await Send(http, "POST", "/notes", 201, rooms.Note(id, "Title", $"{Secret} body"));
+            rooms.Sql("CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)");
+            Check(await Erased(http), "nothing is left to erase before a note is deleted");
+            Check((await Delete(http, first, 1, 200)).GetProperty("deleted").GetBoolean() && !await Erased(http) && (await Send(http, "GET", Personal, 200)).GetArrayLength() == 1,
+                "a delete that cannot rewrite the file still deletes the note, and the state says that its text is not erased yet");
+            sleep.Fire();
+            sleep = await rooms.Clock.Swept();
+            Check(!await Erased(http) && Failures(log) is [var line] && line.Contains("could not be rewritten") && !line.Contains(Secret) && !line.Contains(first.ToString()),
+                "a sweep that cannot rewrite it either tells the operator");
+            rooms.Sql("DROP TABLE blocker");
+            sleep.Fire();
+            sleep = await rooms.Clock.Swept();
+            Check(await Erased(http) && Failures(log).Length == 1, "the next sweep erases it");
+
+            rooms.Sql("CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)");
+            await Delete(http, second, 1, 200);
+            Check(!await Erased(http), "a second delete is held up in the same way");
+        });
+        await rooms.Serve(async (http, _, log) =>
+        {
+            await rooms.Clock.Swept();
+            Check(!await Erased(http) && Failures(log).Length == 1, "a restart that cannot erase it says so again");
+        });
+        rooms.Sql("DROP TABLE blocker");
+        await rooms.Serve(async (http, _, log) =>
+        {
+            await rooms.Clock.Swept();
+            Check(await Erased(http) && Failures(log).Length == 0 && !rooms.OnDisk(Secret), "the next start erases it");
         });
     }
 

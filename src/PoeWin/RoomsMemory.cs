@@ -9,7 +9,7 @@ namespace PoeWin;
 internal sealed class RoomsMemory : BackgroundService
 {
     internal const string Folder = "personal-memory";
-    // Notes expire by the day. An hourly look costs nothing when there is nothing to wipe, and a wait of a day would grow by
+    // Notes expire by the day. An hourly look costs little when there is nothing to wipe, and a wait of a day would grow by
     // however long the PC sleeps.
     internal static readonly TimeSpan SweepInterval = TimeSpan.FromHours(1);
 
@@ -32,18 +32,23 @@ internal sealed class RoomsMemory : BackgroundService
         Service = new(store, clock);
     }
 
-    // An expired note is hidden at once. This removes it from the file.
+    // An expired note is hidden at once. This removes it from the file. It also wipes text that an earlier change forgot and
+    // could not wipe.
     protected override async Task ExecuteAsync(CancellationToken stopping)
     {
         while (true)
         {
-            try { store.Expire(); }
-            catch (Exception e) when (e is not OutOfMemoryException)
+            string? failure = null;
+            try
             {
-                // The rooms go on. The exception's own text stays out of the log.
-                logger.LogError(new EventId(5130, "PersonalMemorySweep"),
-                    "Personal memory could not wipe expired notes ({Reason}). Retrying in {RetryMinutes} minutes.", e.GetType().Name, SweepInterval.TotalMinutes);
+                store.Expire();
+                if (!store.ForgottenTextErased) failure = "the file could not be rewritten";
             }
+            catch (Exception e) when (e is not OutOfMemoryException) { failure = e.GetType().Name; }
+            // The rooms go on. The exception's own text stays out of the log.
+            if (failure is not null)
+                logger.LogError(new EventId(5130, "PersonalMemorySweep"),
+                    "Personal memory could not wipe expired or deleted notes ({Reason}). Retrying in {RetryMinutes} minutes.", failure, SweepInterval.TotalMinutes);
             await Task.Delay(SweepInterval, clock, stopping);
         }
     }

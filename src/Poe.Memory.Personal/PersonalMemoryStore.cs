@@ -71,6 +71,8 @@ public sealed class PersonalMemoryStore : IDisposable
         try
         {
             InitializeSchema(isFileBacked: !string.Equals(dataSource, ":memory:", StringComparison.OrdinalIgnoreCase));
+            // Also finishes for a process that stopped after it forgot some text and before it wiped the file.
+            WipeLocked();
         }
         catch
         {
@@ -121,8 +123,8 @@ public sealed class PersonalMemoryStore : IDisposable
         using (var pragma = Connection.CreateCommand())
         {
             pragma.CommandText = isFileBacked
-                ? "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;"
-                : "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;";
+                ? "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;"
+                : "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;";
             pragma.ExecuteNonQuery();
         }
 
@@ -140,6 +142,9 @@ public sealed class PersonalMemoryStore : IDisposable
             throw new InvalidOperationException("Personal memory requires SQLite synchronous=EXTRA.");
         if (ReadPragmaInt("foreign_keys") != 1)
             throw new InvalidOperationException("Personal memory requires SQLite foreign_keys=ON.");
+        // A wipe copies every note. That copy must not go to a temporary file outside the private directory.
+        if (ReadPragmaInt("temp_store") != 2)
+            throw new InvalidOperationException("Personal memory requires SQLite temp_store=MEMORY.");
         if (isFileBacked)
         {
             using var modeCheck = Connection.CreateCommand();
@@ -243,6 +248,8 @@ public sealed class PersonalMemoryStore : IDisposable
                     PRIMARY KEY(owner_operator_id, idempotency_key)
                 ) STRICT;
 
+                {WipeOwedTable}
+
                 PRAGMA application_id={ApplicationId};
                 PRAGMA user_version={SchemaVersion};
                 """;
@@ -257,9 +264,71 @@ public sealed class PersonalMemoryStore : IDisposable
             // Ensure FTS5 secure-delete is enabled even on pre-existing v1 stores.
             cmd.CommandText = "INSERT INTO personal_words(personal_words, rank) VALUES('secure-delete', 1);";
             cmd.ExecuteNonQuery();
+            // A store from before this record may already hold text that it was told to forget.
+            if (Number("SELECT count(*) FROM sqlite_schema WHERE name = 'wipe_owed'") == 0)
+            {
+                cmd.CommandText = WipeOwedTable + OweWipe;
+                cmd.ExecuteNonQuery();
+            }
         }
 
         tx.Commit();
+    }
+
+    // secure_delete overwrites a row that is freed. It does not reach every copy: SQLite can leave an older one behind when
+    // it moves rows between pages, and the search index can keep a deleted word to mark where one of its pages begins. A
+    // change that forgets text therefore records, in its own transaction, that a wipe is owed. The record outlasts a crash
+    // or a refusal, and the next such change, Expire or open pays it.
+    const string WipeOwedTable = "CREATE TABLE wipe_owed(singleton INTEGER PRIMARY KEY CHECK(singleton = 1)) STRICT;";
+    const string OweWipe = "INSERT OR IGNORE INTO wipe_owed VALUES(1);";
+
+    void CommitAndWipeLocked(SqliteTransaction tx, bool forgot = true)
+    {
+        if (forgot)
+        {
+            using var owe = Command(OweWipe);
+            owe.Transaction = tx;
+            owe.ExecuteNonQuery();
+        }
+        tx.Commit();
+        WipeLocked();
+    }
+
+    bool WipeOwedLocked()
+    {
+        using var owed = Command("SELECT EXISTS(SELECT 1 FROM wipe_owed)");
+        return Convert.ToInt64(owed.ExecuteScalar()) != 0;
+    }
+
+    // Writes the search index and then the whole file again from the notes that are left.
+    void WipeLocked()
+    {
+        try
+        {
+            if (!WipeOwedLocked()) return;
+            using var wipe = Command("INSERT INTO personal_words(personal_words) VALUES('rebuild'); VACUUM; DELETE FROM wipe_owed;");
+            // Another program may be reading the file. The change itself is made, so its caller does not wait long for this.
+            wipe.CommandTimeout = 2;
+            wipe.ExecuteNonQuery();
+        }
+        catch (SqliteException) { }
+    }
+
+    /// <summary>
+    /// False while the file may still hold text that was deleted, expired or replaced, because another connection is using
+    /// it or the disk refused. The note itself is gone. The next change that forgets text, <see cref="Expire"/> and the next
+    /// open try again.
+    /// </summary>
+    public bool ForgottenTextErased
+    {
+        get
+        {
+            lock (gate)
+            {
+                RequireActiveStore();
+                return !WipeOwedLocked();
+            }
+        }
     }
 
     DateTimeOffset NowUtc()
@@ -543,7 +612,7 @@ public sealed class PersonalMemoryStore : IDisposable
                 throw new ContractException(ErrorCode.Conflict);
             ForgetReceiptsLocked(tx, update.NoteId);
 
-            tx.Commit();
+            CommitAndWipeLocked(tx);
             return InspectLocked(caller.ActorId, update.NoteId)
                 ?? throw new InvalidOperationException("Updated note missing after commit.");
         }
@@ -630,6 +699,8 @@ public sealed class PersonalMemoryStore : IDisposable
                 supersede.Transaction = tx;
                 if (supersede.ExecuteNonQuery() != 1)
                     throw new ContractException(ErrorCode.Conflict);
+                // The note may have won an earlier conflict, and the reason given then is overwritten here.
+                ForgetReceiptsLocked(tx, item.NoteId);
             }
 
             // Enforce complete conflict resolution: no unaccounted active sibling may remain on winningTopic.
@@ -683,7 +754,7 @@ public sealed class PersonalMemoryStore : IDisposable
                 RecordReceiptLocked(tx, owner, recordKey, "resolve", resolution.WinningNoteId, requestDigest, nowIso);
             }
 
-            tx.Commit();
+            CommitAndWipeLocked(tx);
             return InspectLocked(caller.ActorId, resolution.WinningNoteId)
                 ?? throw new InvalidOperationException("Resolved note missing after commit.");
         }
@@ -724,7 +795,7 @@ public sealed class PersonalMemoryStore : IDisposable
             tombstone.ExecuteNonQuery();
             ForgetReceiptsLocked(tx, noteId);
 
-            tx.Commit();
+            CommitAndWipeLocked(tx);
         }
     }
 
@@ -1186,13 +1257,14 @@ public sealed class PersonalMemoryStore : IDisposable
                 deleteCmd.Transaction = tx;
                 expired = deleteCmd.ExecuteNonQuery();
             }
+            int receipts;
             using (var orphans = Command("DELETE FROM idempotency_receipts WHERE note_id NOT IN (SELECT id FROM personal_notes)"))
             {
                 orphans.Transaction = tx;
-                orphans.ExecuteNonQuery();
+                receipts = orphans.ExecuteNonQuery();
             }
 
-            tx.Commit();
+            CommitAndWipeLocked(tx, forgot: expired + receipts > 0);
             return expired;
         }
     }
