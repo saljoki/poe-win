@@ -249,6 +249,33 @@ internal static partial class TransportChecks
                 File.CreateSymbolicLink(link, target);
                 var revoked = ChannelEnrollment.Revoke(new ChannelSecretName(ChatChannel.Telegram, "rooms-telegram"), secrets, link);
                 check(revoked.Reason == "cursor-failed" && File.Exists(target), lane + ": revocation refuses a linked cursor and deletes nothing through it");
+                string linked = Path.Combine(dir, "linked");
+                Directory.CreateSymbolicLink(linked, dir);
+                check(ChannelEnrollment.Revoke(new ChannelSecretName(ChatChannel.Telegram, "rooms-telegram"), secrets, Path.Combine(linked, "missing", "a.cursor")).Reason == "cursor-failed",
+                    lane + ": revocation refuses a missing folder under a linked one");
+            }
+            foreach (string path in new[] { "", "relative.cursor" })
+                check(ChannelEnrollment.Revoke(new ChannelSecretName(ChatChannel.Telegram, "rooms-telegram"), secrets, path).Reason == "cursor-failed",
+                    lane + ": revocation reports a path it cannot use");
+            if (OperatingSystem.IsWindows())
+            {
+                // The removal itself, as if the folder had changed after the first checks.
+                string state = Path.Combine(dir, "state"), copy = Path.Combine(dir, "copy"), inside = Path.Combine(state, "telegram.cursor"), outside = Path.Combine(copy, "telegram.cursor");
+                foreach (string file in new[] { inside, outside }) { Directory.CreateDirectory(Path.GetDirectoryName(file)!); File.WriteAllBytes(file, new byte[128]); }
+                static bool Refused(Action action) { try { action(); return false; } catch (IOException) { return true; } }
+                using (var folder = TransportCursor.OpenFolder(state))
+                {
+                    check(Refused(() => Directory.Move(state, state + "-moved")) && Directory.Exists(state), lane + ": the state folder cannot be replaced during the removal");
+                    using (var file = TransportCursor.OpenFile(outside))
+                        check(Refused(() => TransportCursor.Remove(folder, file, "telegram.cursor")), lane + ": a cursor opened in another folder is refused");
+                    using (var file = TransportCursor.OpenFile(inside))
+                        TransportCursor.Remove(folder, file, "telegram.cursor");
+                }
+                check(File.Exists(outside) && !File.Exists(inside), lane + ": only the cursor in the held folder is removed");
+                using (new FileStream(outside, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    check(Refused(() => TransportCursor.Delete(outside)), lane + ": a cursor that a transport still holds is not removed");
+                File.SetAttributes(outside, FileAttributes.ReadOnly);
+                check(TransportCursor.Delete(outside) && !File.Exists(outside), lane + ": a read-only cursor is removed");
             }
         }
         finally { Directory.Delete(dir, true); }

@@ -61,12 +61,15 @@ An administrator manages the channels from an elevated console on the Rooms mach
 | `PoeWin.exe rooms-channel allow telegram <short-name> <room-id> <days> [--status]` | Lets that phone select one room and reply to it for 1 to 30 days. `--status` also lets it receive the room's state. Restart the host after adding a short name or moving one to another room; until then that name is refused |
 | `PoeWin.exe rooms-channel deny telegram <short-name>` | Removes one room at once |
 | `PoeWin.exe rooms-channel pause telegram`, or `resume` | Refuses every command until resumed. A pause also ends the phone's room selection, so select the room again after resuming |
-| `PoeWin.exe rooms-channel revoke telegram` | Stop the host first. Removes the enrollment, the credential and the polling position. Always available |
+| `PoeWin.exe rooms-channel revoke telegram` | Stop the host first. Removes the enrollment, then the credential and the polling position. Always available. `cursor-failed` means the position is still there: the host still runs, or a link or folder stands in place of the file or its folder. Nothing outside `channels` is touched. Clear the cause and run it again |
 | `PoeWin.exe rooms-channel status` | Shows the enrollment, allowed short names and the host's last report. No account, phone or room ID |
 
 Use `whatsapp` in place of `telegram` for the other channel.
 
-Channels need a stricter `rooms` folder than the rest of the pilot. Administrators must own it, and it must admit exactly one ordinary user account, the Rooms host, besides SYSTEM and Administrators. That account may read the folder and create subdirectories in it, but must not have Full control, or permission to delete what the folder contains, change its access or take ownership. Remove any deny rule. The commands and the host both check this, and refuse if the host account could change `channels.json` or a credential.
+Channels need a stricter `rooms` folder than the rest of the pilot. Administrators must own it, and it must admit exactly one ordinary user account, the Rooms host, besides SYSTEM and Administrators. That account may read the folder and create subdirectories in it, but must not have Full control, or permission to delete what the folder contains, change its access or take ownership.
+
+- **Commands and host:** both refuse a folder, `channels.json` or credential that Administrators do not own, that admits any other account, or that the host account could change or replace.
+- **Commands only:** the folder must also name the host clearly, because the commands go on to give that account access. They refuse a folder with any deny rule, with no ordinary account or a group in its place, or whose account cannot open the folder itself. Remove deny rules. The host does not look for them: one can only take access away from it.
 
 The files are all under that folder:
 

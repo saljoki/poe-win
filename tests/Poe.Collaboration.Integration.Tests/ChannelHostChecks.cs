@@ -46,6 +46,7 @@ internal static class ChannelHostChecks
         Settings();
         await Reports();
         await Commands();
+        await Cleanup();
         await Host(server, peer);
         if (OperatingSystem.IsWindows()) WindowsAccess();
         else Console.WriteLine("SKIP channels: machine DPAPI and folder access need Windows");
@@ -473,6 +474,89 @@ internal static class ChannelHostChecks
         finally { Directory.Delete(home, true); }
     }
 
+    // The state folder belongs to the host account, and an administrator runs revoke. Whatever stands in the folder's or the
+    // position's place, revoke removes nothing outside it and never reports a position it left behind as removed.
+    static async Task Cleanup()
+    {
+        string home = Integration.PrivateDirectory();
+        try
+        {
+            string root = Path.Combine(home, "rooms"), copy = Path.Combine(home, "older-copy");
+            RoomsFolder(root);
+            var files = Files(root);
+            var store = new ChannelSecretFiles(files.Secrets, files.Check, Flip, Flip);
+            string cursor = files.Cursor(ChatChannel.Telegram), kept = files.Store(ChatChannel.Telegram), other = Path.Combine(copy, Path.GetFileName(cursor));
+            Directory.CreateDirectory(copy);
+            File.WriteAllText(other, "older");
+
+            async Task Revoke(string what, bool clean, Action arrange)
+            {
+                files.Prepare();
+                files.Save(ChannelSettings.Empty.With(ChatChannel.Telegram, new(Record(), false, [])));
+                arrange();
+                var output = new StringWriter();
+                int code = await new ChannelCommands(files, store, () => throw new InvalidOperationException("asked"), output,
+                    () => throw new InvalidOperationException("asked"), false).ExecuteAsync(["revoke", "telegram"]);
+                Check(clean ? code == 0 && !output.ToString().Contains("cursor-failed") : code == 1 && output.ToString() == "telegram: cursor-failed" + Environment.NewLine,
+                    "revoke with " + what + (clean ? " succeeds" : " reports that the position was not removed"));
+                Check(files.Load().Channels.IsEmpty, "revoke with " + what + " removes the enrollment first");
+                Check(File.ReadAllText(other) == "older" && Directory.EnumerateFileSystemEntries(copy).Count() == 1, "revoke with " + what + " leaves the other copy alone");
+            }
+            void Replace(string path, Action put)
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) Unlink(path);
+                else if (Directory.Exists(path)) Directory.Delete(path, true);
+                else File.Delete(path);
+                put();
+            }
+
+            await Revoke("a saved position", true, () => { File.WriteAllText(cursor, "position"); File.WriteAllText(kept, "claims"); });
+            Check(!File.Exists(cursor) && File.ReadAllText(kept) == "claims", "revoke removes the position and keeps the claims");
+            await Revoke("no position", true, () => { });
+            await Revoke("no state folder", true, () => Replace(files.State, () => { }));
+
+            await Revoke("a linked state folder", false, () => Replace(files.State, () => LinkFolder(files.State, copy)));
+            Unlink(files.State);
+            string empty = Path.Combine(home, "empty");
+            Directory.CreateDirectory(empty);
+            await Revoke("a linked state folder that holds no position", false, () => Replace(files.State, () => LinkFolder(files.State, empty)));
+            Unlink(files.State);
+            await Revoke("a state folder linked to nothing", false, () => Replace(files.State, () => { LinkFolder(files.State, empty); Directory.Delete(empty); }));
+            Unlink(files.State);
+            await Revoke("a file in place of the state folder", false, () => Replace(files.State, () => File.WriteAllText(files.State, "file")));
+            File.Delete(files.State);
+
+            await Revoke("a folder in place of the position", false, () => Directory.CreateDirectory(cursor));
+            Check(Directory.Exists(cursor), "revoke leaves a folder in place of the position alone");
+            Directory.Delete(cursor);
+            await Revoke("a linked position", false, () => File.CreateSymbolicLink(cursor, other));
+            File.Delete(cursor);
+            await Revoke("a position linked to nothing", false, () => File.CreateSymbolicLink(cursor, Path.Combine(copy, "missing")));
+            File.Delete(cursor);
+            await Revoke("a linked folder in place of the position", false, () => LinkFolder(cursor, copy));
+            Unlink(cursor);
+            await Revoke("a position again", true, () => File.WriteAllText(cursor, "position"));
+            Check(!File.Exists(cursor), "revoke removes the position once nothing stands in its way");
+        }
+        finally { Directory.Delete(home, true); }
+    }
+
+    // A junction on Windows, which an ordinary account can create.
+    static void LinkFolder(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows()) { Directory.CreateSymbolicLink(link, target); return; }
+        using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/d", "/c", "mklink", "/J", link, target])
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+        made.StandardOutput.ReadToEnd();
+        made.WaitForExit();
+        if (made.ExitCode != 0 || (File.GetAttributes(link) & FileAttributes.ReparsePoint) == 0) throw new InvalidOperationException("The junction was not created.");
+    }
+
+    static void Unlink(string link)
+    {
+        if (OperatingSystem.IsWindows()) Directory.Delete(link); else File.Delete(link);
+    }
+
     static void MakePrivate(string path)
     {
         if (!OperatingSystem.IsWindows()) { Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); return; }
@@ -809,6 +893,16 @@ internal static class ChannelHostChecks
             });
             Check(Value(store, Telegram) == Token && files.Load().Channels.Length == 1, "the credential and configuration are unchanged");
 
+            // Why revoke distrusts the state folder: the host account can put something else in its place.
+            AsOrdinaryHost(() =>
+            {
+                Directory.Delete(files.State, true);
+                Directory.CreateDirectory(files.State);
+            });
+            Check(!File.Exists(files.Health), "an ordinary host account can replace its own state folder");
+            Directory.Delete(files.State, true);
+            files.Prepare();
+
             // What an administrator or an earlier version may have left behind. Each is refused by the commands and by the host.
             FileSystemAccessRule Allow(FileSystemRights rights, bool folder) =>
                 new(user, rights, folder ? Inside : InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow);
@@ -873,6 +967,16 @@ internal static class ChannelHostChecks
         NoHost("a group is not accepted as the host account", Rule(users, FileSystemRights.ReadAndExecute));
         NoHost("an account that is only denied is not the host", Rule(me, Harmless, type: AccessControlType.Deny));
         NoHost("an account that is both allowed and denied is not the host", Rule(me, FileSystemRights.ReadAndExecute), Rule(me, Harmless, type: AccessControlType.Deny));
+        // The guide says that the host itself does not look for deny rules.
+        string mixed = RoomsFolder();
+        try
+        {
+            new DirectoryInfo(mixed).SetAccessControl((DirectorySecurity)Access(true, null, Rule(me, FileSystemRights.ReadAndExecute), Rule(me, Harmless, type: AccessControlType.Deny)));
+            AsOrdinaryHost(() => Check(ChannelFiles.ForHost(mixed).Load().Channels.IsEmpty, "the host itself accepts a rooms folder with a harmless deny rule"));
+            new DirectoryInfo(mixed).SetAccessControl((DirectorySecurity)Access(true, null, Rule(me, FileSystemRights.ReadAndExecute), Rule(service, FileSystemRights.Read)));
+            AsOrdinaryHost(() => Refuses<UnauthorizedAccessException>(() => ChannelFiles.ForHost(mixed).Load(), "the host itself refuses a rooms folder that admits a second account"));
+        }
+        finally { Directory.Delete(mixed, true); }
         NoHost("an account admitted only to what is inside is not the host", Rule(me, FileSystemRights.ReadAndExecute, PropagationFlags.InheritOnly));
         NoHost("an account that cannot open the folder is not the host", Rule(me, FileSystemRights.ReadAttributes));
     }
