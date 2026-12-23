@@ -171,7 +171,7 @@ internal static class ClaudeWindowsCapture
         long mark = HighWater();
         var probe = await new WindowsAttendedRunner(ordinaryTokenOnly: false).ProbeAsync(launch, default);
         var login = AttendedLoginProbe.Read(NativeFamily.Claude, probe.ExitCode, probe.Stdout, probe.Stderr, probe.Overflow, RandomNumberGenerator.GetBytes(32));
-        Require(Flushed(mark, Canary), "windows capture: the Security log has recorded past the probe");
+        Require(Drained(mark), "windows capture: the Security log has recorded past the probe");
         int blocked = BlockedSince(mark, "claude.exe").Length;
         Console.WriteLine($"NOTE probe exit {probe.ExitCode}, stdout {probe.Stdout.Length} bytes, stderr {probe.Stderr.Length} bytes");
         // Codex review of #206, finding 2: only the safe signed-out schema is kept, with no path. Any other field, a nested value

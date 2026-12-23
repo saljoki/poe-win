@@ -237,7 +237,7 @@ internal static class CodexWindowsCapture
             identity.User!.Value, arguments, []), default);
         Require(probe.Stop is null, "windows capture: the production runner starts the pinned client's login probe");
         var login = AttendedLoginProbe.Read(NativeFamily.Codex, probe.ExitCode, probe.Stdout, probe.Stderr, probe.Overflow, RandomNumberGenerator.GetBytes(32));
-        Require(Flushed(mark, canary), "windows capture: the Security log has recorded past the probe");
+        Require(Drained(mark), "windows capture: the Security log has recorded past the probe");
         Console.WriteLine($"NOTE probe exit {probe.ExitCode}, stdout {probe.Stdout.Length} bytes, stderr {probe.Stderr.Length} bytes, read as {login.State}");
         return new JsonObject
         {

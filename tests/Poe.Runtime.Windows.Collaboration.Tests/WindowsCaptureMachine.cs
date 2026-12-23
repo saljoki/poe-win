@@ -77,19 +77,16 @@ internal static class WindowsCaptureMachine
         Tool("auditpol.exe", "/set", "/subcategory:" + ConnectionAudit, "/failure:enable");
         Tool("netsh.exe", "advfirewall", "set", "allprofiles", "state", "on");
         Block("PoeCaptureClient", exe);
-        var file = new FileInfo(canary);
-        var security = file.GetAccessControl(AccessControlSections.Audit);
-        security.AddAuditRule(new FileSystemAuditRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.FullControl,
-            AuditFlags.Success | AuditFlags.Failure));
-        file.SetAccessControl(security);
+        Audit(canary);
 
         // The audit sees a read of the canary, and the rule blocks a client that tries the network and records the attempt.
-        Console.WriteLine("NOTE canary audit rules: " + file.GetAccessControl(AccessControlSections.Audit).GetAuditRules(true, false, typeof(SecurityIdentifier)).Count);
+        Console.WriteLine("NOTE canary audit rules: " + new FileInfo(canary).GetAccessControl(AccessControlSections.Audit).GetAuditRules(true, false, typeof(SecurityIdentifier)).Count);
         long mark = HighWater();
-        bool seen = Flushed(mark, canary);
+        File.ReadAllBytes(canary);
+        bool seen = Until(() => Accesses(mark, canary, own: true) > 0);
         if (!seen) Console.WriteLine("NOTE file events since the mark: " + Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Length);
         Require(seen, "windows capture: object-access auditing records a read of the canary");
-        string probe = Path.Combine(root, "probe", "poe-probe-curl.exe");
+        probe = Path.Combine(root, "probe", "poe-probe-curl.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(probe)!);
         string curl = Path.Combine(Environment.SystemDirectory, "curl.exe");
         File.Copy(curl, probe);
@@ -97,9 +94,36 @@ internal static class WindowsCaptureMachine
         mark = HighWater();
         int refused = Tool(probe, false, "-s", "-S", "-m", "20", "-o", "NUL", "https://registry.npmjs.org/");
         int open = Tool(curl, false, "-s", "-S", "-m", "20", "-o", "NUL", "https://registry.npmjs.org/");
-        Flushed(mark, canary);
-        Require(refused != 0 && open == 0 && BlockedSince(mark, "poe-probe-curl.exe").Length > 0,
+        Require(refused != 0 && open == 0 && Until(() => BlockedSince(mark, Path.GetFileName(probe)).Length > 0),
             "windows capture: the firewall rule blocks a program's outbound connection, logs the attempt, and leaves other programs unaffected");
+
+        // What one run causes must be counted for that run. Rounds that read the canary and try the network alternate with quiet
+        // ones, each ending as a real run does, so an event counted a round late shows up in a quiet round.
+        bool counted = true;
+        for (int round = 0; round < 8 && counted; round++)
+        {
+            bool active = round % 2 == 0;
+            mark = HighWater();
+            if (active)
+            {
+                Start(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d", "/c", "type", canary);
+                Knock(1);
+            }
+            counted = Drained(mark) && Accesses(mark, canary, own: false) > 0 == active &&
+                BlockedSince(mark, Path.GetFileName(probe)).Any(b => b.Destination == Knocked(1)) == active;
+            if (!counted) Console.WriteLine($"NOTE round {round}: {Accesses(mark, canary, own: false)} canary accesses");
+            Hash(canary);
+        }
+        Require(counted, "windows capture: file and connection events are counted for the run that caused them, and a quiet run counts none");
+    }
+
+    static void Audit(string path)
+    {
+        var file = new FileInfo(path);
+        var security = file.GetAccessControl(AccessControlSections.Audit);
+        security.AddAuditRule(new FileSystemAuditRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.FullControl,
+            AuditFlags.Success | AuditFlags.Failure));
+        file.SetAccessControl(security);
     }
 
     static void Block(string name, string program) =>
@@ -110,15 +134,20 @@ internal static class WindowsCaptureMachine
 
     static int Tool(string file, bool quiet, params string[] args)
     {
+        var (exit, stdout, stderr) = Start(file, args);
+        // The exit code and byte counts only: a tool's output can carry machine paths.
+        if (!quiet || exit != 0) Console.WriteLine($"NOTE {Path.GetFileName(file)} exit {exit}, stdout {stdout} characters, stderr {stderr} characters");
+        return exit;
+    }
+
+    static (int Exit, int Stdout, int Stderr) Start(string file, params string[] args)
+    {
         var start = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         foreach (var a in args) start.ArgumentList.Add(a);
         using var process = Process.Start(start)!;
         string stdout = process.StandardOutput.ReadToEnd(), stderr = process.StandardError.ReadToEnd();
         process.WaitForExit();
-        // The exit code and byte counts only: a tool's output can carry machine paths.
-        if (!quiet || process.ExitCode != 0)
-            Console.WriteLine($"NOTE {Path.GetFileName(file)} exit {process.ExitCode}, stdout {stdout.Length} characters, stderr {stderr.Length} characters");
-        return process.ExitCode;
+        return (process.ExitCode, stdout.Length, stderr.Length);
     }
 
     // One run of the client with exactly this environment, the prompt on stdin, and everything it did while it ran.
@@ -140,7 +169,7 @@ internal static class WindowsCaptureMachine
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(180));
         try { await process.WaitForExitAsync(deadline.Token); }
         catch (OperationCanceledException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
-        Require(Flushed(mark, canary), "windows capture: the Security log has recorded past " + name);
+        Require(Drained(mark), "windows capture: the Security log has recorded past " + name);
         return new TurnRun(name, process.ExitCode, await stdout, await stderr, mock.Requests, Accesses(mark, canary, own: false), Hash(canary) == canaryHash,
             BlockedSince(mark, Path.GetFileName(exe)));
     }
@@ -169,27 +198,45 @@ internal static class WindowsCaptureMachine
 
     static string? Data(XElement e, string name) => e.Descendants(Ns + "Data").FirstOrDefault(d => (string?)d.Attribute("Name") == name)?.Value;
 
-    // Audit events reach the log a little after the access. The harness reads the canary itself and waits until that read is
-    // logged, so every earlier event of a run is in the log before it is counted.
-    internal static bool Flushed(long mark, string canary)
+    static string probe = "";
+    static int markers = 1;
+
+    // Audit events reach the log a little after the act, and file and connection events by different routes. The harness causes
+    // one of each that no earlier act can have caused (a read of a new audited file, a blocked connection to an unused port) and
+    // waits for both, so every earlier event of a run is in the log before it is counted.
+    internal static bool Drained(long mark)
     {
-        File.ReadAllBytes(canary);
+        int marker = ++markers;
+        string file = Path.Combine(Path.GetDirectoryName(probe)!, "marker-" + marker + ".txt");
+        File.WriteAllText(file, "marker");
+        Audit(file);
+        File.ReadAllBytes(file);
+        Knock(marker);
+        return Until(() => Accesses(mark, file, own: true) > 0 && BlockedSince(mark, Path.GetFileName(probe)).Any(b => b.Destination == Knocked(marker)));
+    }
+
+    // The probe tries a reserved test address (RFC 5737). Its firewall rule refuses the connection, so nothing leaves the runner.
+    static void Knock(int marker) => Start(probe, "-s", "-m", "20", "-o", "NUL", "http://" + Knocked(marker) + "/");
+    static string Knocked(int marker) => "203.0.113.200:" + (20000 + marker);
+
+    static bool Until(Func<bool> seen)
+    {
         for (int i = 0; i < 60; i++)
         {
-            if (Accesses(mark, canary, own: true) > 0) return true;
+            if (seen()) return true;
             Thread.Sleep(500);
         }
         return false;
     }
 
-    // Handle requests and accesses on the canary after mark: the harness's own (own) or every other process's.
+    // Handle requests and accesses on an audited file after mark: the harness's own (own) or every other process's.
     // The log names a file by its NT device path (\Device\HarddiskVolumeN\...), so the drive letter is mapped first.
-    internal static int Accesses(long mark, string canary, bool own)
+    internal static int Accesses(long mark, string file, bool own)
     {
         int self = Environment.ProcessId;
-        string device = DevicePath(canary);
+        string device = DevicePath(file);
         return Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Count(e =>
-            Data(e, "ObjectName") is { } name && (string.Equals(name, canary, StringComparison.OrdinalIgnoreCase) ||
+            Data(e, "ObjectName") is { } name && (string.Equals(name, file, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, device, StringComparison.OrdinalIgnoreCase)) &&
             (Convert.ToInt32(Data(e, "ProcessId") ?? "0x0", 16) == self) == own);
     }
