@@ -19,8 +19,12 @@ SQLite persists opaque enrollment, agent, provider and operator IDs, a SHA-256 f
 
 ## Compatibility and integration
 
-The default participation limit is two. The constructor supports a bounded larger limit for contract fixtures. The three-seat fixture exercises independently enrolled agents, including two sharing one provider. The existing v1 Room API still enforces its two-seat contract. The host consumes the local roster in process.
+The default participation limit is two. The constructor accepts two to eight, the contract's `RoomSpec.MaxSeats`, and refuses any other limit. The Alpha and synthetic rooms use three. The desktop Roundtable uses two. The existing v1 Room API still enforces its two-seat contract. The host consumes the local roster in process.
 
-C26 must publish and review the negotiated participant ceiling, revision types and public errors. C27 must apply the actual ceiling when it composes this component. C15 owns scheduling. Before dispatch C28/C27 must authenticate the caller and reauthorize the exact principal, project, room, turn, identity, capabilities and current approvals. An inventory revision captures operator changes. Entitlement, health and room-specific grants must be checked again at dispatch. No native enrollment, paid fallback, model call, host route or UI control is activated by this component.
+The limit counts the seats in one roster. It does not count enrolled agents and is never stored. An inventory with more than eight agents opens as before, keeps every agent enrolled, and can offer any of them to a room of up to eight.
+
+The [v2 contract](../specs/rooms-v2-contract.md) also defines `AgentDescriptor` and `IAgentRegistry`. No product code uses them, so the inventory does not implement them. The Alpha and synthetic rooms build C28's `AgentPolicyPin` instead. It has the same identity digest, and also carries the terms, billing and isolation that policy needs. The host makes the pin from the observed registration, the entry's current revision, and its own capability codes and account reference. The inventory does not hold those last two. Before each turn, policy compares the pin's digest and revision with those recorded when the room was admitted.
+
+C15 owns scheduling. Before dispatch C28/C27 must authenticate the caller and reauthorize the exact principal, project, room, turn, identity, capabilities and current approvals. An inventory revision captures operator changes. Entitlement, health and room-specific grants must be checked again at dispatch. No native enrollment, paid fallback, model call, host route or UI control is activated by this component.
 
 Run the offline suite with `dotnet run --project tests/Poe.AgentRegistry.Tests -c Release`. It uses a temporary database, existing synthetic adapters and deterministic provider doubles.

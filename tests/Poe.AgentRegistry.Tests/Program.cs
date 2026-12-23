@@ -3,11 +3,13 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 using Poe.AgentRegistry;
 using Poe.Contracts;
+using Poe.Contracts.V2;
 using Poe.Providers;
 
 var tests = new (string Name, Func<Fixture, Task> Run)[] {
     ("enrollment, immutable identity, bounded pages and audited revisions", Enrollment),
     ("three participants, room-local roles and two-seat compatibility", Rosters),
+    ("the contract's seat ceiling bounds a roster, not the inventory", Ceiling),
     ("only the authenticated operator manages the registry", Authorization),
     ("stale identities and forged or unentitled capabilities fail closed", Forged),
     ("host revocation prevents all adapter probes and database writes", RevokedBeforeContact),
@@ -98,6 +100,40 @@ static async Task Rosters(Fixture f)
         [seats[0].Participant, seats[1].Participant], RoomLimits.Pilot, Classification.NonSensitive);
     create.Validate();
     await Reject(ErrorCode.TooLarge, () => { (create with { Participants = [.. seats.Select(x => x.Participant)] }).Validate(); return Task.CompletedTask; });
+}
+
+static async Task Ceiling(Fixture f)
+{
+    using var db = f.Open();
+    AgentInventory Limited(int limit) => new(db, f.Caller.ActorId, f.Resolve, Fixture.ContainsCredential, limit);
+    foreach (int limit in new[] { 1, RoomSpec.MaxSeats + 1, 100 })
+        try
+        {
+            _ = Limited(limit);
+            throw new InvalidOperationException($"A participant limit of {limit} was accepted.");
+        }
+        catch (ArgumentException) { }
+
+    // More agents than one room can seat. Each stays enrolled, enabled and available to some room.
+    var seats = new List<AgentSelection>();
+    while (seats.Count <= RoomSpec.MaxSeats)
+    {
+        var (a, b, c) = await f.Three();
+        foreach (var entry in new[] { a, b, c }) seats.Add(Seat(await f.Enable(entry)));
+    }
+    var registry = Limited(RoomSpec.MaxSeats);
+    var entries = registry.List(f.Caller, null, 100);
+    Assert(entries.Count == seats.Count && entries.All(e => e.Enabled));
+    foreach (var full in new[] { seats.Take(RoomSpec.MaxSeats), seats.TakeLast(RoomSpec.MaxSeats) })
+    {
+        var roster = await registry.PrepareRosterAsync(f.Caller, Guid.NewGuid(), [.. full], default);
+        new RoomSpec(roster.RoomId, null, "Full room", StrategyRef.Roundtable,
+            [.. roster.Seats.Select(s => new Seat(s.Participant.AgentId, s.Participant.Role, s.ExpectedRevision))],
+            new(1, RoomSpec.MaxSeats + 1, 60, 600, 32768), Classification.NonSensitive, "fixture.v2", 1, []).ValidateNew();
+    }
+    await Reject(ErrorCode.InvalidInput, () => registry.PrepareRosterAsync(f.Caller, Guid.NewGuid(),
+        [.. seats.Take(RoomSpec.MaxSeats + 1)], default));
+    Assert(registry.List(f.Caller, null, 100).SequenceEqual(entries));
 }
 
 static async Task Authorization(Fixture f)

@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
 using Poe.Contracts;
+using Poe.Contracts.V2;
 
 namespace Poe.AgentRegistry;
 
@@ -17,8 +18,6 @@ public sealed record AuditEntry(long Sequence, Guid ActorId, Guid AgentId, long 
 
 public sealed class AgentInventory
 {
-    // Local resource ceiling pending the reviewed C26 participant negotiation.
-    const int MaxPreparedParticipants = 100;
     readonly RegistryStore store;
     readonly Guid operatorId;
     readonly Func<Guid, HostEnrollment?> resolve;
@@ -29,7 +28,7 @@ public sealed class AgentInventory
         Func<string, bool> containsCredential, int maxParticipants = 2, int minParticipants = 2)
     {
         if (operatorId == Guid.Empty || operatorId == Message.SystemSenderId ||
-            maxParticipants is < 2 or > MaxPreparedParticipants || minParticipants is < 1 or > 2)
+            maxParticipants is < 2 or > RoomSpec.MaxSeats || minParticipants is < 1 or > 2)
             throw new ArgumentException("An operator identity and a bounded participant limit are required.");
         this.operatorId = operatorId;
         this.resolve = resolve ?? throw new ArgumentNullException(nameof(resolve));
