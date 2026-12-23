@@ -53,6 +53,8 @@ internal static class OllamaAdmissionChecks
         var agent = new AgentRegistration(Guid.NewGuid(), Guid.NewGuid(), LocalProvider.Model, [], "local.ollama", true, Entitlement.Permitted);
         var project = Guid.NewGuid();
         var fx = new FixturePolicyService(grantAuthority: grants, projectId: project, boundAgentId: agent.AgentId);
+        using var decisions = new PolicyDecisionChecks.Fixture();
+        var policy = new RecordedPolicyEngine(fx.Engine, decisions.Log, fx.Clock);
         var now = fx.Clock.GetUtcNow();
         const string screened = "-----BEGIN PRIVATE KEY-----";
         var role = context == "role" ? screened : "author";
@@ -83,7 +85,7 @@ internal static class OllamaAdmissionChecks
             "S-1-5-21-1-2-3-1002", new('e', 64), new('a', 64), new('b', 64), 81920, 512);
         var config = new OllamaEnrollmentRecord(1, installation, pin);
         var runtime = new RuntimeCapabilityAdvertisement("fixture.local", 1, [PolicyCapabilities.NetworkEgress]);
-        OllamaTurnAdmission Admission(UsageLedger ledger, bool enabled = true, bool egress = true) => new(rooms, fx.Engine, ledger,
+        OllamaTurnAdmission Admission(UsageLedger ledger, bool enabled = true, bool egress = true) => new(rooms, policy, ledger,
             policies, fx.Coordinator, fx.Operator.ActorId, turn, runtime, egress ? [PolicyCapabilities.NetworkEgress] : [], enabled, fx.Clock);
         var gate = Admission(usage);
         OllamaAdmission? Inspect() => gate.Inspect(agent.AgentId, turn.TurnId, digest);
@@ -123,7 +125,7 @@ internal static class OllamaAdmissionChecks
         Check(Admission(usage, enabled: false).Inspect(agent.AgentId, turn.TurnId, digest) == null &&
             Admission(usage, egress: false).Inspect(agent.AgentId, turn.TurnId, digest) == null,
             "a disabled exercise or missing configured egress capability refuses the approved fixture");
-        var absentRuntime = new OllamaTurnAdmission(rooms, fx.Engine, usage, policies, fx.Coordinator, fx.Operator.ActorId,
+        var absentRuntime = new OllamaTurnAdmission(rooms, policy, usage, policies, fx.Coordinator, fx.Operator.ActorId,
             turn, null!, [PolicyCapabilities.NetworkEgress], true, fx.Clock);
         Check(absentRuntime.Inspect(agent.AgentId, turn.TurnId, digest) == null, "missing runtime evidence cannot fall back to the enrollment ceiling");
         if (OperatingSystem.IsWindows())
@@ -162,8 +164,8 @@ internal static class OllamaAdmissionChecks
                      new PrincipalBinding(fx.Operator, PrincipalRole.Operator, [project], CanApproveActions: true)],
                     [new DestinationRule(OllamaTurnAdmission.Destination, kind, Classification.NonSensitive,
                         RequiresEgressIsolation: false, Approved: true)]);
-                var destinationGate = new OllamaTurnAdmission(rooms, new CapabilityPolicyEngine(options, grants, fx.Clock),
-                    usage, policies, fx.Coordinator, fx.Operator.ActorId, turn, runtime, [PolicyCapabilities.NetworkEgress], true, fx.Clock);
+                var destinationGate = new OllamaTurnAdmission(rooms,
+                    new RecordedPolicyEngine(new CapabilityPolicyEngine(options, grants, fx.Clock), decisions.Log, fx.Clock), usage, policies, fx.Coordinator, fx.Operator.ActorId, turn, runtime, [PolicyCapabilities.NetworkEgress], true, fx.Clock);
                 bool managed = kind == DestinationKind.LocalManagedOllamaGateway;
                 Check(destinationGate.IsCurrent(admitted) == managed, $"managed gateway admission checks the {kind} policy rule");
             }
@@ -177,7 +179,7 @@ internal static class OllamaAdmissionChecks
                 Write(approvalPath, consent);
                 if (Inspect() is null) throw new InvalidOperationException("FAIL eligibility reset after " + name);
             }
-            OllamaTurnAdmission With(TurnRequest t, string dir) => new(rooms, fx.Engine, usage, dir, fx.Coordinator, fx.Operator.ActorId, t, runtime, [PolicyCapabilities.NetworkEgress], true, fx.Clock);
+            OllamaTurnAdmission With(TurnRequest t, string dir) => new(rooms, policy, usage, dir, fx.Coordinator, fx.Operator.ActorId, t, runtime, [PolicyCapabilities.NetworkEgress], true, fx.Clock);
             var tampered = turn with { Context = turn.Context with { Messages = [message with { Content = "a different disclosure" }] } };
             CheckAndReset("tampered engine request", With(tampered, policies).Inspect(agent.AgentId, turn.TurnId, digest) == null);
             void RefuseEnrollment(OllamaEnrollmentRecord cfg, string name)
@@ -260,8 +262,16 @@ internal static class OllamaAdmissionChecks
         Write(approvalPath, consent with { OutputTokens = 18 });
         Check(Inspect() == null && !gate.ReserveFixtureDispatch(admitted), "increasing the approved output independently invalidates disclosure");
         Write(approvalPath, consent with { Decision = consent.Decision with { DecidedBy = fx.Coordinator.ActorId } });
+        long asked = decisions.Last;
         Check(Inspect() == null, "the host coordinator cannot impersonate the approving operator");
+        Check(decisions.Log.Read(asked) is [{ Kind: PolicyDecisionKind.Egress, Outcome: PolicyOutcome.Permitted },
+            { Kind: PolicyDecisionKind.Approval, Outcome: PolicyOutcome.Unauthorized, Reason: "policy.approver_unauthorized" } approvalRow] &&
+            (approvalRow.ActorId, approvalRow.RoomId, approvalRow.TurnId, approvalRow.AgentId) == (fx.Coordinator.ActorId, room.RoomId, turn.TurnId, agent.AgentId),
+            "the egress decision and the refused approval are both recorded");
         Write(approvalPath, consent);
+        asked = decisions.Last;
+        Check(Inspect() is not null && decisions.Log.Read(asked) is [{ Kind: PolicyDecisionKind.Egress }, { Kind: PolicyDecisionKind.Approval, Reason: "policy.approval_valid" }],
+            "an admission is recorded as one egress decision and one approval");
         Write(enrollmentPath, config with { PolicyPin = pin with { Isolation = IsolationTier.ReadOnlyPilotSeat } });
         Check(Inspect() == null, "a pilot seat cannot issue a managed local dispatch");
         Write(enrollmentPath, config with { Installation = installation with { LicenseSha256 = new('c', 64) } });
@@ -302,5 +312,7 @@ internal static class OllamaAdmissionChecks
         long rev2 = grants.CurrentRevision(room.RoomId, agent.AgentId);
         Write(approvalPath, new OllamaTurnConsent(1, room.Version, 17, fx.Approve(OllamaTurnAdmission.Subject(config, room, digest, turn.TurnId, 17, rev2), TimeSpan.FromMinutes(5))));
         Check(rev2 != rev && Inspect() is { } regranted && regranted.Permit == admitted.Permit && !gate.IsCurrent(admitted), "re-approved grant revision");
+        PolicyDecisionChecks.Execute(Path.Combine(decisions.Folder, HostPolicy.DecisionFile), "DROP TABLE decisions");
+        Check(Inspect() == null, "an admission that cannot be recorded is refused");
     }
 }

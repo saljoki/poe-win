@@ -9,6 +9,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
+using Poe.Policy;
 using Poe.Tools.Host;
 using PoeWin;
 
@@ -135,7 +136,8 @@ internal static class SyntheticExtensionChecks
             MessageKind.Question, null, null, now, SyntheticWorkspace.Brief, [], "host.synthetic", Visibility.Room);
         var turn = new TurnRequest(room.RoomId, Guid.NewGuid(), planner.AgentId, 1, TurnPurpose.Synthesis,
             RoomMode.Roundtable, planner.Role, new([brief], false, null), now.AddSeconds(10), [Capability.StructuredResponse]);
-        var tools = new SyntheticToolTurn(directory, dispatch.Owner, room, registration, planner.ExpectedEnrollmentRevision, TimeProvider.System);
+        using var decisions = new PolicyDecisionChecks.Fixture();
+        var tools = new SyntheticToolTurn(directory, dispatch.Owner, room, registration, planner.ExpectedEnrollmentRevision, decisions.Log, TimeProvider.System);
         try
         {
             await tools.ReadBriefAsync(turn, brief, dispatch.ClaimVersion, () => dispatch.ClaimVersion + 1, default);
@@ -146,6 +148,9 @@ internal static class SyntheticExtensionChecks
         var events = receipts.ReadAudit().Where(row => row.TurnId == turn.TurnId).Select(row => row.Code).ToArray();
         Check(events.Contains("read.denied") && events.Contains("session.closed") && !events.Contains("read.claimed"),
             "a stale synthetic turn is audited, receives no read receipt and closes its token");
+        Check(decisions.Log.Read() is { Count: > 0 } rows && rows.All(r => r is { Kind: PolicyDecisionKind.Tool, Outcome: PolicyOutcome.StaleRevision,
+            Reason: "policy.room_version_stale" } && r.TurnId == turn.TurnId && r.RoomId == room.RoomId && r.AgentId == planner.AgentId),
+            "the decision log says why the stale turn read nothing");
     }
 
     static IEnumerable<RouteEndpoint> Routes(WebApplication host) => ((IEndpointRouteBuilder)host).DataSources

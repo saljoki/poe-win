@@ -243,8 +243,9 @@ internal static class SavedSessionChecks
         var seat = room.Spec.Seats[0];
         var registration = room.Enrollments[seat.AgentId].Approved;
         var now = DateTimeOffset.UtcNow;
+        using var decisions = new PolicyDecisionChecks.Fixture();
         SyntheticSavedSessions Open(Caller caller, AgentRegistration agent, TimeSpan life) =>
-            new(folder, caller, room.Spec, agent, seat.ExpectedEnrollmentRevision, now + life, TimeProvider.System);
+            new(folder, caller, room.Spec, agent, seat.ExpectedEnrollmentRevision, decisions.Log, now + life, TimeProvider.System);
         var binding = new SessionBinding(registration.ProviderId, SyntheticSavedSessions.Account, seat.AgentId, room.Spec.RoomId, "fixture.synthetic");
         var good = new ResumeAuthorization(binding, Guid.NewGuid(), new(Guid.NewGuid(), room.Spec.RoomId, seat.AgentId, 1, now.AddMinutes(5)));
         using (var saved = Open(owner, registration, TimeSpan.FromMinutes(5)))

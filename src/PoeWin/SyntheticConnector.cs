@@ -22,12 +22,15 @@ internal sealed class SyntheticConnector : IConnectorTransport, ISecretVaultGate
     readonly RoomSpec room;
     readonly Guid project;
     readonly AgentPolicyPin pin;
+    readonly SqlitePolicyDecisionLog decisions;
     readonly TimeProvider clock;
 
-    internal SyntheticConnector(Caller owner, RoomSpec room, AgentRegistration registration, long enrollmentRevision, TimeProvider clock)
+    internal SyntheticConnector(Caller owner, RoomSpec room, AgentRegistration registration, long enrollmentRevision,
+        SqlitePolicyDecisionLog decisions, TimeProvider clock)
     {
         this.owner = owner;
         this.room = room;
+        this.decisions = decisions;
         this.clock = clock;
         project = room.ProjectId ?? throw new ContractException(ErrorCode.Denied);
         if (room.Classification != Classification.NonSensitive || registration.ExecutionProfile != "fixture.synthetic" ||
@@ -48,18 +51,16 @@ internal sealed class SyntheticConnector : IConnectorTransport, ISecretVaultGate
         if (turn.RoomId != room.RoomId || turn.AgentId != pin.AgentId || turn.Purpose != TurnPurpose.Synthesis)
             throw new ContractException(ErrorCode.Denied);
 
-        PrincipalBinding operatorBinding = new(owner, PrincipalRole.Operator, [project], CanApproveActions: true);
         var grants = new InMemoryGrantAuthority();
-        var policy = new CapabilityPolicyEngine(new(PolicyProfile.V2BoundedExtension, room.PolicyVersion, owner.ActorId, [operatorBinding],
-            [new(Descriptor.DestinationId, DestinationKind.ExternalProvider, room.Classification, RequiresEgressIsolation: true, Approved: true)]),
-            grants, clock);
+        var policy = HostPolicy.Engine(decisions, owner, project, room.PolicyVersion, grants, clock,
+            new DestinationRule(Descriptor.DestinationId, DestinationKind.ExternalProvider, room.Classification, RequiresEgressIsolation: true, Approved: true));
         grants.Issue(new(room.RoomId, turn.TurnId, pin.AgentId), Capabilities,
             [new(ResourceKind.Tool, $"connector.{Descriptor.ConnectorId}.{Resource}", ResourceEffect.Read, project),
              new(ResourceKind.Destination, Descriptor.DestinationId, ResourceEffect.Export)], room.PolicyVersion, turn.DeadlineUtc);
 
         // The gateway, its catalogue and every grant last for this turn only.
         var gateway = new ConnectorGateway(new(Enabled: true, MaxPageSize: 1, MaxOutputBytes: ConnectorFeatureOptions.AbsoluteMinOutputBytes),
-            new([owner.ActorId], [operatorBinding]), policy, this, this, clock);
+            new([owner.ActorId], [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)]), policy, this, this, clock);
         string source = Descriptor.AllowedSources.Single();
         // Not an owner's decision about a real connector: it names this room's own random ID and lasts for one turn.
         const string reference = "https://github.com/saljoki/poe-win/issues/126";

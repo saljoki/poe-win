@@ -64,9 +64,10 @@ test('room: invariants that stop a mislabelled, misattributed or impossible room
     r => { r.state = 'completed'; }, r => { r.allowedActions = ['launch']; }, r => { r.allowedActions = ['pause', 'pause']; },
     r => { r.disagreements[0].agentId = AGENTS.c; }, r => { r.revision = 0; }, r => { r.brief = 'x'.repeat(4097); }, r => { r.title = ''; },
     r => { r.reason = 'Paused By Host'; }, r => { r.deadlineUtc = 'soon'; }, r => { r.synthesis = 5; }, r => { r.participants[0].role = ''; },
-    r => { delete r.updatedAtUtc; }, r => { r.mode = 'Round Table'; }
+    r => { delete r.updatedAtUtc; }, r => { r.mode = 'Round Table'; }, r => { r.refusal = 'The note says no.'; }
   ];
   for (const change of breaks) { const r = room(); change(r); invalid(() => parseRoom(r, ROOM, syntheticCatalog())); }
+  const refused = room(); refused.refusal = 'policy.budget_exhausted'; parseRoom(refused, ROOM);
   const done = room(); done.state = 'completed'; done.allowedActions = []; parseRoom(done, ROOM);
   const draft = room(); draft.state = 'draft'; draft.deadlineUtc = null; draft.brief = ''; parseRoom(draft, ROOM);
   invalid(() => parseRoomList([room(), room()]));

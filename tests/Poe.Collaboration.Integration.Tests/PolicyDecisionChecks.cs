@@ -1,0 +1,160 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Poe.Collaboration.Engine;
+using Poe.Collaboration.Web;
+using Poe.Contracts;
+using Poe.Policy;
+using Poe.Usage;
+using PoeWin;
+
+// Every answer the host gets from policy is in data/policy-decisions.sqlite, and the host does nothing it could not record.
+internal static class PolicyDecisionChecks
+{
+    static void Check(bool value, string name)
+    {
+        if (!value) throw new InvalidOperationException("FAIL " + name);
+        Console.WriteLine("PASS " + name);
+    }
+
+    // A log of its own, for a check that builds one part of the host by hand.
+    internal sealed class Fixture : IDisposable
+    {
+        internal string Folder { get; } = Integration.PrivateDirectory();
+        internal SqlitePolicyDecisionLog Log { get; }
+        internal long Last => (long)Execute(Path.Combine(Folder, HostPolicy.DecisionFile), "SELECT coalesce(max(seq), 0) FROM decisions")!;
+        internal Fixture() => Log = HostPolicy.OpenLog(Folder);
+        public void Dispose() { Log.Dispose(); Directory.Delete(Folder, true); }
+    }
+
+    // What an operator could do to the file by hand while the host runs.
+    internal static object? Execute(string path, string sql)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = sql;
+        return command.ExecuteScalar();
+    }
+
+    internal static IReadOnlyList<PolicyDecisionRow> Rows(string data)
+    {
+        using var log = HostPolicy.OpenLog(data);
+        return log.Read();
+    }
+
+    sealed class Counted(IProviderAdapter inner, Action called) : IProviderAdapter
+    {
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => inner.DiscoverAsync(ct);
+        public Task<ProviderHealth> HealthAsync(CancellationToken ct) => inner.HealthAsync(ct);
+        public Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct) { called(); return inner.InvokeAsync(request, ct); }
+    }
+
+    internal static async Task Run(X509Certificate2 server, X509Certificate2 peer)
+    {
+        string root = Integration.PrivateDirectory();
+        var pin = peer.GetCertHashString(HashAlgorithmName.SHA256);
+        var owner = new Caller(new Guid(Convert.FromHexString(pin).AsSpan(0, 16)));
+        RoomsPilot.Options Options(RoomsPilot.FeatureOptions? features) => new(true, 18741, server.GetCertHashString(HashAlgorithmName.SHA256), pin,
+            ConfigVersion: 2, Features: features);
+        try
+        {
+            string plain = Path.Combine(root, "plain");
+            await using (var host = await RoomsPilot.BuildAsync(Options(null), server, plain))
+                _ = host.Services.GetRequiredService<RoomService>();
+            Check(File.Exists(Path.Combine(plain, "rooms.sqlite")) && !File.Exists(Path.Combine(plain, HostPolicy.DecisionFile)),
+                "with every feature off the host creates no decision log");
+
+            string data = Path.Combine(root, "data"), file = Path.Combine(data, HostPolicy.DecisionFile);
+            var everything = Options(new(SyntheticRoom: true, Artifacts: true, Tools: true, LiveSessions: true, SavedSessions: true, Connectors: true));
+            Guid room;
+            await using (var host = await RoomsPilot.BuildAsync(everything, server, data))
+            {
+                var workspace = (SyntheticWorkspace)host.Services.GetRequiredService<IWorkspaceProvider>();
+                var overview = await workspace.GetOverviewAsync(owner, default);
+                room = overview.Rooms.Single().RoomId;
+                var log = host.Services.GetRequiredService<SqlitePolicyDecisionLog>();
+                var rows = log.Read();
+                Guid planner = overview.Agents[0].AgentId;
+                Check(rows.Where(r => r.Kind == PolicyDecisionKind.Turn).Select(r => r.AgentId!.Value).SequenceEqual([.. overview.Agents.Select(a => a.AgentId), planner]) &&
+                    rows.Where(r => r.Kind == PolicyDecisionKind.Turn).DistinctBy(r => r.TurnId).Count() == 4, "each of the four turns is one recorded decision");
+                Check(new[] { PolicyDecisionKind.Tool, PolicyDecisionKind.Egress, PolicyDecisionKind.Session }.All(kind => rows.Any(r => r.Kind == kind && r.AgentId == planner)) &&
+                    rows.Count(r => r.Kind == PolicyDecisionKind.Session) == 2, "the tool, connector and saved-session questions are recorded too");
+                Check(rows.All(r => r.Outcome == PolicyOutcome.Permitted && r.GrantRevision > 0 && r.RoomId == room && r.ActorId == owner.ActorId && r.TurnId is not null &&
+                    r.PolicyVersion == SyntheticWorkspace.PolicyVersion), "every row names the operator, room, turn, policy version and grant revision");
+
+                var live = workspace.Live!;
+                string digest = System.Text.Json.JsonSerializer.SerializeToElement(live.Overview(owner)).GetProperty("proposal").GetProperty("bindingDigest").GetString()!;
+                var session = await live.LaunchAsync(owner, live.Confirm(owner, digest).ApprovalId, default);
+                await live.ReconnectAsync(owner, session.SessionId, session.Revision, default);
+                Check(log.Read(rows[^1].Sequence) is { Count: >= 2 } asked && asked.All(r => r is { Kind: PolicyDecisionKind.Session, Outcome: PolicyOutcome.Permitted } && r.RoomId == room),
+                    "launching and reconnecting an interactive session are recorded");
+            }
+            long last = Rows(data)[^1].Sequence;
+            await using (await RoomsPilot.BuildAsync(Options(new(SyntheticRoom: true)), server, data)) { }
+            var after = Rows(data);
+            Check(after.Where(r => r.Sequence <= last).Select(r => r.RoomId).Distinct().SequenceEqual([room]) &&
+                after.Where(r => r.Sequence > last).Select(r => r.Kind).SequenceEqual(Enumerable.Repeat(PolicyDecisionKind.Turn, 4)),
+                "a restarted host keeps the earlier decisions and adds its own");
+            if (!OperatingSystem.IsWindows())
+                Check(File.GetUnixFileMode(file) == (UnixFileMode.UserRead | UnixFileMode.UserWrite), "only the host account can read the decision log");
+
+            await Refusals(root, Options(new(SyntheticRoom: true)), server);
+            foreach (var features in new RoomsPilot.FeatureOptions[] { new(SyntheticRoom: true), new(AlphaRoom: true) })
+                await Damaged(root, features, Options(features), server);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    static async Task Refusals(string root, RoomsPilot.Options options, X509Certificate2 server)
+    {
+        foreach (var (name, reason, recorded, break_) in new (string, string, bool, Action<string, SyntheticDispatchContext>)[]
+        {
+            ("spent", "policy.budget_exhausted", true, (_, c) => c.Usage.Reserve(Guid.NewGuid(), new(c.Spec.ProjectId!.Value, c.Spec.RoomId,
+                c.Enrollments[c.Work.Item.To].Approved.ProviderId), 400)),
+            ("unwritable", RecordedPolicyEngine.Unrecorded, false, (file, _) => Execute(file, "DROP TABLE decisions"))
+        })
+        {
+            string data = Path.Combine(root, name);
+            int dispatched = 0, called = 0;
+            Guid refused = Guid.Empty;
+            long open = -1;
+            string? message = null;
+            try
+            {
+                await using var host = await RoomsPilot.BuildAsync(options, server, data, syntheticHooks: new(Decorate: inner => new Counted(inner, () => called++),
+                    BeforeDispatch: context =>
+                    {
+                        if (++dispatched != 2) return;
+                        refused = context.Work.Item.ItemId;
+                        break_(Path.Combine(data, HostPolicy.DecisionFile), context);
+                    }, AfterSettlement: (_, usage, _) => open = usage.OpenReservations));
+            }
+            catch (InvalidOperationException error) { message = error.Message; }
+            Check(message == $"The synthetic room did not complete. A turn was refused: {reason}." && dispatched == 2 && called == 1,
+                $"a turn that policy refuses never reaches its agent, and the operator is told why ({reason})");
+            Check(open == (recorded ? 1 : 0), $"the refused turn reserves nothing ({reason})");
+            if (recorded)
+                Check(Rows(data) is [{ Outcome: PolicyOutcome.Permitted }, { Kind: PolicyDecisionKind.Turn, Outcome: PolicyOutcome.Denied } row] && row.Reason == reason && row.TurnId == refused,
+                    "the refusal is on disk although the host did not start");
+        }
+    }
+
+    static async Task Damaged(string root, RoomsPilot.FeatureOptions features, RoomsPilot.Options options, X509Certificate2 server)
+    {
+        string name = features.AlphaRoom ? "alpha" : "synthetic", data = Path.Combine(root, "damaged-" + name), file = Path.Combine(data, HostPolicy.DecisionFile);
+        RoomsPilot.CreatePrivateDirectory(new(data));
+        HostPolicy.OpenLog(data).Dispose();
+        Execute(file, "DROP TRIGGER decisions_no_update; PRAGMA journal_mode=DELETE;");
+        byte[] altered = File.ReadAllBytes(file);
+        int called = 0;
+        bool refused = false;
+        try
+        {
+            await using var host = await RoomsPilot.BuildAsync(options, server, data, syntheticHooks: new(Decorate: inner => new Counted(inner, () => called++)));
+        }
+        catch (InvalidDataException error) { refused = error.Message == "The policy decision log was altered."; }
+        Check(refused && called == 0 && altered.SequenceEqual(File.ReadAllBytes(file)), $"the {name} host does not start on an altered decision log, and leaves it as it was");
+    }
+}

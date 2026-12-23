@@ -19,14 +19,16 @@ internal sealed class SyntheticToolTurn
     readonly Caller owner;
     readonly RoomSpec room;
     readonly AgentPolicyPin pin;
+    readonly SqlitePolicyDecisionLog decisions;
     readonly TimeProvider clock;
     readonly string directory;
 
     internal SyntheticToolTurn(string directory, Caller owner, RoomSpec room, AgentRegistration registration,
-        long enrollmentRevision, TimeProvider clock)
+        long enrollmentRevision, SqlitePolicyDecisionLog decisions, TimeProvider clock)
     {
         this.owner = owner;
         this.room = room;
+        this.decisions = decisions;
         this.clock = clock;
         this.directory = directory;
         project = room.ProjectId ?? throw new ContractException(ErrorCode.Denied);
@@ -48,8 +50,7 @@ internal sealed class SyntheticToolTurn
             throw new ContractException(ErrorCode.Denied);
 
         var grants = new InMemoryGrantAuthority();
-        var policy = new CapabilityPolicyEngine(new(PolicyProfile.V2BoundedExtension, room.PolicyVersion, owner.ActorId,
-            [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)], []), grants, clock);
+        var policy = HostPolicy.Engine(decisions, owner, project, room.PolicyVersion, grants, clock);
         var binding = new TurnBinding(owner, room.RoomId, project, pin.AgentId, pin.ProviderId, turn.TurnId, room.PolicyVersion);
         string messageId = brief.MessageId.ToString("D");
         var read = new ToolRequest(Tool, room.RoomId, pin.AgentId, turn.TurnId,

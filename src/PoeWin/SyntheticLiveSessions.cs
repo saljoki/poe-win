@@ -29,7 +29,7 @@ internal sealed class SyntheticLiveSessions : IAsyncDisposable
     volatile bool disposed;
 
     internal SyntheticLiveSessions(string directory, Caller owner, RoomSpec room, AgentRegistration registration,
-        long enrollmentRevision, TimeProvider clock)
+        long enrollmentRevision, SqlitePolicyDecisionLog decisions, TimeProvider clock)
     {
         this.owner = owner;
         this.room = room;
@@ -48,8 +48,7 @@ internal sealed class SyntheticLiveSessions : IAsyncDisposable
         binding = new(InteractiveProtocolKind.SyntheticFixture, pin.ProviderId, account, pin.AgentId, room.RoomId, project,
             pin.ExecutionProfile, Path.Combine(directory, "synthetic-interactive"));
         bindingDigest = binding.ComputeDigest();
-        var policy = new CapabilityPolicyEngine(new(PolicyProfile.V2BoundedExtension, room.PolicyVersion, owner.ActorId,
-            [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)], []), grants, clock);
+        var policy = HostPolicy.Engine(decisions, owner, project, room.PolicyVersion, grants, clock);
         sessions = new(policy, [new SyntheticInteractiveAdapter { EndpointKindToReturn = InteractiveEndpointKind.LocalStdio }],
             new(Enabled: true, MaxConcurrentSessions: 1), clock);
     }

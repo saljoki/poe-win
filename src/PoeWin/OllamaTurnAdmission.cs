@@ -17,7 +17,7 @@ internal sealed record OllamaAdmission(OllamaInstallation Installation, OllamaPe
     long GrantRevision, int Ceiling);
 
 // One instance per dispatch. The canonical engine request is checked against the stored C02 claim.
-internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolicyEngine policy, UsageLedger usage,
+internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, RecordedPolicyEngine policy, UsageLedger usage,
     string recordsDirectory, Caller coordinator, Guid approver, TurnRequest engineTurn,
     RuntimeCapabilityAdvertisement runtime, ImmutableArray<string> configuredCapabilities, bool enableSyntheticExercise, TimeProvider clock)
 {
@@ -88,7 +88,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
             if (!egress.IsPermitted || egress.GrantIds.IsEmpty) return null;
             var now = clock.GetUtcNow();
             var subject = Subject(enrollment, room, requestSha256, turnId, consent.OutputTokens, egress.GrantRevision);
-            if (!PolicyApprovals.Verify(consent.Decision, subject, now, approver, egress.GrantRevision).IsPermitted) return null;
+            if (!policy.VerifyApproval(coordinator, agentId, consent.Decision, subject, approver, egress.GrantRevision).IsPermitted) return null;
             if (!pin.AcceptsPrompt(engineTurn, consent.OutputTokens, prompt.Render, prompt.ContainsCredential)) return null;
             var expiry = engineTurn.DeadlineUtc < consent.Decision.ExpiresUtc ? engineTurn.DeadlineUtc : consent.Decision.ExpiresUtc;
             if (expiry <= now) return null;
