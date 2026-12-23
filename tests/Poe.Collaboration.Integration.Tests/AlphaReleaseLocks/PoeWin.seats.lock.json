@@ -135,6 +135,15 @@
           "Poe.Memory": "[1.0.0, )"
         }
       },
+      "poe.memory.personal": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Memory": "[1.0.0, )",
+          "Poe.Policy": "[1.0.0, )"
+        }
+      },
       "poe.policy": {
         "type": "Project",
         "dependencies": {
