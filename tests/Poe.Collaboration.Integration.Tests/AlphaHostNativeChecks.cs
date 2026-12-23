@@ -1,0 +1,363 @@
+using System.Collections.Immutable;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Poe.Collaboration.Engine;
+using Poe.Collaboration.Engine.Peer;
+using Poe.Collaboration.Store;
+using Poe.Contracts;
+using Poe.Providers;
+using Poe.Runtime.Windows.Collaboration;
+using Poe.Usage;
+using PoeWin;
+
+internal static class AlphaHostNativeChecks
+{
+    const string HostSid = "S-1-5-21-100-200-300-1000";
+    const string Install = @"C:\Fixture\PoeWin";
+    const string Prefix = AlphaRoomsEndpoints.Prefix;
+    static readonly string Image = Install + @"\" + new string('b', 64) + @"\PoeWin.exe";
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    static readonly TimeSpan TestBound = TimeSpan.FromSeconds(10);
+
+    internal static async Task RunAsync(X509Certificate2 server, X509Certificate2 peer)
+    {
+        string data = Integration.PrivateDirectory(), directory = Integration.PrivateDirectory();
+        try { await RunAsync(server, peer, data, directory); }
+        finally { Directory.Delete(data, true); Directory.Delete(directory, true); }
+    }
+
+    static async Task RunAsync(X509Certificate2 server, X509Certificate2 peer, string data, string directory)
+    {
+        var options = new RoomsPilot.Options(true, 8741, server.GetCertHashString(HashAlgorithmName.SHA256),
+            peer.GetCertHashString(HashAlgorithmName.SHA256),
+            [Seat("codex", "1001"), Seat("claude", "1002")], 2, new(AlphaRoom: true));
+        var activations = Plan(options);
+        var keys = activations.Select(SeatHoldKey.For).ToArray();
+        var participants = Participants(options);
+        var requests = new List<TurnRequest>();
+        UsageLedger? usage = null;
+        var holds = keys.Select(k => SeatUsageHoldFile.Open(directory, k)).ToArray();
+        SeatUsageHoldFile.Initialize(directory, keys[0]);
+        var fixture = ForBroker(directory, async (activation, request, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var record = SeatUsageHoldFile.Open(directory, SeatHoldKey.For(activation)).Read();
+            Check(record is { Held: false, Pending.Count: 1 }, "A02 records the native attempt before the broker");
+            requests.Add(request);
+            await Task.Yield();
+            return new(TurnStatus.Success, $"Fixture response from {request.Role}.", new(9_000, 700), null,
+                request.Purpose == TurnPurpose.Synthesis ? ["Fixture dissent."] : []);
+        });
+
+        var listener = new AlphaHostChecks.InMemoryServer();
+        await using (var app = await RoomsPilot.BuildAsync(options, server, data, activations,
+            listenerOverride: listener, alphaHooks: new(NativeFixture: fixture with { Qualified = false })))
+        {
+            var (host, owner) = Services(app.Services);
+            await app.StartAsync();
+            var available = await Get(listener, peer, Prefix + "/availability");
+            var catalog = await Get(listener, peer, Prefix + "/agents");
+            var accounts = await Get(listener, peer, Prefix + "/account-holds");
+            Check(available.GetProperty("mode").GetString() == "native" &&
+                available.GetProperty("native").GetProperty("state").GetString() == "disabled" &&
+                available.GetProperty("native").GetProperty("reason").GetString() == "qualificationRequired",
+                "Alpha reports native composition without reporting production readiness");
+            Check(catalog.GetArrayLength() == 2 && catalog.EnumerateArray().All(a =>
+                    a.GetProperty("mode").GetString() == "native" && !a.GetProperty("selectable").GetBoolean()) &&
+                catalog.EnumerateArray().Single(a => a.GetProperty("id").GetGuid() == participants[0].AgentId)
+                    .GetProperty("reason").GetString() == "qualificationRequired" &&
+                accounts.GetProperty("accounts").EnumerateArray().Select(a => a.GetProperty("accountKey").GetString()).ToHashSet()
+                    .SetEquals(keys.Select(k => k.Id)), "Alpha lists only its two nonselectable native seats and binds recovery by HoldKey.Id");
+            var legacy = await app.Services.GetRequiredService<RoomService>().ListAgentsAsync(owner, null, 10, default);
+            Check(legacy.Items.All(a => a.ExecutionProfile == "fixture.synthetic"), "Alpha keeps native adapters outside the legacy engine");
+            await Denied(() => Create(host, owner, participants));
+            Check(requests.Count == 0, "qualification denial precedes native contact");
+            await app.StopAsync();
+        }
+
+        Guid draft;
+        await using (var app = await RoomsPilot.BuildAsync(options, server, data, activations, alphaHooks: new(NativeFixture: fixture)))
+        {
+            var (host, owner) = Services(app.Services);
+            var agents = await host.AgentsAsync(owner, default);
+            Check(agents.Single(a => a.Id == participants[0].AgentId).Selectable &&
+                agents.Single(a => a.Id == participants[1].AgentId) is { Selectable: false, Reason: "usageHeld", Quota: "held" },
+                "native catalog uses StatusAsync and fails closed on a missing hold file");
+            await Denied(() => Create(host, owner, participants));
+            SeatUsageHoldFile.Initialize(directory, keys[1]);
+            Check(!(await host.AgentsAsync(owner, default)).Single(a => a.Id == participants[1].AgentId).Selectable,
+                "native seat unavailable at enrollment needs a restart before selection");
+        }
+        await using (var app = await RoomsPilot.BuildAsync(options, server, data, activations, alphaHooks: new(
+            BeforeDispatch: (dispatch, _) => { usage = dispatch.Usage; return Task.CompletedTask; }, NativeFixture: fixture)))
+        {
+            var (host, owner) = Services(app.Services);
+            var created = await Create(host, owner, participants);
+            Check(created.Room.AccountIds.SequenceEqual(keys.Select(key => AlphaAccounts.FromHoldKey(key.Id))) &&
+                AlphaRooms.Execution(created.Room) == "native", "the native room persists stable seat accounts and reports native execution");
+            var run = await Command(host, owner, created, AlphaRoomCommand.Start);
+            for (int i = 0; i < 6; i++) await host.Rooms.StepAsync(owner, run.Room.RoomId, default);
+            var completed = await host.Rooms.GetAsync(owner, run.Room.RoomId, default);
+            Check(completed.State.State == PeerRoomState.Completed && requests.Count == 5 &&
+                requests.Take(2).Select(r => r.AgentId).SequenceEqual(participants.Select(p => p.AgentId)) &&
+                requests.Take(2).All(r => r.Purpose == TurnPurpose.InitialAssessment && r.Context.Messages.All(m => m.SenderKind != SenderKind.Agent)) &&
+                requests.Skip(2).Take(2).All(r => r.Purpose == TurnPurpose.PeerReply) && requests[^1].Purpose == TurnPurpose.Synthesis &&
+                requests.All(r => r.AllowedCapabilities.SequenceEqual([Capability.StructuredResponse]) && r.DeadlineUtc == run.Room.Budget.DeadlineUtc) &&
+                completed.State.Items.Single(i => i.Item.Kind == PeerWorkKind.Synthesis).Disagreements.SequenceEqual(["Fixture dissent."]) &&
+                holds.All(hold => hold.Read() is { Held: false, Pending.Count: 0 }),
+                "native stand-ins complete five structured turns at 9,700 tokens each within the shorter room deadline");
+            var totals = usage!.Totals(run.Room.RoomId, BudgetDimension.Room, run.Room.RoomId);
+            Check(totals is { OpenReservations: 0, UnavailableTurns: 0 } && totals.ReportedTokens == 48_500 && totals.BudgetConsumed == 48_500,
+                "native quota settles all five 9,700-token receipts at reported usage");
+
+            created = await Create(host, owner, participants);
+            draft = created.Room.RoomId;
+            var corrupted = Path.Combine(directory, keys[1].Id + ".hold.json");
+            var bytes = File.ReadAllBytes(corrupted);
+            File.WriteAllText(corrupted, "{}");
+            Check(!((await host.AgentsAsync(owner, default)).Single(a => a.Id == participants[1].AgentId).Selectable) &&
+                !(await host.AllowedActionsAsync(created, default, false)).Contains("start"), "corrupt native hold blocks selection and start controls");
+            await Denied(() => Command(host, owner, created, AlphaRoomCommand.Start));
+            File.WriteAllBytes(corrupted, bytes);
+        }
+
+        var differentAccount = options with { Seats = [options.Seats![0] with { AccountSid = "S-1-5-21-100-200-300-1003" }, options.Seats[1]] };
+        var replacement = Plan(differentAccount);
+        SeatUsageHoldFile.Initialize(directory, SeatHoldKey.For(replacement[0]));
+        await using (var app = await RoomsPilot.BuildAsync(differentAccount, server, data, replacement,
+            alphaHooks: new(NativeFixture: fixture)))
+        {
+            var (host, owner) = Services(app.Services);
+            var created = await host.Rooms.GetAsync(owner, draft, default);
+            Check((await host.AgentsAsync(owner, default)).All(a => a.Selectable) &&
+                !(await host.AllowedActionsAsync(created, default, false)).Contains("start"),
+                "changing a seat account keeps earlier native drafts pinned to their original account");
+            await Denied(() => Command(host, owner, created, AlphaRoomCommand.Start));
+        }
+
+        var foreignLaunch = Guid.NewGuid();
+        var before = new AlphaHostHooks(BeforeDispatch: (_, _) =>
+        {
+            Check(holds[1].TryBegin(Guid.NewGuid(), foreignLaunch) == SeatUsageAdmission.Admitted,
+                "fixture adds another seat's unended launch immediately before dispatch");
+            return Task.CompletedTask;
+        }, NativeFixture: fixture);
+        await using (var app = await RoomsPilot.BuildAsync(options, server, data, activations, alphaHooks: before))
+        {
+            var (host, owner) = Services(app.Services);
+            var created = await host.Rooms.GetAsync(owner, draft, default);
+            await Command(host, owner, created, AlphaRoomCommand.Start);
+            await host.Rooms.StepAsync(owner, draft, default);
+            var stopped = await host.Rooms.GetAsync(owner, draft, default);
+            Check(requests.Count == 5 && stopped.Events.Single(e => e.Kind == PeerEventKind.Settled) is
+                { Status: TurnStatus.Denied, Reason: "host.admission_refused" } && holds[1].Read().Pending.Count == 1,
+                "pre-dispatch StatusAsync denies a newly unready partner without broker contact or hold clearance");
+            await Command(host, owner, stopped, AlphaRoomCommand.Cancel);
+        }
+        holds[1].End(foreignLaunch, false);
+
+        foreach (AlphaRoomCommand? interrupt in new AlphaRoomCommand?[] { null, AlphaRoomCommand.Pause, AlphaRoomCommand.Cancel })
+            await CheckCleanStopAsync(server, options, activations, interrupt);
+
+        int uncertainCalls = 0;
+        var unknownEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unknown = ForBroker(directory, async (_, _, ct) =>
+        {
+            uncertainCalls++;
+            unknownEntered.TrySetResult();
+            await WaitForCancellationAsync(ct);
+            return new(TurnStatus.Unknown, null, null, "runtime.cleanup_unverified", []);
+        });
+        await using (var app = await RoomsPilot.BuildAsync(options, server, data, activations,
+            alphaHooks: new(NativeFixture: unknown)))
+        {
+            var (host, owner) = Services(app.Services);
+            var run = await Command(host, owner, await Create(host, owner, participants), AlphaRoomCommand.Start);
+            var step = host.Rooms.StepAsync(owner, run.Room.RoomId, default);
+            await unknownEntered.Task.WaitAsync(TestBound);
+            var running = await host.Rooms.GetAsync(owner, run.Room.RoomId, default);
+            await Command(host, owner, running, AlphaRoomCommand.Cancel);
+            await step.WaitAsync(TestBound);
+            var stopped = await host.Rooms.GetAsync(owner, run.Room.RoomId, default);
+            var store = (AlphaRoomService)host.Rooms;
+            Check(uncertainCalls == 1 && stopped.State.State == PeerRoomState.Cancelled && stopped.Events.Single(e => e.Kind == PeerEventKind.Settled) is
+                { Status: TurnStatus.Unknown, Reason: "runtime.cleanup_unverified" } &&
+                await store.GetHoldAsync(AlphaAccounts.FromHoldKey(keys[0].Id), default) == TurnStatus.Unknown &&
+                await store.GetHoldAsync(options.Seats![0].ProviderId, default) is null && holds[0].Read().Pending.Count == 1,
+                "unverified native cleanup after Cancel remains Unknown and holds both the A02 attempt and the stable Alpha account");
+        }
+
+        // Remove the stand-in's launch record to isolate the Alpha quarantine on restart.
+        holds[0].End(holds[0].Read().Pending.Single().Launch, false);
+        var reenrolled = options with { Seats = [options.Seats![0] with { AgentId = Guid.NewGuid(), ProviderId = Guid.NewGuid() }, options.Seats[1]] };
+        await using (var app = await RoomsPilot.BuildAsync(reenrolled, server, data, Plan(reenrolled),
+            alphaHooks: new(NativeFixture: unknown)))
+        {
+            var (host, owner) = Services(app.Services);
+            var sameAccount = (await host.AgentsAsync(owner, default)).Single(a => a.Id == reenrolled.Seats![0].AgentId);
+            Check(sameAccount is { Selectable: false, Quota: "held", Reason: PeerReasons.TurnUnknown } &&
+                holds[0].Read() is { Held: false, Pending.Count: 0 }, "native Alpha quarantine survives restart and new enrollment GUIDs");
+            await Denied(() => Create(host, owner, Participants(reenrolled)));
+            Check(uncertainCalls == 1, "re-enrolled Unknown account cannot contact the broker again");
+        }
+    }
+
+    static async Task CheckCleanStopAsync(X509Certificate2 server, RoomsPilot.Options options,
+        IReadOnlyList<SeatActivation> activations, AlphaRoomCommand? interrupt)
+    {
+        string data = Integration.PrivateDirectory(), directory = Integration.PrivateDirectory();
+        try
+        {
+            var keys = activations.Select(SeatHoldKey.For).ToArray();
+            foreach (var key in keys) SeatUsageHoldFile.Initialize(directory, key);
+            var clock = new NativeTurnClock();
+            var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cleanupFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cleanup = TimeSpan.FromSeconds(interrupt is null ? 3 : 2);
+            var fixture = ForBroker(directory, async (_, request, ct) =>
+            {
+                entered.TrySetResult(request);
+                await WaitForCancellationAsync(ct);
+                await Task.Delay(cleanup);
+                cleanupFinished.TrySetResult();
+                return new(TurnStatus.Cancelled, null, null, "runtime.cancelled", []);
+            });
+            await using var app = await RoomsPilot.BuildAsync(options, server, data, activations,
+                alphaHooks: new(Clock: clock, NativeFixture: fixture));
+            var (host, owner) = Services(app.Services);
+            var draft = await Create(host, owner, Participants(options), deadlineMinutes: 60);
+            var running = await Command(host, owner, draft, AlphaRoomCommand.Start);
+            var roomId = running.Room.RoomId;
+            var step = host.Rooms.StepAsync(owner, roomId, default);
+            var request = await entered.Task.WaitAsync(TestBound);
+            Check(request.DeadlineUtc - clock.GetUtcNow() == TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds) &&
+                request.DeadlineUtc < running.Room.Budget.DeadlineUtc && SeatUsageHoldFile.Open(directory, keys[0]).Read().Pending.Count == 1,
+                $"native {interrupt?.ToString() ?? "deadline"} starts an A02 attempt with the pilot turn bound");
+            if (interrupt is { } command)
+            {
+                var current = await host.Rooms.GetAsync(owner, roomId, default);
+                await Command(host, owner, current, command);
+            }
+            else clock.ExpireTurn(request.DeadlineUtc);
+
+            await step.WaitAsync(TestBound);
+            var stopped = await host.Rooms.GetAsync(owner, roomId, default);
+            var settled = stopped.Events.Single(e => e.Kind == PeerEventKind.Settled);
+            var store = (AlphaRoomService)host.Rooms;
+            Check(cleanupFinished.Task.IsCompletedSuccessfully && stopped.State.OpenClaim is null && settled.Answer is null &&
+                keys.All(key => SeatUsageHoldFile.Open(directory, key).Read() is { Held: false, Pending.Count: 0 }) &&
+                await store.GetHoldAsync(AlphaAccounts.FromHoldKey(keys[0].Id), default) is null &&
+                (await host.AgentsAsync(owner, default)).All(a => a.Selectable),
+                $"native {interrupt?.ToString() ?? "deadline"} waits through {cleanup.TotalSeconds} seconds of verified cleanup without holding the account");
+            switch (interrupt)
+            {
+                case null:
+                    Check(settled is { Status: TurnStatus.TimedOut, Reason: "turn.timed_out" }, "native clean deadline settles TimedOut once");
+                    break;
+                case AlphaRoomCommand.Pause:
+                    Check(stopped.State.State == PeerRoomState.Paused &&
+                        stopped.State.Items.Single(item => item.Item.ItemId == settled.ItemId).State == PeerItemState.Queued &&
+                        settled is { Status: TurnStatus.Cancelled, Reason: PeerReasons.Interrupted } &&
+                        (await host.AllowedActionsAsync(stopped, default, true)).Contains("resume"),
+                        "native clean Pause returns the original item to the queue and allows explicit Resume");
+                    await Command(host, owner, stopped, AlphaRoomCommand.Resume);
+                    break;
+                case AlphaRoomCommand.Cancel:
+                    Check(stopped.State.State == PeerRoomState.Cancelled &&
+                        settled is { Status: TurnStatus.Cancelled, Reason: PeerReasons.Operator } &&
+                        !await host.Rooms.StepAsync(owner, roomId, default), "native clean Cancel settles once and leaves no work to run");
+                    break;
+            }
+        }
+        finally { Directory.Delete(data, true); Directory.Delete(directory, true); }
+    }
+
+    static async Task WaitForCancellationAsync(CancellationToken ct)
+    {
+        try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    sealed class NativeTurnClock : TimeProvider
+    {
+        long utcTicks = DateTimeOffset.UtcNow.UtcTicks;
+        ITimer? turnTimer;
+
+        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref utcTicks), TimeSpan.Zero);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds))
+                Interlocked.CompareExchange(ref turnTimer, timer, null);
+            return timer;
+        }
+
+        internal void ExpireTurn(DateTimeOffset deadline)
+        {
+            Interlocked.Exchange(ref utcTicks, deadline.UtcTicks);
+            if (turnTimer?.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan) != true)
+                throw new InvalidOperationException("Missing active native turn deadline timer.");
+        }
+    }
+
+    static RoomsPilot.SeatOptions Seat(string family, string rid) => new(family, Guid.NewGuid(), Guid.NewGuid(), family + "-stand-in",
+        "S-1-5-21-100-200-300-" + rid, @"C:\Fixture\" + family + ".exe", new string('a', 64), OperatorConsentUtc: DateTimeOffset.UtcNow.AddMinutes(-1),
+        AcceptedRisks: family == "codex" ? [SeatRisks.CodexApplyPatchReads] : null);
+
+    static AlphaNativeFixture ForBroker(string directory, Func<SeatActivation, TurnRequest, CancellationToken, Task<TurnResult>> invoke) =>
+        new(directory, (activation, hold, clock) => NativeSeats.ForCheck(activation, (request, ct) => invoke(activation, request, ct), hold, clock));
+
+    static IReadOnlyList<SeatActivation> Plan(RoomsPilot.Options options) => RoomsPilot.PlanSeats(options, HostSid, Image, Install,
+        directory =>
+        {
+            var seat = options.Seats!.Single(s => directory == Install + @"\rooms-seat-" + s.Family);
+            return new SeatEnrollment(seat.Family, seat.AgentId, seat.ProviderId, seat.ModelId, seat.AccountSid, HostSid,
+                seat.Executable, seat.ExecutableSha256, null, null, Image, seat.OperatorConsentUtc!.Value.AddMinutes(-1));
+        }, TimeProvider.System, () => new([], []));
+
+    static ImmutableArray<Participant> Participants(RoomsPilot.Options options) =>
+        [new(options.Seats![0].AgentId, "Compare assumptions"), new(options.Seats[1].AgentId, "Check constraints")];
+
+    static (AlphaRooms Host, Caller Owner) Services(IServiceProvider provider) =>
+        (provider.GetRequiredService<AlphaRooms>(), provider.GetRequiredService<Caller>());
+
+    static Task<AlphaRoomSnapshot> Create(AlphaRooms host, Caller owner, ImmutableArray<Participant> participants, int deadlineMinutes = 1) =>
+        host.CreateAsync(owner, Guid.NewGuid(), "Native fixture room", "Compare the local fixture designs.", participants, deadlineMinutes, default);
+
+    static Task<AlphaRoomSnapshot> Command(AlphaRooms host, Caller owner, AlphaRoomSnapshot room, AlphaRoomCommand command) =>
+        host.Rooms.CommandAsync(owner, room.Room.RoomId, room.State.Version, Guid.NewGuid(), command, null, default);
+
+    static async Task<JsonElement> Get(AlphaHostChecks.InMemoryServer server, X509Certificate2 peer, string path)
+    {
+        var http = new DefaultHttpContext();
+        http.Connection.RemoteIpAddress = IPAddress.Loopback;
+        http.Connection.ClientCertificate = peer;
+        http.Request.Scheme = "https";
+        http.Request.Host = new("127.0.0.1:8741");
+        http.Request.Method = "GET";
+        http.Request.Path = path;
+        using var response = new MemoryStream();
+        http.Response.Body = response;
+        await server.Dispatch(http.Features);
+        Check(http.Response.StatusCode == 200, $"authenticated native Alpha GET {path}");
+        return JsonSerializer.Deserialize<JsonElement>(response.ToArray(), Json).GetProperty("data");
+    }
+
+    static async Task Denied(Func<Task> action)
+    {
+        try { await action(); }
+        catch (ContractException error) when (error.Code == ErrorCode.Denied) { return; }
+        throw new InvalidOperationException("Alpha native admission should have been denied.");
+    }
+
+    static void Check(bool condition, string name)
+    {
+        if (!condition) throw new InvalidOperationException("FAIL " + name);
+        Console.WriteLine("PASS " + name);
+    }
+}

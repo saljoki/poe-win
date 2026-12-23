@@ -172,6 +172,8 @@ internal sealed class AlphaHoldRecovery
     // only when the route would accept it. Returns the blocked reason the list shows and the error the route returns.
     static (string Reason, ErrorCode Code)? SeatBlocked(AlphaHoldReason reason, SeatObservation seats)
     {
+        if (seats.Statuses.Any(s => s?.Code == AlphaNativeSeat.QualificationRequired))
+            return (AlphaNativeSeat.QualificationRequired, ErrorCode.Denied);
         if (reason == AlphaHoldReason.UsageLimited)
         {
             // An unended launch is an Unknown outcome: its incident path is unchanged, so this route never clears it. A02
