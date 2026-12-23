@@ -2,7 +2,7 @@
 
 C18 implements deterministic, pure collaboration mode strategies under `src/Poe.Collaboration.Engine/Modes/**` (`namespace Poe.Collaboration.Engine.Modes`), implementing merged C26 `Poe.Contracts.V2.IModeStrategy` (`StrategyRef`, `RoomSpec`, `Seat`, `LimitsV2`, `V1Origin`, `Slot`, `SettledSlot`, `Capabilities`) directly and separating scheduling from C28 policy authorization (`IModePolicy`).
 
-**Status:** Offline and unrouted. `Roundtable` (`roundtable@1`) remains the default strategy. No existing v1 scheduler, host endpoint, dashboard route, or live provider path is modified or enabled by this package. C15 and C27 integrate these strategies after review.
+**Status:** `Roundtable` (`roundtable@1`) is the default strategy and the only one a host uses. The Alpha rooms, the desktop Roundtable with two reviewers and the synthetic room take their turn order from it, through the [peer coordinator](peer-coordination.md). The other strategies, and `ModeSessionDriver`, are offline and unrouted. This package does not change the v1 scheduler or enable a live provider path.
 
 ## Supported strategies
 

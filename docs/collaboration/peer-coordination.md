@@ -1,19 +1,27 @@
 # Peer coordination (C15)
 
-Status: offline engine module, **not routed**. No host endpoint, CLI or web route reaches it. It is wired in only after C26 (#107, the v2 contract) and C28 (#108, policy) merge and C27 enables the feature. The v1 two-seat roundtable in `RoomService` is unchanged.
+Status: used by three hosts.
+- The [Alpha rooms](alpha-host.md), on `/api/v2/collaboration`, when `Features.AlphaRoom` is on. It is off by default.
+- The [desktop Roundtable](desktop-roundtable.md). Live execution there is still disabled.
+- The one-shot [synthetic room](release.md#opt-in-to-the-three-agent-synthetic-room) at startup, when `Features.SyntheticRoom` is on. It is off by default.
+
+The first two go through `AlphaRoomService`, which keeps the log in SQLite. In all three the host decides who speaks next. A reply from a provider never becomes an intent, and every host policy refuses delegation. So agents cannot yet ask, send private messages, request reviews or delegate by themselves. Only the offline tests cover those paths. The v1 two-seat roundtable in `RoomService` is unchanged.
 
 Code: `src/Poe.Collaboration.Engine/Peer/`. Tests: `tests/Poe.Collaboration.Engine.Tests/PeerChecks.cs`.
 
 ## Model
 
-A peer room seats 2–8 registered agents. Providers may repeat, because seats are agents, not providers. Work is a queue of items:
+The coordinator opens a room for 2–8 registered agents. `AlphaRoomService` admits two or three, or one for a desktop review with a single reviewer. Providers may repeat, because seats are agents, not providers. Work is a queue of items:
 
 | Kind | Created by | Visibility |
 | --- | --- | --- |
 | `Assessment` | the coordinator, one per seat, when the room opens | room |
-| `Question` | an agent's `Ask` intent | room, or recipients if `Private` |
-| `ReviewRequest` | an agent's `RequestReview` intent | room, or recipients if `Private` |
+| `Question` | an agent's `Ask` intent, or the host's schedule | room, or recipients if `Private` |
+| `ReviewRequest` | an agent's `RequestReview` intent, or the host's schedule | room, or recipients if `Private` |
 | `Delegation` | an agent's `Delegate` intent, one recipient | always delegator and delegate only |
+| `Synthesis` | the host's schedule | room |
+
+A host can give the coordinator a schedule. The coordinator asks it for one item each time the queue is empty and the budget allows. Scheduled work is always visible to the room.
 
 An item's answer has the same audience as the item. A dispatched agent receives a `PeerWork` containing:
 - the brief;
@@ -98,17 +106,17 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
 
 ## Seams and integration requirements
 
-| Seam | Now | Integration |
+| Seam | Now | Still to do |
 | --- | --- | --- |
-| `IPeerLog` | in-memory test log with optimistic versioning | C27 provides a durable store with atomic batch append and expected-version checks |
-| `IPeerPolicy` | fake grants | C28's `AuthorizeTurn` and `AuthorizeDelegation` from live, non-revoked grants; `Effective` is the C26 configured ∩ advertised ∩ granted set |
-| `IPeerAgent` | scripted fakes | the C13 registry and C26 `IProviderAdapterV2`, behind the host's provider dispatch |
-| `PeerRoom` / `PeerWork` / `PeerOutcome` | engine-local records | map to C26 `RoomSpec` seats, `WorkRequest` and `WorkResult`; capability codes are C26's |
-| strategies | FIFO peer queue | C18 strategies plug in through `IModeStrategy`, in their own paths |
+| `IPeerLog` | `AlphaRoomService` uses `SqliteRoomStore`, with atomic batch append and expected-version checks. The synthetic room and the tests use logs in memory | nothing |
+| `IPeerPolicy` | each host returns a fixed capability set, allows only the kinds of work its schedule makes, and refuses delegation. The Alpha and synthetic rooms also call C28's `AuthorizeTurn` with live grants before each turn | C28's `AuthorizeDelegation`; `Effective` as the C26 configured ∩ advertised ∩ granted set |
+| `IPeerAgent` | the hosts' seats, over the C13 inventory and the v1 `IProviderAdapter` | C26 `IProviderAdapterV2` |
+| `PeerRoom` / `PeerWork` / `PeerOutcome` | engine-local records. The hosts check the seats and limits of a room with two or more seats as a C26 `RoomSpec`. Turns use the v1 `TurnRequest` and `TurnResult` | C26 `WorkRequest` and `WorkResult` |
+| strategies | FIFO peer queue. The hosts take the next turn from C18's `roundtable@1`. A desktop review with one reviewer has its own two turns | the other C18 strategies |
 
 ## Limitations
 
 - **Interrupted turns.** A confirmed stop is requeued on the assumption that the adapter's observed cancellation means no side effect was committed. Tools with side effects need C28's approval path before they are enabled here.
-- **Context.** Context is the newest 64 visible notes. A byte budget matching C26's context limits is applied when the v2 contract is integrated.
-- **Durability.** The in-memory log is a test double; real durability is C27's store.
+- **Context.** Context is the newest 64 visible notes. The Alpha and desktop hosts then drop the oldest messages until the turn's `ContextSnapshot` is within its byte limit.
+- **Durability.** The synthetic room keeps its log in memory and starts again after a restart. Alpha and desktop rooms keep theirs in SQLite.
 - **Agent faults share a code.** A thrown agent fault and a malformed returned Unknown are both recorded as `Unknown / provider.diagnostic`, so the record cannot tell them apart. No new reason is added (Amendment 3 point 7).

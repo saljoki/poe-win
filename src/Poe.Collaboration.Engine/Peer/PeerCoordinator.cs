@@ -6,10 +6,11 @@ using Poe.Contracts;
 namespace Poe.Collaboration.Engine.Peer;
 
 /// <summary>
-/// C15: one serial coordinator per leased host for peer rooms of two to eight agents. Agents never call each other or a
+/// C15: one serial coordinator per leased host for peer rooms of up to eight agents. Agents never call each other or a
 /// provider: an agent only answers its claimed work, and asks for more through intents the coordinator verifies, bounds
 /// and queues. Every decision is appended to the room's log first; state is always folded back from the log.
-/// Not routed: no host endpoint reaches this class until C26/C28 merge and C27 enables the feature.
+/// The Alpha rooms, the desktop Roundtable and the synthetic room use it, each with its own schedule and policy. None of
+/// them turns a provider's reply into an intent or permits delegation (docs/collaboration/peer-coordination.md).
 /// </summary>
 public sealed class PeerCoordinator
 {
