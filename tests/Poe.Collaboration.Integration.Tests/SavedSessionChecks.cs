@@ -298,22 +298,74 @@ internal static class SavedSessionChecks
                 Check(refused && Rows(data)[^1] == (6, turns, false), $"a lost Planner {purpose} stops the exercise with its session closed");
             }
 
+            // What a start throws, and what it writes beside that.
+            async Task<(Exception? Error, string Written)> Start(bool on = true, SyntheticWorkspaceHooks? hooks = null, CancellationToken stop = default)
+            {
+                var console = Console.Error;
+                using var written = new StringWriter();
+                Console.SetError(written);
+                try
+                {
+                    await using var host = await RoomsPilot.BuildAsync(on ? options : options with { Features = new(SyntheticRoom: true) }, server, data,
+                        syntheticHooks: hooks, syntheticCancellation: stop);
+                    return (null, written.ToString());
+                }
+                catch (Exception error) { return (error, written.ToString()); }
+                finally { Console.SetError(console); }
+            }
+            static bool Says(string text) => text.Split("cannot be erased").Length == 2 && text.Contains("start again with SavedSessions on");
+
             Reading? reading = null;
             try
             {
-                string? said = null;
-                try
-                {
-                    await using var held = await RoomsPilot.BuildAsync(options, server, data, syntheticHooks: new(
-                        BeforeDispatch: context => { if (context.Purpose == TurnPurpose.Synthesis) reading = new(data); }));
-                }
-                catch (IOException error) { said = error.Message; }
-                Check(said is not null && said.Contains("cannot be erased") && Rows(data)[^1] == (6, 2, false) && OnDisk(data, reading!.Conversation),
-                    "a room that cannot erase its conversation ID says so instead of completing");
+                var held = await Start(hooks: new(BeforeDispatch: context => { if (context.Purpose == TurnPurpose.Synthesis) reading = new(data); }));
+                Check(held.Error is IOException error && Says(error.Message) && held.Written == "" && Rows(data)[^1] == (6, 2, false) && OnDisk(data, reading!.Conversation),
+                    "a room that cannot erase its conversation ID says so once instead of completing");
             }
             finally { reading?.Dispose(); }
-            await using (await RoomsPilot.BuildAsync(options, server, data))
-                Check(!OnDisk(data, reading!.Conversation), "the next start erases it and completes");
+            Check(await Start(on: false) is (null, "") && OnDisk(data, reading!.Conversation), "a start without the feature leaves it");
+            Check(await Start() is (null, "") && !OnDisk(data, reading!.Conversation), "the next start with the feature erases it and completes");
+
+            // A room that is already failing keeps its own error. That the ID is still there is written beside it.
+            foreach (var (name, purpose, stops) in new[] { ("a lost synthesis", TurnPurpose.Synthesis, false), ("a failed reviewer", TurnPurpose.InitialAssessment, false),
+                ("a stopped host", TurnPurpose.Synthesis, true) })
+                foreach (bool read in new[] { true, false })
+                {
+                    using var stop = new CancellationTokenSource();
+                    reading = null;
+                    try
+                    {
+                        bool Last(string role, TurnPurpose now) => now == purpose && (purpose == TurnPurpose.Synthesis || role == "Reviewer");
+                        var (error, written) = await Start(stop: stop.Token, hooks: new(
+                            Decorate: inner => new Watched(inner, request => Last(request.Role, request.Purpose) ? new(TurnStatus.Unknown, null, null, "fixture.lost", []) : null),
+                            BeforeDispatch: context =>
+                            {
+                                if (!Last(context.Spec.Seats.Single(s => s.AgentId == context.Work.Item.To).Role, context.Purpose)) return;
+                                if (read) reading = new(data);
+                                if (stops) stop.Cancel();
+                            }));
+                        Check((stops ? error is OperationCanceledException : error is InvalidOperationException { Message: "The synthetic room did not complete." }) &&
+                            Rows(data)[^1] is (6, _, false) && (read ? Says(written) && OnDisk(data, reading!.Conversation) : written == ""),
+                            $"{name} is reported as such{(read ? ", and that the conversation ID is not erased is said beside it" : ", and nothing else is said when the ID is erased")}");
+                    }
+                    finally { reading?.Dispose(); }
+                }
+            void Rename(string from, string to)
+            {
+                using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = file, Pooling = false }.ToString());
+                db.Open();
+                using var command = db.CreateCommand();
+                command.CommandText = $"ALTER TABLE {from} RENAME TO {to}";
+                command.ExecuteNonQuery();
+            }
+            var unusable = await Start(hooks: new(Decorate: inner => new Watched(inner, request =>
+            {
+                if (request.Role != "Reviewer") return null;
+                Rename("sessions", "elsewhere");
+                return new(TurnStatus.Unknown, null, null, "fixture.lost", []);
+            })));
+            Rename("elsewhere", "sessions");
+            Check(unusable.Error is InvalidOperationException && Says(unusable.Written), "a session file that can no longer be used does not hide why the room failed");
 
             Policies(owner, synthesis!, Path.Combine(root, "policy"));
             byte[] kept = File.ReadAllBytes(file);

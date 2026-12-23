@@ -51,7 +51,7 @@ internal sealed class RoomSessions : IDisposable
     }
 
     // Each of these ends its sessions for good. The answer is false while the file still holds the ID of an ended
-    // conversation. Calling again tries again, and so does the next start.
+    // conversation. Calling again tries again, and so does the next Open.
     internal bool EndRoom(Guid room) => End(key => key.Room == room, registry.Close);
     internal bool RemoveSeat(Guid room, Guid agent) => End(key => key == (room, agent), registry.Revoke);
 
