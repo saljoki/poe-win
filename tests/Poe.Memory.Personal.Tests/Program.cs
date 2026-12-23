@@ -37,6 +37,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit", () => { SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit(); return Task.CompletedTask; }),
     ("ForgottenTextLeavesNoOlderCopyOrIndexTerm", () => { ForgottenTextLeavesNoOlderCopyOrIndexTerm(); return Task.CompletedTask; }),
     ("OwedWipeOutlastsACrashARefusalAndAReader", () => { OwedWipeOutlastsACrashARefusalAndAReader(); return Task.CompletedTask; }),
+    ("AnExpiredNoteIsNotErasedUntilASweepRemovesIt", () => { AnExpiredNoteIsNotErasedUntilASweepRemovesIt(); return Task.CompletedTask; }),
     ("OnlyForgettingTextRewritesTheFile", () => { OnlyForgettingTextRewritesTheFile(); return Task.CompletedTask; }),
     ("EndToEndHttpWithRealPersonalStoreAndC14ProjectMemory", EndToEndHttpWithRealPersonalStoreAndC14ProjectMemoryAsync),
 };
@@ -1464,6 +1465,33 @@ static void OwedWipeOutlastsACrashARefusalAndAReader()
         Assert(row is not null && !store.ForgottenTextErased && store.InspectNote(op, note.NoteId) is null, "A reader keeps the file from being wiped, and the store says so");
         row!.Dispose();
         Assert(store.Expire() == 0 && store.ForgottenTextErased, "The next sweep wipes it once nobody reads the file");
+    });
+}
+
+static void AnExpiredNoteIsNotErasedUntilASweepRemovesIt()
+{
+    var clock = FixedClock();
+    var op = new Caller(Guid.NewGuid());
+    InWipeDirectory((directory, path) =>
+    {
+        using var store = PersonalMemoryStore.OpenPrivateDirectory(directory, new PersonalMemoryFeatureOptions(Enabled: true), utcNow: () => clock);
+        store.GrantConsent(op);
+        var kept = store.CreateNote(op, MakeProposal(op, clock, "Kept", "Body"));
+        store.CreateNote(op, MakeProposal(op, clock, "Short", "Expiring words", validDays: 1, retainDays: 2));
+        clock = clock.AddDays(1);
+        Assert(store.ForgottenTextErased && store.SearchNotes(op).Length == 2, "A note is not forgotten before its retention day");
+        clock = clock.AddDays(1);
+        Assert(store.SearchNotes(op).Single().NoteId == kept.NoteId && FileHolds(path, "Expiring words") && !store.ForgottenTextErased,
+            "On its retention day the note is gone from the list, and the store says that its text is still in the file");
+        kept = store.UpdateNote(op, new PersonalNoteUpdate(kept.NoteId, kept.Version, "Kept", "Other body", Classification.Private, kept.ValidUntil, kept.RetainUntil));
+        Assert(!store.ForgottenTextErased, "A wipe for another note does not change that");
+
+        InRawStore(path, sql => sql("ALTER TABLE retired RENAME TO broken"));
+        bool failed = false;
+        try { store.Expire(); } catch (SqliteException) { failed = true; }
+        Assert(failed && FileHolds(path, "Expiring words") && !store.ForgottenTextErased, "Nor does a sweep that fails and takes all of its work back");
+        InRawStore(path, sql => sql("ALTER TABLE broken RENAME TO retired"));
+        Assert(store.Expire() == 1 && !FileHolds(path, "Expiring words") && store.ForgottenTextErased, "The sweep that succeeds erases it");
     });
 }
 

@@ -315,9 +315,10 @@ public sealed class PersonalMemoryStore : IDisposable
     }
 
     /// <summary>
-    /// False while the file may still hold text that was deleted, expired or replaced, because another connection is using
-    /// it or the disk refused. The note itself is gone. The next change that forgets text, <see cref="Expire"/> and the next
-    /// open try again.
+    /// False while the file may still hold text that was deleted, expired or replaced. Another connection was using the file or
+    /// the disk refused, or a note of any owner has reached its retention day and <see cref="Expire"/> has not removed it yet.
+    /// Such a note is hidden at once, so this is false from that day until the next sweep, also when nothing is wrong. The next
+    /// change that forgets text, Expire and the next open try again; only Expire removes an expired note.
     /// </summary>
     public bool ForgottenTextErased
     {
@@ -326,7 +327,8 @@ public sealed class PersonalMemoryStore : IDisposable
             lock (gate)
             {
                 RequireActiveStore();
-                return !WipeOwedLocked();
+                using var expired = Command("SELECT EXISTS(SELECT 1 FROM personal_notes WHERE retain_day <= $today)", ("$today", TodayDayNumber()));
+                return !WipeOwedLocked() && Convert.ToInt64(expired.ExecuteScalar()) == 0;
             }
         }
     }

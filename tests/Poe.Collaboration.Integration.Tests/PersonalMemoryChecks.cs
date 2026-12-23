@@ -502,6 +502,8 @@ internal static class PersonalMemoryChecks
         Check((await Allowed()).Length == 0, "granting consent again allows no provider");
     });
 
+    static async Task<bool> Erased(HttpClient http) => (await Send(http, "GET", "/state", 200)).GetProperty("forgottenTextErased").GetBoolean();
+
     static async Task Sweeps(Rooms rooms, X509Certificate2 replacement)
     {
         Guid keep = Guid.NewGuid();
@@ -515,11 +517,13 @@ internal static class PersonalMemoryChecks
             await Send(http, "POST", "/notes", 201, rooms.Note(Guid.NewGuid(), "Short", $"First {Secret} body", retain: 2));
             await Send(http, "POST", "/notes", 201, rooms.Note(Guid.NewGuid(), "Short", $"Second {Secret} body", retain: 5));
             await Send(http, "POST", "/notes", 201, rooms.Note(Guid.NewGuid(), "Short", $"Third {Secret} body", retain: 8));
+            Check(await Erased(http), "with no note expired there is nothing to erase");
             rooms.Clock.Now = rooms.Clock.Now.AddDays(2);
-            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 3 && rooms.OnDisk($"First {Secret}"), "an expired note is hidden at once but still in the file");
+            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 3 && rooms.OnDisk($"First {Secret}") && !await Erased(http),
+                "an expired note is hidden at once but still in the file, and the state says so");
             sleep.Fire();
             var next = await rooms.Clock.Swept();
-            Check(sleep.Wait == TimeSpan.FromHours(1) && next.Wait == sleep.Wait && !rooms.OnDisk($"First {Secret}") && rooms.OnDisk($"Second {Secret}"), "the hourly sweep wipes it, and only it");
+            Check(sleep.Wait == TimeSpan.FromHours(1) && next.Wait == sleep.Wait && !rooms.OnDisk($"First {Secret}") && rooms.OnDisk($"Second {Secret}") && await Erased(http), "the hourly sweep wipes it, and only it");
 
             rooms.Clock.Now = rooms.Clock.Now.AddDays(3);
             rooms.Sql("ALTER TABLE retired RENAME TO broken");
@@ -529,9 +533,10 @@ internal static class PersonalMemoryChecks
             using (var response = await http.GetAsync(RoomApi.Prefix + "/rooms"))
                 Check(retry.Wait == TimeSpan.FromHours(1) && line.Text.Contains(nameof(SqliteException)) && !line.Text.Contains("retired") && response.IsSuccessStatusCode &&
                     rooms.OnDisk($"Second {Secret}"), "a sweep that fails tells the operator, tries again in an hour and leaves the rooms running");
+            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 2 && !await Erased(http), "after it the state still says that the hidden note is in the file");
             rooms.Sql("ALTER TABLE broken RENAME TO retired");
             retry.Fire();
-            Check((await rooms.Clock.Swept()).Wait == TimeSpan.FromHours(1) && !rooms.OnDisk($"Second {Secret}") && log.Lines.Count(l => l.Id.Id == 5130) == 1, "the next sweep catches up");
+            Check((await rooms.Clock.Swept()).Wait == TimeSpan.FromHours(1) && !rooms.OnDisk($"Second {Secret}") && log.Lines.Count(l => l.Id.Id == 5130) == 1 && await Erased(http), "the next sweep catches up");
             Check(!log.Lines.Any(l => l.Text.Contains(Secret) || l.Text.Contains("Kept") || l.Text.Contains(keep.ToString())), "no log line holds a note's text, title or ID");
             sweeping = host.Services.GetRequiredService<RoomsMemory>().ExecuteTask;
         });
@@ -549,16 +554,17 @@ internal static class PersonalMemoryChecks
             Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 0 && rooms.OnDisk("Kept body") &&
                 !(await Send(http, "GET", "/state", 200)).GetProperty("consent").GetProperty("granted").GetBoolean(), "a new operator certificate sees none of the earlier notes or consent");
             await Send(http, "GET", $"/notes/{keep}?scope=personal", 404);
+            Check(await Erased(http), "they are kept, not forgotten");
             rooms.Clock.Now = rooms.Clock.Now.AddDays(90);
+            Check(!await Erased(http), "an earlier operator's expired note counts too");
             sleep.Fire();
             await rooms.Clock.Swept();
-            Check(!rooms.OnDisk("Kept body"), "the sweep still wipes them when they expire");
+            Check(!rooms.OnDisk("Kept body") && await Erased(http), "the sweep still wipes them when they expire");
         });
     }
 
     static async Task NotErased(Rooms rooms)
     {
-        static async Task<bool> Erased(HttpClient http) => (await Send(http, "GET", "/state", 200)).GetProperty("forgottenTextErased").GetBoolean();
         static string[] Failures(Log log) => [.. log.Lines.Where(l => l.Id.Id == 5130).Select(l => l.Text)];
         Guid first = Guid.NewGuid(), second = Guid.NewGuid();
         await rooms.Serve(async (http, _, log) =>

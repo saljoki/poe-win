@@ -63,7 +63,7 @@ public sealed record MemoryStateDto(
     ImmutableArray<string> Scopes,
     int ConflictCount,
     ImmutableArray<MemoryDisclosureDto> Disclosures,
-    // False while text of a deleted, expired or changed note may still be in the file.
+    // False while text of a deleted, expired or changed note may still be in the file. An expired note waits up to an hour.
     bool ForgottenTextErased = true);
 
 public sealed record MemoryConsentUpdateRequest(

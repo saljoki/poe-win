@@ -226,7 +226,7 @@ async function withPage(body) {
   const feature = createMemoryFeature({
     fetcher: async url => {
       page.asked.push(url);
-      if (page.fail) throw new TypeError('Failed to fetch');
+      if (typeof page.fail === 'function' ? page.fail(url) : page.fail) throw new TypeError('Failed to fetch');
       const query = new URL(url, 'https://poe.test').searchParams.get('q') ?? '';
       const answer = structuredClone(url.endsWith('/state') ? { scopes: ['personal'], consent: page.consent, disclosures: [], forgottenTextErased: page.erased }
         : url.endsWith('/export') ? { exportedUtc: page.asked.length, notes: page.notes } : page.notes.filter(n => n.title.includes(query)));
@@ -343,6 +343,44 @@ test('the page says so while the text of a deleted note is not erased', () => wi
   assert.equal(notice(), undefined, 'and stops when a later sweep has erased it');
   await remove();
   assert.match(page.find(n => n.dataset?.memoryStatus === 'ok').textContent, /permanently deleted/);
+}));
+
+test('a change whose refresh fails keeps that error, and claims nothing about the file', () => withPage(async (page, open) => {
+  page.notes = [page.note('n1', 'First')];
+  await open();
+  const status = name => page.find(n => n.dataset?.memoryStatus === name)?.textContent;
+  const act = { preventDefault() {} };
+  const select = () => page.find(n => n.dataset?.selectNote === 'n1').on.click();
+  const changes = {
+    consent: () => page.find(n => n.dataset?.action === 'revoke-consent').on.click(),
+    edit: () => { select(); page.find(n => n.dataset?.editNoteForm).on.submit(act); },
+    delete: () => { select(); page.find(n => n.dataset?.action === 'request-delete').on.click(); page.find(n => n.dataset?.action === 'confirm-delete').on.click(); }
+  };
+  page.erased = false;
+  for (const [name, change] of Object.entries(changes)) {
+    page.fail = url => url.endsWith('/state');
+    change();
+    await page.settle();
+    assert.ok(status('ok'), `${name}: what was done is said`);
+    assert.doesNotMatch(status('ok'), /permanently/, name);
+    assert.match(status('error') ?? '', /Failed to fetch/, `${name}: the failed read stays visible`);
+    assert.equal(status('notErased'), undefined);
+  }
+
+  page.fail = false;
+  await page.refresh();
+  assert.match(status('notErased'), /not yet erased/, 'the next read tells');
+  assert.doesNotMatch(status('ok'), /permanently/);
+  page.find(n => n.dataset?.memorySearchForm).on.submit(act);
+  await page.settle();
+  assert.equal(status('error'), undefined, 'a refresh that succeeds clears the error');
+
+  page.fail = url => url.includes('/notes?');
+  page.erased = true;
+  changes.delete();
+  await page.settle();
+  assert.match(status('ok'), /permanently deleted/, 'only the state decides that');
+  assert.match(status('error') ?? '', /Failed to fetch/);
 }));
 
 test('a workspace refresh leaves a half-typed search and an unsaved edit alone', () => withPage(async (page, open) => {

@@ -253,9 +253,9 @@ function createController(slotEl, config) {
     }
   }
 
+  // An error stays beside it: the change was made, but the refresh after it failed.
   function setStatus(msg) {
     state.statusMessage = msg;
-    state.errorMessage = '';
     render();
   }
 
@@ -265,20 +265,24 @@ function createController(slotEl, config) {
     render();
   }
 
+  // Clears the last error. The answer is true when the host's state was read, so that it covers the change just made.
   async function refreshAll() {
-    if (!mounted) return;
+    if (!mounted) return false;
     if (refreshAbort) refreshAbort.abort();
     refreshAbort = new AbortController();
     const signal = refreshAbort.signal;
     const gen = ++refreshGeneration;
     const requestedScope = state.activeScope;
+    let read = false;
 
+    state.errorMessage = '';
     state.loading = true;
     render();
     try {
       const serverState = await call('/state', { signal });
-      if (!mounted || gen !== refreshGeneration || requestedScope !== state.activeScope) return;
+      if (!mounted || gen !== refreshGeneration || requestedScope !== state.activeScope) return false;
       state.serverState = serverState;
+      read = true;
       await refreshNotesOnly(gen, requestedScope, signal);
     } catch (err) {
       if (!signal.aborted && !lifecycleAbort.signal.aborted && mounted && gen === refreshGeneration) {
@@ -290,6 +294,7 @@ function createController(slotEl, config) {
         render();
       }
     }
+    return read;
   }
 
   function notesPath(scope, filter) {
@@ -507,9 +512,9 @@ function createController(slotEl, config) {
       state.selectedNoteVersion = null;
       state.pendingDeleteId = null;
       state.exportJson = '';
-      await refreshAll();
+      const erased = await refreshAll() && state.serverState.forgottenTextErased === true;
       if (!mounted) return;
-      setStatus(notErased() ? 'Personal note deleted and tombstoned.' : 'Personal note permanently deleted and tombstoned.');
+      setStatus(erased ? 'Personal note permanently deleted and tombstoned.' : 'Personal note deleted and tombstoned.');
     } catch (err) {
       if (mounted) setError(err);
     }
@@ -631,6 +636,7 @@ function createController(slotEl, config) {
       const exported = await requestExport();
       if (!mounted) return;
       state.exportJson = JSON.stringify(exported, null, 2);
+      state.errorMessage = '';
       setStatus(`Exported ${exported.notes?.length ?? 0} personal note(s).`);
     } catch (err) {
       if (mounted) setError(err);
@@ -696,7 +702,7 @@ function createController(slotEl, config) {
     header.append(consentRow);
 
     if (notErased()) {
-      const notice = el('p', 'Text of a deleted, expired or changed note is not yet erased from the notes file. Another program may be using that file. The host tries again every hour and when it starts.', 'memory-error');
+      const notice = el('p', 'Text of a deleted, expired or changed note is not yet erased from the notes file. The host tries every hour and when it starts. If this stays longer, another program may be using that file.', 'memory-error');
       notice.setAttribute('role', 'status');
       notice.dataset.memoryStatus = 'notErased';
       header.append(notice);
