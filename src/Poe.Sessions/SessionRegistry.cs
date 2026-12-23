@@ -69,7 +69,8 @@ public sealed class SessionRegistry : IDisposable
         try
         {
             Owned(connection);
-            Exec(connection, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+            // A forgotten conversation ID is overwritten, not only unlinked.
+            Exec(connection, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
             using (var tx = connection.BeginTransaction())
             {
                 Exec(connection, """
@@ -292,7 +293,10 @@ public sealed class SessionRegistry : IDisposable
             // Revocation and closing forget the native handle and end any open turn at once.
             using var update = Cmd(connection, $"UPDATE sessions SET state = {(int)state}, native_handle = NULL, open_turn = NULL WHERE {where}");
             update.Parameters.AddWithValue("$v", value);
-            return update.ExecuteNonQuery();
+            int ended = update.ExecuteNonQuery();
+            // The write-ahead log still holds the rows as they were.
+            if (ended > 0) Exec(connection, "PRAGMA wal_checkpoint(TRUNCATE)");
+            return ended;
         }
     }
 

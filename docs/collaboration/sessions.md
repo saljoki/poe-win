@@ -214,7 +214,7 @@ Offline success is not live acceptance. Do each step on the Windows host, on a *
 `RoomSessions` owns the registry, in the private `data/saved-sessions.sqlite`.
 
 - **Opening.** The host opens a session for one seat in one room and keeps its ID in memory. A turn for any other seat or room is fresh.
-- **Ending.** `EndRoom` closes a room's sessions, `RemoveSeat` revokes one seat's, and `SignedOut` revokes every session of an account. Each forgets the conversation ID, also while a turn is running.
+- **Ending.** `EndRoom` closes a room's sessions, `RemoveSeat` revokes one seat's, and `SignedOut` revokes every session of an account. Each forgets the conversation ID, also while a turn is running, and overwrites it in the database and its write-ahead log.
 - **Restart.** The host no longer knows its earlier session IDs, so it closes every session left in the file (`CloseAll`). A room that must resume across a restart would need the ID stored with its seat configuration first.
 - **Policy.** `SyntheticSavedSessions` answers `authorizeResume` with `AuthorizeSession` under a `session.resume` grant for that room and agent. Policy also requires a disk quota for the seat, because a client that saves conversations writes to disk. The fixture's record claims both an isolated seat and a quota; a real seat must have them.
 - **Enabling.** The only enablement names the fixture's own random provider ID. There is no configuration for a real one.

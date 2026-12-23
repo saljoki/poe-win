@@ -137,6 +137,33 @@ try
     Check(reg.BeginTurn(fb, binding with { AgentId = G("0000000000a9") }, Guid.NewGuid()) is { Kind: TurnStartKind.Refused, Code: "session.binding-mismatch" },
         "a binding mismatch is refused even where fresh fallback is allowed");
 
+    Section("erased", () =>
+    {
+        foreach (bool each in new[] { true, false })
+        {
+            string path = Path.Combine(root, $"erased-{each}.db");
+            using var registry = SessionRegistry.Open(path, clock);
+            var open = Enumerable.Range(0, 120).Select(_ =>
+            {
+                Guid id = registry.OpenSession(binding, policy), turn = Guid.NewGuid();
+                string conversation = Guid.NewGuid().ToString("D");
+                registry.BeginTurn(id, binding, turn);
+                registry.CompleteTurn(id, turn, TurnEnding.Success, conversation);
+                return (Id: id, Conversation: conversation);
+            }).ToArray();
+            int OnDisk() => open.Count(s => new[] { path, path + "-wal" }.Where(File.Exists).Any(f =>
+            {
+                using var file = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var bytes = new byte[file.Length];
+                file.ReadExactly(bytes);
+                return bytes.AsSpan().IndexOf(System.Text.Encoding.ASCII.GetBytes(s.Conversation)) >= 0;
+            }));
+            int before = OnDisk();
+            if (each) foreach (var s in open) registry.Revoke(s.Id); else registry.CloseAll();
+            Check(before == 120 && OnDisk() == 0, $"no ended conversation ID can be read from the files while they are open ({(each ? "one at a time" : "all at once")})");
+        }
+    });
+
     Section("S1", () =>
     {
     // ---- S1: fresh fallback is distinct from an admitted first turn, and never follows Close ----
