@@ -146,9 +146,9 @@ internal static class FencingChecks
         turn = rig.Turn();
         grant = rig.Grant(turn);
         Expect.Same(null, store.Begin(grant, grant.Sha256(), 7, Rig.Limits), "begin");
-        Expect.That(!store.Settle(grant, new string('0', 64), TurnStatus.Success, null).First && rig.Attempt(turn).Status is null, "another grant settled the attempt");
-        Expect.That(store.Settle(grant, grant.Sha256(), TurnStatus.Failed, "provider.one").First, "the first settlement was refused");
-        Expect.Same((false, TurnStatus.Failed, "provider.one"), store.Settle(grant, grant.Sha256(), TurnStatus.Success, null), "the second settlement");
+        Expect.That(!store.Settle(grant, new string('0', 64), TurnStatus.Success, null, default).First && rig.Attempt(turn).Status is null, "another grant settled the attempt");
+        Expect.That(store.Settle(grant, grant.Sha256(), TurnStatus.Failed, "provider.one", default).First, "the first settlement was refused");
+        Expect.Same((false, TurnStatus.Failed, "provider.one"), store.Settle(grant, grant.Sha256(), TurnStatus.Success, null, default), "the second settlement");
     }
 
     internal static async Task WorkerRefusesReplay()

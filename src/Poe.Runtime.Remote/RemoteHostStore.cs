@@ -139,10 +139,13 @@ internal sealed class RemoteHostStore : IDisposable
     });
 
     // Settles an open attempt and returns what the record says. First is false when something else, a revocation for example, had
-    // already settled it. An answer that is too late by now is recorded as that. The caller publishes only a recorded Success.
-    internal (bool First, TurnStatus Status, string? Code) Settle(RemoteGrant grant, string grantSha, TurnStatus status, string? code) => database.Write(q =>
+    // already settled it. The caller publishes only a recorded Success, so whether an answer still counts is decided here, after the
+    // host's own checks and the wait for the database. Time comes first, because a caller's token usually fires at the deadline too.
+    // A turn that finished despite its cancel is spent, so it must not look like a confirmed stop.
+    internal (bool First, TurnStatus Status, string? Code) Settle(RemoteGrant grant, string grantSha, TurnStatus status, string? code, CancellationToken cancellation) => database.Write(q =>
     {
         if (status == TurnStatus.Success && clock.GetUtcNow() >= grant.ExpiresUtc) (status, code) = (TurnStatus.TimedOut, RemoteCodes.Deadline);
+        else if (status == TurnStatus.Success && cancellation.IsCancellationRequested) (status, code) = (TurnStatus.Failed, RemoteCodes.FinishedLate);
         if (q.Execute("UPDATE attempts SET status=$1,code=$2,settled=$3 WHERE attempt=$4 AND grant_sha=$5 AND status IS NULL",
             (int)status, code, Now, grant.AttemptId, grantSha) == 1) return (true, status, code);
         var recorded = q.All($"SELECT {AttemptColumns} FROM attempts WHERE attempt=$1", grant.AttemptId).Select(Attempt).SingleOrDefault();

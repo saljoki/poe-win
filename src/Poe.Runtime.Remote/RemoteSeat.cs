@@ -92,16 +92,12 @@ internal sealed class RemoteSeat(RemoteHost host, Guid workerId, AgentRegistrati
         catch (Exception e) when (e is not OutOfMemoryException) { result = Stop(TurnStatus.Unknown, RemoteCodes.Internal); }
         if (result.Status == TurnStatus.Success && (Claim(request) != claim || Authorize(scope) != grantRevision))
             result = Stop(TurnStatus.Denied, RemoteCodes.AuthorityChanged, result.Usage);
-        // Asked last because those checks take time too. A turn that finished despite its cancel is spent, so it must not look like
-        // a confirmed stop.
-        if (result.Status == TurnStatus.Success && cancellation.IsCancellationRequested)
-            result = Stop(TurnStatus.Failed, RemoteCodes.FinishedLate, result.Usage);
         try
         {
-            var settled = host.Store.Settle(grant, grantSha, result.Status, result.DiagnosticCode);
+            var settled = host.Store.Settle(grant, grantSha, result.Status, result.DiagnosticCode, cancellation);
             if (settled.First && settled.Status == result.Status) return result;
-            // The answer came too late, or something else, such as a revocation, had settled the attempt. The record stands and
-            // the answer is dropped.
+            // The answer came too late or after a cancel, or something else, such as a revocation, had settled the attempt. The
+            // record stands and the answer is dropped.
             return Stop(settled.Status == TurnStatus.Success ? TurnStatus.Unknown : settled.Status, settled.Code, settled.First ? result.Usage : null);
         }
         // An answer that cannot be recorded is not published. The next start finds the attempt open and settles it.

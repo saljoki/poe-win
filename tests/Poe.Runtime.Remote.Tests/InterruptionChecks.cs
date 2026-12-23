@@ -300,6 +300,34 @@ internal static class InterruptionChecks
                 Expect.That(check == 1 ? rig.Host.Attempts().IsEmpty : rig.Attempt(turn).Status == (late ? TurnStatus.TimedOut : TurnStatus.Failed), what + ": record");
             }
 
+        // A deadline that passes during the last authority check is still that when the caller's token fires with it. The answer is
+        // also dropped if either happens while the host waits to record it: that is the first time it reads after that check.
+        foreach (bool recording in new[] { false, true })
+            foreach (bool late in new[] { true, false })
+            {
+                if (!recording && !late) continue;
+                string what = (late ? "time ran out and the token fired" : "cancelled") + (recording ? " while the outcome was recorded" : " during the last authority check");
+                await using var rig = new Rig();
+                await rig.ConnectAsync();
+                using var token = new CancellationTokenSource();
+                var turn = rig.Turn(seconds: 45);
+                var claim = rig.Authority.Claims[turn.TurnId];
+                await rig.Clock.Armed(RemoteLimits.Beat.TotalSeconds, "beats", 2);
+                int asked = 0;
+                void End() { if (late) rig.Clock.Step(45); token.Cancel(); }
+                rig.Authority.Lookup = _ =>
+                {
+                    if (++asked != 2) return claim;
+                    if (recording) rig.Clock.Reading = read => { if (read == 1) End(); };
+                    else End();
+                    return claim;
+                };
+                var (status, code) = late ? (TurnStatus.TimedOut, RemoteCodes.Deadline) : (TurnStatus.Failed, RemoteCodes.FinishedLate);
+                Expect.Stopped(await Expect.Soon(rig.Seat().InvokeAsync(turn, token.Token), what), status, code, what);
+                Expect.That(token.IsCancellationRequested, what + ": the token never fired");
+                Expect.That(rig.Attempt(turn) is { } record && record.Status == status && record.Code == code, what + ": record");
+            }
+
         // Recording takes time too. The host reads the time once to start, once to record and once before it sends.
         foreach (bool late in new[] { true, false })
         {
