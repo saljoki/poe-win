@@ -16,13 +16,22 @@ function Invoke-AlphaRequest($Http, [string]$Path, [string]$Body, [int[]]$Expect
     return @{ Path = $Path; Body = $Body; Status = $status; Text = $text; Data = ($text | ConvertFrom-Json).data }
 }
 
+# Every accepted create and command, in the order the drill sent them. A refusal leaves no receipt.
+$alphaReceipts = [Collections.Generic.List[object]]::new()
+
 function Send-AlphaData($Http, [string]$Path, $Data, [int[]]$Expect = 200) {
-    return Invoke-AlphaRequest $Http $Path (@{ schemaVersion = 1; data = $Data } | ConvertTo-Json -Depth 5 -Compress) $Expect
+    $sent = Invoke-AlphaRequest $Http $Path (@{ schemaVersion = 1; data = $Data } | ConvertTo-Json -Depth 5 -Compress) $Expect
+    if ($sent.Status -lt 300) { $alphaReceipts.Add($sent) }
+    return $sent
+}
+
+function Get-AlphaRoster($Agents) {
+    $number = 0
+    $Agents | ForEach-Object { $number++; @{ agentId = $_.id; role = "Position $number" } }
 }
 
 function New-AlphaRoom($Http, $Agents, [string]$Brief) {
-    $number = 0
-    $roster = @($Agents | ForEach-Object { $number++; @{ agentId = $_.id; role = "Position $number" } })
+    $roster = @(Get-AlphaRoster $Agents)
     return Send-AlphaData $Http 'rooms' @{ idempotencyKey = [guid]::NewGuid(); title = "$($roster.Count) agents"; brief = $Brief
         mode = 'roundtable'; participants = $roster; deadlineMinutes = 10 } 201
 }
@@ -33,8 +42,9 @@ function Send-AlphaCommand($Http, $Room, [string]$Action, [string]$Text, [int[]]
     return Send-AlphaData $Http "rooms/$($Room.id)/$Action" $data $Expect
 }
 
-# Waits for the room to finish, then checks that each agent assessed and replied once and that one synthesis came last.
-function Wait-AlphaRoom($Http, $Room) {
+# Waits for the room to finish, then holds its roster and its turns against the agents the operator asked for. In seat
+# order, each assesses once and then replies once. The first seat writes the only synthesis, last.
+function Wait-AlphaRoom($Http, $Room, $Agents) {
     $until = [DateTime]::UtcNow.AddSeconds(30)
     while (($now = (Invoke-AlphaRequest $Http "rooms/$($Room.id)").Data).state -cne 'completed') {
         if ($now.state -cne 'running' -or [DateTime]::UtcNow -ge $until) {
@@ -42,17 +52,17 @@ function Wait-AlphaRoom($Http, $Room) {
         }
         Start-Sleep -Milliseconds 50
     }
+    $roster = @($now.participants | ForEach-Object { "$($_.role) $($_.agentId)" }) -join ', '
+    $requested = @(Get-AlphaRoster $Agents | ForEach-Object { "$($_.role) $($_.agentId)" }) -join ', '
+    if ($roster -cne $requested) { throw "Alpha room drill: room '$($now.title)' has the roster $roster instead of the requested $requested." }
     $messages = @((Invoke-AlphaRequest $Http "rooms/$($Room.id)/messages").Data.items)
-    $turns = @($messages | Where-Object kind -CIn 'assessment', 'peerReply', 'synthesis' | ForEach-Object { "$($_.kind) $($_.agentId)" })
-    $ids = @($now.participants.agentId)
-    $expected = @($ids | ForEach-Object { "assessment $_"; "peerReply $_" }) + "synthesis $($messages[-1].agentId)"
-    if ($messages[-1].kind -cne 'synthesis' -or (($turns | Sort-Object) -join ', ') -cne (($expected | Sort-Object) -join ', ')) {
-        throw "Alpha room drill: room '$($now.title)' did not run each turn exactly once. It recorded: $($turns -join ', ')."
-    }
-    if ($now.synthesis -cne $messages[-1].text -or $now.disagreements.Count -ne $ids.Count) {
+    $turns = @($messages | Where-Object kind -CIn 'assessment', 'peerReply', 'synthesis' | ForEach-Object { "$($_.kind) $($_.agentId)" }) -join ', '
+    $expected = (@($Agents | ForEach-Object { "assessment $($_.id)" }) + @($Agents | ForEach-Object { "peerReply $($_.id)" }) +
+        "synthesis $($Agents[0].id)") -join ', '
+    if ($turns -cne $expected) { throw "Alpha room drill: room '$($now.title)' recorded the turns $turns instead of $expected." }
+    if ($now.synthesis -cne $messages[-1].text -or $now.disagreements.Count -ne $Agents.Count) {
         throw "Alpha room drill: room '$($now.title)' lost its synthesis or a disagreement."
     }
-    return $now
 }
 
 # The synthetic agents answer at once, so a pause can lose the race with the scheduler. It is sent with Start's own
@@ -63,7 +73,7 @@ function New-AlphaPausedRoom($Http, $Agents) {
         $room = (New-AlphaRoom $Http $Agents 'Compare a checklist with a walkthrough.').Data
         $room = (Send-AlphaCommand $Http $room 'start').Data
         $pause = Send-AlphaCommand $Http $room 'pause' -Expect 200, 409
-        if ($pause.Status -eq 409) { $null = Wait-AlphaRoom $Http $room; continue }
+        if ($pause.Status -eq 409) { Wait-AlphaRoom $Http $room $Agents; continue }
         if ($pause.Data.state -cne 'paused' -or $pause.Data.allowedActions -cnotcontains 'resume') {
             throw "Alpha room drill: Pause left the room $($pause.Data.state), allowing $($pause.Data.allowedActions -join ', ')."
         }
@@ -111,6 +121,7 @@ function Invoke-AlphaRoomDrill([Net.Http.HttpMessageHandler]$Handler, [int]$Port
     $http.Timeout = [TimeSpan]::FromSeconds(20)
     $http.DefaultRequestHeaders.Add('Origin', "https://127.0.0.1:$Port")
     $http.DefaultRequestHeaders.Add('X-Poe-Operator', '1')
+    $alphaReceipts.Clear()
     $running = $null
     try {
         $running = & $StartHost
@@ -125,16 +136,16 @@ function Invoke-AlphaRoomDrill([Net.Http.HttpMessageHandler]$Handler, [int]$Port
         if ($create.Data.state -cne 'draft' -or $create.Data.allowedActions -ccontains 'start') { throw 'Alpha room drill: a room without a brief must stay a draft.' }
         $edited = Send-AlphaCommand $http $create.Data 'edit-brief' 'Compare two onboarding plans.'
         $start = Send-AlphaCommand $http $edited.Data 'start'
-        $null = Wait-AlphaRoom $http $start.Data
-        Write-Host 'PASS operator creates, briefs and starts a two-agent room, and each agent assesses and replies once before one synthesis'
+        Wait-AlphaRoom $http $start.Data $agents[0..1]
+        Write-Host 'PASS operator creates, briefs and starts a two-agent room: one assessment and one reply from each requested agent, then the first agent''s synthesis'
 
         $room = New-AlphaPausedRoom $http $agents
         $room = (Send-AlphaCommand $http $room 'steer' 'Focus on the first week.').Data
         $room = (Send-AlphaCommand $http $room 'resume').Data
-        $null = Wait-AlphaRoom $http $room
+        Wait-AlphaRoom $http $room $agents
         $steer = @((Invoke-AlphaRequest $http "rooms/$($room.id)/messages").Data.items | Where-Object kind -CEQ 'steer')
         if ($steer.Count -ne 1 -or $steer[0].text -cne 'Focus on the first week.') { throw 'Alpha room drill: the transcript lost the operator note.' }
-        Write-Host 'PASS operator pauses, steers and resumes a three-agent room to its synthesis'
+        Write-Host 'PASS operator pauses, steers and resumes a three-agent room through the same turns'
 
         $cancelled = (Send-AlphaCommand $http (New-AlphaPausedRoom $http $agents[0..1]) 'cancel').Data
         if ($cancelled.state -cne 'cancelled' -or $cancelled.allowedActions.Count) { throw "Alpha room drill: Cancel left the room $($cancelled.state)." }
@@ -153,16 +164,20 @@ function Invoke-AlphaRoomDrill([Net.Http.HttpMessageHandler]$Handler, [int]$Port
         $null = Wait-AlphaHost $http $running
 
         Assert-AlphaHistory $http $before 'across the hard kill'
-        foreach ($sent in $create, $start) {
-            if ((Invoke-AlphaRequest $http $sent.Path $sent.Body $sent.Status).Text -cne $sent.Text) {
-                throw "Alpha room drill: a retry of POST $($sent.Path) did not return its original receipt after the restart."
+        foreach ($sent in $alphaReceipts) {
+            # A draft offers Start only while no room holds the host slot. The paused room holds it now, so a draft's
+            # receipt must come back without that one action. Every other receipt must be the exact text.
+            $original = if ($sent.Data.state -ceq 'draft') { $sent.Text.Replace(',"start"]', ']') } else { $sent.Text }
+            $again = Invoke-AlphaRequest $http $sent.Path $sent.Body $sent.Status
+            if ($again.Text -cne $original) {
+                throw "Alpha room drill: a retry of POST $($sent.Path) did not return its original receipt after the restart.$([Environment]::NewLine)Before: $original$([Environment]::NewLine)After: $($again.Text)"
             }
         }
         Assert-AlphaHistory $http $before 'when requests from before the kill were retried'
-        Write-Host 'PASS every room, transcript and receipt is identical after a hard kill and restart'
+        Write-Host "PASS after a hard kill and restart every room and transcript is identical, and all $($alphaReceipts.Count) accepted requests return their original status and body, less Start on a draft while a room is paused"
 
         # Finishing this room takes the scheduler past every other room again. None of them may move.
-        $null = Wait-AlphaRoom $http (Send-AlphaCommand $http $open 'resume').Data
+        Wait-AlphaRoom $http (Send-AlphaCommand $http $open 'resume').Data $agents[0..1]
         Assert-AlphaHistory $http $before 'while the last room was resumed' $open.id
         Write-Host 'PASS the room paused across the kill resumes and runs each turn once, and no finished turn runs again'
     } finally {
