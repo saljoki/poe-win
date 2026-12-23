@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -49,7 +50,7 @@ internal static class PersonalMemoryChecks
             await Turns(rooms);
         }
         using (var rooms = new Rooms(server, peer)) await Disclosures(rooms);
-        using (var rooms = new Rooms(server, peer)) await Sweeps(rooms);
+        using (var rooms = new Rooms(server, peer)) await Sweeps(rooms, stranger);
         using (var rooms = new Rooms(server, peer)) await Storage(rooms);
     }
 
@@ -84,23 +85,30 @@ internal static class PersonalMemoryChecks
     sealed class Rooms : IDisposable
     {
         readonly X509Certificate2 server;
-        internal X509Certificate2 Operator { get; }
+        internal X509Certificate2 Operator { get; private set; }
         internal string Root { get; } = Integration.PrivateDirectory();
         internal string Data => Path.Combine(Root, "data");
         internal string Folder => Path.Combine(Root, "personal-memory");
         internal string File => Path.Combine(Folder, "personal-memory.sqlite");
         internal SweepClock Clock { get; } = new();
         internal Uri Origin { get; }
-        internal Guid Owner { get; }
-        internal RoomsPilot.Options Options { get; }
+        internal Guid Owner { get; private set; }
+        internal RoomsPilot.Options Options { get; private set; }
 
         internal Rooms(X509Certificate2 server, X509Certificate2 peer)
         {
-            (this.server, Operator) = (server, peer);
+            this.server = server;
             using var reservation = new TcpListener(IPAddress.Loopback, 0);
             reservation.Start();
             Origin = new($"https://127.0.0.1:{((IPEndPoint)reservation.LocalEndpoint).Port}/");
-            string pin = peer.GetCertHashString(HashAlgorithmName.SHA256);
+            Enrol(peer);
+        }
+
+        [MemberNotNull(nameof(Operator), nameof(Options))]
+        internal void Enrol(X509Certificate2 certificate)
+        {
+            Operator = certificate;
+            string pin = certificate.GetCertHashString(HashAlgorithmName.SHA256);
             Owner = new(Convert.FromHexString(pin).AsSpan(0, 16));
             Options = new(true, Origin.Port, server.GetCertHashString(HashAlgorithmName.SHA256), pin, ConfigVersion: 2,
                 Features: new(SyntheticRoom: true, PersonalMemory: true));
@@ -474,7 +482,7 @@ internal static class PersonalMemoryChecks
         Check((await Allowed()).Length == 0, "granting consent again allows no provider");
     });
 
-    static async Task Sweeps(Rooms rooms)
+    static async Task Sweeps(Rooms rooms, X509Certificate2 replacement)
     {
         Guid keep = Guid.NewGuid();
         async Task<bool> OnlyKept(HttpClient http) => (await Send(http, "GET", Personal, 200)).EnumerateArray().Select(n => n.GetProperty("noteId").GetGuid()).SequenceEqual([keep]);
@@ -513,6 +521,18 @@ internal static class PersonalMemoryChecks
         {
             await rooms.Clock.Swept();
             Check(!rooms.OnDisk(Secret) && await OnlyKept(http), "a note that expired while the host was stopped is wiped at the next start");
+        });
+        rooms.Enrol(replacement);
+        await rooms.Serve(async (http, _, _) =>
+        {
+            var sleep = await rooms.Clock.Swept();
+            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 0 && rooms.OnDisk("Kept body") &&
+                !(await Send(http, "GET", "/state", 200)).GetProperty("consent").GetProperty("granted").GetBoolean(), "a new operator certificate sees none of the earlier notes or consent");
+            await Send(http, "GET", $"/notes/{keep}?scope=personal", 404);
+            rooms.Clock.Now = rooms.Clock.Now.AddDays(90);
+            sleep.Fire();
+            await rooms.Clock.Swept();
+            Check(!rooms.OnDisk("Kept body"), "the sweep still wipes them when they expire");
         });
     }
 
