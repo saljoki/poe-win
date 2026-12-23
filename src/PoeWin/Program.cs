@@ -555,17 +555,22 @@ internal static class RoomsPilot
             throw new InvalidDataException("Project memory maintenance requires a configuration without live seats.");
         if (options.Features.SyntheticRoom && options.Seats is { Length: > 0 })
             throw new InvalidDataException("The synthetic room requires a configuration without live seats.");
-        if (options.Features.AlphaRoom && options.Seats is { Length: > 0 })
-            throw new InvalidDataException("Alpha Rooms currently requires a configuration without live seats.");
+        if (options.Features.AlphaRoom && options.Seats is { Length: > 0 } seats &&
+            (seats.Length != 2 || !seats.Any(s => s?.Family == "claude") || !seats.Any(s => s?.Family == "codex") ||
+                string.Equals(seats[0].AccountSid, seats[1].AccountSid, StringComparison.OrdinalIgnoreCase) ||
+                seats.Any(s => AlphaRooms.IsFixtureId(s.AgentId) || AlphaRooms.IsFixtureId(s.ProviderId))))
+            throw new InvalidDataException("Alpha native Rooms requires a Claude and a Codex seat with distinct local accounts and native identifiers.");
         var supported = options.Features.ProjectMemory
             ? new FeatureOptions(ProjectMemory: true)
             : options.Features.AlphaRoom ? new FeatureOptions(AlphaRoom: true)
                 : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
-                    Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts);
+                    Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts,
+                    Tools: options.Features.SyntheticRoom && options.Features.Tools,
+                    LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions);
         if (options.Features != supported)
             throw new InvalidDataException(options.Features.AlphaRoom
                 ? "Unsupported Rooms feature combination. AlphaRoom must be enabled alone."
-                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, or project memory maintenance alone.");
+                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -661,12 +666,16 @@ internal static class RoomsPilot
         Validate(options);
         seats ??= [];
         if ((options.Seats?.Length ?? 0) != seats.Count) throw new InvalidDataException("Rooms seats were configured but not activated.");
+        bool alphaEnabled = options.Features?.AlphaRoom == true;
         if (!server.HasPrivateKey || !server.MatchesHostname("127.0.0.1", allowWildcards: false, allowCommonName: false) ||
             !server.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(ext => ext.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.1")) ||
             server.NotBefore.ToUniversalTime() > DateTime.UtcNow ||
             server.NotAfter.ToUniversalTime() <= DateTime.UtcNow ||
             !server.GetCertHashString(HashAlgorithmName.SHA256).Equals(options.ServerCertificate, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Rooms requires a valid pinned server-auth certificate for 127.0.0.1.");
+        var alphaNative = alphaEnabled
+            ? AlphaNativeSeat.Compose(seats, data, alphaHooks?.Clock ?? TimeProvider.System, alphaHooks?.NativeFixture)
+            : [];
         SelectHostSqlite();
         // Read the version from the same provider as the store, before schema initialization.
         using (var probe = new SqliteConnection("Data Source=:memory:;Pooling=False"))
@@ -695,15 +704,17 @@ internal static class RoomsPilot
         });
         if (listenerOverride is not null) builder.Services.AddSingleton(listenerOverride);
         builder.Services.AddSingleton<IRoomStore>(_ => OpenRoomStore(data));
-        // With one seat the second participant is the first synthetic one (decision 21).
-        var synthetic = Ids.Take(2 - seats.Count).ToArray();
+        // With one legacy seat the second participant is the first synthetic one (decision 21).
+        // The read-only v1 routes in Alpha use the existing fixture registrations.
+        var legacySeats = alphaEnabled ? [] : seats;
+        var synthetic = Ids.Take(2 - legacySeats.Count).ToArray();
         builder.Services.AddSingleton<IRoomPolicy>(new PilotPolicy(actor,
-            seats.Select(a => (a.Seat.AgentId, a.Seat.ProviderId, "native." + SeatRisks.Name(a.Seat.Family))), synthetic));
+            legacySeats.Select(a => (a.Seat.AgentId, a.Seat.ProviderId, "native." + SeatRisks.Name(a.Seat.Family))), synthetic));
         builder.Services.AddSingleton<Func<Caller, bool>>(c => c == actor);
         builder.Services.AddSingleton<Func<string, bool>>(prompt.ContainsCredential);
         builder.Services.AddSingleton(actor);
         var registrations = new List<(AgentRegistration, IProviderAdapter)>();
-        foreach (var activation in seats)
+        foreach (var activation in legacySeats)
         {
             var seat = activation.Seat;
             var adapter = WindowsTurnLauncher.CreateActivatedAdapter(activation, new AgentRegistration(seat.AgentId, seat.ProviderId, seat.ModelId,
@@ -716,10 +727,10 @@ internal static class RoomsPilot
             registrations.Add((await adapter.DiscoverAsync(default), adapter));
         }
         builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
-        if (options.Features?.AlphaRoom == true)
+        if (alphaEnabled)
         {
             builder.Services.AddSingleton(sp => new AlphaRooms(actor, origin, data,
-                (SqliteRoomStore)sp.GetRequiredService<IRoomStore>(), alphaHooks));
+                (SqliteRoomStore)sp.GetRequiredService<IRoomStore>(), alphaHooks, alphaNative));
             builder.Services.AddSingleton<AlphaRoomsPump>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<AlphaRoomsPump>());
         }
@@ -733,11 +744,25 @@ internal static class RoomsPilot
             builder.Services.AddSingleton(_ => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm));
             builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectMemoryRetention>());
         }
+        SyntheticWorkspace? workspace = null;
         if (options.Features?.SyntheticRoom == true)
-            builder.Services.AddSingleton<IWorkspaceProvider>(await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks));
+            builder.Services.AddSingleton<IWorkspaceProvider>(_ => workspace ?? throw new InvalidOperationException("Synthetic workspace did not start."));
         var app = builder.Build();
         try
         {
+            if (options.Features is { SyntheticRoom: true } syntheticFeatures)
+            {
+                string OpenToolDirectory()
+                {
+                    _ = app.Services.GetRequiredService<IRoomStore>();
+                    return data;
+                }
+                workspace = await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks,
+                    openToolDirectory: syntheticFeatures.Tools ? OpenToolDirectory : null,
+                    liveDirectory: syntheticFeatures.LiveSessions ? data : null);
+                // Resolve the factory registration now so the application owns disposal even before serving any request.
+                _ = app.Services.GetRequiredService<IWorkspaceProvider>();
+            }
             if (app.Services.GetService<ProjectMemoryRetention>() is { } retention)
             {
                 var roomsRoot = Path.GetDirectoryName(Path.GetFullPath(data)) ?? throw new InvalidDataException("Missing Rooms installation.");
@@ -754,13 +779,14 @@ internal static class RoomsPilot
                 app.MapAlphaRooms(origin, alpha, Authenticate);
             }
             else app.MapRooms(origin, engine, Authenticate);
-            if (app.Services.GetService<IWorkspaceProvider>() is SyntheticWorkspace workspace)
+            if (workspace is not null)
             {
                 syntheticCancellation.ThrowIfCancellationRequested();
                 // Publication completes before RunMonitoredAsync can start the listener.
                 if (options.Features!.Artifacts) workspace.PublishReport(data);
                 syntheticCancellation.ThrowIfCancellationRequested();
                 app.MapWorkspace(origin, workspace, Authenticate);
+                if (workspace.Live is { } live) app.MapSyntheticLive(origin, live, Authenticate);
                 Console.WriteLine(workspace.ReadSynthesis(actor));
             }
             return app;

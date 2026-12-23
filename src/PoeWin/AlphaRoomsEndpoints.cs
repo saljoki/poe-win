@@ -65,8 +65,12 @@ internal static class AlphaRoomsEndpoints
 
         group.MapGet("/availability", () => Envelope(new
         {
-            mode = "synthetic",
-            native = new { state = "disabled", reason = "runtimeNotEnabled" },
+            mode = host.Mode,
+            native = new
+            {
+                state = host.NativeEnabled ? "enabled" : "disabled",
+                reason = host.NativeEnabled ? null : host.NativeComposed ? "qualificationRequired" : "runtimeNotEnabled"
+            },
             modes = new[] { "roundtable" }
         }));
         group.MapGet("/agents", (Delegate)(async (HttpContext h) => Envelope(await host.AgentsAsync(Actor(h), h.RequestAborted))));
@@ -211,7 +215,7 @@ internal static class AlphaRoomsEndpoints
             id = room.RoomId,
             room.Title,
             room.Mode,
-            execution = "synthetic",
+            execution = AlphaRooms.Execution(room),
             state = Code(state.State),
             reason = state.StateReason,
             allowedActions = await host.AllowedActionsAsync(snapshot, ct, active),

@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, or project memory maintenance alone.";
+        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or project memory maintenance alone.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -82,11 +82,19 @@ internal static class HostFeatureChecks
             Check(Read(",\"ConfigVersion\":2,\"Features\":{}").Features == new RoomsPilot.FeatureOptions(), "an empty v2 feature object requests no extensions");
             Check(Read(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true}").Features?.SyntheticRoom == true,
                 "the protected v2 configuration opts into the synthetic workspace");
+            Check(Read(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"Tools\":true,\"LiveSessions\":true}").Features is
+                { SyntheticRoom: true, Tools: true, LiveSessions: true }, "the protected synthetic workspace can opt into both fixture extensions");
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true,\"Tools\":true,\"LiveSessions\":true}",
+                e => e.Message == "Unsupported Rooms feature combination. AlphaRoom must be enabled alone.",
+                "synthetic extensions cannot be enabled in Alpha Rooms");
             var seat = new RoomsPilot.SeatOptions("codex", Guid.NewGuid(), Guid.NewGuid(), "fixture-model",
                 "S-1-5-21-100-200-300-1001", @"C:\Fixture\codex.exe", new string('a', 64));
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
                 e => e.Message == "The synthetic room requires a configuration without live seats.",
                 "the protected configuration refuses a synthetic room combined with a live seat");
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"Tools\":true,\"LiveSessions\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
+                e => e.Message == "The synthetic room requires a configuration without live seats.",
+                "the protected configuration refuses either synthetic extension with a live seat");
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true},\"Seats\":[" + JsonSerializer.Serialize(seat) + "]",
                 e => e.Message == "Project memory maintenance requires a configuration without live seats.",
                 "the protected configuration refuses project memory combined with a live seat");

@@ -7,14 +7,11 @@ using Poe.Usage;
 
 namespace PoeWin;
 
-// Host-owned admission for one in-process synthetic room. An item can be requeued, but each
-// claim token identifies exactly one attempt and therefore exactly one C30 reservation.
-internal sealed class SyntheticTurnAuthority
+// Each claim token identifies one attempt and one C30 reservation, including when an item is requeued.
+internal class RoomTurnAuthority
 {
     internal static readonly ImmutableArray<string> Capabilities =
         PolicyCapabilities.Canonical([PolicyCapabilities.ParticipantsN, PolicyCapabilities.TurnStructured]);
-    const int Ceiling = 256;
-
     sealed record SeatAdmission(string IdentityDigest, long EnrollmentRevision, Guid GrantId, long GrantRevision, UsageScope Scope);
 
     readonly Caller owner;
@@ -23,16 +20,18 @@ internal sealed class SyntheticTurnAuthority
     readonly UsageLedger usage;
     readonly IGrantAuthority grants;
     readonly CapabilityPolicyEngine policy;
+    readonly Func<AgentRegistration, long, AgentPolicyPin> policyPin;
     readonly TimeProvider clock;
-    readonly int roomBudget, providerBudget;
+    readonly int turnTokenReservation, roomBudget, providerBudget;
     readonly ImmutableArray<AgentSelection> selections;
     readonly ImmutableArray<Guid> providers;
     readonly Dictionary<Guid, SeatAdmission> seats = [];
     readonly Dictionary<Guid, UsageScope> outstanding = [];
 
-    internal SyntheticTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
+    internal RoomTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
         IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants,
-        DateTimeOffset deadline, TimeProvider clock, int? maxAttempts = null, int maxProviderAttempts = 2)
+        DateTimeOffset deadline, TimeProvider clock, Func<AgentRegistration, long, AgentPolicyPin> policyPin,
+        int turnTokenReservation, int? maxAttempts = null, int maxProviderAttempts = 2)
     {
         this.owner = owner;
         this.spec = spec;
@@ -40,6 +39,8 @@ internal sealed class SyntheticTurnAuthority
         this.usage = usage;
         this.grants = grants;
         this.clock = clock;
+        this.policyPin = policyPin;
+        this.turnTokenReservation = turnTokenReservation;
         var project = spec.ProjectId ?? throw Denied();
         policy = new(new(PolicyProfile.V2BoundedExtension, spec.PolicyVersion, owner.ActorId,
             [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)], []), grants, clock);
@@ -47,8 +48,8 @@ internal sealed class SyntheticTurnAuthority
             s.ExpectedEnrollmentRevision, [Capability.StructuredResponse]))];
         var entries = enrolled.ToDictionary(item => item.Entry.AgentId);
         if (entries.Count != selections.Length) throw Denied();
-        roomBudget = Ceiling * (maxAttempts ?? spec.Limits.MaxTurns);
-        providerBudget = Ceiling * maxProviderAttempts;
+        roomBudget = turnTokenReservation * (maxAttempts ?? spec.Limits.MaxTurns);
+        providerBudget = turnTokenReservation * maxProviderAttempts;
         usage.SetBudget(project, BudgetDimension.Room, spec.RoomId, roomBudget);
         foreach (var selection in selections)
         {
@@ -56,22 +57,13 @@ internal sealed class SyntheticTurnAuthority
             if (!entries.TryGetValue(id, out var agent) || agent.Pin.AgentId != id ||
                 agent.Entry.ProviderId != agent.Pin.ProviderId || agent.Entry.Revision != selection.ExpectedRevision)
                 throw Denied();
-            var expectedPin = PolicyPin(agent.Pin, agent.Entry.Revision);
+            var expectedPin = policyPin(agent.Pin, agent.Entry.Revision);
             var grant = grants.Issue(new(spec.RoomId, null, id), Capabilities, [], spec.PolicyVersion, deadline);
             var scope = new UsageScope(project, spec.RoomId, agent.Pin.ProviderId);
             seats.Add(id, new(expectedPin.ComputeIdentityDigest(), agent.Entry.Revision, grant.GrantId, grant.Revision, scope));
             usage.SetBudget(project, BudgetDimension.Provider, scope.Provider, providerBudget);
         }
         providers = [.. seats.Values.Select(s => s.Scope.Provider).Distinct()];
-    }
-
-    static AgentPolicyPin PolicyPin(AgentRegistration registration, long revision)
-    {
-        if (registration.ExecutionProfile != "fixture.synthetic" || registration.Capabilities.IsDefault ||
-            !registration.Capabilities.Contains(Capability.StructuredResponse)) throw Denied();
-        return new(registration.AgentId, registration.ProviderId, null, registration.ModelId,
-            registration.ExecutionProfile, Capabilities, revision, registration.Enabled, registration.PolicyStatus,
-            TermsAttestation.Permitted, BillingMode.Fixture, false, IsolationTier.ReadOnlyPilotSeat, false, []);
     }
 
     internal static long RegistryWatermark(AgentInventory registry, Caller owner)
@@ -91,7 +83,8 @@ internal sealed class SyntheticTurnAuthority
         ReserveAsync(agentId, turnId, attemptToken, expectedRoomVersion, _ => Task.FromResult(currentRoomVersion()), cancellation);
 
     internal async Task ReserveAsync(Guid agentId, Guid turnId, Guid attemptToken, long expectedRoomVersion,
-        Func<CancellationToken, Task<long>> currentRoomVersion, CancellationToken cancellation)
+        Func<CancellationToken, Task<long>> currentRoomVersion, CancellationToken cancellation,
+        Func<CancellationToken, Task>? checkSeatReadiness = null)
     {
         bool reserved = false;
         try
@@ -109,7 +102,7 @@ internal sealed class SyntheticTurnAuthority
             await registry.PrepareRosterAsync(owner, spec.RoomId, selections, cancellation);
             var current = await registry.InspectAsync(owner, agentId, cancellation);
             if (current.Health != ProviderHealth.Ready) throw Denied();
-            var pin = PolicyPin(current.Registration, current.Entry.Revision);
+            var pin = policyPin(current.Registration, current.Entry.Revision);
             var scope = seat.Scope;
             var roomUse = usage.Totals(scope.Project, BudgetDimension.Room, scope.Room);
             var providerUse = usage.Totals(scope.Project, BudgetDimension.Provider, scope.Provider);
@@ -117,19 +110,20 @@ internal sealed class SyntheticTurnAuthority
                 await currentRoomVersion(cancellation), RoomMode.Roundtable, spec.Classification, spec.PolicyVersion, seats.Count, 1, 1,
                 spec.RegistryRevision, RegistryWatermark(registry, owner), pin, seat.IdentityDigest, seat.EnrollmentRevision,
                 providers, Capabilities, Capabilities, new(roomBudget, (long)roomUse.BudgetConsumed,
-                    providerBudget, (long)providerUse.BudgetConsumed, Ceiling, Ceiling, 0, spec.Limits.TurnTimeoutSeconds,
+                    providerBudget, (long)providerUse.BudgetConsumed, turnTokenReservation, turnTokenReservation, 0, spec.Limits.TurnTimeoutSeconds,
                     roomUse.UnavailableTurns != 0)));
             if (!decision.IsPermitted || decision.GrantRevision != seat.GrantRevision ||
                 grants.CurrentRevision(scope.Room, agentId) != seat.GrantRevision) throw Denied();
             cancellation.ThrowIfCancellationRequested();
             lock (outstanding)
             {
-                if (usage.Reserve(attemptToken, scope, Ceiling) != Admission.Granted) throw Denied();
+                if (usage.Reserve(attemptToken, scope, turnTokenReservation) != Admission.Granted) throw Denied();
                 outstanding.Add(attemptToken, scope);
                 reserved = true;
             }
             // The registry, grant and quota use independent stores. A change concurrent with
             // the quota write must withhold the adapter and close the reservation.
+            if (checkSeatReadiness is not null) await checkSeatReadiness(cancellation);
             await RequireCurrentAsync();
             cancellation.ThrowIfCancellationRequested();
         }
@@ -155,4 +149,22 @@ internal sealed class SyntheticTurnAuthority
     }
 
     static ContractException Denied() => new(ErrorCode.Denied);
+}
+
+internal sealed class SyntheticTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
+    IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants, DateTimeOffset deadline,
+    TimeProvider clock, int? maxAttempts = null, int maxProviderAttempts = 2)
+    : RoomTurnAuthority(owner, spec, registry, usage, enrolled, grants, deadline, clock, FixturePin, TokenReservation, maxAttempts,
+        maxProviderAttempts)
+{
+    internal const int TokenReservation = 256;
+
+    internal static AgentPolicyPin FixturePin(AgentRegistration registration, long revision)
+    {
+        if (registration.ExecutionProfile != "fixture.synthetic" || registration.Capabilities.IsDefault ||
+            !registration.Capabilities.Contains(Capability.StructuredResponse)) throw new ContractException(ErrorCode.Denied);
+        return new(registration.AgentId, registration.ProviderId, null, registration.ModelId,
+            registration.ExecutionProfile, Capabilities, revision, registration.Enabled, registration.PolicyStatus,
+            TermsAttestation.Permitted, BillingMode.Fixture, false, IsolationTier.ReadOnlyPilotSeat, false, []);
+    }
 }

@@ -93,6 +93,13 @@
       "poe.contracts": {
         "type": "Project"
       },
+      "poe.live": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Policy": "[1.0.0, )"
+        }
+      },
       "poe.memory": {
         "type": "Project",
         "dependencies": {
@@ -138,6 +145,20 @@
           "Poe.Contracts": "[1.0.0, )",
           "Poe.Providers": "[1.0.0, )",
           "Poe.Providers.Google": "[1.0.0, )"
+        }
+      },
+      "poe.tools.host": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Tools.Mcp": "[1.0.0, )"
+        }
+      },
+      "poe.tools.mcp": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )"
         }
       },
       "poe.usage": {

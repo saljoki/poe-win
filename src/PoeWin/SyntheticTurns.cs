@@ -8,7 +8,7 @@ namespace PoeWin;
 
 // C15 owns each claim, visible context and settlement. C18 supplies the slot order.
 internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy mode,
-    SyntheticTurnAuthority authority, TimeProvider clock) : IPeerPolicy
+    SyntheticTurnAuthority authority, TimeProvider clock, Func<SyntheticToolTurn>? openTools = null) : IPeerPolicy
 {
     (Guid Attempt, TokenUsage? Usage)? measurement;
 
@@ -79,6 +79,13 @@ internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy m
 
         var request = new TurnRequest(spec.RoomId, work.Item.ItemId, pin.AgentId, slot.Round, slot.Purpose, RoomMode.Roundtable,
             slot.Role, new(context, false, null), deadline, [Capability.StructuredResponse]);
+        if (openTools is not null && slot.Purpose == TurnPurpose.Synthesis && pin.AgentId == spec.Seats[0].AgentId)
+        {
+            // Open durable storage only once the assessments and final seat admission have succeeded.
+            using var tools = openTools();
+            string briefFromTool = await tools.ReadBriefAsync(request, brief, claimVersion, () => log.State.Version, cancellation);
+            request = request with { Context = request.Context with { Messages = context.SetItem(0, brief with { Content = briefFromTool }) } };
+        }
         var result = await InvokeProviderAsync(adapter, request, clock, cancellation);
         if (result == null) return Refusal(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic);
         try { result.Validate(); }
