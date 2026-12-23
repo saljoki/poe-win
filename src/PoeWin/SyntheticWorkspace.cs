@@ -97,6 +97,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             turns.NextSlot(state) != null || completed[^1].Item.Kind != PeerWorkKind.ReviewRequest ||
             completed[^1].Answer is not { } synthesis)
             throw new InvalidOperationException("The synthetic room did not complete.");
+        saved?.End();
         var totals = usage.Totals(project, BudgetDimension.Room, spec.RoomId);
         if (totals.OpenReservations != 0) throw new InvalidOperationException("A synthetic reservation was left open.");
         var usageSummary = new UsageStatusSummary(UsageStates.Unknown, null, null, 0, 1,

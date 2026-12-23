@@ -213,7 +213,7 @@ So a Codex transcript with no tool item does not show that no call was attempted
 
 | Family | Accepted | Refused by the reader afterwards |
 | --- | --- | --- |
-| Claude | A `tool_use` block named `mcp__poe__<granted tool>` with a new id in a main-conversation `assistant` event, the `tool_result` for that id in a `user` event, and `tool_progress` for that call. The `init` lists exactly one server, `poe`, with status `connected`, and no tool beyond the granted ones and `EndConversation` | An unanswered call at the result, a second reply, or a `user` event holding anything but replies: `provider.client_unverified` |
+| Claude | A `tool_use` block named `mcp__poe__<granted tool>` with a new id in a main-conversation `assistant` event, the `tool_result` for that id in a `user` event, and `tool_progress` with that call's id and name, after the call and before its reply. The `init` lists exactly one server, `poe`, with status `connected`, and no tool beyond the granted ones and `EndConversation` | An unanswered call at the result, a second reply, or a `user` event holding anything but replies: `provider.client_unverified` |
 | Codex | An `mcp_tool_call` item for server `poe` and a granted tool | A call that does not go from `item.started` (`in_progress`) to one `item.completed` (`completed` or `failed`) under the same id, or is open when the turn completes: `provider.failure` |
 
 - A read that the broker refuses is an ordinary reply (`is_error`, or `failed`) and does not refuse the turn. The broker's own audit records it.

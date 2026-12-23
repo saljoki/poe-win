@@ -1196,7 +1196,10 @@ static void SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit()
     static bool FileContainsAscii(string filePath, string token)
     {
         if (!File.Exists(filePath)) return false;
-        byte[] bytes = File.ReadAllBytes(filePath);
+        // Shared, because the store may still have the file open. Windows refuses an ordinary read then.
+        using var file = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        byte[] bytes = new byte[file.Length];
+        file.ReadExactly(bytes);
         byte[] needle = Encoding.UTF8.GetBytes(token);
         byte[] lowerNeedle = Encoding.UTF8.GetBytes(token.ToLowerInvariant());
         return bytes.AsSpan().IndexOf(needle) >= 0 || bytes.AsSpan().IndexOf(lowerNeedle) >= 0;

@@ -43,6 +43,11 @@ public sealed record TurnStart(TurnStartKind Kind, [property: System.Text.Json.S
     public override string ToString() => $"TurnStart {{ Kind = {Kind}, Code = {Code} }}";
 }
 
+// What ending sessions did. Sessions is how many ended now, and they stay ended whatever Erased says. Erased is false while a
+// conversation ID the registry has forgotten can still be read from its files, because another connection is reading them or
+// the disk refused; EraseForgotten, any later ending and the next Open try again.
+public readonly record struct SessionsEnded(int Sessions, bool Erased);
+
 public sealed record SessionView(Guid SessionId, SessionState State, int Turns, DateTimeOffset ExpiresUtc, Guid? OpenTurn);
 
 /// <summary>
@@ -87,7 +92,10 @@ public sealed class SessionRegistry : IDisposable
             }
             // Crash recovery: a turn open when the process stopped is Unknown; that session is never resumed.
             Exec(connection, $"UPDATE sessions SET state = {(int)SessionState.Unknown}, open_turn = NULL, native_handle = NULL WHERE state = {(int)SessionState.InTurn}");
-            return new(connection, clock ?? TimeProvider.System);
+            var registry = new SessionRegistry(connection, clock ?? TimeProvider.System);
+            // Also finishes for a process that stopped after it ended a session and before it erased the ID.
+            registry.EraseForgotten();
+            return registry;
         }
         catch { connection.Dispose(); throw; }
     }
@@ -190,8 +198,9 @@ public sealed class SessionRegistry : IDisposable
     /// <summary>
     /// Settles the open turn. Success keeps the session resumable and, on the session's first success, records the native
     /// handle (opaque, at most 256 characters). Failed keeps the session resumable but never records a handle. Unknown and
-    /// Cancelled end resumption and forget the handle: they may have left native state behind. A turn whose session was
-    /// revoked or closed meanwhile cannot be settled (Conflict).
+    /// Cancelled end resumption and forget the handle: they may have left native state behind. If the files still hold it
+    /// afterwards, the next ending or Open erases it. A turn whose session was revoked or closed meanwhile cannot be
+    /// settled (Conflict).
     /// </summary>
     public void CompleteTurn(Guid sessionId, Guid turnId, TurnEnding ending, string? nativeHandle)
     {
@@ -235,6 +244,7 @@ public sealed class SessionRegistry : IDisposable
             update.Parameters.AddWithValue("$turn", turnId.ToString("D"));
             int rows = update.ExecuteNonQuery();
             tx.Commit();
+            if (state != SessionState.Active) EraseForgotten();
             return rows != 1 ? Settlement.Conflict : aliased ? Settlement.Aliased : Settlement.Settled;
         }
     }
@@ -279,14 +289,32 @@ public sealed class SessionRegistry : IDisposable
         }
     }
 
-    public void Revoke(Guid sessionId) => SetState("session_id = $v", sessionId.ToString("D"), SessionState.Revoked);
+    public SessionsEnded Revoke(Guid sessionId) => SetState("session_id = $v", sessionId.ToString("D"), SessionState.Revoked);
     /// <summary>Revokes every session of one provider account, for example after sign-out or a credential change.</summary>
-    public int RevokeAccount(string providerAccountRef) => SetState("account = $v", providerAccountRef, SessionState.Revoked);
-    public void Close(Guid sessionId) => SetState("session_id = $v AND state <> 5", sessionId.ToString("D"), SessionState.Closed);
+    public SessionsEnded RevokeAccount(string providerAccountRef) => SetState("account = $v", providerAccountRef, SessionState.Revoked);
+    public SessionsEnded Close(Guid sessionId) => SetState("session_id = $v AND state <> 5", sessionId.ToString("D"), SessionState.Closed);
     /// <summary>Closes every session that is not already revoked, for a host that starts without the IDs of its earlier ones.</summary>
-    public int CloseAll() => SetState("session_id <> $v AND state NOT IN (5, 6)", "", SessionState.Closed);
+    public SessionsEnded CloseAll() => SetState("session_id <> $v AND state NOT IN (5, 6)", "", SessionState.Closed);
 
-    int SetState(string where, string value, SessionState state)
+    /// <summary>
+    /// Empties the write-ahead log into the database, where a forgotten ID is already overwritten. Until then the log, and
+    /// perhaps the database, still hold it. True once neither does. A checkpoint that another connection blocks reports that
+    /// in its result, not as an error.
+    /// </summary>
+    public bool EraseForgotten()
+    {
+        lock (gate)
+        {
+            try
+            {
+                using var checkpoint = Cmd(connection, "PRAGMA wal_checkpoint(TRUNCATE)");
+                return Convert.ToInt64(checkpoint.ExecuteScalar()) == 0;
+            }
+            catch (SqliteException) { return false; }
+        }
+    }
+
+    SessionsEnded SetState(string where, string value, SessionState state)
     {
         lock (gate)
         {
@@ -294,9 +322,8 @@ public sealed class SessionRegistry : IDisposable
             using var update = Cmd(connection, $"UPDATE sessions SET state = {(int)state}, native_handle = NULL, open_turn = NULL WHERE {where}");
             update.Parameters.AddWithValue("$v", value);
             int ended = update.ExecuteNonQuery();
-            // The write-ahead log still holds the rows as they were.
-            if (ended > 0) Exec(connection, "PRAGMA wal_checkpoint(TRUNCATE)");
-            return ended;
+            // Even when nothing ended now: an earlier ending may not have been erased yet.
+            return new(ended, EraseForgotten());
         }
     }
 

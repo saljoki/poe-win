@@ -41,8 +41,12 @@ internal sealed class PersonalMemoryService(PersonalMemoryStore store, TimeProvi
     public Task<MemoryNoteDto> CreateNoteAsync(Caller caller, MemoryCreateNoteRequest request, CancellationToken cancellation)
     {
         RequirePersonal(request.Scope);
-        // The store checks this provenance: the caller must be the approver, and a connected account is refused.
-        var provenance = new PersonalProvenance(Parse<PersonalProvenanceKind>(request.ProvenanceKind), caller.ActorId, clock.GetUtcNow(),
+        // The store takes the host's word for where a note came from. Nothing here checks a room or message, and the page offers
+        // neither, so a note that names one is refused rather than recorded with a source that may be false.
+        var kind = Parse<PersonalProvenanceKind>(request.ProvenanceKind);
+        if (kind != PersonalProvenanceKind.OperatorDirect) throw new ContractException(ErrorCode.Denied);
+        // The store checks the rest: the caller must be the approver, and a connected account is refused.
+        var provenance = new PersonalProvenance(kind, caller.ActorId, clock.GetUtcNow(),
             request.ExplicitOperatorApproval, request.SourceRoomId, request.SourceMessageId, request.ExternalAccountSource);
         return Task.FromResult(Map(store.CreateNote(caller, new(request.NoteId, Parse<PersonalNoteKind>(request.Kind), request.Title,
             request.Body, Parse<Classification>(request.Classification), Day(request.ValidUntil), Day(request.RetainUntil), provenance,

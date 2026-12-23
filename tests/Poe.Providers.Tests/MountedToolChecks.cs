@@ -54,6 +54,20 @@ internal static class MountedToolChecks
         check(Answered(Read(Both, Init, Call("a"), Call("b", "mcp__poe__room_evidence"), Reply("b"), Reply("a"), Result)),
             "room tools: two Claude calls may be answered in either order");
         check(Answered(Read(Both, Init, Call("a"), Progress("a"), Reply("a"), Result)), "room tools: progress of a running Claude call is read");
+        const string Evidence = "mcp__poe__room_evidence";
+        check(Answered(Read(Both, Init, Call("a"), Call("b", Evidence), Progress("b", Evidence), Progress("a"), Progress("b", Evidence), Reply("b"), Progress("a"), Reply("a"), Result)),
+            "room tools: progress of two running Claude calls is read, each under its own name until its own reply");
+        // Progress belongs to one running call: the same id, the same tool, and not answered yet.
+        foreach (var (name, lines) in new (string, string[])[] {
+            ("under the other room tool's name", [Init, Call("a"), Progress("a", Evidence), Reply("a"), Result]),
+            ("after its reply", [Init, Call("a"), Reply("a"), Progress("a"), Result]),
+            ("after the result", [Init, Call("a"), Reply("a"), Result, Progress("a")]),
+            ("before its call", [Init, Progress("a"), Call("a"), Reply("a"), Result]),
+            ("with the names of two running calls crossed", [Init, Call("a"), Call("b", Evidence), Progress("a", Evidence), Reply("b"), Reply("a"), Result]),
+            ("of a finished call while another runs", [Init, Call("a"), Call("b", Evidence), Reply("a"), Progress("a"), Reply("b"), Result]),
+            ("without a name", [Init, Call("a"), Progress("a").Replace("\"tool_name\":\"mcp__poe__room_message\",", "", StringComparison.Ordinal), Reply("a"), Result]),
+            ("without a name after its reply", [Init, Call("a"), Reply("a"), Progress("a").Replace("\"tool_name\":\"mcp__poe__room_message\",", "", StringComparison.Ordinal), Result]) })
+            check(Is(Read(Both, lines), NativeTranscript.ToolCall), "room tools: Claude progress " + name + " is provider.tool_call");
         string failed = Reply("a").Replace("\"tool_use_id\"", "\"is_error\":true,\"tool_use_id\"", StringComparison.Ordinal);
         check(Answered(Read(Both, Init, Call("a"), failed, Result)), "room tools: a read the broker refused does not fail the Claude turn");
 
@@ -72,13 +86,15 @@ internal static class MountedToolChecks
             NativeTranscript.ToolCall), "room tools: a call by a Claude subagent is provider.tool_call");
         check(Is(Read(Both, Init, Reply("a"), Result), NativeTranscript.ToolCall), "room tools: a Claude reply to no call is provider.tool_call");
         check(Is(Read(Both, Init, Reply("a"), Call("a"), Result), NativeTranscript.ToolCall), "room tools: a Claude reply before its call is provider.tool_call");
-        check(Is(Read(Both, Init, Call("a"), Call("a"), Reply("a"), Result), NativeTranscript.ToolCall), "room tools: a repeated Claude call id is provider.tool_call");
+        check(Is(Read(Both, Init, Call("a"), Call("a"), Reply("a"), Result), NativeTranscript.ToolCall) &&
+            Is(Read(Both, Init, Call("a"), Reply("a"), Call("a"), Reply("a"), Result), NativeTranscript.ToolCall), "room tools: a repeated Claude call id is provider.tool_call, answered or not");
         check(Is(Read(Both, Init, Call("a"), Progress("b"), Reply("a"), Result), NativeTranscript.ToolCall) &&
             Is(Read(Both, Init, Call("a"), Progress("a", "Bash"), Reply("a"), Result), NativeTranscript.ToolCall), "room tools: progress of any other call is provider.tool_call");
         check(Is(Read(Both, Init, Call("a"), Progress("a").Replace("\"parent_tool_use_id\":null", "\"parent_tool_use_id\":\"t\"", StringComparison.Ordinal), Reply("a"), Result),
             NativeTranscript.ToolCall), "room tools: progress inside a Claude subagent is provider.tool_call");
         foreach (var summary in new[] { """{"type":"tool_use_summary","summary":"s","preceding_tool_use_ids":["a"]}""", Progress("a").Replace("tool_progress", "tool_use_summary", StringComparison.Ordinal) })
-            check(Is(Read(Both, Init, Call("a"), Reply("a"), summary, Result), NativeTranscript.ToolCall), "room tools: a tool_use_summary is still provider.tool_call");
+            check(Is(Read(Both, Init, Call("a"), Reply("a"), summary, Result), NativeTranscript.ToolCall) &&
+                Is(Read(Both, Init, Call("a"), summary, Reply("a"), Result), NativeTranscript.ToolCall), "room tools: a tool_use_summary is still provider.tool_call, its call running or not");
         // A repeated member cannot hide another tool: the census wants the name, the type and the id exactly once.
         foreach (var (member, repeated) in new[] { ("\"name\":\"mcp__poe__room_message\"", "\"name\":\"Bash\",\"name\":\"mcp__poe__room_message\""),
             ("\"type\":\"tool_use\"", "\"type\":\"server_tool_use\",\"type\":\"tool_use\""), ("\"id\":\"a\"", "\"id\":\"b\",\"id\":\"a\"") })

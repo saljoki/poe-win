@@ -54,7 +54,7 @@ The host allows one interactive fixture session per startup. Its ten-minute leas
 
 Set `SavedSessions` alongside `"SyntheticRoom": true` and omit seats. The Planner speaks twice in the exercise, and its synthesis then continues the conversation of its assessment. The host opens the session for that seat, asks policy before each of its two turns, and closes the session when the room ends, whether or not the room completed. The console synthesis ends with "The Planner continued its saved conversation." The other two seats stay fresh.
 
-The private `data/saved-sessions.sqlite` records each session's state and turn count. When a session ends, its conversation ID is overwritten in the file. After a restart no earlier session can be resumed. Removing the switch leaves the file in place; to remove it, stop the host and delete it with its SQLite sidecars. No real client takes part. [Scoped agent sessions](sessions.md) lists what a real one still needs.
+The private `data/saved-sessions.sqlite` records each session's state and turn count. When a session ends, its conversation ID is erased from the file and its write-ahead log. If another program is reading the file at that moment, the ID cannot be erased yet. The host then reports that and does not start. Close the other program and start again. After a restart no earlier session can be resumed. Removing the switch leaves the file in place; to remove it, stop the host and delete it with its SQLite sidecars. No real client takes part. [Scoped agent sessions](sessions.md) lists what a real one still needs.
 
 ### Exercise a synthetic connector
 

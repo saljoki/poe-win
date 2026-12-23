@@ -209,9 +209,7 @@ internal static class PersonalMemoryChecks
         foreach (var request in new[]
         {
             good, good with { Kind = "decision", Classification = "nonSensitive", TopicKey = "a.topic" },
-            good with { Kind = "preference", Classification = "restricted", DisclosureMode = "approvedProvidersOnly", AllowedProviderIds = [provider] },
-            good with { ProvenanceKind = "approvedRoomExcerpt", SourceRoomId = room, SourceMessageId = message },
-            good with { ProvenanceKind = "approvedDecision", SourceRoomId = room, SourceMessageId = message }
+            good with { Kind = "preference", Classification = "restricted", DisclosureMode = "approvedProvidersOnly", AllowedProviderIds = [provider] }
         })
         {
             var note = Create(request);
@@ -223,6 +221,10 @@ internal static class PersonalMemoryChecks
                     ("none", null, null, false, clock.Now, clock.Now) && note.ConflictingNoteIds.IsEmpty,
                 $"a {request.Kind} from {request.ProvenanceKind} keeps every field");
         }
+
+        foreach (string kind in new[] { "approvedRoomExcerpt", "approvedDecision" })
+            Check(Refusal(() => Create(good with { ProvenanceKind = kind, SourceRoomId = room, SourceMessageId = message })) == ErrorCode.Denied,
+                $"a note that claims to be an {kind} is refused, because nothing here checks the claim");
 
         var update = new MemoryUpdateNoteRequest(1, "Title", "Body", null, "private", Day(5), Day(9), "localOnly", []);
         var disclosure = new MemoryDisclosureUpdateRequest(Guid.NewGuid(), provider, true, "private", ["note"], Day(5));
