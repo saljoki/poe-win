@@ -101,7 +101,8 @@ internal static class ChannelHostChecks
             File.WriteAllBytes(PathOf(whatsapp), Flip(Encoding.UTF8.GetBytes("opaque-chat-lane-key")));
             Check(store.Read(whatsapp) is null, "another lane's credential file is refused");
             var upper = new ChannelSecretName(ChatChannel.Telegram, "ROOMS");
-            File.Copy(PathOf(Telegram), PathOf(upper), true);
+            // Windows file names ignore case, so there both names already reach the same file.
+            if (!File.Exists(PathOf(upper))) File.Copy(PathOf(Telegram), PathOf(upper));
             Check(store.Read(upper) is null, "a name that differs only by case is another credential");
             File.WriteAllBytes(PathOf(whatsapp), []);
             Check(store.Read(whatsapp) is null, "an empty credential file is refused");
