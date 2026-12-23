@@ -2,6 +2,7 @@ using System.Reflection;
 using Poe.Contracts;
 using Poe.Providers;
 using Poe.Providers.Google;
+using Poe.Providers.Grok;
 using Poe.Runtime.Windows.Collaboration;
 
 namespace Poe.Rooms.BoundaryFixture;
@@ -33,6 +34,8 @@ internal static class NativeSeatChecks
         RouteClearance(check);
         await StoreFaults(check);
         await Antigravity(check);
+        await Grok(check);
+        await GrokHold(check);
         Environment(check);
     }
 
@@ -615,6 +618,82 @@ internal static class NativeSeatChecks
         Refuses<ArgumentNullException>(() => NativeSeats.Antigravity(registration, Grant(new(true, true, true, "1", true)), Policy, null!),
             "antigravity: a hold store is required");
         Refuses<ArgumentNullException>(() => NativeSeats.Antigravity(registration, null!, Policy, store), "antigravity: a grant is required");
+    }
+
+    static GrokEnrollment GrokGrant(bool permission = true, bool subscription = true, bool noPaidRoute = true, bool containment = true) =>
+        (GrokEnrollment)typeof(GrokEnrollment).GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single()
+            .Invoke([permission, subscription, noPaidRoute, "1.0.0", containment]);
+
+    static async Task Grok(Action<bool, string> check)
+    {
+        var agent = Guid.NewGuid();
+        var registration = new AgentRegistration(agent, Guid.NewGuid(), "fixture-model", [Capability.StructuredResponse], GrokAdapter.NativeProfile, true, Entitlement.Permitted);
+        var dir = NewDirectory(); var store = Store(dir, SeatHoldKey.Create(NativeSeatProvider.Grok, SeatSid));
+        GrokRoomPolicy? Policy(Guid room) => new(room, true, true);
+        Refuses<ArgumentException>(() => NativeSeats.Grok(registration, GrokGrant(), Policy, Store(dir, SeatHoldKey.Create(NativeSeatProvider.Antigravity, SeatSid))),
+            "grok: another provider's hold is refused");
+        Refuses<ArgumentException>(() => NativeSeats.Grok(registration, GrokGrant(), Policy, new FaultyStore(false, false, false, new(false, []))),
+            "grok: only the durable hold record is accepted");
+        Refuses<ArgumentNullException>(() => NativeSeats.Grok(registration, GrokGrant(), Policy, null!), "grok: a hold store is required");
+        Refuses<ArgumentNullException>(() => NativeSeats.Grok(registration, null!, Policy, store), "grok: a grant is required");
+        Refuses<ArgumentNullException>(() => NativeSeats.Grok(registration, GrokGrant(), null!, store), "grok: a room policy is required");
+        check(NativeSeats.Grok(registration, GrokGrant(), Policy, store).HoldKey.Id == "grok-" + SeatSid, "grok: the seat's account key comes from its hold record");
+        foreach (var (name, grant, code) in new[] {
+            ("complete grant without a reviewed pin", GrokGrant(), "grok.client-not-verified"),
+            ("no permission", GrokGrant(permission: false), "grok.permission-not-established"),
+            ("no subscription sign-in", GrokGrant(subscription: false), "grok.subscription-login-not-verified"),
+            ("paid route not excluded", GrokGrant(noPaidRoute: false), "grok.paid-route-not-excluded") })
+        {
+            var seat = NativeSeats.Grok(registration, grant, Policy, store);
+            var status = await seat.StatusAsync(default);
+            var r = await seat.InvokeAsync(Turn(agent), default);
+            check(seat.Provider == NativeSeatProvider.Grok && status.Availability == NativeSeatAvailability.Denied && status.Code == code &&
+                !(await seat.DiscoverAsync(default)).Enabled && r.Status == TurnStatus.Denied && r.DiagnosticCode == code && await seat.HealthAsync(default) == ProviderHealth.Denied,
+                "grok: " + name + " is denied with " + code);
+            var wrong = await seat.InvokeAsync(Turn(Guid.NewGuid()), default);
+            check(wrong.Status == TurnStatus.Denied && wrong.DiagnosticCode == NativeSeats.WrongAgentCode, "grok: " + name + ": another agent is denied");
+        }
+        check(store.Read().Pending.Count == 0 && !store.Read().Held, "grok: nothing was admitted or launched");
+    }
+
+    sealed class GrokFixtureLauncher(Func<TurnResult> result) : ITurnLauncher
+    {
+        internal int Calls;
+        public Task<TurnResult> LaunchAsync(AgentRegistration registration, TurnRequest request, CancellationToken cancellation) { Calls++; return Task.FromResult(result()); }
+    }
+
+    // The adapter's fixture route over the durable record that the native seat will use.
+    static async Task GrokHold(Action<bool, string> check)
+    {
+        var agent = Guid.NewGuid();
+        var registration = new AgentRegistration(agent, Guid.NewGuid(), "fixture-model", [Capability.StructuredResponse], GrokAdapter.FixtureProfile, true, Entitlement.Permitted);
+        var key = SeatHoldKey.Create(NativeSeatProvider.Grok, SeatSid); var dir = NewDirectory();
+        Store(dir, key);
+        SeatUsageHoldFile? during = null;
+        var status = TurnStatus.UsageLimited;
+        var launcher = new GrokFixtureLauncher(() => { during = SeatUsageHoldFile.Open(dir, key); check(during.Read().Pending.Count == 1, "grok hold: the launch is recorded before it starts"); return new(status, null, null, "grok.usage-limit", []); });
+        GrokAdapter Adapter() => new(registration, room => new(room, true, true), launcher, null, new NativeSeats.GrokHoldView(SeatUsageHoldFile.Open(dir, key)));
+        var adapter = Adapter();
+        check((await adapter.InvokeAsync(Turn(agent), default)).Status == TurnStatus.UsageLimited && launcher.Calls == 1 &&
+            SeatUsageHoldFile.Open(dir, key).Read() is { Held: true, Pending.Count: 0 }, "grok hold: a usage limit is recorded durably");
+        foreach (var (name, next) in new[] { ("the same adapter", adapter), ("a restarted host", Adapter()) })
+        {
+            var held = await next.InvokeAsync(Turn(agent), default);
+            check(held.Status == TurnStatus.UsageLimited && held.DiagnosticCode == "grok.usage-hold" && launcher.Calls == 1 &&
+                await next.HealthAsync(default) == ProviderHealth.UsageLimited, "grok hold: " + name + " launches nothing while the seat is held");
+        }
+
+        var other = SeatHoldKey.Create(NativeSeatProvider.Grok, "S-1-5-21-1111-2222-3333-1077");
+        Store(dir, other);
+        var view = new NativeSeats.GrokHoldView(SeatUsageHoldFile.Open(dir, other));
+        Guid owner = Guid.NewGuid(), launch = Guid.NewGuid();
+        check(view.TryBegin(owner, launch) == GrokUsageAdmission.Admitted && view.Read() is { Held: false } state && state.Pending.Single() == new GrokPendingLaunch(launch, owner),
+            "grok hold: an admitted launch is read back with its owner");
+        check(view.TryBegin(Guid.NewGuid(), Guid.NewGuid()) == GrokUsageAdmission.ForeignLaunch, "grok hold: another owner's unended launch refuses admission");
+        view.End(launch, true);
+        check(view.TryBegin(owner, Guid.NewGuid()) == GrokUsageAdmission.Held, "grok hold: a held seat refuses admission");
+        File.WriteAllText(Path.Combine(dir, other.Id + ".hold.json"), "{}");
+        Refuses<InvalidDataException>(() => view.Read(), "grok hold: a damaged record is not read as clear");
     }
 
     static void Environment(Action<bool, string> check)

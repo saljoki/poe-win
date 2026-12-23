@@ -70,7 +70,7 @@ The host-owned references (`GrokApprovals.Current`, changed only by a reviewed c
 | --- | --- |
 | Owner decision | `https://github.com/saljoki/poe-win/issues/114#issuecomment-7508029456`, 2026-12-08T06:17:32Z |
 | C28 policy | `https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234` (approved at `c676935`) |
-| C27 seat runtime | none yet |
+| C27 seat runtime | none yet. `NativeSeats.Grok` composes the adapter and the durable usage hold, and refuses every turn (below) |
 
 Each review must match its own role exactly; one review never satisfies both roles. With no C27 review, containment stays off. With no reviewed client pin, `VerifiedClientVersion` stays null. **So the native route stays off** until both exist. The decision still allows no bypass: no credential extraction, browser automation or unofficial auth.
 
@@ -167,6 +167,8 @@ Every public type is `Grok`-named, and the reused operator-file reader lives in 
    - pilot: `GrokAdapter.ForPilotSeat(registration, pilot, pilotRoomId, roomPolicy, launcher, clock, usageHold)`. Record the pilot grant durably and consume it once;
    - `roomPolicy` is `Func<Guid, GrokRoomPolicy?>` from C28. Return null for any room that is not non-sensitive and approved for export to xAI;
    - `usageHold` is the seat's `IGrokUsageHold`, backed by durable host storage that survives restarts (required; null is refused).
+
+   `NativeSeats.Grok(registration, routine, roomPolicy, usageHold, clock)` does this for a routine seat, over the seat's `SeatUsageHoldFile` record (key `grok-<SID>`, see [alpha-providers.md](alpha-providers.md#2-usage-hold)). Until step 5 exists as a contained seat launcher it launches nothing: every turn is `Denied`, with the first missing item of the enrollment or `runtime.containment_unverified`.
 5. **Launcher** (`ITurnLauncher`), for each turn:
    1. Create a fresh, empty turn directory under the seat account's protected ACLs, outside any repository.
    2. Call `using var plan = GrokLaunch.Prepare(executable, seatHome, turnDirectory, out var refusal);`. On null, return `Denied` with `refusal` and launch nothing.
