@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or Channels or project memory maintenance alone.";
+        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions and SavedSessions, or Channels or project memory maintenance alone.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -64,7 +64,7 @@ internal static class HostFeatureChecks
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"ProjectMemory\":true,\"SyntheticRoom\":true,\"Artifacts\":true}",
                 e => e.Message == unavailable, "synthetic reports cannot be combined with memory maintenance");
             foreach (var feature in new[] { "AgentRegistry", "Tools", "AdditionalProviders",
-                         "LiveSessions", "Engineering", "Artifacts" })
+                         "LiveSessions", "Engineering", "Artifacts", "SavedSessions" })
                 Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"" + feature + "\":true}", e => e.Message == unavailable, "unmounted " + feature + " refused");
 
             // The preceding refusal left an enabled pilot with a true extension switch on disk.
@@ -84,6 +84,11 @@ internal static class HostFeatureChecks
                 "the protected v2 configuration opts into the synthetic workspace");
             Check(Read(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"Tools\":true,\"LiveSessions\":true}").Features is
                 { SyntheticRoom: true, Tools: true, LiveSessions: true }, "the protected synthetic workspace can opt into both fixture extensions");
+            Check(Read(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"SavedSessions\":true}").Features ==
+                new RoomsPilot.FeatureOptions(SyntheticRoom: true, SavedSessions: true), "the protected synthetic workspace can opt into saved sessions");
+            foreach (var other in new[] { "ProjectMemory", "Channels" })
+                Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"SavedSessions\":true,\"" + other + "\":true}",
+                    e => e.Message == unavailable, "saved sessions cannot be combined with " + other);
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true,\"Tools\":true,\"LiveSessions\":true}",
                 e => e.Message == "Unsupported Rooms feature combination. AlphaRoom must be enabled alone.",
                 "synthetic extensions cannot be enabled in Alpha Rooms");

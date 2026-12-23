@@ -25,7 +25,8 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
     internal const string SynthesisRequest = "Synthesize the three public assessments in seat order.";
 
     internal static async Task<SyntheticWorkspace> StartAsync(Caller owner, Uri origin, CancellationToken cancellation,
-        SyntheticWorkspaceHooks? hooks = null, Func<string>? openToolDirectory = null, string? liveDirectory = null)
+        SyntheticWorkspaceHooks? hooks = null, Func<string>? openToolDirectory = null, string? liveDirectory = null,
+        Func<string>? openSessionDirectory = null)
     {
         var clock = hooks?.Clock ?? TimeProvider.System;
         var capabilities = SyntheticTurnAuthority.Capabilities;
@@ -68,6 +69,9 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             null, null, clock.GetUtcNow(), Brief, [], "host.synthetic", Visibility.Room);
         void BeforeDispatch(PeerWork work, Slot slot) => hooks?.BeforeDispatch?.Invoke(
             new(work, slot.Purpose, spec, owner, inventory, enrollments, grants, usage, log.ClaimVersion, log.State));
+        using var saved = openSessionDirectory is null ? null
+            : new SyntheticSavedSessions(openSessionDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, deadline, clock);
+        if (saved is not null) agents[0] = planner with { Adapter = saved.Seat(planner.Adapter) };
         var seats = agents.Select(agent => new SyntheticPeerSeat(agent.Pin, agent.Adapter, turns, log, brief, BeforeDispatch));
         var peer = new PeerCoordinator(log, turns, seats, SecretScan.Matches, clock);
         await peer.OpenAsync(new(spec.RoomId, [.. agents.Select(a => a.AgentId)], Brief, new(4, 1, 1, 0, deadline)), cancellation);

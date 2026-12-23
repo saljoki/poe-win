@@ -34,6 +34,7 @@
     <ProjectReference Include="../Poe.Providers.Additional/Poe.Providers.Additional.csproj" />
     <ProjectReference Include="../Poe.Providers.Google/Poe.Providers.Google.csproj" />
     <ProjectReference Include="../Poe.Runtime.Windows.Collaboration/Poe.Runtime.Windows.Collaboration.csproj" />
+    <ProjectReference Include="../Poe.Sessions/Poe.Sessions.csproj" />
     <ProjectReference Include="../Poe.Tools.Host/Poe.Tools.Host.csproj" />
     <PackageReference Include="SQLitePCLRaw.provider.winsqlite3" Version="2.1.11" />
   </ItemGroup>

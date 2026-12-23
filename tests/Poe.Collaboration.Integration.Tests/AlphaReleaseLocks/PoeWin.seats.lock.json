@@ -155,6 +155,13 @@
           "Poe.Tools.Host": "[1.0.0, )"
         }
       },
+      "poe.sessions": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Poe.Contracts": "[1.0.0, )"
+        }
+      },
       "poe.tools.host": {
         "type": "Project",
         "dependencies": {

@@ -301,7 +301,7 @@ internal static class RoomsPilot
     internal sealed record FeatureOptions(bool AgentRegistry = false, bool ProjectMemory = false,
         bool Tools = false, bool AdditionalProviders = false, bool LiveSessions = false,
         bool Engineering = false, bool Channels = false, bool Artifacts = false, bool SyntheticRoom = false,
-        bool AlphaRoom = false);
+        bool AlphaRoom = false, bool SavedSessions = false);
 
     internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate,
         SeatOptions[]? Seats = null, int ConfigVersion = 1, FeatureOptions? Features = null);
@@ -572,11 +572,12 @@ internal static class RoomsPilot
                 : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
                     Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts,
                     Tools: options.Features.SyntheticRoom && options.Features.Tools,
-                    LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions);
+                    LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions,
+                    SavedSessions: options.Features.SyntheticRoom && options.Features.SavedSessions);
         if (options.Features != supported)
             throw new InvalidDataException(options.Features.AlphaRoom
                 ? "Unsupported Rooms feature combination. AlphaRoom must be enabled alone."
-                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or Channels or project memory maintenance alone.");
+                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions and SavedSessions, or Channels or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -771,14 +772,16 @@ internal static class RoomsPilot
         {
             if (options.Features is { SyntheticRoom: true } syntheticFeatures)
             {
-                string OpenToolDirectory()
+                // The Rooms store creates and checks the data folder.
+                string OpenDataDirectory()
                 {
                     _ = app.Services.GetRequiredService<IRoomStore>();
                     return data;
                 }
                 workspace = await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks,
-                    openToolDirectory: syntheticFeatures.Tools ? OpenToolDirectory : null,
-                    liveDirectory: syntheticFeatures.LiveSessions ? data : null);
+                    openToolDirectory: syntheticFeatures.Tools ? OpenDataDirectory : null,
+                    liveDirectory: syntheticFeatures.LiveSessions ? data : null,
+                    openSessionDirectory: syntheticFeatures.SavedSessions ? OpenDataDirectory : null);
                 // Resolve the factory registration now so the application owns disposal even before serving any request.
                 _ = app.Services.GetRequiredService<IWorkspaceProvider>();
             }

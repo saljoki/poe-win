@@ -282,6 +282,8 @@ public sealed class SessionRegistry : IDisposable
     /// <summary>Revokes every session of one provider account, for example after sign-out or a credential change.</summary>
     public int RevokeAccount(string providerAccountRef) => SetState("account = $v", providerAccountRef, SessionState.Revoked);
     public void Close(Guid sessionId) => SetState("session_id = $v AND state <> 5", sessionId.ToString("D"), SessionState.Closed);
+    /// <summary>Closes every session that is not already revoked, for a host that starts without the IDs of its earlier ones.</summary>
+    public int CloseAll() => SetState("session_id <> $v AND state NOT IN (5, 6)", "", SessionState.Closed);
 
     int SetState(string where, string value, SessionState state)
     {

@@ -1,6 +1,6 @@
 # Scoped agent sessions (C19)
 
-[Issue #120](https://github.com/saljoki/poe-win/issues/120) · builder Claude, reviewer Antigravity. **Offline and not routed.** The v1 fresh-process path stays the default. Nothing resumes a native session until C27 composes this behind a feature gate, the provider's adapter declares resume and passes the conformance kit, its native resume is proven live, and the owner enables it.
+[Issue #120](https://github.com/saljoki/poe-win/issues/120) · builder Claude, reviewer Antigravity. **Offline; no real client is connected.** The v1 fresh-process path stays the default. The host composes this behind the `SavedSessions` flag, off by default, for the synthetic room's fixture client only. Nothing resumes a real client's session until its adapter declares resume and passes the conformance kit, its native resume is proven live, and the owner enables it.
 
 ## Registry (`SessionRegistry`)
 
@@ -197,7 +197,7 @@ Offline success is not live acceptance. Do each step on the Windows host, on a *
 
 ## Integration requirements
 
-- **C27:**
+- **C27** (built in `src/PoeWin/RoomSessions.cs` for the synthetic room; see "On the host" below):
   - Compose `NativeSessionTurns` behind a feature gate that is off by default. Load `NativeResumeEnablement`s only from trusted configuration; there are none by default.
   - Keep the registry on protected local storage.
   - The operator opens a session explicitly for a seat in a room and C27 keeps that ID with the room's seat configuration. Never look one up as "latest".
@@ -208,6 +208,20 @@ Offline success is not live acceptance. Do each step on the Windows host, on a *
   - Never put `NativeSessionResume` in a v1 `TurnRequest` (the contract forbids it). A v2 `WorkRequest` carries `Session = authorization.Handle` with `session.resume` required.
 - **C26/C28:** map the binding to the C26 agent identity and enrollment account, and grant `session.resume` through C28.
 - **Providers:** see the follow-ups above. No adapter is composed with sessions until its conformance run and its live proof pass.
+
+## On the host
+
+`RoomSessions` owns the registry, in the private `data/saved-sessions.sqlite`.
+
+- **Opening.** The host opens a session for one seat in one room and keeps its ID in memory. A turn for any other seat or room is fresh.
+- **Ending.** `EndRoom` closes a room's sessions, `RemoveSeat` revokes one seat's, and `SignedOut` revokes every session of an account. Each forgets the conversation ID, also while a turn is running.
+- **Restart.** The host no longer knows its earlier session IDs, so it closes every session left in the file (`CloseAll`). A room that must resume across a restart would need the ID stored with its seat configuration first.
+- **Policy.** `SyntheticSavedSessions` answers `authorizeResume` with `AuthorizeSession` under a `session.resume` grant for that room and agent. Policy also requires a disk quota for the seat, because a client that saves conversations writes to disk. The fixture's record claims both an isolated seat and a quota; a real seat must have them.
+- **Enabling.** The only enablement names the fixture's own random provider ID. There is no configuration for a real one.
+
+The fixture adapter passes the conformance kit in `SavedSessionChecks`, which is where the test project refers to the kit. The host does not.
+
+Still needed for a real client: its own adapter, the conformance run and live proof, the owner's terms decision, a seat with the isolation and quota above, and a way to load the owner's enablement.
 
 ## Tests
 
