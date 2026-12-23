@@ -106,6 +106,12 @@ internal static class Integration
             await SyntheticWorkspaceChecks.Run(server, peer, stranger, false);
             return;
         }
+        if (args is ["--tool-listener"])
+        {
+            RoomsPilot.SelectHostSqlite();
+            await ToolListenerChecks.Run();
+            return;
+        }
         if (args is ["--channel-host"])
         {
             using var server = Certificate(true);
@@ -399,6 +405,7 @@ internal static class Integration
         await SyntheticWorkspaceChecks.Run(server, peer, stranger, !offlineOnly);
         await SyntheticExtensionChecks.Run(server, peer, stranger);
         await ChannelHostChecks.Run(server, peer);
+        await ToolListenerChecks.Run();
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();

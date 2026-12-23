@@ -1,8 +1,8 @@
 # Shared room tools
 
-## C16 shared broker (`Poe.Tools.Host`) — offline, not routed
+## C16 shared broker (`Poe.Tools.Host`) — offline, no live seat
 
-[Issue #118](https://github.com/saljoki/poe-win/issues/118). `ToolHost` is the per-turn authenticated broker over the C07 `ReadGateway` and `McpPeer` below; nothing mounts it until C27 enables a tools feature gate.
+[Issue #118](https://github.com/saljoki/poe-win/issues/118). `ToolHost` is the per-turn authenticated broker over the C07 `ReadGateway` and `McpPeer` below. The Rooms host mounts it only for the synthetic Planner (see [the host's listener](#the-hosts-listener)). No provider client is given it.
 
 - **Sessions.** The host opens one session per turn with an immutable `TurnBinding` it has authenticated, and hands the provider only a turn token (256 random bits, base64url). The host keeps the token's SHA-256, never the token. Every identity comes from the session: actor, room, project, agent, provider, turn and policy version in MCP metadata or arguments grant nothing. `CloseTurn` invalidates the token at once and is a revocation for the session's whole life: an outstanding read, an `McpPeer` obtained earlier, or a callback still finishing after the turn is reopened all withhold their result. A turn has exactly one live session, and it resumes (after a close or a restart) only under the identical binding: every field of the `TurnBinding` is fingerprinted when the turn first opens and on every receipt. The token's default display is redacted.
 - **Discovery and allowlist.** `ListTools` and the token's MCP endpoint list only the C07 read tools that the current grant names, and only when the grant matches the session's binding exactly (a grant for another turn, a stale policy version or a room that is not NonSensitive authorises nothing). There is no shell, write, publish or external connector tool, and no credential is passed to a reader.
@@ -48,7 +48,7 @@ The audit records, for each handshake, `mcp.client <name> <version> <negotiated>
 
 ### Streamable HTTP binding (`McpHttpEndpoint`)
 
-This is a pure request handler. It binds no socket. C27 serves it at `http://127.0.0.1:{port}/mcp` on a loopback-only listener. Every refusal below happens before any read, in this order:
+This is a pure request handler. It binds no socket. The host's `ToolListener` serves it at `http://127.0.0.1:{port}/mcp`. Every refusal below happens before any read, in this order:
 
 1. **Origin of the request (`403`).** `Host` must be exactly `127.0.0.1:{port}`, and any `Origin` is refused. This defends against DNS rebinding; no browser is ever a client.
 2. **Method (`405`, `Allow: POST, DELETE`).** `POST` carries messages. `DELETE` ends one of the token's own sessions (`204`), as the transport allows a client to, and frees its slot; it still needs the token, the session id and that session's protocol version, and touches no receipt, budget or other session. `GET` would open a server-initiated stream and is refused, as is every other method.
@@ -127,6 +127,21 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
 
   Any other tool event stays `provider.failure`. Grok's `session/request_permission` may be allowed only for `poe` pilot tools.
 - **C21 (Linux):** tools stay off on the Linux host until it has per-seat account isolation equivalent to the Windows seats.
+
+### The host's listener
+
+`RoomTools` (`src/PoeWin/RoomTools.cs`) holds the receipt store, the broker and one `ToolListener`. Each turn brings its own grant and source, and both are asked again on every read. `TurnAsync` closes the turn before it returns its result, on every path. The listener:
+
+- binds `127.0.0.1` on a port the system chooses, HTTP/1.1 only. Neither configuration nor the environment can move it, and it writes no log;
+- serves the exact target `/mcp`. Anything else is `404`, including a query, an encoded spelling, an absolute URL and `/.well-known/*`;
+- refuses a repeated single-value header (`400`), a body over 8 KiB with or without a `Content-Length` (`413`), and a body not complete after five seconds, however slowly it is sent (`408`). Unfinished headers are dropped after five seconds;
+- allows 32 connections, 600 requests a minute for each live turn, and 30 a minute shared by every caller without a live token. Those callers get `429` after that, so they can neither fill the audit nor use up a turn's allowance. Another local program could still hold all the connections. The turn then has no tools until those connections close.
+
+`ToolTurn.Seat` composes a Claude or Codex launch and runs `ToolMount.Check` on the result. A refusal returns no launch.
+
+**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. **Still missing for a live seat:** the seat runtime accepts only the fixed launch without tools, the transcript reader refuses every tool event, and the owner has not approved the pilot below.
+
+Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --tool-listener`.
 
 ### Native read-only tool pilot runbook
 

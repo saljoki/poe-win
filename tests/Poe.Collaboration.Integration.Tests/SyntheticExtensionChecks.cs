@@ -35,7 +35,7 @@ internal static class SyntheticExtensionChecks
                 })))
             {
                 string prefix = SyntheticLiveEndpoints.Path;
-                Check(!Routes(host).Any(r => r.RoutePattern.RawText == "/mcp"), "synthetic MCP has no HTTP mount");
+                Check(!Routes(host).Any(r => r.RoutePattern.RawText == "/mcp"), "the Rooms API never serves the tool endpoint");
                 var provider = host.Services.GetRequiredService<IWorkspaceProvider>();
                 var workspace = await provider.GetOverviewAsync(owner, default);
                 var room = workspace.Rooms.Single();
@@ -135,15 +135,13 @@ internal static class SyntheticExtensionChecks
             MessageKind.Question, null, null, now, SyntheticWorkspace.Brief, [], "host.synthetic", Visibility.Room);
         var turn = new TurnRequest(room.RoomId, Guid.NewGuid(), planner.AgentId, 1, TurnPurpose.Synthesis,
             RoomMode.Roundtable, planner.Role, new([brief], false, null), now.AddSeconds(10), [Capability.StructuredResponse]);
-        using (var tools = new SyntheticToolTurn(directory, dispatch.Owner, room, registration, planner.ExpectedEnrollmentRevision, TimeProvider.System))
+        var tools = new SyntheticToolTurn(directory, dispatch.Owner, room, registration, planner.ExpectedEnrollmentRevision, TimeProvider.System);
+        try
         {
-            try
-            {
-                await tools.ReadBriefAsync(turn, brief, dispatch.ClaimVersion, () => dispatch.ClaimVersion + 1, default);
-                throw new InvalidOperationException("A stale room version authorized the synthetic read.");
-            }
-            catch (ContractException error) when (error.Code == ErrorCode.Denied) { }
+            await tools.ReadBriefAsync(turn, brief, dispatch.ClaimVersion, () => dispatch.ClaimVersion + 1, default);
+            throw new InvalidOperationException("A stale room version authorized the synthetic read.");
         }
+        catch (ContractException error) when (error.Code == ErrorCode.Denied) { }
         using var receipts = SqliteReceiptStore.Open(Path.Combine(directory, SyntheticToolTurn.ReceiptFile));
         var events = receipts.ReadAudit().Where(row => row.TurnId == turn.TurnId).Select(row => row.Code).ToArray();
         Check(events.Contains("read.denied") && events.Contains("session.closed") && !events.Contains("read.claimed"),

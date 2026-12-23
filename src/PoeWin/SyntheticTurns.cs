@@ -81,9 +81,8 @@ internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy m
             slot.Role, new(context, false, null), deadline, [Capability.StructuredResponse]);
         if (openTools is not null && slot.Purpose == TurnPurpose.Synthesis && pin.AgentId == spec.Seats[0].AgentId)
         {
-            // Open durable storage only once the assessments and final seat admission have succeeded.
-            using var tools = openTools();
-            string briefFromTool = await tools.ReadBriefAsync(request, brief, claimVersion, () => log.State.Version, cancellation);
+            // Open durable storage and the listener only once the assessments and final seat admission have succeeded.
+            string briefFromTool = await openTools().ReadBriefAsync(request, brief, claimVersion, () => log.State.Version, cancellation);
             request = request with { Context = request.Context with { Messages = context.SetItem(0, brief with { Content = briefFromTool }) } };
         }
         var result = await InvokeProviderAsync(adapter, request, clock, cancellation);
