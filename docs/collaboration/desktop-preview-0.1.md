@@ -11,14 +11,14 @@ Integration candidate for #189. No public release or signed download is availabl
 3. Open **Poe Desktop preview** from Start. Choose a disposable local Git repository, select **Staged**, **Working tree** or **Last commit**, and load the changes. Inspect the files, hunks and full brief. Untracked files are excluded.
 4. Open **Roundtable**. Use **Locate Claude** or **Locate Codex** to select the installed executable. Close and reopen Poe to see the eligibility decision. This saves only a local path. Poe does not sign in, ask for a token or give either client access to your repository.
 5. In a separately authorized build, select two eligible reviewers and review the outgoing text, recipients, peer sharing and limits. Approve that preview, then start. Expect independent assessments before peer replies and a synthesis with outstanding disagreements. After closing and reopening, open **History**. Do not retry an uncertain turn.
-6. To uninstall, close Poe and run the same verified installer with `-Remove`. History, provider settings and usage holds stay private under `%LOCALAPPDATA%\PoeDesktop`. Never delete holds to resume work.
+6. To uninstall, close Poe and run the same verified installer with `-Remove`. If the signing certificate has expired, follow the manual removal steps. History, provider settings and usage holds stay private under `%LOCALAPPDATA%\PoeDesktop`. Never delete holds to resume work. [Recovery and removal](desktop-package.md#recovery-and-removal)
 
 In this candidate, step 5 is exercised by separate offline stand-ins only. Live execution is disabled. The provider contract requires both an authorized, qualified client and a verified no-overage subscription. Codex still lacks a supported, tool-free Windows capture and an enforceable no-credit boundary. See [qualification evidence](desktop-providers.md). No API fallback.
 
 ## What changed
 
 - The verifier travels in a detached installer pinned to one ZIP, revision and publisher. Each version has its own per-user folder and Start Menu shortcut.
-- The installed host reads private enrollments through the attended provider runtime. A selection cannot replace another enrollment or grant terms or billing approval. Reopening history needs no reviewer.
+- The installed host reads private enrollments through the attended provider runtime. After reopening Poe, Locate can correct an unapproved path. It cannot replace an owner decision or grant terms or billing approval. Reopening history needs no reviewer.
 - The host checks the active claim, approved snapshot, account, roster, holds and deadline before each approval. Changed inputs require fresh review. Uncertain results remain held across restart.
 
 ## Signing and distribution decision

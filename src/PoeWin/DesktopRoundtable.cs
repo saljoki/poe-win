@@ -14,6 +14,9 @@ namespace PoeWin;
 /// <summary>In-process composition for an attended local operator. Use a dedicated private directory.</summary>
 internal sealed partial class DesktopRoundtable : IDisposable
 {
+    internal sealed class SlowCaptureException : TimeoutException;
+    // Public attended approval contract. Keep the full snapshot recheck at each launch boundary.
+    static readonly TimeSpan ApprovalBudget = TimeSpan.FromSeconds(5);
     internal const string EnrollmentChanged = "desktop.enrollment_changed";
     readonly Caller owner;
     readonly SqliteRoomStore store;
@@ -140,7 +143,10 @@ internal sealed partial class DesktopRoundtable : IDisposable
         RequireSource(source);
         RequireSafeText(title, 256);
         RequireSafeText(brief, AlphaRooms.MaxOperatorTextBytes);
+        var started = clock.GetTimestamp();
         var snapshot = await CaptureAsync(source, ct);
+        if (clock.GetElapsedTime(started) >= ApprovalBudget)
+            throw new SlowCaptureException();
         var review = new DesktopReview(roomId, owner.ActorId, title, brief, snapshot,
             [.. selections.Select(s => ReviewedSeat(s.Participant, s.Revision))], deadlineMinutes,
             DesktopReview.Rounds, DesktopReview.Turns, DesktopReview.TurnSeconds, RoomLimits.Pilot.ContextBytes, DesktopReview.Attempts, DesktopReview.Sharing);

@@ -10,7 +10,8 @@ using Poe.Runtime.Windows.Collaboration;
 
 namespace PoeWin;
 
-internal sealed record DesktopProviderNotice(string Provider, string Note, bool CanEnroll = false);
+internal sealed record DesktopProviderNotice(string Provider, string Note, bool CanEnroll = false,
+    [property: JsonIgnore] Func<string, bool>? CanCorrect = null);
 
 internal sealed class DesktopProviderEnrollment(string applicationDirectory, string operatorSid)
 {
@@ -60,6 +61,10 @@ internal sealed class DesktopProviderEnrollment(string applicationDirectory, str
                     (request, ct) => request.AgentId == registration.AgentId ? approval(request, ct) : ValueTask.FromResult(false),
                     SecretScan.Matches);
                 seats.Add(new(seat, registration, fingerprint, () => IsCurrent(file.FullName, fingerprint)));
+                // Only the exact, still-unapproved selection observed at startup may be corrected.
+                if (config.Authorization is null)
+                    notices.Add(new(provider, $"To correct the {provider} path, locate the installed client again.",
+                        true, path => IsCurrent(path, fingerprint)));
             }
             catch (Exception error) when (ConfigurationError(error))
             {

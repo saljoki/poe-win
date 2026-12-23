@@ -28,24 +28,43 @@ function Get-PoeDesktopInstallPaths([string]$Revision) {
     Assert-PoeDesktopDirectory $local
     Assert-PoeDesktopDirectory $programs
 
-    $pwsh = Join-Path $PSHOME 'pwsh.exe'
-    if (!(Test-Path -LiteralPath $pwsh -PathType Leaf)) { throw 'Open the installer in PowerShell 7 for Windows.' }
     [pscustomobject]@{
         Root = $root
         Destination = $destination
         Shortcut = $shortcutPath
-        Target = $pwsh
         Arguments = '-NoProfile -STA -File "' + (Join-Path $destination 'Start-PoeDesktop.ps1') + '"'
     }
 }
 
+function Get-PoeDesktopPowerShellAlias([string]$PowerShellHome, [string]$LocalAppData) {
+    $directory = [IO.DirectoryInfo]::new($PowerShellHome)
+    if (!$directory.Parent -or $directory.Parent.Name -ine 'WindowsApps') { return }
+    if ($directory.Name -notmatch '\AMicrosoft\.PowerShell_\d+(?:\.\d+){3}_[^_]+__8wekyb3d8bbwe\z') {
+        throw 'Open the installer in the stable release of PowerShell 7 for Windows.'
+    }
+    # The Windows-managed alias for this package family keeps its path across MSIX updates.
+    Join-Path $LocalAppData 'Microsoft' 'WindowsApps' 'Microsoft.PowerShell_8wekyb3d8bbwe' 'pwsh.exe'
+}
+
 function New-PoeDesktopShortcut($Paths) {
+    $target = Get-PoeDesktopPowerShellAlias $PSHOME ([Environment]::GetFolderPath('LocalApplicationData'))
+    if ($target) {
+        $alias = Get-Item -LiteralPath $target -Force -ErrorAction Ignore
+        if ($alias -isnot [IO.FileInfo] -or !($alias.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $alias.LinkTarget -or $alias.Length -ne 0) {
+            throw 'Enable the PowerShell app execution alias in Windows Settings and run the installer again.'
+        }
+        Assert-PoeDesktopDirectory $alias.DirectoryName
+    } else {
+        $target = Join-Path $PSHOME 'pwsh.exe'
+        if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Open the installer in PowerShell 7 for Windows.' }
+    }
     # Save alongside the verified package, then publish without overwriting any Start Menu entry.
     $temporary = Join-Path $Paths.Root ('.poe-desktop-' + [guid]::NewGuid().ToString('N') + '.lnk')
     try {
         $shell = New-Object -ComObject WScript.Shell
         $link = $shell.CreateShortcut($temporary)
-        $link.TargetPath = $Paths.Target
+        $link.TargetPath = $target
         $link.Arguments = $Paths.Arguments
         $link.WorkingDirectory = $Paths.Destination
         $link.Description = 'Open Poe Desktop preview'
@@ -64,7 +83,9 @@ function Remove-PoeDesktopInstallation($Paths) {
         }
         $shell = New-Object -ComObject WScript.Shell
         $link = $shell.CreateShortcut($Paths.Shortcut)
-        if ($link.TargetPath -ine $Paths.Target -or $link.Arguments -cne $Paths.Arguments -or $link.WorkingDirectory -ine $Paths.Destination) {
+        # PowerShell can move during an update. The arguments and working directory identify the Poe revision.
+        if ([IO.Path]::GetFileName($link.TargetPath) -ine 'pwsh.exe' -or
+            $link.Arguments -cne $Paths.Arguments -or $link.WorkingDirectory -ine $Paths.Destination) {
             throw 'The Start Menu entry changed. Remove it yourself after checking its target.'
         }
     }

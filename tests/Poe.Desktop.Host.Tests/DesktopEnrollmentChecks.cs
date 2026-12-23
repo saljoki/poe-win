@@ -38,6 +38,22 @@ static class DesktopEnrollmentChecks
             Check(missing.Seats.Length == 0 && missing.Notices.Length == 2 && missing.Notices.All(n => n.CanEnroll),
                 "both missing slots offer create-only enrollment");
             string file = Path.Combine(missing.Directory!, "claude.json");
+            string staged = file + ".test";
+            var notice = new DesktopProviderNotice("Claude", "Correct", true, path => File.ReadAllText(path) == Valid);
+            File.WriteAllText(file, Valid);
+            File.WriteAllText(staged, "new");
+            DesktopSession.StoreSelection(staged, file, notice);
+            Check(File.ReadAllText(file) == "new" && !File.Exists(staged + ".prior"), "unchanged unapproved path can be corrected");
+
+            File.WriteAllText(staged, "other");
+            foreach (var test in new[] { notice, notice with { CanCorrect = path => path == file } })
+            {
+                bool denied = false;
+                try { DesktopSession.StoreSelection(staged, file, test); }
+                catch (InvalidDataException) { denied = true; }
+                Check(denied && File.ReadAllText(file) == "new" && File.ReadAllText(staged) == "other",
+                    "changed owner record survives a stale correction before or during replacement");
+            }
             File.WriteAllText(file, Valid.Replace("authorization", "apiKey", StringComparison.Ordinal));
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             var rejected = source.Load((_, _) => throw new InvalidOperationException("A refused enrollment must never request approval."));

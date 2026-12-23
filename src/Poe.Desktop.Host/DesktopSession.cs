@@ -121,6 +121,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                     session.pending = null;
                     var message = e switch
                     {
+                        DesktopRoundtable.SlowCaptureException => "Git took at least five seconds. Choose a smaller or faster local selection before starting a review.",
                         ContractException { Code: ErrorCode.HostBusy } => "Open History and finish or cancel the active review first.",
                         ContractException { Code: ErrorCode.StaleVersion } => "The selection or room changed. Refresh and review again.",
                         ContractException { Code: ErrorCode.Unavailable } => "The snapshot or a reviewer is unavailable. Refresh and check the selection.",
@@ -279,7 +280,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
         return state.State switch
         {
             PeerRoomState.Paused when room.Events[^1].Reason == PeerReasons.Interrupted =>
-                "Turn interrupted. Restore the approved Git selection to resume, or cancel.",
+                "Turn interrupted. Check the reviewers and restore the approved Git selection to resume, or cancel.",
             PeerRoomState.Paused => state.StateReason switch
             {
                 PeerReasons.TurnUnknown => $"{Reviewer(TurnStatus.Unknown)}'s turn ended without a confirmed result. {Held}",

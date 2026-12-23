@@ -4,6 +4,7 @@ using Poe.Collaboration.Engine.Modes;
 using Poe.Collaboration.Engine.Peer;
 using Poe.Contracts;
 using Poe.Contracts.V2;
+using Poe.Runtime.Windows.Collaboration;
 
 namespace PoeWin;
 
@@ -59,6 +60,20 @@ internal sealed partial class DesktopRoundtable
         return room.Participants.Select(p => new DesktopPeerSeat(this, p.AgentId));
     }
 
+    // Only call before a model launch, and only for this claim. The coordinator owns
+    // cancellation and requeue. A concurrent pause, cancel or deadline wins.
+    async Task<PeerOutcome> PauseUnlaunchedAsync(PeerWork work, CancellationToken ct)
+    {
+        try
+        {
+            await service.CommandAsync(owner, work.RoomId, work.ClaimVersion, Guid.NewGuid(),
+                AlphaRoomCommand.Pause, null, ct);
+        }
+        catch (ContractException e) when (e.Code == ErrorCode.StaleVersion) { }
+        ct.ThrowIfCancellationRequested();
+        return Stop(TurnStatus.Denied, "desktop.stale_selection");
+    }
+
     async Task<PeerOutcome> RunAsync(Guid agentId, PeerWork work, CancellationToken ct)
     {
         TurnRequest request;
@@ -78,12 +93,7 @@ internal sealed partial class DesktopRoundtable
             try { await RequireCurrentSnapshotAsync(review, ct); }
             catch (ContractException e) when (e.Code is ErrorCode.StaleVersion or ErrorCode.Unavailable)
             {
-                // No seat has run. Pause this exact claim through the coordinator so only its
-                // confirmed cancellation can requeue the work. Resume checks the snapshot again.
-                await service.CommandAsync(owner, work.RoomId, work.ClaimVersion, Guid.NewGuid(),
-                    AlphaRoomCommand.Pause, null, ct);
-                ct.ThrowIfCancellationRequested();
-                return Stop(TurnStatus.Denied, "desktop.stale_selection");
+                return await PauseUnlaunchedAsync(work, ct);
             }
             await RequireRosterAsync(review, ct);
             var current = await service.GetAsync(owner, work.RoomId, ct);
@@ -117,6 +127,10 @@ internal sealed partial class DesktopRoundtable
         try { result.Validate(); }
         catch (ContractException) { return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic); }
         if (result.Reply is not null) return Stop(TurnStatus.Denied, "desktop.provider_routing_refused");
+        // The attended seat returns this exact denial only when a host approval failed
+        // before launching the model. Never requeue billing, account or uncertain outcomes.
+        if (result is { Status: TurnStatus.Denied, DiagnosticCode: AttendedSeats.ApprovalStaleCode })
+            return await PauseUnlaunchedAsync(work, ct);
         if (result.Status == TurnStatus.Cancelled) ct.ThrowIfCancellationRequested();
         if ((result.Status is TurnStatus.Success or TurnStatus.Cancelled) && clock.GetUtcNow() >= request.DeadlineUtc)
             return Stop(TurnStatus.TimedOut, "turn.timed_out");

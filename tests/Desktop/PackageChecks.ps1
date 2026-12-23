@@ -143,6 +143,59 @@ try {
             if (!$failure.Contains($case.Reason)) { throw "The detached installer signature rule gave: $failure" }
         }
         Write-Host 'PASS standalone installer composition, release pins and recorded signature decisions'
+
+        $aliasPath = Join-Path $localRoot 'Microsoft' 'WindowsApps' 'Microsoft.PowerShell_8wekyb3d8bbwe' 'pwsh.exe'
+        $oldHome = Join-Path $root 'WindowsApps' 'Microsoft.PowerShell_7.6.0.0_x64__8wekyb3d8bbwe'
+        $newHome = Join-Path $root 'WindowsApps' 'Microsoft.PowerShell_7.6.1.0_x64__8wekyb3d8bbwe'
+        if ((Get-PoeDesktopPowerShellAlias $oldHome $localRoot) -cne $aliasPath -or
+            (Get-PoeDesktopPowerShellAlias $newHome $localRoot) -cne $aliasPath -or
+            (Get-PoeDesktopPowerShellAlias (Join-Path $root 'PowerShell' '7') $localRoot)) {
+            throw 'The shortcut target selection did not keep the MSIX alias stable across versions.'
+        }
+
+        $paths = [pscustomobject]@{
+            Destination = $destination
+            Shortcut = Join-Path $root 'Poe Desktop preview.lnk'
+            Arguments = '-NoProfile -STA -File "' + (Join-Path $destination 'Start-PoeDesktop.ps1') + '"'
+        }
+        [IO.File]::WriteAllText($paths.Shortcut, 'Placeholder for a shortcut.')
+        $recordedLink = [pscustomobject]@{
+            TargetPath = Join-Path $oldHome 'pwsh.exe'
+            Arguments = $paths.Arguments
+            WorkingDirectory = $destination
+        }
+        function New-Object([string]$ComObject) {
+            if ($ComObject -cne 'WScript.Shell') { throw 'Expected the Windows shortcut reader.' }
+            $shell = [pscustomobject]@{}
+            $shell | Add-Member -MemberType ScriptMethod -Name CreateShortcut -Value { $recordedLink }
+            $shell
+        }
+        if (!$IsWindows) {
+            function Assert-PoeDesktopOwnedDirectory([string]$Path) { Assert-PoeDesktopDirectory $Path }
+        }
+        foreach ($change in @(
+            @{ Property = 'Arguments'; Value = $paths.Arguments + ' -CheckLayout' }
+            @{ Property = 'WorkingDirectory'; Value = $root }
+            @{ Property = 'TargetPath'; Value = (Join-Path $oldHome 'not-pwsh.exe') }
+        )) {
+            $property = $change.Property
+            $expected = $recordedLink.$property
+            try {
+                $recordedLink.$property = $change.Value
+                $failure = ''
+                try { Remove-PoeDesktopInstallation $paths }
+                catch { $failure = $_.Exception.Message }
+                if (!$failure.Contains('The Start Menu entry changed') -or ![IO.File]::Exists($paths.Shortcut) -or
+                    ![IO.File]::Exists((Join-Path $destination 'Poe.Desktop.Host.exe'))) {
+                    throw "Removal did not refuse a changed shortcut $property and retain the installation."
+                }
+            } finally { $recordedLink.$property = $expected }
+        }
+        Remove-PoeDesktopInstallation $paths
+        if ((Test-Path -LiteralPath $paths.Shortcut) -or (Test-Path -LiteralPath $destination)) {
+            throw 'Removal left a shortcut or package files after a PowerShell path change.'
+        }
+        Write-Host 'PASS stable PowerShell MSIX alias, removal with an old target, and changed shortcut refusals'
     }
     Write-Host 'PASS Desktop package inventory, integrity, path and refusal checks'
 } finally { [IO.Directory]::Delete($root, $true) }

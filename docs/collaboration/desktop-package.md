@@ -54,6 +54,8 @@ $destination = $installation.Destination
 
 It checks the matching ZIP against the revision and SHA-256 embedded at build time, checks the publisher and contents of the package, and preserves the download mark on the installed files. It installs into the current account's `PoeDesktopPackages\<revision>` directory under LocalAppData and creates a Start Menu entry named **Poe Desktop preview** followed by the first 12 characters of the revision. Open that entry to launch the preview. If the ZIP resides elsewhere, pass its full path with `-Archive`.
 
+If you use the PowerShell MSIX package, run the installer in the stable release of PowerShell. The Poe shortcut uses a Windows app execution alias that follows PowerShell updates. If the installer reports that the alias is unavailable, enable PowerShell under **Settings → Apps → Advanced app settings → App execution aliases** and retry.
+
 The owner needs to approve publisher trust and distribution before a signed download is available. If Windows reports a signature or policy block, stop and contact the maintainer. Each preview has its own Start Menu entry and install folder. There is no elevation prompt or machine-wide install.
 
 ## Verify and install
@@ -120,6 +122,8 @@ For a signed download, close Poe Desktop and wait for the host to exit using the
 ```powershell
 & $installer -Remove
 ```
+
+Until the builder timestamps signatures, the certificate's expiry can prevent the signed installer from running with `-Remove`. To remove that preview manually, close all Poe Desktop windows and wait until `Poe.Desktop.Host.exe` disappears from the **Details** tab in Task Manager. In File Explorer, open `%LOCALAPPDATA%\PoeDesktopPackages` and delete the folder named by the full revision you verified at installation. Then open `shell:programs` in File Explorer and delete the **Poe Desktop preview** shortcut whose suffix matches the first 12 characters of that same revision.
 
 For the checkout workflow, use the removal steps below.
 

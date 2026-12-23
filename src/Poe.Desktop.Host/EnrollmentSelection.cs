@@ -6,7 +6,7 @@ namespace PoeWin;
 internal sealed partial class DesktopSession
 {
     // Selecting an installed executable grants no permission. The owner decision never comes over this pipe.
-    // Start from a missing slot observed by this host and never replace an enrollment or a hold.
+    // A correction must match an unapproved record from startup. Holds are separate.
     void SaveSelection(string? provider, string? executable)
     {
         if (!OperatingSystem.IsWindows() || providersDirectory is null || executable is null)
@@ -54,9 +54,36 @@ internal sealed partial class DesktopSession
         try
         {
             RoomsPilot.CheckPrivate(new FileInfo(temp));
-            File.Move(temp, target, overwrite: false);
+            StoreSelection(temp, target, notices[index]);
         }
         finally { File.Delete(temp); }
         notices[index] = new(family.ToString(), "Saved on this PC. Reopen Poe to check availability. Sign-in has not been checked.");
+    }
+
+    internal static void StoreSelection(string temp, string target, DesktopProviderNotice notice)
+    {
+        if (!notice.CanEnroll) throw new InvalidDataException();
+        if (notice.CanCorrect is not { } matches)
+        {
+            File.Move(temp, target, overwrite: false);
+            return;
+        }
+
+        // Move the old record aside and check the bytes again in case the owner
+        // changed it between inspection and rename. Never overwrite a new grant.
+        if (!matches(target)) throw new InvalidDataException();
+        string prior = temp + ".prior";
+        File.Move(target, prior, overwrite: false);
+        try
+        {
+            if (!matches(prior)) throw new InvalidDataException();
+            File.Move(temp, target, overwrite: false);
+        }
+        catch
+        {
+            File.Move(prior, target, overwrite: false);
+            throw;
+        }
+        File.Delete(prior);
     }
 }

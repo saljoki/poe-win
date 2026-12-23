@@ -19,6 +19,7 @@ internal static partial class DesktopRoundtableChecks
         await RefusalsAsync();
         await DispatchBoundaryAsync();
         await AttendedApprovalAsync();
+        await AttendedRecoveryAsync();
         await SensitiveReplyAsync();
         await InterruptedAsync(TurnStatus.Cancelled);
         await InterruptedAsync(TurnStatus.Unknown);
@@ -176,7 +177,9 @@ internal static partial class DesktopRoundtableChecks
                 "finished claims cannot authorize further processes");
             var room = await host.GetAsync(Owner, draft.Room.RoomId, default);
             Check(modelCalls == (change == "none" ? 1 : 0) &&
-                room.State.Items.Any(i => i.Status == (change == "none" ? TurnStatus.Success : TurnStatus.Denied)),
+                (change == "none" ? room.State.Items.Any(i => i.Status == TurnStatus.Success)
+                    : room.State.State == PeerRoomState.Paused && room.Events[^1].Reason == PeerReasons.Interrupted &&
+                        !room.State.Items.Any(i => i.State == PeerItemState.Settled)),
                 "only both successful approvals permit a model turn");
         }
     }

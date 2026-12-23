@@ -165,7 +165,10 @@ $archive = Join-Path $PSScriptRoot 'candidate.zip'
         $shell = New-Object -ComObject WScript.Shell
         $link = $shell.CreateShortcut($paths.Shortcut)
         $expected = '-NoProfile -STA -File "' + (Join-Path $paths.Destination 'Start-PoeDesktop.ps1') + '"'
-        if ($link.TargetPath -ine (Join-Path $PSHOME 'pwsh.exe') -or $link.Arguments -cne $expected -or
+        $expectedTarget = if ((Split-Path (Split-Path $PSHOME) -Leaf) -ieq 'WindowsApps') {
+            Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'
+        } else { Join-Path $PSHOME 'pwsh.exe' }
+        if ($link.TargetPath -ine $expectedTarget -or $link.Arguments -cne $expected -or
             $link.WorkingDirectory -ine $paths.Destination) {
             throw 'The per-user Start Menu shortcut points to the wrong launch.'
         }
@@ -173,11 +176,33 @@ $archive = Join-Path $PSScriptRoot 'candidate.zip'
         try { Install-PoeDesktopForUser $paths $archive $Sha256 $Revision '' $null | Out-Null }
         catch { $failure = $_.Exception.Message }
         if (!$failure.Contains('already has a Start Menu entry')) { throw 'A duplicate per-user install was not refused.' }
+
+        # Model a shortcut left behind by an older PowerShell installation.
+        $oldTarget = Join-Path $parent 'previous powershell\pwsh.exe'
+        [void][IO.Directory]::CreateDirectory((Split-Path $oldTarget))
+        Copy-Item -LiteralPath (Join-Path $PSHOME 'pwsh.exe') -Destination $oldTarget
+        $link.TargetPath = $oldTarget
+        $link.Arguments = $expected + ' -CheckLayout'
+        $link.Save()
+        try {
+            $failure = ''
+            try { Remove-PoeDesktopInstallation $paths }
+            catch { $failure = $_.Exception.Message }
+            if (!$failure.Contains('The Start Menu entry changed') -or !(Test-Path -LiteralPath $paths.Shortcut) -or
+                !(Test-Path -LiteralPath (Join-Path $paths.Destination 'Poe.Desktop.Host.exe'))) {
+                throw 'Removal did not refuse the changed shortcut arguments and retain the installation.'
+            }
+        } finally {
+            $link.Arguments = $expected
+            $link.Save()
+        }
+        $saved = $shell.CreateShortcut($paths.Shortcut)
+        if ($saved.TargetPath -ine $oldTarget) { throw 'The previous PowerShell path was not recorded in the shortcut.' }
     } finally { Remove-PoeDesktopInstallation $paths }
     if ((Test-Path -LiteralPath $paths.Destination) -or (Test-Path -LiteralPath $paths.Shortcut)) {
         throw 'Per-user removal left an installation or shortcut.'
     }
-    Write-Host 'PASS per-user package installation, download-mark fallback, Start Menu registration, duplicate refusal and removal'
+    Write-Host 'PASS per-user installation, download-mark fallback, Start Menu registration, duplicate refusal, and removal after a PowerShell path change'
 }
 $destination = Install-Candidate $archive $Sha256 'installed preview'
 Write-Host 'PASS installed inventory holds no test binaries'

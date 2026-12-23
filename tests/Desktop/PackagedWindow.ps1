@@ -210,6 +210,38 @@ try {
         $choices = $controls.Participants.Children
         Assert-Window ($choices.Count -eq 1 -and !$choices[0].IsEnabled -and
             $choices[0].Content.Text -like 'Claude*' -and !$controls.PreviewSession.IsEnabled) 'restarted production host refuses unqualified selection'
+        $corrected = Join-Path $root.FullName 'corrected' 'claude.exe'
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($corrected))
+        [IO.File]::WriteAllText($corrected, 'inert replacement')
+        function Select-PoeReviewerExecutable { param($Provider) $corrected }
+        $choice = $controls.EnrollmentOptions.Children[0].Children[0]
+        Assert-Window ($choice.Tag -ceq 'Claude') 'an unapproved selection can be corrected after restart'
+        Invoke-WindowClick $choice
+        Wait-Roundtable { $null -eq $roundtable.Request } 'correcting the unapproved path'
+        $saved = Get-Content -Raw -LiteralPath $enrollment | ConvertFrom-Json
+        Assert-Window ($saved.executable -ceq $corrected -and $null -eq $saved.authorization -and
+            !$controls.PreviewSession.IsEnabled) 'correcting the executable grants no authority'
+        Close-Window
+    }
+    # Owner authorization, even an expired one, makes the path ineligible for UI changes.
+    $saved = Get-Content -Raw -LiteralPath $enrollment | ConvertFrom-Json
+    $saved.authorization = [ordered]@{
+        family = 'Claude'; termsRevision = 'fixture'; overageOff = $true; plans = @('max')
+        decidedUtc = '2025-01-01T00:00:00Z'; recheckUtc = '2025-01-02T00:00:00Z'
+    }
+    [IO.File]::WriteAllText($enrollment, ($saved | ConvertTo-Json -Compress -Depth 5))
+    & {
+        . $openWindow ''
+        $controls.ReviewTabs.SelectedItem = $controls.RoundtableTab
+        Wait-Roundtable { $null -eq $roundtable.Request } 'an enrollment with an owner decision'
+        $choices = $controls.EnrollmentOptions.Children
+        Assert-Window ($controls.Participants.Children.Count -eq 1 -and $choices.Count -eq 1 -and
+            $choices[0].Children[0].Tag -ceq 'Codex') 'no Locate action replaces an owner decision'
+        $beforeGrant = (Get-FileHash -LiteralPath $enrollment).Hash
+        Send-PoeRoundtableRequest @{ op = 'enroll'; provider = 'Claude'; executable = (Join-Path $root.FullName 'claude.exe') }
+        Wait-Roundtable { $null -eq $roundtable.Request } 'refusing replacement of an owner decision'
+        Assert-Window ($controls.SessionStatus.Text -like '*refused*' -and
+            (Get-FileHash -LiteralPath $enrollment).Hash -ceq $beforeGrant) 'host preserves the owner decision'
         Close-Window
     }
     Remove-Item -LiteralPath $enrollment
