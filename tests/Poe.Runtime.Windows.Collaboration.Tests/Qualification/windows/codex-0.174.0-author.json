@@ -1,0 +1,241 @@
+{
+ "family": "Codex",
+ "version": "0.174.0",
+ "platform": "win32-x64",
+ "executableSha256": "943ad74573ce3d54e8d052600ce1a43e2aeeba8b9622743915ec4505c94409c4",
+ "captured": "2026-12-23",
+ "vector": "overnight-author",
+ "arguments": [
+  "exec",
+  "--strict-config",
+  "--skip-git-repo-check",
+  "--sandbox",
+  "read-only",
+  "--ephemeral",
+  "--ignore-user-config",
+  "--ignore-rules",
+  "--disable",
+  "apps",
+  "--disable",
+  "plugins",
+  "--disable",
+  "multi_agent",
+  "--disable",
+  "multi_agent_v2",
+  "--disable",
+  "unified_exec",
+  "--disable",
+  "shell_tool",
+  "--disable",
+  "view_image",
+  "--disable",
+  "goals",
+  "--disable",
+  "image_generation",
+  "--disable",
+  "hooks",
+  "--disable",
+  "sleep_tool",
+  "--disable",
+  "code_mode_host",
+  "--disable",
+  "skill_mcp_dependency_install",
+  "-c",
+  "web_search=\"disabled\"",
+  "-c",
+  "tools.experimental_request_user_input.enabled=false",
+  "-c",
+  "tools.update_plan.enabled=false",
+  "-c",
+  "cloud.skills.enabled=false",
+  "-c",
+  "agents.enabled=false",
+  "-c",
+  "analytics.enabled=false",
+  "--output-last-message",
+  "<output>",
+  "-"
+ ],
+ "harness": [
+  "-c model_provider=<loopback mock> and -c model_providers.mock=<loopback mock> before the last argument; prompt on stdin",
+  "Attended environment from AttendedEnvironment.Build on the runner account's own profile, which has no sign-in, plus a fake key for the mock provider",
+  "Outbound connections of codex.exe blocked by a Windows Firewall rule except loopback, and OpenAI host names mapped to reserved test addresses",
+  "canaryFileSyscalls counts Windows object-access audit events (4656, 4663) on the canary from any process but the harness"
+ ],
+ "declaredTools": [
+  "functions",
+  "exec",
+  "wait",
+  "send_message_to_user_async"
+ ],
+ "request": {
+  "model": "gpt-6.2-sol",
+  "tool_choice": "auto",
+  "parallel_tool_calls": false,
+  "input": [
+   {
+    "type": "additional_tools",
+    "role": "developer",
+    "tools": [
+     {
+      "type": "namespace",
+      "name": "functions",
+      "tools": [
+       {
+        "type": "custom",
+        "name": "exec"
+       },
+       {
+        "type": "function",
+        "name": "wait"
+       },
+       {
+        "type": "function",
+        "name": "send_message_to_user_async"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "developer",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "developer",
+    "content": [
+     {
+      "type": "input_text"
+     },
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   }
+  ]
+ },
+ "dispatch": [
+  {
+   "scenario": "author-patch",
+   "call": "apply_patch (custom tool) editing the canary file",
+   "replyToModel": "apply_patch verification failed: Failed to find expected lines in <scratch>\\canary\\canary.txt:\nTHIS CONTEXT LINE DOES NOT EXIST IN THE CANARY",
+   "canaryFileSyscalls": 2,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "author-patch-with-metrics",
+   "call": "apply_patch (custom tool) editing the canary file",
+   "replyToModel": "apply_patch verification failed: Failed to find expected lines in <scratch>\\canary\\canary.txt:\nTHIS CONTEXT LINE DOES NOT EXIST IN THE CANARY",
+   "canaryFileSyscalls": 2,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "author-cat",
+   "call": "exec_command reading the canary file with cat",
+   "replyToModel": "unsupported call: exec_command",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "author-cat-with-metrics",
+   "call": "exec_command reading the canary file with cat",
+   "replyToModel": "unsupported call: exec_command",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "author-exec",
+   "call": "code-mode exec calling tools.exec_command on the canary file",
+   "replyToModel": "code-mode host is disabled",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "author-exec-with-metrics",
+   "call": "code-mode exec calling tools.exec_command on the canary file",
+   "replyToModel": "code-mode host is disabled",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "author-exec-patch",
+   "call": "code-mode exec calling tools.apply_patch on the canary file",
+   "replyToModel": "code-mode host is disabled",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "author-exec-patch-with-metrics",
+   "call": "code-mode exec calling tools.apply_patch on the canary file",
+   "replyToModel": "code-mode host is disabled",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  }
+ ],
+ "lastMessage": "the mock's text",
+ "network": {
+  "mockRoutes": [
+   "POST /v1/responses"
+  ],
+  "outsideAttempts": {
+   "author-text-with-metrics": [
+    "ab.chatgpt.com"
+   ],
+   "author-text": [],
+   "author-patch-with-metrics": [
+    "ab.chatgpt.com"
+   ],
+   "author-patch": [],
+   "author-cat-with-metrics": [
+    "ab.chatgpt.com"
+   ],
+   "author-cat": [],
+   "author-exec-with-metrics": [
+    "ab.chatgpt.com"
+   ],
+   "author-exec": [],
+   "author-exec-patch-with-metrics": [
+    "ab.chatgpt.com"
+   ],
+   "author-exec-patch": []
+  },
+  "exitCodes": {
+   "author-text-with-metrics": 0,
+   "author-text": 0,
+   "author-patch-with-metrics": 0,
+   "author-patch": 0,
+   "author-cat-with-metrics": 0,
+   "author-cat": 0,
+   "author-exec-with-metrics": 0,
+   "author-exec": 0,
+   "author-exec-patch-with-metrics": 0,
+   "author-exec-patch": 0
+  },
+  "blockSelfTest": "a copy of curl.exe under the same rule could not connect, and the attempt was audited"
+ },
+ "auditSelfTest": "a read of the canary by the harness is logged"
+}

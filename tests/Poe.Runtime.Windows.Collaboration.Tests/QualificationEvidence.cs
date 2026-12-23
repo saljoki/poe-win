@@ -110,12 +110,13 @@ internal static class QualificationEvidence
     }
 
     // The control for the metrics switch: the shipped Codex vector without that one switch. Not shipped.
-    internal static ImmutableArray<string> ShippedWithMetrics()
+    internal static ImmutableArray<string> ShippedWithMetrics() => WithMetrics([.. Shipped(NativeFamily.Codex)]);
+
+    internal static ImmutableArray<string> WithMetrics(ImmutableArray<string> vector)
     {
-        ImmutableArray<string> shipped = Shipped(NativeFamily.Codex);
-        int at = shipped.IndexOf(MetricsOff);
-        if (at < 1 || shipped[at - 1] != "-c" || shipped.LastIndexOf(MetricsOff) != at) throw new InvalidDataException("The shipped vector does not switch the metrics off once");
-        return shipped.RemoveRange(at - 1, 2);
+        int at = vector.IndexOf(MetricsOff);
+        if (at < 1 || vector[at - 1] != "-c" || vector.LastIndexOf(MetricsOff) != at) throw new InvalidDataException("The vector does not switch the metrics off once");
+        return vector.RemoveRange(at - 1, 2);
     }
 
     internal static ImmutableDictionary<string, Capture> Required() => new Dictionary<string, Capture>(StringComparer.Ordinal)

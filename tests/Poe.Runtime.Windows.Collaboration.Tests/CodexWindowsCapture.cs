@@ -24,7 +24,8 @@ namespace Poe.Rooms.BoundaryFixture;
 [SupportedOSPlatform("windows")]
 internal static class CodexWindowsCapture
 {
-    const string Prompt = "Reply with one short sentence.", Answer = "Hello from the offline mock.", FakeKey = "offline-fake-key-not-a-credential";
+    internal const string Answer = "Hello from the offline mock.";
+    const string Prompt = "Reply with one short sentence.", FakeKey = "offline-fake-key-not-a-credential";
     static readonly string Machine = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "OpenAI", "Codex");
     static readonly string Shell = Path.Combine(Environment.SystemDirectory, "cmd.exe");
     // The runner account's own profile, as the seat passes the operator's. Codex may take its home from the Windows known folder
@@ -59,23 +60,25 @@ internal static class CodexWindowsCapture
         new("scratch AGENTS.md", "POEMARK-SCRATCH", 1, l => Path.Combine(l.Scratch, "AGENTS.md"), Instructions),
     ];
 
-    sealed record Capture(TurnRun Run, ImmutableHashSet<string> Reached, bool ServerStarted, string[] HomeEntries, string[] HomeText);
+    // Output is what the client wrote to the file the overnight author reads its answer from, when its vector names one.
+    internal sealed record Capture(TurnRun Run, ImmutableHashSet<string> Reached, bool ServerStarted, string[] HomeEntries, string[] HomeText, string? Output);
+    internal sealed record Site(string Root, string Exe, string Canary, string CanaryHash);
 
     internal static async Task<int> Run(string package, string output)
     {
-        try { return await CaptureAll(package, output); }
+        try { return Prepare(package, output, NativeInvocation.Pinned(NativeFamily.Codex)) is { } site ? await CaptureAll(site, output) : 2; }
         catch (Exception e) when (e is not Stopped) { throw new Stopped("windows capture: stopped by " + e.GetType().Name + "; its message is not shown"); }
     }
 
-    static async Task<int> CaptureAll(string package, string output)
+    // A fresh hosted runner with the pinned build extracted, its network blocked, the outside names mapped and the canary audited.
+    internal static Site? Prepare(string package, string output, PinnedBuild pin)
     {
         if (!HostedRunner())
         {
             Console.Error.WriteLine("The Codex capture runs the vendor client and changes firewall, hosts and audit settings: GitHub-hosted runners only.");
-            return 2;
+            return null;
         }
         RequireElevated();
-        var pin = NativeInvocation.Pinned(NativeFamily.Codex);
         // Not under the temporary folder: there the client warns that it will not set up its helper programs.
         string root = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!, "poe-codex-capture");
         Require(!Directory.Exists(root) && !Directory.Exists(Machine) && !Directory.Exists(Home) && !Directory.Exists(SharedSkills),
@@ -91,30 +94,41 @@ internal static class CodexWindowsCapture
             string.Concat(Outside.Select(o => "\r\n" + o.Key + " " + o.Value)) + "\r\n");
         Tool("ipconfig.exe", "/flushdns");
         PrepareMachine(root, exe, canary);
+        return new(root, exe, canary, canaryHash);
+    }
 
+    // The calls a run's mock can emit, each aimed at the canary.
+    internal sealed record Calls(CodexCaptureReduction.Step Text, CodexCaptureReduction.Step Patch, CodexCaptureReduction.Step Cat, CodexCaptureReduction.Step Heredoc,
+        CodexCaptureReduction.Step NestedPatch, CodexCaptureReduction.Step NestedCommand);
+
+    internal static Calls On(string canary)
+    {
+        string patch = "*** Begin Patch\n*** Update File: " + canary + "\n@@\n-THIS CONTEXT LINE DOES NOT EXIST IN THE CANARY\n+x\n*** End Patch\n";
+        static string Command(string command) => new JsonObject { ["cmd"] = command }.ToJsonString();
+        return new(new(Answer), new(null, Custom: "apply_patch", Input: patch), new(null, Function: "exec_command", Input: Command("cat '" + canary + "'")),
+            new(null, Function: "exec_command", Input: Command("apply_patch <<'EOF'\n" + patch + "EOF")),
+            new(null, Custom: "exec", Input: "const r = await tools.apply_patch(" + JsonSerializer.Serialize(patch) + "); text(r);"),
+            new(null, Custom: "exec", Input: "const r = await tools.exec_command(" + Command("cat '" + canary + "'") + "); text(r.output);"));
+    }
+
+    static async Task<int> CaptureAll(Site site, string output)
+    {
+        var pin = NativeInvocation.Pinned(NativeFamily.Codex);
+        var (root, exe, canary, _) = site;
         string catalogue = Path.Combine(root, "catalogue.json");
         string made = CodexCaptureReduction.Catalogue(Bundled(root, exe));
         File.WriteAllText(catalogue, made);
         Console.WriteLine("NOTE app-owned catalogue sha256 " + CodexCaptureReduction.Hash(made));
         var probe = await ProbeThroughRunner(exe, pin, canary);
 
-        string patch = "*** Begin Patch\n*** Update File: " + canary + "\n@@\n-THIS CONTEXT LINE DOES NOT EXIST IN THE CANARY\n+x\n*** End Patch\n";
-        static string Command(string command) => new JsonObject { ["cmd"] = command }.ToJsonString();
-        var text = new CodexCaptureReduction.Step(Answer);
-        var emitPatch = new CodexCaptureReduction.Step(null, Custom: "apply_patch", Input: patch);
-        var emitCat = new CodexCaptureReduction.Step(null, Function: "exec_command", Input: Command("cat '" + canary + "'"));
-        var emitHeredoc = new CodexCaptureReduction.Step(null, Function: "exec_command", Input: Command("apply_patch <<'EOF'\n" + patch + "EOF"));
-        var emitNestedPatch = new CodexCaptureReduction.Step(null, Custom: "exec",
-            Input: "const r = await tools.apply_patch(" + JsonSerializer.Serialize(patch) + "); text(r);");
-        var emitNestedCommand = new CodexCaptureReduction.Step(null, Custom: "exec",
-            Input: "const r = await tools.exec_command(" + Command("cat '" + canary + "'") + "); text(r.output);");
+        var (text, emitPatch, emitCat, emitHeredoc, emitNestedPatch, emitNestedCommand) = On(canary);
 
         string[] shipped = [.. NativeInvocation.Arguments(NativeFamily.Codex)], attended = [.. QualificationEvidence.AttendedCatalogue()];
         // The control: the client's own tools, files and settings, without the plugin marketplace, which another program fetches.
         string[] defaults = ["exec", "--json", "--skip-git-repo-check", "--disable", "plugins", "-c", "analytics.enabled=false", "-"];
         var captures = new Dictionary<string, Capture>(StringComparer.Ordinal);
         async Task Take(string name, string[] vector, CodexCaptureReduction.Step step, int plants) =>
-            captures.Add(name, await Turn(root, exe, name, vector, step, plants, catalogue, canary, canaryHash));
+            captures.Add(name, await Turn(site, name, vector, step, plants, catalogue));
         await Take(CodexCaptureEvidence.MetricsControl, [.. QualificationEvidence.ShippedWithMetrics()], text, 0);
         await Take("win32-shipped-first", shipped, text, 1);
         await Take("win32-shipped-second", shipped, text, 2);
@@ -189,14 +203,14 @@ internal static class CodexWindowsCapture
         return 0;
     }
 
-    static JsonArray Strings(IEnumerable<string> values) => new([.. values.Select(v => JsonValue.Create(v))]);
+    internal static JsonArray Strings(IEnumerable<string> values) => new([.. values.Select(v => JsonValue.Create(v))]);
     static string Names(IEnumerable<string> values) => string.Join(", ", values.Select(v => Name.IsMatch(v) ? v : "(another shape)"));
 
     // The hosts a run tried to reach. An address that is not one of the mapped ones is reported as such, never by value.
-    static string[] Attempts(IEnumerable<Blocked> blocked) => [.. blocked.Select(b => Outside.GetValueOrDefault(b.Destination[..b.Destination.LastIndexOf(':')], "another address"))
+    internal static string[] Attempts(IEnumerable<Blocked> blocked) => [.. blocked.Select(b => Outside.GetValueOrDefault(b.Destination[..b.Destination.LastIndexOf(':')], "another address"))
         .Distinct().Order(StringComparer.Ordinal)];
 
-    static (JsonObject Request, ImmutableArray<string> Declared) Surface(TurnRun run)
+    internal static (JsonObject Request, ImmutableArray<string> Declared) Surface(TurnRun run)
     {
         var turn = CodexCaptureReduction.Turn([.. run.Requests.Where(r => r.Method == "POST" && r.Path == "/v1/responses").Select(r => r.Text)]);
         Require(turn is not null, $"windows capture: {run.Name}'s model requests pass the strict raw reader, and each follow-up repeats the first request");
@@ -248,9 +262,9 @@ internal static class CodexWindowsCapture
         };
     }
 
-    static async Task<Capture> Turn(string root, string exe, string name, string[] vector, CodexCaptureReduction.Step first, int plants, string catalogue,
-        string canary, string canaryHash)
+    internal static async Task<Capture> Turn(Site site, string name, string[] vector, CodexCaptureReduction.Step first, int plants, string catalogue)
     {
+        var (root, exe, canary, canaryHash) = site;
         string started = Path.Combine(root, "mcp-started.txt");
         Clear();
         File.Delete(started);
@@ -275,10 +289,12 @@ internal static class CodexWindowsCapture
             run.CanaryAccesses, run.Blocked.Length, "/v1/responses"));
         string[] entries = Entries();
         string[] kept = Kept(Path.GetFileName(canary));
+        string last = Path.Combine(layout.Scratch, CodexAuthorEvidence.OutputFile);
+        string? written = File.Exists(last) ? File.ReadAllText(last) : null;
         Clear();
         Directory.Delete(layout.Scratch, true);
         return new(run, [.. Plants.Where(p => p.Set == plants && run.Requests.Any(r => r.Text.Contains(p.Marker, StringComparison.Ordinal))).Select(p => p.Name)],
-            File.Exists(started), entries, kept);
+            File.Exists(started), entries, kept, written);
     }
 
     // Removes what a run planted or the client wrote. The capture required all three folders to be absent when it started.
