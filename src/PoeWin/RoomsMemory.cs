@@ -9,8 +9,9 @@ namespace PoeWin;
 internal sealed class RoomsMemory : BackgroundService
 {
     internal const string Folder = "personal-memory";
-    internal static readonly TimeSpan SweepInterval = TimeSpan.FromDays(1);
-    internal static readonly TimeSpan RetryInterval = TimeSpan.FromHours(1);
+    // Notes expire by the day. An hourly look costs nothing when there is nothing to wipe, and a wait of a day would grow by
+    // however long the PC sleeps.
+    internal static readonly TimeSpan SweepInterval = TimeSpan.FromHours(1);
 
     readonly PersonalMemoryStore store;
     readonly ILogger<RoomsMemory> logger;
@@ -36,16 +37,14 @@ internal sealed class RoomsMemory : BackgroundService
     {
         while (true)
         {
-            var wait = SweepInterval;
             try { store.Expire(); }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 // The rooms go on. The exception's own text stays out of the log.
-                wait = RetryInterval;
                 logger.LogError(new EventId(5130, "PersonalMemorySweep"),
-                    "Personal memory could not wipe expired notes ({Reason}). Retrying in {RetryMinutes} minutes.", e.GetType().Name, wait.TotalMinutes);
+                    "Personal memory could not wipe expired notes ({Reason}). Retrying in {RetryMinutes} minutes.", e.GetType().Name, SweepInterval.TotalMinutes);
             }
-            await Task.Delay(wait, clock, stopping);
+            await Task.Delay(SweepInterval, clock, stopping);
         }
     }
 

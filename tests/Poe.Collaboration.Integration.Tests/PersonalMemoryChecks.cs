@@ -64,7 +64,7 @@ internal static class PersonalMemoryChecks
         public override DateTimeOffset GetUtcNow() => Now;
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            if (dueTime != RoomsMemory.SweepInterval && dueTime != RoomsMemory.RetryInterval) return base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime != RoomsMemory.SweepInterval) return base.CreateTimer(callback, state, dueTime, period);
             sleeps.Writer.TryWrite((dueTime, () => callback(state)));
             return base.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         }
@@ -397,6 +397,8 @@ internal static class PersonalMemoryChecks
             Check(winner.GetProperty("conflictState").GetString() == "none" && loser.GetProperty("conflictState").GetString() == "superseded" &&
                 loser.GetProperty("supersededByNoteId").GetGuid() == first && (await Send(http, "GET", "/state", 200)).GetProperty("conflictCount").GetInt32() == 0,
                 "the operator settles the conflict on the versions they saw");
+            Check((await Send(http, "GET", Personal + "&q=eight", 200)).EnumerateArray().Single().GetProperty("noteId").GetGuid() == second &&
+                (await Send(http, "GET", Personal + "&conflictsOnly=true", 200)).GetArrayLength() == 0, "the note that lost is still found, so the operator can delete it");
 
             foreach (string field in new[] { "title", "body" })
             {
@@ -415,7 +417,7 @@ internal static class PersonalMemoryChecks
             project["scope"] = "project";
             await Send(http, "POST", "/notes", 403, project);
             await Send(http, "POST", "/export", 403, new() { ["scope"] = "project" });
-            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 1, "connected accounts and the project scope are refused");
+            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 2, "connected accounts and the project scope are refused");
         });
         Check(!Directory.Exists(Path.Combine(rooms.Root, ProjectMemoryDeployment.ContentFolder)), "no project memory is created");
 
@@ -512,7 +514,7 @@ internal static class PersonalMemoryChecks
             Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 3 && rooms.OnDisk($"First {Secret}"), "an expired note is hidden at once but still in the file");
             sleep.Fire();
             var next = await rooms.Clock.Swept();
-            Check(sleep.Wait == TimeSpan.FromDays(1) && next.Wait == sleep.Wait && !rooms.OnDisk($"First {Secret}") && rooms.OnDisk($"Second {Secret}"), "the daily sweep wipes it, and only it");
+            Check(sleep.Wait == TimeSpan.FromHours(1) && next.Wait == sleep.Wait && !rooms.OnDisk($"First {Secret}") && rooms.OnDisk($"Second {Secret}"), "the hourly sweep wipes it, and only it");
 
             rooms.Clock.Now = rooms.Clock.Now.AddDays(3);
             rooms.Sql("ALTER TABLE retired RENAME TO broken");
@@ -524,7 +526,7 @@ internal static class PersonalMemoryChecks
                     rooms.OnDisk($"Second {Secret}"), "a sweep that fails tells the operator, tries again in an hour and leaves the rooms running");
             rooms.Sql("ALTER TABLE broken RENAME TO retired");
             retry.Fire();
-            Check((await rooms.Clock.Swept()).Wait == TimeSpan.FromDays(1) && !rooms.OnDisk($"Second {Secret}") && log.Lines.Count(l => l.Id.Id == 5130) == 1, "the next sweep catches up");
+            Check((await rooms.Clock.Swept()).Wait == TimeSpan.FromHours(1) && !rooms.OnDisk($"Second {Secret}") && log.Lines.Count(l => l.Id.Id == 5130) == 1, "the next sweep catches up");
             Check(!log.Lines.Any(l => l.Text.Contains(Secret) || l.Text.Contains("Kept") || l.Text.Contains(keep.ToString())), "no log line holds a note's text, title or ID");
             sweeping = host.Services.GetRequiredService<RoomsMemory>().ExecuteTask;
         });

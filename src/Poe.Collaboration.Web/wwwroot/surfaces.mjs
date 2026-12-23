@@ -101,7 +101,8 @@ export function defaultOverview() {
   };
 }
 
-export function unavailableOverview(reason = 'Workspace overview is unavailable; cached data is withheld until a fresh authenticated response arrives.') {
+// interrupted: the host did not answer. It did not refuse, so what the operator is writing may be kept, out of sight.
+export function unavailableOverview(reason = 'Workspace overview is unavailable; cached data is withheld until a fresh authenticated response arrives.', interrupted = false) {
   const base = defaultOverview();
   return {
     ...base,
@@ -137,7 +138,8 @@ export function unavailableOverview(reason = 'Workspace overview is unavailable;
       disabledReason: reason,
       mountId: 'surface-memory-mount',
       componentMounted: false,
-      ownerTrack: 'C29'
+      ownerTrack: 'C29',
+      interrupted
     },
     connect: {
       ...base.connect,
@@ -401,7 +403,8 @@ export function renderLivePanel(container, overview) {
 /**
  * Maintains a persistent single-instance mount container for C29 (Features/Memory/**) inside #panel-memory.
  * Never replaces the mount element on unrelated tab switches or refreshes; mounts once on enable,
- * calls update() while enabled, and calls unmount() when disabled or unregistered.
+ * calls update() while enabled, hides it while the overview cannot be read, and calls unmount() when disabled, refused or
+ * unregistered.
  */
 export function syncMemoryPanel(container, overview, lifecycle) {
   const mem = overview?.memory;
@@ -440,7 +443,9 @@ export function syncMemoryPanel(container, overview, lifecycle) {
     return;
   }
 
-  unmountMemoryLifecycle(slot, lifecycle);
+  // A lost connection hides the notes but keeps the component, so an unsaved note and the key of an unanswered write
+  // survive it. A refusal or a disabled feature ends it.
+  if (!(mem?.interrupted && lifecycle.mounted && lifecycle.mountedComponent === component)) unmountMemoryLifecycle(slot, lifecycle);
   slot.hidden = true;
   bannerHost.hidden = false;
   bannerHost.replaceChildren(renderDisabledBanner(

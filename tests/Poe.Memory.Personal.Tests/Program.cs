@@ -525,6 +525,8 @@ static void CrudSearchOptimisticConcurrencyTombstoneAndIdempotency()
         Classification.Private, created1.ValidUntil, created1.RetainUntil, "pref.build")),
         "Stale version update must fail");
 
+    AssertContractError(ErrorCode.Conflict, () => store.CreateNote(op, proposal, idemKey), "An update forgets the digest of the text it replaced");
+
     AssertContractError(ErrorCode.Conflict, () => store.DeleteNote(op, created1.NoteId, expectedVersion: 1), "Stale delete fails");
     store.DeleteNote(op, created1.NoteId, expectedVersion: 2);
     Assert(store.InspectNote(op, created1.NoteId) is null, "Deleted note must disappear from inspect");
@@ -533,6 +535,17 @@ static void CrudSearchOptimisticConcurrencyTombstoneAndIdempotency()
     AssertContractError(ErrorCode.Conflict,
         () => store.CreateNote(op, MakeProposal(op, now, "Resurrect", "Attempt", noteId: created1.NoteId)),
         "Tombstoned noteId cannot be resurrected");
+
+    // A receipt that outlived its note would answer NotFound here. SecureDeleteWipes... looks for it in the file.
+    var deletedKey = Guid.NewGuid();
+    var deleted = MakeProposal(op, now, "Deleted", "Deleted body");
+    store.DeleteNote(op, store.CreateNote(op, deleted, deletedKey).NoteId, expectedVersion: 1);
+    AssertContractError(ErrorCode.Conflict, () => store.CreateNote(op, deleted, deletedKey), "Deletion forgets the digest of the text");
+    var keptKey = Guid.NewGuid();
+    var kept = MakeProposal(op, now, "Kept", "Kept body", validDays: 30, retainDays: 60);
+    store.CreateNote(op, kept, keptKey);
+    store.Expire();
+    Assert(store.CreateNote(op, kept, keptKey).Version == 1, "A note that is still there still answers a retry");
 }
 
 static void RetentionValidityAndExactExpireCount()
@@ -1190,6 +1203,8 @@ static void SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit()
     }
 
     string dbPath = Path.Combine(personalDir, PersonalStorageGuard.DatabaseFileName);
+    // A receipt holds a digest of the note's text beside its key, so the key must go with the text.
+    Guid key1 = Guid.NewGuid(), key2 = Guid.NewGuid(), key3 = Guid.NewGuid(), key4 = Guid.NewGuid(), kept4 = Guid.NewGuid();
 
     void AssertWipedFromDisk(params string[] markers)
     {
@@ -1211,33 +1226,44 @@ static void SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit()
         {
             store.GrantConsent(op);
             var n = store.CreateNote(op, MakeProposal(op, clock,
-                "QQTITLEFORGETME01", "Sensitive note QQBODYFORGETME01 with unique term", topicKey: "qqtopicforget01"));
+                "QQTITLEFORGETME01", "Sensitive note QQBODYFORGETME01 with unique term", topicKey: "qqtopicforget01"), key1);
+            Assert(FileContainsAscii(dbPath, key1.ToString("D")), "The receipt is in the file while the note is");
             store.DeleteNote(op, n.NoteId, n.Version);
         }
-        AssertWipedFromDisk("QQTITLEFORGETME01", "QQBODYFORGETME01", "qqtopicforget01");
+        AssertWipedFromDisk("QQTITLEFORGETME01", "QQBODYFORGETME01", "qqtopicforget01", key1.ToString("D"));
 
         // 2. Expire() wipes expired title, body, topic_key, and FTS5 terms on disk
         using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
         {
             store.CreateNote(op, MakeProposal(op, clock,
                 "QQTITLEEXPIRE02", "Expiring note QQBODYEXPIRE02 payload", topicKey: "qqtopicexpire02",
-                validDays: 2, retainDays: 4));
+                validDays: 2, retainDays: 4), key2);
             clock = FixedClock(2026, 6, 10);
             int expired = store.Expire();
             Assert(expired == 1, $"Expected 1 expired note, got {expired}");
         }
-        AssertWipedFromDisk("QQTITLEEXPIRE02", "QQBODYEXPIRE02", "qqtopicexpire02");
+        AssertWipedFromDisk("QQTITLEEXPIRE02", "QQBODYEXPIRE02", "qqtopicexpire02", key2.ToString("D"));
 
         // 3. UpdateNote wipes old title, old body, and old FTS5 segment terms on disk
         using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
         {
             var n = store.CreateNote(op, MakeProposal(op, clock,
-                "QQTITLEOLDEDIT03", "Previous body QQBODYOLDEDIT03 term", topicKey: "qqtopicold03"));
+                "QQTITLEOLDEDIT03", "Previous body QQBODYOLDEDIT03 term", topicKey: "qqtopicold03"), key3);
             store.UpdateNote(op, new PersonalNoteUpdate(
                 n.NoteId, n.Version, "Replacement Title 03", "Replacement Body 03",
                 Classification.Private, n.ValidUntil, n.RetainUntil, "qqtopicnew03"));
         }
-        AssertWipedFromDisk("QQTITLEOLDEDIT03", "QQBODYOLDEDIT03", "qqtopicold03");
+        AssertWipedFromDisk("QQTITLEOLDEDIT03", "QQBODYOLDEDIT03", "qqtopicold03", key3.ToString("D"));
+
+        // 4. ResolveConflict wipes the winner's old body, and keeps the receipt of the resolution itself
+        using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
+        {
+            var winner = store.CreateNote(op, MakeProposal(op, clock, "Winner", "Previous body QQBODYWINNER04", topicKey: "qqtopic04"), key4);
+            var loser = store.CreateNote(op, MakeProposal(op, clock, "Loser", "Losing body", topicKey: "qqtopic04"));
+            store.ResolveConflict(op, new ConflictResolutionRequest(winner.NoteId, 1, [new SupersededNoteVersion(loser.NoteId, 1)], "Chosen", "New body"), kept4);
+        }
+        AssertWipedFromDisk("QQBODYWINNER04", key4.ToString("D"));
+        Assert(FileContainsAscii(dbPath, kept4.ToString("D")), "A retried resolution can still be answered");
     }
     finally
     {

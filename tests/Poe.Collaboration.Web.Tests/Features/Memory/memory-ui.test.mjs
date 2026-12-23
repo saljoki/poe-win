@@ -195,6 +195,138 @@ test('the project tab is offered only by a host that lists the project scope', a
   }
 });
 
+// A mounted page over a fake API. Notes and answers can be changed as another tab, or the clock, would.
+async function withPage(body) {
+  const node = tag => ({
+    tag, dataset: {}, children: [], on: {}, value: '', textContent: '',
+    setAttribute() {}, addEventListener(name, handler) { this.on[name] = handler; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; }
+  });
+  const before = { document: globalThis.document, Option: globalThis.Option };
+  globalThis.document = { createElement: node, createTextNode: text => ({ textContent: text, dataset: {}, children: [] }) };
+  globalThis.Option = class { dataset = {}; children = []; };
+  const slot = node('div');
+  const all = (root = slot) => [root, ...(root.children ?? []).flatMap(all)];
+  const page = {
+    slot, asked: [], fail: false, hold: null,
+    notes: [], consent: { granted: true, revision: 1 },
+    note: (noteId, title, more = {}) => ({
+      noteId, title, scope: 'personal', version: 1, kind: 'note', body: `${title} body`, topicKey: null, classification: 'private',
+      validUntil: '2026-08-01', retainUntil: '2026-10-01', disclosureMode: 'localOnly', conflictState: 'none', conflictingNoteIds: [], ...more
+    }),
+    all, find: test => all().find(test),
+    text: () => all().map(n => n.textContent).join('\n'),
+    listed: () => all().filter(n => n.dataset?.selectNote).map(n => n.dataset.selectNote),
+    field: name => page.find(n => n.dataset?.editField === name),
+    type(target, value) { target.value = value; target.on.input(); },
+    settle: () => new Promise(resolve => setTimeout(resolve, 10)),
+    async refresh() { feature.update(slot, { enabled: true }); await page.settle(); }
+  };
+  const feature = createMemoryFeature({
+    fetcher: async url => {
+      page.asked.push(url);
+      if (page.fail) throw new TypeError('Failed to fetch');
+      const query = new URL(url, 'https://poe.test').searchParams.get('q') ?? '';
+      const answer = structuredClone(url.endsWith('/state') ? { scopes: ['personal'], consent: page.consent, disclosures: [] }
+        : url.endsWith('/export') ? { notes: page.notes } : page.notes.filter(n => n.title.includes(query)));
+      if (page.hold && url.includes('/notes')) await page.hold;
+      return { ok: true, async json() { return { schemaVersion: 1, data: answer }; } };
+    }
+  });
+  try {
+    await body(page, () => { feature.mount(slot, { enabled: true }); return page.settle(); });
+  } finally {
+    feature.unmount(slot);
+    Object.assign(globalThis, before);
+  }
+}
+
+test('a note deleted elsewhere leaves the page at the next workspace refresh, and an unchanged page is not redrawn', () => withPage(async (page, open) => {
+  page.notes = [page.note('n1', 'First'), page.note('n2', 'Second')];
+  await open();
+  page.find(n => n.dataset?.selectNote === 'n1').on.click();
+  assert.match(page.text(), /First body/);
+  const [drawn] = page.slot.children;
+  await page.refresh();
+  assert.equal(page.slot.children[0], drawn, 'nothing changed, so focus and typing are left alone');
+
+  page.fail = true;
+  await page.refresh();
+  assert.equal(page.slot.children[0], drawn, 'a failed check leaves the page as it is');
+  page.fail = false;
+
+  page.find(n => n.dataset?.action === 'export-personal').on.click();
+  await page.settle();
+  assert.ok(page.find(n => n.dataset?.exportOutput));
+
+  page.notes = [page.notes[1]];
+  await page.refresh();
+  assert.doesNotMatch(page.text(), /First/, 'not in the list, the open note or the last export');
+  assert.deepEqual(page.listed(), ['n2']);
+
+  page.consent = { granted: false, revision: 2 };
+  await page.refresh();
+  assert.match(page.text(), /Revoked/, 'consent withdrawn elsewhere is shown');
+}));
+
+test('a workspace refresh leaves a half-typed search and an unsaved edit alone', () => withPage(async (page, open) => {
+  page.notes = [page.note('n1', 'First'), page.note('n2', 'Second')];
+  await open();
+  page.find(n => n.dataset?.selectNote === 'n1').on.click();
+  page.type(page.find(n => n.name === 'q'), 'Sec');
+  page.type(page.field('body'), 'My unsaved edit');
+  page.notes = [page.note('n1', 'First', { version: 2, body: 'Changed elsewhere' }), page.notes[1], page.note('n3', 'Third')];
+  await page.refresh();
+  assert.deepEqual(page.listed(), ['n1', 'n2', 'n3'], 'only a submitted search filters the list');
+  assert.equal(page.field('body').value, 'My unsaved edit');
+  assert.ok(page.find(n => n.textContent === 'Save edit (v1)'), 'saving it is refused as a conflict, because it was made on the older version');
+
+  page.notes = page.notes.slice(1);
+  await page.refresh();
+  assert.equal(page.field('body'), undefined, 'the edit goes with a note that was deleted');
+
+  page.find(n => n.dataset?.selectNote === 'n2').on.click();
+  page.notes = [page.note('n2', 'Second', { version: 2, body: 'Changed elsewhere' })];
+  await page.refresh();
+  assert.equal(page.field('body').value, 'Changed elsewhere', 'without an unsaved edit the new text is shown');
+}));
+
+test('a check that was overtaken by the operator is dropped, and a hidden page asks nothing', () => withPage(async (page, open) => {
+  page.notes = [page.note('n1', 'First')];
+  await open();
+  let release;
+  page.hold = new Promise(resolve => { release = resolve; });
+  await page.refresh();
+  page.hold = null;
+  page.notes = [page.note('n2', 'Second'), page.note('n3', 'Third')];
+  page.type(page.find(n => n.name === 'q'), 'Second');
+  page.find(n => n.dataset?.memorySearchForm).on.submit({ preventDefault() {} });
+  await page.settle();
+  release();
+  await page.settle();
+  assert.deepEqual(page.listed(), ['n2'], 'the older answer does not replace the search result');
+  await page.refresh();
+  assert.deepEqual(page.listed(), ['n2'], 'a later check asks for the same search');
+
+  page.slot.closest = () => page.slot;
+  page.asked = [];
+  await page.refresh();
+  assert.deepEqual(page.asked, []);
+}));
+
+test('a note that lost a conflict is listed, marked and can be deleted, but not edited', () => withPage(async (page, open) => {
+  page.notes = [page.note('n1', 'Kept'), page.note('n2', 'Lost', { conflictState: 'superseded', supersededByNoteId: 'n1' })];
+  await open();
+  assert.match(page.text(), /Lost \(.*\) \[SUPERSEDED\]/);
+  page.find(n => n.dataset?.selectNote === 'n2').on.click();
+  assert.match(page.text(), /Lost body/);
+  assert.equal(page.field('body'), undefined);
+  assert.ok(page.find(n => n.dataset?.action === 'request-delete'));
+  page.find(n => n.dataset?.selectNote === 'n1').on.click();
+  assert.ok(page.field('body'));
+}));
+
 test('register.mjs, laid out as the host serves it, registers one memory component', async () => {
   const site = mkdtempSync(path.join(tmpdir(), 'poe-memory-'));
   try {

@@ -541,6 +541,7 @@ public sealed class PersonalMemoryStore : IDisposable
             cmd.Transaction = tx;
             if (cmd.ExecuteNonQuery() != 1)
                 throw new ContractException(ErrorCode.Conflict);
+            ForgetReceiptsLocked(tx, update.NoteId);
 
             tx.Commit();
             return InspectLocked(caller.ActorId, update.NoteId)
@@ -676,6 +677,7 @@ public sealed class PersonalMemoryStore : IDisposable
                     throw new ContractException(ErrorCode.Conflict);
             }
 
+            ForgetReceiptsLocked(tx, resolution.WinningNoteId);
             if (idempotencyKey is Guid recordKey)
             {
                 RecordReceiptLocked(tx, owner, recordKey, "resolve", resolution.WinningNoteId, requestDigest, nowIso);
@@ -720,6 +722,7 @@ public sealed class PersonalMemoryStore : IDisposable
                 ("$day", today));
             tombstone.Transaction = tx;
             tombstone.ExecuteNonQuery();
+            ForgetReceiptsLocked(tx, noteId);
 
             tx.Commit();
         }
@@ -1183,6 +1186,11 @@ public sealed class PersonalMemoryStore : IDisposable
                 deleteCmd.Transaction = tx;
                 expired = deleteCmd.ExecuteNonQuery();
             }
+            using (var orphans = Command("DELETE FROM idempotency_receipts WHERE note_id NOT IN (SELECT id FROM personal_notes)"))
+            {
+                orphans.Transaction = tx;
+                orphans.ExecuteNonQuery();
+            }
 
             tx.Commit();
             return expired;
@@ -1218,6 +1226,15 @@ public sealed class PersonalMemoryStore : IDisposable
 
         noteId = Guid.ParseExact(existingNoteId, "D");
         return true;
+    }
+
+    // A receipt holds a digest of the request's text. Whoever reads the file could use it to confirm a guess at text that
+    // has since been changed or deleted, so it goes in the same transaction. A late retry then gets a conflict.
+    void ForgetReceiptsLocked(SqliteTransaction tx, Guid noteId)
+    {
+        using var forget = Command("DELETE FROM idempotency_receipts WHERE note_id = $id", ("$id", noteId.ToString("D")));
+        forget.Transaction = tx;
+        forget.ExecuteNonQuery();
     }
 
     void RecordReceiptLocked(

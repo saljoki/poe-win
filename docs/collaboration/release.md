@@ -52,7 +52,7 @@ The host allows one interactive fixture session per startup. Its ten-minute leas
 
 Set `SavedSessions` alongside `"SyntheticRoom": true` and omit seats. The Planner speaks twice in the exercise, and its synthesis then continues the conversation of its assessment. The host opens the session for that seat, asks policy before each of its two turns, and closes the session when the room ends, whether or not the room completed. The console synthesis ends with "The Planner continued its saved conversation." The other two seats stay fresh.
 
-The private `data/saved-sessions.sqlite` records each session's state and turn count. An ended session keeps no conversation ID. After a restart no earlier session can be resumed. Removing the switch leaves the file in place; to remove it, stop the host and delete it with its SQLite sidecars. No real client takes part. [Scoped agent sessions](sessions.md) lists what a real one still needs.
+The private `data/saved-sessions.sqlite` records each session's state and turn count. When a session ends, its conversation ID is overwritten in the file. After a restart no earlier session can be resumed. Removing the switch leaves the file in place; to remove it, stop the host and delete it with its SQLite sidecars. No real client takes part. [Scoped agent sessions](sessions.md) lists what a real one still needs.
 
 ### Exercise a synthetic connector
 
@@ -72,7 +72,7 @@ Set `PersonalMemory` alongside `"SyntheticRoom": true` and omit seats. The Memor
 
 No agent receives a note. The page stores which providers may see notes, but nothing on this host reads those settings yet. [Personal memory](personal-memory.md#5-on-the-rooms-host) lists what that still needs.
 
-The host creates a private `personal-memory` folder beside `data`, not inside it, so the backup described under Rollback does not copy it. Do not back the folder up in any other way: an old copy would bring back deleted notes, consent and provider settings. At startup and once a day the host wipes expired notes from the database file. If that fails, it logs event 5130 without any note text, tries again an hour later, and keeps the rooms running.
+The host creates a private `personal-memory` folder beside `data`, not inside it, so the backup described under Rollback does not copy it. Do not back the folder up in any other way: an old copy would bring back deleted notes, consent and provider settings. At startup and then every hour the host wipes expired notes from the database file. If that fails, it logs event 5130 without any note text, tries again an hour later, and keeps the rooms running. When you settle a conflict, the notes that lose stay stored and listed, marked `[SUPERSEDED]`, until you delete them or their retention day comes.
 
 The notes belong to the operator certificate in use. After changing that certificate the earlier notes no longer appear, but they are still wiped when they expire. Export them first if you need them. The host refuses to start with this flag if its SQLite is older than 3.42.0, which cannot wipe deleted words from its search index.
 

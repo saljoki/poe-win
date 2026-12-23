@@ -28,7 +28,8 @@ internal sealed class PersonalMemoryService(PersonalMemoryStore store, TimeProvi
         CancellationToken cancellation)
     {
         RequirePersonal(scope);
-        return Task.FromResult(Map(store.SearchNotes(caller, query, conflictsOnly)));
+        // A note that lost a conflict is listed too, or the operator could not find it to delete it.
+        return Task.FromResult(Map(store.SearchNotes(caller, query, conflictsOnly, includeSuperseded: true)));
     }
 
     public Task<MemoryNoteDto?> InspectNoteAsync(Caller caller, string scope, Guid noteId, CancellationToken cancellation)
