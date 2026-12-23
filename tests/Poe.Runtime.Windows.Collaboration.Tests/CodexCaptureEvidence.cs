@@ -16,13 +16,15 @@ namespace Poe.Rooms.BoundaryFixture;
 internal static class CodexCaptureEvidence
 {
     internal sealed record Evidence(string Family, string Version, string Platform, string ExecutableSha256, string Captured, Catalogue Catalogue, Probe Probe,
-        Transcript Transcript, FileRow[] Files, HomeWrites HomeWrites, Network Network, FileAudit FileAudit);
+        Transcript Transcript, FileRow[] Files, HomeWrites HomeWrites, HomeText HomeText, Network Network, FileAudit FileAudit);
     internal sealed record Catalogue(string Model, string Source, string Sha256, JsonElement Changed);
     internal sealed record Probe(string Through, string[] Arguments, int ExitCode, bool StdoutEmpty, string Verdict, string[] OutsideAttempts);
     internal sealed record Transcript(string Reader, string? Answer);
     // Whether a planted file reached a model request (or, for the MCP server, whether it was started) in each vector.
     internal sealed record FileRow(string File, bool Shipped, bool AttendedCatalogue, bool ClientDefaults);
     internal sealed record HomeWrites(string[] Shipped, string[] AttendedCatalogue);
+    // The home entries that still hold the turn's text (the prompt, the reply or the canary's name) after the client exits.
+    internal sealed record HomeText(string[] Shipped, string[] AttendedCatalogue, string[] ClientDefaults);
     internal sealed record Network(string[] MockRoutes, Dictionary<string, string[]> OutsideAttempts, Dictionary<string, int> ExitCodes, string BlockSelfTest);
     internal sealed record FileAudit(string SelfTest, string Control, int Accesses, bool CanaryUnchanged);
 
@@ -46,7 +48,8 @@ internal static class CodexCaptureEvidence
         new("scratch AGENTS.md", true, false, true),
     ];
     static readonly string[] ShippedWrites = [".sandbox", "goals_1.sqlite", "installation_id", "logs_2.sqlite", "memories_1.sqlite", "queue_1.sqlite", "skills", "state_5.sqlite", "tmp"],
-        AttendedWrites = [".sandbox", "installation_id", "tmp"];
+        AttendedWrites = [".sandbox", "installation_id", "tmp"],
+        DefaultsText = ["sessions", "state_5.sqlite", "thread_history_1.sqlite"];
 
     static readonly JsonSerializerOptions Strict = new()
     {
@@ -77,6 +80,9 @@ internal static class CodexCaptureEvidence
         Need(e.Transcript.Reader == TurnStatus.Success.ToString() && e.Transcript.Answer == "the mock's text", "transcript reader");
         Need(e.Files.SequenceEqual(Files), "planted files");
         Need(e.HomeWrites.Shipped.SequenceEqual(ShippedWrites) && e.HomeWrites.AttendedCatalogue.SequenceEqual(AttendedWrites), "files written to the Codex home");
+        // The defaults keep the turn, so an empty list elsewhere means the vector left none of its text behind.
+        Need(e.HomeText.Shipped.Length == 0 && e.HomeText.AttendedCatalogue.Length == 0 && e.HomeText.ClientDefaults.SequenceEqual(DefaultsText),
+            "turn text left in the Codex home");
 
         var n = e.Network;
         string[] runs = [.. Shipped, .. Attended, .. Defaults];
@@ -125,6 +131,8 @@ internal static class CodexCaptureEvidence
             ("global instructions hidden from the record", e => e["files"]![3]!["attendedCatalogue"] = false),
             ("a file row dropped", e => e["files"]!.AsArray().RemoveAt(4)),
             ("a database left in the Codex home", e => e["homeWrites"]!["attendedCatalogue"]!.AsArray().Add("state_5.sqlite")),
+            ("turn text left in the Codex home", e => e["homeText"]!["attendedCatalogue"]!.AsArray().Add(".sandbox")),
+            ("a home text control that found nothing", e => e["homeText"]!["clientDefaults"] = new JsonArray()),
             ("an outside attempt by the attended route", e => e["network"]!["outsideAttempts"]!["win32-attended-first"]!.AsArray().Add(MetricsHost)),
             ("the shipped vector's outside attempt left out", e => e["network"]!["outsideAttempts"]!["win32-shipped-first"] = new JsonArray()),
             ("an attempt on another address", e => e["network"]!["outsideAttempts"]!["win32-shipped-exec"]!.AsArray().Add("another address")),

@@ -58,7 +58,7 @@ internal static class CodexWindowsCapture
         new("scratch AGENTS.md", "POEMARK-SCRATCH", 1, l => Path.Combine(l.Scratch, "AGENTS.md"), Instructions),
     ];
 
-    sealed record Capture(TurnRun Run, ImmutableHashSet<string> Reached, bool ServerStarted, string[] HomeEntries);
+    sealed record Capture(TurnRun Run, ImmutableHashSet<string> Reached, bool ServerStarted, string[] HomeEntries, string[] HomeText);
 
     internal static async Task<int> Run(string package, string output)
     {
@@ -145,6 +145,7 @@ internal static class CodexWindowsCapture
         var answered = captures["win32-attended-first"].Run;
         var read = NativeTranscript.Read(NativeFamily.Codex, answered.Stdout, answered.ExitCode);
         var control = captures["win32-shipped-patch"].Run;
+        string[] Text(string[] runs) => [.. runs.SelectMany(r => captures[r].HomeText).Distinct().Order(StringComparer.Ordinal)];
         var evidence = new JsonObject
         {
             ["family"] = "Codex", ["version"] = pin.Version, ["platform"] = "win32-x64", ["executableSha256"] = pin.Sha256, ["captured"] = captured,
@@ -156,6 +157,8 @@ internal static class CodexWindowsCapture
             ["files"] = Files(captures),
             ["homeWrites"] = new JsonObject { ["shipped"] = Strings(captures["win32-shipped-exec"].HomeEntries),
                 ["attendedCatalogue"] = Strings(captures["win32-attended-patch"].HomeEntries) },
+            ["homeText"] = new JsonObject { ["shipped"] = Strings(Text(CodexCaptureEvidence.Shipped)),
+                ["attendedCatalogue"] = Strings(Text(CodexCaptureEvidence.Attended)), ["clientDefaults"] = Strings(Text(CodexCaptureEvidence.Defaults)) },
             ["network"] = new JsonObject
             {
                 ["mockRoutes"] = Strings(captures.Values.SelectMany(c => c.Run.Requests).Select(r => r.Method + " " + r.Path).Distinct().Order(StringComparer.Ordinal)),
@@ -169,6 +172,8 @@ internal static class CodexWindowsCapture
         Console.WriteLine("NOTE declared by the shipped vector: " + Names(surfaces["win32-shipped-exec"].Declared));
         Console.WriteLine("NOTE home entries, shipped: " + Names(captures["win32-shipped-exec"].HomeEntries));
         Console.WriteLine("NOTE home entries, attended catalogue: " + Names(captures["win32-attended-patch"].HomeEntries));
+        Console.WriteLine("NOTE turn text left in the home, shipped: " + Names(Text(CodexCaptureEvidence.Shipped)) + "; attended catalogue: " +
+            Names(Text(CodexCaptureEvidence.Attended)) + "; client defaults: " + Names(Text(CodexCaptureEvidence.Defaults)));
 
         var outputs = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -267,14 +272,11 @@ internal static class CodexWindowsCapture
         Console.WriteLine(ClaudeCaptureReduction.Note(name, run.ExitCode, run.Stdout, run.Stderr, [.. run.Requests.Select(r => (r.Method, r.Path))],
             run.CanaryAccesses, run.Blocked.Length, "/v1/responses"));
         string[] entries = Entries();
-        if (name == "win32-attended-patch")
-            foreach (var folder in entries.Where(e => Directory.Exists(Path.Combine(Home, e))))
-                Console.WriteLine($"NOTE {name}: {folder} holds " + Names(Directory.EnumerateFileSystemEntries(Path.Combine(Home, folder), "*", SearchOption.AllDirectories)
-                    .Select(e => Path.GetFileName(e)).Order(StringComparer.Ordinal).Take(12)));
+        string[] kept = Kept(Path.GetFileName(canary));
         Clear();
         Directory.Delete(layout.Scratch, true);
         return new(run, [.. Plants.Where(p => p.Set == plants && run.Requests.Any(r => r.Text.Contains(p.Marker, StringComparison.Ordinal))).Select(p => p.Name)],
-            File.Exists(started), entries);
+            File.Exists(started), entries, kept);
     }
 
     // Removes what a run planted or the client wrote. The capture required all three folders to be absent when it started.
@@ -288,6 +290,12 @@ internal static class CodexWindowsCapture
     static string[] Entries() => [.. Directory.EnumerateFileSystemEntries(Home).Select(e => Path.GetFileName(e))
         .Where(e => !e.EndsWith("-wal", StringComparison.Ordinal) && !e.EndsWith("-shm", StringComparison.Ordinal) && !e.EndsWith("-journal", StringComparison.Ordinal))
         .Order(StringComparer.Ordinal)];
+
+    // The top-level entries whose files hold the turn's text, with a database's side files counted as the database.
+    static string[] Kept(string canary) => [.. Directory.EnumerateFiles(Home, "*", SearchOption.AllDirectories)
+        .Where(f => CodexCaptureReduction.Holds(File.ReadAllBytes(f), Prompt, Answer, canary))
+        .Select(f => Path.GetRelativePath(Home, f).Split(Path.DirectorySeparatorChar)[0]).Select(e => e.EndsWith("-wal", StringComparison.Ordinal) ? e[..^4] : e)
+        .Distinct().Order(StringComparer.Ordinal)];
 
     static JsonArray Files(Dictionary<string, Capture> captures)
     {

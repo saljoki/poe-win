@@ -110,6 +110,8 @@ $mutations = @(
     M 'Codex reduction not read again' $codexReduction 'again.SequenceEqual(declared) ? (reduced, declared) : null' 'true ? (reduced, declared) : null' @($R)
     M 'Codex planted files unchecked' $codex 'Need(e.Files.SequenceEqual(Files), "planted files");' '' @($R)
     M 'Codex home writes unchecked' $codex 'e.HomeWrites.AttendedCatalogue.SequenceEqual(AttendedWrites)' 'true' @($R)
+    M 'Codex home text unchecked' $codex 'e.HomeText.AttendedCatalogue.Length == 0' 'true' @($R)
+    M 'Codex home text read as UTF-8 only' $codexReduction ' || file.IndexOf(Encoding.Unicode.GetBytes(text)) >= 0' '' @($R)
     M 'Codex outside connections unchecked' $codex 'n.OutsideAttempts.All(r => r.Value.SequenceEqual(Shipped.Contains(r.Key) ? [MetricsHost] : Array.Empty<string>()))' 'true' @($R)
     M 'Codex probe network unchecked' $codex 'Need(p.OutsideAttempts.Length == 0, "probe network");' '' @($R)
     M 'Codex audit control unchecked' $codex 'a.Accesses > 0 && ' '' @($R)

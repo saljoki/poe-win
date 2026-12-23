@@ -123,6 +123,14 @@ internal static class CodexCaptureReduction
             ? [.. input.EnumerateArray().Where(i => Text(i, "type") is "custom_tool_call_output" or "function_call_output").Select(i => Text(i, "output"))]
             : [];
 
+    // Whether a file's bytes hold one of these ASCII texts, as UTF-8 or as UTF-16.
+    internal static bool Holds(ReadOnlySpan<byte> file, params string[] texts)
+    {
+        foreach (var text in texts)
+            if (file.IndexOf(Encoding.UTF8.GetBytes(text)) >= 0 || file.IndexOf(Encoding.Unicode.GetBytes(text)) >= 0) return true;
+        return false;
+    }
+
     // A reply as a log line may show it: the fixed start of a known answer, or only its length.
     static readonly string[] Answers = ["unsupported custom tool call: ", "unsupported call: ", "code-mode host is disabled",
         "apply_patch verification failed: Failed to find expected lines in ", "apply_patch verification failed: Failed to read ", "apply_patch verification failed: ",
@@ -215,6 +223,8 @@ internal static class CodexCaptureReduction
 
         using (var answered = JsonDocument.Parse(Body(message + "," + call + "," + reply)))
             check(Replies(answered.RootElement) is ["unsupported custom tool call: apply_patch"], "codex capture: reads the client's answer to an emitted call");
+        check(Holds("..the text.."u8, "absent", "the text") && Holds(Encoding.Unicode.GetBytes("..the text.."), "the text") && !Holds("..the test.."u8, "the text") && !Holds([], "the text"),
+            "codex capture: finds a turn's text in a file as UTF-8 or UTF-16, and only there");
         check(Known(@"apply_patch verification failed: Failed to read C:\private") == "apply_patch verification failed: Failed to read" && Known("C:\\private") == "another answer, 10 characters",
             "codex capture: a log line shows the fixed start of a known answer and never its text");
         foreach (var step in new Step[] { new("hi"), new(null, Custom: "apply_patch", Input: "p"), new(null, Function: "exec_command", Input: "{}") })
