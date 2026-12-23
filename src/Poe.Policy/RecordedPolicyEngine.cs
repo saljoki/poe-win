@@ -3,7 +3,8 @@ using Poe.Contracts;
 namespace Poe.Policy;
 
 // Writes every decision to the log before returning it. A decision that cannot be written is a denial, so nothing is
-// allowed without a row that says so. An evaluation that fails is written and returned as a denial too.
+// allowed without a row that says so. An evaluation that fails is written and returned as a denial too. Policy is not asked
+// while the log is busy, so an answer is never older than its row.
 public sealed class RecordedPolicyEngine(IPolicyEngine inner, SqlitePolicyDecisionLog log, TimeProvider clock) : IPolicyEngine
 {
     public const string Unrecorded = "policy.decision_unrecorded", Failed = "policy.evaluation_failed";
@@ -34,14 +35,12 @@ public sealed class RecordedPolicyEngine(IPolicyEngine inner, SqlitePolicyDecisi
 
     PolicyEvaluation Record(PolicyDecisionKind kind, Caller? caller, Guid? room, Guid? turn, Guid? agent, Func<PolicyEvaluation> evaluate)
     {
-        PolicyEvaluation decision;
-        try { decision = evaluate(); }
-        catch (Exception e) when (e is not OutOfMemoryException) { decision = PolicyEvaluation.Deny(PolicyOutcome.Denied, Failed); }
-        try
+        PolicyEvaluation Evaluate()
         {
-            log.Append(clock.GetUtcNow(), kind, decision, ActivePolicyVersion, caller?.ActorId, room, turn, agent);
-            return decision;
+            try { return evaluate(); }
+            catch (Exception e) when (e is not OutOfMemoryException) { return PolicyEvaluation.Deny(PolicyOutcome.Denied, Failed); }
         }
+        try { return log.Record(kind, ActivePolicyVersion, caller?.ActorId, room, turn, agent, clock, Evaluate); }
         catch (Exception e) when (e is not OutOfMemoryException) { return PolicyEvaluation.Deny(PolicyOutcome.Denied, Unrecorded); }
     }
 }

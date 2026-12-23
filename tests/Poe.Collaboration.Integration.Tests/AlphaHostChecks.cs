@@ -53,6 +53,11 @@ internal static class AlphaHostChecks
                 turn.Registry.List(turn.Owner, null, 10).Single(a => a.AgentId == turn.Work.Item.To).ProviderId), 1400));
         await CheckPolicyRefusalAsync(server, peer, RecordedPolicyEngine.Unrecorded, (_, data) =>
             PolicyDecisionChecks.Execute(Path.Combine(data, HostPolicy.DecisionFile), "DROP TABLE decisions"));
+        // The host's own checks, before and after it asks policy. The log does not explain these.
+        await CheckPolicyRefusalAsync(server, peer, "host.admission_refused", (turn, _) =>
+            turn.Grants.RevokeScope(turn.Work.RoomId, turn.Work.Item.To), logged: "");
+        await CheckPolicyRefusalAsync(server, peer, "host.admission_refused", (turn, _) =>
+            turn.Usage.SetBudget(turn.Work.RoomId, BudgetDimension.Room, turn.Work.RoomId, 1), logged: "Permitted:policy.permitted");
         await CheckPostReservationAsync();
         await CheckQueuedDispatchAsync(server, peer, "private assessment", PeerReasons.PolicyDenied,
             item => item with { Visibility = PeerVisibility.Recipients, Audience = [item.To] });
@@ -263,8 +268,10 @@ internal static class AlphaHostChecks
         finally { Directory.Delete(data, true); }
     }
 
-    // Policy's own reason reaches the room's record and the operator's view of it.
-    static async Task CheckPolicyRefusalAsync(X509Certificate2 server, X509Certificate2 peer, string reason, Action<AlphaDispatch, string> refuse)
+    // The reason for a refused turn reaches the room's record and the operator's view of it. logged is what the decision log
+    // says of the turn: by default the same refusal, if it could be written.
+    static async Task CheckPolicyRefusalAsync(X509Certificate2 server, X509Certificate2 peer, string reason, Action<AlphaDispatch, string> refuse,
+        string? logged = null)
     {
         string data = Integration.PrivateDirectory();
         try
@@ -305,8 +312,11 @@ internal static class AlphaHostChecks
             room = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
             Check(calls == 0 && room.State.StateReason == PeerReasons.DispatchDenied &&
                 room.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.Denied } settled && settled.Reason == reason &&
-                (await View(room.Room.RoomId)).GetProperty("refusal").GetString() == reason, $"alpha shows why policy refused a turn ({reason})");
-            if (reason != RecordedPolicyEngine.Unrecorded)
+                (await View(room.Room.RoomId)).GetProperty("refusal").GetString() == reason, $"alpha shows why a turn was refused ({reason})");
+            if (logged is not null)
+                Check(string.Join(' ', app.Services.GetRequiredService<SqlitePolicyDecisionLog>().Read().Select(r => $"{r.Outcome}:{r.Reason}")) == logged,
+                    $"alpha the decision log does not explain a refusal by the host itself ({(logged.Length == 0 ? "no row" : logged)})");
+            else if (reason != RecordedPolicyEngine.Unrecorded)
                 Check(app.Services.GetRequiredService<SqlitePolicyDecisionLog>().Read() is [{ Kind: PolicyDecisionKind.Turn, Outcome: PolicyOutcome.Denied } row] &&
                     row.Reason == reason && row.TurnId == turnId && row.RoomId == room.Room.RoomId && row.PolicyVersion == "host.alpha.fixture",
                     "alpha the same refusal is in the decision log");

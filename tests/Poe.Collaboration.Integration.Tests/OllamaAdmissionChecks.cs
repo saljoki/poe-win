@@ -28,13 +28,18 @@ internal static class OllamaAdmissionChecks
 
     internal static void Run()
     {
-        foreach (var context in new[] { "room", "directed", "credential", "role", "notice", "private", "provider", "capability", "revoke-during-reservation" })
+        foreach (var context in new[] { "room", "directed", "credential", "role", "notice", "private", "provider", "capability", "revoke-during-reservation", "revoke-during-approval", "replace-during-approval" })
         {
             var root = Integration.PrivateDirectory();
             var policies = Integration.PrivateDirectory();
             try { Verify(root, policies, context); }
             finally { Directory.Delete(root, true); Directory.Delete(policies, true); }
         }
+    }
+
+    sealed class Hooked(TimeProvider inner, Action read) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() { var now = inner.GetUtcNow(); read(); return now; }
     }
 
     static void Verify(string root, string policies, string context)
@@ -93,8 +98,9 @@ internal static class OllamaAdmissionChecks
         var approvalPath = Path.Combine(policies, turn.TurnId.ToString("N") + ".approval.json");
         Check(Inspect() == null, "absent operator Ollama records refuse inspection");
         Write(enrollmentPath, config);
-        var grant = grants.Issue(new(room.RoomId, turn.TurnId, agent.AgentId), [PolicyCapabilities.NetworkEgress],
+        PolicyGrant Issue() => grants.Issue(new(room.RoomId, turn.TurnId, agent.AgentId), [PolicyCapabilities.NetworkEgress],
             [new(ResourceKind.Destination, OllamaTurnAdmission.Destination, ResourceEffect.Export)], room.PolicyVersion, now.AddMinutes(15));
+        var grant = Issue();
         long rev = grants.CurrentRevision(room.RoomId, agent.AgentId);
         OllamaTurnConsent Consent(Room target) => new(1, target.Version, 17,
             fx.Approve(OllamaTurnAdmission.Subject(config, target, digest, turn.TurnId, 17, rev), TimeSpan.FromMinutes(5)));
@@ -270,8 +276,35 @@ internal static class OllamaAdmissionChecks
             "the egress decision and the refused approval are both recorded");
         Write(approvalPath, consent);
         asked = decisions.Last;
-        Check(Inspect() is not null && decisions.Log.Read(asked) is [{ Kind: PolicyDecisionKind.Egress }, { Kind: PolicyDecisionKind.Approval, Reason: "policy.approval_valid" }],
-            "an admission is recorded as one egress decision and one approval");
+        Check(Inspect() is not null && decisions.Log.Read(asked) is [{ Kind: PolicyDecisionKind.Egress }, { Kind: PolicyDecisionKind.Approval, Reason: "policy.approval_valid" }, { Kind: PolicyDecisionKind.Egress }],
+            "an admission is recorded as its egress decision, the approval and the egress decision again");
+
+        // The approval's row can wait for the log. Whatever ends meanwhile still refuses the turn.
+        bool AdmittedAlthough(Action end)
+        {
+            int reads = 0;
+            // The engine reads its clock for the egress row, then to check the approval, then for the approval's row.
+            var busy = new RecordedPolicyEngine(fx.Engine, decisions.Log, new Hooked(fx.Clock, () => { if (++reads == 3) end(); }));
+            long before = decisions.Last;
+            bool admits = new OllamaTurnAdmission(rooms, busy, usage, policies, fx.Coordinator, fx.Operator.ActorId, turn, runtime,
+                [PolicyCapabilities.NetworkEgress], true, fx.Clock).Inspect(agent.AgentId, turn.TurnId, digest) is not null;
+            if (decisions.Log.Read(before) is not [{ Outcome: PolicyOutcome.Permitted }, { Reason: "policy.approval_valid" }, ..])
+                throw new InvalidOperationException("FAIL the approval was not valid when it was checked");
+            return admits;
+        }
+        Check(AdmittedAlthough(() => { }), "a slow but unchanged approval still admits the turn");
+        var checkedAt = fx.Clock.UtcNow;
+        Check(!AdmittedAlthough(() => fx.Clock.UtcNow = consent.Decision.ExpiresUtc), "an approval that expires while it is recorded refuses the turn");
+        fx.Clock.UtcNow = checkedAt;
+        if (context is "revoke-during-approval" or "replace-during-approval")
+        {
+            Check(!AdmittedAlthough(() =>
+            {
+                grants.RevokeGrant(grant.GrantId);
+                if (context == "replace-during-approval") Issue();
+            }), $"the turn is refused: {context}");
+            return;
+        }
         Write(enrollmentPath, config with { PolicyPin = pin with { Isolation = IsolationTier.ReadOnlyPilotSeat } });
         Check(Inspect() == null, "a pilot seat cannot issue a managed local dispatch");
         Write(enrollmentPath, config with { Installation = installation with { LicenseSha256 = new('c', 64) } });

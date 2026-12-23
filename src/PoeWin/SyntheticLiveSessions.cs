@@ -108,8 +108,22 @@ internal sealed class SyntheticLiveSessions : IAsyncDisposable
             approval = null;
             launched = true;
         }
-        return await sessions.LaunchAsync(new(caller, confirmed, binding, turnId, room.Classification, room.PolicyVersion,
-            pin, pinDigest, pin.EnrollmentRevision, Capabilities, SessionLifetime), cancellation);
+        try
+        {
+            return await sessions.LaunchAsync(new(caller, confirmed, binding, turnId, room.Classification, room.PolicyVersion,
+                pin, pinDigest, pin.EnrollmentRevision, Capabilities, SessionLifetime), cancellation);
+        }
+        catch when (sessions.GetInventory(owner).Sessions.IsEmpty)
+        {
+            // Refused before a session was reserved, for example because the decision could not be recorded. Nothing can be
+            // running, so the operator may confirm and launch again.
+            lock (gate)
+            {
+                grants.RevokeScope(room.RoomId, pin.AgentId);
+                launched = false;
+            }
+            throw;
+        }
     }
 
     internal Task<InteractiveSessionDescriptor> ReconnectAsync(Caller caller, Guid id, long revision, CancellationToken cancellation)

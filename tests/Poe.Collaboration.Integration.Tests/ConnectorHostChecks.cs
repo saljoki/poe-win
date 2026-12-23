@@ -113,7 +113,9 @@ internal static class ConnectorHostChecks
         // The room version is asked for just before the query, so the confirmation and grants end between their issue and the read.
         var late = new Late();
         connector = new(owner, room, registration, seat.ExpectedEnrollmentRevision, decisions.Log, late);
-        Check(await Refused(turn, () => { late.Offset = TimeSpan.FromMinutes(2); return version; }), "a read that the gateway refuses gives the turn nothing");
+        long before = decisions.Last;
+        Check(await Refused(turn, () => { late.Offset = TimeSpan.FromMinutes(2); return version; }) && decisions.Last == before,
+            "a read that the gateway refuses gives the turn nothing, and policy is not asked");
         connector = Open(registration, seat.ExpectedEnrollmentRevision);
         using var stopped = new CancellationTokenSource();
         stopped.Cancel();

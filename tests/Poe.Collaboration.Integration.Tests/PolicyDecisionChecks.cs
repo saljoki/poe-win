@@ -86,7 +86,21 @@ internal static class PolicyDecisionChecks
 
                 var live = workspace.Live!;
                 string digest = System.Text.Json.JsonSerializer.SerializeToElement(live.Overview(owner)).GetProperty("proposal").GetProperty("bindingDigest").GetString()!;
+                async Task<bool> Refused(Guid approval)
+                {
+                    try { await live.LaunchAsync(owner, approval, default); return false; }
+                    catch (ContractException error) { return error.Code == ErrorCode.Denied; }
+                }
+                // The host allows one session per start. One that could not be recorded, so never started, does not use it up.
+                var confirmed = live.Confirm(owner, digest).ApprovalId;
+                Execute(file, "CREATE TRIGGER busy BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT,'busy'); END");
+                bool refused = await Refused(confirmed);
+                Execute(file, "DROP TRIGGER busy");
+                Check(refused && live.Inventory(owner).Sessions.IsEmpty && await Refused(confirmed) && log.Read(rows[^1].Sequence).Count == 0,
+                    "a launch that cannot be recorded starts nothing, and its confirmation is spent");
                 var session = await live.LaunchAsync(owner, live.Confirm(owner, digest).ApprovalId, default);
+                Check(session.State == Poe.Live.InteractiveSessionState.Running && log.Read(rows[^1].Sequence) is [{ GrantRevision: 3 }],
+                    "the operator can then confirm and launch again, under a new grant: the first one was revoked");
                 await live.ReconnectAsync(owner, session.SessionId, session.Revision, default);
                 Check(log.Read(rows[^1].Sequence) is { Count: >= 2 } asked && asked.All(r => r is { Kind: PolicyDecisionKind.Session, Outcome: PolicyOutcome.Permitted } && r.RoomId == room),
                     "launching and reconnecting an interactive session are recorded");
@@ -101,6 +115,7 @@ internal static class PolicyDecisionChecks
                 Check(File.GetUnixFileMode(file) == (UnixFileMode.UserRead | UnixFileMode.UserWrite), "only the host account can read the decision log");
 
             await Refusals(root, Options(new(SyntheticRoom: true)), server);
+            await Unwritable(root, Options, server, owner);
             foreach (var features in new RoomsPilot.FeatureOptions[] { new(SyntheticRoom: true), new(AlphaRoom: true) })
                 await Damaged(root, features, Options(features), server);
         }
@@ -141,20 +156,69 @@ internal static class PolicyDecisionChecks
         }
     }
 
+    // What release.md says of a decision that cannot be recorded, for the questions that are not about a room turn.
+    static async Task Unwritable(string root, Func<RoomsPilot.FeatureOptions?, RoomsPilot.Options> options, X509Certificate2 server, Caller owner)
+    {
+        foreach (var (kind, features, rows, name) in new (PolicyDecisionKind, RoomsPilot.FeatureOptions, string, string)[]
+        {
+            (PolicyDecisionKind.Session, new(SyntheticRoom: true, SavedSessions: true), "Turn Turn Turn Turn", "a saved session gives way to fresh, unsaved turns"),
+            (PolicyDecisionKind.Tool, new(SyntheticRoom: true, Tools: true), "Turn Turn Turn Turn", "a tool read stops the start"),
+            (PolicyDecisionKind.Egress, new(SyntheticRoom: true, Connectors: true), "Turn Turn Turn Turn Tool", "a connector read stops the start")
+        })
+        {
+            string data = Path.Combine(root, "unwritable-" + kind), file = Path.Combine(data, HostPolicy.DecisionFile);
+            bool blocked = false;
+            string outcome;
+            try
+            {
+                await using var host = await RoomsPilot.BuildAsync(options(features), server, data, syntheticHooks: new(BeforeDispatch: _ =>
+                {
+                    if (blocked) return;
+                    blocked = true;
+                    Execute(file, $"CREATE TRIGGER busy BEFORE INSERT ON decisions WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(ABORT,'busy'); END");
+                }));
+                outcome = ((SyntheticWorkspace)host.Services.GetRequiredService<IWorkspaceProvider>()).ReadSynthesis(owner)
+                    .Contains(SyntheticSavedSessions.Continued) ? "saved" : "unsaved";
+            }
+            catch (InvalidOperationException error) { outcome = error.Message; }
+            Check(outcome == (kind == PolicyDecisionKind.Session ? "unsaved" : "The synthetic room did not complete.") &&
+                rows.Equals(Execute(file, "SELECT group_concat(kind, ' ') FROM decisions WHERE outcome='Permitted'")) &&
+                Execute(file, "SELECT count(*) FROM decisions WHERE outcome<>'Permitted'") is 0L, $"when its decision cannot be recorded, {name} and the log says nothing of it");
+        }
+    }
+
     static async Task Damaged(string root, RoomsPilot.FeatureOptions features, RoomsPilot.Options options, X509Certificate2 server)
     {
         string name = features.AlphaRoom ? "alpha" : "synthetic", data = Path.Combine(root, "damaged-" + name), file = Path.Combine(data, HostPolicy.DecisionFile);
         RoomsPilot.CreatePrivateDirectory(new(data));
-        HostPolicy.OpenLog(data).Dispose();
-        Execute(file, "DROP TRIGGER decisions_no_update; PRAGMA journal_mode=DELETE;");
-        byte[] altered = File.ReadAllBytes(file);
-        int called = 0;
-        bool refused = false;
-        try
+        void Overwrite(int page)
         {
-            await using var host = await RoomsPilot.BuildAsync(options, server, data, syntheticHooks: new(Decorate: inner => new Counted(inner, () => called++)));
+            using var stream = File.OpenWrite(file);
+            stream.Position = page * 4096;
+            stream.Write(Enumerable.Repeat((byte)0xFF, 4096).ToArray());
         }
-        catch (InvalidDataException error) { refused = error.Message == "The policy decision log was altered."; }
-        Check(refused && called == 0 && altered.SequenceEqual(File.ReadAllBytes(file)), $"the {name} host does not start on an altered decision log, and leaves it as it was");
+        foreach (var (fault, problem, harm) in new (string, string, Action)[]
+        {
+            ("an altered", "was altered.", () => Execute(file, "DROP TRIGGER decisions_no_update")),
+            ("a damaged", "is damaged.", () => Overwrite(1)),
+            ("an unreadable", "cannot be used: SQLite Error 26: 'file is not a database'.", () => Overwrite(0))
+        })
+        {
+            HostPolicy.OpenLog(data).Dispose();
+            harm();
+            byte[] before = File.ReadAllBytes(file);
+            int called = 0;
+            string? message = null;
+            try
+            {
+                await using var host = await RoomsPilot.BuildAsync(options, server, data, syntheticHooks: new(Decorate: inner => new Counted(inner, () => called++)));
+            }
+            catch (InvalidDataException error) { message = error.Message; }
+            Check(message == $"{HostPolicy.DecisionFile} {problem}" && called == 0 && before.SequenceEqual(File.ReadAllBytes(file)),
+                $"the {name} host does not start on {fault} decision log, names it and leaves it as it was");
+            File.Delete(file);
+        }
+        await using var again = await RoomsPilot.BuildAsync(options, server, data);
+        Check(again.Services.GetRequiredService<SqlitePolicyDecisionLog>().Read().Count == (features.AlphaRoom ? 0 : 4), $"the {name} host starts with a new decision log once the old one is moved away");
     }
 }

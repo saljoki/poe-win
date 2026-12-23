@@ -11,6 +11,8 @@ public sealed record PolicyDecisionRow(long Sequence, DateTimeOffset AtUtc, Poli
 
 // Every policy decision, kept on disk. Only RecordedPolicyEngine writes here, and nothing changes or removes a decision
 // among the newest Kept: the store has no such method and the triggers refuse it. Each new row past that drops the oldest.
+// The insert triggers keep the numbers in order: a REPLACE would rewrite a decision without firing the first two triggers,
+// and a number far ahead would make the others old enough to delete.
 // A row says who asked (actor), for which room, turn and agent, and what policy answered. Those four IDs find the rest in
 // the room events and tool receipts. Besides them it holds only codes, so it cannot repeat a prompt, tool argument,
 // destination or credential.
@@ -20,11 +22,16 @@ public sealed class SqlitePolicyDecisionLog : IDisposable
     // 'PoeD' and the schema version, stamped on the file as the SQLite application id and user_version.
     internal const int ApplicationId = 0x506F6544, SchemaVersion = 1;
     static readonly string Ddl = $"""
-        CREATE TABLE decisions(seq INTEGER PRIMARY KEY AUTOINCREMENT, at_utc TEXT NOT NULL, kind TEXT NOT NULL, outcome TEXT NOT NULL,
+        CREATE TABLE decisions(seq INTEGER PRIMARY KEY, at_utc TEXT NOT NULL, kind TEXT NOT NULL, outcome TEXT NOT NULL,
             reason TEXT NOT NULL, policy_version TEXT NOT NULL, grant_revision INTEGER NOT NULL,
             actor_id TEXT, room_id TEXT, turn_id TEXT, agent_id TEXT) STRICT;
         CREATE TRIGGER decisions_no_update BEFORE UPDATE ON decisions BEGIN SELECT RAISE(ABORT,'decisions are append-only'); END;
         CREATE TRIGGER decisions_keep_newest BEFORE DELETE ON decisions WHEN OLD.seq > (SELECT max(seq) FROM decisions) - {Kept}
+            BEGIN SELECT RAISE(ABORT,'decisions are append-only'); END;
+        CREATE TRIGGER decisions_no_replace BEFORE INSERT ON decisions WHEN EXISTS(SELECT 1 FROM decisions WHERE seq = NEW.seq)
+            BEGIN SELECT RAISE(ABORT,'decisions are append-only'); END;
+        CREATE TRIGGER decisions_in_order AFTER INSERT ON decisions WHEN NEW.seq <> (SELECT max(seq) FROM decisions)
+            OR NEW.seq <> 1 AND NOT EXISTS(SELECT 1 FROM decisions WHERE seq = NEW.seq - 1)
             BEGIN SELECT RAISE(ABORT,'decisions are append-only'); END;
         """;
     readonly SqliteConnection connection;
@@ -36,36 +43,57 @@ public sealed class SqlitePolicyDecisionLog : IDisposable
     public static SqlitePolicyDecisionLog Open(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) throw new ContractException(ErrorCode.InvalidInput);
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 5 }.ToString());
+        string name = Path.GetFileName(path);
         try
         {
-            connection.Open();
-            // Checked before any write or journal change, so another application's database is left exactly as it was.
-            bool unclaimed = Unclaimed(connection);
-            // FULL syncs the WAL on every commit, so a decision is on disk before it is acted on.
-            Execute(connection, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
-            if (unclaimed)
+            // Checked through a read-only connection, so a file that is refused keeps its bytes. A writable one would merge a
+            // -wal left by a crash into the file as it closes, and delete it.
+            bool unclaimed;
+            using (var found = File.Exists(path) ? Connect(path, SqliteOpenMode.ReadOnly) : null)
+                unclaimed = found is null || Unclaimed(found, name);
+            var connection = Connect(path, SqliteOpenMode.ReadWriteCreate);
+            try
             {
-                using var tx = connection.BeginTransaction();
-                Execute(connection, Ddl + $"PRAGMA application_id={ApplicationId}; PRAGMA user_version={SchemaVersion};", tx);
-                tx.Commit();
+                // FULL syncs the WAL on every commit, so a decision is on disk before it is acted on.
+                Execute(connection, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+                if (unclaimed)
+                {
+                    using var tx = connection.BeginTransaction();
+                    Execute(connection, Ddl + $"PRAGMA application_id={ApplicationId}; PRAGMA user_version={SchemaVersion};", tx);
+                    tx.Commit();
+                }
+                return new(connection);
             }
-            return new(connection);
+            catch { connection.Dispose(); throw; }
         }
+        // SQLite's own message does not say which file it means.
+        catch (SqliteException e) { throw new InvalidDataException($"{name} cannot be used: {e.Message}", e); }
+    }
+
+    static SqliteConnection Connect(string path, SqliteOpenMode mode)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path, Mode = mode, Pooling = false, DefaultTimeout = 5
+        }.ToString());
+        try { connection.Open(); return connection; }
         catch { connection.Dispose(); throw; }
     }
 
-    // True for an empty file that nobody has claimed. Any other file must be exactly this store.
-    static bool Unclaimed(SqliteConnection connection)
+    // True for an empty file that nobody has claimed. Any other file must be exactly this store, and whole.
+    static bool Unclaimed(SqliteConnection connection, string name)
     {
         long applicationId = Number(connection, "PRAGMA application_id"), version = Number(connection, "PRAGMA user_version");
         if (applicationId == 0 && version == 0 && Number(connection, "SELECT count(*) FROM sqlite_master") == 0) return true;
-        if (applicationId != ApplicationId) throw new InvalidDataException("Not a policy decision log.");
-        if (version != SchemaVersion) throw new InvalidDataException("Unsupported policy decision log version.");
+        if (applicationId != ApplicationId) throw new InvalidDataException(name + " is not a policy decision log.");
+        if (version != SchemaVersion) throw new InvalidDataException(name + " is a policy decision log of an unsupported version.");
         using var expected = new SqliteConnection("Data Source=:memory:;Pooling=False");
         expected.Open();
         Execute(expected, Ddl);
-        if (!Schema(connection).SequenceEqual(Schema(expected))) throw new InvalidDataException("The policy decision log was altered.");
+        if (!Schema(connection).SequenceEqual(Schema(expected))) throw new InvalidDataException(name + " was altered.");
+        // The checks above read only the first pages. Damage in any other would be found only when it refuses a decision.
+        using var whole = Command(connection, "PRAGMA quick_check(1)");
+        if (whole.ExecuteScalar() is not "ok") throw new InvalidDataException(name + " is damaged.");
         return false;
     }
 
@@ -82,21 +110,23 @@ public sealed class SqlitePolicyDecisionLog : IDisposable
         return objects;
     }
 
-    // Returns once the row is on disk. Anything that stops it throws.
-    internal void Append(DateTimeOffset at, PolicyDecisionKind kind, PolicyEvaluation decision, string policyVersion,
-        Guid? actor, Guid? room, Guid? turn, Guid? agent)
+    // Asks for the decision and returns it once its row is on disk. Anything that stops it throws. It asks only after it
+    // has the write lock: the wait for that can be long, and a grant may end meanwhile. evaluate must not use this log.
+    internal PolicyEvaluation Record(PolicyDecisionKind kind, string policyVersion, Guid? actor, Guid? room, Guid? turn, Guid? agent,
+        TimeProvider clock, Func<PolicyEvaluation> evaluate)
     {
-        PolicyCode.Validate(decision.ReasonCode);
         PolicyCode.Validate(policyVersion);
         lock (gate)
         {
             using var tx = connection.BeginTransaction();
+            var decision = evaluate();
+            PolicyCode.Validate(decision.ReasonCode);
             using var insert = Command(connection, $"""
                 INSERT INTO decisions(at_utc, kind, outcome, reason, policy_version, grant_revision, actor_id, room_id, turn_id, agent_id)
                 VALUES ($at, $kind, $outcome, $reason, $version, $revision, $actor, $room, $turn, $agent);
                 DELETE FROM decisions WHERE seq <= last_insert_rowid() - {Kept};
                 """, tx);
-            insert.Parameters.AddWithValue("$at", at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
+            insert.Parameters.AddWithValue("$at", clock.GetUtcNow().UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
             insert.Parameters.AddWithValue("$kind", kind.ToString());
             insert.Parameters.AddWithValue("$outcome", decision.Outcome.ToString());
             insert.Parameters.AddWithValue("$reason", decision.ReasonCode);
@@ -106,6 +136,7 @@ public sealed class SqlitePolicyDecisionLog : IDisposable
                 insert.Parameters.AddWithValue(name, (object?)id?.ToString("D") ?? DBNull.Value);
             insert.ExecuteNonQuery();
             tx.Commit();
+            return decision;
         }
     }
 
