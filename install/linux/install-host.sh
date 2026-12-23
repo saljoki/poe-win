@@ -106,7 +106,8 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=60s
+# The host's own bounds: 45 s to stop, then up to 780 s for a turn that is still settling.
+TimeoutStopSec=15min
 
 [Install]
 WantedBy=multi-user.target

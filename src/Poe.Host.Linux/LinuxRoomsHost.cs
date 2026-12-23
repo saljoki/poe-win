@@ -23,6 +23,13 @@ internal static class LinuxRoomsHost
     internal static readonly (Guid Agent, Guid Provider) Synthetic =
         (Guid.Parse("8e4b2d71-3c9a-4f15-b6e0-1d7a9c3f5e24"), Guid.Parse("f1a6c0e3-9b27-4d84-a5f1-6e3b8d2c7a90"));
 
+    // How long a stop may take: longer than the launcher client needs to settle a cancelled turn (at most 5 s to send
+    // the request, then 30 s for the outcome). The unit's TimeoutStopSec covers this and the settle bound together.
+    internal static readonly TimeSpan StopBudget = TimeSpan.FromSeconds(45);
+    // Amendment 4 point 5: how long a host whose stop failed still waits for a turn to settle. The engine cancels a
+    // provider call at its turn deadline (at most 720 s); the minute covers its cleanup.
+    internal static readonly TimeSpan SettleBound = TimeSpan.FromSeconds(720 + 60);
+
     internal const string SystemSqlite = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0";
 
     // Load Ubuntu's SQLite by absolute path, once, before the store's first connection. No search path is used.
@@ -79,6 +86,7 @@ internal static class LinuxRoomsHost
                 });
             });
         });
+        builder.Services.Configure<Microsoft.Extensions.Hosting.HostOptions>(o => o.ShutdownTimeout = StopBudget);
         builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data));
         builder.Services.AddSingleton<IRoomPolicy>(new LinuxPolicy(actor));
         builder.Services.AddSingleton(actor);
@@ -99,6 +107,23 @@ internal static class LinuxRoomsHost
             return app;
         }
         catch { await app.DisposeAsync(); throw; }
+    }
+
+    // Serve until the host is told to stop, and return the process exit code. Only a clean stop is 0.
+    internal static async Task<int> RunAsync(WebApplication host, TimeSpan? settleBound = null)
+    {
+        await host.StartAsync();
+        try { await host.WaitForShutdownAsync(); return 0; }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"Rooms host stop was not clean ({e.GetType().Name}). Treat it as an unclean exit.");
+            // The caller disposes the host, and with it the store, as soon as this returns. Wait for the scheduler first,
+            // so that a turn still settling gets its outcome, usage and pause.
+            var scheduler = host.Services.GetRequiredService<HostPump>().ExecuteTask;
+            if (scheduler != null && await Task.WhenAny(scheduler, Task.Delay(settleBound ?? SettleBound)) != scheduler)
+                Console.Error.WriteLine("Rooms scheduler did not settle its turn before exit.");
+            return 1;
+        }
     }
 
     // Only the authenticated operator, a non-sensitive Roundtable, the two enrolled participants with their exact
@@ -133,21 +158,44 @@ internal static class LinuxRoomsHost
             await base.StartAsync(ct);
         }
 
+        // Amendment 4: stop dispatching, then pause every room still Running so the host's downtime uses none of its budget.
+        // Report the stop as unsuccessful, by throwing, unless the scheduler finished and every pause is durable.
         public override async Task StopAsync(CancellationToken ct)
         {
             await base.StopAsync(ct);
-            Guid? after = null;
-            while (true)
+            // base.StopAsync also returns when the stop budget runs out. A turn still settling has no durable outcome yet.
+            bool finished = ExecuteTask is null or { IsCompleted: true, IsFaulted: false }, paused;
+            while (!(paused = await PauseRunningRoomsAsync()))
             {
-                var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
-                foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
+                try { await Task.Delay(TimeSpan.FromSeconds(1), ct); }
+                catch (OperationCanceledException) { break; }
+            }
+            if (finished && paused) return;
+            logger.LogError("Rooms host stop was not clean: scheduler finished {Finished}, pauses written {Paused}.", finished, paused);
+            throw new InvalidOperationException("The Rooms host stop was not clean.");
+        }
+
+        // One attempt, written with no cancellation so that it is never torn. Returns false if the store refused any part of
+        // it. Each attempt reads the rooms again, so a pause that landed before an error is not repeated.
+        async Task<bool> PauseRunningRoomsAsync()
+        {
+            try
+            {
+                Guid? after = null;
+                while (true)
                 {
-                    try { await engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None); }
-                    catch (Exception e) when (e is IOException or ContractException)
-                    { logger.LogError("Rooms host could not pause a running room at stop ({Reason}).", e.GetType().Name); }
+                    var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
+                    foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
+                        await engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None);
+                    if (page.Items.Length < RoomApi.MaxPageSize) return true;
+                    after = page.Items[^1].RoomId;
                 }
-                if (page.Items.Length < RoomApi.MaxPageSize) break;
-                after = page.Items[^1].RoomId;
+            }
+            catch (Exception e) when (e is IOException or ContractException)
+            {
+                logger.LogWarning("Rooms host could not pause a running room at stop ({Reason}).",
+                    e is ContractException c ? c.Code.ToString() : "IO");
+                return false;
             }
         }
 

@@ -98,7 +98,6 @@ internal static class Program
         using var server = Certificates.LoadServer(Encoding.ASCII.GetString(store.ReadPrivate(store.ServerKey, 64 * 1024)));
         string data = store.PrepareData();
         await using var host = await LinuxRoomsHost.BuildAsync(options, server, data, new LauncherClient(launcherSocket));
-        await host.RunAsync();
-        return 0;
+        return await LinuxRoomsHost.RunAsync(host);
     }
 }

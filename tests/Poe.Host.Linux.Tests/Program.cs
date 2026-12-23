@@ -49,6 +49,7 @@ internal static partial class HostChecks
         await LauncherClientChecks();
         await EntryPoint();
         await EndToEnd();
+        await HostStop();
         Console.WriteLine($"Poe.Host.Linux.Tests: {passed} checks passed");
         return 0;
     }
