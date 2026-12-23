@@ -19,7 +19,8 @@ public sealed record TurnToken(string Value)
 /// MCP client presents only the turn token. Everything about who is calling comes from the session, never from MCP.
 /// Reads go through ReadGateway (canonical keys, budgets, bounding, revocation withholding) and, underneath it, through
 /// durable receipts: a read is claimed before it runs and completed after, so a restart replays a completed read without
-/// running it again and reports an unfinished one as Unknown. Not routed: C27 mounts it behind a feature gate.
+/// running it again and reports an unfinished one as Unknown. The Rooms host mounts it only with the Tools flag, for the
+/// synthetic Planner. No provider client is given it.
 /// </summary>
 public sealed class ToolHost
 {

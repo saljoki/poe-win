@@ -65,7 +65,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var planner = agents[0];
         var turns = new SyntheticTurns(spec, mode, authority, clock, openToolDirectory is null ? null :
             () => new SyntheticToolTurn(openToolDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, clock),
-            connectors ? new SyntheticConnector(owner, spec, planner.Pin, planner.Entry.Revision, clock) : null);
+            connectors ? new SyntheticConnector(owner, spec, planner.Pin, planner.Entry.Revision, clock) : null, hooks?.BeforeConnectorRead);
         var log = new SyntheticPeerLog((settlement, _) => turns.Settle(settlement),
             (settlement, state) => hooks?.AfterSettlement?.Invoke(state, usage.Totals(project, BudgetDimension.Room, spec.RoomId), settlement));
         var brief = new Message(Guid.NewGuid(), spec.RoomId, 1, SenderKind.Operator, owner.ActorId, [], MessageKind.Question,
@@ -218,7 +218,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
 
 internal sealed record SyntheticWorkspaceHooks(Func<IProviderAdapter, IProviderAdapter>? Decorate = null,
     Action<SyntheticDispatchContext>? BeforeDispatch = null, Action<PeerState, UsageTotals, PeerEvent>? AfterSettlement = null,
-    TimeProvider? Clock = null, Action? BeforeReportRead = null);
+    TimeProvider? Clock = null, Action? BeforeReportRead = null, Action<int>? BeforeConnectorRead = null);
 
 internal sealed record SyntheticDispatchContext(PeerWork Work, TurnPurpose Purpose, RoomSpec Spec, Caller Owner,
     AgentInventory Registry, IDictionary<Guid, HostEnrollment> Enrollments, InMemoryGrantAuthority Grants, UsageLedger Usage,
