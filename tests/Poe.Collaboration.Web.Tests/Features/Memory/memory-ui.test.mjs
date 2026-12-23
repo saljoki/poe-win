@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
 import {
@@ -191,5 +192,18 @@ test('the project tab is offered only by a host that lists the project scope', a
     }
   } finally {
     Object.assign(globalThis, before);
+  }
+});
+
+test('register.mjs, laid out as the host serves it, registers one memory component', async () => {
+  const site = mkdtempSync(path.join(tmpdir(), 'poe-memory-'));
+  try {
+    cpSync(path.resolve(__dirname, '../../../../src/Poe.Collaboration.Web/Features/Memory'), path.join(site, 'features/memory'), { recursive: true });
+    writeFileSync(path.join(site, 'workspace.mjs'), 'export const seen = [];\nexport const registerMemoryFeature = component => seen.push(component);\n');
+    await import(pathToFileURL(path.join(site, 'features/memory/register.mjs')));
+    const { seen } = await import(pathToFileURL(path.join(site, 'workspace.mjs')));
+    assert.deepEqual(seen.map(component => typeof component.mount), ['function']);
+  } finally {
+    rmSync(site, { recursive: true, force: true });
   }
 });

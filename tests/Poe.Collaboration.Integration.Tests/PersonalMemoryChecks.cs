@@ -9,6 +9,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -287,7 +289,7 @@ internal static class PersonalMemoryChecks
         Check(Directory.GetFileSystemEntries(rooms.Root).SequenceEqual([rooms.Data]), "without the feature nothing is created on disk");
     }
 
-    static async Task Access(Rooms rooms, X509Certificate2 stranger) => await rooms.Serve(async (http, _, _) =>
+    static async Task Access(Rooms rooms, X509Certificate2 stranger) => await rooms.Serve(async (http, host, _) =>
     {
         Check(!Directory.GetFileSystemEntries(rooms.Data, "*", SearchOption.AllDirectories).Any(f => f.Contains("personal")) && File.Exists(rooms.File) &&
             (OperatingSystem.IsWindows() || File.GetUnixFileMode(rooms.Folder) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute)),
@@ -317,6 +319,17 @@ internal static class PersonalMemoryChecks
             try { using var response = await other.GetAsync(MemoryEndpoints.MemoryApiPrefix + "/state"); refused = !response.IsSuccessStatusCode; }
             catch (HttpRequestException) { refused = true; }
             Check(refused, certificate is null ? "a client without a certificate is refused" : "another certificate is refused");
+        }
+        // The TLS listener refuses those clients first, so ask the route itself too.
+        var route = ((IEndpointRouteBuilder)host).DataSources.SelectMany(s => s.Endpoints).OfType<RouteEndpoint>()
+            .Single(e => e.RoutePattern.RawText == MemoryEndpoints.MemoryApiPrefix + "/state");
+        foreach (var (certificate, status) in new (X509Certificate2?, int)[] { (null, 401), (stranger, 401), (rooms.Operator, 200) })
+        {
+            var context = new DefaultHttpContext { RequestServices = host.Services };
+            (context.Connection.RemoteIpAddress, context.Connection.ClientCertificate) = (IPAddress.Loopback, certificate);
+            (context.Request.Method, context.Request.Scheme, context.Request.Host) = ("GET", "https", new(rooms.Origin.Authority));
+            await route.RequestDelegate!(context);
+            Check(context.Response.StatusCode == status, $"the memory route itself answers {status} to {(certificate is null ? "no" : status == 200 ? "the operator's" : "another")} certificate");
         }
         async Task Forbidden(string name, Action<HttpClient> change)
         {
