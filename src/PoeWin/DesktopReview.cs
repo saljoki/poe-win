@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Poe.Collaboration.Engine.Peer;
 using Poe.Contracts;
 using Poe.Runtime.Windows.Collaboration;
 
@@ -16,13 +17,26 @@ internal sealed record DesktopSeatEnrollment(INativeSeat Seat, AgentRegistration
     Func<bool>? VerifyEnrollment = null);
 internal sealed record DesktopReviewedSeat(Participant Participant, long Revision, Guid ProviderId, string ModelId,
     string ExecutionProfile, NativeSeatProvider Provider, Guid AccountId, string EnrollmentFingerprint);
+// The approved shape of a review by its number of reviewers. The consent stores the numbers and the sharing rule, so
+// changing the two-reviewer row would invalidate every saved two-reviewer review.
+internal sealed record DesktopReviewPlan(string Mode, int Rounds, int Turns, int Attempts, string Sharing)
+{
+    static readonly DesktopReviewPlan
+        Single = new(AlphaRoomCreate.SingleMode, 2, 2, 5, "single-reviewer"),
+        Pair = new(AlphaRoomCreate.RoundtableMode, 2, 5, 8, "room-only-after-independent-assessments");
+
+    internal static DesktopReviewPlan For(int reviewers) => reviewers switch
+    {
+        1 => Single, 2 => Pair, _ => throw new ContractException(ErrorCode.InvalidInput)
+    };
+}
+
 internal sealed record DesktopReview(Guid RoomId, Guid OwnerId, string Title, string Brief, DesktopSnapshot Snapshot,
     ImmutableArray<DesktopReviewedSeat> Seats, int DeadlineMinutes, int RoundCount, int TurnCount, int TurnTimeoutSeconds,
     int ContextBytes, int MaxAttempts, string PeerSharing)
 {
     internal const string PolicyVersion = "desktop.roundtable.v1";
-    internal const string Sharing = "room-only-after-independent-assessments";
-    internal const int Rounds = 2, Turns = 5, TurnSeconds = 45, Attempts = 8;
+    internal const int TurnSeconds = 45;
     internal string ConsentDigest => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
 }
 

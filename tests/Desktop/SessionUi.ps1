@@ -44,11 +44,12 @@ function Assert-SessionFixture {
     if (!$Condition) { throw $Failure }
 }
 function New-SessionFixturePreview {
+    param([string[]]$Recipients = @('Claude Code / Reviewer A', 'Codex / Reviewer B'))
     [pscustomobject]@{ ok = $true; preview = [pscustomobject]@{
         digest = 'a' * 64
         context = $controls.BriefText.Text
         brief = 'Find incorrect behavior and missing tests.'
-        recipients = @('Claude Code / Reviewer A', 'Codex / Reviewer B')
+        recipients = $Recipients
         sharing = 'room-only-after-independent-assessments'
         turns = 5
         turnSeconds = 45
@@ -140,7 +141,19 @@ Stage-SessionReply status ([pscustomobject]@{ ok = $true; agents = $agents; hist
 Click-SessionFixture $controls.RefreshParticipants
 Complete-PoeRoundtableRequest
 $controls.Participants.Children[0].IsChecked = $true
-Assert-SessionFixture (!$controls.PreviewSession.IsEnabled) 'One participant was sufficient to preview sharing.'
+Assert-SessionFixture ($controls.PreviewSession.IsEnabled -and $controls.ParticipantStatus.Text -clike '*or one for a single review.') 'One participant could not preview a single review.'
+
+Stage-SessionReply preview (New-SessionFixturePreview 'Claude Code / Reviewer A')
+Click-SessionFixture $controls.PreviewSession
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($null -ne $roundtable.Preview -and $controls.ApprovalRecipients.Text -ceq 'Claude Code / Reviewer A' -and
+    @($sessionFixture.Requests[-1].agents).Count -eq 1 -and !$controls.StartSession.IsEnabled) 'A single preview was refused or skipped explicit approval.'
+# The recipients shown for approval must match the number selected.
+$mismatch = try {
+    Set-PoeRoundtablePreview (New-SessionFixturePreview).preview ([pscustomobject]@{ Generation = $roundtable.Generation; Body = @{ agents = @('claude') } })
+    'accepted'
+} catch { $_.Exception.Message }
+Assert-SessionFixture ($mismatch -ceq 'The review preview could not be verified.') 'A preview with an unselected recipient was accepted.'
 $controls.Participants.Children[1].IsChecked = $true
 Assert-SessionFixture $controls.PreviewSession.IsEnabled 'The selected pair did not enable the sharing preview.'
 
@@ -228,7 +241,7 @@ Assert-SessionFixture ($controls.SessionMessageText.Text -like '*Claude Code*Ass
     !$roundtable.Active) 'The review did not show the attributed assessment after pausing.'
 Update-FixtureLayout
 Assert-SessionFixture ($controls.SteerPanel.Visibility -eq 'Visible' -and $controls.SteerNote.ActualHeight -gt 0 -and
-    $controls.SteerNote.Text -like 'Both reviewers receive your follow-up word for word*private history*') 'The follow-up panel did not explain who receives the text.'
+    $controls.SteerNote.Text -like 'Every reviewer in this session receives your follow-up word for word*private history*') 'The follow-up panel did not explain who receives the text.'
 
 Stage-SessionReply steer (New-SessionFixtureRoom Paused 4 @('resume','steer','cancel') @($assessment))
 $controls.SteerText.Text = 'Check the boundary case'

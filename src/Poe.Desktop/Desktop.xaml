@@ -424,7 +424,7 @@
                                                  AutomationProperties.HelpText="{Binding Text, ElementName=SteerNote}" />
                                     </DockPanel>
                                     <TextBlock x:Name="SteerNote" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
-                                               Text="Both reviewers receive your follow-up word for word, and it is kept in private history on this device. Leave out passwords, keys and other secrets." />
+                                               Text="Every reviewer in this session receives your follow-up word for word, and it is kept in private history on this device. Leave out passwords, keys and other secrets." />
                                 </StackPanel>
                             </StackPanel>
                             <Grid Grid.Row="1">

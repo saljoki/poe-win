@@ -442,9 +442,9 @@ Only after the owner's decision is on #190, on a branch build whose only change 
 5. Run `claude auth status --json` yourself. Post on #190 the **field names** present and these values only: `loggedIn`, `authMethod`, `apiProvider`, `subscriptionType`, and whether `loginExpiresAt` is a time or `null`. Confirm that `consoleProfileSignInOffered` is absent or `false` (section 5.1). If any field differs from section 5.1, stop. The reader is then changed before any further live check.
 6. Confirm that no managed-policy source exists: `C:\Program Files\ClaudeCode\managed-settings.json`, `managed-settings.d`, `managed-mcp.json`, and `HKLM`/`HKCU\SOFTWARE\Policies\ClaudeCode`.
 7. Write the authorisation record (section 8) into the host configuration. Start the host and check that the seat's status is `Ready`.
-8. Run one Roundtable with a non-sensitive brief and check:
-   - one probe and one turn process (Process Monitor, filtered on the executable path);
-   - the answer is attributed;
+8. Run one [review with Claude as the only participant](desktop-roundtable.md#a-review-with-one-participant) on a non-sensitive change. It has two turns. Check:
+   - one probe and one turn process for each turn (Process Monitor, filtered on the executable path);
+   - both answers are attributed to Claude;
    - no tool use;
    - the `PoeRoom-*` scratch is gone;
    - the usage page shows no credits spent.

@@ -41,7 +41,8 @@ internal sealed partial class DesktopRoundtable : IDisposable
             seats.Values.Select(s => s.Approved.ProviderId).Distinct().Count() != seats.Count)
             throw new ContractException(ErrorCode.Denied);
         registry = new AgentInventory(registryDatabase, owner.ActorId,
-            id => seats.TryGetValue(id, out var binding) ? new(binding.Approved, binding) : null, SecretScan.Matches);
+            id => seats.TryGetValue(id, out var binding) ? new(binding.Approved, binding) : null, SecretScan.Matches,
+            minParticipants: 1);
         service = new AlphaRoomService(store, new DesktopPolicy(), BindAgents, SecretScan.Matches, clock,
             Schedule, AuthorizeStartAsync, HasUnsuccessfulSettlement);
     }
@@ -138,7 +139,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
     {
         RequireOwner(caller);
         if (roomId == Guid.Empty || string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(brief) ||
-            selections.IsDefault || selections.Length != 2 || deadlineMinutes is < 1 or > 60)
+            selections.IsDefault || selections.Length is not (1 or 2) || deadlineMinutes is < 1 or > 60)
             throw new ContractException(ErrorCode.InvalidInput);
         RequireSource(source);
         RequireSafeText(title, 256);
@@ -147,9 +148,10 @@ internal sealed partial class DesktopRoundtable : IDisposable
         var snapshot = await CaptureAsync(source, ct);
         if (clock.GetElapsedTime(started) >= ApprovalBudget)
             throw new SlowCaptureException();
+        var plan = DesktopReviewPlan.For(selections.Length);
         var review = new DesktopReview(roomId, owner.ActorId, title, brief, snapshot,
             [.. selections.Select(s => ReviewedSeat(s.Participant, s.Revision))], deadlineMinutes,
-            DesktopReview.Rounds, DesktopReview.Turns, DesktopReview.TurnSeconds, RoomLimits.Pilot.ContextBytes, DesktopReview.Attempts, DesktopReview.Sharing);
+            plan.Rounds, plan.Turns, DesktopReview.TurnSeconds, RoomLimits.Pilot.ContextBytes, plan.Attempts, plan.Sharing);
         var room = Config(review);
         ValidateReview(review, room);
         await RequireRosterAsync(review, ct);
@@ -211,24 +213,26 @@ internal sealed partial class DesktopRoundtable : IDisposable
 
     static AlphaRoomCreate Config(DesktopReview review)
     {
-        if (review.Seats.IsDefault || review.Seats.Length != 2 || review.Seats.Any(s => s?.Participant is null))
+        if (review.Seats.IsDefault || review.Seats.Any(s => s?.Participant is null))
             throw new ContractException(ErrorCode.InvalidInput);
+        var plan = DesktopReviewPlan.For(review.Seats.Length);
         return new(review.RoomId, review.Title, [.. review.Seats.Select(s => s.Participant)], review.Brief,
-            new(DesktopReview.Attempts, 1, 1, 0, DateTimeOffset.UnixEpoch),
+            new(plan.Attempts, 1, 1, 0, DateTimeOffset.UnixEpoch), plan.Mode,
             Revisions: [.. review.Seats.Select(s => s.Revision)], DeadlineMinutes: review.DeadlineMinutes,
             AccountIds: [.. review.Seats.Select(s => s.AccountId)]);
     }
 
     void ValidateReview(DesktopReview review, AlphaRoomCreate room)
     {
+        if (review.Seats.IsDefault || review.Seats.Any(s => s?.Participant is null)) throw new ContractException(ErrorCode.Denied);
+        var plan = DesktopReviewPlan.For(review.Seats.Length);
         if (review.OwnerId != owner.ActorId || review.RoomId != room.RoomId || review.Title != room.Title ||
             review.Brief != room.Brief || review.DeadlineMinutes != room.DeadlineMinutes ||
-            review.DeadlineMinutes is < 1 or > 60 || review.RoundCount != DesktopReview.Rounds ||
-            review.TurnCount != DesktopReview.Turns || review.MaxAttempts != DesktopReview.Attempts ||
+            review.DeadlineMinutes is < 1 or > 60 || review.RoundCount != plan.Rounds ||
+            review.TurnCount != plan.Turns || review.MaxAttempts != plan.Attempts ||
             room.Budget.MaxWorkItems != review.MaxAttempts ||
             review.TurnTimeoutSeconds != DesktopReview.TurnSeconds || review.ContextBytes != RoomLimits.Pilot.ContextBytes ||
-            review.PeerSharing != DesktopReview.Sharing || review.Snapshot is null || !IsFingerprint(review.Snapshot.Fingerprint) ||
-            review.Seats.IsDefault || review.Seats.Length != 2 || review.Seats.Any(s => s?.Participant is null) ||
+            review.PeerSharing != plan.Sharing || review.Snapshot is null || !IsFingerprint(review.Snapshot.Fingerprint) ||
             !review.Seats.Select(s => s.AccountId).SequenceEqual(room.AccountIds) ||
             !review.Seats.Select(s => s.Participant).SequenceEqual(room.Participants) ||
             !review.Seats.Select(s => s.Revision).SequenceEqual(room.Revisions))
@@ -237,7 +241,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
         RequireSafeText(review.Title, 256);
         RequireSafeText(review.Brief, AlphaRooms.MaxOperatorTextBytes);
         RequireSafeText(review.Snapshot.Context, Wire.MaxTextBytes);
-        RoundtableSchedule.Strategy.ValidateRoom(Spec(room), requireNew: true);
+        ValidateRoster(room);
         OutgoingBase(review, DateTimeOffset.UnixEpoch).Validate();
     }
 

@@ -10,9 +10,13 @@ namespace Poe.Collaboration.Engine.Peer;
 // These records are host-internal service inputs. Host authentication supplies Caller and resolves
 // the seat revisions and stable account identities before passing a request to the service.
 public sealed record AlphaRoomCreate(Guid RoomId, string Title, ImmutableArray<Participant> Participants, string Brief,
-    PeerBudget Budget, string Mode = "roundtable", ImmutableArray<long> Revisions = default, int DeadlineMinutes = 0,
+    PeerBudget Budget, string Mode = AlphaRoomCreate.RoundtableMode, ImmutableArray<long> Revisions = default, int DeadlineMinutes = 0,
     ImmutableArray<Guid> AccountIds = default,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? HostBinding = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? HostBinding = null)
+{
+    // A single room has exactly one participant and needs a host that asked for it. Every other room is a roundtable.
+    public const string RoundtableMode = "roundtable", SingleMode = "single";
+}
 
 public enum AlphaRoomCommand { EditBrief, Start, Pause, Resume, Cancel, Steer }
 
