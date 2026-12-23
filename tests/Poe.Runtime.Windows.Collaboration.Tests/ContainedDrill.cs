@@ -41,12 +41,12 @@ internal static class ContainedDrill
         provider==NativeSeatProvider.Antigravity?AntigravityInvocation.Model:"fixture-model",sid,executable,consent,new());
 
     // The seat's own adapter in front of the launcher, on its fixture route, as a room would call it.
-    internal static IProviderAdapter Adapter(ContainedSeat seat,ITurnLauncher launcher)
+    internal static IProviderAdapter Adapter(ContainedSeat seat,ITurnLauncher launcher,TimeProvider? clock=null,ISeatUsageHold? hold=null)
     {
         var registration=new AgentRegistration(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],"fixture."+seat.Name,true,Entitlement.Permitted);
         return seat.Provider==NativeSeatProvider.Grok
-            ? new GrokAdapter(registration,room=>new GrokRoomPolicy(room,true,true),launcher)
-            : new AntigravityAdapter(registration,room=>new AntigravityRoomPolicy(room,true,true),launcher);
+            ? new GrokAdapter(registration,room=>new GrokRoomPolicy(room,true,true),launcher,clock,hold is null?null:new NativeSeats.GrokHoldView(hold))
+            : new AntigravityAdapter(registration,room=>new AntigravityRoomPolicy(room,true,true),launcher,clock,hold is null?null:new NativeSeats.AntigravityHoldView(hold));
     }
 
     internal static string Role(string mode)=>mode switch {"complete"=>ContainedStandIn.Complete,"orphan"=>ContainedStandIn.Orphan,"tool-call"=>ContainedStandIn.Tool,

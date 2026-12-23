@@ -32,6 +32,7 @@ internal static class ContainedChecks
         try
         {
             Launch(check,root);
+            foreach(var provider in Providers)await Stopped(check,root,provider);
             await Task.WhenAll(Providers.Select(provider=>Turns(check,root,provider)).Append(Decisions(check)));
         }
         finally {Directory.Delete(root,true);}
@@ -83,6 +84,51 @@ internal static class ContainedChecks
             provider+": a cancelled or expired turn is not sent");
         check(!seat.Accepts(turn with {AgentId=Guid.NewGuid()}) && !seat.Accepts(turn with {AllowedCapabilities=[Capability.ReadOnlyTools]}) && seat.Accepts(turn),
             provider+": the worker refuses the same requests for itself");
+    }
+
+    // Whatever stopped the turn, the seat's record keeps what the client reported: a limit holds the account in every room, also after a restart.
+    static async Task Stopped(Action<bool,string> check,string root,NativeSeatProvider provider)
+    {
+        var seat=Seat(provider);
+        var key=SeatHoldKey.Create(provider,Sid);
+        foreach(string stop in new[]{"nothing","the caller","the deadline"})
+        foreach(var ending in new[]{TurnStatus.UsageLimited,TurnStatus.Unknown,TurnStatus.Success})
+        {
+            string label=provider+"/"+ending+" after "+stop+" stopped the turn";
+            string dir=Directory.CreateDirectory(Path.Combine(root,Guid.NewGuid().ToString("N"))).FullName;
+            SeatUsageHoldFile.Initialize(dir,key);
+            var clock=new RevisionChecks.ManualClock();
+            using var caller=new CancellationTokenSource();
+            int sent=0;
+            var launcher=ContainedTurnLauncher.ForBoundaryDrill(seat,(_,ct)=>{
+                if(++sent>1)return Task.FromResult(Answered());
+                if(stop=="the caller")caller.Cancel();
+                if(stop=="the deadline")clock.Expire!();
+                if(ct.IsCancellationRequested!=(stop!="nothing"))throw new InvalidOperationException("The stop did not reach the broker");
+                return Task.FromResult(ending==TurnStatus.Success?Answered():WindowsTurnLauncher.Stop(ending,"scripted.ending"));
+            });
+            SeatUsageHoldFile Record()=>SeatUsageHoldFile.Open(dir,key);
+            var adapter=ContainedDrill.Adapter(seat,launcher,clock,Record());
+            var first=Request(seat);
+            var result=await adapter.InvokeAsync(first,caller.Token);
+            var seen=stop=="nothing" || ending==TurnStatus.Unknown ? ending : stop=="the caller" ? TurnStatus.Cancelled : TurnStatus.TimedOut;
+            check(result.Status==seen && (result.Answer!=null)==(seen==TurnStatus.Success) && sent==1,label+": the caller sees "+seen);
+            var state=Record().Read();
+            check(state.Held==(ending==TurnStatus.UsageLimited) && state.Pending.Count==(ending==TurnStatus.Unknown?1:0),
+                label+": the seat's record has "+(state.Held?"the limit":state.Pending.Count>0?"an unended launch":"nothing against the seat"));
+            bool free=ending==TurnStatus.Success;
+            foreach(var (host,next) in new[]{("the same adapter",adapter),("a new adapter",ContainedDrill.Adapter(seat,launcher,clock,Record()))})
+            {
+                check(await next.HealthAsync(default)==(free?ProviderHealth.Ready:ProviderHealth.UsageLimited),label+": "+host+" reports the seat "+(free?"ready":"held"));
+                foreach(var (where,room) in new[]{("the same room",first.RoomId),("another room",Guid.NewGuid())})
+                {
+                    int before=sent;
+                    var later=await next.InvokeAsync(Request(seat,seconds:600) with {RoomId=room},default);
+                    check(free ? later.Status==TurnStatus.Success && sent==before+1 : later.Status==TurnStatus.UsageLimited && later.DiagnosticCode==seat.Name+".usage-hold" && sent==1,
+                        label+": "+host+" starts "+(free?"the next turn":"nothing more")+" in "+where);
+                }
+            }
+        }
     }
 
     static void Environments(Action<bool,string> check)

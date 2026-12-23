@@ -158,6 +158,31 @@ internal static class NativeSeatChecks
             check(r.Status == TurnStatus.TimedOut && broker.Calls == 1 && store.Read() is { Pending.Count: 0, Held: false },
                 family + ": the deadline stops the one launch without retry");
         }
+        // The account was found at its limit while the turn was being stopped: the caller sees the stop, the store the limit.
+        foreach (bool expires in new[] { false, true })
+        {
+            string label = family + ": a usage limit after " + (expires ? "the deadline" : "cancellation");
+            var a = Activation(family); var dir = NewDirectory(); var store = Store(dir, a);
+            var clock = new RevisionChecks.ManualClock();
+            using var cts = new CancellationTokenSource();
+            bool told = false;
+            var broker = new Broker((_, ct) =>
+            {
+                if (expires) clock.Expire!(); else cts.Cancel();
+                told = ct.IsCancellationRequested;
+                return Task.FromResult(R(TurnStatus.UsageLimited, "provider.usage_limited"));
+            });
+            var seat = NativeSeats.ForCheck(a, broker.Run, store, clock);
+            var r = await seat.InvokeAsync(Turn(a.Seat.AgentId), cts.Token);
+            check(told && r.Status == (expires ? TurnStatus.TimedOut : TurnStatus.Cancelled) && store.Read() is { Held: true, Pending.Count: 0 },
+                label + " still ends the turn as " + r.Status + " and holds the seat");
+            foreach (var (host, next) in new[] { ("the same host", seat), ("a restarted host", NativeSeats.ForCheck(a, broker.Run, SeatUsageHoldFile.Open(dir, SeatHoldKey.For(a)), clock)) })
+            {
+                var again = await next.InvokeAsync(Turn(a.Seat.AgentId, seconds: 600), default);
+                check(again.Status == TurnStatus.UsageLimited && again.DiagnosticCode == NativeSeats.HoldCode && broker.Calls == 1 &&
+                    (await next.StatusAsync(default)).Availability == NativeSeatAvailability.UsageHeld, label + ": " + host + " starts nothing more");
+            }
+        }
         // Unknown (cleanup unverified) holds the seat across restart; never replayed.
         {
             var a = Activation(family); var dir = NewDirectory(); var store = Store(dir, a);

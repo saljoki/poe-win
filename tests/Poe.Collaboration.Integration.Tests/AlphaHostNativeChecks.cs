@@ -161,7 +161,10 @@ internal static class AlphaHostNativeChecks
         holds[1].End(foreignLaunch, false);
 
         foreach (AlphaRoomCommand? interrupt in new AlphaRoomCommand?[] { null, AlphaRoomCommand.Pause, AlphaRoomCommand.Cancel })
+        {
             await CheckCleanStopAsync(server, options, activations, interrupt);
+            await CheckCleanStopAsync(server, options, activations, interrupt, limited: true);
+        }
 
         int uncertainCalls = 0;
         var unknownEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -207,7 +210,7 @@ internal static class AlphaHostNativeChecks
     }
 
     static async Task CheckCleanStopAsync(X509Certificate2 server, RoomsPilot.Options options,
-        IReadOnlyList<SeatActivation> activations, AlphaRoomCommand? interrupt)
+        IReadOnlyList<SeatActivation> activations, AlphaRoomCommand? interrupt, bool limited = false)
     {
         string data = Integration.PrivateDirectory(), directory = Integration.PrivateDirectory();
         try
@@ -217,14 +220,17 @@ internal static class AlphaHostNativeChecks
             var clock = new NativeTurnClock();
             var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
             var cleanupFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var cleanup = TimeSpan.FromSeconds(interrupt is null ? 3 : 2);
+            var cleanup = limited ? TimeSpan.Zero : TimeSpan.FromSeconds(interrupt is null ? 3 : 2);
+            int calls = 0;
             var fixture = ForBroker(directory, async (_, request, ct) =>
             {
+                Interlocked.Increment(ref calls);
                 entered.TrySetResult(request);
                 await WaitForCancellationAsync(ct);
                 await Task.Delay(cleanup);
                 cleanupFinished.TrySetResult();
-                return new(TurnStatus.Cancelled, null, null, "runtime.cancelled", []);
+                return limited ? new(TurnStatus.UsageLimited, null, null, "provider.usage_limited", [])
+                    : new(TurnStatus.Cancelled, null, null, "runtime.cancelled", []);
             });
             await using var app = await RoomsPilot.BuildAsync(options, server, data, activations,
                 alphaHooks: new(Clock: clock, NativeFixture: fixture));
@@ -248,7 +254,14 @@ internal static class AlphaHostNativeChecks
             var stopped = await host.Rooms.GetAsync(owner, roomId, default);
             var settled = stopped.Events.Single(e => e.Kind == PeerEventKind.Settled);
             var store = (AlphaRoomService)host.Rooms;
-            Check(cleanupFinished.Task.IsCompletedSuccessfully && stopped.State.OpenClaim is null && settled.Answer is null &&
+            // The room records the stop as it does without a limit (Amendment 3), so only the seat's own record holds the account.
+            if (limited)
+                Check(stopped.State.OpenClaim is null && settled.Answer is null && SeatUsageHoldFile.Open(directory, keys[0]).Read() is { Held: true, Pending.Count: 0 } &&
+                    SeatUsageHoldFile.Open(directory, keys[1]).Read() is { Held: false, Pending.Count: 0 } &&
+                    await store.GetHoldAsync(AlphaAccounts.FromHoldKey(keys[0].Id), default) is null &&
+                    (await host.AgentsAsync(owner, default)).All(a => a.Selectable == (a.Id != options.Seats![0].AgentId)),
+                    $"native {interrupt?.ToString() ?? "deadline"} with a usage limit holds the seat that reported it and no other");
+            else Check(cleanupFinished.Task.IsCompletedSuccessfully && stopped.State.OpenClaim is null && settled.Answer is null &&
                 keys.All(key => SeatUsageHoldFile.Open(directory, key).Read() is { Held: false, Pending.Count: 0 }) &&
                 await store.GetHoldAsync(AlphaAccounts.FromHoldKey(keys[0].Id), default) is null &&
                 (await host.AgentsAsync(owner, default)).All(a => a.Selectable),
@@ -262,8 +275,16 @@ internal static class AlphaHostNativeChecks
                     Check(stopped.State.State == PeerRoomState.Paused &&
                         stopped.State.Items.Single(item => item.Item.ItemId == settled.ItemId).State == PeerItemState.Queued &&
                         settled is { Status: TurnStatus.Cancelled, Reason: PeerReasons.Interrupted } &&
-                        (await host.AllowedActionsAsync(stopped, default, true)).Contains("resume"),
-                        "native clean Pause returns the original item to the queue and allows explicit Resume");
+                        (await host.AllowedActionsAsync(stopped, default, true)).Contains("resume") == !limited,
+                        "native clean Pause returns the original item to the queue and " + (limited ? "offers no Resume while the seat is at its limit" : "allows explicit Resume"));
+                    if (limited)
+                    {
+                        await Denied(() => Command(host, owner, stopped, AlphaRoomCommand.Resume));
+                        var reset = DateTimeOffset.UtcNow;
+                        SeatUsageHoldFile.Clear(directory, keys[0], new(keys[0], reset, true, reset));
+                        Check(calls == 1 && (await host.AllowedActionsAsync(stopped, default, true)).Contains("resume"),
+                            "the paused room is refused without contacting the seat, and can be resumed once the seat's hold is cleared");
+                    }
                     await Command(host, owner, stopped, AlphaRoomCommand.Resume);
                     break;
                 case AlphaRoomCommand.Cancel:

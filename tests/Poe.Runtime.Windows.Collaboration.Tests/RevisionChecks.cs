@@ -114,18 +114,19 @@ internal static class RevisionChecks
 
     static TurnResult Success()=>new(TurnStatus.Success,"fixture",null,null,[]);
     static TurnResult Cleanup()=>new(TurnStatus.Unknown,null,null,"runtime.cleanup_unverified",[]);
+    static TurnResult Limited()=>new(TurnStatus.UsageLimited,null,null,"provider.usage_limited",[]);
 
-    // Fixed time and a deadline timer that fires only when the test asks.
+    // Time stands still until the test fires the deadline timer, which moves it to the deadline.
     internal sealed class ManualClock : TimeProvider
     {
-        readonly DateTimeOffset now=DateTimeOffset.UtcNow;
+        DateTimeOffset now=DateTimeOffset.UtcNow;
         internal Action? Expire;
         internal TimeSpan DueTime { get; private set; }
         public override DateTimeOffset GetUtcNow()=>now;
         public override ITimer CreateTimer(TimerCallback callback,object? state,TimeSpan dueTime,TimeSpan period)
         {
             DueTime=dueTime;
-            Expire=()=>callback(state);
+            Expire=()=>{now+=dueTime;callback(state);};
             return TimeProvider.System.CreateTimer(_=>{},null,Timeout.InfiniteTimeSpan,Timeout.InfiniteTimeSpan);
         }
     }
@@ -138,6 +139,8 @@ internal static class RevisionChecks
         foreach(var (name,stop,reply,throws,status,code) in new (string,string,TurnResult?,bool,TurnStatus,string?)[]{
             ("unverified cleanup survives caller cancellation","caller",Cleanup(),false,TurnStatus.Unknown,"runtime.cleanup_unverified"),
             ("unverified cleanup survives the deadline","deadline",Cleanup(),false,TurnStatus.Unknown,"runtime.cleanup_unverified"),
+            ("a usage limit survives caller cancellation","caller",Limited(),false,TurnStatus.UsageLimited,"provider.usage_limited"),
+            ("a usage limit survives the deadline","deadline",Limited(),false,TurnStatus.UsageLimited,"provider.usage_limited"),
             ("late success after caller cancellation becomes cancelled","caller",Success(),false,TurnStatus.Cancelled,"runtime.cancelled"),
             ("late success after the deadline becomes timed out","deadline",Success(),false,TurnStatus.TimedOut,"runtime.deadline"),
             ("thrown cancellation after caller cancellation is cancelled","caller",null,true,TurnStatus.Cancelled,"runtime.cancelled"),
@@ -189,6 +192,21 @@ internal static class RevisionChecks
             var result=await SeatBroker.ExecuteTurnAsync(Turn(DateTimeOffset.UtcNow.AddSeconds(2)),renderer,Hold,pending.Task,default)
                 .WaitAsync(TimeSpan.FromSeconds(20));
             check(deadlineSeen && result.Status==status && result.DiagnosticCode==code,name);
+        }
+
+        // The worker's own conversion, apart from the host's: only it runs here.
+        foreach(var (name,reply,status,code) in new (string,TurnResult,TurnStatus,string?)[]{
+            ("a usage limit survives the worker's deadline",Limited(),TurnStatus.UsageLimited,"provider.usage_limited"),
+            ("an unverified cleanup survives the worker's deadline",Cleanup(),TurnStatus.Unknown,"runtime.cleanup_unverified"),
+            ("a late success is discarded at the worker's deadline",Success(),TurnStatus.TimedOut,"runtime.deadline")})
+        {
+            var clock=new ManualClock();
+            var result=await SeatBroker.ExecuteTurnAsync(Turn(clock.GetUtcNow().AddMinutes(2)),renderer,(_,ct)=>{
+                clock.Expire!();
+                if(!ct.IsCancellationRequested)throw new InvalidOperationException("The deadline did not reach the client");
+                return Task.FromResult(reply);
+            },pending.Task,default,clock);
+            check(result.Status==status && result.DiagnosticCode==code && result.Answer==null,name);
         }
     }
 }

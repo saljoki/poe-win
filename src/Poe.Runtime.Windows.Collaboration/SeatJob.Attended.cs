@@ -267,6 +267,7 @@ internal static partial class SeatJob
                 if (exited) outcome = (WindowsTurnLauncher.Stop(TurnStatus.Failed, "runtime.io_failed"), null);
             }
         }
-        return !clean ? (Unknown(), null) : cancel.IsCancellationRequested ? (Cancelled(), null) : outcome;
+        bool kept = (outcome.Stop ?? outcome.Value as TurnResult) is { } ending && WindowsTurnLauncher.Kept(ending.Status);
+        return !clean ? (Unknown(), null) : cancel.IsCancellationRequested && !kept ? (Cancelled(), null) : outcome;
     }
 }

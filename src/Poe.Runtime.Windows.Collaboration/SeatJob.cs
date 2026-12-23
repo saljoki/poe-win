@@ -223,7 +223,7 @@ internal static partial class SeatJob
                     outcome=WindowsTurnLauncher.Stop(TurnStatus.Failed,"runtime.io_failed");}
             }
         }
-        return !clean?Unknown():cancel.IsCancellationRequested?Cancelled():outcome;
+        return !clean?Unknown():cancel.IsCancellationRequested && !WindowsTurnLauncher.Kept(outcome.Status)?Cancelled():outcome;
     }
 
     static async Task<bool> StopTreeAsync(SafeFileHandle job,Action<SeatMetrics>? measured)

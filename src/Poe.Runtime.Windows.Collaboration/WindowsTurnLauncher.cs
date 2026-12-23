@@ -84,6 +84,10 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
 
     internal static TurnResult Stop(TurnStatus status,string code) => new(status,null,null,code,[]);
 
+    // Endings that a stop, a deadline or a late fault must not replace on the way to whoever admitted the launch. After Unknown the client
+    // may still be running. A usage limit holds the account: the admitting side records that first, then tells its own caller of the stop.
+    internal static bool Kept(TurnStatus status) => status is TurnStatus.Unknown or TurnStatus.UsageLimited;
+
     public async Task<TurnResult> LaunchAsync(AgentRegistration registration,TurnRequest request,CancellationToken cancellation)
     {
         if (registration is null || request is null) throw new ContractException(ErrorCode.InvalidInput);
@@ -119,7 +123,7 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
         catch(Exception) when(!started || result!=null)
         {
             if(result is null)return cancellation.IsCancellationRequested ? Stop(TurnStatus.Cancelled,"runtime.cancelled") : Stop(TurnStatus.Denied,"runtime.tools_unavailable");
-            return result.Status==TurnStatus.Unknown ? result : Stop(TurnStatus.Failed,"runtime.tools_not_closed");
+            return Kept(result.Status) ? result : Stop(TurnStatus.Failed,"runtime.tools_not_closed");
         }
         return result??Stop(TurnStatus.Denied,"runtime.tools_unavailable");
     }
@@ -141,7 +145,7 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
             return cancellation.IsCancellationRequested ? Stop(TurnStatus.Cancelled,"runtime.cancelled") : Stop(TurnStatus.TimedOut,"runtime.deadline");
         }
         result.Validate();
-        if(result.Status==TurnStatus.Unknown) return result;
+        if(Kept(result.Status)) return result;
         if(cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled,"runtime.cancelled");
         if(deadline.IsCancellationRequested || request.DeadlineUtc<=clock.GetUtcNow()) return Stop(TurnStatus.TimedOut,"runtime.deadline");
         return result;

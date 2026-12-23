@@ -117,7 +117,7 @@ public static class NativeSeats
     }
 
     // The #164 adapter's own hold protocol over the provider-neutral store, so the host keeps one store type.
-    sealed class AntigravityHoldView(ISeatUsageHold store) : IAntigravityUsageHold
+    internal sealed class AntigravityHoldView(ISeatUsageHold store) : IAntigravityUsageHold
     {
         public AntigravityUsageHoldState Read()
         {
@@ -246,6 +246,9 @@ sealed class GatedSeat : INativeSeat
             ended = true;
             limited = result.Status == TurnStatus.UsageLimited;
             if (result.Status == TurnStatus.AuthRequired) authRequired = true;
+            // The limit is noted for the hold. A caller that stopped the turn, or whose deadline passed, is still told that.
+            if (limited && cancellation.IsCancellationRequested) return NativeSeats.Stop(TurnStatus.Cancelled, "runtime.cancelled");
+            if (limited && request.DeadlineUtc <= clock.GetUtcNow()) return NativeSeats.Stop(TurnStatus.TimedOut, "runtime.deadline");
             return result;
         }
         // A thrown fault (including a cancellation the adapter did not confirm) has unknown effect: hold the seat.

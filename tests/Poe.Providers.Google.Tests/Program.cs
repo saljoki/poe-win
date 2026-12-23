@@ -99,6 +99,25 @@ try
         try { capture.GetAwaiter().GetResult(); } catch (OperationCanceledException) { threw = true; }
         Check(threw, "cancellation stops a capture that is still reading");
     }
+    // A quota stop the CLI has already reported is kept when the turn is cancelled before the CLI is gone: the account is at its limit.
+    foreach (var (scenario, more, ends, kept, when) in new[] {
+        ("quota-after-init", "", false, true, "its output is still open"), ("quota-after-init", "", true, true, "it has not exited"),
+        ("quota-before-init", "", false, true, "its output is still open"), ("quota-before-init", "{}\n", true, true, "it has not exited, having written on"),
+        ("quota-after-init", "{", false, false, "it writes on after its result"), ("signin-before-init", "", false, false, "its output is still open"),
+        ("success", "", false, false, "its output is still open") })
+    {
+        using var cancelled = new CancellationTokenSource();
+        byte[] output = [.. Scenarios.For(scenario, cwd).Stdout, .. Encoding.UTF8.GetBytes(more)];
+        // Both streams answer at once, so when the call returns the capture has read everything there is and is waiting.
+        var capture = AntigravityTranscript.CaptureAsync(ends ? new MemoryStream(output) : new LingeringStream(output), new MemoryStream(),
+            new TaskCompletionSource<int>().Task, cwd, cancelled.Token);
+        bool waiting = !capture.IsCompleted;
+        cancelled.Cancel();
+        TurnResult? ended = null;
+        try { ended = capture.WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+        Check(waiting && (kept ? ended is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.limit" } : ended is null),
+            scenario + ": cancelled while " + when + (kept ? ", the capture still reports the limit" : ", the capture ends as cancelled"));
+    }
 
     // ---- Invocation, settings and environment ----
     var vector = AntigravityInvocation.Arguments();
@@ -680,6 +699,17 @@ namespace GoogleProviderChecks
     }
 
     // A pipe that never delivers data until its reader is cancelled.
+    // Gives its bytes and then stays open, as the output of a CLI that has not exited.
+    internal sealed class LingeringStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position < Length) return await base.ReadAsync(buffer, cancellationToken);
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+    }
+
     internal sealed class BlockingStream : Stream
     {
         public override bool CanRead => true; public override bool CanSeek => false; public override bool CanWrite => false;

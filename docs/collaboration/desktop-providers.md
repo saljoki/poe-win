@@ -79,7 +79,7 @@ Each step stops at the first refusal. Codes are in section 4.
    - `Success`: the answer, or the peer reply, is returned unchanged, and the engine attributes it to the agent.
    - `Failed`: a tool call in the transcript (`provider.tool_call`); an unverified client, including a session whose `system/init` reports an `apiKeySource` other than `none` (`provider.client_unverified`); malformed, oversized or missing output (`provider.failure`); or a runner fault after the process was resumed (`runtime.io_failed`), since the client may already have reached its provider. Before resume the same fault is `Denied` (`runtime.attestation_failed`).
    - `TimedOut` or `Cancelled`: after confirmed termination.
-   - `UsageLimited`: records the durable hold. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed.
+   - `UsageLimited`: records the durable hold. A cancelled or expired turn that reports a limit records it too, and still ends as `Cancelled` or `TimedOut`. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed.
 
 Turn deadlines are the room's, capped at 720 seconds (`RoomLimits.Pilot`). The prompt is capped at the context limit plus 2 KiB of framing.
 

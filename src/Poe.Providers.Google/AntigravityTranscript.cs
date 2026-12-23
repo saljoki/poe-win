@@ -28,9 +28,13 @@ public static class AntigravityTranscript
             // Cancellation is observed while waiting for exit and the stderr drain too. If the launcher cannot then
             // establish that the process ended, it reports Unknown itself (runtime.cleanup_unverified), as for the
             // other native seats.
-            await Task.WhenAll(diagnostics, exit).WaitAsync(cancel);
-            tail = await diagnostics;
-            code = await exit;
+            try
+            {
+                await Task.WhenAll(diagnostics, exit).WaitAsync(cancel);
+                tail = await diagnostics;
+                code = await exit;
+            }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { tail = ""; }
         }
         else
         {
@@ -41,8 +45,10 @@ public static class AntigravityTranscript
             await Task.WhenAny(settled, Task.Delay(TimeSpan.FromSeconds(2), cancel));
             tail = diagnostics.IsCompletedSuccessfully ? diagnostics.Result : "";
         }
-        cancel.ThrowIfCancellationRequested();
-        return Decide(read, stopped, tail, code);
+        var result = Decide(read, stopped, tail, code);
+        // A quota stop the CLI has reported outlives cancellation, so that the adapter can hold the account.
+        if (result.Status != TurnStatus.UsageLimited) cancel.ThrowIfCancellationRequested();
+        return result;
     }
 
     internal static TurnResult Decide(AntigravityReading? read, AntigravityStreamException? stopped, string diagnostics, int? exitCode)

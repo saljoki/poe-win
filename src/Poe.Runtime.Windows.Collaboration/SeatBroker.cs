@@ -201,11 +201,12 @@ internal static class SeatBroker
     }
 
     internal static async Task<TurnResult> ExecuteTurnAsync(TurnRequest request,RoomPrompt renderer,
-        Func<string,CancellationToken,Task<TurnResult>> run,Task stop,CancellationToken shutdown)
+        Func<string,CancellationToken,Task<TurnResult>> run,Task stop,CancellationToken shutdown,TimeProvider? clock=null)
     {
-        var budget=request.DeadlineUtc-DateTimeOffset.UtcNow;
+        clock??=TimeProvider.System;
+        var budget=request.DeadlineUtc-clock.GetUtcNow();
         if(budget<=TimeSpan.Zero) return WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline");
-        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(720,budget.TotalSeconds)));
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(720,budget.TotalSeconds)),clock);
         using var turn=CancellationTokenSource.CreateLinkedTokenSource(shutdown,deadline.Token);
         string prompt;
         try { prompt=renderer.Render(request); }
@@ -213,14 +214,14 @@ internal static class SeatBroker
         {
             return WindowsTurnLauncher.Stop(TurnStatus.Denied,e.Code==ErrorCode.Denied?"runtime.prompt_rejected":"runtime.prompt_too_large");
         }
-        if(deadline.IsCancellationRequested || request.DeadlineUtc<=DateTimeOffset.UtcNow)
+        if(deadline.IsCancellationRequested || request.DeadlineUtc<=clock.GetUtcNow())
             return WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline");
         if(stop.IsCompleted || shutdown.IsCancellationRequested)
             return WindowsTurnLauncher.Stop(TurnStatus.Cancelled,"runtime.cancelled");
         var execution=run(prompt,turn.Token);
         if(await Task.WhenAny(execution,stop)==stop) await turn.CancelAsync();
         var result=await execution;
-        return deadline.IsCancellationRequested && result.Status!=TurnStatus.Unknown
+        return deadline.IsCancellationRequested && !WindowsTurnLauncher.Kept(result.Status)
             ? WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline") : result;
     }
 

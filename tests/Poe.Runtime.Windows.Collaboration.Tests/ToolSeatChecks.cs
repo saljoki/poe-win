@@ -134,6 +134,7 @@ internal static class ToolSeatChecks
         var turn=ActivationChecks.Turn(ActivationChecks.Seat(NativeFamily.Claude));
         var answer=new TurnResult(TurnStatus.Success,"answer",null,null,[]);
         var unknown=new TurnResult(TurnStatus.Unknown,null,null,"runtime.cleanup_unverified",[]);
+        var limited=new TurnResult(TurnStatus.UsageLimited,null,null,"provider.usage_limited",[]);
         async Task<TurnResult> With(SeatToolTurn open,Func<SeatTools,Task<TurnResult>>? run=null,CancellationToken stop=default)=>
             await WindowsTurnLauncher.WithToolsAsync(open,turn,run??(_=>Task.FromResult(answer)),stop);
         static bool Is(TurnResult r,TurnStatus status,string code)=>r.Status==status && r.DiagnosticCode==code && r.Answer==null;
@@ -147,6 +148,7 @@ internal static class ToolSeatChecks
         check(Is(await With(async (_,run,_)=>{await run(Tools());throw new IOException("not closed");}),TurnStatus.Failed,"runtime.tools_not_closed"),
             "an answer is withheld when the turn's tools did not close");
         check(await With(async (_,run,_)=>{await run(Tools());throw new IOException("not closed");},_=>Task.FromResult(unknown))==unknown,"an unverified cleanup stays unverified even then");
+        check(await With(async (_,run,_)=>{await run(Tools());throw new IOException("not closed");},_=>Task.FromResult(limited))==limited,"a usage limit is still reported even then");
         runs=0;
         check(Is(await With(async (_,run,_)=>{await run(Tools());await run(Tools());},_=>{runs++;return Task.FromResult(answer);}),TurnStatus.Failed,"runtime.tools_not_closed") && runs==1,
             "a turn runs once");
