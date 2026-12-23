@@ -91,8 +91,9 @@ and sends the owner's release. The host decides what can be released and checks 
   unrecognised code gets a neutral "cannot be released from the dashboard".
 - **Retry.** The idempotency key and exact body survive only an ambiguous outcome (transport loss, 503, malformed
   reply). Releasing again then repeats the same request, and the host returns the original record instead of clearing
-  twice. A 503 means the account stays held: release again. On 409 the page refreshes and never retries on its own.
-  403, 404 and 400 get fixed text.
+  twice. A 503 means the account stays held: release again. On 409 or 404 the page refreshes and never retries on its
+  own. That refresh can remove the hold and its form, so the reason is shown in the notice at the top of the page, which
+  outlives the refresh. 403, 400 and 503 are explained beside the form.
 - **Receipt.** The answer must name the account, room, event and reason that were sent, and the seat and start time of
   the hold the operator acted on. The account's history must list the same record (seat, hold time and release time
   included) with the attestation that was sent, and the hold must no longer be current. Anything else counts as a

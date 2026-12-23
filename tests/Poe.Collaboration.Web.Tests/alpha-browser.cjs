@@ -47,6 +47,20 @@ const shots = process.env.ALPHA_SHOTS;
   const idle = page => page.waitForFunction(() => !window.openReads);
   const poll = page => page.clock.runFor(3100);
   const tick = async (page, n = 1) => { for (let i = 0; i < n; i++) { await poll(page); await idle(page); } };
+  // The next account-holds read: the host answers it at once, and the page sees that answer only when it is let go.
+  async function holdNextRead(page) {
+    let open, seen;
+    const gate = new Promise(r => { open = r; }), started = new Promise(r => { seen = r; });
+    await page.route('**/api/v2/collaboration/account-holds', async route => {
+      const response = await route.fetch(); seen(); await gate; await route.fulfill({ response });
+    }, { times: 1 });
+    return { started, open };
+  }
+  async function within(promise, what, ms = 5000) {
+    let timer;
+    try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(what + ': nothing within ' + ms + ' ms')), ms); })]); }
+    finally { clearTimeout(timer); }
+  }
   const shot = async (page, name) => { if (shots) await page.screenshot({ path: path.join(shots, name + '.png'), fullPage: true }); };
   const noOverflow = async page => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), 'horizontal overflow');
   const xss = '<img src=x onerror="document.body.dataset.injected=1">';
@@ -221,7 +235,7 @@ const shots = process.env.ALPHA_SHOTS;
       await page.locator('#room-state').getByText('Running').waitFor();
       assert.deepEqual(posts.find(p => p.url.endsWith('/start')).body.data.text, undefined);
       assert.ok(!(await page.locator('#edit-brief').isVisible()), 'brief locked once running');
-      await tick(page, 2);
+      await tick(page); // Start, this poll, the steer and Resume take a turn each. The room needs five, so it still runs then.
       const assessment = page.locator('#messages article').filter({ hasText: 'Planner independent assessment' });
       await assessment.waitFor();
       assert.equal(await assessment.getAttribute('data-seat'), '0');
@@ -547,7 +561,10 @@ const shots = process.env.ALPHA_SHOTS;
       const instance = await demo();
       const page = await browser.newPage({ viewport: { width: 1280, height: 850 } });
       const errors = []; page.on('pageerror', e => errors.push(e.message));
-      await page.clock.install();
+      // Stop the clock before the page loads: the next poll clears the notice this test reads.
+      const now = Date.now();
+      await page.clock.install({ time: now });
+      await page.clock.pauseAt(now + 1);
       await page.route('**/api/v2/collaboration/availability', route => route.abort(), { times: 1 });
       await page.goto(instance.url);
       await page.locator('#notice').getByText('Connection interrupted', { exact: false }).waitFor();
@@ -695,6 +712,32 @@ const shots = process.env.ALPHA_SHOTS;
       pass('hold recovery: a failure after the seat clearance keeps the account held and the retry repeats the same request once');
     }
 
+    // A refusal that leaves the hold listed keeps the form and its values. The next attempt replaces the message.
+    {
+      const { page, service, posts, close } = await open(1280, holdOptions());
+      await stopOnHold(page, 'Refused');
+      const hold = await review(page);
+      await attest(page, hold, service);
+      const value = await resetField(hold).inputValue();
+      const refuse = (status, code) => page.route('**/account-holds/release', route => route.fulfill({ status, json: { schemaVersion: 1, data: { code, message: 'x' } } }), { times: 1 });
+      for (const [status, code, text] of [[404, 'notFound', 'That hold is no longer listed. Review the refreshed list.'],
+        [409, 'invalidState', 'The holds changed. Review the refreshed list before acting again.']]) {
+        await refuse(status, code);
+        await releaseUsage(hold).click();
+        await page.locator('#notice').getByText(text, { exact: true }).waitFor({ timeout: 5000 });
+        await idle(page);
+        assert.equal(await page.locator('#notice').innerText(), text);
+        assert.equal(await resetField(hold).inputValue(), value);
+      }
+      await refuse(403, 'denied');
+      await releaseUsage(hold).click();
+      await hold.locator('.release-error').getByText('The host refused this release.', { exact: false }).waitFor();
+      assert.ok(await page.locator('#notice').isHidden(), 'the earlier refusal does not outlive the next attempt');
+      assert.equal(releases(posts).length, 3, 'no automatic retry');
+      await close();
+      pass('hold recovery: a refusal that leaves the hold listed keeps its form, and the next attempt replaces the message');
+    }
+
     // Transport loss before the host, and a response lost after the host recorded the release.
     {
       const { page, service, posts, close } = await open(1280, holdOptions());
@@ -735,11 +778,20 @@ const shots = process.env.ALPHA_SHOTS;
         { url: instance.origin + '/api/v2/collaboration/account-holds/release', data: { idempotencyKey: '83000000-0000-4000-8000-000000000001', accountKey: CODEX,
           roomId, sequence, reason: 'usageLimited', limitResetObservedUtc: new Date(Date.parse(service.store.holds[0].heldUtc) + 60000).toISOString() } });
       assert.equal(elsewhere, 200);
-      await releaseUsage(hold).click();
-      await hold.locator('.release-error').getByText('The holds changed. Review the refreshed list', { exact: false }).waitFor();
-      // The refusal refreshes the list at once, without waiting for the next poll: the stale hold goes and the other release shows.
-      await account(page).locator('.hold-list li').waitFor({ state: 'detached' });
-      await account(page).locator('.release-list li').waitFor();
+      const changed = 'The holds changed. Review the refreshed list before acting again.';
+      const refreshed = await holdNextRead(page);
+      try {
+        const [refusal] = await Promise.all([page.waitForResponse('**/account-holds/release', { timeout: 5000 }), releaseUsage(hold).click()]);
+        assert.equal(refusal.status(), 409);
+        // The poll timer is stopped, so only the refusal itself can have asked for this read.
+        await within(refreshed.started, 'the refresh after the refusal');
+        assert.equal(await page.locator('#notice').innerText(), changed);
+        assert.equal(await account(page).locator('.hold-list li').count(), 1);
+      } finally { refreshed.open(); }
+      // The stale hold goes with its form and the other release shows. The operator is still told why.
+      await account(page).locator('.hold-list li').waitFor({ state: 'detached', timeout: 5000 });
+      await account(page).locator('.release-list li').waitFor({ timeout: 5000 });
+      assert.equal(await page.locator('#notice').innerText(), changed);
       assert.equal(releases(posts).filter(p => p.body.data.idempotencyKey !== '83000000-0000-4000-8000-000000000001').length, 1, 'no automatic retry');
       assert.equal(service.store.releases.length, 1);
       await close();
@@ -791,15 +843,6 @@ const shots = process.env.ALPHA_SHOTS;
     // rolls back what followed it; a refresh asked for while a read is under way is queued, not dropped; nothing is sent twice.
     {
       const unauthorized = route => route.fulfill({ status: 401, json: { schemaVersion: 1, data: { code: 'unauthorized', message: 'x' } } });
-      // The next account-holds read: the host answers it at once, and the page sees that answer only when it is let go.
-      async function holdNextRead(page) {
-        let open, seen;
-        const gate = new Promise(r => { open = r; }), started = new Promise(r => { seen = r; });
-        await page.route('**/api/v2/collaboration/account-holds', async route => {
-          const response = await route.fetch(); seen(); await gate; await route.fulfill({ response });
-        }, { times: 1 });
-        return { started, open };
-      }
       // The page as the next read cycle begins. A cycle starts only after the one before it has finished.
       async function atNextCycle(page) {
         let seen;
@@ -811,11 +854,6 @@ const shots = process.env.ALPHA_SHOTS;
           await route.fallback();
         }, { times: 1 });
         return snapshot;
-      }
-      async function within(promise, what, ms = 5000) {
-        let timer;
-        try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(what + ': nothing within ' + ms + ' ms')), ms); })]); }
-        finally { clearTimeout(timer); }
       }
 
       for (const outcome of ['unauthorized', 'released']) {
@@ -857,32 +895,37 @@ const shots = process.env.ALPHA_SHOTS;
         await close();
       }
 
-      // A release answered only after a poll lost authorization: the late answer restores and announces nothing.
-      {
+      // A release answered only after a poll lost authorization: the late answer, a receipt or a refusal, restores and
+      // announces nothing.
+      for (const recorded of [true, false]) {
         const { page, service, posts, close } = await open(1280, holdOptions());
         await stopOnHold(page, 'Protected sentinel');
         const hold = await review(page);
         await attest(page, hold, service);
         let answer, reached;
-        const gate = new Promise(r => { answer = r; }), recorded = new Promise(r => { reached = r; });
-        await page.route('**/account-holds/release', async route => { const response = await route.fetch(); reached(); await gate; await route.fulfill({ response }); }, { times: 1 });
+        const gate = new Promise(r => { answer = r; }), arrived = new Promise(r => { reached = r; });
+        await page.route('**/account-holds/release', async route => {
+          const response = recorded ? { response: await route.fetch() } : { status: 409, json: { schemaVersion: 1, data: { code: 'staleVersion', message: 'x' } } };
+          reached(); await gate; await route.fulfill(response);
+        }, { times: 1 });
         await releaseUsage(hold).click();
-        await within(recorded, 'the release');
+        await within(arrived, 'the release');
         await page.route('**/api/v2/collaboration/account-holds', unauthorized, { times: 1 });
         await poll(page);
         await page.locator('#connection').getByText('Withheld').waitFor();
         const answered = page.waitForResponse(r => r.url().endsWith('/account-holds/release'));
         answer();
         await answered;
+        await idle(page);
         const next = atNextCycle(page);
         await tick(page);
         const seen = await within(next, 'the next poll');
-        assert.deepEqual([seen.connection, seen.forms, /Protected sentinel|Released the|codex-S-1-5/.test(seen.text + seen.notice)], ['Withheld', 0, false]);
+        assert.deepEqual([seen.connection, seen.forms, /Protected sentinel|Released the|The holds changed|codex-S-1-5/.test(seen.text + seen.notice)], ['Withheld', 0, false]);
         assert.match(seen.notice, /Operator authorization was lost/);
         // The next validated cycle shows what the host recorded; the late answer added no notice of its own.
-        await account(page).locator('.release-list li').waitFor();
-        assert.doesNotMatch(await page.locator('#notice').textContent(), /Released/);
-        assert.equal(await page.locator('.release-form').count(), 0);
+        await account(page).locator(recorded ? '.release-list li' : '.hold-list li').waitFor();
+        assert.doesNotMatch(await page.locator('#notice').textContent(), /Released|The holds changed/);
+        assert.equal(await page.locator('.release-form').count(), recorded ? 0 : 1);
         assert.equal(releases(posts).length, 1, 'no automatic second release');
         await close();
       }
@@ -901,11 +944,14 @@ const shots = process.env.ALPHA_SHOTS;
           { url: instance.origin + '/api/v2/collaboration/account-holds/release', data: { idempotencyKey: '83000000-0000-4000-8000-000000000002', accountKey: CODEX,
             roomId, sequence: service.store.holds[0].sequence, reason: 'usageLimited', limitResetObservedUtc: new Date(Date.parse(service.store.holds[0].heldUtc) + 60000).toISOString() } });
         assert.equal(elsewhere, 200);
-        await releaseUsage(hold).click();
-        await hold.locator('.release-error').getByText('The holds changed. Review the refreshed list', { exact: false }).waitFor();
-        stale.open();
+        const changed = page.locator('#notice').getByText('The holds changed. Review the refreshed list', { exact: false });
+        try {
+          await releaseUsage(hold).click();
+          await changed.waitFor({ timeout: 5000 });
+        } finally { stale.open(); }
         await account(page).locator('.hold-list li').waitFor({ state: 'detached', timeout: 5000 });
         await account(page).locator('.release-list li').waitFor({ timeout: 5000 });
+        assert.ok(await changed.isVisible(), 'the refusal outlives the hold it was about');
         assert.equal(releases(posts).filter(p => p.body.data.idempotencyKey !== '83000000-0000-4000-8000-000000000002').length, 1, 'no automatic retry');
         await close();
       }

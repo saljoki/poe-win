@@ -93,8 +93,12 @@ const {chromium}=require('playwright');
         await submit('Different request');await page.getByText('Different request',{exact:true}).waitFor();
         await submit(repeated);await page.getByText(repeated,{exact:true}).nth(1).waitFor();
         assert.notEqual(repeatedBodies[0].idempotencyKey,repeatedBodies[1].idempotencyKey);
+        // The polls fail too until the message has been read: the next one that succeeds clears it.
+        const drop=route=>route.abort();
+        await page.route('**/agents?*',drop);
         await submit('Retry unchanged');
         await page.getByRole('alert').filter({hasText:'Connection interrupted'}).waitFor();
+        await page.unroute('**/agents?*',drop);
         await submit('Retry unchanged');await page.getByText('Retry unchanged',{exact:true}).waitFor();
         assert.deepEqual(unchangedBodies[0],unchangedBodies[1]);
         await page.getByRole('button',{name:/Release checklist/}).click();

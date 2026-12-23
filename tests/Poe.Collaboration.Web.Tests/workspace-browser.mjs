@@ -1,91 +1,8 @@
 // Real headless Chromium browser acceptance fixture for all five C24 unified workspace surfaces
 // (Collaborate, Engineering, Live, Memory, Connect) using Node 22 built-in WebSocket CDP. No downloads.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { checkFailedStarts, launchChrome } from './chrome.mjs';
 import { demo } from './demo.mjs';
-
-const chromePath = process.env.CHROMIUM_EXECUTABLE
-  || ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
-
-if (!chromePath) {
-  console.error('No local Chromium/Chrome binary found.');
-  process.exit(1);
-}
-
-async function launchChrome() {
-  // Chrome 136 and later ignore the debugging port on the default profile.
-  const profile = mkdtempSync(path.join(tmpdir(), 'poe-browser-'));
-  const proc = spawn(chromePath, [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu',
-    '--disable-dev-shm-usage',
-    '--remote-debugging-port=0',
-    '--user-data-dir=' + profile,
-    'about:blank'
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderr = '';
-    const timer = setTimeout(() => reject(new Error('Chrome startup timeout: ' + stderr)), 15000);
-    proc.stderr.on('data', chunk => {
-      stderr += chunk.toString();
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) { clearTimeout(timer); resolve(match[1]); }
-    });
-    proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited ${code}: ${stderr}`)); });
-  });
-
-  const targets = await (await fetch(wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*/, '/json/list'))).json();
-  const pageTarget = targets.find(t => t.type === 'page') ?? targets[0];
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
-
-  let nextId = 1;
-  const inflight = new Map();
-  const exceptions = [];
-  ws.onmessage = ev => {
-    const msg = JSON.parse(ev.data);
-    if (msg.id && inflight.has(msg.id)) {
-      const { resolve, reject } = inflight.get(msg.id);
-      inflight.delete(msg.id);
-      if (msg.error) reject(new Error(msg.error.message));
-      else resolve(msg.result);
-    } else if (msg.method === 'Runtime.exceptionThrown') {
-      exceptions.push(msg.params?.exceptionDetails?.text || 'exception');
-    }
-  };
-
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = nextId++;
-    inflight.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params }));
-  });
-
-  const evalJs = async expression => {
-    const res = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    if (res.exceptionDetails) throw new Error(res.exceptionDetails.text + ': ' + JSON.stringify(res.exceptionDetails.exception));
-    return res.result?.value;
-  };
-
-  await send('Page.enable');
-  await send('Runtime.enable');
-
-  return {
-    send,
-    evalJs,
-    exceptions,
-    async close() {
-      try { ws.close(); } catch {}
-      proc.kill('SIGTERM');
-      await new Promise(r => proc.once('exit', r));
-      rmSync(profile, { recursive: true, force: true, maxRetries: 10 });
-    }
-  };
-}
 
 const xssPayload = '<img src=x onerror="document.body.dataset.xss=1">';
 function makeFixtureOverview(overrides = {}) {
@@ -163,7 +80,9 @@ async function waitFor(browser, expr, message, timeoutMs = 8000) {
   })`);
 }
 
+await checkFailedStarts();
 const browser = await launchChrome();
+let failure;
 try {
   // 1. Five-surface acceptance, XSS safety, disabled states, unknown usage, Roundtable-only create, and zero overflow at 390px and 1280px.
   for (const width of [390, 1280]) {
@@ -971,7 +890,10 @@ try {
       await instance.close();
     }
   }
+} catch (e) {
+  failure = e;
+  throw e;
 } finally {
-  await browser.close();
+  await browser.close(failure);
 }
 
