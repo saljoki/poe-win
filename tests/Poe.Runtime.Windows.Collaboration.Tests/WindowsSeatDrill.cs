@@ -63,6 +63,7 @@ internal static class WindowsSeatDrill
         using var identity=WindowsIdentity.GetCurrent();
         RequireDisposable(identity);
         ScratchReplacement(identity.User!);
+        ScratchReadOnly(identity.User!);
     }
 
     internal static async Task Run()
@@ -181,6 +182,39 @@ internal static class WindowsSeatDrill
             }
         }
     }
+
+    // A client may leave read-only entries, as Git does for its objects. They must not leave the seat's cleanup unverified.
+    static void ScratchReadOnly(SecurityIdentifier sid)
+    {
+        string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PoeSeatScratchFixture-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(parent);
+        string outside=Path.Combine(parent,"outside.txt");
+        try
+        {
+            using var lease=SeatJob.ScratchLease.Create(parent,sid);
+            string folder=Path.Combine(lease.Path,"folder"),file=Path.Combine(lease.Path,"file.txt"),inner=Path.Combine(folder,"inner.txt"),
+                link=Path.Combine(lease.Path,"link.txt"),denied=Path.Combine(lease.Path,"denied.txt");
+            Directory.CreateDirectory(folder);
+            foreach(string path in new[]{file,inner,outside,denied})File.WriteAllText(path,"fixture");
+            Program.Require(CreateHardLinkW(link,outside,0),"placed a hard link to a file outside the scratch");
+            foreach(string path in new[]{file,inner,outside,folder})File.SetAttributes(path,File.GetAttributes(path)|FileAttributes.ReadOnly);
+            // An ordinary file whose own rules refuse this account the right to write attributes.
+            var rules=new FileInfo(denied).GetAccessControl();
+            rules.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.WriteAttributes,AccessControlType.Deny));
+            new FileInfo(denied).SetAccessControl(rules);
+            lease.Remove();
+            Program.Require(!Directory.Exists(lease.Path),"cleanup removes read-only files, a read-only folder and a file that refuses attribute writes");
+            Program.Require(File.ReadAllText(outside)=="fixture" && (File.GetAttributes(outside)&FileAttributes.ReadOnly)!=0,
+                "a read-only file outside the scratch keeps its content and its attribute when its link inside is removed");
+        }
+        finally
+        {
+            if(File.Exists(outside))File.SetAttributes(outside,FileAttributes.Normal);
+            // Only a failed cleanup leaves a folder here, and it stays on the disposable runner.
+            if(!Directory.EnumerateDirectories(parent).Any())Directory.Delete(parent,true);
+        }
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)] static extern bool CreateHardLinkW(string link,string existing,nint security);
 
     static void ScratchReplacement(SecurityIdentifier sid)
     {
