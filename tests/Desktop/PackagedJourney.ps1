@@ -219,6 +219,26 @@ try {
         }
         Stop-SessionFixture
     }
+    # One reviewer: an assessment, then a check of its own findings. The second reviewer gets nothing.
+    $alone = $root.CreateSubdirectory('single').FullName
+    $client = Start-SessionFixture 'normal' $alone
+    $claude = @((Send-Request @{op='status'}).agents | Where-Object provider -EQ 'Claude')[0].id
+    $one = $request.Clone()
+    foreach ($bad in @(), @($claude, [guid]::NewGuid()), @([guid]::NewGuid())) {
+        $one.agents = $bad
+        Send-Request $one -Refuse
+    }
+    $one.agents = @($claude)
+    $preview = (Send-Request $one).preview
+    Assert-Review (@($preview.recipients).Count -eq 1 -and $preview.recipients[0] -clike 'Claude*' -and $preview.turns -eq 2 -and
+        $preview.maxAttempts -eq 5 -and $preview.sharing -clike '*no independent second opinion*' -and $preview.context -ceq $context) 'single review preview says there is no second opinion'
+    $room = Send-Room pause (Send-Room step (Send-Request @{op='start';digest=$preview.digest}).room)
+    $room = Send-Room resume (Send-Room steer $room 'Explain the precise boundary.')
+    for ($i = 0; $i -lt 6 -and $room.state -eq 'Running'; $i++) { $room = Send-Room step $room }
+    Assert-Review ($room.state -eq 'Completed' -and ($room.messages.kind -join ',') -eq 'Assessment,Follow-up,Final review' -and
+        ($room.messages.author -join ',') -eq 'Claude,You,Claude' -and
+        [IO.File]::ReadAllText((Join-Path $alone 'launches.txt')) -ceq "Claude InitialAssessment`nClaude Synthesis`n") 'one reviewer assesses, then gives a final review in two launches'
+    Stop-SessionFixture
     # Window closed during a turn: the host finishes the turn headless, a relaunch is told it is busy, then reconnects.
     $closing = $root.CreateSubdirectory('closing').FullName
     $client = Start-SessionFixture 'gated' $closing
@@ -306,6 +326,11 @@ try {
         Send-Request $cmd -Refuse
     }
     Send-Request $request -Refuse
+    $one = $request.Clone()
+    $one.agents = @($held[0].id)
+    Send-Request $one -Refuse
+    $one.agents = @($free[0].id)
+    Send-Request @{op='start';digest=(Send-Request $one).preview.digest} -Refuse
     $cancelled = Send-Room cancel $reopened
     Stop-SessionFixture
     $client = Start-SessionFixture 'normal' $killed
@@ -313,6 +338,9 @@ try {
     Send-Request $request -Refuse
     Assert-Review ($cancelled.state -eq 'Cancelled' -and $after.state -eq 'Cancelled' -and !$after.messages.Count -and
         (Get-Launches $killed) -eq 1) 'restart after forced termination replays nothing and keeps the hold'
+    $room = Send-Room step (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
+    Assert-Review ($room.messages.Count -eq 1 -and $room.messages[0].author -eq 'Codex' -and (Get-Launches $killed) -eq 2) 'the other reviewer can still work alone once the held review is cancelled'
+    $null = Send-Room cancel $room
     Stop-SessionFixture
     Assert-Review ((Get-FileHash -LiteralPath $index).Hash -ceq $before -and
         (Get-FileHash -LiteralPath $file).Hash -ceq $worktree) 'review kept index and worktree unchanged'

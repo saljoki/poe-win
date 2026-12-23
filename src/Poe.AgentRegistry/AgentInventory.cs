@@ -23,18 +23,19 @@ public sealed class AgentInventory
     readonly Guid operatorId;
     readonly Func<Guid, HostEnrollment?> resolve;
     readonly Func<string, bool> containsCredential;
-    readonly int maxParticipants;
+    readonly int maxParticipants, minParticipants;
 
     public AgentInventory(SqliteConnection privateDatabase, Guid operatorId, Func<Guid, HostEnrollment?> resolve,
-        Func<string, bool> containsCredential, int maxParticipants = 2)
+        Func<string, bool> containsCredential, int maxParticipants = 2, int minParticipants = 2)
     {
         if (operatorId == Guid.Empty || operatorId == Message.SystemSenderId ||
-            maxParticipants is < 2 or > MaxPreparedParticipants)
+            maxParticipants is < 2 or > MaxPreparedParticipants || minParticipants is < 1 or > 2)
             throw new ArgumentException("An operator identity and a bounded participant limit are required.");
         this.operatorId = operatorId;
         this.resolve = resolve ?? throw new ArgumentNullException(nameof(resolve));
         this.containsCredential = containsCredential ?? throw new ArgumentNullException(nameof(containsCredential));
         this.maxParticipants = maxParticipants;
+        this.minParticipants = minParticipants;
         store = new RegistryStore(privateDatabase, operatorId);
     }
 
@@ -97,7 +98,7 @@ public sealed class AgentInventory
         ImmutableArray<AgentSelection> seats, CancellationToken cancellation)
     {
         Authorize(caller);
-        if (roomId == Guid.Empty || seats.IsDefault || seats.Length < 2 || seats.Length > maxParticipants)
+        if (roomId == Guid.Empty || seats.IsDefault || seats.Length < minParticipants || seats.Length > maxParticipants)
             throw new ContractException(ErrorCode.InvalidInput);
 
         var ids = new HashSet<Guid>();

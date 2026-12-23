@@ -79,6 +79,18 @@ static async Task Rosters(Fixture f)
     var pilot = new AgentInventory(db, f.Caller.ActorId, f.Resolve, Fixture.ContainsCredential);
     await pilot.PrepareRosterAsync(f.Caller, room, [seats[0], seats[1]], default);
     await Reject(ErrorCode.InvalidInput, () => pilot.PrepareRosterAsync(f.Caller, room, seats, default));
+    await Reject(ErrorCode.InvalidInput, () => pilot.PrepareRosterAsync(f.Caller, room, [seats[0]], default));
+    var single = new AgentInventory(db, f.Caller.ActorId, f.Resolve, Fixture.ContainsCredential, minParticipants: 1);
+    Assert((await single.PrepareRosterAsync(f.Caller, room, [seats[0]], default)).Seats.Length == 1);
+    await Reject(ErrorCode.InvalidInput, () => single.PrepareRosterAsync(f.Caller, room, [], default));
+    await Reject(ErrorCode.InvalidInput, () => single.PrepareRosterAsync(f.Caller, room, seats, default));
+    foreach (int minimum in new[] { 0, 3 })
+        try
+        {
+            _ = new AgentInventory(db, f.Caller.ActorId, f.Resolve, Fixture.ContainsCredential, minParticipants: minimum);
+            throw new InvalidOperationException("An unsupported participant minimum was accepted.");
+        }
+        catch (ArgumentException) { }
     var resume = f.Bindings[a.EnrollmentId].Approved with { AgentId = Guid.NewGuid(), Capabilities = [Capability.NativeSessionResume] };
     var resumeEntry = await f.Enable(await f.Registry.EnrollAsync(f.Caller, f.Add(new(resume, new TestAdapter(resume))), default));
     await Reject(ErrorCode.Denied, () => f.Roster(room, [Seat(resumeEntry) with { Requested = [Capability.NativeSessionResume] }, seats[1]]));

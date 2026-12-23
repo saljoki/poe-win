@@ -25,6 +25,7 @@ internal static partial class DesktopRoundtableChecks
         await InterruptedAsync(TurnStatus.Unknown);
         await PauseInFlightAsync();
         await RecoveredClaimAsync();
+        await SingleReviewerAsync();
     }
 
     static async Task JourneyAsync()

@@ -41,15 +41,52 @@ internal sealed partial class DesktopRoundtable
         catch (ContractException) { return false; }
     }
 
-    static RoomSpec Spec(AlphaRoomCreate room) =>
-        new(room.RoomId, room.RoomId, room.Title, StrategyRef.Roundtable,
-            [.. room.Participants.Select((p, i) => new Seat(p.AgentId, p.Role, room.Revisions[i]))],
-            new(DesktopReview.Rounds, DesktopReview.Turns, DesktopReview.TurnSeconds,
-                room.DeadlineMinutes * 60, RoomLimits.Pilot.ContextBytes),
-            Classification.NonSensitive, DesktopReview.PolicyVersion, 0, []);
+    static bool Single(AlphaRoomCreate room) => room.Participants.Length == 1;
 
-    static PeerSchedule? Schedule(AlphaRoomCreate room, PeerState state) =>
-        RoundtableSchedule.NextPeerWork(Spec(room), state);
+    // Only for two reviewers: the v2 room contract starts at two seats.
+    static RoomSpec Spec(AlphaRoomCreate room)
+    {
+        var plan = DesktopReviewPlan.For(room.Participants.Length);
+        return new(room.RoomId, room.RoomId, room.Title, StrategyRef.Roundtable,
+            [.. room.Participants.Select((p, i) => new Seat(p.AgentId, p.Role, room.Revisions[i]))],
+            new(plan.Rounds, plan.Turns, DesktopReview.TurnSeconds, room.DeadlineMinutes * 60, RoomLimits.Pilot.ContextBytes),
+            Classification.NonSensitive, DesktopReview.PolicyVersion, 0, []);
+    }
+
+    static void ValidateRoster(AlphaRoomCreate room)
+    {
+        if (!Single(room))
+        {
+            RoundtableSchedule.Strategy.ValidateRoom(Spec(room), requireNew: true);
+            return;
+        }
+        new Seat(room.Participants[0].AgentId, room.Participants[0].Role, room.Revisions[0]).Validate();
+    }
+
+    // A single reviewer assesses the snapshot, then checks its own findings. The second turn is the final review.
+    static Slot? NextSlot(AlphaRoomCreate room, PeerState state)
+    {
+        if (!Single(room)) return RoundtableSchedule.NextSlot(Spec(room), state);
+        var reviewer = room.Participants[0];
+        var settled = state.Items.Where(i => i.State == PeerItemState.Settled).ToArray();
+        if (settled.Any(i => i.Status != TurnStatus.Success || i.Item.To != reviewer.AgentId)) return null;
+        return settled switch
+        {
+            [] => new(reviewer.AgentId, 1, TurnPurpose.InitialAssessment, reviewer.Role),
+            [{ Item.Kind: PeerWorkKind.Assessment }] => new(reviewer.AgentId, 2, TurnPurpose.Synthesis, reviewer.Role),
+            _ => null
+        };
+    }
+
+    static PeerSchedule? Schedule(AlphaRoomCreate room, PeerState state)
+    {
+        if (!Single(room)) return RoundtableSchedule.NextPeerWork(Spec(room), state);
+        if (NextSlot(room, state) is not { Purpose: TurnPurpose.Synthesis } slot) return null;
+        var assessment = state.Items.Single(i => i.Item.Kind == PeerWorkKind.Assessment).Item;
+        return new(slot.AgentId, PeerWorkKind.Synthesis, Guid.Empty, assessment.ItemId,
+            "Check every finding in your assessment against the snapshot. Withdraw any the snapshot does not support, " +
+            "add anything you missed, answer any follow-up from the operator, then give the final review.");
+    }
 
     static bool HasUnsuccessfulSettlement(PeerState state) =>
         state.Items.Any(i => i.State == PeerItemState.Settled && i.Status != TurnStatus.Success);
@@ -87,7 +124,7 @@ internal sealed partial class DesktopRoundtable
             seat = binding;
             var review = Review(snapshot.Room);
             consentDigest = review.ConsentDigest;
-            var slot = RoundtableSchedule.NextSlot(Spec(snapshot.Room), snapshot.State);
+            var slot = NextSlot(snapshot.Room, snapshot.State);
             if (slot?.AgentId != agentId || RoundtableSchedule.Kind(slot.Purpose) != work.Item.Kind)
                 return Stop(TurnStatus.Denied, "desktop.slot_refused");
             try { await RequireCurrentSnapshotAsync(review, ct); }

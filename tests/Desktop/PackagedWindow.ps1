@@ -253,7 +253,7 @@ try {
         Wait-Roundtable { $null -eq $roundtable.Request } 'the fixture host status'
         $options = @($controls.Participants.Children)
         Assert-Window ($options.Count -eq 2 -and @($options | Where-Object IsEnabled).Count -eq 2 -and
-            $controls.ParticipantStatus.Text -ceq 'Select two participants for independent assessments and peer replies.') 'two stand-in reviewers are offered'
+            $controls.ParticipantStatus.Text -ceq 'Select two participants for independent assessments and peer replies, or one for a single review.') 'two stand-in reviewers are offered'
         foreach ($option in $options) { $option.IsChecked = $true }
         Invoke-WindowClick $controls.PreviewSession
         Wait-Roundtable { $null -eq $roundtable.Request } 'the sharing preview'

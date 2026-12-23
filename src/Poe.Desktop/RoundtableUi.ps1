@@ -61,7 +61,7 @@ function Update-PoeRoundtable {
     $eligible = @($controls.Participants.Children | Where-Object IsEnabled -EQ $true)
     $participants = @($controls.Participants.Children | Where-Object { $_.IsEnabled -and $_.IsChecked })
     $controls.RefreshParticipants.IsEnabled = $idle -and $online
-    $controls.PreviewSession.IsEnabled = $idle -and $online -and $setup -and $hasBrief -and $participants.Count -eq 2
+    $controls.PreviewSession.IsEnabled = $idle -and $online -and $setup -and $hasBrief -and $participants.Count -in 1, 2
     $controls.BackToParticipants.IsEnabled = $idle -and !$roundtable.Closing
     $controls.ApproveSession.IsEnabled = $idle -and $online
     $controls.StartSession.IsEnabled = $idle -and $online -and $approval -and $controls.ApproveSession.IsChecked
@@ -83,7 +83,8 @@ function Update-PoeRoundtable {
         elseif ($room) { (@([string]$room.state, (Get-PoeRoundtableReason $room)) | Where-Object { $_ }) -join ' · ' }
         elseif ($approval) { 'Review the full brief and sharing terms before starting.' }
         elseif (!$hasBrief) { 'Load a Git scope to prepare a review brief.' }
-        elseif ($eligible.Count -ge 2) { 'Choose two eligible participants to review this snapshot.' }
+        elseif ($eligible.Count -ge 2) { 'Choose one or two participants to review this snapshot.' }
+        elseif ($eligible.Count) { 'Select the available participant to review this snapshot.' }
         else { '' }
 }
 
@@ -207,10 +208,12 @@ function Set-PoeRoundtableStatus {
         'Live participants are disabled in this build. You can still inspect Git changes and the review brief.'
     } elseif ($held) {
         'A reviewer is held. Its note below explains why and what you can do. Local review is available.'
-    } elseif ($ready -lt 2) {
-        'Two eligible participants are required. Check the status below. Local review is available.'
+    } elseif (!$ready) {
+        'No participant is available right now. Check the status below. Local review is available.'
+    } elseif ($ready -eq 1) {
+        'One participant is available. It assesses the snapshot, then checks its own findings. There is no independent second opinion.'
     } else {
-        'Select two participants for independent assessments and peer replies.'
+        'Select two participants for independent assessments and peer replies, or one for a single review.'
     }
     $roundtable.Loaded = $true
 }
@@ -221,7 +224,7 @@ function Set-PoeRoundtablePreview {
     if ($Request.Generation -ne $roundtable.Generation) { return }
     if ($Preview.context -cne $controls.BriefText.Text -or $Preview.digest -cnotmatch '\A[0-9a-f]{64}\z' -or
         [string]::IsNullOrWhiteSpace($Preview.brief) -or [string]::IsNullOrWhiteSpace($Preview.sharing) -or
-        $Preview.recipients.Count -ne 2 -or $Preview.turns -lt 1 -or $Preview.turnSeconds -lt 1 -or
+        $Preview.recipients.Count -ne $Request.Body.agents.Count -or $Preview.turns -lt 1 -or $Preview.turnSeconds -lt 1 -or
         $Preview.deadlineMinutes -lt 1 -or $Preview.maxAttempts -lt $Preview.turns) {
         throw 'The review preview could not be verified.'
     }

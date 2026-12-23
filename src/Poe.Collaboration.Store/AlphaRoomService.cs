@@ -223,7 +223,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
         var items = state.Items;
         if (items.Any(i => i.Status != TurnStatus.Success) || items.Any(i => i.Item.Kind == PeerWorkKind.Synthesis)) return null;
         var first = items[0].Item;
-        if (items.Count == room.Participants.Length)
+        if (room.Participants.Length > 1 && items.Count == room.Participants.Length)
             return new(room.Participants[1].AgentId, PeerWorkKind.ReviewRequest, first.To, first.ItemId,
                 "Review the first assessment. Identify agreements and unresolved disagreements.");
         return new(first.To, PeerWorkKind.Synthesis, Guid.Empty, null,
@@ -239,8 +239,13 @@ public sealed class AlphaRoomService : IAlphaRoomService
             AlphaRoomText.Validate(binding, Wire.MaxFrameBytes);
             Screen(binding);
         }
-        Require(room.Mode == "roundtable" && room.DeadlineMinutes is >= 0 and <= 60);
-        Require(!room.Participants.IsDefault && room.Participants.Length is >= 2 and <= 3);
+        Require(room.DeadlineMinutes is >= 0 and <= 60 && !room.Participants.IsDefault);
+        Require(room.Mode switch
+        {
+            AlphaRoomCreate.RoundtableMode => room.Participants.Length is 2 or 3,
+            AlphaRoomCreate.SingleMode => room.Participants.Length == 1,
+            _ => false
+        });
         foreach (var participant in room.Participants)
         {
             if (participant is null) throw new ContractException(ErrorCode.InvalidInput);

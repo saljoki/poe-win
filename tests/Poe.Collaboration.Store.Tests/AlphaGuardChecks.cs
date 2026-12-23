@@ -278,6 +278,13 @@ internal static partial class Program
                 Refuses(() => service.CreateAsync(Operator, invalid, invalid.RoomId, None).GetAwaiter().GetResult(),
                     ErrorCode.InvalidInput, $"alpha Create rejects a {seats}-seat roster");
             }
+            foreach (var (mode, seats) in new[] { (AlphaRoomCreate.SingleMode, 2), (AlphaRoomCreate.SingleMode, 0), ("solo", 1), ("solo", 2) })
+            {
+                var invalid = AlphaInput(2) with { Mode = mode };
+                invalid = invalid with { Participants = [.. invalid.Participants.Take(seats)] };
+                Refuses(() => service.CreateAsync(Operator, invalid, invalid.RoomId, None).GetAwaiter().GetResult(),
+                    ErrorCode.InvalidInput, $"alpha Create rejects mode {mode} with {seats} seats");
+            }
 
             Check(AlphaDataVersion(raw) == before && (await service.ListAsync(Operator, None)).IsEmpty,
                 "invalid alpha Create requests do not change the store");

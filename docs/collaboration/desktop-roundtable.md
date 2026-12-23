@@ -27,14 +27,25 @@ The combined drill creates a disposable repository and stages an inclusive upper
 - Closing the window during a turn keeps it open with "Finishing the current turn before closing". Nothing new is sent. Once the turn settles, the window ends the host's input. The host pauses a running review and exits, and then the window closes. Closing again detaches straight away.
 - Only one host can use a private history at a time. A second host exits with code 5 before reading any request. The window sends the same request again once a second for up to two minutes, then asks you to close the other window.
 - If the host is stopped by force during a turn (Task Manager, a crash or a restart), the result of that turn is unknown. On reopening, the review is paused and only cancel is available. That reviewer is shown as held, with a plain explanation. Poe never sends the uncertain turn again, and this version has no way to release the hold.
-- The window shows plain sentences instead of internal reason codes. The follow-up panel says that both reviewers receive a follow-up word for word.
+- The window shows plain sentences instead of internal reason codes. The follow-up panel says that every reviewer in the session receives a follow-up word for word.
+
+## A review with one participant
+
+Tick one participant to run a review without a second one. This is the only mode available while Codex stays blocked on the owner's account.
+
+- The reviewer takes two turns. It assesses the snapshot, then checks each finding in that assessment against the same snapshot and gives the final review. A follow-up saved between the two turns reaches the second.
+- It is not a second opinion. The same model can repeat its own mistake, and the approval page says so.
+- The room allows two scheduled turns and at most five attempts, including confirmed interruptions. Snapshot, approval, hold, deadline and restart rules are the same as for two reviewers.
+- A participant that is held or not ready does not stop another one from working alone. It receives nothing. An unfinished review must still be cancelled first.
+- Approval of one mode never covers the other. Saved two-reviewer reviews keep their consent digest and can be resumed.
+- An earlier build lists and opens a saved single review, but refuses to resume it.
 
 ## Integration requirements
 
 - Open one DesktopRoundtable per private desktop data directory with a stable operator identity. Keep this directory separate from the installed service. It retains the reviewed content, repository location, participants and replies. Use disposable non-sensitive content for the pilot.
 - Bind one attended seat per provider using its reviewed registration and enrollment fingerprint. Use the seat account hold for quarantine and query status without invoking a client. The desktop rejects isolated worker profiles.
 - The shell supplies a trusted capture callback. Display the exact preview to the operator with recipients, roles, discussion scope, deadline and limits. Store the digest from that explicit approval separately. Changes require a fresh preview and consent. The digest detects a mismatch and cannot authenticate a user by itself.
-- Start with two independent assessments. Each participant then replies to the other's assessment before synthesis. The host limits each turn to 45 seconds and the room to five scheduled turns with at most eight attempts including confirmed interruptions. An uncertain launch stays quarantined. Steer a paused room explicitly before resuming. Reopen saved history without reissuing completed work.
+- With two participants, start with two independent assessments. Each participant then replies to the other's assessment before synthesis. The host limits each turn to 45 seconds and this room to five scheduled turns with at most eight attempts including confirmed interruptions. An uncertain launch stays quarantined. Steer a paused room explicitly before resuming. Reopen saved history without reissuing completed work.
 - The attended approval callback checks previously recorded consent for that exact in-flight turn before the login probe and again before the provider launch. Refuse unknown eligibility, changed context, unsupported client capabilities and unverified billing. A preview whose Git capture takes five seconds or longer is refused up front. Choose a smaller selection. If a later check times out or the selection changes during sign-in, the coordinator pauses without a model launch. Restore the original selection and use Resume to retry that item. Earlier answers are retained. Billing and account denials stay final. Never block a provider approval callback on a user dialog.
 
 Trusted distribution, interactive Windows 11 installation and authorized live review remain release checks. Green fixture tests do not enable a client.

@@ -155,8 +155,8 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 break;
             case "preview":
                 var roster = await host.AgentsAsync(owner, default);
-                if (command.Agents is not [var a, var b] || a == b || roster.Length != 2 ||
-                    roster.Any(s => s.Availability != NativeSeatAvailability.Ready || !command.Agents.Contains(s.AgentId)) ||
+                if (command.Agents is not { Length: 1 or 2 } || command.Agents.Distinct().Count() != command.Agents.Length ||
+                    command.Agents.Any(id => !roster.Any(s => s.AgentId == id && s.Availability == NativeSeatAvailability.Ready)) ||
                     command.Focus is null || command.Repository is null || command.Context is null)
                     throw new ContractException(ErrorCode.Denied);
                 var kind = command.Scope switch
@@ -176,7 +176,9 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 {
                     digest = review.ConsentDigest, review.Title, review.Brief, review.Snapshot.Context,
                     recipients = ordered.Select(s => $"{s.Provider} · {ModelLabel(s)}"),
-                    sharing = "Each reviewer receives the snapshot independently. Replies and synthesis share room messages only.",
+                    sharing = ordered.Length == 1
+                        ? "One reviewer receives the snapshot, then checks its own findings against it. There is no independent second opinion."
+                        : "Each reviewer receives the snapshot independently. Replies and synthesis share room messages only.",
                     turns = review.TurnCount, turnSeconds = review.TurnTimeoutSeconds, review.DeadlineMinutes, review.MaxAttempts
                 };
                 break;
@@ -244,7 +246,12 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             if (e.Kind != PeerEventKind.Settled || e.Status != TurnStatus.Success || e.Answer is null) continue;
             var item = room.State.Items.Single(i => i.Item.ItemId == e.ItemId).Item;
             var author = room.Room.Participants.Single(p => p.AgentId == item.To).Role;
-            var kind = item.Kind == PeerWorkKind.Question ? "Peer reply" : item.Kind.ToString();
+            var kind = item.Kind switch
+            {
+                PeerWorkKind.Question => "Peer reply",
+                PeerWorkKind.Synthesis when room.Room.Mode == AlphaRoomCreate.SingleMode => "Final review",
+                _ => item.Kind.ToString()
+            };
             messages.Add(new { author, kind, text = e.Answer, disagreements = e.Disagreements.IsDefault ? [] : e.Disagreements });
         }
         var actions = Actions(room.State);
