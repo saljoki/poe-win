@@ -1,42 +1,17 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Poe.Contracts;
+using Poe.Runtime.Windows.Collaboration;
 using Poe.Tools.Host;
 using Poe.Tools.Mcp;
 
 namespace PoeWin;
 
-// The exact process arguments and environment of one seat turn with room tools.
-internal sealed record ToolSeatLaunch(ImmutableArray<string> Arguments, ImmutableDictionary<string, string?> Environment);
-
 // What one turn may use while it is open. The token is dead once the turn's callback returns.
-internal sealed record ToolTurn(string Url, TurnToken Token)
-{
-    // Null with a fixed refusal code when the final launch is not exactly the seat's own launch plus the room tools.
-    // The caller must not start the client then.
-    internal (ToolSeatLaunch? Launch, string? Refusal) Seat(ToolClient client, IReadOnlyList<string> arguments,
-        IReadOnlyDictionary<string, string?> environment, IEnumerable<string> tools)
-    {
-        ImmutableArray<string> final;
-        ImmutableDictionary<string, string?> variables;
-        string[] granted = [.. tools];
-        try
-        {
-            var mount = client switch
-            {
-                ToolClient.Claude => ToolMount.Claude(Url, Token, granted),
-                ToolClient.Codex => ToolMount.Codex(Url, Token, granted),
-                _ => throw new ArgumentException("This client has no command-line mount.", nameof(client))
-            };
-            final = ToolMount.Compose(client, arguments, mount);
-            variables = environment.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase)
-                .AddRange(mount.Environment.Select(e => KeyValuePair.Create(e.Key, (string?)e.Value)));
-        }
-        catch (ArgumentException) { return (null, "mount.refused"); }
-        return ToolMount.Check(client, arguments, environment, final, variables, Url, Token, granted) is { } refusal
-            ? (null, refusal) : (new(final, variables), null);
-    }
-}
+internal sealed record ToolTurn(string Url, TurnToken Token);
+
+// What a seat's turn may read: the turn's own binding, a grant that is looked up again on every read, the source and the tools.
+internal sealed record SeatToolGrant(TurnBinding Binding, Func<ReadGrant?> Current, IRoomReadSource Source, ImmutableArray<string> Tools);
 
 // One broker, receipt store and listener shared by every room of a host. Each turn brings its own grant and source, and
 // both are looked up again on every read. The broker ties them to the binding that opened the turn.
@@ -83,6 +58,19 @@ internal sealed class RoomTools : IAsyncDisposable
         }
         finally { leases.TryRemove(binding.TurnId, out _); }
     }
+
+    // For a seat's launcher. Null from grant, or a binding that is not this turn's, gives the turn no tools.
+    internal SeatToolTurn ForSeats(Func<TurnRequest, SeatToolGrant?> grant) => async (turn, run, cancellation) =>
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (grant(turn) is not { } allowed || allowed.Binding.TurnId != turn.TurnId || allowed.Binding.RoomId != turn.RoomId || allowed.Binding.AgentId != turn.AgentId)
+            throw new ContractException(ErrorCode.Denied);
+        await TurnAsync(allowed.Binding, allowed.Current, allowed.Source, async open =>
+        {
+            await run(new(open.Url, open.Token.Value, allowed.Tools));
+            return true;
+        });
+    };
 
     public async ValueTask DisposeAsync()
     {

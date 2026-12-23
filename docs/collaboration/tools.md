@@ -137,9 +137,9 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
 - refuses a repeated single-value header (`400`), a body over 8 KiB with or without a `Content-Length` (`413`), and a body not complete after five seconds, however slowly it is sent (`408`). Unfinished headers are dropped after five seconds;
 - allows 32 connections, 600 requests a minute for each live turn, and 30 a minute shared by every caller without a live token. Those callers get `429` after that, so they can neither fill the audit nor use up a turn's allowance. Another local program could still hold all the connections. The turn then has no tools until those connections close.
 
-`ToolTurn.Seat` composes a Claude or Codex launch and runs `ToolMount.Check` on the result. A refusal returns no launch.
+`RoomTools.ForSeats` gives a seat's launcher the tools of one turn, only for a grant that names that turn, room and agent. The seat's side is [room tools in a seat](windows-runtime.md#room-tools-in-a-seat-118).
 
-**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. **Still missing for a live seat:** the seat runtime accepts only the fixed launch without tools, so nothing gives the transcript reader its `MountedTools`, and the owner has not approved the pilot below.
+**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. **Still missing for a live seat:** the owner's approval of the pilot below, and then two reviewed changes: `SeatTools.LiveApproved`, and the live rooms' grant feed for `ForSeats`. The host still refuses `Tools` together with seats.
 
 Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --tool-listener`.
 

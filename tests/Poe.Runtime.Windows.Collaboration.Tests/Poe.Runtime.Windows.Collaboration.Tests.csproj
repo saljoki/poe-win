@@ -10,6 +10,9 @@
     <Compile Remove="SeatFixture/**" />
     <None Include="Qualification/*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Qualification/windows/*.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- DrillTools: the room tools' broker on a loopback listener. The drill runs from one executable, so on Windows it uses the system's SQLite, as PoeWin does. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="SQLitePCLRaw.provider.winsqlite3" Version="2.1.11" />
     <ProjectReference Include="../../src/Poe.Runtime.Windows.Collaboration/Poe.Runtime.Windows.Collaboration.csproj" />
   </ItemGroup>
 </Project>

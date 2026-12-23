@@ -28,16 +28,19 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
     readonly TimeProvider clock;
     readonly WindowsSeat? seat;
     readonly bool fixture;
-    readonly Func<TurnRequest,CancellationToken,Task<TurnResult>>? broker;
+    readonly Func<TurnRequest,SeatTools?,CancellationToken,Task<TurnResult>>? broker;
+    readonly SeatToolTurn? tools;
 
     public WindowsTurnLauncher(TimeProvider? clock=null) => this.clock=clock??TimeProvider.System;
 
-    WindowsTurnLauncher(WindowsSeat seat,TimeProvider? clock,bool fixture,Func<TurnRequest,CancellationToken,Task<TurnResult>>? broker) : this(clock)
+    WindowsTurnLauncher(WindowsSeat seat,TimeProvider? clock,bool fixture,
+        Func<TurnRequest,SeatTools?,CancellationToken,Task<TurnResult>>? broker,SeatToolTurn? tools=null) : this(clock)
     {
         seat.Validate(this.clock.GetUtcNow(),fixture);
         this.seat=seat;
         this.fixture=fixture;
         this.broker=broker;
+        this.tools=tools;
     }
 
     public static WindowsTurnLauncher ForEnrolledSeat(WindowsSeat seat,TimeProvider? clock=null) => new(seat,clock,false,null);
@@ -53,8 +56,8 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
     public static WindowsTurnLauncher ForActivatedSeat(SeatActivation activation,TimeProvider? clock=null)
     {
         ArgumentNullException.ThrowIfNull(activation);
-        return new(activation.Seat,clock,false,(turn,ct)=>OperatingSystem.IsWindows()
-            ? SeatHost.RequestAsync(activation,turn,ct)
+        return new(activation.Seat,clock,false,(turn,tools,ct)=>OperatingSystem.IsWindows()
+            ? SeatHost.RequestAsync(activation,turn,tools,ct)
             : Task.FromResult(Stop(TurnStatus.Denied,"runtime.containment_unverified")));
     }
 
@@ -64,12 +67,20 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
         return NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock),paidFallback,clock);
     }
 
-    internal static WindowsTurnLauncher ForBoundaryDrill(WindowsSeat seat,Func<TurnRequest,CancellationToken,Task<TurnResult>> broker) =>
+    // The activated adapter with the room tools. While SeatTools.LiveApproved is false it offers and accepts none.
+    internal static NativeAdapter CreateActivatedAdapter(SeatActivation activation,AgentRegistration registration,SeatToolTurn open,TimeProvider? clock=null) =>
+        NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock).WithRoomTools(open),false,clock,SeatTools.Allowed(false));
+
+    internal static WindowsTurnLauncher ForBoundaryDrill(WindowsSeat seat,Func<TurnRequest,SeatTools?,CancellationToken,Task<TurnResult>> broker) =>
         new(seat,null,true,broker??throw new ArgumentNullException(nameof(broker)));
 
     // Portable checks substitute the Windows request for an activated seat.
     internal static WindowsTurnLauncher ForActivationCheck(SeatActivation activation,Func<TurnRequest,CancellationToken,Task<TurnResult>> broker) =>
-        new(activation.Seat,null,false,broker??throw new ArgumentNullException(nameof(broker)));
+        new(activation.Seat,null,false,broker is null?throw new ArgumentNullException(nameof(broker)):(turn,_,ct)=>broker(turn,ct));
+
+    // The same launcher, which opens the room tools for a turn that allows them. It is refused such a turn while SeatTools.LiveApproved is false.
+    internal WindowsTurnLauncher WithRoomTools(SeatToolTurn open) => new(seat??throw new InvalidOperationException("Room tools need a seat"),clock,fixture,broker,
+        open??throw new ArgumentNullException(nameof(open)));
 
     internal static TurnResult Stop(TurnStatus status,string code) => new(status,null,null,code,[]);
 
@@ -81,11 +92,36 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled,"runtime.cancelled");
         var remaining=request.DeadlineUtc-clock.GetUtcNow();
         if (remaining<=TimeSpan.Zero) return Stop(TurnStatus.TimedOut,"runtime.deadline");
-        if (seat is null || !seat.Admits(registration,request,fixture))
+        if (seat is null || !seat.Admits(registration,request,fixture,tools!=null && SeatTools.Allowed(fixture)))
             return Stop(TurnStatus.Denied,"runtime.containment_unverified");
         if (broker is null) return Stop(TurnStatus.Denied,"runtime.client_policy_unverified");
         if (fixture && !OperatingSystem.IsWindows()) return Stop(TurnStatus.Denied,"runtime.containment_unverified");
-        return await DispatchAsync(clock,request,remaining,broker,cancellation);
+        Task<TurnResult> Dispatch(SeatTools? mounted)=>DispatchAsync(clock,request,remaining,(turn,ct)=>broker(turn,mounted,ct),cancellation);
+        return request.AllowedCapabilities.Contains(Capability.ReadOnlyTools) ? await WithToolsAsync(tools!,request,Dispatch,cancellation) : await Dispatch(null);
+    }
+
+    // Returns a result only after the turn's tools are closed: a token the client repeated in its answer opens nothing by then.
+    // Tests call it directly, as they do DispatchAsync.
+    internal static async Task<TurnResult> WithToolsAsync(SeatToolTurn open,TurnRequest request,Func<SeatTools,Task<TurnResult>> run,CancellationToken cancellation)
+    {
+        bool started=false;
+        TurnResult? result=null;
+        try
+        {
+            await open(request,async mounted=>{
+                if(started)throw new InvalidOperationException("The room tools were opened twice for one turn");
+                mounted.Validate();
+                started=true;
+                result=await run(mounted);
+            },cancellation);
+        }
+        // Nothing was sent to the seat, or the seat has finished and its tools may still be open. An error of the run itself is not caught.
+        catch(Exception) when(!started || result!=null)
+        {
+            if(result is null)return cancellation.IsCancellationRequested ? Stop(TurnStatus.Cancelled,"runtime.cancelled") : Stop(TurnStatus.Denied,"runtime.tools_unavailable");
+            return result.Status==TurnStatus.Unknown ? result : Stop(TurnStatus.Failed,"runtime.tools_not_closed");
+        }
+        return result??Stop(TurnStatus.Denied,"runtime.tools_unavailable");
     }
 
     // Maps a broker outcome against caller cancellation and the turn deadline. It is reached only

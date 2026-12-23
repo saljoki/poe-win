@@ -19,7 +19,15 @@ internal static class FixedSeatProbe
         if (args is ["--fixed-descendant"]) { await Task.Delay(TimeSpan.FromMinutes(2)); return 0; }
         if (File.Exists(Path.Combine(AppContext.BaseDirectory,"attended.json"))) return await AttendedStandIn(args);
         var family=Enum.GetValues<NativeFamily>().SingleOrDefault(f=>args.SequenceEqual(NativeInvocation.Arguments(f)));
-        if (!args.SequenceEqual(NativeInvocation.Arguments(family))) return 3;
+        MountedStandIn? mounted=null;
+        if (!args.SequenceEqual(NativeInvocation.Arguments(family)))
+        {
+            // The only other launch: the same vector with the room tools (#118).
+            mounted=Enum.GetValues<NativeFamily>().Select(f=>MountedStandIn.Parse(f,args,Environment.GetEnvironmentVariable)).SingleOrDefault(m=>m!=null);
+            if (mounted==null) return 3;
+            family=mounted.Family;
+        }
+        else if (Environment.GetEnvironmentVariable("POE_TOOLS_TOKEN")!=null) return 3;
         // Revision 1, decisions 5 and 6: the stand-in refuses a vector that leaves a switchable tool on.
         var pairs=args.Zip(args.Skip(1)).ToArray();
         if (family==NativeFamily.Codex && (!new[]{"apps","multi_agent","unified_exec","shell_tool","view_image","goals","image_generation",
@@ -28,14 +36,14 @@ internal static class FixedSeatProbe
                 .All(value=>pairs.Contains(("-c",value))) || !args.Contains("--strict-config"))) return 3;
         if (family==NativeFamily.Claude && (!pairs.Contains(("--settings","{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true,\"syncClaudeAiPlugins\":false,\"syncClaudeAiSkills\":false}")) || !args.Contains("--restricted") ||
             !pairs.Contains(("--setting-sources","")))) return 3;
-        return await Run(family);
+        return await Run(family,mounted);
     }
 
     [SupportedOSPlatform("windows")]
-    static async Task<int> Run(NativeFamily family)
+    static async Task<int> Run(NativeFamily family,MountedStandIn? mounted)
     {
         string plan=Path.Combine(AppContext.BaseDirectory,family+".observation.json");
-        if (!File.Exists(plan)) return await RoomsStandIn(family);
+        if (!File.Exists(plan)) return mounted==null ? await RoomsStandIn(family) : 3;
         var observation=JsonSerializer.Deserialize<SeatObservation>(File.ReadAllBytes(plan))!;
         using var report=FixtureReport.Connect(observation.ReportPipe);
         using var writer=new BinaryWriter(report);
@@ -97,11 +105,15 @@ internal static class FixedSeatProbe
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             using var child=role=="fixture-hold" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
                 {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
+            stage=11;
+            if ((mounted!=null)!=(observation.ToolMessage!=null)) throw new InvalidDataException();
+            string? read=mounted==null ? null : await mounted.ReadAsync(observation.ToolMessage!.Value);
             writer.Write(0); writer.Write(Environment.ProcessId);writer.Write(child?.Id??0);
             writer.Write(limits.Basic.Flags);writer.Write(limits.Basic.ActiveProcesses);
             writer.Write((long)limits.ProcessBytes);writer.Write((long)limits.JobBytes);writer.Write(scratchId.ToByteArray());writer.Flush();
             if(child!=null) {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
-            Answer(family,toolCall:false);
+            if (mounted==null) Answer(family,toolCall:false);
+            else foreach (string line in mounted.Transcript(read!)) Console.WriteLine(line);
             return 0;
         }
         catch {writer.Write(stage);writer.Flush();return 20+stage;}

@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../SeatObservation.cs" Link="SeatObservation.cs" />
+    <Compile Include="../MountedStandIn.cs" Link="MountedStandIn.cs" />
     <ProjectReference Include="../../../src/Poe.Providers/Poe.Providers.csproj" />
   </ItemGroup>
 </Project>

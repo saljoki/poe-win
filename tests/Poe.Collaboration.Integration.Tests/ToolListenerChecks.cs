@@ -26,7 +26,7 @@ internal static class ToolListenerChecks
         await Allowances();
         await Connections();
         await Turns();
-        await Launches();
+        await Seats();
     }
 
     static async Task Folder()
@@ -242,36 +242,43 @@ internal static class ToolListenerChecks
         Check(!bytes.Contains(kept.Value) && !bytes.Contains(session), "no token or session id is stored");
     }
 
-    static async Task Launches()
+    // What a seat's launcher gets from the host: one turn's tools, for that turn only.
+    static async Task Seats()
     {
         await using var f = await Host();
-        var binding = Binding();
-        await f.Tools.TurnAsync(binding, () => Grant(binding), new Source(), turn =>
+        TurnRequest Turn() => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, TurnPurpose.InitialAssessment, RoomMode.Roundtable, "reviewer",
+            new([], false, null), DateTimeOffset.UtcNow.AddMinutes(1), [Capability.StructuredResponse, Capability.ReadOnlyTools]);
+        TurnBinding For(TurnRequest turn) => new(owner, turn.RoomId, project, turn.AgentId, Guid.NewGuid(), turn.TurnId, "check.v1");
+        SeatToolGrant Allow(TurnBinding binding, params string[] tools) => new(binding, () => Grant(binding), new Source(), [.. tools]);
+        var answer = new TurnResult(TurnStatus.Success, "answer", null, null, []);
+
+        foreach (var family in Enum.GetValues<NativeFamily>())
         {
-            string[] tools = ["room_message"];
-            foreach (var (client, family) in new[] { (ToolClient.Claude, NativeFamily.Claude), (ToolClient.Codex, NativeFamily.Codex) })
+            string? auth = null;
+            var result = await WindowsTurnLauncher.WithToolsAsync(f.Tools.ForSeats(t => Allow(For(t), "room_message")), Turn(), async tools =>
             {
-                var seat = NativeInvocation.Arguments(family).ToArray();
-                var environment = SeatEnvironment.Build(family, "win", "account", "roaming", "local", "scratch").ToDictionary(e => e.Key, e => (string?)e.Value);
-                var (launch, refusal) = turn.Seat(client, seat, environment, tools);
-                Check(refusal is null && launch!.Arguments.Any(a => a.Contains(f.Tools.Url)) && !launch.Arguments.Any(a => a.Contains(turn.Token.Value)) &&
-                    launch.Environment[ToolMount.TokenVariable] == turn.Token.Value && launch.Environment.Count(e => e.Value!.Contains(turn.Token.Value)) == 1,
-                    $"the shipped {client} seat launch takes the room tools, with the token only in its own variable");
-                bool Stops(IReadOnlyList<string> args, Dictionary<string, string?> env, IEnumerable<string> granted) =>
-                    turn.Seat(client, args, env, granted) is { Launch: null, Refusal: { Length: > 0 } };
-                Dictionary<string, string?> With(string name, string value) => new(environment) { [name] = value };
-                Check(Stops([.. seat[..^1], "--dangerous", seat[^1]], environment, tools) && Stops(seat[1..], environment, tools) && Stops([], environment, tools),
-                    $"a changed {client} seat launch is refused");
-                Check(Stops(seat, With("HTTPS_PROXY", "http://127.0.0.1:1"), tools) && Stops(seat, With("userprofile", "other"), tools) &&
-                    Stops(seat, With(ToolMount.TokenVariable, "x"), tools) && Stops(seat, [], tools), $"a changed {client} seat environment is refused");
-                Check(Stops(seat, environment, []) && Stops(seat, environment, ["room_message", "fixture_read"]) && Stops(seat, environment, ["shell"]),
-                    $"{client} gets nothing beyond the pilot tools");
-            }
-            Check(turn.Seat(ToolClient.Grok, [], new Dictionary<string, string?>(), tools) is { Launch: null } && turn.Seat((ToolClient)9, [], new Dictionary<string, string?>(), tools) is { Launch: null },
-                "no other client has a command-line mount");
-            Check(!turn.ToString().Contains(turn.Token.Value), "printing a turn does not show its token");
-            return Task.FromResult(true);
-        });
+                auth = "Authorization: Bearer " + tools.Token;
+                var launch = tools.Launch(family, SeatEnvironment.Build(family, "win", "account", "roaming", "local", "scratch"));
+                Check(tools.Url == f.Tools.Url && launch.Arguments.Any(a => a.Contains(f.Tools.Url)) && launch.Environment[ToolMount.TokenVariable] == tools.Token,
+                    $"a {family} seat's launch points at this host's listener with its own turn's token");
+                Check((await f.Send(Request(f, auth, Initialize))).Status == 200, $"the {family} seat's token opens a session during its turn");
+                return answer;
+            }, default);
+            Check(result == answer && (await f.Send(Request(f, auth!, Initialize))).Status == 401, $"the {family} seat's token is dead before its result is returned");
+        }
+
+        int runs = 0;
+        async Task<bool> Refused(Func<TurnRequest, SeatToolGrant?> grant) => await WindowsTurnLauncher.WithToolsAsync(f.Tools.ForSeats(grant), Turn(), _ =>
+        {
+            runs++;
+            return Task.FromResult(answer);
+        }, default) is { Status: TurnStatus.Denied, DiagnosticCode: "runtime.tools_unavailable" };
+        Check(await Refused(_ => null) && await Refused(t => Allow(For(t))) && await Refused(t => Allow(For(t), "room_message", "fixture_read")) && runs == 0,
+            "a seat turn without a grant, or with a tool outside the pilot, is refused before the seat is asked");
+        Check(await Refused(t => Allow(For(t) with { TurnId = Guid.NewGuid() }, "room_message")) && await Refused(t => Allow(For(t) with { RoomId = Guid.NewGuid() }, "room_message")) &&
+            await Refused(t => Allow(For(t) with { AgentId = Guid.NewGuid() }, "room_message")) && runs == 0, "a grant for another turn, room or agent gives a seat no tools");
+        Check(f.Audit().Count(code => code == "session.opened") == f.Audit().Count(code => code == "session.closed"), "every seat turn that opened is closed in the audit");
+        Check(!new ToolTurn(f.Tools.Url, new("secret")).ToString().Contains("secret"), "printing a turn does not show its token");
     }
 
     static readonly string Initialize = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "initialize",

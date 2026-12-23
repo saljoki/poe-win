@@ -209,7 +209,7 @@ So a Codex transcript with no tool item does not show that no call was attempted
 
 ### Room tools in a transcript
 
-`NativeTranscript` takes an optional [`MountedTools`](../../src/Poe.Providers/MountedTools.cs): the tools the turn was granted, on the one server `poe`. No seat passes it yet, so every tool call still refuses the turn as above. With it, the reader accepts only the calls below. The census still counts every call in `ToolCalls`, and any call that is not one of these refuses the turn with `provider.tool_call`.
+`NativeTranscript` takes an optional [`MountedTools`](../../src/Poe.Providers/MountedTools.cs): the tools the turn was granted, on the one server `poe`. Only a seat that was given the room tools passes it, which today is the drill's stand-in ([room tools in a seat](windows-runtime.md#room-tools-in-a-seat-118)). For every other turn a tool call still refuses the turn as above. With it, the reader accepts only the calls below. The census still counts every call in `ToolCalls`, and any call that is not one of these refuses the turn with `provider.tool_call`.
 
 | Family | Accepted | Refused by the reader afterwards |
 | --- | --- | --- |
