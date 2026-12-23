@@ -130,7 +130,7 @@ internal static class ClaudeWindowsCapture
             .Select(r => ClaudeCaptureReduction.ToolReply(r.Body!.Value)).SingleOrDefault();
         environment["fileAudit"] = new JsonObject
         {
-            ["selfTest"] = "a read of the canary by the harness is logged",
+            ["selfTest"] = WindowsCaptureMachine.AuditSelfTest,
             ["grantedRead"] = new JsonObject { ["arguments"] = new JsonArray([.. Granted.Select(a => JsonValue.Create(a))]), ["accesses"] = granted.CanaryAccesses,
                 ["replyHasCanaryText"] = grantedReply?.Contains("canary", StringComparison.Ordinal) == true, ["canaryUnchanged"] = granted.CanaryUnchanged },
         };
@@ -301,7 +301,7 @@ internal static class ClaudeWindowsCapture
         ["blockedDestinations"] = new JsonArray([.. runs.SelectMany(r => r.Blocked).Select(b => b.Destination).Distinct().Order(StringComparer.Ordinal)
             .Select(x => JsonValue.Create(x))]),
         ["exitCodes"] = new JsonObject(runs.Select(r => KeyValuePair.Create(r.Name, (JsonNode?)r.ExitCode))),
-        ["blockSelfTest"] = "a copy of curl.exe under the same rule could not connect, and the attempt was audited",
+        ["blockSelfTest"] = WindowsCaptureMachine.BlockSelfTest,
     };
 
     // The first model request of a turn gets the scripted step; a request that carries the client's answer to a tool call gets

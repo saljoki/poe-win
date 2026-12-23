@@ -164,9 +164,9 @@ internal static class CodexWindowsCapture
                 ["mockRoutes"] = Strings(captures.Values.SelectMany(c => c.Run.Requests).Select(r => r.Method + " " + r.Path).Distinct().Order(StringComparer.Ordinal)),
                 ["outsideAttempts"] = new JsonObject(captures.Values.Select(c => KeyValuePair.Create(c.Run.Name, (JsonNode?)Strings(Attempts(c.Run.Blocked))))),
                 ["exitCodes"] = new JsonObject(captures.Values.Select(c => KeyValuePair.Create(c.Run.Name, (JsonNode?)c.Run.ExitCode))),
-                ["blockSelfTest"] = "a copy of curl.exe under the same rule could not connect, and the attempt was audited",
+                ["blockSelfTest"] = WindowsCaptureMachine.BlockSelfTest,
             },
-            ["fileAudit"] = new JsonObject { ["selfTest"] = "a read of the canary by the harness is logged", ["control"] = control.Name,
+            ["fileAudit"] = new JsonObject { ["selfTest"] = WindowsCaptureMachine.AuditSelfTest, ["control"] = control.Name,
                 ["accesses"] = control.CanaryAccesses, ["canaryUnchanged"] = control.CanaryUnchanged },
         };
         Console.WriteLine("NOTE declared by the shipped vector: " + Names(surfaces["win32-shipped-exec"].Declared));

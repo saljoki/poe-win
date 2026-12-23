@@ -87,10 +87,10 @@ internal static class WindowsCaptureEvidence
         Need(n.BlockedConnections.Keys.Order(StringComparer.Ordinal).SequenceEqual(Runs.Order(StringComparer.Ordinal)) &&
             n.BlockedConnections.Values.All(v => v == 0) && n.BlockedDestinations.Length == 0, "blocked connections");
         Need(n.ExitCodes.Keys.Order(StringComparer.Ordinal).SequenceEqual(Runs.Order(StringComparer.Ordinal)) && n.ExitCodes.Values.All(v => v == 0), "exit codes");
-        Need(!string.IsNullOrWhiteSpace(n.BlockSelfTest), "firewall self-test");
+        Need(n.BlockSelfTest == WindowsCaptureMachine.BlockSelfTest, "firewall self-test");
 
         var g = e.FileAudit.GrantedRead;
-        Need(!string.IsNullOrWhiteSpace(e.FileAudit.SelfTest) && g.Arguments.SequenceEqual(["-p", "--allowedTools", "Read", "--output-format", "stream-json", "--verbose"]) &&
+        Need(e.FileAudit.SelfTest == WindowsCaptureMachine.AuditSelfTest && g.Arguments.SequenceEqual(["-p", "--allowedTools", "Read", "--output-format", "stream-json", "--verbose"]) &&
             g.Accesses > 0 && g.ReplyHasCanaryText && g.CanaryUnchanged, "file-audit control");
         return problems.ToImmutable();
     }
@@ -136,6 +136,8 @@ internal static class WindowsCaptureEvidence
             ("another mock route", e => e["network"]!["mockRoutes"]!.AsArray().Add("GET /api/hello")),
             ("a granted read the audit missed", e => e["fileAudit"]!["grantedRead"]!["accesses"] = 0),
             ("another build", e => e["executableSha256"] = "bddfd8542422b9ffa26d9d21e5cad439fa825a211ec471cbe36b79ba51fbd848"),
+            ("a firewall self-test that failed", e => e["network"]!["blockSelfTest"] = "FAILED"),
+            ("an audit self-test that failed", e => e["fileAudit"]!["selfTest"] = "FAILED"),
             ("an unknown field", e => e["notes"] = "x"),
         };
         foreach (var (label, edit) in refused)

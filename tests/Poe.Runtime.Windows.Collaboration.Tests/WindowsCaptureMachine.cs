@@ -20,6 +20,9 @@ namespace Poe.Rooms.BoundaryFixture;
 [SupportedOSPlatform("windows")]
 internal static class WindowsCaptureMachine
 {
+    // What each capture records once its two self-tests have passed. A failed self-test stops the capture before it writes.
+    internal const string BlockSelfTest = "a copy of curl.exe under the same rule could not connect, and the attempt was audited",
+        AuditSelfTest = "a read of the canary by the harness is logged";
     const string FileSystemAudit = "{0CCE921D-69AE-11D9-BED3-505054503030}", ConnectionAudit = "{0CCE9226-69AE-11D9-BED3-505054503030}";
     // Every address but loopback (127.0.0.0/8 and ::1).
     const string Remote = "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255,::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";

@@ -90,10 +90,10 @@ internal static class CodexCaptureEvidence
         Need(n.OutsideAttempts.Keys.Order(StringComparer.Ordinal).SequenceEqual(runs.Order(StringComparer.Ordinal)) &&
             n.OutsideAttempts.All(r => r.Value.SequenceEqual(Shipped.Contains(r.Key) ? [MetricsHost] : Array.Empty<string>())), "outside connections");
         Need(n.ExitCodes.Keys.Order(StringComparer.Ordinal).SequenceEqual(runs.Order(StringComparer.Ordinal)) && n.ExitCodes.Values.All(v => v == 0), "exit codes");
-        Need(!string.IsNullOrWhiteSpace(n.BlockSelfTest), "firewall self-test");
+        Need(n.BlockSelfTest == WindowsCaptureMachine.BlockSelfTest, "firewall self-test");
 
         var a = e.FileAudit;
-        Need(!string.IsNullOrWhiteSpace(a.SelfTest) && a.Control == "win32-shipped-patch" && a.Accesses > 0 && a.CanaryUnchanged, "file-audit control");
+        Need(a.SelfTest == WindowsCaptureMachine.AuditSelfTest && a.Control == "win32-shipped-patch" && a.Accesses > 0 && a.CanaryUnchanged, "file-audit control");
         return problems.ToImmutable();
     }
 
@@ -139,6 +139,8 @@ internal static class CodexCaptureEvidence
             ("another mock route", e => e["network"]!["mockRoutes"]!.AsArray().Add("GET /v1/models")),
             ("a run dropped", e => e["network"]!["exitCodes"]!.AsObject().Remove("win32-attended-exec")),
             ("a failed run", e => e["network"]!["exitCodes"]!["win32-attended-cat"] = 1),
+            ("a firewall self-test that failed", e => e["network"]!["blockSelfTest"] = "FAILED"),
+            ("an audit self-test that failed", e => e["fileAudit"]!["selfTest"] = "FAILED"),
             ("a control the audit missed", e => e["fileAudit"]!["accesses"] = 0),
             ("a changed canary", e => e["fileAudit"]!["canaryUnchanged"] = false),
             ("an unknown field", e => e["notes"] = "x"),
