@@ -108,6 +108,13 @@
       "poe.contracts": {
         "type": "Project"
       },
+      "poe.engineering.collaboration": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Policy": "[1.0.0, )"
+        }
+      },
       "poe.live": {
         "type": "Project",
         "dependencies": {

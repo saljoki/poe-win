@@ -46,7 +46,7 @@ internal static class HostFeatureChecks
             catch (T error) when (reason(error)) { Check(true, name); return; }
             throw new InvalidOperationException("Unexpectedly accepted " + name);
         }
-        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions, SavedSessions and Connectors, or Channels or project memory maintenance alone.";
+        const string unavailable = "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions, SavedSessions, Connectors and Engineering, or Channels or project memory maintenance alone.";
         try
         {
             Check(Read("").ConfigVersion == 1, "legacy pilot configuration defaults to version 1");
@@ -88,7 +88,9 @@ internal static class HostFeatureChecks
                 new RoomsPilot.FeatureOptions(SyntheticRoom: true, SavedSessions: true), "the protected synthetic workspace can opt into saved sessions");
             Check(Read(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"Connectors\":true}").Features ==
                 new RoomsPilot.FeatureOptions(SyntheticRoom: true, Connectors: true), "the protected synthetic workspace can opt into the synthetic connector");
-            foreach (var feature in new[] { "SavedSessions", "Connectors" })
+            Check(Read(",\"ConfigVersion\":2,\"Features\":{\"SyntheticRoom\":true,\"Engineering\":true}").Features ==
+                new RoomsPilot.FeatureOptions(SyntheticRoom: true, Engineering: true), "the protected synthetic workspace can opt into the simulated engineering plan");
+            foreach (var feature in new[] { "SavedSessions", "Connectors", "Engineering" })
                 foreach (var other in new[] { "ProjectMemory", "Channels" })
                     Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"" + feature + "\":true,\"" + other + "\":true}",
                         e => e.Message == unavailable, feature + " cannot be combined with " + other);

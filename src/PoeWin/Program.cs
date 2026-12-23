@@ -574,11 +574,12 @@ internal static class RoomsPilot
                     Tools: options.Features.SyntheticRoom && options.Features.Tools,
                     LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions,
                     SavedSessions: options.Features.SyntheticRoom && options.Features.SavedSessions,
-                    Connectors: options.Features.SyntheticRoom && options.Features.Connectors);
+                    Connectors: options.Features.SyntheticRoom && options.Features.Connectors,
+                    Engineering: options.Features.SyntheticRoom && options.Features.Engineering);
         if (options.Features != supported)
             throw new InvalidDataException(options.Features.AlphaRoom
                 ? "Unsupported Rooms feature combination. AlphaRoom must be enabled alone."
-                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions, SavedSessions and Connectors, or Channels or project memory maintenance alone.");
+                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions, SavedSessions, Connectors and Engineering, or Channels or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -783,7 +784,7 @@ internal static class RoomsPilot
                     openToolDirectory: syntheticFeatures.Tools ? OpenDataDirectory : null,
                     liveDirectory: syntheticFeatures.LiveSessions ? data : null,
                     openSessionDirectory: syntheticFeatures.SavedSessions ? OpenDataDirectory : null,
-                    connectors: syntheticFeatures.Connectors);
+                    connectors: syntheticFeatures.Connectors, engineering: syntheticFeatures.Engineering);
                 // Resolve the factory registration now so the application owns disposal even before serving any request.
                 _ = app.Services.GetRequiredService<IWorkspaceProvider>();
             }
@@ -813,6 +814,7 @@ internal static class RoomsPilot
                 app.MapWorkspace(origin, workspace, Authenticate);
                 if (workspace.Live is { } live) app.MapSyntheticLive(origin, live, Authenticate);
                 Console.WriteLine(workspace.ReadSynthesis(actor));
+                if (workspace.Engineering is { } plan) Console.WriteLine(plan.Describe(actor));
             }
             return app;
         }

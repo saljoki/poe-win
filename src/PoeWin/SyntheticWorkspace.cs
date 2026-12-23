@@ -16,17 +16,19 @@ namespace PoeWin;
 // A single explicitly requested synthetic exercise per host lifetime. All identities, budgets,
 // adapters and grants are constructed here; no external enrollment or client supplies any of them.
 internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview, string synthesisText,
-    ArtifactOrigin reportOrigin, TimeProvider clock, Action? beforeReportRead, SyntheticLiveSessions? live) : IWorkspaceProvider, IAsyncDisposable
+    ArtifactOrigin reportOrigin, TimeProvider clock, Action? beforeReportRead, SyntheticLiveSessions? live,
+    SyntheticEngineering? engineering) : IWorkspaceProvider, IAsyncDisposable
 {
     SyntheticReport? report;
     internal SyntheticLiveSessions? Live { get; } = live;
+    internal SyntheticEngineering? Engineering { get; } = engineering;
     internal const string PolicyVersion = "host.synthetic.v2";
     internal const string Brief = "Independently assess this synthetic room and summarize the three assessments.";
     internal const string SynthesisRequest = "Synthesize the three public assessments in seat order.";
 
     internal static async Task<SyntheticWorkspace> StartAsync(Caller owner, Uri origin, CancellationToken cancellation,
         SyntheticWorkspaceHooks? hooks = null, Func<string>? openToolDirectory = null, string? liveDirectory = null,
-        Func<string>? openSessionDirectory = null, bool connectors = false)
+        Func<string>? openSessionDirectory = null, bool connectors = false, bool engineering = false)
     {
         var clock = hooks?.Clock ?? TimeProvider.System;
         var capabilities = SyntheticTurnAuthority.Capabilities;
@@ -110,7 +112,8 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var reportOrigin = new ArtifactOrigin(project, spec.RoomId, completed[^1].Item.ItemId, ArtifactKind.Report);
         var live = liveDirectory is null ? null : new SyntheticLiveSessions(liveDirectory, owner, spec,
             planner.Pin, planner.Entry.Revision, clock);
-        return new(owner, summary, synthesis, reportOrigin, clock, hooks?.BeforeReportRead, live);
+        var plan = engineering ? new SyntheticEngineering(owner, spec, state.Version, completed[^1].Item.ItemId, synthesis, clock) : null;
+        return new(owner, summary, synthesis, reportOrigin, clock, hooks?.BeforeReportRead, live, plan);
     }
 
     internal void PublishReport(string directory) => report = SyntheticReport.Publish(directory, owner, reportOrigin, synthesisText, clock);
@@ -163,6 +166,8 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
                 Live = new(inventory.Enabled, inventory.DisabledReason, inventory.ActiveSessions, current.Usage)
             };
         }
+        if (Engineering is { } plan)
+            current = WithEngineering(current, true, "Synthetic engineering plan.") with { Engineering = new(true, "", [], [plan.Summary]) };
         if (report is null) return Task.FromResult(current);
         WorkspaceArtifactSummary? artifact;
         try
@@ -178,17 +183,23 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         cancellation.ThrowIfCancellationRequested();
         bool available = artifact is not null;
         string reason = available ? "Local synthetic report." : "The local report is unavailable or could not be verified.";
-        return Task.FromResult(current with
+        // A mounted plan keeps the surface open when the report cannot be read.
+        bool open = available || Engineering is not null;
+        return Task.FromResult(WithEngineering(current, open, reason) with
         {
-            Surfaces = [.. current.Surfaces.Select(s => s.Id == WorkspaceSurfaces.Engineering
-                ? s with { Enabled = available, Reason = reason } : s)],
-            Engineering = new(available, available ? "" : reason, artifact is null ? [] : [artifact], []),
+            Engineering = new(open, open ? "" : reason, artifact is null ? [] : [artifact], current.Engineering.Decisions),
             Rooms = [current.Rooms.Single() with { ArtifactCount = available ? 1 : 0 }]
         });
     }
 
+    static WorkspaceOverview WithEngineering(WorkspaceOverview overview, bool enabled, string reason) => overview with
+    {
+        Surfaces = [.. overview.Surfaces.Select(s => s.Id == WorkspaceSurfaces.Engineering ? s with { Enabled = enabled, Reason = reason } : s)]
+    };
+
     public Task<WorkspaceDecisionResult> DecideAsync(Caller caller, Guid decisionId, WorkspaceDecisionRequest request,
-        CancellationToken cancellation) => throw new ContractException(caller == owner ? ErrorCode.Denied : ErrorCode.Unauthorized);
+        CancellationToken cancellation) => Engineering?.DecideAsync(caller, decisionId, request, cancellation) ??
+        throw new ContractException(caller == owner ? ErrorCode.Denied : ErrorCode.Unauthorized);
 
     public ValueTask DisposeAsync() => Live?.DisposeAsync() ?? ValueTask.CompletedTask;
 

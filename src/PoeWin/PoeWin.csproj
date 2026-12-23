@@ -30,6 +30,7 @@
     <ProjectReference Include="../Poe.Collaboration.Store/Poe.Collaboration.Store.csproj" />
     <ProjectReference Include="../Poe.Collaboration.Web/Poe.Collaboration.Web.csproj" />
     <ProjectReference Include="../Poe.Connectors/Poe.Connectors.csproj" />
+    <ProjectReference Include="../Poe.Engineering.Collaboration/Poe.Engineering.Collaboration.csproj" />
     <ProjectReference Include="../Poe.Live/Poe.Live.csproj" />
     <ProjectReference Include="../Poe.Providers/Poe.Providers.csproj" />
     <ProjectReference Include="../Poe.Providers.Additional/Poe.Providers.Additional.csproj" />

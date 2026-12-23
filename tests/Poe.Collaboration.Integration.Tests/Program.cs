@@ -119,6 +119,14 @@ internal static class Integration
             await SavedSessionChecks.Run(server, peer);
             return;
         }
+        if (args is ["--engineering"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await EngineeringHostChecks.Run(server, peer, stranger);
+            return;
+        }
         if (args is ["--connectors"])
         {
             using var server = Certificate(true);
@@ -422,6 +430,7 @@ internal static class Integration
         await ToolListenerChecks.Run();
         await SavedSessionChecks.Run(server, peer);
         await ConnectorHostChecks.Run(server, peer);
+        await EngineeringHostChecks.Run(server, peer, stranger);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();
