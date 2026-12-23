@@ -44,6 +44,18 @@ Assert-Refusal 'a synthesis by the wrong seat' '*synthesis b instead of*' { Wait
 Assert-Refusal 'a synthesis by an agent outside the room' '*synthesis x instead of*' { Wait-AlphaRoom (New-FixtureRoom a, b x a, b) $fixture $three[0..1] }
 Assert-Refusal 'a room with another roster than requested' '*instead of the requested*' { Wait-AlphaRoom (New-FixtureRoom a, c a a, c) $fixture $three[0..1] }
 
+# The drill created one room, so the host must list that room and no other.
+$alphaReceipts.Add(@{ Path = 'rooms'; Data = $fixture })
+$listing = New-FixtureRoom a, b a a, b
+$listing.Answers['rooms'] = @($fixture)
+if ((Get-AlphaHistory $listing).Count -ne 1) { throw 'FAIL the drill did not read the listed room.' }
+Write-Host 'PASS the drill accepts a list of exactly the created rooms'
+$listing.Answers['rooms'] = @()
+Assert-Refusal 'an empty list of rooms' '*lists the rooms () instead of*' { Get-AlphaHistory $listing }
+$alphaReceipts.Add(@{ Path = 'rooms'; Data = @{ id = 'another' } })
+$listing.Answers['rooms'] = @($fixture)
+Assert-Refusal 'a list without one created room' '*lists the rooms (fixture) instead of*' { Get-AlphaHistory $listing }
+
 function New-FixtureCertificate([string]$Usage) {
     $key = [Security.Cryptography.RSA]::Create(2048)
     $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=Poe offline rooms fixture', $key,

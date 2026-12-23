@@ -82,12 +82,17 @@ function New-AlphaPausedRoom($Http, $Agents) {
     throw 'Alpha room drill: every pause came after the first turn, in 8 rooms.'
 }
 
-# Each room with its transcript, as the exact text the dashboard receives.
+# Each room with its transcript, as the exact text the dashboard receives. The host must list every room the drill
+# created and no other: a comparison over a short list would pass without looking at the missing rooms.
 function Get-AlphaHistory($Http) {
+    $listed = @((Invoke-AlphaRequest $Http 'rooms').Data | ForEach-Object { [string]$_.id })
+    $created = @($alphaReceipts | Where-Object Path -CEQ 'rooms' | ForEach-Object { [string]$_.Data.id })
+    if ((($listed | Sort-Object) -join ' ') -cne (($created | Sort-Object) -join ' ')) {
+        throw "Alpha room drill: the host lists the rooms ($($listed -join ', ')) instead of the created ($($created -join ', '))."
+    }
     $history = [ordered]@{}
-    foreach ($room in (Invoke-AlphaRequest $Http 'rooms').Data) {
-        $history[[string]$room.id] = (Invoke-AlphaRequest $Http "rooms/$($room.id)").Text + [Environment]::NewLine +
-            (Invoke-AlphaRequest $Http "rooms/$($room.id)/messages").Text
+    foreach ($id in $listed) {
+        $history[$id] = (Invoke-AlphaRequest $Http "rooms/$id").Text + [Environment]::NewLine + (Invoke-AlphaRequest $Http "rooms/$id/messages").Text
     }
     return $history
 }
@@ -174,7 +179,7 @@ function Invoke-AlphaRoomDrill([Net.Http.HttpMessageHandler]$Handler, [int]$Port
             }
         }
         Assert-AlphaHistory $http $before 'when requests from before the kill were retried'
-        Write-Host "PASS after a hard kill and restart every room and transcript is identical, and all $($alphaReceipts.Count) accepted requests return their original status and body, less Start on a draft while a room is paused"
+        Write-Host "PASS after a hard kill and restart all $($before.Count) created rooms are listed, every room and transcript is identical, and all $($alphaReceipts.Count) accepted requests return their original status and body, less Start on a draft while a room is paused"
 
         # Finishing this room takes the scheduler past every other room again. None of them may move.
         Wait-AlphaRoom $http (Send-AlphaCommand $http $open 'resume').Data $agents[0..1]
