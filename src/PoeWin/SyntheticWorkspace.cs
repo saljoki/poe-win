@@ -28,7 +28,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
 
     internal static async Task<SyntheticWorkspace> StartAsync(Caller owner, Uri origin, CancellationToken cancellation,
         SyntheticWorkspaceHooks? hooks = null, Func<string>? openToolDirectory = null, string? liveDirectory = null,
-        Func<string>? openSessionDirectory = null, bool connectors = false, bool engineering = false)
+        Func<string>? openSessionDirectory = null, bool connectors = false, bool engineering = false, bool personalMemory = false)
     {
         var clock = hooks?.Clock ?? TimeProvider.System;
         var capabilities = SyntheticTurnAuthority.Capabilities;
@@ -109,6 +109,12 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             usageSummary, new(false, disabled, [], []), new(false, disabled, 0, usageSummary),
             new(false, disabled, "project-memory", false, "C29"), new(connectors, connect, true, false, false,
                 origin.GetLeftPart(UriPartial.Authority), [], connectors ? [SyntheticConnector.Descriptor.DisplayName + " (synthetic)"] : []));
+        if (personalMemory) summary = summary with
+        {
+            Surfaces = [.. summary.Surfaces.Select(s => s.Id == WorkspaceSurfaces.Memory
+                ? s with { Enabled = true, Reason = "Personal notes on this host." } : s)],
+            Memory = new(true, "", "surface-memory-mount", true, "C29")
+        };
         var reportOrigin = new ArtifactOrigin(project, spec.RoomId, completed[^1].Item.ItemId, ArtifactKind.Report);
         var live = liveDirectory is null ? null : new SyntheticLiveSessions(liveDirectory, owner, spec,
             planner.Pin, planner.Entry.Revision, clock);
