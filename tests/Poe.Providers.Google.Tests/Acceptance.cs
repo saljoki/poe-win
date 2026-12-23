@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Immutable;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -22,6 +23,7 @@ internal static class Acceptance
         RealSignature(dir, check);
         EnrollmentTooling(dir, check);
         ReviewedAttestation(check);
+        Commands(dir, check);
         Overnight(dir, check);
         Round2(dir, check);
         Round3(dir, check);
@@ -327,6 +329,120 @@ internal static class Acceptance
             check(before == rooms && (name is "clean" or "adc-off") == (rooms == "pass"),
                 $"overnight regression: the reused profile rules decide '{name}' exactly as the overnight copy does ({rooms})");
         }
+    }
+
+    // ---- The operator commands, as PoeWin.exe and this project's own command line run them ----
+    static void Commands(string root, Action<bool, string> check)
+    {
+        const string Canary = "CANARY-8b2e";
+        string dir = Directory.CreateDirectory(Path.Combine(root, "commands")).FullName;
+        string home = Directory.CreateDirectory(Path.Combine(root, "seat-commands")).FullName;
+        string cli = Directory.CreateDirectory(Path.Combine(home, ".gemini", "antigravity-cli")).FullName, credential = Path.Combine(home, ".gemini", "oauth_creds.json");
+        string Put(string name, string text, Encoding? encoding = null)
+        {
+            string path = Path.Combine(dir, name);
+            File.WriteAllText(path, text, encoding ?? new UTF8Encoding(false));
+            return path;
+        }
+        string exe = Put("agy.exe", Encoding.ASCII.GetString(Build)), missing = Path.Combine(dir, "missing");
+        string version = Put("version.txt", "agy 2.0.1\n"), utf16 = Put("version-ps51.txt", "agy 2.0.1\r\n", Encoding.Unicode);
+        string manifest = Put("manifest.json", Manifest("2.0.1", Pin.ManifestSha512)), record = Put("record.json", Draft()), malformed = Put("malformed.json", "{\"" + Canary + "\":" + Canary),
+            wide = Put("record-ps51.json", Draft(), Encoding.Unicode);
+        string large = Path.Combine(dir, "large");
+        using (var file = File.Create(large)) file.SetLength(64 << 20);
+
+        string[] Tree() => [.. Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
+            .Select(f => $"{f} {File.GetAttributes(f)} {File.GetLastWriteTimeUtc(f).Ticks} {(File.Exists(f) ? new FileInfo(f).Length : 0)}")];
+        string said = "";
+        bool untouched = true, bounded = true;
+        var variables = new Hashtable { ["PATH"] = Canary + "-path", ["ACME_TOKEN"] = Canary + "-other" };
+        string profile = home;
+        var signature = Google;
+        (int Exit, string Out, string Error) Run(params string[] args)
+        {
+            var (output, error) = (new StringWriter(), new StringWriter());
+            var before = Tree();
+            long allocated = GC.GetAllocatedBytesForCurrentThread();
+            int exit = AntigravityOperatorCommands.Run(args, output, error, Pin, Approvals, (_, _) => signature, variables, profile);
+            bounded &= GC.GetAllocatedBytesForCurrentThread() - allocated < 8 << 20;
+            untouched &= Tree().SequenceEqual(before);
+            said += output + "\n" + error + "\n";
+            return (exit, output.ToString(), error.ToString());
+        }
+        // One short line that names the argument, never its path or content.
+        bool Failed((int Exit, string Out, string Error) r, string message) => r is { Exit: 1, Out: "" } && r.Error == message + Environment.NewLine;
+        const string Unreadable = ": it is missing, in use, a link or not a regular file.";
+
+        // None of the files named here exists, so reading one would answer "Cannot read" instead.
+        string[] answers = ["draft-record", home, "google-ai-pro", "google-account", "never"];
+        string[] Answer(int index, string value) => [.. answers[..index], value, .. answers[(index + 1)..]];
+        foreach (string[] args in new string[][] { [], ["help"], ["PIN-CANDIDATE", missing, missing, missing], ["pin-candidate"], ["pin-candidate", missing, missing],
+            ["pin-candidate", missing, missing, missing, missing], ["enrollment-check"], ["enrollment-check", missing, missing], ["record-sha256"], ["record-sha256", missing, missing],
+            answers[..^1], [.. answers, "0"] })
+            check(Run(args) is { Exit: 2, Out: "" } r && r.Error == AntigravityOperatorCommands.Usage + Environment.NewLine, "commands: wrong arguments give the usage and exit 2 (" + args.FirstOrDefault() + ", " + args.Length + ")");
+
+        foreach (string file in new[] { version, utf16 })
+        {
+            var ready = Run("pin-candidate", exe, file, manifest);
+            using var json = JsonDocument.Parse(ready.Out);
+            check(ready is { Exit: 0, Error: "" } && json.RootElement.GetProperty("readyForReview").GetBoolean() && json.RootElement.GetProperty("sha256").GetString() == Pin.Sha256 &&
+                  json.RootElement.GetProperty("manifest").GetString() == "matched",
+                "commands: pin-candidate exits 0 for a candidate ready for review" + (file == version ? "" : ", with a UTF-16 version file"));
+        }
+        bool Refused(string code, params string[] args) => Run(args) is { Exit: 1, Error: "" } r && r.Out.Contains("\"" + code + "\"", StringComparison.Ordinal) && r.Out.Contains("\"pinSource\": null", StringComparison.Ordinal);
+        check(Refused("candidate.unreadable", "pin-candidate", missing, version, manifest) && Refused("candidate.unreadable", "pin-candidate", dir, version, manifest) &&
+              Refused("candidate.version-unreadable", "pin-candidate", exe, large, manifest) && Refused("candidate.manifest-invalid", "pin-candidate", exe, version, large) &&
+              Refused("candidate.manifest-invalid", "pin-candidate", exe, version, malformed),
+            "commands: pin-candidate exits 1 with the library's code for a missing executable, a folder, an over-long version or manifest file and a malformed manifest");
+        signature = AuthenticodeResult.NotAvailable;
+        check(Refused("candidate.signature-not-available", "pin-candidate", exe, version, manifest), "commands: pin-candidate exits 1 where no signature can be checked");
+        check(Failed(Run("pin-candidate", exe, missing, manifest), "Cannot read the version output" + Unreadable) && Failed(Run("pin-candidate", exe, dir, manifest), "Cannot read the version output" + Unreadable) &&
+              Failed(Run("pin-candidate", exe, version, missing), "Cannot read the updater manifest" + Unreadable),
+            "commands: a missing version or manifest file, or a folder in its place, is one short line and exit 1");
+
+        check(Run("enrollment-check", home + Path.DirectorySeparatorChar) is { Exit: 0, Error: "" } clean && clean.Out.Contains("\"noFailures\": true", StringComparison.Ordinal),
+            "commands: enrollment-check exits 0 for a clean seat");
+        File.WriteAllText(credential, "{\"refresh_token\":\"" + Canary + "-credential\"}");
+        // Held as a client writing it would hold it, so opening it at all would give the refusal without its name.
+        using (new FileStream(credential, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            check(Run("enrollment-check", home) is { Exit: 1, Error: "" } stray && stray.Out.Contains("refused entry: .gemini/oauth_creds.json", StringComparison.Ordinal),
+                "commands: enrollment-check exits 1 for a credential file in the profile, by name and without opening it");
+        File.Delete(credential);
+        File.WriteAllText(Path.Combine(cli, "settings.json"), "{\"useG1Credits\":\"" + Canary + "-setting\"}");
+        variables["GEMINI_API_KEY"] = Canary + "-key";
+        check(Run("enrollment-check", home) is { Exit: 1, Error: "" } keyed && keyed.Out.Contains("remove: GEMINI_API_KEY", StringComparison.Ordinal) && keyed.Out.Contains("settings.json member: useG1Credits", StringComparison.Ordinal),
+            "commands: enrollment-check exits 1 and names a forbidden variable and a paid setting");
+        check(Run(answers) is { Exit: 1, Out: "" } unclean && unclean.Error.Contains("remove: GEMINI_API_KEY", StringComparison.Ordinal) && unclean.Error.Contains("No record: the enrollment check failed.", StringComparison.Ordinal),
+            "commands: draft-record on a failed check exits 1, with the findings on the error stream and nothing to save as a record");
+        variables.Remove("GEMINI_API_KEY");
+        File.Delete(Path.Combine(cli, "settings.json"));
+        profile = Path.Combine(root, Canary + "-other-account");
+        check(new[] { Run("enrollment-check", home), Run(answers) }.All(r => Failed(r, "Run this as the seat account, with that account's own profile directory.")),
+            "commands: another account's run is refused, because it would examine that account's variables");
+        profile = home;
+
+        var drafted = Run(answers);
+        File.WriteAllText(Path.Combine(dir, "saved.json"), drafted.Out);
+        var hashed = Run("record-sha256", Path.Combine(dir, "saved.json"));
+        check(drafted is { Exit: 0, Error: "" } && AntigravityEnrollmentRecord.Parse(Encoding.UTF8.GetBytes(drafted.Out)) is { Plan: "google-ai-pro", CreditOverages: "never" } &&
+              hashed is { Exit: 0, Error: "" } && hashed.Out == Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(drafted.Out))) + Environment.NewLine,
+            "commands: draft-record's output, saved as it is, is a record that record-sha256 accepts and hashes");
+        check(new[] { Answer(2, "google-ai-free"), Answer(3, "gcp-project"), Answer(4, "always") }
+                .All(args => Failed(Run(args), "No record: an answer is not the subscription-only value the runbook gives.")),
+            "commands: draft-record exits 1 and prints no record for an answer that allows another route");
+
+        check(Run("record-sha256", record).Exit == 0 && new[] { malformed, wide, large }.All(file => Failed(Run("record-sha256", file), "Invalid enrollment record.")) &&
+              Failed(Run("record-sha256", missing), "Cannot read the enrollment record" + Unreadable) && Failed(Run("record-sha256", dir), "Cannot read the enrollment record" + Unreadable),
+            "commands: record-sha256 exits 1 with one short line for a malformed, UTF-16, very large or missing record, or a folder");
+        using (new FileStream(record, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        using (new FileStream(version, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            check(Failed(Run("record-sha256", record), "Cannot read the enrollment record" + Unreadable) && Failed(Run("pin-candidate", exe, version, manifest), "Cannot read the version output" + Unreadable),
+                "commands: a file in use is one short line and exit 1");
+
+        check(untouched && bounded, "commands: no command changed a file or folder, or read a very large file whole");
+        check(!said.Contains(Canary, StringComparison.Ordinal) && !said.Contains("   at ", StringComparison.Ordinal),
+            "commands: no variable's value, credential, setting, malformed file, other account or stack trace is printed");
+        check(typeof(AntigravityOperatorCommands).Assembly.GetReferencedAssemblies().All(a => a.Name != "System.Diagnostics.Process"), "commands: this package cannot start a process");
     }
 
     // ---- Review round 2: executable path, check-only reports, case-insensitive names, caps, build guard ----

@@ -97,6 +97,11 @@ internal static class Integration
             OllamaAdmissionChecks.Run();
             return;
         }
+        if (args is ["--provider-commands"])
+        {
+            ProviderCommandChecks.Run();
+            return;
+        }
         if (args is ["--synthetic-workspace"])
         {
             using var server = Certificate(true);
@@ -384,6 +389,7 @@ internal static class Integration
         await CheckStoreRecovery(server,peer);
         OllamaAdmissionChecks.Run();
         MemoryWitnessChecks.Run();
+        ProviderCommandChecks.Run();
         await MemoryDeploymentChecks.Run();
         await MemoryWitnessChecks.RunMemoryOperationsAsync(server, peer);
         await MemoryWitnessDeadlineChecks.Run();

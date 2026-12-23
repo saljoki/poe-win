@@ -404,7 +404,7 @@ Follow [google.md: Operator runbook](google.md#operator-runbook). The owner acti
 - sign in with your personal Google account in the browser (not a Cloud project, API key or ADC);
 - set **AI Credit Overages** to **Never** and leave **Use AI Credits** off;
 - take screenshots of the plan and overage pages;
-- run `pin-candidate` and `enrollment-check`, then open the review PRs.
+- run `PoeWin.exe rooms-provider antigravity pin-candidate` and, as that account, `enrollment-check`, then open the review PRs.
 
 The pilot is one disposable room with two rounds. Note your credit balance before and after. Stop at once if the balance falls by any amount, or on `UsageLimited`, `AuthRequired`, a self-update or any purchase prompt. If Antigravity cannot be enabled safely, the release is a clearly labelled **two-provider preview**, with your approval.
 

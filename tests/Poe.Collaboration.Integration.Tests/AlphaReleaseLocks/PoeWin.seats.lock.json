@@ -146,6 +146,13 @@
           "Poe.Providers": "[1.0.0, )"
         }
       },
+      "poe.providers.grok": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Providers": "[1.0.0, )"
+        }
+      },
       "poe.runtime.windows.collaboration": {
         "type": "Project",
         "dependencies": {
