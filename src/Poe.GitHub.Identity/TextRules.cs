@@ -12,8 +12,7 @@ internal static class TextRules
     const string MarkerName = "poe-gh-op";
     internal const string Withheld = "[withheld: credential-like text]";
 
-    // ghs_ allows '_', '.' and '-' because installation tokens are ghs_APPID_JWT now; the older patterns elsewhere stop at
-    // the underscore after the app id.
+    // GitHub tokens may hold '_', '.' and '-' after the prefix: installation tokens are ghs_APPID_JWT now.
     static readonly Regex Credential = new(
         @"gh[pousr]_[A-Za-z0-9_.-]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}" +
         @"|(?:^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}|(?:^|[^A-Za-z0-9])(?:xai-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{30,}|A(?:KIA|SIA)[A-Z0-9]{16})" +
