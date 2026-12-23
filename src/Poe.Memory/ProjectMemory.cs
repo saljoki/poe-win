@@ -36,6 +36,7 @@ public sealed partial class ProjectMemory : IDisposable
         db.Open();
         try
         {
+            OverwriteFreed();
             using var tx=db.BeginTransaction();
             using var cmd=db.CreateCommand();
             cmd.Transaction=tx;
@@ -75,8 +76,37 @@ public sealed partial class ProjectMemory : IDisposable
             }
             else if (version!=2 || owner!=ApplicationId) throw new InvalidOperationException("Unsupported project memory schema");
             tx.Commit();
+            // A host-controlled store is cleared once its control store has accepted it (BindNoteControls).
+            if (!hostControlled) ClearEarlierDeletions();
         }
         catch { db.Dispose(); throw; }
+    }
+
+    // #116: SQLite leaves the bytes of a deleted row in the file unless told to overwrite them. The setting lasts for one
+    // connection, so every open sets it and refuses to go on without it.
+    void OverwriteFreed()
+    {
+        using var cmd=Command("PRAGMA secure_delete=ON");
+        cmd.ExecuteNonQuery();
+        cmd.CommandText="PRAGMA secure_delete";
+        if (Convert.ToInt64(cmd.ExecuteScalar())!=1) throw new InvalidOperationException("Project memory requires SQLite secure_delete");
+    }
+
+    // The search index has its own setting, kept in the file: without it a deleted note's terms stay until a later merge. A
+    // store without it is new or was written before this rule, so anything deleted earlier is cleared once: VACUUM drops the
+    // freed pages, then the index is rebuilt from the live notes. The setting commits with the rebuild, so an interrupted run
+    // starts again.
+    void ClearEarlierDeletions()
+    {
+        using var cmd=Command("SELECT count(*) FROM words_config WHERE k='secure-delete' AND v=1");
+        if (Convert.ToInt64(cmd.ExecuteScalar())!=0) return;
+        cmd.CommandText="VACUUM main";
+        cmd.ExecuteNonQuery();
+        using var tx=db.BeginTransaction();
+        cmd.Transaction=tx;
+        cmd.CommandText="INSERT INTO words(words) VALUES('rebuild'); INSERT INTO words(words,rank) VALUES('secure-delete',1);";
+        cmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     SqliteCommand Command(string sql,params (string,object?)[] args)

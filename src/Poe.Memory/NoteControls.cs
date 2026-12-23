@@ -29,6 +29,8 @@ public sealed partial class ProjectMemory
             if (!Equals(cmd.ExecuteScalar(), "delete")) throw new InvalidOperationException("Rollback journal required for note controls");
             Exec($"PRAGMA {schema}.synchronous=EXTRA");
             if (Number($"PRAGMA {schema}.synchronous") != 3) throw new InvalidOperationException("Durable note controls required");
+            // An attached file takes this setting from the main one (ProjectMemory.OverwriteFreed).
+            if (Number($"PRAGMA {schema}.secure_delete") != 1) throw new InvalidOperationException("Project memory requires SQLite secure_delete");
         }
         using var tx = db.BeginTransaction();
         cmd.Transaction = tx;
@@ -168,6 +170,7 @@ public sealed partial class ProjectMemory
             SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Stale note control') END;
             """ + advance);
         tx.Commit();
+        ClearEarlierDeletions();
         noteControlsBound = true;
         return abandoning;
     }
