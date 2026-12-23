@@ -306,6 +306,8 @@ switch ($env:POE_DRILL_MODE) {
     'shim' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe (Join-Path $env:SystemRoot 'System32\cmd.exe') }
     'writable-folder' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe $env:POE_DRILL_WRITABLE_EXE }
     'other-host' { $fragment = & $script -RoomsHost $env:POE_DRILL_STRANGER -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
+    'other-host-move' { $fragment = & $script -RoomsHost $env:POE_DRILL_STRANGER -MoveSeatHolds -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
+    'move-back' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -MoveSeatHolds -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE -Codex $codex -CodexExe $env:POE_DRILL_CODEX_EXE }
     'remove' { $fragment = & $script -Remove }
     default { throw 'Unknown drill mode' }
 }
@@ -453,6 +455,18 @@ try {
     [IO.File]::WriteAllText((Join-Path $standInDir 'impostor.ps1'),$impostor)
     Pass 'seat fixture copied as claude.exe and codex.exe'
 
+    Step 'foreign %ProgramData%\PoeWin'
+    # What an ordinary user can do between enrolment's check and its first change, with the function that then runs.
+    $foreign = Invoke-AsUser $stranger $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','[void][IO.Directory]::CreateDirectory($env:POE_FOREIGN)') @{POE_FOREIGN=$poeData} -Seconds 180
+    if ($foreign.Code -or -not (Test-Path -LiteralPath $poeData)) { Fail "an ordinary account could not create $poeData`: $($foreign.Err)" }
+    $foreignState = [IO.Directory]::CreateDirectory((Join-Path $work 'foreign-state')).FullName
+    $refusal = ''
+    try { New-PoeSeatHoldFolder $foreignState $poeData $hostAccount.Sid } catch { $refusal = $_.Exception.Message }
+    Write-Host "Refusal of $((Get-Acl -LiteralPath $poeData).Sddl): $refusal"
+    if (-not $refusal.Contains('appeared or changed while enrolment ran') -or (Test-Path -LiteralPath $holds)) { Fail 'enrolment would create usage holds in a folder that an ordinary account made' }
+    Remove-Item -LiteralPath $poeData -Recurse -Force
+    Pass 'enrolment refuses a %ProgramData%\PoeWin that an ordinary account created after the check'
+
     Step 'enrolment'
     $fragmentFile = Join-Path $work 'fragment.json'
     $enrolled = Invoke-Enrolment 'enrol' $fragmentFile
@@ -574,19 +588,46 @@ Write-Output ($notes -join ',')
     }
     if ((Get-HoldHash) -cne $heldHash) { Fail 'a seat changed a hold record' }
     Pass 'neither seat can list, read, write, delete or create a hold record'
+    # An interactive administrator's files may belong to the account itself. The host refuses those, so enrolment corrects them.
+    $operatorSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = Get-Acl -LiteralPath (Get-HoldRecord 'codex'); $acl.SetOwner($operatorSid); Set-Acl -LiteralPath (Get-HoldRecord 'codex') -AclObject $acl
     $again = Invoke-Enrolment 'enrol' (Join-Path $work 'held.json')
-    if ($again.Code -or (Get-HoldHash) -cne $heldHash -or (Get-PoeEntryEvidence (Get-HoldRecord 'claude') $false).Owner -cne 'S-1-5-32-544') { Fail "re-enrolment changed a hold record: $($again.Output)" }
-    Pass 're-enrolment keeps a held record byte for byte'
+    $owners = @('claude','codex') | ForEach-Object { (Get-PoeEntryEvidence (Get-HoldRecord $_) $false).Owner }
+    if ($again.Code -or (Get-HoldHash) -cne $heldHash -or ($owners -join ',') -cne "$($hostAccount.Sid),S-1-5-32-544") { Fail "re-enrolment changed a hold record or left other owners ($($owners -join ',')): $($again.Output)" }
+    Pass 're-enrolment keeps a held record byte for byte, leaves the host the file it wrote and takes over the file of the operator'
+    # A record that was moved here from the operator's own folder keeps an entry the host does not accept.
+    $acl = Get-Acl -LiteralPath (Get-HoldRecord 'codex'); $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($operatorSid,'FullControl','Allow')); Set-Acl -LiteralPath (Get-HoldRecord 'codex') -AclObject $acl
+    $refused = Invoke-Enrolment 'enrol' (Join-Path $work 'foreign-rules.json')
+    $flat = $refused.Output -replace '\s+',''
+    if (-not $refused.Code -or -not $flat.Contains('isnotaplainfilewiththeaccessrules') -or -not $flat.Contains('Enrolmentchangednothing')) { Fail "enrolment accepted a record that the host refuses: $($refused.Output)" }
+    $aside = Join-Path $poeData 'set-aside.json'
+    [IO.File]::Move((Get-HoldRecord 'codex'),$aside); Copy-Item -LiteralPath $aside -Destination (Get-HoldRecord 'codex'); [IO.File]::Delete($aside)
+    $again = Invoke-Enrolment 'enrol' (Join-Path $work 'copied-back.json')
+    if ($again.Code -or (Get-HoldHash) -cne $heldHash) { Fail "enrolment refused a record that was copied back: $($again.Output)" }
+    Pass 'enrolment refuses a record with rules the host refuses, and accepts it after it was copied back'
+    $bytes = [IO.File]::ReadAllBytes((Get-HoldRecord 'codex')); [IO.File]::WriteAllBytes((Get-HoldRecord 'codex'),[byte[]]@())
+    $damaged = Invoke-Enrolment 'enrol' (Join-Path $work 'damaged.json')
+    if ($damaged.Code -or (Get-Item -LiteralPath (Get-HoldRecord 'codex')).Length -or -not ($damaged.Output -replace '\s+','').Contains('cannotberead.Enrolmentdidnotcreateorchangeit')) { Fail "enrolment did not report the damaged record: $($damaged.Output)" }
+    [IO.File]::WriteAllBytes((Get-HoldRecord 'codex'),$bytes)
+    Pass 'enrolment warns of a damaged record and does not change it'
     $other = Invoke-Enrolment 'other-host' (Join-Path $work 'other-host.json')
     $flat = $other.Output -replace '\s+',''
-    if (-not $other.Code -or -not $flat.Contains('Enrolmentchangednothing') -or -not $flat.Contains('Donotdeleteit') -or (Get-HoldHash) -cne $heldHash -or
+    if (-not $other.Code -or -not $flat.Contains('Enrolmentchangednothing') -or -not $flat.Contains('-MoveSeatHolds') -or (Get-HoldHash) -cne $heldHash -or
         (Get-Acl -LiteralPath $holds).Sddl -cne $holdRules) { Fail "enrolment for another host account did not stop at the hold folder: $($other.Output)" }
     Pass 'enrolment for another host account stops before any change and keeps the hold folder and its records'
+    foreach ($move in @(@('other-host-move',$stranger),@('move-back',$hostAccount))) {
+        $moved = Invoke-Enrolment $move[0] (Join-Path $work "$($move[0]).json")
+        $left = @(Get-ChildItem -LiteralPath $poeData -Force | ForEach-Object Name | Sort-Object) -join ','
+        if ($moved.Code -or (Get-HoldHash) -cne $heldHash -or -not (Test-PoeSeatHoldFolder (Get-PoeFolderEvidence $holds) $move[1].Sid) -or $left -cnotmatch '\Aseat-holds,seat-holds\.moved-[0-9TZ]+\z' -or
+            @(Get-ChildItem -LiteralPath $holds | Where-Object { -not (Test-PoeSeatHoldFile (Get-PoeEntryEvidence $_.FullName $false) $move[1].Sid 'S-1-5-32-544') }).Count) { Fail "$($move[0]) did not move the records ($left): $($moved.Output)" }
+        # The documented last step, after the records were checked.
+        Get-Item -Path "$holds.moved-*" | Remove-Item -Recurse -Force
+    }
+    Pass '-MoveSeatHolds moves the held and the clear record to another host account and back, byte for byte, into folders with the rules for that account'
     # Set aside in the same folder tree, so the record comes back with the rules and owner it had.
-    $aside = Join-Path $poeData 'set-aside.json'
     [IO.File]::Move((Get-HoldRecord 'codex'),$aside)
     $lost = Invoke-Enrolment 'enrol' (Join-Path $work 'lost.json')
-    if ($lost.Code -or (Test-Path -LiteralPath (Get-HoldRecord 'codex')) -or -not ($lost.Output -replace '\s+','').Contains('Thecodexseatwasenrolledbefore,butitsusageholdrecord')) { Fail "enrolment did not report the lost record: $($lost.Output)" }
+    if ($lost.Code -or (Test-Path -LiteralPath (Get-HoldRecord 'codex')) -or -not ($lost.Output -replace '\s+','').Contains('Thecodexseatwasenrolledorusedbefore,butitsusageholdrecord')) { Fail "enrolment did not report the lost record: $($lost.Output)" }
     [IO.File]::Move($aside,(Get-HoldRecord 'codex'))
     if ((Get-HoldHash) -cne $heldHash) { Fail 'the set-aside record changed' }
     Pass 'enrolment warns of a lost record and does not create it again'

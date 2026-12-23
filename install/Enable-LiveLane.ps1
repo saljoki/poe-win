@@ -69,10 +69,9 @@ try {
 
     $status=Join-Path $data 'live-status.json'
     $record="$state\live-status-owned"
-    if (-not [IO.File]::Exists($record)) {
-        if (Test-Path -LiteralPath $data) { throw "Existing unowned status directory: $data" }
-        New-PoeDataFolder $state $data
-    }
+    # A record without a folder is an interrupted creation, or a folder that the operator deleted.
+    if (-not (Test-PoeEntryPresent $data)) { New-PoeDataFolder $state $data }
+    elseif (-not [IO.File]::Exists($record)) { throw "Existing unowned status directory: $data" }
     Assert-PoeLiveStatusDirectory $record $data
     # A crash retry could have restarted the previous task during setup.
     Stop-PoeOwnedLive $tag

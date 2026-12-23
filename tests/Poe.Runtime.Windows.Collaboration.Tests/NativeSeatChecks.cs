@@ -295,7 +295,20 @@ internal static class NativeSeatChecks
             "hold: a key built with a path-like account is refused");
         Refuses<IOException>(() => SeatUsageHoldFile.Initialize(dir, new SeatHoldKey(NativeSeatProvider.Claude, SeatSid.ToLowerInvariant())),
             "hold: a lower-case key cannot initialise a second record for the same account");
-        check(File.Exists(path), "hold: one record per provider and account");
+        check(File.Exists(path) && !File.Exists(path + ".tmp"), "hold: one record per provider and account, and a refused initialisation leaves no trace");
+        // An interrupted first write leaves only the temporary file. Nothing takes it for a record or writes over it.
+        string interrupted = NewDirectory(), unfinished = Path.Combine(interrupted, "claude-" + SeatSid + ".hold.json");
+        File.WriteAllText(unfinished + ".tmp", "{");
+        Refuses<IOException>(() => SeatUsageHoldFile.Initialize(interrupted, key), "hold: initialisation refuses the trace of an interrupted write");
+        check(!File.Exists(unfinished) && File.ReadAllText(unfinished + ".tmp") == "{", "hold: a refused initialisation creates no record and keeps the trace");
+        // The record of another host account is copied with its hold; one that cannot be read is not.
+        string newHost = NewDirectory(), copied = Path.Combine(newHost, "claude-" + SeatSid + ".hold.json");
+        SeatUsageHoldFile.Copy(dir, newHost, key);
+        check(File.ReadAllBytes(copied).SequenceEqual(File.ReadAllBytes(path)) && SeatUsageHoldFile.Open(newHost, key).Read().Held, "hold: a copied record keeps its hold");
+        Refuses<IOException>(() => SeatUsageHoldFile.Copy(dir, newHost, key), "hold: a copy never overwrites a record");
+        File.WriteAllText(copied, "");
+        Refuses<InvalidDataException>(() => SeatUsageHoldFile.Copy(newHost, interrupted, key), "hold: a record that cannot be read is not copied");
+        check(!File.Exists(unfinished), "hold: a refused copy creates no record");
 
         // Owner clearance rules: each case changes one field of an otherwise valid clearance.
         await Task.Delay(1500);

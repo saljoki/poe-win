@@ -29,29 +29,43 @@ A hold is keyed by `SeatHoldKey(Provider, AccountSid)`, the Windows account the 
 - **Location:** `%ProgramData%\PoeWin\seat-holds\<provider>-<SID>.hold.json`. It must be outside the Rooms data directory and outside every checkpoint, restore or rollback set. ACL: SYSTEM and Administrators full control, the Rooms host SID modify, seat SIDs no access. `install\Enable-RoomSeats.ps1` creates it with exactly these rules.
 - **Clearing is on the operator route.** The Alpha host's operator-certificate route calls `ClearWithoutUnendedLaunches` when the owner releases a verified usage hold (see [hold release](alpha-room-recovery.md#release-a-usage-or-sign-in-hold), #176). That method follows the rules of `Clear` but takes no launch review, and refuses any pending launch under the lock of its write, so the route never clears an unended launch. Alpha keeps its native seats closed until they are qualified, so until then a held seat stays held.
 - **Creation:** `Enable-RoomSeats.ps1` creates the folder, then runs `PoeWin.exe rooms-seat-hold <family> <seat SID> <host SID>` for each seat. The command needs an elevated console. It calls `Initialize`, so `SeatUsageHoldFile` stays the only definition of the record. `Initialize` never overwrites a record.
-- **Enrolled once:** the command first writes a marker, `%ProgramFiles%\PoeWin\state\seat-hold-<provider>-<SID>`, which only SYSTEM and Administrators can reach. A later enrollment keeps an existing record, whatever it says. If the marker, a lock file or a temporary file exists but the record does not, enrollment warns and creates nothing, and the seat stays held ([a missing record](#a-missing-record)).
-- **Kept:** enrolling again, `-Remove`, an upgrade and `Uninstall.ps1` never change or delete a record or its marker. Enrollment does not repair the rules of an existing folder. If they differ, it stops before it changes anything.
+- **Enrolled once:** the command first writes a marker, `%ProgramFiles%\PoeWin\state\seat-hold-<provider>-<SID>`, which only SYSTEM and Administrators can reach. It does this for every seat, also when it finds only a lock or temporary file, and fails if it cannot. A later enrollment keeps an existing record. If the record is gone or cannot be read, enrollment warns and does not create or change one, and the seat stays held ([a missing or damaged record](#a-missing-or-damaged-record)).
+- **Kept:** enrolling again, `-Remove`, an upgrade and `Uninstall.ps1` never change or delete a record or its marker. Enrollment does not repair the rules of an existing folder or file. If they are not the ones the host accepts, it stops before it changes anything. The host owns the files it writes, and enrollment leaves them so.
 - **Fails closed:** a missing, inaccessible, oversized, malformed or substituted (other account or provider) record is read as held.
 - **Clearing (owner only):** `Clear(directory, key, SeatHoldClearance)`, from the host's operator-certificate route only, never from browser-supplied values. The clearance is the owner's attestation, not authorization. It is refused for another key, if the unended launches were not reviewed, if either time is not UTC, if the clearance is in the future, if the reset is after the clearance, or if the attested reset is not later than both the hold and every unended launch (a stale clearance).
 
 ### Move the records to another host account
 
-The folder gives access to one Rooms host account. Enrollment for another host account stops and changes nothing. To move the records, use an elevated PowerShell:
+The folder gives access to one Rooms host account. Enrollment for another host account stops and changes nothing. To move the records:
 
 1. Stop the Rooms host.
-2. Put the folder aside: `Rename-Item "$env:ProgramData\PoeWin\seat-holds" seat-holds.old`.
-3. Run `Enable-RoomSeats.ps1` with the new `-RoomsHost`. It creates a new folder and warns that each record is missing. The seats stay held.
-4. Copy the records back: `Copy-Item "$env:ProgramData\PoeWin\seat-holds.old\*.hold.json" "$env:ProgramData\PoeWin\seat-holds"`. A copy takes the rules of the new folder.
-5. Run `Enable-RoomSeats.ps1` again. It must print `existing record kept` for each seat. Then delete `seat-holds.old`.
+2. Run `Enable-RoomSeats.ps1` with the new `-RoomsHost` and `-MoveSeatHolds`. It writes the marker of every seat it finds in the folder, and stops if it cannot. Then it renames the folder to `seat-holds.old`, copies each readable record to a new folder for the new account, renames the old folder to `seat-holds.moved-<time>` and enrolls the seats.
+3. If it is interrupted, run the same command again. It goes on from `seat-holds.old`. Without `-MoveSeatHolds`, enrollment stops, so it cannot start with an empty folder.
+4. Read what it prints for each seat before you start the host:
+   - `existing record kept`: the record has moved.
+   - A warning: the old folder had no readable record for this seat, only a trace of one. The seat stays held. Read the next section.
+   - `record created`: the old folder named this seat nowhere, so it counts as new and is clear. If the seat was in use with the old host, do not start the host. Look for the record, as in the next section.
+5. Then delete the `seat-holds.moved-…` folder, and any `seat-holds.new-…` folder that an interruption left.
 
-### A missing record
+Do not rename or copy the folder by hand. Enrollment would not see the old records, and for a seat without a marker it would print `record created`: the host would then read a held seat as clear. If both `seat-holds` and `seat-holds.old` exist, enrollment stops. Keep the one with the latest records as `seat-holds` and rename the other, for example to `seat-holds.unused`.
 
-Enrollment warns when a seat was enrolled before and its record is gone. The lost record may have held the seat, so nothing creates a clear one in its place.
+Enrollment also stops at a folder whose rules fit no Rooms host account, for example one that was created by hand. Check that no other account could change the records. Then give the folder, in place, exactly the owner and rules above, without inherited ones, and enroll again.
+
+### A missing or damaged record
+
+Enrollment warns when a seat was enrolled or used before and its record is gone, or when the record cannot be read. The record may have held the seat, so nothing creates a clear one in its place.
 
 1. Stop the Rooms host.
-2. Look for the record. If it was moved, move it back and enroll again. Do not restore an older backup: it may lack a later hold.
-3. If it is lost, treat the seat's last turn as Unknown. Check on the vendor's page that the plan has reset, and in the rooms that no turn of this seat is unsettled.
-4. Only then, the owner deletes the marker in `%ProgramFiles%\PoeWin\state` and any `.lock` or `.tmp` file of that seat in `seat-holds`, enrolls again and records the decision on #175. The new record is clear.
+2. Look for the record. If a move was interrupted just now, it is in `seat-holds.moved-…`. If you find it, copy it into `seat-holds` and enroll again. Copy it, do not move it: a moved file keeps the rules of its old folder, and enrollment then stops. Do not use an older copy, also not from `seat-holds.moved-…` after the new host has run: it may lack a later hold.
+3. If there is no good record, treat the seat's last turn as Unknown. Check on the vendor's page that the plan has reset, and in the rooms that no turn of this seat is unsettled.
+4. Only then, the owner moves a damaged record out of `seat-holds`, deletes the seat's marker in `%ProgramFiles%\PoeWin\state` and any `.lock` or `.tmp` file of that seat in `seat-holds`, enrolls again and records the decision on #175. The new record is clear.
+
+**The first enrollment after an upgrade.** This warning is expected once on a machine where the folder was made by hand and an Alpha host already ran with its seats. That host left a `.lock` file, but no program could create a record then. To tell this from a lost record, look at the seat's files:
+
+- `Get-Item "$env:ProgramFiles\PoeWin\state\seat-hold-*"` shows the marker of each seat. The marker keeps the time of the first enrollment that writes one. If its `LastWriteTime` is the time of this first warning, no earlier enrollment had recorded the seat. If it is older, the record is lost: follow the steps above.
+- `seat-holds` has only a `.lock` file for the seat. A `.tmp` file means that a record was being written: follow the steps above.
+
+If both show a first enrollment, and nobody created a record by hand on this machine, no hold can be lost: Alpha has never launched a native seat. Stop the host, delete the seat's marker and its `.lock` file, and enroll again. It must print `record created`.
 
 ## 3. Owner action list (only the owner can do these)
 
@@ -64,7 +78,7 @@ Do them in order on the disposable Windows 11 Pro machine first, then on the alp
 5. **No paid overflow.** Claude: keep extra usage or paid overage **off** on the plan. Codex: do not buy ChatGPT/Codex credits for this account, or keep any credit balance at zero, and check `/status`. OpenAI says a turn already in progress may continue past the limit "subject to fair-use limits" ([Codex with your ChatGPT plan](https://help.openai.com/en/articles/11369540)).
 6. **Antigravity (only after section 4 and the A02 blockers are cleared).** Use a personal Google AI Pro or Ultra plan with Google-account login, never "Use a Google Cloud project". In the app set **Models > AI Credit Overages = Never**. In the seat's CLI settings keep `useG1Credits` off (the default, and also forced off on the command line). Do not configure an API-key `modelProvider` or `customModelsConfig`. Then fill in the enrollment record (`AntigravityEnrollmentRecord`; docs/collaboration/google.md), get it reviewed so its SHA-256 is bound in `AntigravityApprovals.Current`, and pin the reviewed client build.
 7. **Auth and limit evidence.** For each seat, keep a screenshot of the plan page and its usage or limit page (`/status`, `/usage`). Then run one fixture turn to confirm that `StatusAsync` shows `Ready`, and that a signed-out seat shows `AuthRequired`.
-8. **Hold records.** No manual step: `Enable-RoomSeats.ps1` (step 2) creates the folder and one record per seat. Confirm that it printed `record created` or `existing record kept` for each seat, and no warning about a missing record.
+8. **Hold records.** `Enable-RoomSeats.ps1` (step 2) creates the folder and one record per seat, so a new machine needs no manual step. Confirm that it printed `record created` or `existing record kept` for each seat, and no warning about a missing or damaged record. A machine where the folder was made by hand can get this warning once ([the first enrollment after an upgrade](#a-missing-or-damaged-record)).
 9. **Rollback exclusion.** Attest on #175 that no whole-machine rollback (Hyper-V/VM checkpoints, System Restore, disk images restored over the host) covers the alpha machine, or record why one does. Until then the hold is fixture-grade and native readiness stays unmarked.
 10. **Two-seat drill (G2).** Run the existing #63/#64 signed-in pilot with a non-sensitive brief. Record room ID, seat statuses, the usage before and after on each plan page, that nothing was spent, and any Unknown or AuthRequired result.
 11. **Sign-out and reboot.** Sign out of Windows and reboot. Confirm that the seat tasks run only on demand, holds are still present, a held seat still refuses, and no seat process survived.

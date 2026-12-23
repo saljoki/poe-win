@@ -3,6 +3,7 @@
 # and signs in to each client inside its seat account. Nothing secret is written: Task Scheduler keeps
 # each seat's credential. Safe to re-run. -Remove deletes the seat tasks, tickets and enrolment records
 # and rooms-drill, the folder of drill windows and captures. Nothing here clears or deletes a usage hold record.
+# -MoveSeatHolds moves the records of another Rooms host account to this one. Stop the Rooms host first.
 [CmdletBinding(DefaultParameterSetName='Enrol')]
 param(
     [Parameter(Mandatory,ParameterSetName='Enrol')][string]$RoomsHost,
@@ -14,6 +15,7 @@ param(
     [Parameter(ParameterSetName='Enrol')][string]$CodexExe,
     [Parameter(ParameterSetName='Enrol')][string]$CodexScript,
     [Parameter(ParameterSetName='Enrol')][ValidateLength(1,128)][string]$CodexModel='codex-cli',
+    [Parameter(ParameterSetName='Enrol')][switch]$MoveSeatHolds,
     [Parameter(Mandatory,ParameterSetName='Remove')][switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
@@ -114,7 +116,7 @@ try {
         }
         $createOpenAi = -not $evidence.Exists
     }
-    Assert-PoeSeatHoldLocation $data $hostSid.Value
+    $oldHoldHost = Assert-PoeSeatHoldLocation $data $hostSid.Value $operator -Move:$MoveSeatHolds
     # Decision 25: an existing rooms-drill must be a plain folder.
     $drillFolder = Get-PoeRoomDrillFolder $root
     Assert-PoeRoomDrillFolder $drillFolder
@@ -130,8 +132,13 @@ try {
     # password, so a wrong password leaves no folder, record or task (the finally releases unused grants).
     foreach ($plan in $plans) { Enable-PoeBatchLogon $state $plan.Sid $plan.Credential }
     if ($createOpenAi) { New-PoeProgramDataGuard $openAi }
+    if ($oldHoldHost) { Move-PoeSeatHolds $image $data $oldHoldHost $hostSid.Value }
     New-PoeSeatHoldFolder $state $data $hostSid.Value
-    $lostHolds = @(foreach ($plan in $plans) { if (-not (Initialize-PoeSeatHold $image $plan.Family $plan.Sid.Value $hostSid.Value)) { $plan.Family } })
+    $badHolds = [ordered]@{}
+    foreach ($plan in $plans) {
+        $problem = Initialize-PoeSeatHold $image $plan.Family $plan.Sid.Value $hostSid.Value
+        if ($problem) { $badHolds[$plan.Family] = $problem }
+    }
     $records = @()
     foreach ($plan in $plans) {
         $family = $plan.Family
@@ -204,8 +211,8 @@ Next steps for the operator:
     docs/collaboration/security.md.
  4. Restart the Rooms host. It refuses to start if a seat does not match this enrolment.
 "@
-    foreach ($family in $lostHolds) {
-        Write-Warning "The $family seat was enrolled before, but its usage hold record in $data\seat-holds is missing. A new one was not created, so the seat stays held. Read 'A missing record' in docs/collaboration/alpha-providers.md."
+    foreach ($family in $badHolds.Keys) {
+        Write-Warning "The $family seat was enrolled or used before, but its usage hold record in $data\seat-holds $($badHolds[$family]). Enrolment did not create or change it, so the seat stays held. Read 'A missing or damaged record' in docs/collaboration/alpha-providers.md."
     }
 } finally {
     try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }

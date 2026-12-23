@@ -415,7 +415,7 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 1. Wait until no room is running. Stop the Rooms host (C5).
 2. Back up `C:\Program Files\PoeWin\rooms\data` with the host stopped, for example by copying it to a private folder in your profile.
 3. Verify the new package as in B1: run `AlphaReleaseVerify.ps1` with the release issue's ZIP SHA-256, revision and version into a **new** folder, then run `verify-package`. Then, from **that** folder in elevated Windows PowerShell, run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload" -ExpectedSha256 <its payload SHA-256>`. A new version folder appears. The old version folder stays as it is.
-4. If you use seats, enrol again (release.md step 5), because the seat records name the installed program.
+4. If you use seats, enrol again (release.md step 5), because the seat records name the installed program. If you made `%ProgramData%\PoeWin\seat-holds` by hand for an earlier version, the first enrolment can warn that a usage hold record is missing. [How to tell this from a lost record](alpha-providers.md#a-missing-or-damaged-record).
 5. Run preflight with `--expect-exe` for the new hash, start the host and open the dashboard.
 
 ### H2. Rollback (Owner action, OWNER GATE)
