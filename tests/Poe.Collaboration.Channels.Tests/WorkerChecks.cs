@@ -197,7 +197,8 @@ internal static class WorkerChecks
                 policy.Approved.Add(service.History[(Room1, 4)].MessageId);
                 await Expect(worker, Ev(Cmd(Room1, "show 4")), ChannelResult.Delivered, "consented content delivered");
                 check(transport.Sent[^1].Text == "approved synthetic text", lane + ": exact consented text sent");
-                foreach (var (sequence, content) in new[] { (6L, "token ghp_" + new string('a', 30)), (7L, "note " + HostSecret) })
+                foreach (var (sequence, content) in new[] { (6L, "token ghp_" + new string('a', 30)), (7L, "note " + HostSecret),
+                    (8L, "token ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJmaXh0dXJlIn0.c2lnbmF0dXJl") })
                 {
                     var row = service.Row(Room1, sequence, content); service.History[(Room1, sequence)] = row; policy.Approved.Add(row.MessageId);
                     await Expect(worker, Ev(Cmd(Room1, "show " + sequence)), ChannelResult.Denied, "consented content with a credential withheld #" + sequence);

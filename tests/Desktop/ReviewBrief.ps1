@@ -67,6 +67,7 @@ $credentialFixtures = [ordered]@{
     'Stripe secret' = 'sk_live_' + ('0' * 24)
     'Stripe restricted key' = 'rk_live_' + ('0' * 24)
     'GitLab token' = 'glpat-' + ('0' * 20)
+    'GitHub installation token' = 'ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJmaXh0dXJlIn0.c2lnbmF0dXJl'
     'npm token' = 'npm_' + ('0' * 36)
     'Google access token' = 'ya29.' + ('x' * 32)
     'Slack webhook' = 'https://hooks.slack.com/' + 'services/T00000/B00000/fixture'

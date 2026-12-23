@@ -142,7 +142,7 @@ internal static class Egress
 internal static class CredentialScreen
 {
     static readonly Regex Shapes = new(
-        @"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xai-[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{20,})",
+        @"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xai-[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{20,})",
         RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     // A scan that cannot finish never passes.
