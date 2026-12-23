@@ -190,7 +190,7 @@ public sealed class GitHubIdentityBroker : IDisposable
             var token = await tokens!.AcquireAsync(enrolment, PermissionSet.Of("pull_requests:read"), cancellation).ConfigureAwait(false);
             var pull = await api!.PullAsync(enrolment, token, Positive(number), cancellation).ConfigureAwait(false);
             return Done(new PullRequestView(pull.Number, pull.Open, pull.Draft, pull.MergedUtc is not null, pull.CreatedUtc, pull.MergedUtc,
-                pull.HeadBranch, pull.HeadSha, pull.BaseBranch, pull.Author?.Id, AgentOf(pull.Author, store!.Bots()),
+                TextRules.Inbound(pull.HeadBranch), pull.HeadSha, TextRules.Inbound(pull.BaseBranch), pull.Author?.Id, AgentOf(pull.Author, store!.Bots()),
                 TextRules.Inbound(pull.Title), TextRules.Inbound(pull.Body)));
         }, cancellation);
 
@@ -252,9 +252,10 @@ public sealed class GitHubIdentityBroker : IDisposable
                     return await SettledAsync(enrolment, earlier, cancellation).ConfigureAwait(false);
 
                 store.Live(wanted, enrolment.AgentId, Now);
+                store.Free(found.Assignment, operation);
                 var token = await tokens!.AcquireAsync(enrolment, Operation.Needs(operation.Kind), cancellation).ConfigureAwait(false);
                 // Look once more for an attempt that was given up: it may have arrived late.
-                foreach (var attempt in store.GivenUp(wanted, operation.Slot))
+                foreach (var attempt in store.GivenUp(enrolment.AgentId, operation))
                     if (await FindAsync(enrolment, token, attempt, cancellation).ConfigureAwait(false) is { } late)
                     {
                         var settled = await CheckHeadAsync(enrolment, Settle(attempt, late), token).ConfigureAwait(false);
@@ -294,6 +295,16 @@ public sealed class GitHubIdentityBroker : IDisposable
             throw new Refusal(Codes.SelfReview);
         // Someone else may have opened a pull request for a branch this agent was given to build.
         if (store!.Built(agent.AgentId, agent.RepositoryId, pull.HeadBranch)) throw new Refusal(Codes.SelfReview);
+        // Or the agent was given a pull request to build by its number: this one, or an earlier one from the same branch.
+        foreach (int number in store.BuiltPulls(agent.AgentId, agent.RepositoryId))
+        {
+            try
+            {
+                var built = await api.PullAsync(agent, token, number, cancellation).ConfigureAwait(false);
+                if (built.HeadRepository == pull.HeadRepository && built.HeadBranch == pull.HeadBranch) throw new Refusal(Codes.SelfReview);
+            }
+            catch (Refusal none) when (none.Code == Codes.NotFound) { }     // the assignment named a number that is no pull request
+        }
         if (pull.HeadSha != op.HeadSha) throw new Refusal(Codes.StaleHead);
     }
 
@@ -376,7 +387,8 @@ public sealed class GitHubIdentityBroker : IDisposable
 
     static Effect Judge(Enrolment agent, int number, string head, ReviewVerdict verdict, Review review)
     {
-        bool asked = review.Author?.Id == agent.BotUserId && review.Commit == head && review.State == State(verdict);
+        // Without a time of submission it may still be pending, which is no verdict.
+        bool asked = review.Author?.Id == agent.BotUserId && review.Commit == head && review.State == State(verdict) && review.SubmittedUtc is not null;
         return new(number, review.Id, HeadCheck.Unverified, asked ? null : Codes.EffectMismatch);
     }
 
@@ -394,7 +406,7 @@ public sealed class GitHubIdentityBroker : IDisposable
         switch (op.Kind)
         {
             case OperationKind.DraftPull:
-                var pulls = await api!.PullsFromAsync(agent, token, op.Branch!, op.BaseBranch!, cancellation).ConfigureAwait(false);
+                var pulls = await api!.PullsFromAsync(agent, token, op.Branch!, cancellation).ConfigureAwait(false);
                 var pull = pulls.FirstOrDefault(p => Ours(p.Author, p.Body));
                 // It was created as a draft; that the owner has since marked it ready is no fault of the write.
                 return pull is null ? null : Judge(agent, op.Branch!, op.BaseBranch!, op.HeadSha!, pull with { Draft = true });

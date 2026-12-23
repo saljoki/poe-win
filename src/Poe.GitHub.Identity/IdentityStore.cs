@@ -44,6 +44,7 @@ internal sealed class IdentityStore : IDisposable
             head_check INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 1, first_utc TEXT NOT NULL, sent_utc TEXT NOT NULL,
             settled_utc TEXT) WITHOUT ROWID;
         CREATE UNIQUE INDEX operation_slot ON operations(assignment_id, slot) WHERE state <> 3 AND state <> 5;
+        CREATE UNIQUE INDEX review_once ON operations(agent_id, number, head_sha) WHERE kind = 5 AND state <> 3 AND state <> 5;
         CREATE TABLE pull_evidence(
             repository_id INTEGER NOT NULL, number INTEGER NOT NULL, author_id INTEGER, created_utc TEXT NOT NULL, merged_utc TEXT,
             observed_utc TEXT NOT NULL, PRIMARY KEY(repository_id, number)) WITHOUT ROWID;
@@ -287,11 +288,27 @@ internal sealed class IdentityStore : IDisposable
         return (found, Withdrawn: !r.IsDBNull(13));
     }
 
-    // Whether the owner ever gave this agent this branch to build, whoever ended up opening the pull request.
+    // Whether the owner ever gave this agent this branch to build, whoever ended up opening the pull request. An assignment
+    // counts however it ended.
     public bool Built(Guid agent, long repository, string branch)
     {
         lock (gate) return Exists(null, "SELECT 1 FROM assignments WHERE agent_id = $agent AND repository_id = $repo AND branch = $branch",
             ("$agent", Id(agent)), ("$repo", repository), ("$branch", branch));
+    }
+
+    // The pull requests this agent was ever given to build by number, which says nothing about their branch.
+    public List<int> BuiltPulls(Guid agent, long repository)
+    {
+        lock (gate)
+        {
+            using var query = Command(connection, null, """
+                SELECT DISTINCT pull FROM assignments WHERE agent_id = $agent AND repository_id = $repo AND role = $builder AND pull IS NOT NULL
+                """, ("$agent", Id(agent)), ("$repo", repository), ("$builder", (int)AgentRoles.Builder));
+            using var r = query.ExecuteReader();
+            var pulls = new List<int>();
+            while (r.Read()) pulls.Add(r.GetInt32(0));
+            return pulls;
+        }
     }
 
     // ---- Operations ----
@@ -300,8 +317,7 @@ internal sealed class IdentityStore : IDisposable
     public void Begin(string id, Assignment a, Operation op, DateTimeOffset now) => Write(tx =>
     {
         Live(a.AssignmentId, a.AgentId, now, tx);
-        if (Exists(tx, "SELECT 1 FROM operations WHERE assignment_id = $a AND slot = $slot AND state NOT IN (3,5)",
-                ("$a", Id(a.AssignmentId)), ("$slot", op.Slot))) throw new Refusal(Codes.OperationConflict);
+        Free(a, op, tx);
         if (Exists(tx, "SELECT 1 WHERE (SELECT count(*) FROM operations WHERE assignment_id = $a AND state NOT IN (3,5)) >= $limit",
                 ("$a", Id(a.AssignmentId)), ("$limit", a.MaxWrites))) throw new Refusal(Codes.AssignmentSpent);
         Run(connection, tx, """
@@ -314,6 +330,22 @@ internal sealed class IdentityStore : IDisposable
             ("$code", Codes.OperationIntent), ("$now", Stamp(now)));
         Audit(tx, a.AgentId, a.AgentId, Operation.Action(op.Kind), id, Target(op.Number, op.Branch, op.Kind), Codes.OperationIntent, now);
     });
+
+    // Whether something already has the place this write would take. Within an assignment that is any earlier attempt that may
+    // have worked. Across an agent's assignments it is one whose result is not known, since a new assignment does not make it
+    // safe to send again, and any review of the same head, since an agent gives one verdict on a commit.
+    public void Free(Assignment a, Operation op) { lock (gate) Free(a, op, null); }
+    void Free(Assignment a, Operation op, SqliteTransaction? tx)
+    {
+        if (Exists(tx, $"""
+                SELECT 1 FROM operations WHERE state NOT IN (3,5) AND (assignment_id = $a AND slot = $slot OR {Same} AND (state IN (1,4) OR kind = 5))
+                """, [("$a", Id(a.AssignmentId)), .. SameAs(a.AgentId, op)])) throw new Refusal(Codes.OperationConflict);
+    }
+
+    // The same thing done by the same agent, under any assignment. An agent has one repository for good.
+    const string Same = "agent_id = $agent AND slot = $slot AND number IS $number AND branch IS $branch";
+    static (string, object?)[] SameAs(Guid agent, Operation op) =>
+        [("$agent", Id(agent)), ("$slot", op.Slot), ("$number", op.Number), ("$branch", op.Branch)];
 
     // Everything that must hold for a write, from the store alone: the enrolment, then the assignment.
     public void Live(Guid assignment, Guid agent, DateTimeOffset now) { lock (gate) Live(assignment, agent, now, null); }
@@ -349,15 +381,14 @@ internal sealed class IdentityStore : IDisposable
 
     public StoredOperation? Get(string id) { lock (gate) return Get(id, null); }
 
-    // Attempts at a slot whose result was lost and which were given up after GitHub did not show them.
-    public List<StoredOperation> GivenUp(Guid assignment, string slot)
+    // This agent's attempts at the same thing whose result was lost and which were given up after GitHub did not show them.
+    public List<StoredOperation> GivenUp(Guid agent, Operation op)
     {
         lock (gate)
         {
             var ids = new List<string>();
-            using (var query = Command(connection, null,
-                "SELECT operation_id FROM operations WHERE assignment_id = $a AND slot = $slot AND state = 5 AND code = $code",
-                ("$a", Id(assignment)), ("$slot", slot), ("$code", Codes.OperationNotPerformed)))
+            using (var query = Command(connection, null, $"SELECT operation_id FROM operations WHERE {Same} AND state = 5 AND code = $code",
+                [.. SameAs(agent, op), ("$code", Codes.OperationNotPerformed)]))
             using (var r = query.ExecuteReader())
                 while (r.Read()) ids.Add(r.GetString(0));
             return [.. ids.Select(id => Get(id, null)!)];

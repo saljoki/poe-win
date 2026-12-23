@@ -34,17 +34,21 @@ if (args is ["--crash", var point, var folder]) return await Crash.ChildAsync(po
     ("DraftPullRequestsBindTheApprovedBranchAndHead", DraftPullRequestsBindTheApprovedBranchAndHead),
     ("BuilderAndReviewerThroughTwoRounds", BuilderAndReviewerThroughTwoRounds),
     ("ReviewsRefuseSelfStaleForkClosedAndUnknownAuthors", ReviewsRefuseSelfStaleForkClosedAndUnknownAuthors),
+    ("AnAgentNeverReviewsWhatItWasGivenToBuild", AnAgentNeverReviewsWhatItWasGivenToBuild),
     ("AHeadThatMovesDuringAReviewIsReported", AHeadThatMovesDuringAReviewIsReported),
     ("AnAnswerThatIsNotWhatWasAskedIsMismatched", AnAnswerThatIsNotWhatWasAskedIsMismatched),
     ("ALostResultIsLookedUpAndNeverResent", ALostResultIsLookedUpAndNeverResent),
     ("AbsenceIsBelievedOnlyWhenOldAndComplete", AbsenceIsBelievedOnlyWhenOldAndComplete),
     ("OnlyTheAgentsOwnMarkerCounts", OnlyTheAgentsOwnMarkerCounts),
+    ("ARetargetedDraftIsStillFound", ARetargetedDraftIsStillFound),
+    ("ANewAssignmentDoesNotRepeatAWrite", ANewAssignmentDoesNotRepeatAWrite),
     ("ConcurrentDuplicatesMakeOneWrite", ConcurrentDuplicatesMakeOneWrite),
     ("KilledBetweenIntentAndSendOrRecord", KilledBetweenIntentAndSendOrRecord),
     ("RateLimitsHoldTheAgentWithoutRetry", RateLimitsHoldTheAgentWithoutRetry),
     ("TheTransportStaysOnOneOriginAndBounded", TheTransportStaysOnOneOriginAndBounded),
     ("SecretsNeverLeave", SecretsNeverLeave),
     ("OutboundTextIsScreened", OutboundTextIsScreened),
+    ("BranchNamesAreScreened", BranchNamesAreScreened),
     ("ReadsAreBoundedAndMarkedUntrusted", ReadsAreBoundedAndMarkedUntrusted),
     ("NoCodePathToProtectedOperations", NoCodePathToProtectedOperations),
     ("MetricsComeFromRecordedEvidence", MetricsComeFromRecordedEvidence),
@@ -686,10 +690,66 @@ static async Task ReviewsRefuseSelfStaleForkClosedAndUnknownAuthors()
     await Refused(open, Codes.PullNotOpen);
     open.State = "open";
     Done(await world.Review(world.Assign(world.Reviewer(open.Number, Third)), ReviewVerdict.Approve));
-    // The repository behind the name is no longer the enrolled one.
+    // The repository behind the name is no longer the enrolled one. A new head, because one was reviewed already.
+    open.Sha = Head2;
     world.GitHub.Edit = (kind, body) => { if (kind == "pull") body["base"]!["repo"]!["id"] = 4242; };
     await Refused(open, Codes.PullWrongRepository);
     Code(await world.Broker.ReadPullRequestAsync(Third, open.Number), Codes.PullWrongRepository);
+}
+
+static async Task AnAgentNeverReviewsWhatItWasGivenToBuild()
+{
+    using var world = new World();
+    Done(world.Broker.Enrol(Owner, world.Enrolment(Third, world.ThirdApp, AgentRoles.Builder | AgentRoles.Reviewer)));
+    async Task Refused(FakePull pull)
+    {
+        foreach (var verdict in Enum.GetValues<ReviewVerdict>())
+            Code(await world.Review(world.Assign(world.Reviewer(pull.Number, Third)), verdict, pull.Sha), Codes.SelfReview);
+        That(world.GitHub.Writes.Length == 0, "an agent reviewed what it was given to build");
+    }
+    // Given the pull request by its number, with no branch named. The grant counts however it ended.
+    FakePull withdrawn = world.Pull(Human, "feature/a"), expired = world.Pull(Human, "feature/b"), superseded = world.Pull(Human, "feature/c"), other = world.Pull(Human, "feature/d");
+    Assignment ByNumber(FakePull pull, TimeSpan? life = null) => world.Assign(world.Builder(Third, branch: null, issue: null, life: life) with { PullRequest = pull.Number });
+    var grant = ByNumber(withdrawn);
+    await Refused(withdrawn);
+    Done(world.Broker.Withdraw(Owner, grant.AssignmentId));
+    ByNumber(expired, TimeSpan.FromHours(1));
+    world.Clock.Advance(TimeSpan.FromHours(2));
+    world.Reopen();
+    await Refused(withdrawn);
+    await Refused(expired);
+    // The same branch again under another number. GitHub says which branch the first one was.
+    await Refused(world.Pull(Human, "feature/a"));
+    // Given the branch instead, the same holds.
+    var branch = world.Assign(world.Builder(Third, "feature/e"));
+    Done(world.Broker.Withdraw(Owner, branch.AssignmentId));
+    world.Assign(world.Builder(Third, "feature/f", life: TimeSpan.FromHours(1)));
+    world.Clock.Advance(TimeSpan.FromHours(2));
+    await Refused(world.Pull(Human, "feature/e"));
+    await Refused(world.Pull(Human, "feature/f"));
+    // A branch of the same name in a fork is another branch, and a number that is no pull request is no work.
+    var fork = world.Pull(Human, "feature/d");
+    fork.HeadRepository = 9999;
+    ByNumber(fork);
+    world.Assign(world.Builder(Third, branch: null, issue: null) with { PullRequest = 9000 });
+    // But if GitHub cannot say what an earlier one was, there is no review.
+    var asked = world.Assign(world.Reviewer(other.Number, Third));
+    world.GitHub.Before = (seen, _) => Task.FromResult(seen.Path.EndsWith("/pulls/" + withdrawn.Number, StringComparison.Ordinal) ? FakeGitHub.Respond(503, "{}") : null);
+    Code(await world.Review(asked, ReviewVerdict.Approve), Codes.Unavailable);
+    That(world.GitHub.Writes.Length == 0, "a review went out on an unanswered question");
+    world.GitHub.Before = null;
+    Done(await world.Review(asked, ReviewVerdict.Approve));
+    // Someone else may review the pull request this agent was given.
+    Done(await world.Review(world.Assign(world.Reviewer(withdrawn.Number)), ReviewVerdict.Approve));
+
+    // A grant of an earlier enrolment counts too, and having reviewed a pull request is not having built it.
+    ByNumber(superseded);
+    Done(world.Broker.Enrol(Owner, world.Enrolment(Third, world.ThirdApp, AgentRoles.Reviewer, revision: 2)));
+    int before = world.GitHub.Writes.Length;
+    Code(await world.Review(world.Assign(world.Reviewer(superseded.Number, Third, revision: 2)), ReviewVerdict.Approve), Codes.SelfReview);
+    That(world.GitHub.Writes.Length == before, "an earlier enrolment's work was reviewed by its builder");
+    other.Sha = Head2;
+    Done(await world.Review(world.Assign(world.Reviewer(other.Number, Third, revision: 2)), ReviewVerdict.Approve, Head2));
 }
 
 static async Task AHeadThatMovesDuringAReviewIsReported()
@@ -739,7 +799,10 @@ static async Task AnAnswerThatIsNotWhatWasAskedIsMismatched()
         ("pull", Codes.EffectMismatch, b => b["base"]!["ref"] = "develop"),
         ("review", Codes.EffectMismatch, b => b["commit_id"] = Head2),
         ("review", Codes.EffectMismatch, b => b["state"] = "APPROVED"),
-        ("review", Codes.EffectMismatch, b => b["user"] = null)
+        ("review", Codes.EffectMismatch, b => b["user"] = null),
+        // Nothing says that it was submitted.
+        ("review", Codes.EffectMismatch, b => b["submitted_at"] = null),
+        ("review", Codes.EffectMismatch, b => b.Remove("submitted_at"))
     ];
     foreach (var (kind, code, edit) in cases)
     {
@@ -901,6 +964,230 @@ static async Task OnlyTheAgentsOwnMarkerCounts()
     Code(await world.Comment(work, "hello"), Codes.OperationUnknown, BrokerStatus.Unknown);
     world.Widgets.Comments.Add(new(4, 7, world.CodexApp.Bot, body + "\r\n", world.Clock.GetUtcNow()));
     That(Done(await world.Comment(work, "hello")).GitHubId == 4, "the agent's own write was not recognised");
+}
+
+static async Task ARetargetedDraftIsStillFound()
+{
+    foreach (string change in new[] { "retargeted", "retargeted and closed", "retargeted among many" })
+    {
+        using var world = new World();
+        world.Widgets.Branches["release"] = Main;
+        var work = world.Assign(world.Builder());
+        world.GitHub.After = (seen, _) => seen.Method == "POST" && seen.App is not null ? throw new HttpRequestException("reset") : Task.FromResult<HttpResponseMessage?>(null);
+        var lost = await world.Draft(work);
+        Code(lost, Codes.OperationUnknown, BrokerStatus.Unknown);
+        world.GitHub.After = null;
+        var pull = world.Widgets.Pulls.Single();
+        pull.Base = "release";
+        if (change == "retargeted and closed") pull.State = "closed";
+        // More than one page of a branch's pull requests is read to the end, not refused.
+        if (change == "retargeted among many")
+        {
+            world.Widgets.Pulls.Remove(pull);
+            for (int i = 0; i < 60; i++) world.Pull(Human).State = "closed";
+            world.Widgets.Pulls.Add(pull);
+        }
+        int pulls = world.Widgets.Pulls.Count;
+        // The list cannot be read to the end: still unknown, however old.
+        world.Clock.Advance(TimeSpan.FromSeconds(121));
+        world.GitHub.Before = (seen, _) => Task.FromResult(seen.Path.Contains("/pulls?") ? FakeGitHub.Respond(503, "{}") : null);
+        Code(await world.Broker.ReconcileAsync(Codex, lost.Value!.OperationId), Codes.OperationUnknown, BrokerStatus.Unknown);
+        world.GitHub.Before = null;
+        world.Reopen();
+        // It is there, but no longer what was asked for. That is for the owner, and nothing is sent again.
+        var found = await world.Broker.ReconcileAsync(Codex, lost.Value.OperationId);
+        Code(found, Codes.EffectMismatch, BrokerStatus.Mismatched);
+        That(found.Value!.Number == pull.Number, change + ": the pull request found is not named");
+        Code(await world.Draft(work), Codes.EffectMismatch, BrokerStatus.Mismatched);
+        world.Reopen();
+        Code(await world.Draft(work), Codes.EffectMismatch, BrokerStatus.Mismatched);
+        Code(await world.Draft(work, title: "Another"), Codes.OperationConflict);
+        That(world.Widgets.Pulls.Count == pulls && world.GitHub.Requests.Count(r => r.Method == "POST" && r.App is not null) == 1, change + ": opened twice");
+    }
+
+    // Given up, then retargeted, then submitted again: the look before sending finds it as well.
+    using var late = new World();
+    late.Widgets.Branches["release"] = Main;
+    var job = late.Assign(late.Builder());
+    string body = "";
+    late.GitHub.Before = (seen, _) =>
+    {
+        if (seen.Method != "POST" || seen.App is null) return Task.FromResult<HttpResponseMessage?>(null);
+        body = JsonNode.Parse(seen.Body)!["body"]!.GetValue<string>();
+        throw new HttpRequestException("reset");
+    };
+    Code(await late.Draft(job), Codes.OperationUnknown, BrokerStatus.Unknown);
+    late.GitHub.Before = null;
+    late.Clock.Advance(TimeSpan.FromSeconds(121));
+    // Truly absent: reported once, and then it may be submitted again.
+    Code(await late.Draft(job), Codes.OperationNotPerformed);
+    late.GitHub.AddPull(late.Widgets, late.CodexApp.Bot, "feature/x", "release", Head1, "Add x", body);
+    Code(await late.Draft(job), Codes.EffectMismatch, BrokerStatus.Mismatched);
+    That(late.GitHub.Writes.Length == 0, "a late draft was doubled");
+
+    using var absent = new World();
+    var fresh = absent.Assign(absent.Builder());
+    absent.GitHub.Before = (seen, _) => seen.Method == "POST" && seen.App is not null ? throw new HttpRequestException("reset") : Task.FromResult<HttpResponseMessage?>(null);
+    Code(await absent.Draft(fresh), Codes.OperationUnknown, BrokerStatus.Unknown);
+    absent.GitHub.Before = null;
+    absent.Clock.Advance(TimeSpan.FromSeconds(121));
+    Code(await absent.Draft(fresh), Codes.OperationNotPerformed);
+    Done(await absent.Draft(fresh));
+    That(absent.Widgets.Pulls.Count == 1, "a draft that never happened could not be opened");
+}
+
+static async Task ANewAssignmentDoesNotRepeatAWrite()
+{
+    Task<HttpResponseMessage?> Pass() => Task.FromResult<HttpResponseMessage?>(null);
+    // A review of one head by one agent is given once, whichever assignment asks and however the first one ended.
+    foreach (bool answered in new[] { true, false })
+        foreach (bool withdrawn in new[] { true, false })
+            foreach (var verdict in new[] { ReviewVerdict.Approve, ReviewVerdict.RequestChanges })
+            {
+                using var world = new World();
+                world.Pull();
+                Done(world.Broker.Enrol(Owner, world.Enrolment(Third, world.ThirdApp, AgentRoles.Reviewer)));
+                var first = world.Assign(world.Reviewer(40));
+                if (!answered) world.GitHub.After = (seen, _) => seen.Method == "POST" && seen.App is not null ? throw new HttpRequestException("reset") : Pass();
+                var given = await world.Review(first, ReviewVerdict.Approve);
+                That(given.Status == (answered ? BrokerStatus.Done : BrokerStatus.Unknown), "the first review");
+                world.GitHub.After = null;
+                if (withdrawn) Done(world.Broker.Withdraw(Owner, first.AssignmentId));
+                world.Reopen();
+                var second = world.Assign(world.Reviewer(40));
+                int calls = world.GitHub.Calls;
+                Code(await world.Review(second, verdict), Codes.OperationConflict);
+                That(world.GitHub.Calls == calls, "a review that cannot be sent asked GitHub");
+                // The first one can still be settled, by its id or by asking for it again, and then still holds the place.
+                Done(await (withdrawn ? world.Broker.ReconcileAsync(Claude, given.Value!.OperationId) : world.Review(first, ReviewVerdict.Approve)));
+                Code(await world.Review(second, verdict), Codes.OperationConflict);
+                That(world.Widgets.Pulls[0].Reviews.Count == 1, "one head was reviewed twice by one agent");
+                // Another reviewer, another pull request and another head are not affected.
+                Done(await world.Review(world.Assign(world.Reviewer(40, Third)), verdict));
+                Done(await world.Review(world.Assign(world.Reviewer(world.Pull(head: "feature/y").Number)), verdict));
+                world.Widgets.Pulls[0].Sha = Head2;
+                Done(await world.Review(second, verdict, Head2));
+                That(world.GitHub.Writes.Length == 4, string.Join("; ", world.GitHub.Writes));
+            }
+
+    // A lost write of any kind stands in the way of the same one under a new assignment until it is settled.
+    foreach (string kind in new[] { "claim", "comment", "pull", "review" })
+        foreach (bool arrives in new[] { true, false })
+        {
+            using var world = new World();
+            if (kind == "review") world.Pull();
+            Assignment New() => world.Assign(kind == "review" ? world.Reviewer(40) : world.Builder());
+            Task<BrokerResult<OperationReceipt>> Act(Assignment work) => kind switch
+            {
+                "claim" => world.Broker.ClaimAsync(Codex, new(work.AssignmentId, work.Digest)), "comment" => world.Comment(work, "hello"),
+                "pull" => world.Draft(work), _ => world.Review(work, ReviewVerdict.Approve)
+            };
+            string body = "";
+            world.GitHub.Before = (seen, _) =>
+            {
+                if (seen.Method != "POST" || seen.App is null) return Pass();
+                body = JsonNode.Parse(seen.Body)!["body"]!.GetValue<string>();
+                throw new HttpRequestException("reset");
+            };
+            var first = New();
+            var lost = await Act(first);
+            Code(lost, Codes.OperationUnknown, BrokerStatus.Unknown);
+            world.GitHub.Before = null;
+            Done(world.Broker.Withdraw(Owner, first.AssignmentId));
+            world.Reopen();
+            var second = New();
+            Code(await Act(second), Codes.OperationConflict);
+            world.Clock.Advance(TimeSpan.FromSeconds(121));
+            Code(await Act(second), Codes.OperationConflict);
+            Code(await world.Broker.ReconcileAsync(new(first.AgentId), lost.Value!.OperationId), Codes.OperationNotPerformed);
+            That(world.GitHub.Writes.Length == 0, kind + ": sent before the first was settled");
+            if (arrives)
+            {
+                // Given up, and only then does it show up: the look before sending goes by what was done, not by the assignment.
+                switch (kind)
+                {
+                    case "pull": world.GitHub.AddPull(world.Widgets, world.CodexApp.Bot, "feature/x", "main", Head1, "Add x", body); break;
+                    case "review": world.GitHub.AddReview(world.Widgets.Pulls[0], world.ClaudeApp.Bot, "APPROVED", Head1, body); break;
+                    default: world.Widgets.Comments.Add(new(world.GitHub.NextId(), 7, world.CodexApp.Bot, body, world.Clock.GetUtcNow())); break;
+                }
+                Code(await Act(second), Codes.OperationConflict);
+                That(world.GitHub.Writes.Length == 0, kind + ": a late arrival was doubled");
+                That(Done(await world.Broker.ReconcileAsync(new(first.AgentId), lost.Value.OperationId)).State == OperationState.Done, kind + ": the late arrival was not recorded");
+            }
+            else
+            {
+                Done(await Act(second));
+                That(world.GitHub.Writes.Length == 1, kind + ": a write that never happened could not be made again");
+            }
+        }
+
+    // A review GitHub rejected was not given, so another one of the same head can be.
+    using var rejected = new World();
+    rejected.Pull();
+    rejected.GitHub.Before = (seen, _) => Task.FromResult(seen.Method == "POST" && seen.App is not null ? FakeGitHub.Respond(422, "{}") : null);
+    Code(await rejected.Review(rejected.Assign(rejected.Reviewer(40)), ReviewVerdict.Approve), Codes.Rejected);
+    rejected.GitHub.Before = null;
+    Done(await rejected.Review(rejected.Assign(rejected.Reviewer(40)), ReviewVerdict.RequestChanges));
+
+    // A lost draft of one branch is no obstacle to another branch.
+    using var branches = new World();
+    branches.Widgets.Branches["feature/y"] = Head2;
+    branches.GitHub.Before = (seen, _) => seen.Method == "POST" && seen.App is not null ? throw new HttpRequestException("reset") : Pass();
+    Code(await branches.Draft(branches.Assign(branches.Builder())), Codes.OperationUnknown, BrokerStatus.Unknown);
+    branches.GitHub.Before = null;
+    Done(await branches.Draft(branches.Assign(branches.Builder(branch: "feature/y")), Head2));
+
+    // The last look at the store is part of recording the intent, so an attempt that appears while GitHub is asked counts:
+    // one whose result is unknown, or one that was sent and never written down.
+    foreach (int state in new[] { 1, 4 })
+    {
+        using var between = new World();
+        between.Pull();
+        var (earlier, now) = (between.Assign(between.Reviewer(40)), between.Assign(between.Reviewer(40)));
+        between.GitHub.Before = (seen, _) =>
+        {
+            if (seen.Method == "GET" && seen.Path.EndsWith("/pulls/40", StringComparison.Ordinal))
+                between.Raw("INSERT INTO operations(operation_id, assignment_id, agent_id, kind, slot, number, head_sha, state, code, first_utc, sent_utc) VALUES " +
+                    $"('x', '{earlier.AssignmentId:D}', '{Claude.ActorId:D}', 5, 'review:{Head1}', 40, '{Head1}', {state}, 'x', '2026-12-20T09:00:00.0000000Z', '2026-12-20T09:00:00.0000000Z')");
+            return Pass();
+        };
+        Code(await between.Review(now, ReviewVerdict.Approve), Codes.OperationConflict);
+        That(between.GitHub.Writes.Length == 0, "a review was sent beside another");
+    }
+    // A comment the broker sent and could not write down stands in the way as well.
+    using var unwritten = new World();
+    var before = unwritten.Assign(unwritten.Builder());
+    unwritten.GitHub.After = (seen, _) =>
+    {
+        if (seen.Method == "POST" && seen.App is not null) unwritten.Raw("CREATE TRIGGER full BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT,'disk full'); END");
+        return Pass();
+    };
+    Code(await unwritten.Comment(before, "hello"), Codes.OperationUnknown, BrokerStatus.Unknown);
+    unwritten.GitHub.After = null;
+    unwritten.Raw("DROP TRIGGER full");
+    Code(await unwritten.Comment(unwritten.Assign(unwritten.Builder()), "hello"), Codes.OperationConflict);
+
+    // A finished claim or comment is no obstacle to a new assignment's own.
+    using var again = new World();
+    for (int i = 0; i < 2; i++)
+    {
+        var work = again.Assign(again.Builder());
+        Done(await again.Broker.ClaimAsync(Codex, new(work.AssignmentId, work.Digest)));
+        Done(await again.Comment(work, "hello"));
+    }
+    That(again.GitHub.Writes.Length == 4, "a new assignment could not say what an earlier one said");
+    // The store itself holds the rule, whatever the code above it does.
+    var rule = again.Assign(again.Reviewer(again.Pull().Number));
+    Done(await again.Review(rule, ReviewVerdict.Approve));
+    again.Close();
+    bool held = false;
+    try
+    {
+        again.Raw("INSERT INTO operations(operation_id, assignment_id, agent_id, kind, slot, number, head_sha, state, code, first_utc, sent_utc) " +
+            "SELECT 'x', assignment_id, agent_id, 5, 'elsewhere', number, head_sha, 1, 'x', first_utc, sent_utc FROM operations WHERE kind = 5");
+    }
+    catch (Microsoft.Data.Sqlite.SqliteException) { held = true; }
+    That(held, "the store took a second review of one head");
 }
 
 static async Task ConcurrentDuplicatesMakeOneWrite()
@@ -1132,6 +1419,39 @@ static async Task OutboundTextIsScreened()
     const string fine = "`token` is read twice, see src/A.cs:12.\r\n\tThe password field is empty \U0001F468\u200D\U0001F4BB. <!-- TODO --> https://github.com/acme/widgets/pull/40";
     Done(await world.Comment(work, fine));
     That(world.Widgets.Comments[0].Body.StartsWith(fine.Replace("\r\n", "\n"), StringComparison.Ordinal), "ordinary text was changed");
+}
+
+static async Task BranchNamesAreScreened()
+{
+    using var world = new World();
+    foreach (string leak in new[] { "ghs_9001_eyJhbGciOi.eyJpc3MiOi.c2lnbmF0dXJl", "ghp_" + new string('a', 36), "sk-" + new string('d', 24), "AKIA" + new string('E', 16) })
+    {
+        world.GitHub.Secrets.Add(leak);      // so that the check at the end looks for it in the store and the audit
+        foreach (var bad in new[] { world.Builder(branch: "feature/" + leak), world.Builder() with { BaseBranch = "release/" + leak } })
+        {
+            Code(world.Broker.Assign(Owner, bad, world.Approve(bad)), Codes.TextCredential);
+            Code(await world.Broker.ClaimAsync(Codex, new(bad.AssignmentId, bad.Digest)), Codes.AssignmentUnknown);
+            Code(await world.Draft(bad), Codes.AssignmentUnknown);
+        }
+        var enrolment = world.Enrolment(Third, world.ThirdApp, AgentRoles.Builder);
+        Code(world.Broker.Enrol(Owner, enrolment with { ClientId = leak }), Codes.EnrolmentInvalid);
+        // A person's branch can be called anything. An agent that reads the pull request is not shown such a name.
+        var pull = world.GitHub.AddPull(world.Widgets, Human, "feature/" + leak, "release/" + leak, Head1);
+        var view = await world.Broker.ReadPullRequestAsync(Codex, pull.Number);
+        That(Done(view) is { HeadBranch: "[withheld: credential-like text]", BaseBranch: "[withheld: credential-like text]" } && !view.ToString().Contains(leak), "a branch name passed a credential on");
+        // It is compared as it is, so the review itself works.
+        Done(await world.Review(world.Assign(world.Reviewer(pull.Number)), ReviewVerdict.Comment));
+    }
+    That(world.GitHub.Writes.Length == 4 && world.GitHub.Requests.All(r => !r.Path.Contains("ghs_") && !r.Body.Contains("ghs_9001_eyJhbGciOi")), "a branch name was published");
+    // Ordinary names, some of them close to one, are left alone.
+    foreach (string name in new[] { "feature/x", "feature/C33-github-agent-identity", "claude/jolly-euler-5rpwkl", "feature/task-list_v1.2" })
+    {
+        world.Widgets.Branches[name] = Head1;
+        var work = world.Assign(world.Builder(branch: name));
+        Done(await world.Broker.ClaimAsync(Codex, new(work.AssignmentId, work.Digest)));
+        That(world.Widgets.Comments[^1].Body.Contains($"Branch `{name}` into `main`."), "an ordinary branch name was changed");
+        That(Done(await world.Broker.ReadPullRequestAsync(Codex, world.Pull(Human, name).Number)) is { BaseBranch: "main" } view && view.HeadBranch == name, "an ordinary branch name was withheld");
+    }
 }
 
 static async Task ReadsAreBoundedAndMarkedUntrusted()

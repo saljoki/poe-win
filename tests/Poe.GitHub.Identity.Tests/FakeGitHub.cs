@@ -41,7 +41,7 @@ internal sealed class FakePull
     public required string Title { get; init; }
     public required string Body { get; init; }
     public required string Head { get; init; }
-    public required string Base { get; init; }
+    public required string Base { get; set; }
     public required string Sha { get; set; }
     public Account? Author { get; set; }
     public long? HeadRepository { get; set; }
@@ -260,7 +260,7 @@ internal sealed partial class FakeGitHub(TimeProvider clock) : HttpMessageHandle
         if (rest == "pulls" && method == "GET")
         {
             var (_, r) = Needs("pull_requests:read");
-            return (200, Page(r.Pulls.Where(p => query["head"] == name.Split('/')[0] + ":" + p.Head && query["base"] == p.Base).Select(p => PullJson(r, p))));
+            return (200, Page(r.Pulls.Where(p => query["head"] == name.Split('/')[0] + ":" + p.Head && query.GetValueOrDefault("base", p.Base) == p.Base).Select(p => PullJson(r, p))));
         }
         if (rest == "pulls" && method == "POST")
         {

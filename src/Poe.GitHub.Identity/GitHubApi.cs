@@ -118,14 +118,9 @@ internal sealed class GitHubApi(HttpMessageHandler transport, TimeSpan timeout, 
         return pull;
     }
 
-    // Every pull request ever opened from this branch into this base. One short page: the caller needs one of a very few.
-    public async Task<List<Pull>> PullsFromAsync(Enrolment agent, SecretValue token, string branch, string baseBranch, CancellationToken cancellation)
-    {
-        string head = agent.Owner + ":" + Uri.EscapeDataString(branch), into = Uri.EscapeDataString(baseBranch);
-        using var body = await GetAsync(agent, token, $"{Repo(agent)}/pulls?state=all&head={head}&base={into}&per_page={PageSize}", cancellation).ConfigureAwait(false);
-        var rows = Rows(body.RootElement).Select(PullOf).ToList();
-        return rows.Count < PageSize ? rows : throw new Refusal(Codes.TooLarge);
-    }
+    // Every pull request ever opened from this branch, whatever it goes into now: anyone with access can change the base.
+    public Task<List<Pull>> PullsFromAsync(Enrolment agent, SecretValue token, string branch, CancellationToken cancellation) =>
+        PagesAsync(agent, token, $"{Repo(agent)}/pulls?state=all&head={agent.Owner}:{Uri.EscapeDataString(branch)}&per_page={PageSize}", PullOf, cancellation);
 
     public Task<List<Review>> ReviewsAsync(Enrolment agent, SecretValue token, int number, CancellationToken cancellation) =>
         PagesAsync(agent, token, $"{Repo(agent)}/pulls/{number}/reviews?per_page={PageSize}", ReviewOf, cancellation);

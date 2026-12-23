@@ -43,6 +43,8 @@ public sealed record Assignment(
             !Names.Repository(Repository) || Issue is < 1 || PullRequest is < 1 || !Names.Digest(PlanDigest) ||
             MaxWrites is < 1 or > WriteCeiling || ExpiresUtc.Offset != TimeSpan.Zero)
             throw new Refusal(Codes.AssignmentInvalid);
+        // The claim publishes both names, and the store and its audit keep them.
+        if (Branch is not null && (TextRules.LooksSecret(Branch) || TextRules.LooksSecret(BaseBranch!))) throw new Refusal(Codes.TextCredential);
     }
 }
 

@@ -64,7 +64,8 @@ internal static class Names
     static readonly Regex Hex64 = Exactly("[0-9a-f]{64}");
     static Regex Exactly(string pattern) => new(@"\A(?:" + pattern + @")\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    public static bool ClientId(string? value) => value is not null && Client.IsMatch(value);
+    // A client id is public. A token pasted in its place would be kept in the store.
+    public static bool ClientId(string? value) => value is not null && Client.IsMatch(value) && !TextRules.LooksSecret(value);
     public static bool BotLogin(string? value) => value is not null && Bot.IsMatch(value);
     public static bool Sha(string? value) => value is not null && Hex40.IsMatch(value);
     public static bool Digest(string? value) => value is not null && Hex64.IsMatch(value);

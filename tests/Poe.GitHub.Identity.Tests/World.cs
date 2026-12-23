@@ -153,7 +153,7 @@ internal sealed class World : IDisposable
     [
         new(@"^GET /app/installations/\d+$"), new(@"^POST /app/installations/\d+/access_tokens$"), new(@"^GET /users/poe-[a-z]+%5Bbot%5D$"),
         new(@"^GET /repos/acme/widgets/git/ref/heads/[a-z]+/[A-Za-z0-9._/-]+$"), new(@"^GET /repos/acme/widgets/pulls/\d+$"), new(@"^GET /repos/acme/widgets/pulls/\d+/reviews\?per_page=50&page=\d+$"),
-        new(@"^GET /repos/acme/widgets/pulls\?state=all&head=acme:feature%2F[a-z0-9]+&base=main&per_page=50$"),
+        new(@"^GET /repos/acme/widgets/pulls\?state=all&head=acme:feature%2F[a-z0-9]+(?:&base=main)?&per_page=50(?:&page=\d+)?$"),
         new(@"^GET /repos/acme/widgets/issues/\d+/comments\?per_page=50&since=[0-9TZ:-]+&page=\d+$"),
         new(@"^GET /repos/acme/widgets/commits/[0-9a-f]{40}/(?:status|check-runs)\?per_page=100$"),
         new(@"^POST /repos/acme/widgets/issues/\d+/comments$"), new(@"^POST /repos/acme/widgets/pulls$"), new(@"^POST /repos/acme/widgets/pulls/\d+/reviews$")
