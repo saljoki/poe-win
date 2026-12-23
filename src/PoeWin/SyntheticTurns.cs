@@ -9,7 +9,7 @@ namespace PoeWin;
 // C15 owns each claim, visible context and settlement. C18 supplies the slot order.
 internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy mode,
     SyntheticTurnAuthority authority, TimeProvider clock, Func<SyntheticToolTurn>? openTools = null,
-    SyntheticConnector? connector = null, Action<int>? beforeConnectorRead = null) : IPeerPolicy
+    SyntheticConnector? connector = null) : IPeerPolicy
 {
     // All that a synthesis turn may read: its brief through room_message, and one connector page.
     internal const int MaxToolCalls = 2;
@@ -93,7 +93,6 @@ internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy m
         }
         if (connector is not null && planner)
         {
-            beforeConnectorRead?.Invoke(toolCalls);
             var page = await connector.ReadAsync(request, toolCalls, claimVersion, () => log.State.Version, cancellation);
             request = request with { Context = request.Context with { Messages = request.Context.Messages.Add(page) } };
         }

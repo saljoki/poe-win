@@ -3,6 +3,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Web;
+using Poe.Connectors;
 using Poe.Contracts;
 using PoeWin;
 
@@ -38,14 +39,14 @@ internal static class ConnectorHostChecks
         var pin = peer.GetCertHashString(HashAlgorithmName.SHA256);
         var owner = new Caller(new Guid(Convert.FromHexString(pin).AsSpan(0, 16)));
         SyntheticDispatchContext? synthesis = null;
-        var used = new List<int>();
+        var asked = new List<ConnectorQueryRequest>();
         async Task<(WorkspaceOverview Overview, string Text, List<TurnRequest> Turns, string[] Files)> Exercise(string folder, RoomsPilot.FeatureOptions features)
         {
             string data = Path.Combine(root, folder);
             var turns = new List<TurnRequest>();
             await using var host = await RoomsPilot.BuildAsync(new(true, 18741, server.GetCertHashString(HashAlgorithmName.SHA256), pin,
                 ConfigVersion: 2, Features: features), server, data, syntheticHooks: new(Decorate: inner => new Watched(inner, turns),
-                BeforeDispatch: context => { if (context.Purpose == TurnPurpose.Synthesis) synthesis = context; }, BeforeConnectorRead: used.Add));
+                BeforeDispatch: context => { if (context.Purpose == TurnPurpose.Synthesis) synthesis = context; }, BeforeConnectorQuery: asked.Add));
             var workspace = (SyntheticWorkspace)host.Services.GetRequiredService<IWorkspaceProvider>();
             return (await workspace.GetOverviewAsync(owner, default), workspace.ReadSynthesis(owner), turns,
                 [.. Directory.EnumerateFiles(data).Select(f => Path.GetFileName(f)).Order(StringComparer.Ordinal)]);
@@ -83,7 +84,7 @@ internal static class ConnectorHostChecks
             Check(all.Overview.Rooms.Single().State == "completed" && all.Text.Contains(SyntheticConnector.Read, StringComparison.Ordinal) &&
                 all.Text.EndsWith(SyntheticSavedSessions.Continued, StringComparison.Ordinal), "the connector works beside every other synthetic extension");
 
-            Check(used.SequenceEqual([0, 1]), "policy is told of the brief that the same turn read through room_message, and of nothing without it");
+            Check(asked.Select(q => (q.ToolCallsUsedInTurn, q.MaxToolCallsInTurn, q.BudgetMaxToolCalls)).SequenceEqual([(0, 2, 2), (1, 2, 2)]), "policy is told of the brief that the same turn read through room_message, and of nothing without it");
 
             await Refusals(owner, synthesis!, planner);
         }
