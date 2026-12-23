@@ -1,21 +1,28 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Net;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
 using Poe.Collaboration.Channels;
+using Poe.Contracts;
 
 namespace PoeWin;
 
 // PoeWin.exe rooms-channel ...: the local operator's steps for a Rooms chat channel, from an elevated console. They print
-// fixed codes and the one-time enrollment code, never a credential, phone number or Telegram ID.
+// fixed codes and the one-time enrollment code, never a credential, phone number or Telegram ID. Only approve prints more:
+// the message, and the last digits of the ID it would go to.
 internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore secrets, Func<ReservedLanes> reserved, TextWriter output,
-    Func<ChannelSecret?> readSecret, bool live, HttpMessageHandler? handler = null, TimeProvider? clock = null)
+    Func<ChannelSecret?> readSecret, bool live, HttpMessageHandler? handler = null, TimeProvider? clock = null,
+    Func<Guid, long, CancellationToken, Task<Message?>>? readMessage = null, Func<bool>? confirm = null)
 {
     internal const string Usage = """
         Usage: PoeWin rooms-channel status
                PoeWin rooms-channel store|bind|pause|resume|revoke telegram|whatsapp
                PoeWin rooms-channel allow telegram|whatsapp <short-name> <room-id> <days 1-30> [--status]
                PoeWin rooms-channel deny telegram|whatsapp <short-name>
+               PoeWin rooms-channel approve telegram|whatsapp <short-name> <message-number>
         """;
     readonly TimeProvider clock = clock ?? TimeProvider.System;
 
@@ -23,23 +30,38 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
     {
         // A wrong command never reaches the Rooms files.
         if (!Known(args)) { Console.Error.WriteLine(Usage); return 2; }
+        bool approving = args[0] == "approve";
+        // Consent needs a person who has seen the message.
+        if (approving && (Console.IsInputRedirected || Console.IsOutputRedirected)) { Console.Error.WriteLine("Approve a message at the console; redirected input or output is refused."); return 1; }
         var files = ChannelFiles.ForAdministrator(Path.Combine(home, "rooms"));
         using var stop = new CancellationTokenSource();
         // Only binding waits for the provider. Elsewhere Ctrl+C ends the process as usual.
         ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
         if (args[0] == "bind") Console.CancelKeyPress += cancel;
+        Encoding? usual = null;
         try
         {
+            if (approving)
+            {
+                // The usual console encoding replaces characters it does not have, and the operator must see the real text.
+                usual = Console.OutputEncoding;
+                Console.OutputEncoding = Encoding.UTF8;
+            }
             return await new ChannelCommands(files, ChannelSecretFiles.ForWindows(files.Secrets, files.CheckControlled), () => Lanes(home, Notifier.Unprotect),
-                Console.Out, ReadSecret, RoomsChannels.LiveApproved).ExecuteAsync(args, stop.Token);
+                Console.Out, ReadSecret, RoomsChannels.LiveApproved, readMessage: (room, number, ct) => ReadMessageAsync(files, room, number, ct),
+                confirm: () => Console.ReadLine() == "yes").ExecuteAsync(args, stop.Token);
         }
         catch (OperationCanceledException) { Console.Error.WriteLine("Cancelled."); return 1; }
-        finally { Console.CancelKeyPress -= cancel; }
+        finally
+        {
+            Console.CancelKeyPress -= cancel;
+            if (usual is not null) Console.OutputEncoding = usual;
+        }
     }
 
     static bool Known(string[] args) => args is ["status"] ||
         args is [_, "telegram" or "whatsapp", ..] && args is ["store" or "bind" or "pause" or "resume" or "revoke", _] or ["deny", _, _]
-            or ["allow", _, _, _, _] or ["allow", _, _, _, _, "--status"];
+            or ["approve", _, _, _] or ["allow", _, _, _, _] or ["allow", _, _, _, _, "--status"];
 
     internal async Task<int> ExecuteAsync(string[] args, CancellationToken cancellation = default)
     {
@@ -54,12 +76,13 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
             // New grant IDs end the current selection, even if the host sees no message before the channel is resumed.
             ("pause", []) => Change(channel, entry => entry with
             {
-                Paused = true, Rooms = [.. entry.Rooms.Select(r => r with { GrantId = Guid.NewGuid() })]
+                Paused = true, Rooms = [.. entry.Rooms.Select(r => r with { GrantId = Guid.NewGuid(), Approval = null })]
             }, "paused"),
             ("resume", []) => Change(channel, entry => entry with { Paused = false }, "resumed; select the room again"),
             ("allow", [var alias, var room, var days]) => Allow(channel, alias, room, days, false),
             ("allow", [var alias, var room, var days, "--status"]) => Allow(channel, alias, room, days, true),
             ("deny", [var alias]) => Deny(channel, alias),
+            ("approve", [var alias, var number]) => await ApproveAsync(channel, alias, number, cancellation),
             _ => Help()
         };
     }
@@ -126,6 +149,73 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         return Change(channel, entry => entry with { Rooms = [.. entry.Rooms.Where(r => r.Alias != alias)] }, "denied");
     }
 
+    // Consent for one message to leave this machine. The operator sees the exact text and the phone first, and the
+    // approval fits only those. The host checks everything again when the phone asks.
+    async Task<int> ApproveAsync(ChatChannel channel, string alias, string number, CancellationToken cancellation)
+    {
+        if (!long.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out long sequence) || sequence is < 1 or > Wire.MaxExactInteger) return Help();
+        if (files.Load().Find(channel) is not { } entry) return Say(channel, "not-enrolled", false);
+        if (entry.Paused) return Say(channel, "paused; resume first", false);
+        if (entry.Rooms.FirstOrDefault(r => r.Alias == alias && r.ExpiresUtc > clock.GetUtcNow()) is not { } room) return Say(channel, "room-not-allowed", false);
+        Message? message;
+        try { message = readMessage is null ? null : await readMessage(room.RoomId, sequence, cancellation); }
+        catch (Exception e) when (e is HttpRequestException or ContractException) { return Say(channel, "rooms-unavailable; start the Rooms host", false); }
+        if (message is null || !RoomChannel.Showable(message, room.RoomId, sequence)) return Say(channel, "no-such-message, or not one a phone may receive", false);
+        if (SecretScreen.Matches(SecretScan.Matches, message.Content)) return Say(channel, "credential-refused", false);
+        string text = message.Content.Replace("\r\n", "\n");
+        // Text that would hide or reorder itself on the console cannot be approved by reading it.
+        if (!Pipeline.PlanTextSafe(text)) return Say(channel, "hidden-characters-refused", false);
+
+        output.WriteLine($"Message {sequence} of the room {alias}:");
+        // The bar keeps text in the message from passing for a line of this command.
+        foreach (string line in text.Split('\n')) output.WriteLine("  | " + line);
+        output.WriteLine($"It would go through {channel} to the phone bound on {entry.Enrollment.BoundUtc.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture)}, ID ending {entry.Enrollment.CreatorId[^Math.Min(3, entry.Enrollment.CreatorId.Length)..]}.");
+        output.WriteLine("It cannot be recalled, and the provider and the phone may keep it.");
+        output.Write("Type yes to approve sending it once: ");
+        if (confirm?.Invoke() != true) return Say(channel, "not-approved", false);
+
+        // The approval is for what was shown. A channel changed in the meantime needs a new look.
+        var settings = files.Load();
+        if (settings.Find(channel) is not { } current || current.Enrollment != entry.Enrollment || !current.Rooms.Contains(room))
+            return Say(channel, "changed; approve it again", false);
+        var approval = new ChannelApproval(Guid.NewGuid(), ChannelApproval.DigestOf(new(channel, entry.Enrollment.Account, entry.Enrollment.CreatorId), room.GrantId, message),
+            clock.GetUtcNow().Add(ChannelApproval.Lifetime));
+        // One approval at a time: a new one replaces the channel's last.
+        files.Save(settings.With(channel, current with { Rooms = [.. current.Rooms.Select(r => r with { Approval = r == room ? approval : null })] }));
+        return Say(channel, $"approved for {ChannelApproval.Lifetime.TotalMinutes:0} minutes; on the phone select {alias}, then send /room show {sequence}", true);
+    }
+
+    // The rooms data folder admits only the host account, so the operator reads a message as the browser does: from the
+    // running host, with the enrolled operator certificate.
+    static async Task<Message?> ReadMessageAsync(ChannelFiles files, Guid room, long sequence, CancellationToken cancellation)
+    {
+        var file = new FileInfo(files.Pilot);
+        files.Check(file);
+        var options = RoomsPilot.ReadOptions(file);
+        using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+        store.Open(OpenFlags.ReadOnly);
+        using var certificate = store.Certificates.FirstOrDefault(c => c.HasPrivateKey && OperatorConsole.Authorized(c, options.OperatorCertificate)) ??
+            throw new InvalidOperationException("The Rooms operator certificate is not in this account's Personal store.");
+        return await ReadMessageAsync(options, certificate, room, sequence, cancellation);
+    }
+
+    internal static async Task<Message?> ReadMessageAsync(RoomsPilot.Options options, X509Certificate2 certificate, Guid room, long sequence, CancellationToken cancellation)
+    {
+        using var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false, ClientCertificateOptions = ClientCertificateOption.Manual,
+            ServerCertificateCustomValidationCallback = (_, server, _, _) =>
+                string.Equals(server?.GetCertHashString(HashAlgorithmName.SHA256), options.ServerCertificate, StringComparison.OrdinalIgnoreCase) };
+        handler.ClientCertificates.Add(certificate);
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = Wire.MaxFrameBytes };
+        try
+        {
+            using var response = await client.GetAsync($"https://127.0.0.1:{options.Port}{RoomApi.Prefix}/rooms/{room:D}/messages?after={sequence - 1}&limit=1", cancellation);
+            if (response.StatusCode == HttpStatusCode.NotFound) return null;
+            response.EnsureSuccessStatusCode();
+            return Wire.Decode<Page<Message>>(await response.Content.ReadAsByteArrayAsync(cancellation)).Items.FirstOrDefault();
+        }
+        catch (OperationCanceledException e) when (!cancellation.IsCancellationRequested) { throw new HttpRequestException("The Rooms host did not answer.", e); }
+    }
+
     int Change(ChatChannel channel, Func<ChannelEntry, ChannelEntry> change, string done)
     {
         var settings = files.Load();
@@ -145,7 +235,8 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
             Say(channel, entry.Paused ? "enrolled, paused" : "enrolled", true);
             foreach (var room in entry.Rooms)
                 output.WriteLine($"  {room.Alias}: {(room.ExpiresUtc <= now ? "expired" : "until " + room.ExpiresUtc.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture))}" +
-                    (room.Status ? ", may send room status" : ""));
+                    (room.Status ? ", may send room status" : "") +
+                    (room.Approval is { } approval && approval.Live(now) ? $", one message approved until {approval.ExpiresUtc.ToString("HH:mm'Z'", CultureInfo.InvariantCulture)} unless it has been sent" : ""));
         }
         ChannelHealthReport? report;
         try

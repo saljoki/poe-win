@@ -1,19 +1,35 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Poe.Collaboration.Channels;
+using Poe.Contracts;
 
 namespace PoeWin;
 
+// The operator's consent to send one message to one phone, once. The digest names the phone, the room's grant and the
+// message with its text, so it fits nothing else and a new grant ends it. The host can only read it here: its own claim
+// of the delivery is what uses the approval up.
+internal sealed record ChannelApproval(Guid ApprovalId, string Digest, DateTimeOffset ExpiresUtc)
+{
+    internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(10);
+    // An expiry further away than an approval can last means a changed clock or file.
+    internal bool Live(DateTimeOffset now) => ExpiresUtc > now && ExpiresUtc - now <= Lifetime;
+    internal static string DigestOf(Destination destination, Guid grant, Message message) => Convert.ToHexStringLower(SHA256.HashData(
+        JsonSerializer.SerializeToUtf8Bytes(new[] { ChannelWorker.DestinationId(destination), grant.ToString("D"), message.RoomId.ToString("D"),
+            message.MessageId.ToString("D"), message.Sequence.ToString(CultureInfo.InvariantCulture), message.Content })));
+}
+
 // A room one phone may use, under the short name typed on the phone. Allowing it again issues a new grant, so the
 // creator must select the room again.
-internal sealed record ChannelRoom(string Alias, Guid RoomId, Guid GrantId, bool Status, DateTimeOffset ExpiresUtc);
+internal sealed record ChannelRoom(string Alias, Guid RoomId, Guid GrantId, bool Status, DateTimeOffset ExpiresUtc, ChannelApproval? Approval = null);
 internal sealed record ChannelEntry(ChannelEnrollmentRecord Enrollment, bool Paused, ImmutableArray<ChannelRoom> Rooms);
 
 // rooms\channels.json. It holds no credential, but it does hold the creator's phone or Telegram ID.
@@ -25,6 +41,7 @@ internal sealed record ChannelSettings(int Version, ImmutableArray<ChannelEntry>
     internal static readonly ChannelSettings Empty = new(1, []);
     static readonly Regex Alias = new(@"\A[a-z][a-z0-9-]{0,23}\z", RegexOptions.CultureInvariant);
     static readonly Regex Id = new(@"\A[1-9][0-9]{0,18}\z", RegexOptions.CultureInvariant);
+    static readonly Regex Digest = new(@"\A[0-9a-f]{64}\z", RegexOptions.CultureInvariant);
 
     internal ChannelEntry? Find(ChatChannel channel) => Channels.FirstOrDefault(c => c.Enrollment.Channel == channel);
     internal ChannelSettings With(ChatChannel channel, ChannelEntry? entry) =>
@@ -36,7 +53,9 @@ internal sealed record ChannelSettings(int Version, ImmutableArray<ChannelEntry>
             Enum.IsDefined(c.Enrollment.Channel) && c.Enrollment.Account == Account && c.Enrollment.InitialOffset >= 0 &&
             Id.IsMatch(c.Enrollment.AccountId ?? "") && Id.IsMatch(c.Enrollment.CreatorId ?? "") && c.Enrollment.AccountId != c.Enrollment.CreatorId &&
             !c.Rooms.IsDefault && c.Rooms.Length <= MaxRooms && c.Rooms.All(r => r is not null && Alias.IsMatch(r.Alias ?? "") &&
-                r.RoomId != Guid.Empty && r.GrantId != Guid.Empty && r.ExpiresUtc.Offset == TimeSpan.Zero) &&
+                r.RoomId != Guid.Empty && r.GrantId != Guid.Empty && r.ExpiresUtc.Offset == TimeSpan.Zero &&
+                (r.Approval is not { } approval || approval.ApprovalId != Guid.Empty && Digest.IsMatch(approval.Digest ?? "") &&
+                    approval.ExpiresUtc.Offset == TimeSpan.Zero)) &&
             c.Rooms.Select(r => r.Alias).Distinct().Count() == c.Rooms.Length &&
             c.Rooms.Select(r => r.RoomId).Distinct().Count() == c.Rooms.Length) &&
             Channels.Select(c => c.Enrollment.Channel).Distinct().Count() == Channels.Length;
@@ -70,6 +89,7 @@ internal sealed class ChannelFiles
         return new(rooms, HostAccount(new DirectoryInfo(rooms)));
     }
 
+    internal string Pilot => Path.Combine(rooms, "pilot.json");
     internal string Settings => Path.Combine(rooms, "channels.json");
     internal string Secrets => Path.Combine(rooms, "channel-secrets");
     internal string State => Path.Combine(rooms, "channels");

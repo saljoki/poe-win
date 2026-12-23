@@ -60,6 +60,7 @@ An administrator manages the channels from an elevated console on the Rooms mach
 | `PoeWin.exe rooms-channel bind telegram` | Shows a one-time code and binds the phone that sends it. Run it with the host stopped. Refused until a live account is approved |
 | `PoeWin.exe rooms-channel allow telegram <short-name> <room-id> <days> [--status]` | Lets that phone select one room and reply to it for 1 to 30 days. `--status` also lets it receive the room's state. Restart the host after adding a short name or moving one to another room; until then that name is refused |
 | `PoeWin.exe rooms-channel deny telegram <short-name>` | Removes one room at once |
+| `PoeWin.exe rooms-channel approve telegram <short-name> <message-number>` | Shows one message and, after you type `yes`, lets that phone ask for it once within ten minutes. See [Approve one message for a phone](#approve-one-message-for-a-phone) |
 | `PoeWin.exe rooms-channel pause telegram`, or `resume` | Refuses every command until resumed. A pause also ends the phone's room selection, so select the room again after resuming |
 | `PoeWin.exe rooms-channel revoke telegram` | Stop the host first. Removes the enrollment, then the credential and the polling position. Always available. `cursor-failed` means the position is still there: the host still runs, or a link or folder stands in place of the file or its folder. Nothing outside `channels` is touched. Clear the cause and run it again |
 | `PoeWin.exe rooms-channel status` | Shows the enrollment, allowed short names and the host's last report. No account, phone or room ID |
@@ -75,11 +76,25 @@ The files are all under that folder:
 
 | Path | Holds | Access |
 |---|---|---|
-| `channels.json` | Bound account and creator IDs, allowed rooms, expiry. No credential | SYSTEM and Administrators full, Rooms host read |
+| `channels.json` | Bound account and creator IDs, allowed rooms, expiry, and a digest of an approved message. No credential and no message text | SYSTEM and Administrators full, Rooms host read |
 | `channel-secrets` | One machine-DPAPI file per credential | SYSTEM and Administrators full, Rooms host read |
 | `channels` | Polling position, receipts, claims and `health.json` | SYSTEM and Administrators full, Rooms host modify |
 
-The host reads `channels.json` again for every decision, so pausing, denying or revoking applies to the next command. If it cannot read the file, it refuses the command. It copies each route's state, counters, last fault code and cooldown to `channels\health.json` every 30 seconds. The host account can write that file, so `status` prints it only if every value is one the host can produce; otherwise it prints `Host report: unreadable` and exits with an error. Message text is never sent to a phone: that needs a local approval step the host does not have. Keep the `channels` folder when you revoke. Its claims stop an old message from being posted twice.
+The host reads `channels.json` again for every decision, so pausing, denying or revoking applies to the next command. If it cannot read the file, it refuses the command. It copies each route's state, counters, last fault code and cooldown to `channels\health.json` every 30 seconds. The host account can write that file, so `status` prints it only if every value is one the host can produce; otherwise it prints `Host report: unreadable` and exits with an error. Keep the `channels` folder when you revoke. Its claims stop an old message from being posted twice, and an approved one from being sent twice.
+
+#### Approve one message for a phone
+
+Message text goes to a phone only after an approval at the console, one message at a time. Start the Rooms host first. Run the command from an elevated console whose account holds the operator certificate in its Personal store: the command reads the message from the running host with it, as the browser does.
+
+1. Find the message's number on the Rooms page, for example 12, and run `PoeWin.exe rooms-channel approve telegram pilot 12`. The command shows the whole text, the channel, when the phone was bound and the last three digits of its ID.
+2. Read it, then type `yes`. Anything else approves nothing. Redirected input or output is refused.
+3. Within ten minutes, send `/room select pilot` and then `/room show 12` from the phone. The host sends the text once, to that phone only.
+
+The command refuses a message that does not exist, is longer than 4,096 bytes, is addressed to one participant, looks like a credential, or contains hidden or reordering characters that the console would not show. It also refuses a paused channel and a room that is not allowed.
+
+The approval is stored in `channels.json`, which the host can read but not change, as a digest of the phone, the room's grant and the exact message. It fits no other message, text, phone or grant. Approving another message on the same channel replaces it. `pause`, `deny`, `revoke` or allowing the room again removes it. The host checks the message and the phone again before it sends.
+
+The host records the use of the approval in its own store before the provider gets the text. If the send fails, its answer is lost or the host stops at that moment, the host does not send it again. Look at the phone, then approve the message again if it did not arrive. `status` cannot see this record, so it shows an approval until it expires.
 
 ## Scheduler operation
 

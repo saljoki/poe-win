@@ -44,8 +44,8 @@ internal sealed record ChannelHooks(Func<ChannelEnrollmentRecord, string, IChann
     TimeProvider? Clock = null, TimeSpan? HealthInterval = null, TimeSpan? RetryDelay = null);
 
 // Mounts the enrolled chat channels on the Rooms host (#126, #119). Each channel is its own worker: it can select a room,
-// post the creator's words into it and, with a separate permission, send its status. Nothing here can start a room, approve
-// a turn, run a tool or send message text.
+// post the creator's words into it and, with a separate permission, send its status. It sends message text only for an
+// approval the operator gave at the console, once. Nothing here can start a room, approve a turn or run a tool.
 internal sealed class RoomsChannels : BackgroundService
 {
     // The owner's approval for a real Telegram or WhatsApp account. It changes only in a reviewed commit.
@@ -123,17 +123,23 @@ internal sealed class RoomsChannels : BackgroundService
         ChannelEntry? Current() => files.Load().Find(enrolled.Channel) is { Paused: false } entry && entry.Enrollment == enrolled ? entry : null;
         ChannelRoom? Room(Guid room) => Current()?.Rooms.FirstOrDefault(r => r.RoomId == room &&
             mounted.Rooms.Any(m => m.RoomId == room && m.Alias == r.Alias));
+        // While a room holds a live approval the phone may ask for a message, and the last line below decides whether it is
+        // that one. The worker reads the grant again just before it sends.
+        bool Approved(ChannelRoom room) => room.Approval?.Live(clock.GetUtcNow()) == true;
         string destination = ChannelWorker.DestinationId(new(enrolled.Channel, enrolled.Account, enrolled.CreatorId));
         return new(() => Current() is not null,
             (target, room) => target == destination && Room(room) is { } allowed
-                ? new ChannelGrant(allowed.GrantId, destination, room, allowed.Status
-                    ? [RoomPermission.Select, RoomPermission.Reply, RoomPermission.Status] : [RoomPermission.Select, RoomPermission.Reply], 1, allowed.ExpiresUtc)
+                ? new ChannelGrant(allowed.GrantId, destination, room, [RoomPermission.Select, RoomPermission.Reply,
+                    .. allowed.Status ? [RoomPermission.Status] : Array.Empty<RoomPermission>(),
+                    .. Approved(allowed) ? [RoomPermission.ShowMessage] : Array.Empty<RoomPermission>()], 1, allowed.ExpiresUtc)
                 : null,
-            room => Room(room) is { Status: true } allowed
+            room => Room(room) is { } allowed && (allowed.Status || Approved(allowed))
                 ? [new Grant(allowed.GrantId, new(room, null, null), ["network.egress"],
                     [new(ResourceKind.Destination, destination, ResourceEffect.Export)], PolicyVersion, 1, allowed.ExpiresUtc)]
                 : [],
-            SecretScan.Matches);
+            SecretScan.Matches,
+            (target, _, message) => Room(message.RoomId) is { Approval: { } approval } allowed &&
+                approval.Digest == ChannelApproval.DigestOf(target, allowed.GrantId, message) ? approval.ApprovalId : null);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stopping)

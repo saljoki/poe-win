@@ -42,9 +42,10 @@ public sealed record ChannelGrant(Guid GrantId, string DestinationId, Guid RoomI
 //   EgressGrants    the live C26/C28 grants for a room. Status or content leaves only under a room-wide grant carrying
 //                   network.egress and ResourceScope(Destination, destinationId, Export).
 //   ContainsSecret  the host's shared secret screen (SecretScan.Matches). Required.
-//   ApproveExport   local operator approval of one exact message for this destination. Default: none.
+//   ApproveExport   the ID of the local operator's approval of one exact message for this destination, or null. The worker
+//                   accepts an ID once, ever. Default: none.
 public sealed record ChannelPolicy(Func<bool> Enabled, Func<string, Guid, ChannelGrant?> Access, Func<Guid, IReadOnlyList<Grant>> EgressGrants,
-    Func<string, bool> ContainsSecret, Func<Destination, Caller, Message, bool>? ApproveExport = null);
+    Func<string, bool> ContainsSecret, Func<Destination, Caller, Message, Guid?>? ApproveExport = null);
 
 // One enrolled account. The store and receipt directory are protected, local and private to this account.
 public sealed record ChannelRoute(Destination Destination, Caller Operator, string ReceiptDirectory, string StorePath,
@@ -73,7 +74,7 @@ internal static class Bounded
 // Credential screening before anything enters a room from a channel or leaves through one. The host screen is
 // authoritative; these patterns add the transport credentials this package itself is near. A screen that throws or
 // cannot finish counts as a match.
-internal static class SecretScreen
+public static class SecretScreen
 {
     static readonly Regex Pattern = new(
         @"(?:^|[^0-9])[0-9]{5,16}:[A-Za-z0-9_-]{30,64}" +                     // Telegram bot token
@@ -81,7 +82,7 @@ internal static class SecretScreen
         @"|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|[Bb]earer\s+[A-Za-z0-9._~+/=-]{20,}|EAA[A-Za-z0-9]{40,}",   // EAA: Meta access token
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    internal static bool Matches(Func<string, bool> host, string text)
+    public static bool Matches(Func<string, bool> host, string text)
     {
         try { return Pattern.IsMatch(text) || host(text); }
         catch (Exception e) when (e is not OutOfMemoryException) { return true; }
@@ -109,6 +110,7 @@ public sealed class ChannelWorker : IDisposable
     readonly Dictionary<Guid, (Guid Grant, long Revision)> accessPins = [], egressPins = [];
     (Guid Room, Guid Grant, long Revision)? selectedPin;
     string? currentEvent;
+    (string Key, string Digest)? approved;
     readonly SemaphoreSlim gate = new(1);
     long handled, refused, faults, lastFaultTicks;
     volatile bool running;
@@ -187,7 +189,7 @@ public sealed class ChannelWorker : IDisposable
             Fault(); Audit(null, "worker.fault");
             return ChannelResult.Unavailable;
         }
-        finally { currentEvent = null; gate.Release(); }
+        finally { currentEvent = null; approved = null; gate.Release(); }
     }
 
     async Task<ChannelResult> Handle(InboundEvent inbound, CancellationToken cancellation)
@@ -259,11 +261,18 @@ public sealed class ChannelWorker : IDisposable
     {
         try
         {
-            return policy.ApproveExport is { } approve && !SecretScreen.Matches(policy.ContainsSecret, message.Content) &&
-                approve(destination, actor, message);
+            if (policy.ApproveExport is not { } approve || SecretScreen.Matches(policy.ContainsSecret, message.Content) ||
+                approve(destination, actor, message) is not { } approval || approval == Guid.Empty) return false;
+            string key = ApprovalKey(approval);
+            if (store.FindDelivery(key) is not null) { Audit(message.RoomId, "delivery.approval-used"); return false; }
+            approved = (key, Digest(message.Content));
+            return true;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
+
+    internal static string ApprovalKey(Guid approval) => Digest("approval:" + approval.ToString("D"));
+    static string Digest(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
     // The only outbound path. One claimed attempt per accepted event; a claimed but unfinished attempt is never resent.
     async Task SendAsync(Destination destination, string text, CancellationToken cancellation)
@@ -271,8 +280,10 @@ public sealed class ChannelWorker : IDisposable
         // Bound to the event being handled; the bridge sends only while handling one.
         string key = currentEvent ?? throw new InvalidOperationException("Unbound channel delivery");
         if (SecretScreen.Matches(policy.ContainsSecret, text)) { Audit(null, "delivery.secret-withheld"); throw new InvalidOperationException("Delivery withheld"); }
-        string digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-        // Throws if this event already has an attempt: an uncertain delivery is never repeated.
+        string digest = Digest(text);
+        // An approved message is claimed under its approval, so the write that allows the one attempt also uses the approval up.
+        if (approved is { } export && export.Digest == digest) key = export.Key;
+        // Throws if this event or approval already has an attempt: an uncertain delivery is never repeated.
         store.ClaimDelivery(key, route.Destination.Channel, digest, clock.GetUtcNow());
         bool sent = false;
         try
