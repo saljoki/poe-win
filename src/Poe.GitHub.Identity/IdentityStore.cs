@@ -235,14 +235,15 @@ internal sealed class IdentityStore : IDisposable
 
     // ---- Assignments ----
 
-    public void Assign(Assignment a, Guid approval, Guid owner, DateTimeOffset now) => Write(tx =>
+    // Kept with it is when the owner decided, which can be up to an hour before it arrives here. The audit has the arrival.
+    public void Assign(Assignment a, AssignmentApproval approval, Guid owner, DateTimeOffset now) => Write(tx =>
     {
         if (Current(a.AgentId, tx) is not { } agent) throw new Refusal(Codes.UnknownAgent);
         if (agent.Revoked) throw new Refusal(Codes.Revoked);
         if (agent.Enrolment.Revision != a.EnrolmentRevision) throw new Refusal(Codes.AssignmentSuperseded);
         if (agent.Enrolment.RepositoryId != a.RepositoryId || agent.Enrolment.Repository != a.Repository) throw new Refusal(Codes.WrongRepository);
         if (!agent.Enrolment.Roles.HasFlag(a.Role)) throw new Refusal(Codes.WrongRole);
-        if (Exists(tx, "SELECT 1 FROM assignments WHERE approval_id = $id", ("$id", Id(approval)))) throw new Refusal(Codes.ApprovalReplayed);
+        if (Exists(tx, "SELECT 1 FROM assignments WHERE approval_id = $id", ("$id", Id(approval.ApprovalId)))) throw new Refusal(Codes.ApprovalReplayed);
         if (Exists(tx, "SELECT 1 FROM assignments WHERE assignment_id = $id", ("$id", Id(a.AssignmentId)))) throw new Refusal(Codes.AssignmentDuplicate);
         // Two agents building the same branch would each publish the other's work as their own.
         if (a.Branch is not null && Exists(tx, """
@@ -253,11 +254,11 @@ internal sealed class IdentityStore : IDisposable
             INSERT INTO assignments(assignment_id, agent_id, revision, role, repository_id, repository, issue, branch, base_branch, pull,
                 plan_digest, max_writes, expires_utc, digest, approval_id, approved_by, approved_utc)
             VALUES ($id, $agent, $revision, $role, $repo, $name, $issue, $branch, $base, $pull,
-                $plan, $writes, $expires, $digest, $approval, $by, $now)
+                $plan, $writes, $expires, $digest, $approval, $by, $approved)
             """, ("$id", Id(a.AssignmentId)), ("$agent", Id(a.AgentId)), ("$revision", a.EnrolmentRevision), ("$role", (int)a.Role),
             ("$repo", a.RepositoryId), ("$name", a.Repository), ("$issue", a.Issue), ("$branch", a.Branch), ("$base", a.BaseBranch),
             ("$pull", a.PullRequest), ("$plan", a.PlanDigest), ("$writes", a.MaxWrites), ("$expires", Stamp(a.ExpiresUtc)),
-            ("$digest", a.Digest), ("$approval", Id(approval)), ("$by", Id(owner)), ("$now", Stamp(now)));
+            ("$digest", a.Digest), ("$approval", Id(approval.ApprovalId)), ("$by", Id(owner)), ("$approved", Stamp(approval.ApprovedUtc)));
         Audit(tx, owner, a.AgentId, "assign", null, "assignment:" + Id(a.AssignmentId), Codes.Ok, now);
     });
 

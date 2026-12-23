@@ -90,7 +90,7 @@ public sealed class GitHubIdentityBroker : IDisposable
         if (approval.ApprovedUtc + AssignmentApproval.Life <= Now) throw new Refusal(Codes.ApprovalExpired);
         if (assignment.ExpiresUtc <= Now) throw new Refusal(Codes.AssignmentExpired);
         if (assignment.ExpiresUtc > Now + Assignment.LongestLife) throw new Refusal(Codes.AssignmentInvalid);
-        db.Assign(assignment, approval.ApprovalId, owner.ActorId, Now);
+        db.Assign(assignment, approval, owner.ActorId, Now);
         return assignment;
     });
 
@@ -305,14 +305,15 @@ public sealed class GitHubIdentityBroker : IDisposable
             throw new Refusal(Codes.SelfReview);
         // Someone else may have opened a pull request for a branch this agent was given to build.
         if (builds.Any(b => b.Branch == pull.HeadBranch)) throw new Refusal(Codes.SelfReview);
-        // Or for the branch of an earlier pull request it was given by number, which only GitHub can say. One that GitHub does
-        // not show cannot be ruled out.
-        foreach (int number in builds.Select(b => b.Pull).OfType<int>().Distinct())
+        // Or the agent was given an earlier pull request from this branch by its number. GitHub lists every pull request ever
+        // opened from a branch, so one question covers all the numbers, whatever each of them turned out to be. A list that
+        // cannot be read to the end, or that lacks the one under review, is no answer.
+        if (builds.Any(b => (b.Pull ?? b.Issue) is not null))
         {
-            Pull built;
-            try { built = await api.PullAsync(agent, token, number, cancellation).ConfigureAwait(false); }
-            catch (Refusal none) when (none.Code == Codes.NotFound) { throw new Refusal(Codes.BuiltUnverified); }
-            if (built.HeadRepository == pull.HeadRepository && built.HeadBranch == pull.HeadBranch) throw new Refusal(Codes.SelfReview);
+            var siblings = await api.PullsFromAsync(agent, token, pull.HeadBranch, cancellation).ConfigureAwait(false);
+            if (siblings.All(s => s.Number != pull.Number)) throw new Refusal(Codes.BuiltUnverified);
+            if (siblings.Any(s => s.HeadRepository == pull.HeadRepository && builds.Any(b => b.Pull == s.Number || b.Issue == s.Number)))
+                throw new Refusal(Codes.SelfReview);
         }
         if (pull.HeadSha != op.HeadSha) throw new Refusal(Codes.StaleHead);
         return builds.Count;

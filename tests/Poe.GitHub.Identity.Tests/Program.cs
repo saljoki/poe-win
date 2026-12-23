@@ -731,36 +731,44 @@ static async Task AnAgentNeverReviewsWhatItWasGivenToBuild()
     world.Clock.Advance(TimeSpan.FromHours(2));
     await Refused(world.Pull(Human, "feature/e"));
     await Refused(world.Pull(Human, "feature/f"));
-    // Given as an issue: GitHub numbers issues and pull requests together, so this number can only mean the pull request.
+    // Given as an issue: GitHub numbers issues and pull requests together, so this number can only mean the pull request, and
+    // the next one from its branch is the same work.
     var asIssue = world.Pull(Human, "feature/g");
-    world.Assign(world.Builder(Third, branch: null, issue: asIssue.Number));
+    Done(world.Broker.Withdraw(Owner, world.Assign(world.Builder(Third, branch: null, issue: asIssue.Number)).AssignmentId));
+    world.Reopen();
     await Refused(asIssue);
-    // A branch of the same name in a fork is another branch.
+    asIssue.State = "closed";
+    await Refused(world.Pull(Human, "feature/g"));
+    // Also when the one it was given is far down a long list.
+    var busy = world.Pull(Human, "feature/h");
+    ByNumber(busy);
+    for (int i = 0; i < 60; i++) world.Pull(Human, "feature/h").State = "closed";
+    await Refused(world.Pull(Human, "feature/h"));
+    // None of these is this branch: one of the same name in a fork, an ordinary issue, and numbers GitHub never gave out.
     var fork = world.Pull(Human, "feature/d");
     fork.HeadRepository = 9999;
     ByNumber(fork);
-    // If GitHub cannot say what an earlier one was, there is no review: not of it, not of one from the same branch and not
-    // of any other, because nothing shows that they differ.
-    var successor = world.Pull(Human, "feature/a");
-    foreach (int status in new[] { 404, 410, 503 })
+    world.Assign(world.Builder(Third, branch: null, issue: 7));
+    world.Assign(world.Builder(Third, branch: null, issue: 9000) with { PullRequest = 9001 });
+    // Whether they are is GitHub's answer, and only a whole one counts: for this branch, with the pull request itself in it.
+    var asked = world.Assign(world.Reviewer(other.Number, Third));
+    foreach (var (answer, code) in new[] { (404, Codes.NotFound), (410, Codes.NotFound), (503, Codes.Unavailable), (200, Codes.BuiltUnverified) })
     {
-        string code = status == 503 ? Codes.Unavailable : Codes.BuiltUnverified;
-        int reads = 0;
-        world.GitHub.Before = (seen, _) => Task.FromResult(seen.Path.EndsWith("/pulls/" + withdrawn.Number, StringComparison.Ordinal) && reads++ >= 0 ? FakeGitHub.Respond(status, "{}") : null);
-        // The number the owner gave is enough by itself: GitHub is not asked, so its answer cannot matter.
+        world.GitHub.Before = (seen, _) => Task.FromResult(seen.Path.Contains("/pulls?") ? FakeGitHub.Respond(answer, "[]") : null);
+        Code(await world.Review(asked, ReviewVerdict.Approve), code);
+        // The number the owner gave is enough by itself, so nothing is asked and no answer can matter.
+        int calls = world.GitHub.Calls;
         await Refused(withdrawn);
-        That(reads == 0, "a pull request given by its number was looked up");
-        Code(await world.Review(world.Assign(world.Reviewer(successor.Number, Third)), ReviewVerdict.Approve), code);
-        Code(await world.Review(world.Assign(world.Reviewer(other.Number, Third)), ReviewVerdict.Approve), code);
-        That(reads == 2 && world.GitHub.Writes.Length == 0, status + ": a review went out on an unanswered question");
-        // Someone else's review does not depend on it.
-        world.GitHub.Before = null;
-        if (status == 404) world.GitHub.Before = (seen, _) => Task.FromResult(seen.Path.EndsWith("/pulls/" + withdrawn.Number, StringComparison.Ordinal) ? FakeGitHub.Respond(status, "{}") : null);
+        await Refused(asIssue);
+        That(world.GitHub.Calls == calls, "GitHub was asked about a number the owner had given");
     }
     world.GitHub.Before = null;
-    Done(await world.Review(world.Assign(world.Reviewer(other.Number, Third)), ReviewVerdict.Approve));
+    Done(await world.Review(asked, ReviewVerdict.Approve));
+    // An agent that only reviews has no such history, and nothing is asked.
+    int lists = world.GitHub.Requests.Count(r => r.Path.Contains("/pulls?"));
     // Someone else may review the pull request this agent was given.
     Done(await world.Review(world.Assign(world.Reviewer(withdrawn.Number)), ReviewVerdict.Approve));
+    That(world.GitHub.Requests.Count(r => r.Path.Contains("/pulls?")) == lists, "a reviewer without any work of its own was checked for it");
 
     // A grant of an earlier enrolment counts too, and having reviewed a pull request is not having built it.
     ByNumber(superseded);
@@ -771,21 +779,25 @@ static async Task AnAgentNeverReviewsWhatItWasGivenToBuild()
     other.Sha = Head2;
     Done(await world.Review(world.Assign(world.Reviewer(other.Number, Third, revision: 2)), ReviewVerdict.Approve, Head2));
 
-    // Given a number that never was a pull request: nothing can show what it stood for, so this agent does not review here.
-    using var never = new World();
-    Done(never.Broker.Enrol(Owner, never.Enrolment(Third, never.ThirdApp, AgentRoles.Builder | AgentRoles.Reviewer)));
-    never.Assign(never.Builder(Third, branch: null, issue: null) with { PullRequest = 9000 });
-    never.Pull(Human);
-    Code(await never.Review(never.Assign(never.Reviewer(40, Third)), ReviewVerdict.Approve), Codes.BuiltUnverified);
-    Done(await never.Review(never.Assign(never.Reviewer(40)), ReviewVerdict.Approve));
-    That(never.GitHub.Writes.Length == 1, "a review went out on a number nobody can explain");
+    // One assignment, under either name, is enough to ask.
+    foreach (bool issue in new[] { true, false })
+    {
+        using var one = new World();
+        Done(one.Broker.Enrol(Owner, one.Enrolment(Third, one.ThirdApp, AgentRoles.Builder | AgentRoles.Reviewer)));
+        one.Pull(Human, "feature/a").State = "closed";
+        one.Assign(issue ? one.Builder(Third, branch: null, issue: 40) : one.Builder(Third, branch: null, issue: null) with { PullRequest = 40 });
+        Code(await one.Review(one.Assign(one.Reviewer(one.Pull(Human, "feature/a").Number, Third)), ReviewVerdict.Approve), Codes.SelfReview);
+        Done(await one.Review(one.Assign(one.Reviewer(one.Pull(Human, "feature/b").Number, Third)), ReviewVerdict.Approve));
+        Done(await one.Review(one.Assign(one.Reviewer(41)), ReviewVerdict.Approve));
+        That(one.GitHub.Writes.Length == 2, "the work was reviewed by its builder");
+    }
 }
 
 static async Task WorkGivenDuringTheChecksCounts()
 {
     // The owner can give the agent the work while GitHub is being asked. Each question is a place where that can happen.
     foreach (string given in new[] { "number", "branch", "something else", "to review", "to another", "nothing" })
-        foreach (int during in new[] { 40, 41 })
+        foreach (string during in new[] { "/pulls/41", "/pulls?" })
         {
             using var world = new World();
             Done(world.Broker.Enrol(Owner, world.Enrolment(Third, world.ThirdApp, AgentRoles.Builder | AgentRoles.Reviewer)));
@@ -797,7 +809,7 @@ static async Task WorkGivenDuringTheChecksCounts()
             bool landed = false;
             world.GitHub.Before = (seen, _) =>
             {
-                if (landed || !seen.Path.EndsWith("/pulls/" + during, StringComparison.Ordinal)) return Task.FromResult<HttpResponseMessage?>(null);
+                if (landed || !seen.Path.Contains(during, StringComparison.Ordinal)) return Task.FromResult<HttpResponseMessage?>(null);
                 landed = true;
                 if (given == "number") world.Assign(world.Builder(Third, branch: null, issue: null) with { PullRequest = 41 });
                 if (given == "branch") world.Assign(world.Builder(Third, "feature/y"));
@@ -1254,6 +1266,48 @@ static async Task ANewAssignmentDoesNotRepeatAWrite()
     That(again.GitHub.Writes.Length == 3, "an assignment repeated what it was approved before");
     foreach (var result in await All(again.Assign(again.Builder()))) Done(result);
     That(again.GitHub.Writes.Length == 6, "a new assignment could not do what an earlier one did");
+
+    // What counts is when the owner decided, not when the decision was handed in. Here everything is handed in at the end.
+    foreach (string settled in new[] { "at once", "late" })
+    {
+        using var world = new World();
+        world.Widgets.Branches["release"] = Main;
+        async Task<BrokerResult<OperationReceipt>[]> Do(Assignment work) =>
+            [await world.Broker.ClaimAsync(Codex, new(work.AssignmentId, work.Digest)), await world.Comment(work, "hello"), await world.Draft(work)];
+        void Tick() => world.Clock.Advance(TimeSpan.FromMinutes(5));
+        (Assignment, AssignmentApproval) Decide() { var a = world.Builder(); return (a, world.Approve(a)); }
+        var first = world.Assign(world.Builder());
+        var early = Decide();
+        Tick();
+        if (settled == "late") world.GitHub.After = (seen, _) => seen.Method == "POST" && seen.App is not null ? throw new HttpRequestException("reset") : Pass();
+        var made = await Do(first);
+        world.GitHub.After = null;
+        var decided = new List<(Assignment, AssignmentApproval)> { early };
+        if (settled == "late")
+        {
+            Tick();
+            decided.Add(Decide());      // while the result was unknown
+            Tick();
+            foreach (var one in made) Done(await world.Broker.ReconcileAsync(Codex, one.Value!.OperationId));
+        }
+        else foreach (var one in made) Done(one);
+        decided.Add(Decide());          // at the very moment it became known
+        Tick();
+        var after = Decide();
+        Tick();
+        world.Widgets.Pulls.Single().Base = "release";
+        world.Reopen();
+        foreach (var (assignment, approval) in decided)
+        {
+            Done(world.Broker.Assign(Owner, assignment, approval));
+            world.Reopen();
+            foreach (var result in await Do(assignment)) Code(result, Codes.OperationConflict);
+        }
+        That(world.GitHub.Writes.Length == 3, settled + ": an old decision repeated a write");
+        Done(world.Broker.Assign(Owner, after.Item1, after.Item2));
+        foreach (var result in await Do(after.Item1)) Done(result);
+        That(world.GitHub.Writes.Length == 6, settled + ": a later decision could not repeat a write");
+    }
     // The store itself holds the rule, whatever the code above it does.
     var rule = again.Assign(again.Reviewer(again.Pull().Number));
     Done(await again.Review(rule, ReviewVerdict.Approve));
