@@ -58,7 +58,15 @@ internal sealed class SyntheticSavedSessions : IDisposable
 
     internal IProviderAdapter Seat(IProviderAdapter inner) => new SavedSeat(inner, this);
 
-    // The room is over, however it ended: its conversation is closed and forgotten.
+    // The room completed. Its conversation is closed, and the exercise fails if the file still holds the conversation's ID.
+    internal void End()
+    {
+        if (!sessions.EndRoom(room.RoomId)) throw new IOException("The saved session is closed, but its conversation ID " +
+            "cannot be erased from the file. Another program is probably using it. Close that program, then start again.");
+    }
+
+    // The room is over, however it ended: its conversation is closed and forgotten. An ID that cannot be erased now is
+    // erased by the next start.
     public void Dispose()
     {
         try { sessions.EndRoom(room.RoomId); }

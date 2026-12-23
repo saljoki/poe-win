@@ -33,6 +33,7 @@ internal static class SavedSessionChecks
     {
         await Conformance();
         await Seats();
+        await Erasure();
         await Exercise(server, peer);
     }
 
@@ -103,6 +104,76 @@ internal static class SavedSessionChecks
         var rows = new List<(int, int, bool)>();
         while (row.Read()) rows.Add((row.GetInt32(0), row.GetInt32(1), row.GetBoolean(2)));
         return rows;
+    }
+
+    // Another program in the middle of reading the file, until it is disposed. It may not write, so closing it erases nothing.
+    sealed class Reading : IDisposable
+    {
+        readonly SqliteConnection db;
+        readonly SqliteCommand query;
+        readonly SqliteDataReader row;
+        internal string Conversation { get; }
+        internal Reading(string folder)
+        {
+            db = new(new SqliteConnectionStringBuilder { DataSource = Path.Combine(folder, RoomSessions.DatabaseFile), Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+            db.Open();
+            query = db.CreateCommand();
+            query.CommandText = "SELECT native_handle FROM sessions WHERE native_handle IS NOT NULL";
+            row = query.ExecuteReader();
+            if (!row.Read()) throw new InvalidOperationException("No conversation is saved.");
+            Conversation = row.GetString(0);
+        }
+        public void Dispose() { row.Dispose(); query.Dispose(); db.Dispose(); }
+    }
+
+    static bool OnDisk(string folder, string conversation) => new[] { "", "-wal" }.Select(suffix => Path.Combine(folder, RoomSessions.DatabaseFile + suffix)).Where(File.Exists).Any(path =>
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var bytes = new byte[file.Length];
+        file.ReadExactly(bytes);
+        return bytes.AsSpan().IndexOf(System.Text.Encoding.ASCII.GetBytes(conversation)) >= 0;
+    });
+
+    // While another program reads the file, an ended conversation's ID stays in it. The host says so and tries again.
+    static async Task Erasure()
+    {
+        Guid room = Guid.NewGuid(), agent = Guid.NewGuid();
+        var binding = new SessionBinding(Provider, "account-a", agent, room, "fixture.synthetic");
+        foreach (var (name, end) in new (string, Func<RoomSessions, bool>)[]
+            { ("ending the room", s => s.EndRoom(room)), ("removing the seat", s => s.RemoveSeat(room, agent)), ("signing out", s => s.SignedOut("account-a")) })
+        {
+            string folder = Integration.PrivateDirectory();
+            try
+            {
+                RoomSessions Open() => RoomSessions.Open(folder, [Enabled], _ => true, TimeProvider.System);
+                async Task<string> Saved(RoomSessions sessions)
+                {
+                    sessions.OpenSeat(binding, Policy);
+                    var client = new Client();
+                    await sessions.RunAsync(new SyntheticSessionAdapter(Provider, client), binding, new TurnRequest(room, Guid.NewGuid(), agent, 1, TurnPurpose.InitialAssessment,
+                        RoomMode.Roundtable, "Seat", new([], false, null), DateTimeOffset.UtcNow.AddMinutes(1), [Capability.StructuredResponse]), default);
+                    return client.Last;
+                }
+                string conversation;
+                using (var sessions = Open())
+                {
+                    conversation = await Saved(sessions);
+                    using (new Reading(folder))
+                        Check(!end(sessions) && sessions.Find(room, agent) is null && !end(sessions) && OnDisk(folder, conversation),
+                            name + " while the file is being read ends the session and says its ID is still there, each time");
+                    Check(end(sessions) && !OnDisk(folder, conversation), name + " again erases the ID once nothing reads the file");
+
+                    conversation = await Saved(sessions);
+                    using var reading = new Reading(folder);
+                    end(sessions);
+                    sessions.Dispose();
+                    Check(Refuses<IOException>(() => Open().Dispose()) && OnDisk(folder, conversation), "after " + name + ", the host does not start over an ID it cannot erase");
+                }
+                Check(OnDisk(folder, conversation), "after " + name + ", the ID waits for the next start");
+                using (var sessions = Open()) Check(!OnDisk(folder, conversation) && Rows(folder).All(r => !r.Handle), "after " + name + ", the next start erases it");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
     }
 
     static async Task Seats()
@@ -226,6 +297,23 @@ internal static class SavedSessionChecks
                 catch (InvalidOperationException) { refused = true; }
                 Check(refused && Rows(data)[^1] == (6, turns, false), $"a lost Planner {purpose} stops the exercise with its session closed");
             }
+
+            Reading? reading = null;
+            try
+            {
+                string? said = null;
+                try
+                {
+                    await using var held = await RoomsPilot.BuildAsync(options, server, data, syntheticHooks: new(
+                        BeforeDispatch: context => { if (context.Purpose == TurnPurpose.Synthesis) reading = new(data); }));
+                }
+                catch (IOException error) { said = error.Message; }
+                Check(said is not null && said.Contains("cannot be erased") && Rows(data)[^1] == (6, 2, false) && OnDisk(data, reading!.Conversation),
+                    "a room that cannot erase its conversation ID says so instead of completing");
+            }
+            finally { reading?.Dispose(); }
+            await using (await RoomsPilot.BuildAsync(options, server, data))
+                Check(!OnDisk(data, reading!.Conversation), "the next start erases it and completes");
 
             Policies(owner, synthesis!, Path.Combine(root, "policy"));
             byte[] kept = File.ReadAllBytes(file);

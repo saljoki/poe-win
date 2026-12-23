@@ -25,7 +25,8 @@ internal sealed class RoomSessions : IDisposable
         {
             // The seats above are not kept across a restart, so nothing can name an earlier session again. End them
             // here, so the file holds no conversation ID that no room uses.
-            registry.CloseAll();
+            if (!registry.CloseAll().Erased) throw new IOException("The ID of an earlier conversation cannot be erased from the " +
+                "saved-session file. Another program is probably using it. Close that program, then start again.");
             return new(registry, new(registry, enablements, authorize, clock));
         }
         catch { registry.Dispose(); throw; }
@@ -49,27 +50,33 @@ internal sealed class RoomSessions : IDisposable
         return turns.RunAsync(adapter, binding, session, request, cancellation);
     }
 
-    internal void EndRoom(Guid room) => End(key => key.Room == room, registry.Close);
-    internal void RemoveSeat(Guid room, Guid agent) => End(key => key == (room, agent), registry.Revoke);
+    // Each of these ends its sessions for good. The answer is false while the file still holds the ID of an ended
+    // conversation. Calling again tries again, and so does the next start.
+    internal bool EndRoom(Guid room) => End(key => key.Room == room, registry.Close);
+    internal bool RemoveSeat(Guid room, Guid agent) => End(key => key == (room, agent), registry.Revoke);
 
     // After a sign-out or a credential change. The registry ends every session of the account, named here or not.
-    internal void SignedOut(string account)
+    internal bool SignedOut(string account)
     {
         lock (seats)
         {
-            registry.RevokeAccount(account);
+            var ended = registry.RevokeAccount(account);
             foreach (var key in seats.Where(s => s.Value.Binding.ProviderAccountRef == account).Select(s => s.Key).ToArray()) seats.Remove(key);
+            return ended.Erased;
         }
     }
 
-    void End(Func<(Guid Room, Guid Agent), bool> which, Action<Guid> end)
+    bool End(Func<(Guid Room, Guid Agent), bool> which, Func<Guid, SessionsEnded> end)
     {
         lock (seats)
+        {
             foreach (var key in seats.Keys.Where(which).ToArray())
             {
                 end(seats[key].Session);
                 seats.Remove(key);
             }
+            return registry.EraseForgotten();
+        }
     }
 
     internal SessionView? Find(Guid room, Guid agent)
