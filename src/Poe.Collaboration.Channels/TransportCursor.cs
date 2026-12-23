@@ -43,9 +43,7 @@ public sealed class TransportCursor : IDisposable
         for (var part = info.Directory; part != null; part = part.Parent)
             if (part.Exists && (part.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Linked cursor directory");
         if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new IOException("Linked cursor file");
-        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None, Options = FileOptions.WriteThrough };
-        if (!OperatingSystem.IsWindows() && !File.Exists(path)) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        var file = new FileStream(path, options);
+        var file = OpenStream(Path.GetFullPath(path));
         try
         {
             byte[] bound = Binding(channel, account);
@@ -75,6 +73,14 @@ public sealed class TransportCursor : IDisposable
             throw new InvalidDataException("Damaged transport cursor");
         }
         catch { file.Dispose(); throw; }
+    }
+
+    static FileStream OpenStream(string path)
+    {
+        if (OperatingSystem.IsWindows()) return OpenHeld(path);
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None, Options = FileOptions.WriteThrough };
+        if (!File.Exists(path)) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(path, options);
     }
 
     static (long Sequence, long Offset, byte[] Binding)? Read(ReadOnlySpan<byte> slot)
@@ -168,6 +174,18 @@ public sealed class TransportCursor : IDisposable
         Remove(folder, file, Path.GetFileName(path));
     }
 
+    // An administrator enrols a channel in a folder that the host account can change, and that account could change it after
+    // the checks in Open. So the cursor is opened, or created, without following a link, and nothing is read or written until
+    // the handle is known to be the file in the held folder.
+    [SupportedOSPlatform("windows")]
+    internal static FileStream OpenHeld(string path)
+    {
+        using var folder = OpenFolder(Path.GetDirectoryName(path)!);
+        var file = OpenEntry(path, GenericRead | GenericWrite, FileShare.None, WriteThrough, OpenAlways);
+        try { RequireInside(folder, file, Path.GetFileName(path)); return new FileStream(file, FileAccess.ReadWrite); }
+        catch { file.Dispose(); throw; }
+    }
+
     // Held open for listing and not shared for deletion, so the folder can be neither renamed nor replaced meanwhile.
     [SupportedOSPlatform("windows")]
     internal static SafeFileHandle OpenFolder(string path) => OpenEntry(path, ListDirectory | ReadAttributes, FileShare.ReadWrite, BackupSemantics);
@@ -177,13 +195,14 @@ public sealed class TransportCursor : IDisposable
     [SupportedOSPlatform("windows")]
     internal static SafeFileHandle OpenFile(string path) => OpenEntry(path, DeleteAccess | ReadAttributes | WriteAttributes, FileShare.None, 0);
 
-    const uint ListDirectory = 0x1, ReadAttributes = 0x80, WriteAttributes = 0x100, DeleteAccess = 0x10000, BackupSemantics = 0x02000000;
+    const uint ListDirectory = 0x1, ReadAttributes = 0x80, WriteAttributes = 0x100, DeleteAccess = 0x10000, GenericWrite = 0x40000000, GenericRead = 0x80000000,
+        BackupSemantics = 0x02000000, WriteThrough = 0x80000000, OpenExisting = 3, OpenAlways = 4;
 
     [SupportedOSPlatform("windows")]
-    static SafeFileHandle OpenEntry(string path, uint access, FileShare share, uint flags)
+    static SafeFileHandle OpenEntry(string path, uint access, FileShare share, uint flags, uint disposition = OpenExisting)
     {
-        const uint OpenExisting = 3, OpenReparsePoint = 0x00200000;
-        var handle = CreateFileW(path, access, (uint)share, 0, OpenExisting, OpenReparsePoint | flags, 0);
+        const uint OpenReparsePoint = 0x00200000;
+        var handle = CreateFileW(path, access, (uint)share, 0, disposition, OpenReparsePoint | flags, 0);
         if (!handle.IsInvalid) return handle;
         int error = Marshal.GetLastPInvokeError();
         handle.Dispose();
@@ -192,10 +211,16 @@ public sealed class TransportCursor : IDisposable
 
     // An empty folder can be turned into a junction while it is held. Where the opened file really is settles it.
     [SupportedOSPlatform("windows")]
-    internal static void Remove(SafeFileHandle folder, SafeFileHandle file, string name)
+    internal static void RequireInside(SafeFileHandle folder, SafeFileHandle file, string name)
     {
         if ((Attributes(folder) & FileAttributes.ReparsePoint) != 0 || NotAFile(Attributes(file)) ||
             !string.Equals(FinalPath(file), FinalPath(folder) + @"\" + name, StringComparison.OrdinalIgnoreCase)) throw new IOException("Linked cursor file");
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static void Remove(SafeFileHandle folder, SafeFileHandle file, string name)
+    {
+        RequireInside(folder, file, name);
         const int DispositionEx = 21;
         uint disposition = 0x13; // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
         if (!SetFileInformationByHandle(file, DispositionEx, ref disposition, sizeof(uint))) throw new IOException("The cursor could not be removed (" + Marshal.GetLastPInvokeError() + ")");
