@@ -190,11 +190,11 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         cancellation.ThrowIfCancellationRequested();
         bool available = artifact is not null;
         string reason = available ? "Local synthetic report." : "The local report is unavailable or could not be verified.";
-        // A mounted plan keeps the surface open when the report cannot be read.
+        // A mounted plan keeps the surface open when the report cannot be read. The page shows the reason with the empty list.
         bool open = available || Engineering is not null;
         return Task.FromResult(WithEngineering(current, open, reason) with
         {
-            Engineering = new(open, open ? "" : reason, artifact is null ? [] : [artifact], current.Engineering.Decisions),
+            Engineering = new(open, available ? "" : reason, artifact is null ? [] : [artifact], current.Engineering.Decisions),
             Rooms = [current.Rooms.Single() with { ArtifactCount = available ? 1 : 0 }]
         });
     }
