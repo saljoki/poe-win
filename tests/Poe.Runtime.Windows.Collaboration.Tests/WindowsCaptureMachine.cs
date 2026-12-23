@@ -73,6 +73,7 @@ internal static class WindowsCaptureMachine
 
     internal static void PrepareMachine(string root, string exe, string canary)
     {
+        probe = Path.Combine(root, "probe", "poe-probe-curl.exe");
         Tool("auditpol.exe", "/set", "/subcategory:" + FileSystemAudit, "/success:enable", "/failure:enable");
         Tool("auditpol.exe", "/set", "/subcategory:" + ConnectionAudit, "/failure:enable");
         Tool("netsh.exe", "advfirewall", "set", "allprofiles", "state", "on");
@@ -86,7 +87,6 @@ internal static class WindowsCaptureMachine
         bool seen = Until(() => Accesses(mark, canary, own: true) > 0);
         if (!seen) Console.WriteLine("NOTE file events since the mark: " + Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Length);
         Require(seen, "windows capture: object-access auditing records a read of the canary");
-        probe = Path.Combine(root, "probe", "poe-probe-curl.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(probe)!);
         string curl = Path.Combine(Environment.SystemDirectory, "curl.exe");
         File.Copy(curl, probe);
@@ -98,12 +98,14 @@ internal static class WindowsCaptureMachine
             "windows capture: the firewall rule blocks a program's outbound connection, logs the attempt, and leaves other programs unaffected");
 
         // What one run causes must be counted for that run. Rounds that read the canary and try the network alternate with quiet
-        // ones, each ending as a real run does, so an event counted a round late shows up in a quiet round.
+        // ones, so an event counted a round late shows up in a quiet round. Each round starts with the harness's own read of the
+        // canary, as when the hash that ended the run before is logged after the next mark.
         bool counted = true;
         for (int round = 0; round < 8 && counted; round++)
         {
             bool active = round % 2 == 0;
             mark = HighWater();
+            Hash(canary);
             if (active)
             {
                 Start(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d", "/c", "type", canary);
@@ -112,7 +114,6 @@ internal static class WindowsCaptureMachine
             counted = Drained(mark) && Accesses(mark, canary, own: false) > 0 == active &&
                 BlockedSince(mark, Path.GetFileName(probe)).Any(b => b.Destination == Knocked(1)) == active;
             if (!counted) Console.WriteLine($"NOTE round {round}: {Accesses(mark, canary, own: false)} canary accesses");
-            Hash(canary);
         }
         Require(counted, "windows capture: file and connection events are counted for the run that caused them, and a quiet run counts none");
     }
@@ -212,7 +213,7 @@ internal static class WindowsCaptureMachine
         Audit(file);
         File.ReadAllBytes(file);
         Knock(marker);
-        return Until(() => Accesses(mark, file, own: true) > 0 && BlockedSince(mark, Path.GetFileName(probe)).Any(b => b.Destination == Knocked(marker)));
+        return Until(() => CaptureWait.Over(file, Knocked(marker), FileEvents(mark), BlockedSince(mark, Path.GetFileName(probe)).Select(b => b.Destination)));
     }
 
     // The probe tries a reserved test address (RFC 5737). Its firewall rule refuses the connection, so nothing leaves the runner.
@@ -229,17 +230,19 @@ internal static class WindowsCaptureMachine
         return false;
     }
 
-    // Handle requests and accesses on an audited file after mark: the harness's own (own) or every other process's.
-    // The log names a file by its NT device path (\Device\HarddiskVolumeN\...), so the drive letter is mapped first.
-    internal static int Accesses(long mark, string file, bool own)
+    // Handle requests and accesses on audited files after mark. The log names a file by its NT device path (\Device\HarddiskVolumeN\...), so the drive's device is mapped back first.
+    static CaptureWait.FileEvent[] FileEvents(long mark)
     {
         int self = Environment.ProcessId;
-        string device = DevicePath(file);
-        return Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Count(e =>
-            Data(e, "ObjectName") is { } name && (string.Equals(name, file, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(name, device, StringComparison.OrdinalIgnoreCase)) &&
-            (Convert.ToInt32(Data(e, "ProcessId") ?? "0x0", 16) == self) == own);
+        string drive = probe[..2], device = DevicePath(drive);
+        return [.. Query($"/q:*[System[(EventID=4656 or EventID=4663) and EventRecordID>{mark}]]").Select(e => (Name: Data(e, "ObjectName") ?? "",
+                Process: Convert.ToInt32(Data(e, "ProcessId") ?? "0x0", 16)))
+            .Select(e => new CaptureWait.FileEvent(e.Name.StartsWith(device + "\\", StringComparison.OrdinalIgnoreCase) ? drive + e.Name[device.Length..] : e.Name, e.Process == self))];
     }
+
+    // The accesses to one file: the harness's own (own) or every other process's.
+    static int Accesses(long mark, string file, bool own) =>
+        FileEvents(mark).Count(e => e.Own == own && string.Equals(e.File, file, StringComparison.OrdinalIgnoreCase));
 
     static string DevicePath(string path)
     {
@@ -332,5 +335,28 @@ internal static class WindowsCaptureMachine
             listener.Close();
             try { loop.Wait(TimeSpan.FromSeconds(5)); } catch (AggregateException) { }
         }
+    }
+}
+
+// When a run's events may be counted: once both of its own markers are logged. Portable, so every platform's suite pins it.
+internal static class CaptureWait
+{
+    // One logged handle request or access, and whether the harness itself made it.
+    internal sealed record FileEvent(string File, bool Own);
+
+    // Any other event, a harness read of the canary included, says nothing about this run.
+    internal static bool Over(string file, string knocked, IEnumerable<FileEvent> files, IEnumerable<string> blocked) =>
+        files.Any(e => e.Own && string.Equals(e.File, file, StringComparison.OrdinalIgnoreCase)) && blocked.Contains(knocked);
+
+    internal static void Run(Action<bool, string> check)
+    {
+        const string marker = @"C:\capture\probe\marker-3.txt", knocked = "203.0.113.200:20003", before = "203.0.113.200:20002";
+        FileEvent late = new(@"C:\capture\canary\canary.txt", true), older = new(@"C:\capture\probe\marker-2.txt", true),
+            client = new(@"C:\capture\canary\canary.txt", false), own = new(marker, true), other = new(marker, false);
+        check(!Over(marker, knocked, [late], []) && !Over(marker, knocked, [late, older], [before]) && !Over(marker, knocked, [late, client], [knocked]),
+            "capture wait: a harness read or a marker left from the run before does not end this run's wait");
+        check(!Over(marker, knocked, [late, own], [before]) && !Over(marker, knocked, [older], [knocked]) && !Over(marker, knocked, [other], [knocked]),
+            "capture wait: one marker alone, or another process's read of it, does not end the wait");
+        check(Over(marker, knocked, [late, client, own], [before, knocked]), "capture wait: the run's own two markers end it");
     }
 }

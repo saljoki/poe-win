@@ -10,7 +10,7 @@ internal static class Program
     {
         try
         {
-            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); await RevisionChecks.Run(Require); await ActivationChecks.Run(Require); await NativeSeatChecks.Run(Require); await AttendedSeatChecks.Run(Require); QualificationEvidence.Run(Require); WindowsCaptureEvidence.Run(Require); ClaudeCaptureReduction.Run(Require); CodexCaptureReduction.Run(Require); CodexCaptureEvidence.Run(Require); DrillChecks.Run(Require); return 0; }
+            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); await RevisionChecks.Run(Require); await ActivationChecks.Run(Require); await NativeSeatChecks.Run(Require); await AttendedSeatChecks.Run(Require); QualificationEvidence.Run(Require); WindowsCaptureEvidence.Run(Require); ClaudeCaptureReduction.Run(Require); CodexCaptureReduction.Run(Require); CodexCaptureEvidence.Run(Require); CaptureWait.Run(Require); DrillChecks.Run(Require); return 0; }
             if (args is ["--seat-scratch"] && OperatingSystem.IsWindows()) { WindowsSeatDrill.RunScratch(); return 0; }
             if (args is ["--seat-boundary"] && OperatingSystem.IsWindows()) { await WindowsSeatDrill.Run(); return 0; }
             if (args is ["--attended-drill"] && OperatingSystem.IsWindows()) { await WindowsAttendedDrill.Run(); return 0; }

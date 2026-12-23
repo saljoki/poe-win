@@ -21,6 +21,7 @@ $reduction = 'tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeCaptureReducti
 $policy = 'src/Poe.Runtime.Windows.Collaboration/ManagedPolicy.cs'
 $codex = 'tests/Poe.Runtime.Windows.Collaboration.Tests/CodexCaptureEvidence.cs'
 $codexReduction = 'tests/Poe.Runtime.Windows.Collaboration.Tests/CodexCaptureReduction.cs'
+$machine = 'tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureMachine.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
 }
@@ -114,6 +115,8 @@ $mutations = @(
     M 'Codex home text read as UTF-8 only' $codexReduction ' || file.IndexOf(Encoding.Unicode.GetBytes(text)) >= 0' '' @($R)
     M 'Codex outside connections unchecked' $codex 'n.OutsideAttempts.All(r => r.Value.SequenceEqual(Shipped.Contains(r.Key) ? [MetricsHost] : Array.Empty<string>()))' 'true' @($R)
     M 'Codex probe network unchecked' $codex 'Need(p.OutsideAttempts.Length == 0, "probe network");' '' @($R)
+    M 'capture wait ended by any harness read' $machine 'e.Own && string.Equals(e.File, file, StringComparison.OrdinalIgnoreCase)) && blocked' 'e.Own) && blocked' @($R)
+    M 'capture wait ignores connections' $machine ' && blocked.Contains(knocked)' '' @($R)
     M 'Codex audit control unchecked' $codex 'a.Accesses > 0 && ' '' @($R)
 )
 if ($Only.Count) {
