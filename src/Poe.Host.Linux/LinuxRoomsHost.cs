@@ -26,6 +26,9 @@ internal static class LinuxRoomsHost
     // How long a stop may take: longer than the launcher client needs to settle a cancelled turn (at most 5 s to send
     // the request, then 30 s for the outcome). The unit's TimeoutStopSec covers this and the settle bound together.
     internal static readonly TimeSpan StopBudget = TimeSpan.FromSeconds(45);
+    // Kestrel stops before the scheduler and waits for its connections. One still open after this is dropped, so that a slow
+    // or silent client leaves the rest of the budget to the scheduler.
+    internal static readonly TimeSpan DrainLimit = TimeSpan.FromSeconds(5);
     // Amendment 4 point 5: how long a host whose stop failed still waits for a turn to settle. The engine cancels a
     // provider call at its turn deadline (at most 720 s); the minute covers its cleanup.
     internal static readonly TimeSpan SettleBound = TimeSpan.FromSeconds(720 + 60);
@@ -58,7 +61,7 @@ internal static class LinuxRoomsHost
 
     // Separate only so the offline suite can prove the connection gate by binding a non-loopback address.
     internal static async Task<WebApplication> BuildOnAsync(IPAddress listen, HostOptions options, X509Certificate2 server, string data,
-        ITurnLauncher launcher)
+        ITurnLauncher launcher, Action<IServiceCollection>? also = null)
     {
         options.Validate();
         Certificates.RequireServer(server, options.ServerCertificateSha256);
@@ -73,11 +76,14 @@ internal static class LinuxRoomsHost
         builder.WebHost.UseKestrel(k => {
             k.AddServerHeader = false;
             k.Limits.MaxRequestBodySize = Wire.MaxFrameBytes;
+            var drained = new CancellationTokenSource();
+            k.ApplicationServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() => drained.CancelAfter(DrainLimit));
             k.Listen(listen, options.Port, listener => {
                 // Refuse any non-loopback peer before TLS, whatever route or credential it presents.
-                listener.Use(next => connection => {
-                    if (!Loopback.Accept(connection.RemoteEndPoint)) { connection.Abort(); return Task.CompletedTask; }
-                    return next(connection);
+                listener.Use(next => async connection => {
+                    if (!Loopback.Accept(connection.RemoteEndPoint)) { connection.Abort(); return; }
+                    using var drop = drained.Token.Register(connection.Abort);
+                    await next(connection);
                 });
                 listener.UseHttps(new HttpsConnectionAdapterOptions {
                     ServerCertificate = server, ClientCertificateMode = ClientCertificateMode.RequireCertificate,
@@ -99,6 +105,7 @@ internal static class LinuxRoomsHost
             registrations, PolicyVersion, c => c == actor, prompt.ContainsCredential));
         builder.Services.AddSingleton<HostPump>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<HostPump>());
+        also?.Invoke(builder.Services);
         var app = builder.Build();
         try
         {
@@ -112,7 +119,9 @@ internal static class LinuxRoomsHost
     // Serve until the host is told to stop, and return the process exit code. Only a clean stop is 0.
     internal static async Task<int> RunAsync(WebApplication host, TimeSpan? settleBound = null)
     {
-        await host.StartAsync();
+        // A stop can arrive while the host is still starting. The wait below then returns at once and stops what has started.
+        try { await host.StartAsync(); }
+        catch (OperationCanceledException) when (host.Lifetime.ApplicationStopping.IsCancellationRequested) { }
         try { await host.WaitForShutdownAsync(); return 0; }
         catch (Exception e)
         {
@@ -150,8 +159,20 @@ internal static class LinuxRoomsHost
 
     // The scheduler: recover interrupted turns at start, step running rooms, pause running rooms at stop.
     // This mirrors the Windows pilot pump; C27 owns moving one shared copy into a common host library.
-    internal sealed class HostPump(IRoomStore store, RoomService engine, Caller actor, ILogger<HostPump> logger) : BackgroundService
+    internal sealed class HostPump(IRoomStore store, RoomService engine, Caller actor, ILogger<HostPump> logger) : BackgroundService, IHostedLifecycleService
     {
+        // The host calls this before it stops any service. Dispatch ends and the turn in flight is cancelled now, not after
+        // Kestrel's connections have closed. StopAsync comes after them, so its pause also covers a Start they sent.
+        public Task StoppingAsync(CancellationToken ct)
+        {
+            _ = Task.Run(() => base.StopAsync(ct), CancellationToken.None);
+            return Task.CompletedTask;
+        }
+
+        public Task StartingAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task StartedAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task StoppedAsync(CancellationToken ct) => Task.CompletedTask;
+
         public override async Task StartAsync(CancellationToken ct)
         {
             await store.RecoverIncompleteAsync(ct);
@@ -159,21 +180,39 @@ internal static class LinuxRoomsHost
         }
 
         // Amendment 4: stop dispatching, then pause every room still Running so the host's downtime uses none of its budget.
-        // Report the stop as unsuccessful, by throwing, unless the scheduler finished and every pause is durable.
+        // Report the stop as unsuccessful, by throwing, unless the scheduler finished and every pause is durable within the
+        // stop budget, which is ct.
         public override async Task StopAsync(CancellationToken ct)
         {
-            await base.StopAsync(ct);
-            // base.StopAsync also returns when the stop budget runs out. A turn still settling has no durable outcome yet.
-            bool finished = ExecuteTask is null or { IsCompleted: true, IsFaulted: false }, paused;
-            while (!(paused = await PauseRunningRoomsAsync()))
+            bool paused = false;
+            int reported = 0;
+            void Report()
             {
-                try { await Task.Delay(TimeSpan.FromSeconds(1), ct); }
-                catch (OperationCanceledException) { break; }
+                if (Interlocked.Exchange(ref reported, 1) != 0) return;
+                logger.LogError("Rooms host stop was not clean: stop budget spent {Spent}, scheduler finished {Finished}, pauses written {Paused}.",
+                    ct.IsCancellationRequested, Finished, Volatile.Read(ref paused));
             }
-            if (finished && paused) return;
-            logger.LogError("Rooms host stop was not clean: scheduler finished {Finished}, pauses written {Paused}.", finished, paused);
+
+            // A store call can block this thread past the deadline, so the deadline reports the failure itself.
+            using (ct.Register(Report))
+            {
+                await base.StopAsync(ct);
+                // No attempt starts after the deadline. One already in progress is left to end, because its write must not be torn.
+                while (!ct.IsCancellationRequested && !(paused = await PauseRunningRoomsAsync()))
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(1), ct); }
+                    catch (OperationCanceledException) { }
+                }
+            }
+            // Read once the callback can no longer run. A pause that landed after the deadline does not make the stop clean, and
+            // without the deadline the loop ends only when every pause is written.
+            if (Finished && !ct.IsCancellationRequested) return;
+            Report();
             throw new InvalidOperationException("The Rooms host stop was not clean.");
         }
+
+        // base.StopAsync also returns when the budget runs out. A turn still settling then has no durable outcome yet.
+        bool Finished => ExecuteTask is null or { IsCompleted: true, IsFaulted: false };
 
         // One attempt, written with no cancellation so that it is never torn. Returns false if the store refused any part of
         // it. Each attempt reads the rooms again, so a pause that landed before an error is not repeated.

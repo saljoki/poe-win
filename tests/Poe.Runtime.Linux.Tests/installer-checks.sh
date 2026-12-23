@@ -604,6 +604,35 @@ s_host_existing() {
     refuses 'Existing /var/lib/poe-rooms is not private to poe-rooms' 'install-host.sh refuses a poe-rooms 0700 file in place of the state directory' host "$pay/host-b"
 }
 
+# The unit from before the 15-minute stop limit is the installer's own too. The digest pins it to the text that release wrote.
+s_host_previous_unit() {
+    install_worker
+    install_host
+    succeeds "$host_ok" 'install-host.sh upgrades to release B' host "$pay/host-b"
+    cp -p "$hunit" "$W/current"
+    sed -i -e "/^# The host's own bounds: /d" -e 's/^TimeoutStopSec=15min$/TimeoutStopSec=60s/' "$hunit"
+    cp -p "$hunit" "$W/previous"
+    [[ $(sum "$hunit") == 72b2688923078c6100e3a49d40bfa562cb173bb5c4ecfd5e6625b8ed6f940bee ]] || fail 'the previous host unit is the text that its release installed'
+    : > "$ctl/verify-fails"
+    refuses_late 'Installed host failed verification; the previous release was restored' 'install-host.sh restores a host with the previous unit when its upgrade fails verification' host "$pay/host-a"
+    cmp -s "$pay/host-b" "$dest/host" && cmp -s "$W/previous" "$hunit" || fail 'install-host.sh restores release B and its own unit, not an older rollback copy'
+    pass 'install-host.sh restores release B and its own unit, not an older rollback copy'
+    rm "$ctl/verify-fails"
+    succeeds "$host_ok" 'install-host.sh upgrades a host with the previous unit in place' host "$pay/host-a"
+    cmp -s "$pay/host-a" "$dest/host" && cmp -s "$W/current" "$hunit" && cmp -s "$pay/host-b" "$dest/.rollback/host" &&
+        cmp -s "$W/previous" "$dest/.rollback/poe-rooms-host.service" || fail 'install-host.sh keeps the replaced release with its previous unit'
+    pass 'install-host.sh keeps the replaced release with its previous unit'
+    succeeds "$rolled" 'install-host.sh --rollback returns to the release with the previous unit' host --rollback
+    cmp -s "$pay/host-b" "$dest/host" && cmp -s "$W/previous" "$hunit" || fail 'install-host.sh rollback restores release B with the previous unit'
+    pass 'install-host.sh rollback restores release B with the previous unit'
+    succeeds "$host_ok" 'install-host.sh replaces the previous unit when the same release is installed again' host "$pay/host-b"
+    cmp -s "$W/current" "$hunit" || fail 'install-host.sh installs the current unit for the same release'
+    pass 'install-host.sh installs the current unit for the same release'
+    cp -p "$W/previous" "$hunit"
+    printf '# administrator edit\n' >> "$hunit"
+    refuses 'Existing poe-rooms-host.service differs; inspect it before reinstalling' 'install-host.sh refuses an edited previous unit' host "$pay/host-a"
+}
+
 s_host_rollback() {
     install_worker
     refuses 'No previous host release to roll back to' 'install-host.sh refuses rollback with nothing installed' host --rollback
