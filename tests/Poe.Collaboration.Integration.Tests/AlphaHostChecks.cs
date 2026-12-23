@@ -31,6 +31,7 @@ internal static class AlphaHostChecks
     internal static async Task Run(X509Certificate2 server, X509Certificate2 peer, X509Certificate2 stranger, bool listener)
     {
         CheckConfiguration(server, peer);
+        await AlphaHostNativeChecks.RunAsync(server, peer);
         await CheckRequestBoundaryAsync(server, peer, stranger);
         await CheckAdmissionAsync(server, peer, "stale grant", (turn, _) =>
         {
@@ -96,7 +97,12 @@ internal static class AlphaHostChecks
             var seat = new RoomsPilot.SeatOptions("codex", Guid.NewGuid(), Guid.NewGuid(), "fixture-model",
                 "S-1-5-21-100-200-300-1001", @"C:\Fixture\codex.exe", new string('a', 64));
             Refuse(options with { ConfigVersion = 1 }, "requires ConfigVersion 2");
-            Refuse(options with { Seats = [seat] }, "without live seats");
+            Refuse(options with { Seats = [seat] }, "requires a Claude and a Codex seat");
+            Refuse(options with { Seats = [seat, seat with { Family = "claude" }] }, "distinct local accounts");
+            Refuse(options with { Seats = [seat, seat with { Family = "antigravity", AccountSid = "S-1-5-21-100-200-300-1002" }] },
+                "requires a Claude and a Codex seat");
+            var claude = seat with { Family = "claude", AgentId = AlphaRooms.FixtureAgent(0), AccountSid = "S-1-5-21-100-200-300-1002" };
+            Refuse(options with { Seats = [seat, claude] }, "native identifiers");
             foreach (var other in new RoomsPilot.FeatureOptions[]
             {
                 new(AgentRegistry: true), new(ProjectMemory: true), new(Tools: true), new(AdditionalProviders: true),
@@ -104,7 +110,7 @@ internal static class AlphaHostChecks
             })
                 Refuse(options with { Features = other with { AlphaRoom = true } }, "AlphaRoom must be enabled alone");
             Check(Read(options).Features == new RoomsPilot.FeatureOptions(AlphaRoom: true),
-                "alpha protected configuration requires version 2, no live seats, and exclusive activation");
+                "alpha protected fixture configuration requires version 2 and exclusive activation");
         }
         finally { Directory.Delete(data, true); }
     }
@@ -281,15 +287,17 @@ internal static class AlphaHostChecks
         var authority = new SyntheticTurnAuthority(owner, spec, registry, usage, selected, new InMemoryGrantAuthority(),
             clock.GetUtcNow().AddMinutes(1), clock);
         const long version = 5;
-        bool staleAfterReservation = false;
+        long currentVersion = version;
+        bool checkedAfterReservation = false;
         await ExpectCode(ErrorCode.Denied, () => authority.ReserveAsync(selected[0].Entry.AgentId, Guid.NewGuid(), Guid.NewGuid(), version,
-            () =>
+            _ => Task.FromResult(currentVersion), default, _ =>
             {
-                staleAfterReservation = usage.Totals(room, BudgetDimension.Room, room).OpenReservations == 1;
-                return staleAfterReservation ? version + 1 : version;
-            }, default));
-        Check(staleAfterReservation && usage.Totals(room, BudgetDimension.Room, room) is { OpenReservations: 0, UnavailableTurns: 1 },
-            "alpha denies a room revision that changes after reservation and settles the unused attempt");
+                checkedAfterReservation = usage.Totals(room, BudgetDimension.Room, room).OpenReservations == 1;
+                currentVersion++;
+                return Task.CompletedTask;
+            }));
+        Check(checkedAfterReservation && usage.Totals(room, BudgetDimension.Room, room) is { OpenReservations: 0, UnavailableTurns: 1 },
+            "alpha rechecks the room revision after the final seat readiness check and settles the unused attempt");
     }
 
     static async Task CheckQueuedDispatchAsync(X509Certificate2 server, X509Certificate2 peer, string guard, string diagnostic,

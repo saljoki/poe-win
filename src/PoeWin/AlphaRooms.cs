@@ -16,11 +16,10 @@ using Poe.Usage;
 
 namespace PoeWin;
 
-// The release profile currently mounts only local fixture adapters. The existing v1 native pilot
-// remains mounted by its own composition and never participates in an alpha room.
 internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
 {
-    const string PolicyVersion = "host.alpha.fixture";
+    const string FixturePolicyVersion = "host.alpha.fixture";
+    const string NativePolicyVersion = "host.alpha.native";
     const string Disabled = "Unavailable in this Alpha Rooms profile.";
     const int MaxTurnsSeconds = 45;
     internal const int MaxOperatorTextBytes = 4096;
@@ -34,14 +33,16 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     ];
 
     internal static Guid FixtureAgent(int index) => FixtureIds[index].Agent;
+    internal static bool IsFixtureId(Guid id) => FixtureIds.Any(pair => pair.Agent == id || pair.Provider == id);
 
     readonly Caller owner;
     readonly Uri origin;
     readonly string data;
     readonly TimeProvider clock;
     readonly AlphaHostHooks? hooks;
-    readonly Dictionary<Guid, FixtureSeat> seats = [];
-    readonly ConcurrentDictionary<Guid, SyntheticTurnAuthority> admissions = [];
+    readonly Dictionary<Guid, RoomSeat> seats = [];
+    readonly ImmutableArray<AlphaNativeSeat> nativeSeats;
+    readonly ConcurrentDictionary<Guid, RoomTurnAuthority> admissions = [];
     readonly InMemoryGrantAuthority grants = new();
     SqliteConnection? registryDb, usageDb;
     AgentInventory registry = null!;
@@ -52,18 +53,25 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     internal IAlphaRoomService Rooms => service;
     internal AlphaHoldRecovery Holds => holds;
 
-    internal AlphaRooms(Caller owner, Uri origin, string data, SqliteRoomStore store, AlphaHostHooks? hooks)
+    internal AlphaRooms(Caller owner, Uri origin, string data, SqliteRoomStore store, AlphaHostHooks? hooks,
+        ImmutableArray<AlphaNativeSeat> nativeSeats)
     {
         this.owner = owner;
         this.origin = origin;
         this.data = data;
         this.hooks = hooks;
+        this.nativeSeats = nativeSeats;
         clock = hooks?.Clock ?? TimeProvider.System;
-        service = new(store, new FixturePolicy(), Bind, SecretScan.Matches, clock, Schedule, AuthorizeStartAsync,
+        service = new(store, new RoomPolicy(), Bind, SecretScan.Matches, clock, Schedule, AuthorizeStartAsync,
             cancelOnly: HasUnsuccessfulSettlement);
-        // Alpha composes no native seats yet (A01, #174), so production binds none; tests bind fixture seats to A02 records.
-        holds = new(owner, service, clock, hooks?.SeatAccounts ?? [], ProviderOf);
+        holds = new(owner, service, clock, nativeSeats.IsEmpty ? hooks?.SeatAccounts ?? [] : nativeSeats.Cast<IAlphaSeatAccount>(), ProviderOf);
     }
+
+    internal bool NativeComposed => !nativeSeats.IsEmpty;
+    internal bool NativeEnabled => NativeComposed && nativeSeats.All(seat => seat.Qualified);
+    internal string Mode => NativeComposed ? "native" : "synthetic";
+    internal static string Execution(AlphaRoomCreate room) => NativeRoom(room) ? "native" : "synthetic";
+    static bool NativeRoom(AlphaRoomCreate room) => room.Participants.Any(p => !FixtureIds.Any(pair => pair.Agent == p.AgentId));
 
     internal async Task InitializeAsync(CancellationToken ct)
     {
@@ -72,17 +80,42 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         registry = new AgentInventory(registryDb, owner.ActorId,
             id => seats.TryGetValue(id, out var seat) ? seat.Enrollment : null, SecretScan.Matches, 3);
         usage = new UsageLedger(usageDb);
-        var known = registry.List(owner, null, RoomApi.MaxPageSize).ToDictionary(a => a.AgentId);
-        for (int i = 0; i < FixtureIds.Length; i++)
+        if (NativeComposed)
         {
-            var (agentId, providerId) = FixtureIds[i];
-            IProviderAdapter builtin = new FixtureAdapter(agentId, providerId);
-            var pin = await builtin.DiscoverAsync(ct);
-            seats.Add(agentId, new($"Synthetic agent {i + 1}", new(pin, hooks?.Decorate?.Invoke(builtin) ?? builtin)));
+            foreach (var native in nativeSeats)
+                seats.Add(native.AgentId, new(native.DisplayName, new(await native.DiscoverAsync(ct), native), native));
+        }
+        else
+        {
+            for (int i = 0; i < FixtureIds.Length; i++)
+            {
+                var (agentId, providerId) = FixtureIds[i];
+                IProviderAdapter builtin = new FixtureAdapter(agentId, providerId);
+                var pin = await builtin.DiscoverAsync(ct);
+                seats.Add(agentId, new($"Synthetic agent {i + 1}", new(pin, hooks?.Decorate?.Invoke(builtin) ?? builtin)));
+            }
+        }
+        var known = Inventory().ToDictionary(a => a.AgentId);
+        foreach (var agentId in seats.Keys)
+        {
             if (!known.TryGetValue(agentId, out var enrolled))
                 enrolled = await registry.EnrollAsync(owner, agentId, ct);
-            if (enrolled.Revision == 1 && !enrolled.Enabled)
+            if (enrolled.Revision == 1 && !enrolled.Enabled && (seats[agentId].Native is null ||
+                await holds.AvailabilityAsync(agentId, ct) == NativeSeatAvailability.Ready))
                 await registry.SetEnabledAsync(owner, agentId, enrolled.Revision, true, ct);
+        }
+    }
+
+    IEnumerable<InventoryEntry> Inventory()
+    {
+        Guid? after = null;
+        while (true)
+        {
+            var entries = registry.List(owner, after, RoomApi.MaxPageSize);
+            foreach (var entry in entries)
+                if (seats.ContainsKey(entry.AgentId)) yield return entry;
+            if (entries.Count < RoomApi.MaxPageSize) yield break;
+            after = entries[^1].AgentId;
         }
     }
 
@@ -112,9 +145,9 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         }
         else
         {
-            var inventory = registry.List(owner, null, RoomApi.MaxPageSize).ToDictionary(s => s.AgentId);
+            var inventory = Inventory().ToDictionary(s => s.AgentId);
             var selected = participants.Select(p =>
-                seats.ContainsKey(p.AgentId) && inventory.TryGetValue(p.AgentId, out var entry) && entry.Enabled
+                inventory.TryGetValue(p.AgentId, out var entry) && entry.Enabled
                     ? entry : throw new ContractException(ErrorCode.Denied)).ToArray();
             revisions = [.. selected.Select(s => s.Revision)];
             accounts = [.. selected.Select(s => holds.AccountFor(s.AgentId, s.ProviderId))];
@@ -127,6 +160,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
             new(Turns(participants.Length) + 3, 1, 1, 0, DateTimeOffset.UnixEpoch),
             Revisions: revisions, DeadlineMinutes: deadlineMinutes, AccountIds: accounts);
         Strategy.ValidateRoom(Spec(room), requireNew: true);
+        if (existing is null && NativeComposed) await PrepareRosterAsync(caller, room, ct);
         return await service.CreateAsync(caller, room, key, ct);
     }
 
@@ -139,15 +173,14 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     internal async Task<ImmutableArray<AgentView>> AgentsAsync(Caller caller, CancellationToken ct)
     {
         RequireOwner(caller);
-        var entries = registry.List(owner, null, RoomApi.MaxPageSize);
-        var result = ImmutableArray.CreateBuilder<AgentView>(entries.Count);
-        foreach (var entry in entries)
+        var result = ImmutableArray.CreateBuilder<AgentView>(seats.Count);
+        foreach (var entry in Inventory())
         {
-            if (!seats.TryGetValue(entry.AgentId, out var seat)) continue;
+            var seat = seats[entry.AgentId];
             var hold = await HoldAsync(entry, ct);
             AgentStatus? observed = null;
             NativeSeatAvailability? native = null;
-            if (entry.Enabled && hold is null)
+            if (hold is null && (entry.Enabled || seat.Native is not null && entry.Revision == 1))
             {
                 try { observed = await registry.InspectAsync(owner, entry.AgentId, ct); }
                 catch (ContractException) { }
@@ -172,11 +205,13 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                 observed is { Health: ProviderHealth.Ready, Registration.Enabled: true, Registration.PolicyStatus: Entitlement.Permitted };
             var authorization = eligible ? "permitted" : !entry.Enabled || health is ProviderHealth.Denied or ProviderHealth.AuthRequired
                 ? "denied" : "unverified";
-            bool quotaHeld = hold == TurnStatus.Unknown || health == ProviderHealth.UsageLimited;
+            bool unknown = hold == TurnStatus.Unknown || seat.Native is not null && native == NativeSeatAvailability.Unknown;
+            bool quotaHeld = unknown || health == ProviderHealth.UsageLimited;
             var quota = quotaHeld ? "held" : eligible ? "available" : "unverified";
-            var reason = !entry.Enabled ? "disabled" : hold == TurnStatus.Unknown ? PeerReasons.TurnUnknown : quotaHeld ? "usageHeld" :
-                eligible ? null : health == ProviderHealth.AuthRequired ? "authRequired" : "unavailable";
-            result.Add(new(entry.AgentId, entry.ProviderId, seat.Name, seat.Enrollment.Approved.ModelId, "synthetic",
+            var reason = !entry.Enabled && (seat.Native is null || entry.Revision != 1) ? "disabled" :
+                unknown ? PeerReasons.TurnUnknown : quotaHeld ? "usageHeld" : health == ProviderHealth.AuthRequired ? "authRequired" :
+                seat.Native is { Qualified: false } ? "qualificationRequired" : eligible ? null : "unavailable";
+            result.Add(new(entry.AgentId, entry.ProviderId, seat.Name, seat.Enrollment.Approved.ModelId, Mode,
                 entry.Enabled ? "enrolled" : "disabled", eligible ? "eligible" : "blocked", authorization, quota, reason, eligible));
         }
         return result.ToImmutable();
@@ -199,7 +234,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
             return controls;
 
         // Read trusted roster state without launching or probing a provider to render controls.
-        var inventory = registry.List(owner, null, RoomApi.MaxPageSize).ToDictionary(s => s.AgentId);
+        var inventory = Inventory().ToDictionary(s => s.AgentId);
+        if (!MatchesNativeAccounts(room.Room)) return controls;
         foreach (var selection in Selections(room.Room))
         {
             if (!inventory.TryGetValue(selection.Participant.AgentId, out var entry) || !entry.Enabled ||
@@ -219,12 +255,12 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         new(room.RoomId, room.RoomId, room.Title, StrategyRef.Roundtable,
             [.. room.Participants.Select((p, i) => new Seat(p.AgentId, p.Role, room.Revisions[i]))],
             new(2, Turns(room.Participants.Length), MaxTurnsSeconds, room.DeadlineMinutes * 60, 65536),
-            Classification.NonSensitive, PolicyVersion, watermark, SyntheticTurnAuthority.Capabilities);
+            Classification.NonSensitive, NativeRoom(room) ? NativePolicyVersion : FixturePolicyVersion, watermark, RoomTurnAuthority.Capabilities);
 
     IEnumerable<IPeerAgent> Bind(Caller caller, AlphaRoomCreate room)
     {
         RequireOwner(caller);
-        return room.Participants.Select(p => new FixturePeerSeat(this, p.AgentId));
+        return room.Participants.Select(p => new PeerSeat(this, p.AgentId));
     }
 
     async Task AuthorizeStartAsync(Caller caller, AlphaRoomCreate room, CancellationToken ct)
@@ -233,22 +269,33 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         Strategy.ValidateRoom(Spec(room), requireNew: true);
         if (room.Budget.DeadlineUtc != DateTimeOffset.UnixEpoch && room.Budget.DeadlineUtc <= clock.GetUtcNow())
             throw new ContractException(ErrorCode.InvalidState);
+        if (!MatchesNativeAccounts(room)) throw new ContractException(ErrorCode.Denied);
         foreach (var account in room.AccountIds)
             if (await service.IsQuarantinedAsync(account, ct)) throw new ContractException(ErrorCode.Denied);
         // The seat may have been bound to a hold key, or re-enrolled, since the room was created (#176): check its accounts now.
-        var inventory = registry.List(owner, null, RoomApi.MaxPageSize).ToDictionary(s => s.AgentId);
+        var inventory = Inventory().ToDictionary(s => s.AgentId);
         foreach (var participant in room.Participants)
             if (inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)
                 throw new ContractException(ErrorCode.Denied);
         // Re-admission after a released sign-in hold needs a fresh Ready from every bound native seat (#176).
         await RequireReadyAsync(room.Participants, ct);
+        await PrepareRosterAsync(caller, room, ct);
+    }
+
+    async Task PrepareRosterAsync(Caller caller, AlphaRoomCreate room, CancellationToken ct)
+    {
         try
         {
-            await registry.PrepareRosterAsync(owner, room.RoomId, Selections(room), ct);
+            await registry.PrepareRosterAsync(caller, room.RoomId, Selections(room), ct);
         }
         catch (ContractException error) when (error.Code is ErrorCode.NotFound or ErrorCode.StaleVersion)
         { throw new ContractException(ErrorCode.Denied); }
     }
+
+    bool MatchesNativeAccounts(AlphaRoomCreate room) => !NativeRoom(room) || NativeComposed && !room.AccountIds.IsDefault &&
+        room.AccountIds.Length == room.Participants.Length && room.Participants.Zip(room.AccountIds).All(pair =>
+            seats.TryGetValue(pair.First.AgentId, out var seat) && seat.Native is not null &&
+            pair.Second == holds.AccountFor(pair.First.AgentId, seat.Enrollment.Approved.ProviderId));
 
     // The strongest current hold on any account the seat is or was held under (#176).
     async Task<TurnStatus?> HoldAsync(InventoryEntry entry, CancellationToken ct)
@@ -264,7 +311,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     }
 
     Guid? ProviderOf(Guid agentId) =>
-        registry?.List(owner, null, RoomApi.MaxPageSize).FirstOrDefault(s => s.AgentId == agentId)?.ProviderId;
+        Inventory().FirstOrDefault(s => s.AgentId == agentId)?.ProviderId;
 
     async Task RequireReadyAsync(IEnumerable<Participant> participants, CancellationToken ct)
     {
@@ -295,7 +342,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
             return Stop(TurnStatus.Denied, "host.claim_refused");
 
         var room = snapshot.Room;
-        var spec = Spec(room, SyntheticTurnAuthority.RegistryWatermark(registry, owner));
+        if (!MatchesNativeAccounts(room)) return Stop(TurnStatus.Denied, "host.roster_refused");
+        var spec = Spec(room, RoomTurnAuthority.RegistryWatermark(registry, owner));
         var slot = RoundtableSchedule.NextSlot(spec, state);
         if (slot?.AgentId != agentId || RoundtableSchedule.Kind(slot.Purpose) != work.Item.Kind || work.Item.To != agentId)
             return Stop(TurnStatus.Denied, "host.slot_refused");
@@ -317,11 +365,11 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
             try
             {
                 await registry.PrepareRosterAsync(owner, room.RoomId, Selections(room), ct);
-                var enrolled = registry.List(owner, null, RoomApi.MaxPageSize)
+                var enrolled = Inventory()
                     .Where(entry => room.Participants.Any(p => p.AgentId == entry.AgentId))
                     .Select(entry => (entry, seats[entry.AgentId].Enrollment.Approved));
                 active = new(owner, spec, registry, usage, enrolled, grants, work.DeadlineUtc, clock,
-                    maxAttempts: room.Budget.MaxWorkItems, maxProviderAttempts: 6);
+                    PolicyPin, maxAttempts: room.Budget.MaxWorkItems, maxProviderAttempts: 6);
                 admissions.TryAdd(room.RoomId, active);
             }
             catch (ContractException) { return Stop(TurnStatus.Denied, "host.roster_refused"); }
@@ -331,7 +379,8 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         try
         {
             await active.ReserveAsync(agentId, work.Item.ItemId, work.ClaimToken, work.ClaimVersion,
-                async token => (await service.GetAsync(owner, work.RoomId, token)).State.Version, ct);
+                async token => (await service.GetAsync(owner, work.RoomId, token)).State.Version, ct,
+                seat.Native is null ? null : token => RequireNativeDispatchAsync(room, token));
         }
         catch (ContractException) { return Stop(TurnStatus.Denied, "host.admission_refused"); }
 
@@ -354,6 +403,17 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         finally { active.Settle(work.ClaimToken, evidence); }
     }
 
+    async Task RequireNativeDispatchAsync(AlphaRoomCreate room, CancellationToken ct)
+    {
+        foreach (var account in room.AccountIds)
+            if (await service.IsQuarantinedAsync(account, ct)) throw new ContractException(ErrorCode.Denied);
+        await RequireReadyAsync(room.Participants, ct);
+    }
+
+    AgentPolicyPin PolicyPin(AgentRegistration registration, long revision) => seats[registration.AgentId].Native is { } native
+        ? native.PolicyPin(registration, revision)
+        : SyntheticTurnAuthority.FixturePin(registration, revision);
+
     ContextSnapshot Context(AlphaRoomSnapshot snapshot, PeerWork work, Slot slot, DateTimeOffset now)
     {
         var roomId = work.RoomId;
@@ -372,7 +432,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                 visible.TryGetValue(id, out var note))
                 messages.Add(new(id, roomId, e.Sequence, SenderKind.Agent, note.To, [],
                     note.Kind == PeerWorkKind.Assessment ? MessageKind.Proposal : MessageKind.Review,
-                    null, id, e.AtUtc, note.Answer, [], "fixture.synthetic", Visibility.Room));
+                    null, id, e.AtUtc, note.Answer, [], seats[note.To].Enrollment.Approved.ExecutionProfile, Visibility.Room));
         }
         if (slot.Purpose != TurnPurpose.InitialAssessment)
         {
@@ -405,10 +465,10 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
             1, "Local fixture budgets are enforced. Subscription quota is unavailable.");
         return new(1, [.. WorkspaceSurfaces.All.Select(s => new SurfaceDescriptor(s,
                 char.ToUpperInvariant(s[0]) + s[1..], s == WorkspaceSurfaces.Collaborate,
-                s == WorkspaceSurfaces.Collaborate ? "Synthetic Alpha Rooms." : Disabled))],
-            SyntheticTurnAuthority.Capabilities, ["roundtable"],
+                s == WorkspaceSurfaces.Collaborate ? NativeComposed ? "Native Alpha Rooms." : "Synthetic Alpha Rooms." : Disabled))],
+            RoomTurnAuthority.Capabilities, ["roundtable"],
             [.. agents.Select(a => new WorkspaceAgentSummary(a.Id, a.DisplayName, a.Mode,
-                a.Eligibility, SyntheticTurnAuthority.Capabilities, a.Eligibility == "eligible", a.Authorization))],
+                a.Eligibility, RoomTurnAuthority.Capabilities, a.Eligibility == "eligible", a.Authorization))],
             [.. rooms.Select(r => new WorkspaceRoomSummary(r.Room.RoomId, r.Room.Title, r.Room.Mode,
                 AlphaRoomsEndpoints.Code(r.State.State), r.State.Items.Count(i => i.Status == TurnStatus.Success) / r.Room.Participants.Length,
                 2, r.State.Items.Count(i => i.Status == TurnStatus.Success), Turns(r.Room.Participants.Length), 0,
@@ -431,23 +491,23 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         usageDb?.Dispose();
     }
 
-    sealed record FixtureSeat(string Name, HostEnrollment Enrollment);
+    sealed record RoomSeat(string Name, HostEnrollment Enrollment, AlphaNativeSeat? Native = null);
     internal sealed record AgentView(Guid Id, Guid ProviderId, string DisplayName, string ModelId, string Mode,
         string Enrollment, string Eligibility, string Authorization, string Quota, string? Reason, bool Selectable);
 
-    sealed class FixturePeerSeat(AlphaRooms host, Guid agentId) : IPeerAgent
+    sealed class PeerSeat(AlphaRooms host, Guid agentId) : IPeerAgent
     {
         public Guid AgentId => agentId;
         public Task<PeerOutcome> RunAsync(PeerWork work, CancellationToken cancellation) => host.RunAsync(agentId, work, cancellation);
     }
 
-    sealed class FixturePolicy : IPeerPolicy
+    sealed class RoomPolicy : IPeerPolicy
     {
-        public ImmutableArray<string> Effective(Guid roomId, Guid agentId) => SyntheticTurnAuthority.Capabilities;
+        public ImmutableArray<string> Effective(Guid roomId, Guid agentId) => RoomTurnAuthority.Capabilities;
         public bool AuthorizeDispatch(Guid roomId, Guid agentId, WorkItem item, ImmutableArray<string> effective) =>
             item.To == agentId && item.Kind is PeerWorkKind.Assessment or PeerWorkKind.Question or PeerWorkKind.Synthesis &&
             item.Visibility == PeerVisibility.Room && item.Capabilities.IsEmpty &&
-            effective.SequenceEqual(SyntheticTurnAuthority.Capabilities);
+            effective.SequenceEqual(RoomTurnAuthority.Capabilities);
         public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) => false;
     }
 
@@ -482,7 +542,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
 
 internal sealed record AlphaHostHooks(Func<IProviderAdapter, IProviderAdapter>? Decorate = null,
     Func<AlphaDispatch, CancellationToken, Task>? BeforeDispatch = null, TimeProvider? Clock = null,
-    IReadOnlyList<IAlphaSeatAccount>? SeatAccounts = null);
+    IReadOnlyList<IAlphaSeatAccount>? SeatAccounts = null, AlphaNativeFixture? NativeFixture = null);
 
 internal sealed record AlphaDispatch(PeerWork Work, TurnRequest Request, AgentInventory Registry, InMemoryGrantAuthority Grants,
     UsageLedger Usage, Caller Owner);

@@ -29,11 +29,11 @@ Use the enrolled operator's same-origin HTTPS connection. The base path is `/api
 
 | Request | Result or request data |
 | --- | --- |
-| GET /availability | Synthetic execution, supported modes and the reason native execution is disabled |
+| GET /availability | Configured execution mode, supported room modes, and native dispatch state |
 | GET /agents | Agent IDs, provider and model, display name, enrollment, eligibility, authorization and quota status |
 | GET /rooms | Operator's room views |
 | POST /rooms | New UUID `idempotencyKey`, `title`, `brief`, `mode` set to `roundtable`, `participants` and `deadlineMinutes` |
-| GET /rooms/{id} | Current revision, state and reason, roster, brief, deadline, update time, synthesis and disagreements |
+| GET /rooms/{id} | Execution type, current revision, state and reason, roster, brief, deadline, update time, synthesis and disagreements |
 | GET /rooms/{id}/messages?after=0&limit=100 | Ordered public messages. Continue from `nextAfter` until null. Sequence numbers can have gaps. |
 | POST /rooms/{id}/{command} | UUID `idempotencyKey`, current `expectedRevision`, and `text` only for `edit-brief` or `steer` |
 | GET /account-holds | Enrolled native seat accounts, their current holds and earlier releases. Empty in the synthetic profile. The dashboard's [Account holds](alpha-ui.md#account-holds) section uses it |
@@ -47,8 +47,14 @@ A pause between turns or a confirmed stop that returns a turn to the queue can a
 
 Keep a request's key and original data together until the response arrives. If a response is lost, retry that exact request. A changed command needs a new key and a fresh revision. On HTTP 409 refresh the room and ask the operator before acting again. On authentication loss, malformed data or an unavailable host, clear protected views. Render returned text as plain text. A missing endpoint means the feature is unavailable.
 
-## Activation gates
+## Native seat composition
 
 Only one room may run at a time. Conversation context comes from this room and operator input. Tools, cross-room recall, native session resume, paid fallback and remote workers are outside this profile.
 
-A synthetic run cannot establish eligibility for the two-provider preview. Before any native activation, require separate review of the A02 adapter and its host binding, pinned clients, managed tool denial, account isolation, provider permission, a durable quota hold outside the restore set, and the owner's signed-in pilot under #63 and #64. A status check must never launch a provider. Antigravity also needs independent third-seat approval and billing controls. No host switch here authorizes those steps.
+The protected version 2 configuration can describe a pair of previously enrolled Claude and Codex seats under `Seats` with `Features.AlphaRoom` enabled. Each seat needs its own ordinary Windows account. The host validates the existing enrollment and reuses the #63 and #64 launchers through `NativeSeats.Activated`. The operator supplies the room roles. The Alpha API keeps its loopback operator certificate and request checks, and the v1 history routes remain read-only in Alpha.
+
+With that roster, `/availability` reports `mode: "native"`, `native.state: "disabled"` and `native.reason: "qualificationRequired"`. The seats are visible as unavailable for selection. Production native dispatch is closed pending qualification, including with both seats configured. The offline integration suite uses stand-in brokers and exercises the same enrollment, admission, usage and recovery path.
+
+Runtime readiness comes from the seat's non-launching `StatusAsync` at selection, Start, Resume and dispatch. Before launching, A02 independently checks and records the attempt in the durable seat hold. The host opens existing hold records in `%ProgramData%\PoeWin\seat-holds`. Provision that private directory with SYSTEM and Administrators full control, the host SID with modify access, and no seat access. Initialize each record only during enrollment. The directory must be outside the Rooms data and any restore set. Missing or invalid records keep a seat unavailable. The Alpha store holds the same provider and Windows account after agent or registration IDs change. Prior rooms retain their original account binding and execution type.
+
+Qualification requires review of the A02 adapter and host binding, pinned clients, managed tool denial, account isolation, separately verified provider permission, evidence that the quota hold is outside whole-machine rollback, and the owner's signed-in two-seat pilot under #63 and #64. Windows launch and containment evidence is part of that pilot. Antigravity remains subject to a separate third-seat decision and its existing runtime gates. [Provider enrollment and operator gates](alpha-providers.md#3-owner-action-list-only-the-owner-can-do-these)
