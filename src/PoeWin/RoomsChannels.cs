@@ -9,9 +9,35 @@ using Poe.Contracts.V2;
 namespace PoeWin;
 
 // Fixed codes and counters only: no phone number, Telegram ID, room or credential.
-internal sealed record ChannelHealthEntry(string Channel, string State, string Reason, bool Running, long Handled, long Refused, long Faults,
-    string? LastFault, DateTimeOffset? CooldownUntilUtc);
-internal sealed record ChannelHealthReport(DateTimeOffset WrittenUtc, bool Running, ImmutableArray<ChannelHealthEntry> Channels);
+internal sealed record ChannelHealthEntry(ChatChannel Channel, RouteState State, string Reason, bool Running, long Handled, long Refused, long Faults,
+    TransportFault? LastFault, DateTimeOffset? CooldownUntilUtc);
+internal sealed record ChannelHealthReport(DateTimeOffset WrittenUtc, bool Running, ImmutableArray<ChannelHealthEntry> Channels)
+{
+    static readonly string[] Refusals = ["invalid-mount", "reserved-lane", "duplicate-account", "live-not-approved", "open-failed", "transport-failed"];
+
+    internal byte[] Write() => JsonSerializer.SerializeToUtf8Bytes(this, ChannelFiles.Json);
+
+    // The host account can write this file, and an elevated console prints it. Null unless every value is one the host
+    // could have written, so no text in it is ever repeated.
+    internal static ChannelHealthReport? Parse(byte[] bytes)
+    {
+        ChannelHealthReport? report;
+        try { report = JsonSerializer.Deserialize<ChannelHealthReport>(bytes, ChannelFiles.Json); }
+        catch (JsonException) { return null; }
+        return report is not null && report.WrittenUtc.Offset == TimeSpan.Zero && report.Channels.All(Known) &&
+            report.Channels.Select(c => c.Channel).Distinct().Count() == report.Channels.Length ? report : null;
+
+        static bool Known(ChannelHealthEntry? entry) => entry is not null && Enum.IsDefined(entry.Channel) &&
+            entry.State switch
+            {
+                RouteState.Started => entry.Reason == "started",
+                RouteState.Disabled => entry.Reason == "feature-off",
+                RouteState.Refused => Refusals.Contains(entry.Reason),
+                _ => false
+            } && entry.Handled >= 0 && entry.Refused >= 0 && entry.Faults >= 0 &&
+            (entry.LastFault is not { } fault || Enum.IsDefined(fault)) && (entry.CooldownUntilUtc is not { } until || until.Offset == TimeSpan.Zero);
+    }
+}
 
 // Offline checks only. Live admits a transport that reports Live; Transport replaces the provider.
 internal sealed record ChannelHooks(Func<ChannelEnrollmentRecord, string, IChannelTransport> Transport, bool Live = false,
@@ -68,7 +94,7 @@ internal sealed class RoomsChannels : BackgroundService
                 }
                 transports.Add(transport);
                 mounts.Add(new(new(destination, owner, files.Receipts(enrolled.Channel), files.Store(enrolled.Channel),
-                    entry.Rooms.ToDictionary(r => r.Alias, r => r.RoomId)), transport, Policy(enrolled)));
+                    entry.Rooms.ToDictionary(r => r.Alias, r => r.RoomId)), transport, Policy(entry)));
             }
             host = ChannelHost.Create(new HostConfiguration(1, [new(ChannelHost.TelegramFeature, 1, true), new(ChannelHost.WhatsAppFeature, 1, true),
                 new(ChannelHost.LiveFeature, 1, live)], []), mounts, rooms, ReservedLanes, hooks?.Clock, hooks?.RetryDelay);
@@ -82,18 +108,21 @@ internal sealed class RoomsChannels : BackgroundService
     // Telegram token is part of the request path.
     IChannelTransport Provider(ChannelEnrollmentRecord enrolled)
     {
-        var secrets = ChannelSecretFiles.ForWindows(files.Secrets, files.Check);
+        var secrets = ChannelSecretFiles.ForWindows(files.Secrets, files.CheckControlled);
         string cursor = files.Cursor(enrolled.Channel);
         return enrolled.Channel == ChatChannel.Telegram ? new TelegramRoomsTransport(enrolled.Telegram(cursor), secrets)
             : new WhatsAppRoomsTransport(enrolled.WhatsApp(cursor), secrets);
     }
 
     // Every decision reads the protected file again, so pausing, denying a room or revoking applies to the next command.
-    // A file that cannot be read makes the worker refuse.
-    ChannelPolicy Policy(ChannelEnrollmentRecord enrolled)
+    // A file that cannot be read makes the worker refuse. The worker keeps the short names it was mounted with, so a room
+    // counts only while the file still has it under that same name. A name moved to another room works after a restart.
+    ChannelPolicy Policy(ChannelEntry mounted)
     {
+        var enrolled = mounted.Enrollment;
         ChannelEntry? Current() => files.Load().Find(enrolled.Channel) is { Paused: false } entry && entry.Enrollment == enrolled ? entry : null;
-        ChannelRoom? Room(Guid room) => Current()?.Rooms.FirstOrDefault(r => r.RoomId == room);
+        ChannelRoom? Room(Guid room) => Current()?.Rooms.FirstOrDefault(r => r.RoomId == room &&
+            mounted.Rooms.Any(m => m.RoomId == room && m.Alias == r.Alias));
         string destination = ChannelWorker.DestinationId(new(enrolled.Channel, enrolled.Account, enrolled.CreatorId));
         return new(() => Current() is not null,
             (target, room) => target == destination && Room(room) is { } allowed
@@ -135,10 +164,10 @@ internal sealed class RoomsChannels : BackgroundService
             {
                 var worker = workers.GetValueOrDefault(route.Channel);
                 var transport = (transports.FirstOrDefault(t => t.Channel == route.Channel) as RoomsTransport)?.Health;
-                return new ChannelHealthEntry(ChannelFiles.Name(route.Channel), route.State.ToString(), route.Reason, running && worker?.Running == true,
-                    worker?.Handled ?? 0, worker?.Refused ?? 0, worker?.Faults ?? 0, transport?.LastFault.ToString(), transport?.CooldownUntilUtc);
+                return new ChannelHealthEntry(route.Channel, route.State, route.Reason, running && worker?.Running == true,
+                    worker?.Handled ?? 0, worker?.Refused ?? 0, worker?.Faults ?? 0, transport?.LastFault, transport?.CooldownUntilUtc);
             });
-            ChannelFiles.Replace(files.Health, JsonSerializer.SerializeToUtf8Bytes(new ChannelHealthReport(clock.GetUtcNow(), running, [.. entries])));
+            ChannelFiles.Replace(files.Health, new ChannelHealthReport(clock.GetUtcNow(), running, [.. entries]).Write());
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

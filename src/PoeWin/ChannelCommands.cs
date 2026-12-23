@@ -30,7 +30,7 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         if (args[0] == "bind") Console.CancelKeyPress += cancel;
         try
         {
-            return await new ChannelCommands(files, ChannelSecretFiles.ForWindows(files.Secrets, files.Check), () => Lanes(home, Notifier.Unprotect),
+            return await new ChannelCommands(files, ChannelSecretFiles.ForWindows(files.Secrets, files.CheckControlled), () => Lanes(home, Notifier.Unprotect),
                 Console.Out, ReadSecret, RoomsChannels.LiveApproved).ExecuteAsync(args, stop.Token);
         }
         catch (OperationCanceledException) { Console.Error.WriteLine("Cancelled."); return 1; }
@@ -51,7 +51,12 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
             ("store", []) => Store(channel),
             ("bind", []) => await BindAsync(channel, cancellation),
             ("revoke", []) => Revoke(channel),
-            ("pause" or "resume", []) => Change(channel, entry => entry with { Paused = args[0] == "pause" }, args[0] + "d"),
+            // New grant IDs end the current selection, even if the host sees no message before the channel is resumed.
+            ("pause", []) => Change(channel, entry => entry with
+            {
+                Paused = true, Rooms = [.. entry.Rooms.Select(r => r with { GrantId = Guid.NewGuid() })]
+            }, "paused"),
+            ("resume", []) => Change(channel, entry => entry with { Paused = false }, "resumed; select the room again"),
             ("allow", [var alias, var room, var days]) => Allow(channel, alias, room, days, false),
             ("allow", [var alias, var room, var days, "--status"]) => Allow(channel, alias, room, days, true),
             ("deny", [var alias]) => Deny(channel, alias),
@@ -112,7 +117,7 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         {
             Rooms = [.. entry.Rooms.Where(r => r.Alias != alias && r.RoomId != room),
                 new ChannelRoom(alias, room, Guid.NewGuid(), status, clock.GetUtcNow().AddDays(count))]
-        }, "allowed; restart the Rooms host if the short name is new");
+        }, "allowed; restart the Rooms host unless this short name already meant this room");
     }
 
     int Deny(ChatChannel channel, string alias)
@@ -142,15 +147,19 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
                 output.WriteLine($"  {room.Alias}: {(room.ExpiresUtc <= now ? "expired" : "until " + room.ExpiresUtc.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture))}" +
                     (room.Status ? ", may send room status" : ""));
         }
-        if (files.Read(files.Health, 8192) is not { } bytes) return 0;
         ChannelHealthReport? report;
-        try { report = JsonSerializer.Deserialize<ChannelHealthReport>(bytes); }
-        catch (JsonException) { report = null; }
+        try
+        {
+            if (files.Read(files.Health, 8192) is not { } bytes) return 0;
+            report = ChannelHealthReport.Parse(bytes);
+        }
+        // The host may be replacing it, or may have broken it.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { report = null; }
         if (report is null) { output.WriteLine("Host report: unreadable"); return 1; }
         output.WriteLine($"Host report: {(report.Running ? "running" : "stopped")}, written {report.WrittenUtc.ToString("yyyy-MM-dd HH:mm:ss'Z'", CultureInfo.InvariantCulture)}");
         foreach (var entry in report.Channels)
-            output.WriteLine($"  {entry.Channel}: {entry.State} ({entry.Reason}), handled {entry.Handled}, refused {entry.Refused}, faults {entry.Faults}" +
-                (entry.LastFault is { } fault ? $", last fault {fault}" : "") + (entry.CooldownUntilUtc is { } until ? $", waiting until {until:HH:mm:ss}Z" : ""));
+            output.WriteLine($"  {ChannelFiles.Name(entry.Channel)}: {entry.State} ({entry.Reason}), handled {entry.Handled}, refused {entry.Refused}, faults {entry.Faults}" +
+                (entry.LastFault is { } fault and not TransportFault.None ? $", last fault {fault}" : "") + (entry.CooldownUntilUtc is { } until ? $", waiting until {until:HH:mm:ss}Z" : ""));
         return 0;
     }
 

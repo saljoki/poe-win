@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Channels;
@@ -36,11 +37,52 @@ internal static class ChannelHostChecks
     internal static async Task Run(X509Certificate2 server, X509Certificate2 peer)
     {
         Secrets();
+        if (OperatingSystem.IsWindows() && !ChannelFiles.Elevated())
+        {
+            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true") throw new InvalidOperationException("Windows CI must run the elevated channel checks.");
+            Console.WriteLine("SKIP channels: the rooms folder needs an elevated Windows console");
+            return;
+        }
         Settings();
+        await Reports();
         await Commands();
         await Host(server, peer);
         if (OperatingSystem.IsWindows()) WindowsAccess();
         else Console.WriteLine("SKIP channels: machine DPAPI and folder access need Windows");
+    }
+
+    // The rooms folder as an administrator sets it up: the host account may read it and add folders, and nothing more.
+    static string RoomsFolder(string? path = null)
+    {
+        path ??= Path.Combine(Path.GetTempPath(), "poe-rooms-channels-" + Guid.NewGuid().ToString("N"));
+        if (!OperatingSystem.IsWindows()) { MakePrivate(path); return path; }
+        using var self = WindowsIdentity.GetCurrent();
+        new DirectoryInfo(path).Create((DirectorySecurity)Access(true, null, HostRules(self.User!)));
+        return path;
+    }
+
+    static ChannelFiles Files(string root) => OperatingSystem.IsWindows() ? ChannelFiles.ForAdministrator(root) : ChannelFiles.ForHost(root);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    const InheritanceFlags Inside = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static FileSystemAccessRule[] HostRules(SecurityIdentifier host) =>
+        [new(host, FileSystemRights.ReadAndExecute, Inside, PropagationFlags.None, AccessControlType.Allow),
+            new(host, FileSystemRights.CreateDirectories, AccessControlType.Allow)];
+
+    // SYSTEM and Administrators full, Administrators as owner unless another is named, and the given rules.
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static FileSystemSecurity Access(bool folder, SecurityIdentifier? owner, params FileSystemAccessRule[] rules)
+    {
+        FileSystemSecurity acl = folder ? new DirectorySecurity() : new FileSecurity();
+        acl.SetAccessRuleProtection(true, false);
+        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        acl.SetOwner(owner ?? administrators);
+        foreach (var sid in new[] { new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), administrators })
+            acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, folder ? Inside : InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow));
+        foreach (var rule in rules) acl.AddAccessRule(rule);
+        return acl;
     }
 
     // Reversible and obviously not protection: it lets the file format be checked on any system.
@@ -146,10 +188,10 @@ internal static class ChannelHostChecks
 
     static void Settings()
     {
-        string root = Integration.PrivateDirectory();
+        string root = RoomsFolder();
         try
         {
-            var files = ChannelFiles.ForHost(root);
+            var files = Files(root);
             Check(files.Load().Channels.IsEmpty, "without a channel file nothing is enrolled");
             var room = Allowed("pilot", Guid.NewGuid(), true);
             var good = ChannelSettings.Empty.With(ChatChannel.Telegram, new(Record(), false, [room]));
@@ -181,6 +223,81 @@ internal static class ChannelHostChecks
             Share(root);
             Refuses<UnauthorizedAccessException>(() => files.Load(), "a channel file in a shared rooms folder is refused");
             Refuses<UnauthorizedAccessException>(() => files.Save(good), "a shared rooms folder accepts no channel file");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // The host account can write this file, and an elevated console prints it.
+    static async Task Reports()
+    {
+        string root = RoomsFolder();
+        try
+        {
+            var files = Files(root);
+            files.Prepare();
+            async Task<(int Code, string Text)> Status()
+            {
+                var output = new StringWriter();
+                int code = await new ChannelCommands(files, new ChannelSecretFiles(files.Secrets, files.Check, Flip, Flip), () => throw new InvalidOperationException("asked"),
+                    output, () => throw new InvalidOperationException("asked"), false).ExecuteAsync(["status"]);
+                return (code, output.ToString());
+            }
+            Check(await Status() is (0, var none) && !none.Contains("Host report"), "status works before the host has written a report");
+            var now = new DateTimeOffset(2026, 12, 23, 9, 30, 0, TimeSpan.Zero);
+            var good = new ChannelHealthReport(now, true, [new(ChatChannel.Telegram, RouteState.Started, "started", true, 3, 2, 1, TransportFault.RateLimited, now.AddMinutes(1)),
+                new(ChatChannel.WhatsApp, RouteState.Refused, "transport-failed", false, 0, 0, 0, null, null)]);
+            ChannelFiles.Replace(files.Health, good.Write());
+            Check(await Status() is (0, var running) && running.Contains("Host report: running, written 2026-12-23 09:30:00Z") &&
+                running.Contains("  telegram: Started (started), handled 3, refused 2, faults 1, last fault RateLimited, waiting until 09:31:00Z") &&
+                running.Contains("  whatsapp: Refused (transport-failed), handled 0, refused 0, faults 0"), "status shows a running host's report");
+            ChannelFiles.Replace(files.Health, (good with { Running = false, Channels = [good.Channels[0] with { Running = false, LastFault = TransportFault.None, CooldownUntilUtc = null }] }).Write());
+            Check(await Status() is (0, var stopped) && stopped.Contains("Host report: stopped") && !stopped.Contains("last fault"), "status shows a stopped host's report");
+
+            string json = Encoding.UTF8.GetString(good.Write());
+            const string Echo = "INJECTED";
+            async Task Bad(string text, string name)
+            {
+                if (text == json) throw new InvalidOperationException("The fixture did not change: " + name);
+                ChannelFiles.Replace(files.Health, Encoding.UTF8.GetBytes(text));
+                Check(await Status() is (1, var shown) && shown.TrimEnd().EndsWith("Host report: unreadable", StringComparison.Ordinal) &&
+                    !shown.Contains(Echo) && !shown.Contains('\u001b'), "a host report with " + name + " is not shown");
+            }
+            string[] lines = json.Split('\n');
+            string Without(string member) => string.Join('\n', lines.Where(l => !l.Contains($"\"{member}\"")));
+            await Bad("{}", "no members");
+            await Bad("null", "no content");
+            await Bad("", "no text");
+            await Bad(Echo, "text that is not JSON");
+            await Bad("[" + json + "]", "an array around it");
+            await Bad(Without("Reason"), "a missing reason");
+            await Bad(Without("WrittenUtc"), "no time");
+            await Bad(Without("Handled"), "a missing counter");
+            await Bad("{\"WrittenUtc\":\"2026-12-23T09:30:00+00:00\",\"Running\":true}", "no channels");
+            await Bad("{\"WrittenUtc\":\"2026-12-23T09:30:00+00:00\",\"Running\":true,\"Channels\":null}", "null channels");
+            await Bad("{\"WrittenUtc\":\"2026-12-23T09:30:00+00:00\",\"Running\":true,\"Channels\":[null]}", "a null channel");
+            await Bad(json.Replace("\"started\"", "null"), "a null reason");
+            await Bad(json.Replace("\"started\"", "\"" + Echo + "\\u001b[2J\""), "an unknown reason");
+            await Bad(json.Replace("\"started\"", "\"feature-off\""), "a reason that belongs to another state");
+            await Bad(json.Replace("\"transport-failed\"", "\"started\""), "a refused channel that says it started");
+            await Bad(json.Replace("\"WhatsApp\"", "\"Telegram\""), "a repeated channel");
+            await Bad(json.Replace("\"WhatsApp\"", "\"" + Echo + "\""), "an unknown channel");
+            await Bad(json.Replace("\"WhatsApp\"", "\"7\""), "a numbered channel");
+            await Bad(json.Replace("\"Refused\",", "\"" + Echo + "\","), "an unknown state");
+            await Bad(json.Replace("\"RateLimited\"", "\"" + Echo + "\""), "an unknown fault");
+            await Bad(json.Replace("\"RateLimited\"", "99"), "a numbered fault");
+            foreach (string counter in new[] { "Handled\": 3", "Refused\": 2", "Faults\": 1" })
+                await Bad(json.Replace(counter, counter.Insert(counter.Length - 1, "-")), "a negative counter");
+            await Bad(json.Replace("\"Handled\": 3", "\"Handled\": 3, \"Handled\": 4"), "a repeated member");
+            await Bad(json.Replace("\"Handled\": 3", "\"Handled\": 3, \"" + Echo + "\": 4"), "an unknown member");
+            await Bad(json.Replace("09:30:00+00:00", "09:30:00+01:00"), "a local time");
+            await Bad(json.Replace("09:31:00+00:00", "09:31:00+01:00"), "a local waiting time");
+            await Bad(json + new string(' ', 9000), "too many bytes");
+            if (OperatingSystem.IsLinux())
+            {
+                ChannelFiles.Replace(files.Health, good.Write());
+                CreateHardLink(files.Health, Path.Combine(root, "second-link"));
+                Check(await Status() is (1, var linked) && linked.Contains("Host report: unreadable"), "a host report with a second link is not shown");
+            }
         }
         finally { Directory.Delete(root, true); }
     }
@@ -269,8 +386,9 @@ internal static class ChannelHostChecks
         try
         {
             string root = Path.Combine(home, "rooms");
-            foreach (string name in new[] { "rooms", "state" }) MakePrivate(Path.Combine(home, name));
-            var files = ChannelFiles.ForHost(root);
+            RoomsFolder(root);
+            MakePrivate(Path.Combine(home, "state"));
+            var files = Files(root);
             // On Windows only an elevated run creates these folders, with its own access rules (WindowsAccess).
             var store = new ChannelSecretFiles(files.Secrets, files.Check, Flip, Flip);
             using var telegram = new FakeTelegram();
@@ -337,11 +455,14 @@ internal static class ChannelHostChecks
                 var second = files.Load().Find(ChatChannel.Telegram)!.Rooms.Single();
                 Check(first is { Status: false } && second.Status && first.GrantId != second.GrantId, "allowing a room again issues a new grant");
                 await Do("pause telegram");
+                var paused = files.Load().Find(ChatChannel.Telegram)!;
+                Check(paused.Paused && paused.Rooms.Single() is var kept && kept.GrantId != second.GrantId && kept == second with { GrantId = kept.GrantId },
+                    "pausing keeps the room and its expiry under a new grant");
                 var status = await Do("status");
                 Check(status.Text.Contains("telegram: enrolled, paused") && status.Text.Contains("pilot: until") && status.Text.Contains("whatsapp: not enrolled") &&
                     !status.Text.Contains(Creator.ToString()) && !status.Text.Contains(Bot.ToString()) && !status.Text.Contains(room.ToString()),
                     "status shows no account, creator or room ID");
-                Check((await Do("resume telegram")).Code == 0 && !files.Load().Find(ChatChannel.Telegram)!.Paused, "a paused channel can be resumed");
+                Check(await Do("resume telegram") is (0, var resumed) && resumed.Contains("select the room again") && !files.Load().Find(ChatChannel.Telegram)!.Paused, "a paused channel can be resumed");
                 Check((await Do("deny telegram pilot")).Code == 0 && files.Load().Find(ChatChannel.Telegram)!.Rooms.IsEmpty &&
                     (await Do("deny telegram pilot")).Code == 1, "a room can be denied once");
                 Check((await Do("revoke telegram", live: false)).Code == 0 && files.Load().Channels.IsEmpty && store.Read(Telegram) is null &&
@@ -365,14 +486,14 @@ internal static class ChannelHostChecks
 
     static async Task Host(X509Certificate2 server, X509Certificate2 peer)
     {
-        string root = Integration.PrivateDirectory(), data = Path.Combine(root, "data");
+        string root = RoomsFolder(), data = Path.Combine(root, "data");
         var options = new RoomsPilot.Options(true, 18741, server.GetCertHashString(HashAlgorithmName.SHA256), peer.GetCertHashString(HashAlgorithmName.SHA256),
             ConfigVersion: 2, Features: new(Channels: true));
         try
         {
-            var files = ChannelFiles.ForHost(root);
+            var files = Files(root);
+            files.Save(ChannelSettings.Empty);
             File.WriteAllText(files.Settings, "{}");
-            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(files.Settings, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             try { await using var invalid = await RoomsPilot.BuildAsync(options, server, data); throw new InvalidOperationException("FAIL channels: damaged file accepted"); }
             catch (InvalidDataException) { Check(!Directory.Exists(data), "a damaged channel file stops the host before it creates its store"); }
             File.Delete(files.Settings);
@@ -442,11 +563,68 @@ internal static class ChannelHostChecks
                 await WaitAsync(() => File.Exists(files.Health));
                 await channels.StopAsync(default);
                 string health = File.ReadAllText(files.Health);
-                Check(health.Contains("\"Running\":false") && health.Contains("\"telegram\"") && !health.Contains(Creator.ToString()) && !health.Contains(Bot.ToString()) &&
+                Check(ChannelHealthReport.Parse(File.ReadAllBytes(files.Health)) is { Running: false, Channels: [{ Channel: ChatChannel.Telegram, State: RouteState.Started, Handled: > 0 }] } && !health.Contains(Creator.ToString()) && !health.Contains(Bot.ToString()) &&
                     !health.Contains(Token) && !health.Contains(pilot.ToString()), "the health file shows the stop and holds no ID or credential");
             }
 
+            async Task Do(string line) => Check(await new ChannelCommands(files, new MemorySecrets(secrets), () => throw new InvalidOperationException("asked"), TextWriter.Null,
+                () => throw new InvalidOperationException("asked"), true, telegram).ExecuteAsync(line.Split(' ')) == 0, $"'{line.Split(' ')[0]}' while the host runs");
+            async Task<(int Pilot, int Other, int Sent)> Seen(WebApplication host) =>
+                ((await RoomTextAsync(host, pilot)).Length, (await RoomTextAsync(host, other)).Length, telegram.Sent.Count);
+
             // A new host for each group: the transport polls at most 20 times a minute.
+            Save(false, Allowed("pilot", pilot, status: true), Allowed("other", other, status: true));
+            (int Pilot, int Other, int Sent) before;
+            await using (var host = await RoomsPilot.BuildAsync(options, server, data, channelHooks: Hooks()))
+            {
+                var channels = host.Services.GetRequiredService<RoomsChannels>();
+                await channels.StartAsync(default);
+                await telegram.TellAsync("/room select pilot");
+                before = await Seen(host);
+                await Do($"allow telegram pilot {other} 5 --status");
+                await Do($"allow telegram other {pilot} 5 --status");
+                Check(files.Load().Find(ChatChannel.Telegram)!.Rooms.Select(r => (r.Alias, r.RoomId)).ToHashSet().SetEquals([("pilot", other), ("other", pilot)]),
+                    "two short names can be swapped");
+                await telegram.TellAsync("/room reply Selected before the swap.");
+                await telegram.TellAsync("/room status");
+                Check(await Seen(host) == before, "a selection made before its short name moved posts and shows nothing");
+                foreach (string select in new[] { "/room select pilot", "/room select other", $"/room {pilot} select", $"/room {other} select" })
+                {
+                    await telegram.TellAsync(select);
+                    await telegram.TellAsync("/room reply Selected after the swap.");
+                    if (select == "/room select pilot") await telegram.TellAsync("/room status");
+                }
+                Check(await Seen(host) == before, "a moved short name reaches neither room until the host restarts");
+                await channels.StopAsync(default);
+            }
+            await using (var host = await RoomsPilot.BuildAsync(options, server, data, channelHooks: Hooks()))
+            {
+                var channels = host.Services.GetRequiredService<RoomsChannels>();
+                await channels.StartAsync(default);
+                await telegram.TellAsync("/room select pilot");
+                await telegram.TellAsync("/room reply After the restart.");
+                await telegram.TellAsync("/room status");
+                Check(await Seen(host) == (before.Pilot, before.Other + 1, before.Sent + 1) && (await RoomTextAsync(host, other))[^1] == "After the restart." &&
+                    telegram.Sent[^1].Text.Contains(other.ToString()) && !telegram.Sent[^1].Text.Contains(pilot.ToString()),
+                    "after a restart the short name reaches only its new room");
+
+                foreach (bool delivery in new[] { false, true })
+                {
+                    string how = delivery ? "with a message during the pause" : "with no message during the pause";
+                    before = await Seen(host);
+                    await Do("pause telegram");
+                    if (delivery) await telegram.TellAsync("/room reply While paused.");
+                    await Do("resume telegram");
+                    await telegram.TellAsync("/room reply Resumed.");
+                    await telegram.TellAsync("/room status");
+                    Check(await Seen(host) == before, "a pause ends the selection, " + how);
+                    await telegram.TellAsync("/room select pilot");
+                    await telegram.TellAsync("/room reply Selected again.");
+                    Check(await Seen(host) == (before.Pilot, before.Other + 1, before.Sent), "after a pause a new selection works, " + how);
+                }
+                await channels.StopAsync(default);
+            }
+
             Save(false, Allowed("pilot", pilot));
             await using (var host = await RoomsPilot.BuildAsync(options, server, data, channelHooks: Hooks()))
             {
@@ -536,65 +714,166 @@ internal static class ChannelHostChecks
     static async Task<string[]> RoomTextAsync(WebApplication host, Guid room) =>
         [.. (await host.Services.GetRequiredService<RoomService>().MessagesAsync(host.Services.GetRequiredService<Caller>(), room, 0, 100, default)).Items.Select(m => m.Content)];
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct SidAndAttributes { internal IntPtr Sid; internal uint Attributes; }
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool CreateRestrictedToken(SafeAccessTokenHandle token, uint flags, int disabledCount, SidAndAttributes[] disabled,
+        int privilegeCount, IntPtr privileges, int restrictedCount, IntPtr restricted, out SafeAccessTokenHandle created);
+
+    // Runs as this same account without its Administrators membership or privileges: an ordinary Rooms host.
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static void AsOrdinaryHost(Action action)
+    {
+        using var self = WindowsIdentity.GetCurrent(TokenAccessLevels.Query | TokenAccessLevels.Duplicate | TokenAccessLevels.Impersonate);
+        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        var bytes = new byte[administrators.BinaryLength];
+        administrators.GetBinaryForm(bytes, 0);
+        var pinned = System.Runtime.InteropServices.GCHandle.Alloc(bytes, System.Runtime.InteropServices.GCHandleType.Pinned);
+        try
+        {
+            const uint DisableMaxPrivilege = 1;
+            if (!CreateRestrictedToken(self.AccessToken, DisableMaxPrivilege, 1, [new() { Sid = pinned.AddrOfPinnedObject() }], 0, IntPtr.Zero, 0, IntPtr.Zero, out var ordinary))
+                throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
+            using (ordinary)
+                WindowsIdentity.RunImpersonated(ordinary, () =>
+                {
+                    if (ChannelFiles.Elevated()) throw new InvalidOperationException("The ordinary host token is still elevated.");
+                    action();
+                });
+        }
+        finally { pinned.Free(); }
+    }
+
     // The real folders, access rules and machine DPAPI, as the elevated command creates them.
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     static void WindowsAccess()
     {
-        if (!ChannelFiles.Elevated())
-        {
-            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true") throw new InvalidOperationException("Windows CI must run the elevated channel checks.");
-            Console.WriteLine("SKIP channels: folder access needs an elevated Windows console");
-            return;
-        }
-        string root = Integration.PrivateDirectory();
+        string root = RoomsFolder();
         try
         {
             using var self = WindowsIdentity.GetCurrent();
+            var user = self.User!;
             var files = ChannelFiles.ForAdministrator(root);
             files.Prepare();
-            void Access(string path, FileSystemRights expected)
+            void Exactly(FileSystemInfo item, FileSystemRights expected)
             {
-                var acl = new DirectoryInfo(path).GetAccessControl();
+                FileSystemSecurity acl = item is DirectoryInfo folder ? folder.GetAccessControl() : ((FileInfo)item).GetAccessControl();
                 var rules = acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
                 bool Has(IdentityReference sid, FileSystemRights rights) => rules.Any(r => r.IdentityReference.Equals(sid) &&
                     (r.FileSystemRights & ~FileSystemRights.Synchronize) == (rights & ~FileSystemRights.Synchronize));
-                Check(acl.AreAccessRulesProtected && rules.Length == 3 && rules.All(r => r.AccessControlType == AccessControlType.Allow) &&
+                Check(rules.Length == 3 && rules.All(r => r.AccessControlType == AccessControlType.Allow) &&
                     Has(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl) &&
-                    Has(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl) && Has(self.User!, expected) &&
+                    Has(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl) && Has(user, expected) &&
                     acl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier owner && owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid),
-                    Path.GetFileName(path) + " gives the host account exactly " + expected);
+                    item.Name + " belongs to Administrators and gives the host account exactly " + expected);
+                if (item is DirectoryInfo or { Name: "channels.json" }) Check(acl.AreAccessRulesProtected, item.Name + " inherits no access");
             }
-            Access(files.Secrets, FileSystemRights.ReadAndExecute);
-            Access(files.State, FileSystemRights.Modify);
-            var store = ChannelSecretFiles.ForWindows(files.Secrets, files.Check);
+            var secrets = new DirectoryInfo(files.Secrets);
+            Exactly(secrets, FileSystemRights.ReadAndExecute);
+            Exactly(new DirectoryInfo(files.State), FileSystemRights.Modify);
+            var store = ChannelSecretFiles.ForWindows(files.Secrets, files.CheckControlled);
             Put(store, Telegram, Token);
-            string path = Path.Combine(files.Secrets, Telegram.Name + ".dpapi");
-            Check(Value(ChannelSecretFiles.ForWindows(files.Secrets, ChannelFiles.ForHost(root).Check), Telegram) == Token &&
-                !File.ReadAllText(path, Encoding.Latin1).Contains(Token), "the host reads what the elevated command protected with machine DPAPI");
+            var credential = new FileInfo(Path.Combine(files.Secrets, Telegram.Name + ".dpapi"));
+            var settings = new FileInfo(files.Settings);
             files.Save(ChannelSettings.Empty.With(ChatChannel.Telegram, new(Record(), false, [])));
-            foreach (string file in new[] { path, files.Settings })
-                Check(new FileInfo(file).GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier owner &&
-                    owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid), Path.GetExtension(file) + " file is owned by Administrators");
-            Check(ChannelFiles.ForHost(root).Load().Channels.Length == 1, "the host accepts the configuration the elevated command wrote");
-            byte[] bytes = File.ReadAllBytes(path);
-            bytes[^1] ^= 1;
-            File.WriteAllBytes(path, bytes);
-            Check(store.Read(Telegram) is null, "a damaged protected credential reads as none");
-            Check(store.Delete(Telegram) && !File.Exists(path), "the elevated command deletes a credential");
+            Exactly(credential, FileSystemRights.ReadAndExecute);
+            Exactly(settings, FileSystemRights.Read);
+            Check(!File.ReadAllText(credential.FullName, Encoding.Latin1).Contains(Token), "machine DPAPI protects the credential");
 
+            AsOrdinaryHost(() =>
+            {
+                var host = ChannelFiles.ForHost(root);
+                Check(host.Load().Channels.Length == 1, "an ordinary host account reads the configuration");
+                Check(Value(ChannelSecretFiles.ForWindows(host.Secrets, host.CheckControlled), Telegram) == Token, "an ordinary host account reads the credential");
+                host.Prepare();
+                host.PrepareReceipts(ChatChannel.Telegram);
+                ChannelFiles.Replace(host.Health, "{}"u8.ToArray());
+                ChannelFiles.Replace(host.Health, new ChannelHealthReport(DateTimeOffset.UtcNow, true, []).Write());
+                File.WriteAllText(Path.Combine(host.Receipts(ChatChannel.Telegram), "receipt"), "1");
+                Check(ChannelHealthReport.Parse(host.Read(host.Health, 8192)!) is { Running: true }, "an ordinary host account writes and replaces its working state");
+                string spare = Path.Combine(host.State, "spare");
+                File.WriteAllText(spare, "{}");
+                foreach (string path in new[] { host.Settings, credential.FullName })
+                {
+                    string name = Path.GetFileName(path);
+                    Refuses<UnauthorizedAccessException>(() => { using var open = File.OpenWrite(path); }, "an ordinary host account cannot write " + name);
+                    Refuses<UnauthorizedAccessException>(() => File.Delete(path), "an ordinary host account cannot delete " + name);
+                    Refuses<UnauthorizedAccessException>(() => File.Move(spare, path, true), "an ordinary host account cannot replace " + name);
+                    Refuses<UnauthorizedAccessException>(() => new FileInfo(path).SetAccessControl((FileSecurity)Access(false, user)), "an ordinary host account cannot take over " + name);
+                }
+                Refuses<UnauthorizedAccessException>(() => File.WriteAllText(Path.Combine(host.Secrets, "new"), "1"), "an ordinary host account cannot add a credential file");
+                Refuses<UnauthorizedAccessException>(() => Put(ChannelSecretFiles.ForWindows(host.Secrets, host.CheckControlled), Telegram, Token + "2"),
+                    "an ordinary host account cannot store a credential");
+                Refuses<UnauthorizedAccessException>(() => host.Save(ChannelSettings.Empty), "an ordinary host account cannot save the configuration");
+            });
+            Check(Value(store, Telegram) == Token && files.Load().Channels.Length == 1, "the credential and configuration are unchanged");
+
+            // What an administrator or an earlier version may have left behind. Each is refused by the commands and by the host.
+            FileSystemAccessRule Allow(FileSystemRights rights, bool folder) =>
+                new(user, rights, folder ? Inside : InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow);
+            void Unsafe(FileSystemInfo item, SecurityIdentifier? owner, FileSystemRights rights, FileSystemAccessRule[] restore, Action<ChannelFiles> use, string name)
+            {
+                void Set(FileSystemSecurity acl) { if (item is DirectoryInfo folder) folder.SetAccessControl((DirectorySecurity)acl); else ((FileInfo)item).SetAccessControl((FileSecurity)acl); }
+                bool isFolder = item is DirectoryInfo;
+                Set(Access(isFolder, owner, Allow(rights, isFolder)));
+                try
+                {
+                    Refuses<UnauthorizedAccessException>(() => use(files), name);
+                    AsOrdinaryHost(() => Refuses<UnauthorizedAccessException>(() => use(ChannelFiles.ForHost(root)), name + ", also by the host"));
+                }
+                finally { Set(Access(isFolder, null, restore)); }
+                use(files);
+            }
+            static void NeedCredential(ChannelFiles from)
+            {
+                if (Value(ChannelSecretFiles.ForWindows(from.Secrets, from.CheckControlled), Telegram) is null) throw new UnauthorizedAccessException();
+            }
+            FileSystemAccessRule[] read = [Allow(FileSystemRights.ReadAndExecute, true)], readFile = [Allow(FileSystemRights.Read, false)];
+            Unsafe(secrets, null, FileSystemRights.Modify, read, f => f.Prepare(), "a credential folder the host can change is refused");
+            Unsafe(secrets, null, FileSystemRights.Modify, read, NeedCredential, "a credential in a folder the host can change is refused");
+            Unsafe(secrets, user, FileSystemRights.ReadAndExecute, read, f => f.Prepare(), "a credential folder the host owns is refused");
+            Unsafe(credential, null, FileSystemRights.Modify, readFile, NeedCredential, "a credential the host can change is refused");
+            Unsafe(credential, user, FileSystemRights.Read, readFile, NeedCredential, "a credential the host owns is refused");
+            Unsafe(settings, null, FileSystemRights.Modify, readFile, f => f.Load(), "a configuration the host can change is refused");
+            Unsafe(settings, null, FileSystemRights.Read | FileSystemRights.Delete, readFile, f => f.Load(), "a configuration the host can delete is refused");
+            Unsafe(settings, user, FileSystemRights.Read, readFile, f => f.Load(), "a configuration the host owns is refused");
             var rooms = new DirectoryInfo(root);
-            var shared = rooms.GetAccessControl();
-            shared.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalServiceSid, null), FileSystemRights.Read, AccessControlType.Allow));
-            rooms.SetAccessControl(shared);
-            Refuses<UnauthorizedAccessException>(() => ChannelFiles.ForAdministrator(root), "a rooms folder that admits a second account names no host");
-            var group = new DirectorySecurity();
-            group.SetAccessRuleProtection(true, false);
-            group.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
-            group.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl,
-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-            rooms.SetAccessControl(group);
-            Refuses<UnauthorizedAccessException>(() => ChannelFiles.ForAdministrator(root), "a group is not accepted as the host account");
+            Unsafe(rooms, null, FileSystemRights.FullControl, HostRules(user), f => f.Load(), "a rooms folder whose files the host can replace is refused");
+            Unsafe(rooms, user, FileSystemRights.ReadAndExecute, HostRules(user), f => f.Load(), "a rooms folder the host owns is refused");
+
+            byte[] bytes = File.ReadAllBytes(credential.FullName);
+            bytes[^1] ^= 1;
+            File.WriteAllBytes(credential.FullName, bytes);
+            Check(store.Read(Telegram) is null, "a damaged protected credential reads as none");
+            Check(store.Delete(Telegram) && !File.Exists(credential.FullName), "the elevated command deletes a credential");
         }
         finally { Directory.Delete(root, true); }
+
+        // The rooms folder must name its host before anything is created in it.
+        using var current = WindowsIdentity.GetCurrent();
+        SecurityIdentifier me = current.User!, service = new(WellKnownSidType.LocalServiceSid, null), users = new(WellKnownSidType.BuiltinUsersSid, null);
+        FileSystemAccessRule Rule(SecurityIdentifier sid, FileSystemRights rights, PropagationFlags propagation = PropagationFlags.None, AccessControlType type = AccessControlType.Allow) =>
+            new(sid, rights, Inside, propagation, type);
+        void NoHost(string name, params FileSystemAccessRule[] rules)
+        {
+            string folder = RoomsFolder();
+            try
+            {
+                new DirectoryInfo(folder).SetAccessControl((DirectorySecurity)Access(true, null, rules));
+                Refuses<UnauthorizedAccessException>(() => ChannelFiles.ForAdministrator(folder).Prepare(), name);
+                Check(!Directory.EnumerateFileSystemEntries(folder).Any(), name + ", and nothing is created");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+        // Denied rights that do not stop the test from removing its folder.
+        const FileSystemRights Harmless = FileSystemRights.WriteExtendedAttributes;
+        NoHost("a rooms folder that names no host account is refused");
+        NoHost("a rooms folder that admits a second account names no host", Rule(me, FileSystemRights.ReadAndExecute), Rule(service, FileSystemRights.Read));
+        NoHost("a group is not accepted as the host account", Rule(users, FileSystemRights.ReadAndExecute));
+        NoHost("an account that is only denied is not the host", Rule(me, Harmless, type: AccessControlType.Deny));
+        NoHost("an account that is both allowed and denied is not the host", Rule(me, FileSystemRights.ReadAndExecute), Rule(me, Harmless, type: AccessControlType.Deny));
+        NoHost("an account admitted only to what is inside is not the host", Rule(me, FileSystemRights.ReadAndExecute, PropagationFlags.InheritOnly));
+        NoHost("an account that cannot open the folder is not the host", Rule(me, FileSystemRights.ReadAttributes));
     }
 }

@@ -58,21 +58,25 @@ An administrator manages the channels from an elevated console on the Rooms mach
 |---|---|
 | `PoeWin.exe rooms-channel store telegram` | Asks for the credential of a separate Rooms account and protects it. The alert bot and the chat agent's key are refused. Refused until a live account is approved |
 | `PoeWin.exe rooms-channel bind telegram` | Shows a one-time code and binds the phone that sends it. Run it with the host stopped. Refused until a live account is approved |
-| `PoeWin.exe rooms-channel allow telegram <short-name> <room-id> <days> [--status]` | Lets that phone select one room and reply to it for 1 to 30 days. `--status` also lets it receive the room's state. Restart the host after adding a new short name |
+| `PoeWin.exe rooms-channel allow telegram <short-name> <room-id> <days> [--status]` | Lets that phone select one room and reply to it for 1 to 30 days. `--status` also lets it receive the room's state. Restart the host after adding a short name or moving one to another room; until then that name is refused |
 | `PoeWin.exe rooms-channel deny telegram <short-name>` | Removes one room at once |
-| `PoeWin.exe rooms-channel pause telegram`, or `resume` | Refuses every command until resumed |
+| `PoeWin.exe rooms-channel pause telegram`, or `resume` | Refuses every command until resumed. A pause also ends the phone's room selection, so select the room again after resuming |
 | `PoeWin.exe rooms-channel revoke telegram` | Stop the host first. Removes the enrollment, the credential and the polling position. Always available |
 | `PoeWin.exe rooms-channel status` | Shows the enrollment, allowed short names and the host's last report. No account, phone or room ID |
 
-Use `whatsapp` in place of `telegram` for the other channel. The files are all under the protected `rooms` folder:
+Use `whatsapp` in place of `telegram` for the other channel.
+
+Channels need a stricter `rooms` folder than the rest of the pilot. Administrators must own it, and it must admit exactly one ordinary user account, the Rooms host, besides SYSTEM and Administrators. That account may read the folder and create subdirectories in it, but must not have Full control, or permission to delete what the folder contains, change its access or take ownership. Remove any deny rule. The commands and the host both check this, and refuse if the host account could change `channels.json` or a credential.
+
+The files are all under that folder:
 
 | Path | Holds | Access |
 |---|---|---|
-| `channels.json` | Bound account and creator IDs, allowed rooms, expiry. No credential | Same as `pilot.json` |
+| `channels.json` | Bound account and creator IDs, allowed rooms, expiry. No credential | SYSTEM and Administrators full, Rooms host read |
 | `channel-secrets` | One machine-DPAPI file per credential | SYSTEM and Administrators full, Rooms host read |
 | `channels` | Polling position, receipts, claims and `health.json` | SYSTEM and Administrators full, Rooms host modify |
 
-The host reads `channels.json` again for every decision, so pausing, denying or revoking applies to the next command. If it cannot read the file, it refuses the command. It copies each route's state, counters, last fault code and cooldown to `channels\health.json` every 30 seconds. Message text is never sent to a phone: that needs a local approval step the host does not have. Keep the `channels` folder when you revoke. Its claims stop an old message from being posted twice.
+The host reads `channels.json` again for every decision, so pausing, denying or revoking applies to the next command. If it cannot read the file, it refuses the command. It copies each route's state, counters, last fault code and cooldown to `channels\health.json` every 30 seconds. The host account can write that file, so `status` prints it only if every value is one the host can produce; otherwise it prints `Host report: unreadable` and exits with an error. Message text is never sent to a phone: that needs a local approval step the host does not have. Keep the `channels` folder when you revoke. Its claims stop an old message from being posted twice.
 
 ## Scheduler operation
 

@@ -165,7 +165,7 @@ Use an explicitly enrolled private conversation. During local enrollment, choose
 
 | Command | Result |
 |---|---|
-| `/room select <alias>` or `/room <uuid> select` | Selects a permitted NonSensitive room for this transport account. Selection is local to the current worker and expires when it restarts. |
+| `/room select <alias>` or `/room <uuid> select` | Selects a permitted NonSensitive room for this transport account. Selection is local to the current worker and expires when it restarts, when the channel is paused, and when the room is allowed again or its short name moves. |
 | `/room status` or `/room <uuid> status` | With separate status-disclosure permission, sends the selected room's UUID, state and current version to the enrolled creator. |
 | `/room reply <text>` or `/room <uuid> reply <text>` | Sends an operator question to the selected room's participants through the v1 service. The service supplies the sender from the locally authenticated operator. A stale version needs a fresh operator command. |
 | `/room show <sequence>` or `/room <uuid> show <sequence>` | Requests one room-wide message from the selected NonSensitive room. The channel requires a routing grant and independent approval of that exact immutable message for this operator and destination. |

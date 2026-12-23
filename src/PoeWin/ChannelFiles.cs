@@ -49,7 +49,7 @@ internal sealed record ChannelSettings(int Version, ImmutableArray<ChannelEntry>
 internal sealed class ChannelFiles
 {
     const int MaxSettingsBytes = 16 * 1024;
-    static readonly JsonSerializerOptions Json = new()
+    internal static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
         RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true, Converters = { new JsonStringEnumConverter(null, false) }
@@ -81,27 +81,59 @@ internal sealed class ChannelFiles
 
     internal void Check(FileSystemInfo item) => RoomsPilot.CheckPrivate(item, host);
 
+    // The host obeys these files, so only SYSTEM and Administrators may change them; the host may read them. An owner can
+    // always change the access rules, so the host may not own them either.
+    internal void CheckControlled(FileSystemInfo item)
+    {
+        Check(item);
+        if (OperatingSystem.IsWindows()) RequireAdministrators(item, ~(FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize));
+    }
+
+    // The host may add folders to the rooms folder, but not remove or replace what an administrator put there.
+    void CheckRooms()
+    {
+        var folder = new DirectoryInfo(rooms);
+        Check(folder);
+        if (OperatingSystem.IsWindows())
+            RequireAdministrators(folder, FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static void RequireAdministrators(FileSystemInfo item, FileSystemRights withheld)
+    {
+        FileSystemSecurity acl = item is DirectoryInfo folder ? folder.GetAccessControl() : ((FileInfo)item).GetAccessControl();
+        if (acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Administrative(owner) ||
+            acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(rule =>
+                rule.AccessControlType == AccessControlType.Allow && !Administrative((SecurityIdentifier)rule.IdentityReference) &&
+                (rule.FileSystemRights & withheld) != 0))
+            throw new UnauthorizedAccessException("The Rooms channel files must be owned by Administrators, and the Rooms host may not change them.");
+    }
+
+    [SupportedOSPlatform("windows")]
+    static bool Administrative(SecurityIdentifier sid) =>
+        sid.IsWellKnown(WellKnownSidType.LocalSystemSid) || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+
     internal ChannelSettings Load()
     {
-        Check(new DirectoryInfo(rooms));
+        CheckRooms();
         // Not File.Exists: a file that is present but cannot be opened must stop the caller.
-        if (Read(Settings, MaxSettingsBytes) is not { } bytes) return ChannelSettings.Empty;
+        if (Read(Settings, MaxSettingsBytes, CheckControlled) is not { } bytes) return ChannelSettings.Empty;
         try { return (JsonSerializer.Deserialize<ChannelSettings>(bytes, Json) ?? ChannelSettings.Empty with { Version = 0 }).Validated(); }
         catch (JsonException) { throw new InvalidDataException("Invalid Rooms channel configuration."); }
     }
 
     internal void Save(ChannelSettings settings)
     {
-        Check(new DirectoryInfo(rooms));
-        Replace(Settings, JsonSerializer.SerializeToUtf8Bytes(settings.Validated(), Json));
+        CheckRooms();
+        Replace(Settings, JsonSerializer.SerializeToUtf8Bytes(settings.Validated(), Json), host);
     }
 
     // Null only when there is no such file.
-    internal byte[]? Read(string path, int limit)
+    internal byte[]? Read(string path, int limit, Action<FileSystemInfo>? check = null)
     {
         try { _ = File.GetAttributes(path); }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
-        Check(new FileInfo(path));
+        (check ?? Check)(new FileInfo(path));
         SyntheticReport.RequireSingleLink(path);
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         if (file.Length > limit) throw new InvalidDataException("A Rooms channel file is too large.");
@@ -113,7 +145,7 @@ internal sealed class ChannelFiles
     // Creates the credential and state folders, or checks the access of existing ones. Neither is ever loosened.
     internal void Prepare()
     {
-        Check(new DirectoryInfo(rooms));
+        CheckRooms();
         foreach (string path in new[] { Secrets, State })
         {
             if (!Directory.Exists(path))
@@ -123,7 +155,7 @@ internal sealed class ChannelFiles
                         path == Secrets ? FileSystemRights.ReadAndExecute : FileSystemRights.Modify);
                 else Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             }
-            Check(new DirectoryInfo(path));
+            if (path == Secrets) CheckControlled(new DirectoryInfo(path)); else Check(new DirectoryInfo(path));
         }
     }
 
@@ -134,15 +166,16 @@ internal sealed class ChannelFiles
         else Directory.CreateDirectory(Receipts(channel), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
-    // The new content is on disk before it takes the old file's place.
-    internal static void Replace(string path, byte[] content)
+    // The new content is on disk before it takes the old file's place. reader is the one account that may read it besides
+    // SYSTEM and Administrators; without one the file takes its folder's access.
+    internal static void Replace(string path, byte[] content, string? reader = null)
     {
         string next = path + "." + Guid.NewGuid().ToString("N") + ".next";
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         try
         {
-            using (var file = new FileStream(next, options))
+            using (var file = OperatingSystem.IsWindows() && reader is not null ? CreateFile(next, reader) : new FileStream(next, options))
             {
                 file.Write(content);
                 file.Flush(true);
@@ -178,25 +211,43 @@ internal sealed class ChannelFiles
     static void CreateFolder(string path, string host, FileSystemRights rights)
     {
         var acl = new DirectorySecurity();
+        Restrict(acl, host, rights, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+        new DirectoryInfo(path).Create(acl);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static FileStream CreateFile(string path, string reader)
+    {
+        var acl = new FileSecurity();
+        Restrict(acl, reader, FileSystemRights.Read, InheritanceFlags.None);
+        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, acl);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static void Restrict(FileSystemSecurity acl, string host, FileSystemRights rights, InheritanceFlags inheritance)
+    {
         acl.SetAccessRuleProtection(true, false);
         var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         acl.SetOwner(administrators);
-        void Allow(SecurityIdentifier sid, FileSystemRights access) => acl.AddAccessRule(new FileSystemAccessRule(sid, access,
-            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        void Allow(SecurityIdentifier sid, FileSystemRights access) =>
+            acl.AddAccessRule(new FileSystemAccessRule(sid, access, inheritance, PropagationFlags.None, AccessControlType.Allow));
         Allow(new(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl);
         Allow(administrators, FileSystemRights.FullControl);
         Allow(new(host), rights);
-        new DirectoryInfo(path).Create(acl);
     }
 
     [SupportedOSPlatform("windows")]
     static string HostAccount(DirectoryInfo rooms)
     {
-        var others = rooms.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
-            .Select(rule => (SecurityIdentifier)rule.IdentityReference)
-            .Where(sid => !sid.IsWellKnown(WellKnownSidType.LocalSystemSid) && !sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid))
-            .Distinct().ToArray();
-        return others is [var host] && IsUser(host) ? host.Value
+        var rules = rooms.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
+        var others = rules.Where(rule => !Administrative((SecurityIdentifier)rule.IdentityReference)).ToArray();
+        // The commands go on to give this account access, so it must already be able to open the folder itself. A rule that
+        // denies, or that applies only to what is inside, admits nobody.
+        return rules.All(rule => rule.AccessControlType == AccessControlType.Allow) &&
+            others.Select(rule => (SecurityIdentifier)rule.IdentityReference).Distinct().ToArray() is [var host] && IsUser(host) &&
+            others.Any(rule => !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) &&
+                rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+            ? host.Value
             : throw new UnauthorizedAccessException("The rooms folder must admit exactly one user account, the Rooms host, besides SYSTEM and Administrators.");
     }
 
