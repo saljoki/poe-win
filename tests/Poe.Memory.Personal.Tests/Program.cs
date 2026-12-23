@@ -503,6 +503,9 @@ static void CrudSearchOptimisticConcurrencyTombstoneAndIdempotency()
     var created1 = store.CreateNote(op, proposal, idemKey);
     var created2 = store.CreateNote(op, proposal, idemKey);
     Assert(created1.NoteId == created2.NoteId && created2.Version == 1, "Idempotent replay must return identical note without duplicate");
+    var later = store.CreateNote(op, proposal with { Provenance = proposal.Provenance with { ApprovedUtc = now.AddMinutes(1) } }, idemKey);
+    Assert(later.NoteId == created1.NoteId && later.Version == 1 && later.Provenance.ApprovedUtc == created1.Provenance.ApprovedUtc,
+        "A retry approved a minute later must return the first note and keep its approval time");
 
     var alteredProposal = proposal with { Body = "Different body" };
     AssertContractError(ErrorCode.Conflict, () => store.CreateNote(op, alteredProposal, idemKey), "Idempotency key reuse with altered payload");

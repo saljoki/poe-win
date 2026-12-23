@@ -1423,7 +1423,12 @@ public sealed class PersonalMemoryStore : IDisposable
         var normalizedProviders = proposal.AllowedProviderIds.IsDefault
             ? ImmutableArray<Guid>.Empty
             : proposal.AllowedProviderIds.Distinct().OrderBy(g => g).ToImmutableArray();
-        var canonical = proposal with { AllowedProviderIds = normalizedProviders };
+        // The approval time is stamped when a request arrives, so a retry carries a later one. It is not part of what was asked.
+        var canonical = proposal with
+        {
+            AllowedProviderIds = normalizedProviders,
+            Provenance = proposal.Provenance with { ApprovedUtc = DateTimeOffset.UnixEpoch }
+        };
         return Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(canonical)));
     }
 
