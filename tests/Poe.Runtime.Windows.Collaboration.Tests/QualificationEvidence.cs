@@ -30,12 +30,12 @@ internal static class QualificationEvidence
     // One depth rule for every entry point: the request object is depth 1 and each nested object or array adds one.
     internal const int MaxRequestDepth = 16;
     const string Linux = "linux-x64", Windows = "win32-x64", ClientDefault = "<client default>", CatalogueModel = "gpt-5.5";
-    internal const string CataloguePlace = "<app-owned catalogue>", ScratchPlace = "<scratch>";
+    internal const string CataloguePlace = "<app-owned catalogue>", ScratchPlace = "<scratch>", MetricsOff = "analytics.enabled=false";
 
-    // The day each set of captures was taken. The Codex capture on Windows came after Claude Code's.
+    // The day each set of captures was taken. Codex was captured again when its usage metrics were switched off.
     static string? CapturedOn(Capture want) => (want.Platform, want.Family) switch
     {
-        (Linux, _) => "2026-12-17", (Windows, NativeFamily.Claude) => "2026-12-18", (Windows, NativeFamily.Codex) => "2026-12-23", _ => null,
+        (Linux, NativeFamily.Claude) => "2026-12-17", (Windows, NativeFamily.Claude) => "2026-12-18", (_, NativeFamily.Codex) => "2026-12-23", _ => null,
     };
 
     static readonly JsonSerializerOptions Strict = new()
@@ -100,13 +100,22 @@ internal static class QualificationEvidence
             "-c", "skills.include_instructions=false", "-c", "skills.bundled.enabled=false", "--disable", "shell_snapshot", shipped[^1]];
     }
 
-    // The same route as captured on Windows: a model ChatGPT sign-in still offers, the client's own usage metrics off, and its
-    // state databases in the turn's scratch instead of the operator's Codex home. Not shipped.
+    // The same route as captured on Windows: a model ChatGPT sign-in still offers, and the client's state databases in the turn's
+    // scratch instead of the operator's Codex home. Not shipped.
     internal static ImmutableArray<string> AttendedCatalogue()
     {
         var catalogue = Catalogue();
         return [.. catalogue.Take(catalogue.Length - 1).Select(a => a == CatalogueModel ? CodexCaptureReduction.Model : a),
-            "-c", "analytics.enabled=false", "-c", "sqlite_home=" + ScratchPlace, catalogue[^1]];
+            "-c", "sqlite_home=" + ScratchPlace, catalogue[^1]];
+    }
+
+    // The control for the metrics switch: the shipped Codex vector without that one switch. Not shipped.
+    internal static ImmutableArray<string> ShippedWithMetrics()
+    {
+        ImmutableArray<string> shipped = Shipped(NativeFamily.Codex);
+        int at = shipped.IndexOf(MetricsOff);
+        if (at < 1 || shipped[at - 1] != "-c" || shipped.LastIndexOf(MetricsOff) != at) throw new InvalidDataException("The shipped vector does not switch the metrics off once");
+        return shipped.RemoveRange(at - 1, 2);
     }
 
     internal static ImmutableDictionary<string, Capture> Required() => new Dictionary<string, Capture>(StringComparer.Ordinal)

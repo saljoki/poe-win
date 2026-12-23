@@ -121,7 +121,8 @@ public static partial class ToolMount
 
     // The seat's -c overrides, exactly as pinned; any other key or value (sandbox, MCP, model provider, profile) is refused.
     static readonly HashSet<string> CodexOverrides = new(StringComparer.Ordinal) {
-        "web_search=\"disabled\"", "tools.experimental_request_user_input.enabled=false", "cloud.skills.enabled=false", "agents.enabled=false" };
+        "web_search=\"disabled\"", "tools.experimental_request_user_input.enabled=false", "cloud.skills.enabled=false", "agents.enabled=false",
+        "analytics.enabled=false" };
 
     // Every feature the pinned NativeInvocation vector disables (Codex 0.173.0); a seat must disable all of them.
     static readonly HashSet<string?> CodexDisables = new(StringComparer.Ordinal) {

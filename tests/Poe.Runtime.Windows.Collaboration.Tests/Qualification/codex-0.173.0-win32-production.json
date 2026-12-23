@@ -45,6 +45,8 @@
   "cloud.skills.enabled=false",
   "-c",
   "agents.enabled=false",
+  "-c",
+  "analytics.enabled=false",
   "-"
  ],
  "harness": [

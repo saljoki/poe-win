@@ -25,7 +25,7 @@ internal static class Stub
         else if (flags.FirstOrDefault()!="exec" || !flags.Contains("--strict-config") || flags.LastOrDefault()!="-" || !flags.Contains("--json") || !flags.Contains("--ephemeral")
             || Option("--sandbox")!="read-only" || !flags.Contains("--ignore-user-config") || !flags.Contains("--ignore-rules")
             || !flags.Zip(flags.Skip(1)).Where(pair=>pair.First=="-c").Select(pair=>pair.Second).Order(StringComparer.Ordinal).SequenceEqual(
-                new[]{"web_search=\"disabled\"","tools.experimental_request_user_input.enabled=false","cloud.skills.enabled=false","agents.enabled=false"}.Order(StringComparer.Ordinal))
+                new[]{"web_search=\"disabled\"","tools.experimental_request_user_input.enabled=false","cloud.skills.enabled=false","agents.enabled=false","analytics.enabled=false"}.Order(StringComparer.Ordinal))
             || !new[]{"apps","multi_agent","unified_exec","shell_tool","view_image","goals","image_generation","hooks","sleep_tool","plugins","code_mode_host"}
                 .All(feature=>flags.Zip(flags.Skip(1)).Any(pair=>pair.First=="--disable" && pair.Second==feature))) return 2;
         var expected=new HashSet<string>(["SystemRoot","WINDIR","SystemDrive","DOTNET_ROOT","HOME","USERPROFILE","TMPDIR","TEMP","TMP","DOTNET_CLI_HOME"],
