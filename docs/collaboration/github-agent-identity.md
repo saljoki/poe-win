@@ -37,8 +37,10 @@ Each refusal has a fixed code, such as `review.self` or `head.stale`. The full l
 - **Identity:** an unknown or revoked agent; a missing key or one that is not the enrolled key; an installation, account or bot that differs from the enrolment; a suspended or too-wide installation.
 - **Assignment:** another agent's assignment, the wrong role or repository, one that has expired, been withdrawn or used up its writes, or one approved for an earlier enrolment.
 - **Approval:** one that does not match every field of the assignment, is over an hour old, or has been used before.
-- **Review:** the agent's own pull request; a branch or pull request the agent was ever assigned to build, or another pull request from the same branch; a second verdict on a commit it has already reviewed; an author GitHub does not name; a fork; a closed pull request; or a commit that is no longer the head. GitHub decides who the author is, not the request.
+- **Review:** the agent's own pull request; a branch or pull request the agent was ever assigned to build, or another pull request from the same branch; a second verdict on a commit it has already reviewed; an author GitHub does not name; a fork; a closed pull request; or a commit that is no longer the head. GitHub decides who the author is, not the request. The broker compares branches and pull requests, not commits: it does not notice the agent's commits under a branch it was never given.
 - **Text:** anything that looks like a credential, hidden characters, or a forged broker marker. This catches accidents, not an agent that disguises a secret on purpose. An assignment whose branch names look like a credential is refused too, and an agent that reads a pull request is not shown such a name.
+
+An agent that was given a pull request by its number may not review another one until GitHub shows that they come from different branches. If GitHub no longer shows the first one, or the number never was a pull request, the result is `review.built_unverified`, and another agent has to review. So check the number before you approve a build assignment. `review.built_changed` means that you gave the agent something to build while the review was being checked: it can ask again.
 
 After a review the broker reads the head again. If a push landed in between, the result is `head.moved`: the review still belongs to the commit it names, and the new commit needs another.
 
@@ -48,9 +50,11 @@ The broker records what it is about to do before it sends anything, and each pub
 
 If a complete list still shows nothing two minutes or more after the send, the operation is recorded as not performed. The agent may then submit it again, through every check. An identical request returns the recorded result, also after a restart. A different claim, pull request or review for a place already used is `operation.conflict`.
 
-A new assignment does not make it safe to send again. While an agent's write is Unknown, the same write under another assignment is `operation.conflict` until the first is settled, by its operation id or by repeating the identical request. A review is stricter: an agent gives one verdict on a commit, whichever assignment it uses. For another verdict, for example after you dismiss one, push a new commit.
+Another assignment does not make it safe to send again. The same write by the same agent is `operation.conflict` under any other assignment until the first one's result is known, by its operation id or by repeating the identical request. If the first one worked, only an assignment you approve after that can repeat it. A comment is the same if it has the same text and goes to the same number, whether that is called an issue or a pull request.
 
-A lost draft is looked for by its branch, whatever base it has by then. If the base was changed, or a review has no time of submission, the result is `effect.mismatch`: nothing is sent again, and the owner has to look.
+A review is stricter: an agent gives one verdict on a commit, whichever assignment it uses. For another verdict, for example after you dismiss one, push a new commit.
+
+A lost draft is looked for by its branch, whatever base it has by then. If the base was changed, or a review has no time of submission, the result is `effect.mismatch`. Nothing is sent again, under any assignment, until you have looked at it and called `ClearMismatch` with the operation's id. That does not apply to a review, which needs a new commit.
 
 A rate limit stops that agent until the time GitHub gives, up to an hour, or for a minute if it gives none. Nothing is retried. [GitHub's rate limit rules](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api?apiVersion=2022-11-28)
 

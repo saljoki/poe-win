@@ -98,7 +98,8 @@ internal sealed record Operation(OperationKind Kind, string Text)
         OperationKind.Claim => "claim",
         OperationKind.DraftPull => "pull",
         OperationKind.Review => "review:" + HeadSha,
-        _ => "comment:" + Content
+        // GitHub has one list of comments for an issue and the pull request of the same number, so the name does not count.
+        _ => "comment:" + Digest.Of("poe.github.comment.v1", Digest.Text(Number), Text)
     };
 
     // The same request always has the same id. The id goes into the published text, so a write whose answer was lost can be

@@ -100,6 +100,11 @@ public sealed class GitHubIdentityBroker : IDisposable
         return db.Find(assignmentId)!.Value.Assignment;
     });
 
+    // The owner has looked at a write that GitHub shows differently from what was asked, and another assignment may make it
+    // again. The record stays as it is. A review is not cleared, because its commit has had this agent's verdict.
+    public BrokerResult<OperationReceipt> ClearMismatch(Caller owner, string operationId) => AsOwner("clear_mismatch", owner, null, db =>
+        Receipt(db.Clear(operationId, owner.ActorId, Now)));
+
     public BrokerResult<AttributionReport> Report(Caller owner, long repositoryId) => AsOwner("report", owner, null, db =>
     {
         var (pulls, reviews) = db.Evidence(repositoryId);
@@ -119,7 +124,7 @@ public sealed class GitHubIdentityBroker : IDisposable
             if (assignment.Issue is not { } issue) throw new Refusal(Codes.WrongTarget);
             string branch = assignment.Branch is null ? "" : $" Branch `{assignment.Branch}` into `{assignment.BaseBranch}`.";
             string until = assignment.ExpiresUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture);
-            return new(OperationKind.Claim, $"Claimed by {enrolment.BotLogin} until {until}.{branch}") { Number = issue };
+            return new(OperationKind.Claim, $"Claimed by {enrolment.BotLogin} until {until}.{branch}") { Number = issue, Branch = assignment.Branch };
         }, cancellation);
 
     public Task<BrokerResult<OperationReceipt>> CommentAsync(Caller agent, CommentRequest request, CancellationToken cancellation = default) =>
@@ -261,10 +266,10 @@ public sealed class GitHubIdentityBroker : IDisposable
                         var settled = await CheckHeadAsync(enrolment, Settle(attempt, late), token).ConfigureAwait(false);
                         return attempt.Id == id ? Answer(settled) : throw new Refusal(Codes.OperationConflict);
                     }
-                await CheckAsync(enrolment, token, operation, cancellation).ConfigureAwait(false);
+                int? builds = await CheckAsync(enrolment, token, operation, cancellation).ConfigureAwait(false);
                 cancellation.ThrowIfCancellationRequested();
 
-                store.Begin(id, found.Assignment, operation, Now);
+                store.Begin(id, found.Assignment, operation, builds, Now);
                 // From here the caller can no longer cancel: stopping halfway would leave a result nobody knows.
                 try { return await SendAsync(enrolment, token, id, operation).ConfigureAwait(false); }
                 catch (Exception)
@@ -277,15 +282,20 @@ public sealed class GitHubIdentityBroker : IDisposable
             finally { gate.Release(); }
         }, cancellation);
 
-    // What must be true on GitHub before the write.
-    async Task CheckAsync(Enrolment agent, SecretValue token, Operation op, CancellationToken cancellation)
+    // What must be true on GitHub before the write. For a review, returns how many build assignments the answer covers, so
+    // that one given in the meantime is noticed.
+    async Task<int?> CheckAsync(Enrolment agent, SecretValue token, Operation op, CancellationToken cancellation)
     {
         if (op.Kind == OperationKind.DraftPull)
         {
             string head = await api!.BranchHeadAsync(agent, token, op.Branch!, cancellation).ConfigureAwait(false);
             if (head != op.HeadSha) throw new Refusal(Codes.StaleHead);
         }
-        if (op.Kind != OperationKind.Review) return;
+        if (op.Kind != OperationKind.Review) return null;
+        // Everything the owner ever gave this agent to build. This very number needs no answer from GitHub, whichever name it
+        // was given under: GitHub numbers issues and pull requests together.
+        var builds = store!.Builds(agent.AgentId);
+        if (builds.Any(b => b.Pull == op.Number || b.Issue == op.Number)) throw new Refusal(Codes.SelfReview);
         var pull = await api!.PullAsync(agent, token, op.Number!.Value, cancellation).ConfigureAwait(false);
         if (pull.HeadRepository != agent.RepositoryId) throw new Refusal(Codes.PullWrongRepository);     // from a fork
         if (!pull.Open) throw new Refusal(Codes.PullNotOpen);
@@ -294,18 +304,18 @@ public sealed class GitHubIdentityBroker : IDisposable
         if (pull.Author.Id == agent.BotUserId || pull.Author.Login.Equals(agent.BotLogin, StringComparison.OrdinalIgnoreCase))
             throw new Refusal(Codes.SelfReview);
         // Someone else may have opened a pull request for a branch this agent was given to build.
-        if (store!.Built(agent.AgentId, agent.RepositoryId, pull.HeadBranch)) throw new Refusal(Codes.SelfReview);
-        // Or the agent was given a pull request to build by its number: this one, or an earlier one from the same branch.
-        foreach (int number in store.BuiltPulls(agent.AgentId, agent.RepositoryId))
+        if (builds.Any(b => b.Branch == pull.HeadBranch)) throw new Refusal(Codes.SelfReview);
+        // Or for the branch of an earlier pull request it was given by number, which only GitHub can say. One that GitHub does
+        // not show cannot be ruled out.
+        foreach (int number in builds.Select(b => b.Pull).OfType<int>().Distinct())
         {
-            try
-            {
-                var built = await api.PullAsync(agent, token, number, cancellation).ConfigureAwait(false);
-                if (built.HeadRepository == pull.HeadRepository && built.HeadBranch == pull.HeadBranch) throw new Refusal(Codes.SelfReview);
-            }
-            catch (Refusal none) when (none.Code == Codes.NotFound) { }     // the assignment named a number that is no pull request
+            Pull built;
+            try { built = await api.PullAsync(agent, token, number, cancellation).ConfigureAwait(false); }
+            catch (Refusal none) when (none.Code == Codes.NotFound) { throw new Refusal(Codes.BuiltUnverified); }
+            if (built.HeadRepository == pull.HeadRepository && built.HeadBranch == pull.HeadBranch) throw new Refusal(Codes.SelfReview);
         }
         if (pull.HeadSha != op.HeadSha) throw new Refusal(Codes.StaleHead);
+        return builds.Count;
     }
 
     async Task<BrokerResult<OperationReceipt>> SendAsync(Enrolment agent, SecretValue token, string id, Operation op)
@@ -452,9 +462,12 @@ public sealed class GitHubIdentityBroker : IDisposable
     static Guid? AgentOf(Actor? actor, Dictionary<long, BotAccount> bots) => actor is not null && bots.TryGetValue(actor.Id, out var bot) ? bot.Agent : null;
     static BrokerResult<T> Done<T>(T value) where T : class => new(BrokerStatus.Done, Codes.Ok, value);
 
+    static OperationReceipt Receipt(StoredOperation op) =>
+        new(op.Id, Operation.Action(op.Kind), op.State, op.ResultNumber ?? op.Number, op.GitHubId, op.HeadSha, op.Head);
+
     static BrokerResult<OperationReceipt> Answer(StoredOperation op, DateTimeOffset? retryAfter = null)
     {
-        var receipt = new OperationReceipt(op.Id, Operation.Action(op.Kind), op.State, op.ResultNumber ?? op.Number, op.GitHubId, op.HeadSha, op.Head);
+        var receipt = Receipt(op);
         return op.State switch
         {
             OperationState.Done => new(BrokerStatus.Done, op.Code, receipt),

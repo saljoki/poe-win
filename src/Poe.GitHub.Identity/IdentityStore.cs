@@ -42,7 +42,7 @@ internal sealed class IdentityStore : IDisposable
             kind INTEGER NOT NULL CHECK(kind IN (1,2,3,4,5)), slot TEXT NOT NULL, number INTEGER, branch TEXT, base_branch TEXT, head_sha TEXT,
             verdict INTEGER, state INTEGER NOT NULL CHECK(state IN (1,2,3,4,5,6)), code TEXT NOT NULL, github_id INTEGER, result_number INTEGER,
             head_check INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 1, first_utc TEXT NOT NULL, sent_utc TEXT NOT NULL,
-            settled_utc TEXT) WITHOUT ROWID;
+            settled_utc TEXT, cleared_utc TEXT) WITHOUT ROWID;
         CREATE UNIQUE INDEX operation_slot ON operations(assignment_id, slot) WHERE state <> 3 AND state <> 5;
         CREATE UNIQUE INDEX review_once ON operations(agent_id, number, head_sha) WHERE kind = 5 AND state <> 3 AND state <> 5;
         CREATE TABLE pull_evidence(
@@ -288,36 +288,28 @@ internal sealed class IdentityStore : IDisposable
         return (found, Withdrawn: !r.IsDBNull(13));
     }
 
-    // Whether the owner ever gave this agent this branch to build, whoever ended up opening the pull request. An assignment
-    // counts however it ended.
-    public bool Built(Guid agent, long repository, string branch)
+    // Everything the owner ever gave this agent to build, by branch or by number. An assignment counts however it ended, and
+    // none is ever removed or changed, so the same count means the same history.
+    public List<(int? Issue, int? Pull, string? Branch)> Builds(Guid agent) { lock (gate) return Builds(agent, null); }
+    List<(int? Issue, int? Pull, string? Branch)> Builds(Guid agent, SqliteTransaction? tx)
     {
-        lock (gate) return Exists(null, "SELECT 1 FROM assignments WHERE agent_id = $agent AND repository_id = $repo AND branch = $branch",
-            ("$agent", Id(agent)), ("$repo", repository), ("$branch", branch));
-    }
-
-    // The pull requests this agent was ever given to build by number, which says nothing about their branch.
-    public List<int> BuiltPulls(Guid agent, long repository)
-    {
-        lock (gate)
-        {
-            using var query = Command(connection, null, """
-                SELECT DISTINCT pull FROM assignments WHERE agent_id = $agent AND repository_id = $repo AND role = $builder AND pull IS NOT NULL
-                """, ("$agent", Id(agent)), ("$repo", repository), ("$builder", (int)AgentRoles.Builder));
-            using var r = query.ExecuteReader();
-            var pulls = new List<int>();
-            while (r.Read()) pulls.Add(r.GetInt32(0));
-            return pulls;
-        }
+        using var query = Command(connection, tx, "SELECT issue, pull, branch FROM assignments WHERE agent_id = $agent AND role = $builder",
+            ("$agent", Id(agent)), ("$builder", (int)AgentRoles.Builder));
+        using var r = query.ExecuteReader();
+        var builds = new List<(int?, int?, string?)>();
+        while (r.Read()) builds.Add((Int(r, 0), Int(r, 1), String(r, 2)));
+        return builds;
     }
 
     // ---- Operations ----
 
     // The last check and the intent are one transaction. After it commits the request may leave; before it, nothing has.
-    public void Begin(string id, Assignment a, Operation op, DateTimeOffset now) => Write(tx =>
+    public void Begin(string id, Assignment a, Operation op, int? builds, DateTimeOffset now) => Write(tx =>
     {
         Live(a.AssignmentId, a.AgentId, now, tx);
         Free(a, op, tx);
+        // The owner may have given the agent more to build while GitHub was asked. Asking again takes that into account.
+        if (op.Kind == OperationKind.Review && Builds(a.AgentId, tx).Count != builds) throw new Refusal(Codes.BuiltChanged);
         if (Exists(tx, "SELECT 1 WHERE (SELECT count(*) FROM operations WHERE assignment_id = $a AND state NOT IN (3,5)) >= $limit",
                 ("$a", Id(a.AssignmentId)), ("$limit", a.MaxWrites))) throw new Refusal(Codes.AssignmentSpent);
         Run(connection, tx, """
@@ -332,13 +324,17 @@ internal sealed class IdentityStore : IDisposable
     });
 
     // Whether something already has the place this write would take. Within an assignment that is any earlier attempt that may
-    // have worked. Across an agent's assignments it is one whose result is not known, since a new assignment does not make it
-    // safe to send again, and any review of the same head, since an agent gives one verdict on a commit.
+    // have worked. Across an agent's assignments it is one whose result is not known, or is not what was asked and the owner
+    // has not cleared it, since another assignment does not make it safe to send again. One that is known to have worked may
+    // be repeated, but only under an assignment the owner approved after that. A review of the same head may not: an agent
+    // gives one verdict on a commit.
     public void Free(Assignment a, Operation op) { lock (gate) Free(a, op, null); }
     void Free(Assignment a, Operation op, SqliteTransaction? tx)
     {
         if (Exists(tx, $"""
-                SELECT 1 FROM operations WHERE state NOT IN (3,5) AND (assignment_id = $a AND slot = $slot OR {Same} AND (state IN (1,4) OR kind = 5))
+                SELECT 1 FROM operations WHERE state NOT IN (3,5) AND (assignment_id = $a AND slot = $slot OR
+                    {Same} AND (state IN (1,4) OR state = 6 AND cleared_utc IS NULL OR kind = 5 OR
+                        state = 2 AND settled_utc >= (SELECT approved_utc FROM assignments WHERE assignment_id = $a)))
                 """, [("$a", Id(a.AssignmentId)), .. SameAs(a.AgentId, op)])) throw new Refusal(Codes.OperationConflict);
     }
 
@@ -369,6 +365,16 @@ internal sealed class IdentityStore : IDisposable
         var settled = Get(id, tx) ?? throw new InvalidDataException("Damaged identity store.");
         Audit(tx, settled.AgentId, settled.AgentId, Operation.Action(settled.Kind), id, Target(settled), code, now);
         return settled;
+    });
+
+    public StoredOperation Clear(string id, Guid owner, DateTimeOffset now) => Write(tx =>
+    {
+        if (Get(id, tx) is not { } op) throw new Refusal(Codes.OperationUnknownId);
+        if (op.State != OperationState.Mismatched || op.Kind == OperationKind.Review ||
+            Exists(tx, "SELECT 1 FROM operations WHERE operation_id = $id AND cleared_utc IS NOT NULL", ("$id", id))) throw new Refusal(Codes.RequestInvalid);
+        Run(connection, tx, "UPDATE operations SET cleared_utc = $now WHERE operation_id = $id", ("$now", Stamp(now)), ("$id", id));
+        Audit(tx, owner, op.AgentId, "clear_mismatch", id, Target(op), Codes.Ok, now);
+        return op;
     });
 
     public StoredOperation HeadChecked(StoredOperation op, HeadCheck head, string code, DateTimeOffset now) => Write(tx =>

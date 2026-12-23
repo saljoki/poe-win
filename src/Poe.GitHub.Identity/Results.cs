@@ -90,6 +90,8 @@ public static class Codes
     public const string TextMarker = "text.marker_forged";
 
     public const string SelfReview = "review.self";
+    public const string BuiltUnverified = "review.built_unverified";
+    public const string BuiltChanged = "review.built_changed";
     public const string AuthorUnknown = "review.author_unknown";
     public const string StaleHead = "head.stale";
     public const string HeadMoved = "head.moved";
