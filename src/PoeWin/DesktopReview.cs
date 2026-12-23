@@ -12,7 +12,8 @@ internal sealed record DesktopSnapshotSource(string RepositoryPath, DesktopSnaps
 // The trusted local snapshot reader supplies a fingerprint that includes Git state relevant to the selection.
 // Context is the exact reviewed outbound text, including any omission markers inserted by the snapshot reader.
 internal sealed record DesktopSnapshot(DesktopSnapshotSource Source, string Fingerprint, string Context);
-internal sealed record DesktopSeatEnrollment(INativeSeat Seat, AgentRegistration Approved, string EnrollmentFingerprint);
+internal sealed record DesktopSeatEnrollment(INativeSeat Seat, AgentRegistration Approved, string EnrollmentFingerprint,
+    Func<bool>? VerifyEnrollment = null);
 internal sealed record DesktopReviewedSeat(Participant Participant, long Revision, Guid ProviderId, string ModelId,
     string ExecutionProfile, NativeSeatProvider Provider, Guid AccountId, string EnrollmentFingerprint);
 internal sealed record DesktopReview(Guid RoomId, Guid OwnerId, string Title, string Brief, DesktopSnapshot Snapshot,
@@ -25,6 +26,6 @@ internal sealed record DesktopReview(Guid RoomId, Guid OwnerId, string Title, st
     internal string ConsentDigest => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
 }
 
-// Held means a durable account hold from a settled turn, not a live status. This build has no way to release it.
+// The diagnostic is consumed only by the desktop session’s allow-listed status messages.
 internal sealed record DesktopSeatView(Guid AgentId, Guid ProviderId, string ModelId, NativeSeatProvider Provider,
-    long Revision, NativeSeatAvailability Availability, bool Held = false);
+    long Revision, NativeSeatAvailability Availability, bool Held = false, string? Diagnostic = null, bool ChecksSignIn = false);

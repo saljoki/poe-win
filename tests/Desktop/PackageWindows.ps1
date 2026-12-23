@@ -29,7 +29,7 @@ try {
     & icacls.exe $stage /grant:r "*$($user.SID.Value):(OI)(CI)(RX)" | Out-Null
     Copy-Item -LiteralPath $Archive -Destination (Join-Path $stage 'candidate.zip')
     Copy-Item -LiteralPath $FixtureHost -Destination (Join-Path $stage 'Poe.Desktop.Host.Tests.exe')
-    foreach ($name in @('Install-PoeDesktopPackage.ps1','New-PoeDesktopPackage.ps1','PackageFiles.ps1')) {
+    foreach ($name in @('Install-PoeDesktopPackage.ps1','New-PoeDesktopPackage.ps1','PackageFiles.ps1','PackageDelivery.ps1','PackageInstallerBuilder.ps1')) {
         Copy-Item -LiteralPath (Join-Path $repository "tools/Desktop/$name") -Destination $stage
     }
     foreach ($name in @('PackageChecks.ps1','PackagePolicy.ps1','PackageUser.ps1','PackagedJourney.ps1','PackagedWindow.ps1')) {
@@ -39,6 +39,8 @@ try {
     foreach ($name in @('signing.json','signed.zip','tampered.zip','mixed.zip')) {
         Copy-Item -LiteralPath (Join-Path $SigningDirectory $name) -Destination $stage
     }
+    $signing = Get-Content -LiteralPath (Join-Path $SigningDirectory 'signing.json') -Raw | ConvertFrom-Json
+    Copy-Item -LiteralPath (Join-Path $SigningDirectory $signing.installer.file) -Destination $stage
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true

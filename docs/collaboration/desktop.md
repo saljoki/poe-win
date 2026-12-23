@@ -20,7 +20,7 @@ Poe limits Git reads to 256 KiB and refuses a complete review context over the 1
 
 A launcher on PATH only means an executable or wrapper was located. Detection does not run it, inspect login state or prove compatibility, provider permission or billing. A desktop application and its CLI are distinct. The existing service's native accounts, holds and installed Alpha Rooms profile are unchanged.
 
-**Roundtable** and **History** use the packaged host next to the launcher. If the host is missing, local diff inspection remains available. A source checkout alone does not include the executable. The production host has no enrolled reviewers, so starting a review is unavailable even when the app finds CLI launchers.
+**Roundtable** and **History** use the packaged host next to the launcher. If the host is missing, local diff inspection remains available. A source checkout alone does not include the executable. Use **Locate Claude** or **Locate Codex** to save an installed executable, then reopen Poe. The [preview](desktop-preview-0.1.md) keeps execution disabled. Enrollment alone never authorizes sharing.
 
 The host stores room data under `%LOCALAPPDATA%\PoeDesktop\Rooms` with private account permissions. A started review retains the selected context, repository location, participants and replies. Treat this folder as sensitive. History opens saved results without launching a reviewer. Only one running or paused review can hold the host. Finish or cancel it before starting another. Pause and cancel take effect after any pending turn settles. If the selection changes, restore the approved selection before resuming or cancel the review. An uncertain turn cannot be retried.
 

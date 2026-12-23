@@ -2,12 +2,14 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Poe.Contracts;
+using Poe.Providers;
 using Poe.Runtime.Windows.Collaboration;
 using PoeWin;
 
 // This executable is staged outside the production bundle. It cannot invoke an installed provider.
 if (args.Length == 0)
 {
+    DesktopEnrollmentChecks.Run();
     // The portable matrix runs every Poe.*.Tests project from the repository root.
     var start = new ProcessStartInfo("pwsh")
     {

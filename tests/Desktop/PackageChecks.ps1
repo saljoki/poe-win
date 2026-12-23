@@ -109,6 +109,94 @@ try {
     if (Test-Path -LiteralPath (Join-Path $root 'escaped.ps1')) { throw 'An archive entry escaped the install directory.' }
     # A required signer refuses the unsigned placeholders, and the check needs Windows' Authenticode support.
     Assert-PackageRefused $candidate $(if ($IsWindows) { 'BackgroundReview.ps1 is not signed' } else { 'requires Windows' }) $sha256 -Signer ('a' * 64)
+
+    & {
+        . (Join-Path $ToolsDirectory 'PackageFiles.ps1')
+        . (Join-Path $ToolsDirectory 'PackageDelivery.ps1')
+        . (Join-Path $ToolsDirectory 'PackageInstallerBuilder.ps1')
+        $installPin = 'd' * 64
+        $standalone = Join-Path $root "Install-PoeDesktop-preview-win-x64-$revision.ps1"
+        New-PoeDesktopInstaller $standalone $sha256 $revision $installPin
+        $standaloneText = [IO.File]::ReadAllText($standalone).Replace("`r`n", "`n")
+        foreach ($source in 'PackageFiles.ps1', 'PackageDelivery.ps1') {
+            $helpers = [IO.File]::ReadAllText((Join-Path $ToolsDirectory $source)).Replace("`r`n", "`n")
+            if (!$standaloneText.Contains($helpers)) { throw "The detached installer differs from the shared $source helpers." }
+        }
+        foreach ($pin in $sha256, $revision, $installPin) {
+            if (!$standaloneText.Contains("'$pin'")) { throw 'The detached installer lost a release pin.' }
+        }
+        $tokens = $null
+        $errors = $null
+        $null = [Management.Automation.Language.Parser]::ParseFile($standalone, [ref]$tokens, [ref]$errors)
+        if ($errors) { throw "The detached installer failed to parse: $errors" }
+        Assert-PoeDesktopInstallerSignature 'Valid' $installPin $installPin $true
+        foreach ($case in @(
+            @{ Status = 'NotSigned'; Signer = ''; Trusted = $false; Reason = 'not signed by the expected publisher' }
+            @{ Status = 'Valid'; Signer = 'e' * 64; Trusted = $true; Reason = 'not signed by the expected publisher' }
+            @{ Status = 'HashMismatch'; Signer = $installPin; Trusted = $true; Reason = 'does not trust the Desktop installer signature' }
+            @{ Status = 'UnknownError'; Signer = $installPin; Trusted = $false; Reason = 'does not trust the Desktop installer signature' }
+            @{ Status = 'Valid'; Signer = $installPin; Trusted = $false; Reason = 'not in Trusted Publishers' }
+        )) {
+            $failure = ''
+            try { Assert-PoeDesktopInstallerSignature $case.Status $case.Signer $installPin $case.Trusted }
+            catch { $failure = $_.Exception.Message }
+            if (!$failure.Contains($case.Reason)) { throw "The detached installer signature rule gave: $failure" }
+        }
+        Write-Host 'PASS standalone installer composition, release pins and recorded signature decisions'
+
+        $aliasPath = Join-Path $localRoot 'Microsoft' 'WindowsApps' 'Microsoft.PowerShell_8wekyb3d8bbwe' 'pwsh.exe'
+        $oldHome = Join-Path $root 'WindowsApps' 'Microsoft.PowerShell_7.6.0.0_x64__8wekyb3d8bbwe'
+        $newHome = Join-Path $root 'WindowsApps' 'Microsoft.PowerShell_7.6.1.0_x64__8wekyb3d8bbwe'
+        if ((Get-PoeDesktopPowerShellAlias $oldHome $localRoot) -cne $aliasPath -or
+            (Get-PoeDesktopPowerShellAlias $newHome $localRoot) -cne $aliasPath -or
+            (Get-PoeDesktopPowerShellAlias (Join-Path $root 'PowerShell' '7') $localRoot)) {
+            throw 'The shortcut target selection did not keep the MSIX alias stable across versions.'
+        }
+
+        $paths = [pscustomobject]@{
+            Destination = $destination
+            Shortcut = Join-Path $root 'Poe Desktop preview.lnk'
+            Arguments = '-NoProfile -STA -File "' + (Join-Path $destination 'Start-PoeDesktop.ps1') + '"'
+        }
+        [IO.File]::WriteAllText($paths.Shortcut, 'Placeholder for a shortcut.')
+        $recordedLink = [pscustomobject]@{
+            TargetPath = Join-Path $oldHome 'pwsh.exe'
+            Arguments = $paths.Arguments
+            WorkingDirectory = $destination
+        }
+        function New-Object([string]$ComObject) {
+            if ($ComObject -cne 'WScript.Shell') { throw 'Expected the Windows shortcut reader.' }
+            $shell = [pscustomobject]@{}
+            $shell | Add-Member -MemberType ScriptMethod -Name CreateShortcut -Value { $recordedLink }
+            $shell
+        }
+        if (!$IsWindows) {
+            function Assert-PoeDesktopOwnedDirectory([string]$Path) { Assert-PoeDesktopDirectory $Path }
+        }
+        foreach ($change in @(
+            @{ Property = 'Arguments'; Value = $paths.Arguments + ' -CheckLayout' }
+            @{ Property = 'WorkingDirectory'; Value = $root }
+            @{ Property = 'TargetPath'; Value = (Join-Path $oldHome 'not-pwsh.exe') }
+        )) {
+            $property = $change.Property
+            $expected = $recordedLink.$property
+            try {
+                $recordedLink.$property = $change.Value
+                $failure = ''
+                try { Remove-PoeDesktopInstallation $paths }
+                catch { $failure = $_.Exception.Message }
+                if (!$failure.Contains('The Start Menu entry changed') -or ![IO.File]::Exists($paths.Shortcut) -or
+                    ![IO.File]::Exists((Join-Path $destination 'Poe.Desktop.Host.exe'))) {
+                    throw "Removal did not refuse a changed shortcut $property and retain the installation."
+                }
+            } finally { $recordedLink.$property = $expected }
+        }
+        Remove-PoeDesktopInstallation $paths
+        if ((Test-Path -LiteralPath $paths.Shortcut) -or (Test-Path -LiteralPath $destination)) {
+            throw 'Removal left a shortcut or package files after a PowerShell path change.'
+        }
+        Write-Host 'PASS stable PowerShell MSIX alias, removal with an old target, and changed shortcut refusals'
+    }
     Write-Host 'PASS Desktop package inventory, integrity, path and refusal checks'
 } finally { [IO.Directory]::Delete($root, $true) }
 
@@ -156,7 +244,7 @@ try {
 
 # Nothing in the supported path relaxes the execution policy or strips the download mark.
 $relaxed = 'ExecutionPolicy|Unblock-File|Bypass|Unrestricted|Remove-Item[^\r\n]*-Stream|Clear-Content[^\r\n]*-Stream'
-foreach ($tool in 'Install-PoeDesktopPackage.ps1', 'PackageFiles.ps1', 'New-PoeDesktopPackage.ps1') {
+foreach ($tool in 'Install-PoeDesktopPackage.ps1', 'PackageFiles.ps1', 'New-PoeDesktopPackage.ps1', 'PackageDelivery.ps1', 'PackageInstallerBuilder.ps1') {
     if ([IO.File]::ReadAllText((Join-Path $ToolsDirectory $tool)) -cmatch $relaxed) { throw "$tool relaxes the execution policy or a download mark." }
 }
 $guide = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Documentation).ProviderPath)
