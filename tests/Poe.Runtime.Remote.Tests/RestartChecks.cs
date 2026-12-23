@@ -245,6 +245,11 @@ internal static class RestartChecks
         Aborts(ran, "UPDATE runs SET status=0");
         await using (var host = rig.OpenHost(copy)) Expect.Same(1, host.Attempts().Length, "a sound copy");
 
+        // A build from a Windows checkout writes the same rules with other line endings.
+        string windows = Folder.Crash(copy, rig.Folder.File("windows.sqlite"));
+        Sql(windows, "PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql,char(10),char(13,10)) WHERE sql NOT LIKE '%'||char(13)||'%'");
+        await using (var host = rig.OpenHost(windows)) Expect.Same(1, host.Attempts().Length, "records made by a Windows build");
+
         // Anything that is not exactly one of these files is refused, including one whose rules were removed.
         Sql(copy, "DROP TRIGGER attempts_final");
         Expect.Refused(ErrorCode.UnsupportedVersion, () => rig.OpenHost(copy), "records without their rules");

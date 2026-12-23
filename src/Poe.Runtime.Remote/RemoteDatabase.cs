@@ -68,9 +68,10 @@ internal sealed class RemoteDatabase : IDisposable
     static ContractException Refused(SqliteException error) =>
         new(error.SqliteErrorCode == 26 ? ErrorCode.UnsupportedVersion : ErrorCode.Unavailable);
 
-    // The triggers carry the settle-once and revoke-forever rules, so a database without them is not one of ours.
+    // The triggers carry the settle-once and revoke-forever rules, so a database without them is not one of ours. The schema
+    // text has the line endings of the checkout it was built from, which do not count.
     static string Definition(Rows q) =>
-        string.Join('\n', q.All("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name").Select(r => (string)r[0]));
+        string.Join('\n', q.All("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name").Select(r => ((string)r[0]).ReplaceLineEndings("\n")));
 
     static string Expected(string schema)
     {
