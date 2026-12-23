@@ -16,7 +16,7 @@ namespace PoeWin;
 // A single explicitly requested synthetic exercise per host lifetime. All identities, budgets,
 // adapters and grants are constructed here; no external enrollment or client supplies any of them.
 internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview, string synthesisText,
-    ArtifactOrigin reportOrigin, TimeProvider clock, Action? beforeReportRead, SyntheticLiveSessions? live) : IWorkspaceProvider, IAsyncDisposable
+    SyntheticReportSource reportSource, TimeProvider clock, SyntheticWorkspaceHooks? hooks, SyntheticLiveSessions? live) : IWorkspaceProvider, IAsyncDisposable
 {
     SyntheticReport? report;
     internal SyntheticLiveSessions? Live { get; } = live;
@@ -100,13 +100,15 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             usageSummary, new(false, disabled, [], []), new(false, disabled, 0, usageSummary),
             new(false, disabled, "project-memory", false, "C29"), new(false, disabled, true, false, false,
                 origin.GetLeftPart(UriPartial.Authority), [], []));
-        var reportOrigin = new ArtifactOrigin(project, spec.RoomId, completed[^1].Item.ItemId, ArtifactKind.Report);
+        var reportSource = new SyntheticReportSource(new(project, spec.RoomId, completed[^1].Item.ItemId, ArtifactKind.Report),
+            planner.Pin, planner.Entry.Revision, state.Version);
         var live = liveDirectory is null ? null : new SyntheticLiveSessions(liveDirectory, owner, spec,
             planner.Pin, planner.Entry.Revision, clock);
-        return new(owner, summary, synthesis, reportOrigin, clock, hooks?.BeforeReportRead, live);
+        return new(owner, summary, synthesis, reportSource, clock, hooks, live);
     }
 
-    internal void PublishReport(string directory) => report = SyntheticReport.Publish(directory, owner, reportOrigin, synthesisText, clock);
+    internal void PublishReport(string directory) =>
+        report = SyntheticReport.Publish(directory, owner, reportSource, synthesisText, clock, hooks?.BeforeExportCompletes);
 
     internal string ReadSynthesis(Caller caller) => caller == owner ? synthesisText : throw new ContractException(ErrorCode.Unauthorized);
 
@@ -156,31 +158,38 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
             };
         }
         if (report is null) return Task.FromResult(current);
-        WorkspaceArtifactSummary? artifact;
+        (WorkspaceArtifactSummary Artifact, WorkspaceDecisionSummary Decision)? shown;
         try
         {
-            beforeReportRead?.Invoke();
-            artifact = report.Read(caller);
+            hooks?.BeforeReportRead?.Invoke();
+            shown = report.Read(caller);
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
             // Return a fresh overview so the client clears a previously verified artifact.
-            artifact = null;
+            shown = null;
         }
         cancellation.ThrowIfCancellationRequested();
-        bool available = artifact is not null;
+        bool available = shown is not null;
         string reason = available ? "Local synthetic report." : "The local report is unavailable or could not be verified.";
         return Task.FromResult(current with
         {
             Surfaces = [.. current.Surfaces.Select(s => s.Id == WorkspaceSurfaces.Engineering
                 ? s with { Enabled = available, Reason = reason } : s)],
-            Engineering = new(available, available ? "" : reason, artifact is null ? [] : [artifact], []),
+            Engineering = shown is { } item ? new(true, "", [item.Artifact], [item.Decision]) : new(false, reason, [], []),
             Rooms = [current.Rooms.Single() with { ArtifactCount = available ? 1 : 0 }]
         });
     }
 
+    // The report's export is the only decision this workspace offers.
     public Task<WorkspaceDecisionResult> DecideAsync(Caller caller, Guid decisionId, WorkspaceDecisionRequest request,
-        CancellationToken cancellation) => throw new ContractException(caller == owner ? ErrorCode.Denied : ErrorCode.Unauthorized);
+        CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (caller != owner) throw new ContractException(ErrorCode.Unauthorized);
+        if (report is null) throw new ContractException(ErrorCode.Denied);
+        return Task.FromResult(report.Decide(caller, decisionId, request));
+    }
 
     public ValueTask DisposeAsync() => Live?.DisposeAsync() ?? ValueTask.CompletedTask;
 
@@ -192,7 +201,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
 
 internal sealed record SyntheticWorkspaceHooks(Func<IProviderAdapter, IProviderAdapter>? Decorate = null,
     Action<SyntheticDispatchContext>? BeforeDispatch = null, Action<PeerState, UsageTotals, PeerEvent>? AfterSettlement = null,
-    TimeProvider? Clock = null, Action? BeforeReportRead = null);
+    TimeProvider? Clock = null, Action? BeforeReportRead = null, Action? BeforeExportCompletes = null);
 
 internal sealed record SyntheticDispatchContext(PeerWork Work, TurnPurpose Purpose, RoomSpec Spec, Caller Owner,
     AgentInventory Registry, IDictionary<Guid, HostEnrollment> Enrollments, InMemoryGrantAuthority Grants, UsageLedger Usage,

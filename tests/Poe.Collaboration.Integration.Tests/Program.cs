@@ -91,6 +91,13 @@ internal static class Integration
             await MemoryWitnessChecks.EnrollmentChildAsync(Guid.ParseExact(id, "N"), stop);
             return;
         }
+        if (args is ["--export-child", var export])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await SyntheticExportChecks.ExportChildAsync(Guid.ParseExact(export, "N"), server, peer);
+            return;
+        }
         if (args is ["--ollama-admission"])
         {
             RoomsPilot.SelectHostSqlite();
