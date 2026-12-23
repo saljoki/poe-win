@@ -126,6 +126,10 @@ static class OvernightChecks
                 string output=SubscriptionCli.Invoke(role,Environment.ProcessPath!,"fixture prompt",timeout.Token).GetAwaiter().GetResult();
                 Check(output=="fixture result",role+" native CLI adapter with an offline executable");
             }
+            using (var captured=System.Text.Json.JsonDocument.Parse(typeof(OvernightChecks).Assembly.GetManifestResourceStream("codex-author-evidence")!))
+                Check(captured.RootElement.GetProperty("version").GetString()==SubscriptionCli.AuditedCodexVersion &&
+                    captured.RootElement.GetProperty("arguments").EnumerateArray().Select(a=>a.GetString()).SequenceEqual(SubscriptionCli.CodexAuthorArguments("<output>")),
+                    "Codex author runs the build and the exact argument list that the offline Windows capture ran");
             Check(true,"Codex author runs the audited 0.174.0 vector with no CODEX_ or OPENAI_ variable, CODEX_API_KEY included (the stub refuses anything else)");
             // The installed build is checked before the turn: a different or unreadable version stops before exec starts.
             string launches=Path.Combine(Path.GetTempPath(),"poe-stub-launches-"+Guid.NewGuid().ToString("N"));
@@ -772,7 +776,7 @@ static class OvernightChecks
                 "--disable","shell_tool","--disable","view_image","--disable","goals","--disable","image_generation","--disable","hooks",
                 "--disable","sleep_tool","--disable","code_mode_host","--disable","skill_mcp_dependency_install",
                 "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","tools.update_plan.enabled=false",
-                "-c","cloud.skills.enabled=false","-c","agents.enabled=false","--output-last-message","OUTPUT","-"];
+                "-c","cloud.skills.enabled=false","-c","agents.enabled=false","-c","analytics.enabled=false","--output-last-message","OUTPUT","-"];
             int at=Array.IndexOf(args,"--output-last-message");
             if (at<0 || at+1>=args.Length || !args.Select((a,i)=>i==at+1?"OUTPUT":a).SequenceEqual(audited)) throw new Exception("Bad Codex flags");
             foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())

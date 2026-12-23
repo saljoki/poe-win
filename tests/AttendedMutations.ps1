@@ -20,6 +20,7 @@ $windows = 'tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureEvidence
 $reduction = 'tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeCaptureReduction.cs'
 $policy = 'src/Poe.Runtime.Windows.Collaboration/ManagedPolicy.cs'
 $codex = 'tests/Poe.Runtime.Windows.Collaboration.Tests/CodexCaptureEvidence.cs'
+$author = 'tests/Poe.Runtime.Windows.Collaboration.Tests/CodexAuthorEvidence.cs'
 $codexReduction = 'tests/Poe.Runtime.Windows.Collaboration.Tests/CodexCaptureReduction.cs'
 $machine = 'tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureMachine.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
@@ -119,6 +120,10 @@ $mutations = @(
     M 'Codex probe network unchecked' $codex 'Need(p.OutsideAttempts.Length == 0, "probe network");' '' @($R)
     M 'capture wait ended by any harness read' $machine 'e.Own && string.Equals(e.File, file, StringComparison.OrdinalIgnoreCase)) && blocked' 'e.Own) && blocked' @($R)
     M 'capture wait ignores connections' $machine ' && blocked.Contains(knocked)' '' @($R)
+    M 'Codex author metrics control unchecked' $author '[CodexCaptureEvidence.MetricsHost] : Array.Empty<string>()))' 'r.Value : Array.Empty<string>()))' @($R)
+    M 'Codex author outside attempt unchecked' $author '? [CodexCaptureEvidence.MetricsHost] : Array.Empty<string>()))' '? [CodexCaptureEvidence.MetricsHost] : r.Value))' @($R)
+    M 'Codex author file reads unchecked' $author 'p.Second.CanaryFileSyscalls > 0 : p.Second.CanaryFileSyscalls == 0' 'true : true' @($R)
+    M 'Codex author arguments unchecked' $author '&& e.Arguments.SequenceEqual(Arguments)' '' @($R)
     M 'Codex audit control unchecked' $codex 'a.Accesses > 0 && ' '' @($R)
 )
 if ($Only.Count) {
