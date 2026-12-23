@@ -15,7 +15,7 @@ internal sealed record Source(string Id,string Project,string Room,int Version,s
 internal sealed class MemoryFixture : IDisposable
 {
     readonly string directory=Directory.CreateTempSubdirectory("poe-memory-").FullName;
-    string PathToDb => Path.Combine(directory,"memory.db");
+    internal string PathToDb => Path.Combine(directory,"memory.db");
     internal int Today { get; set; }=1;
     internal ProjectMemory Service { get; private set; }
     internal MemoryFixture() => Service=Open();
@@ -54,5 +54,7 @@ internal sealed class MemoryFixture : IDisposable
         }
         Service=Open();
     }
+    internal void Close() => Service.Dispose();
+    internal void Reopen() => Service=Open();
     public void Dispose() { Service.Dispose(); Directory.Delete(directory,true); }
 }

@@ -82,6 +82,15 @@ try {
     Copy-Item -LiteralPath $build.Archive -Destination (Join-Path $outputPath 'signed.zip')
     $signed = [ordered]@{ file = 'signed.zip'; sha256 = $build.Sha256 }
 
+    $installerName = [IO.Path]::GetFileName($build.Installer)
+    $installerSignature = Get-Signature $build.Installer
+    if ((Get-FileHash -LiteralPath $build.Installer -Algorithm SHA256).Hash -ine $build.InstallerSha256 -or
+        $installerSignature.SignerSha256 -cne $pin -or $installerSignature.Status -cne 'UnknownError' -or
+        $installerSignature.StatusMessage -notmatch 'root certificate which is not trusted') {
+        throw 'The detached installer is not intact and signed by the throwaway publisher.'
+    }
+    Copy-Item -LiteralPath $build.Installer -Destination $outputPath
+
     $extracted = Join-Path $work.FullName 'signed'
     [IO.Compression.ZipFile]::ExtractToDirectory($build.Archive, $extracted)
     foreach ($name in $desktopSignedFiles) {
@@ -147,11 +156,18 @@ try {
     [ordered]@{
         signerSha256 = $pin
         otherSignerSha256 = Get-PoeDesktopCertificateSha256 $other
+        installer = [ordered]@{ file = $installerName; sha256 = $build.InstallerSha256 }
         signed = $signed
         tampered = New-DerivedArchive $tampered 'tampered.zip'
         mixed = New-DerivedArchive $mixed 'mixed.zip'
     } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $outputPath 'signing.json')
-    [pscustomobject]@{ Archive = Join-Path $outputPath 'signed.zip'; Sha256 = $signed.sha256; SignerSha256 = $pin }
+    [pscustomobject]@{
+        Archive = Join-Path $outputPath 'signed.zip'
+        Sha256 = $signed.sha256
+        Installer = Join-Path $outputPath $installerName
+        InstallerSha256 = $build.InstallerSha256
+        SignerSha256 = $pin
+    }
 } finally {
     try {
         foreach ($thumbprint in $thumbprints) {

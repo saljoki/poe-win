@@ -168,6 +168,8 @@ try {
     $stagedBrief = (New-PoeReviewBrief -Source $stagedSource).Text
     $focusedBrief = (New-PoeReviewBrief -Source $stagedSource -Focus $focus).Text
 
+    $enrollment = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PoeDesktop\Providers\claude.json'
+    if (Test-Path -LiteralPath $enrollment) { throw 'Expected a fresh hosted test account.' }
     # Window 1: the installed transport and production host, unchanged.
     & {
         . $openWindow ''
@@ -178,6 +180,22 @@ try {
         Assert-Window ($roundtable.Loaded -and !$roundtable.Disconnected -and $controls.Participants.Children.Count -eq 0 -and
             $controls.ParticipantStatus.Text -ceq 'Live participants are disabled in this build. You can still inspect Git changes and the review brief.' -and
             !$controls.PreviewSession.IsEnabled -and $controls.BriefText.Text -ceq $focusedBrief) 'installed window and production host offer no participants and keep local review'
+        Assert-Window ($controls.EnrollmentOptions.Children.Count -eq 2) 'production host reports both missing enrollments separately'
+        # Replace only the file dialog. A text file named claude.exe cannot run and confers no authority.
+        $exampleCli = Join-Path $root.FullName 'claude.exe'
+        [IO.File]::WriteAllText($exampleCli, 'inert fixture')
+        function Select-PoeReviewerExecutable { param($Provider) $exampleCli }
+        $choice = $controls.EnrollmentOptions.Children[0].Children[0]
+        Assert-Window ($choice.Tag -ceq 'Claude') 'file picker names the intended reviewer'
+        Invoke-WindowClick $choice
+        Wait-Roundtable { $null -eq $roundtable.Request } 'saving a private enrollment'
+        $saved = Get-Content -Raw -LiteralPath $enrollment | ConvertFrom-Json
+        Assert-Window ($saved.executable -ceq $exampleCli -and $null -eq $saved.authorization -and
+            $saved.modelId -ceq 'client-default' -and !$controls.PreviewSession.IsEnabled) 'saving a client grants no authority'
+        $digest = (Get-FileHash -LiteralPath $enrollment).Hash
+        Send-PoeRoundtableRequest @{ op = 'enroll'; provider = 'Claude'; executable = $exampleCli }
+        Wait-Roundtable { $null -eq $roundtable.Request } 'refusing replacement'
+        Assert-Window ($controls.SessionStatus.Text -like '*refused*' -and (Get-FileHash -LiteralPath $enrollment).Hash -ceq $digest) 'duplicate enrollment refused'
         $controls.ReviewTabs.SelectedItem = $controls.HistoryTab
         Wait-Roundtable { $null -eq $roundtable.Request } 'the production history'
         Assert-Window ($controls.SessionHistory.Items.Count -eq 0 -and $controls.HistoryStatus.Text -ceq 'No saved reviews.') 'production history is empty through the window'
@@ -185,6 +203,48 @@ try {
         Assert-Window ($null -eq (Get-Process -Id $hostId -ErrorAction SilentlyContinue)) 'closing the window stops the production host'
     }
 
+    & {
+        . $openWindow ''
+        $controls.ReviewTabs.SelectedItem = $controls.RoundtableTab
+        Wait-Roundtable { $null -eq $roundtable.Request } 'status after enrollment'
+        $choices = $controls.Participants.Children
+        Assert-Window ($choices.Count -eq 1 -and !$choices[0].IsEnabled -and
+            $choices[0].Content.Text -like 'Claude*' -and !$controls.PreviewSession.IsEnabled) 'restarted production host refuses unqualified selection'
+        $corrected = Join-Path $root.FullName 'corrected' 'claude.exe'
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($corrected))
+        [IO.File]::WriteAllText($corrected, 'inert replacement')
+        function Select-PoeReviewerExecutable { param($Provider) $corrected }
+        $choice = $controls.EnrollmentOptions.Children[0].Children[0]
+        Assert-Window ($choice.Tag -ceq 'Claude') 'an unapproved selection can be corrected after restart'
+        Invoke-WindowClick $choice
+        Wait-Roundtable { $null -eq $roundtable.Request } 'correcting the unapproved path'
+        $saved = Get-Content -Raw -LiteralPath $enrollment | ConvertFrom-Json
+        Assert-Window ($saved.executable -ceq $corrected -and $null -eq $saved.authorization -and
+            !$controls.PreviewSession.IsEnabled) 'correcting the executable grants no authority'
+        Close-Window
+    }
+    # Owner authorization, even an expired one, makes the path ineligible for UI changes.
+    $saved = Get-Content -Raw -LiteralPath $enrollment | ConvertFrom-Json
+    $saved.authorization = [ordered]@{
+        family = 'Claude'; termsRevision = 'fixture'; overageOff = $true; plans = @('max')
+        decidedUtc = '2025-01-01T00:00:00Z'; recheckUtc = '2025-01-02T00:00:00Z'
+    }
+    [IO.File]::WriteAllText($enrollment, ($saved | ConvertTo-Json -Compress -Depth 5))
+    & {
+        . $openWindow ''
+        $controls.ReviewTabs.SelectedItem = $controls.RoundtableTab
+        Wait-Roundtable { $null -eq $roundtable.Request } 'an enrollment with an owner decision'
+        $choices = $controls.EnrollmentOptions.Children
+        Assert-Window ($controls.Participants.Children.Count -eq 1 -and $choices.Count -eq 1 -and
+            $choices[0].Children[0].Tag -ceq 'Codex') 'no Locate action replaces an owner decision'
+        $beforeGrant = (Get-FileHash -LiteralPath $enrollment).Hash
+        Send-PoeRoundtableRequest @{ op = 'enroll'; provider = 'Claude'; executable = (Join-Path $root.FullName 'claude.exe') }
+        Wait-Roundtable { $null -eq $roundtable.Request } 'refusing replacement of an owner decision'
+        Assert-Window ($controls.SessionStatus.Text -like '*refused*' -and
+            (Get-FileHash -LiteralPath $enrollment).Hash -ceq $beforeGrant) 'host preserves the owner decision'
+        Close-Window
+    }
+    Remove-Item -LiteralPath $enrollment
     # Window 2: the fixture host and its stand-ins through the window's own controls.
     & {
         . $openWindow 'normal'

@@ -1,8 +1,14 @@
 # Poe Desktop preview: Windows 11 acceptance
 
-**Status, 17 Dec 2026.** This guide was written from the scripts in this repository. The builder has not run any step of it on Windows 11. The automated evidence in the [evidence matrix](#evidence-matrix) comes from hosted Windows Server 2025 runners and Linux. No real provider, sign-in, subscription or billing was used. The production host has no enrolled reviewers, and attended live execution is off in this build (`AttendedQualification.LiveExecution` is `false`, see [desktop-providers.md](desktop-providers.md)).
+**Status, 17 Dec 2026.** This guide was written from the scripts in this repository. The builder has not run any step of it on Windows 11. The automated evidence in the [evidence matrix](#evidence-matrix) comes from hosted Windows Server 2025 runners and Linux. No real provider, sign-in, subscription or billing was used. A fresh production host has no enrolled reviewers, and attended live execution is off in this build (`AttendedQualification.LiveExecution` is `false`, see [desktop-providers.md](desktop-providers.md)).
 
 It turns the interactive Windows 11 check in [desktop-package.md](desktop-package.md#build-and-verify-a-candidate) into steps for an ordinary Windows user. It reuses that guide's commands and does not repeat them.
+
+## Signed delivery check
+
+For the [0.1 desktop candidate](desktop-preview-0.1.md), use the [detached signed installer](desktop-package.md#install-a-signed-download) and Start Menu entry on a standard Windows 11 account. No checkout or SDK is required for this path. Record the source revision, hashes, Windows build, Smart App Control state and launch result. Check both local client selectors without authorizing a provider. Confirm a saved selection survives restart and remains disabled. Close the window, use the same installer with `-Remove`, and reinstall. Check that history and holds were retained. Any policy refusal stops the test.
+
+The original engineering walkthrough below includes checkout-based diagnostics and unsigned refusal controls. Keep its results separate from the signed user path.
 
 ## How to read this guide
 

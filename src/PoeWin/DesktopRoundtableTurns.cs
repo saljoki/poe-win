@@ -1,14 +1,45 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Poe.Collaboration.Engine.Modes;
 using Poe.Collaboration.Engine.Peer;
 using Poe.Contracts;
 using Poe.Contracts.V2;
+using Poe.Runtime.Windows.Collaboration;
 
 namespace PoeWin;
 
 internal sealed partial class DesktopRoundtable
 {
     static readonly ImmutableArray<Capability> TurnCapabilities = [Capability.StructuredResponse];
+    readonly ConcurrentDictionary<Guid, ActiveTurn> activeTurns = new();
+
+    sealed record ActiveTurn(TurnRequest Request, PeerWork Work, string ConsentDigest);
+
+    // Called by the attended seat before its sign-in probe and again before launch.
+    internal async ValueTask<bool> ApproveTurnAsync(Caller caller, TurnRequest request, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (caller != owner || request is null || !activeTurns.TryGetValue(request.TurnId, out var active) ||
+            !ReferenceEquals(active.Request, request) || request.DeadlineUtc <= clock.GetUtcNow())
+            return false;
+        try
+        {
+            var snapshot = await service.GetAsync(owner, request.RoomId, ct);
+            if (!MatchesClaim(snapshot.State, active.Work)) return false;
+            var review = Review(snapshot.Room);
+            if (review.ConsentDigest != active.ConsentDigest) return false;
+
+            await RequireCurrentSnapshotAsync(review, ct);
+            await RequireRosterAsync(review, ct);
+
+            var current = await service.GetAsync(owner, request.RoomId, ct);
+            ct.ThrowIfCancellationRequested();
+            return MatchesClaim(current.State, active.Work) && current.Room.HostBinding == snapshot.Room.HostBinding &&
+                request.DeadlineUtc > clock.GetUtcNow() && activeTurns.TryGetValue(request.TurnId, out var stillActive) &&
+                ReferenceEquals(stillActive, active);
+        }
+        catch (ContractException) { return false; }
+    }
 
     static RoomSpec Spec(AlphaRoomCreate room) =>
         new(room.RoomId, room.RoomId, room.Title, StrategyRef.Roundtable,
@@ -29,10 +60,25 @@ internal sealed partial class DesktopRoundtable
         return room.Participants.Select(p => new DesktopPeerSeat(this, p.AgentId));
     }
 
+    // Only call before a model launch, and only for this claim. The coordinator owns
+    // cancellation and requeue. A concurrent pause, cancel or deadline wins.
+    async Task<PeerOutcome> PauseUnlaunchedAsync(PeerWork work, CancellationToken ct)
+    {
+        try
+        {
+            await service.CommandAsync(owner, work.RoomId, work.ClaimVersion, Guid.NewGuid(),
+                AlphaRoomCommand.Pause, null, ct);
+        }
+        catch (ContractException e) when (e.Code == ErrorCode.StaleVersion) { }
+        ct.ThrowIfCancellationRequested();
+        return Stop(TurnStatus.Denied, "desktop.stale_selection");
+    }
+
     async Task<PeerOutcome> RunAsync(Guid agentId, PeerWork work, CancellationToken ct)
     {
         TurnRequest request;
         SeatBinding seat;
+        string consentDigest;
         try
         {
             var snapshot = await service.GetAsync(owner, work.RoomId, ct);
@@ -40,18 +86,14 @@ internal sealed partial class DesktopRoundtable
                 return Stop(TurnStatus.Denied, "desktop.claim_refused");
             seat = binding;
             var review = Review(snapshot.Room);
+            consentDigest = review.ConsentDigest;
             var slot = RoundtableSchedule.NextSlot(Spec(snapshot.Room), snapshot.State);
             if (slot?.AgentId != agentId || RoundtableSchedule.Kind(slot.Purpose) != work.Item.Kind)
                 return Stop(TurnStatus.Denied, "desktop.slot_refused");
             try { await RequireCurrentSnapshotAsync(review, ct); }
             catch (ContractException e) when (e.Code is ErrorCode.StaleVersion or ErrorCode.Unavailable)
             {
-                // No seat has run. Pause this exact claim through the coordinator so only its
-                // confirmed cancellation can requeue the work. Resume checks the snapshot again.
-                await service.CommandAsync(owner, work.RoomId, work.ClaimVersion, Guid.NewGuid(),
-                    AlphaRoomCommand.Pause, null, ct);
-                ct.ThrowIfCancellationRequested();
-                return Stop(TurnStatus.Denied, "desktop.stale_selection");
+                return await PauseUnlaunchedAsync(work, ct);
             }
             await RequireRosterAsync(review, ct);
             var current = await service.GetAsync(owner, work.RoomId, ct);
@@ -76,11 +118,19 @@ internal sealed partial class DesktopRoundtable
         if (remaining <= TimeSpan.Zero) return Stop(TurnStatus.TimedOut, "turn.timed_out");
         using var timeout = new CancellationTokenSource(remaining, clock);
         using var turn = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
-        var result = await seat.InvokeAsync(request, turn.Token);
+        if (!activeTurns.TryAdd(request.TurnId, new(request, work, consentDigest)))
+            return Stop(TurnStatus.Denied, "desktop.claim_refused");
+        TurnResult result;
+        try { result = await seat.InvokeAsync(request, turn.Token); }
+        finally { activeTurns.TryRemove(request.TurnId, out _); }
         if (result is null) return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic);
         try { result.Validate(); }
         catch (ContractException) { return Stop(TurnStatus.Unknown, PeerReasons.ProviderDiagnostic); }
         if (result.Reply is not null) return Stop(TurnStatus.Denied, "desktop.provider_routing_refused");
+        // The attended seat returns this exact denial only when a host approval failed
+        // before launching the model. Never requeue billing, account or uncertain outcomes.
+        if (result is { Status: TurnStatus.Denied, DiagnosticCode: AttendedSeats.ApprovalStaleCode })
+            return await PauseUnlaunchedAsync(work, ct);
         if (result.Status == TurnStatus.Cancelled) ct.ThrowIfCancellationRequested();
         if ((result.Status is TurnStatus.Success or TurnStatus.Cancelled) && clock.GetUtcNow() >= request.DeadlineUtc)
             return Stop(TurnStatus.TimedOut, "turn.timed_out");

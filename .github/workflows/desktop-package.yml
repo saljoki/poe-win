@@ -8,10 +8,14 @@ jobs:
   windows-package:
     runs-on: windows-2025
     timeout-minutes: 25
+    env:
+      POE_DESKTOP_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # Make the bundle identify the actual reviewable commit, not a transient PR merge.
+          ref: ${{ env.POE_DESKTOP_REVISION }}
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.115'
@@ -21,7 +25,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $revision = git rev-parse HEAD
-          if ($revision -cne $env:GITHUB_SHA) { throw 'Candidate checkout does not match this run.' }
+          if ($revision -cne $env:POE_DESKTOP_REVISION) { throw 'Candidate checkout does not match this run.' }
           $os = Get-CimInstance Win32_OperatingSystem
           # setup-dotnet installs the SDK alongside other feature bands. Select this exact SDK
           # outside the source tree so the package builder can verify a clean checkout.
@@ -35,15 +39,23 @@ jobs:
             "POE_DESKTOP_ARCHIVE=$($package.Archive)"
             "POE_DESKTOP_SHA256=$($package.Sha256)"
           ) | Add-Content -LiteralPath $env:GITHUB_ENV
-          @(
-            '## Windows x64 Desktop preview candidate'
+          if ($package.SignerSha256) { throw 'Unexpected signing authority in the unsigned CI build.' }
+          foreach ($file in $package.Archive, $package.Installer) {
+            $expected = if ($file -ceq $package.Archive) { $package.Sha256 } else { $package.InstallerSha256 }
+            if ((Get-FileHash -LiteralPath $file).Hash -ine $expected) { throw 'Staging checksum mismatch.' }
+          }
+          $evidence = @(
+            '## Poe Desktop 0.1-preview · Windows x64 · unsigned CI verification only'
             "Windows $($os.Caption) $($os.Version) build $($os.BuildNumber)"
             "Source revision: $revision"
             ".NET SDK: $sdk"
             "PowerShell: $($PSVersionTable.PSVersion)"
             "ZIP SHA-256: $($package.Sha256)"
             "Host SHA-256: $($package.HostSha256)"
-          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            "Installer SHA-256: $($package.InstallerSha256)"
+          )
+          $evidence | Write-Host
+          $evidence | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - name: Sign a separate candidate with a throwaway certificate for refusal tests
         shell: pwsh
         run: |
@@ -53,7 +65,7 @@ jobs:
           # Nothing is added to Root or Trusted Publishers, and no production signing credential is used.
           Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'poe-desktop-sdk')
           $signing = Join-Path $env:RUNNER_TEMP 'poe-desktop-signing'
-          $signed = & (Join-Path $env:GITHUB_WORKSPACE 'tests/Desktop/PackageSigning.ps1') -Revision $env:GITHUB_SHA -OutputDirectory $signing
+          $signed = & (Join-Path $env:GITHUB_WORKSPACE 'tests/Desktop/PackageSigning.ps1') -Revision $env:POE_DESKTOP_REVISION -OutputDirectory $signing
           "POE_DESKTOP_SIGNING=$signing" | Add-Content -LiteralPath $env:GITHUB_ENV
           @(
             "Throwaway-signed variant for refusal tests only, never trusted: ZIP SHA-256 $($signed.Sha256), signer certificate SHA-256 $($signed.SignerSha256)"
@@ -68,6 +80,6 @@ jobs:
           dotnet publish (Join-Path $env:GITHUB_WORKSPACE 'tests/Poe.Desktop.Host.Tests') -r win-x64 -c Release -o $fixture --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -p:NuGetLockFilePath=obj/desktop.packages.lock.json
           Pop-Location
           ./tests/Desktop/PackageWindows.ps1 -Archive $env:POE_DESKTOP_ARCHIVE -Sha256 $env:POE_DESKTOP_SHA256 `
-            -Revision $env:GITHUB_SHA -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe') -SigningDirectory $env:POE_DESKTOP_SIGNING
+            -Revision $env:POE_DESKTOP_REVISION -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe') -SigningDirectory $env:POE_DESKTOP_SIGNING
           'Standard-account integrity, RemoteSigned launch and refusal of marked downloads, signer pinning refusals, WPF layout, disabled production host, offline fixture journey, installed window with a real Git change and reinstall passed.' |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY

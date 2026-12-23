@@ -1,6 +1,6 @@
 # Desktop Roundtable host
 
-The packaged window opens a foreground host over private standard streams when you visit Roundtable or History. The production host has no enrolled reviewers. A separate test executable exercises the same session with two offline reviewers. The installed Alpha room, its synthetic seats, and the isolated Windows pilot retain their existing profiles.
+The packaged window opens a foreground host over private standard streams when you visit Roundtable or History. The production host starts with an empty roster and can load locally enrolled reviewers. Live execution remains disabled. A separate test executable exercises the same session with two offline reviewers. The installed Alpha room, its synthetic seats, and the isolated Windows pilot retain their existing profiles.
 
 ## Run the offline journey
 
@@ -35,6 +35,12 @@ The combined drill creates a disposable repository and stages an inclusive upper
 - Bind one attended seat per provider using its reviewed registration and enrollment fingerprint. Use the seat account hold for quarantine and query status without invoking a client. The desktop rejects isolated worker profiles.
 - The shell supplies a trusted capture callback. Display the exact preview to the operator with recipients, roles, discussion scope, deadline and limits. Store the digest from that explicit approval separately. Changes require a fresh preview and consent. The digest detects a mismatch and cannot authenticate a user by itself.
 - Start with two independent assessments. Each participant then replies to the other's assessment before synthesis. The host limits each turn to 45 seconds and the room to five scheduled turns with at most eight attempts including confirmed interruptions. An uncertain launch stays quarantined. Steer a paused room explicitly before resuming. Reopen saved history without reissuing completed work.
-- Before enabling any provider, wire the attended approval callback to previously recorded consent for that exact turn. Refuse unknown eligibility, changed context, unsupported client capabilities and unverified billing. Never block a provider approval callback on a user dialog.
+- The attended approval callback checks previously recorded consent for that exact in-flight turn before the login probe and again before the provider launch. Refuse unknown eligibility, changed context, unsupported client capabilities and unverified billing. A preview whose Git capture takes five seconds or longer is refused up front. Choose a smaller selection. If a later check times out or the selection changes during sign-in, the coordinator pauses without a model launch. Restore the original selection and use Resume to retry that item. Earlier answers are retained. Billing and account denials stay final. Never block a provider approval callback on a user dialog.
 
-Production seat provisioning, interactive Windows 11 installation and authorized live review remain release checks. Green fixture tests do not enable a client.
+Trusted distribution, interactive Windows 11 installation and authorized live review remain release checks. Green fixture tests do not enable a client.
+
+## Local provider enrollment
+
+The Locate action sends only the provider name and absolute executable path to the private session. It creates a missing `claude.json` or `codex.json` in `%LOCALAPPDATA%\PoeDesktop\Providers`. Files contain `executable`, `modelId` (fixed to `client-default`) and `authorization` (initially null). No token, sign-in probe or project text belongs in enrollment. Reopen after a change. A malformed file disables only its own provider. To correct a path, reopen Poe and use Locate again. A record with owner authorization or one changed since startup cannot be replaced this way. Correcting a path does not clear a hold or approve a client.
+
+Only an independently approved owner decision following [section 8](desktop-providers.md#8-the-owners-authorisation-record) can supply the authorization object. The UI cannot issue it. Status uses static checks and account holds without launching a CLI. Actual sign-in is checked during a separately authorized turn. Never interpret an installed path or static readiness as verified sign-in. Hold records in the sibling `SeatHolds` directory are outside room recovery. Never restore or clear them as part of a room rollback.
