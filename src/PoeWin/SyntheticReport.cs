@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Poe.Artifacts;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
@@ -30,6 +31,7 @@ internal sealed class SyntheticReport
     readonly ArtifactRef reference;
     readonly InMemoryGrantAuthority grants = new();
     readonly TimeProvider clock;
+    readonly ILogger logger;
     readonly Action? beforeExportCompletes;
     readonly AgentPolicyPin author;
     readonly long roomVersion;
@@ -41,12 +43,13 @@ internal sealed class SyntheticReport
     (WorkspaceDecisionRequest Request, WorkspaceDecisionResult Result)? settled;
 
     SyntheticReport(string directory, Caller owner, SyntheticReportSource source, ArtifactRef reference,
-        TimeProvider clock, DateTimeOffset expires, Action? beforeExportCompletes)
+        TimeProvider clock, ILogger logger, DateTimeOffset expires, Action? beforeExportCompletes)
     {
         this.directory = directory;
         this.owner = owner;
         this.reference = reference;
         this.clock = clock;
+        this.logger = logger;
         this.beforeExportCompletes = beforeExportCompletes;
         origin = source.Origin;
         roomVersion = source.RoomVersion;
@@ -69,7 +72,7 @@ internal sealed class SyntheticReport
     internal string ExportFile => "synthetic-report-" + reference.ArtifactId.ToString("N") + ".txt";
 
     internal static SyntheticReport Publish(string directory, Caller owner, SyntheticReportSource source, string answer,
-        TimeProvider clock, Action? beforeExportCompletes = null)
+        TimeProvider clock, ILogger logger, Action? beforeExportCompletes = null)
     {
         if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 4096 || SecretScan.Matches(answer) ||
             source.Author.ExecutionProfile != "fixture.synthetic")
@@ -82,7 +85,7 @@ internal sealed class SyntheticReport
         store.SweepExpired();
         var expires = clock.GetUtcNow().AddDays(RetentionDays);
         var reference = store.Publish(owner, source.Origin, Encoding.UTF8.GetBytes(answer), RetentionDays);
-        return new(directory, owner, source, reference, clock, expires, beforeExportCompletes);
+        return new(directory, owner, source, reference, clock, logger, expires, beforeExportCompletes);
     }
 
     internal (WorkspaceArtifactSummary Artifact, WorkspaceDecisionSummary Decision)? Read(Caller caller)
@@ -130,7 +133,12 @@ internal sealed class SyntheticReport
             {
                 try { Export(caller, Approve(caller)); }
                 // Once the approval is spent, a failure is the final answer: asking again must not write a second copy.
-                catch (Exception e) when (status != "pending" && e is not OutOfMemoryException) { }
+                catch (Exception e) when (status != "pending" && e is not OutOfMemoryException)
+                {
+                    // The type alone, because a message can hold a path.
+                    logger.LogWarning(new EventId(5140, "SyntheticExportIncomplete"),
+                        "The synthetic report export did not finish ({Reason}).", e.GetType().Name);
+                }
             }
             var result = new WorkspaceDecisionResult(id, status, status == "cancelled" ? "exportIncomplete" : "operatorDecision");
             settled = (request, result);
@@ -181,9 +189,12 @@ internal sealed class SyntheticReport
                 file.Flush(true);
             }
             beforeExportCompletes?.Invoke();
-            File.Move(partial, target, overwrite: false);
+            // Outside Windows, File.Move looks for the name and then replaces whatever has it by the time it renames.
+            if (OperatingSystem.IsWindows()) File.Move(partial, target, overwrite: false);
+            else if (RenameAt2(CurrentDirectory, partial, CurrentDirectory, target, NoReplace) != 0)
+                throw new IOException("The export could not take its name.");
         }
-        finally { File.Delete(partial); }
+        catch { File.Delete(partial); throw; }
     }
 
     static FileStreamOptions PrivateFile(FileAccess access)
@@ -231,7 +242,7 @@ internal sealed class SyntheticReport
         }
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Synthetic reports require Windows or Linux.");
-        const int CurrentDirectory = -100, NoFollow = 0x100;
+        const int NoFollow = 0x100;
         const uint TypeAndLinks = 0x5;
         const int TypeMask = 0xf000, Regular = 0x8000;
         if (Statx(CurrentDirectory, path, NoFollow, TypeAndLinks, out var data) != 0 ||
@@ -247,6 +258,13 @@ internal sealed class SyntheticReport
         [FieldOffset(16)] public uint Links;
         [FieldOffset(28)] public ushort Mode;
     }
+
+    const int CurrentDirectory = -100;
+    const uint NoReplace = 1;
+
+    [DllImport("libc", EntryPoint = "renameat2")]
+    static extern int RenameAt2(int oldDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string oldPath,
+        int newDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath, uint flags);
 
     [DllImport("libc", EntryPoint = "statx")]
     static extern int Statx(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, out FileStatus data);

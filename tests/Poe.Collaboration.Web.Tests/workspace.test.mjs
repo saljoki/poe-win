@@ -464,7 +464,7 @@ function createFakeDocument() {
       },
       setAttribute(k, v) { this.attributes.set(k, String(v)); },
       getAttribute(k) { return this.attributes.get(k) ?? null; },
-      addEventListener() {},
+      addEventListener(type, handler) { this['on' + type] = handler; },
       contains() { return false; },
       append(...nodes) { this.children.push(...nodes); },
       replaceChildren(...nodes) { this._text = ''; this.children = [...nodes]; },
@@ -717,4 +717,55 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
   }
 });
 
+test('a decision that is refused, no longer offered or cancelled says so in its own words', async () => {
+  const { initWorkspace } = await import('../../src/Poe.Collaboration.Web/wwwroot/workspace.mjs');
+  const saved = ['document', 'window', 'location', 'history'].map(name => [name, globalThis[name]]);
+  const byId = new Map();
+  const fakeDoc = createFakeDocument();
+  for (const id of ['workspace-tabs', 'panel-engineering', 'notice']) byId.set(id, fakeDoc.createElement('div'));
+  fakeDoc.getElementById = id => byId.get(id) ?? null;
+  Object.assign(globalThis, {
+    document: fakeDoc, window: { addEventListener() {} }, history: { replaceState() {} },
+    location: { hash: '#surface=engineering', pathname: '/collaboration/', search: '' }
+  });
+  const reply = (status, data) => ({ status, ok: status === 200, json: async () => ({ schemaVersion: 1, data }) });
+  let decision, answer;
+  const notice = byId.get('notice');
+  const engineering = byId.get('panel-engineering');
+  try {
+    const ws = initWorkspace({
+      fetcher: async (url, options) => {
+        if (options?.method === 'POST') return answer();
+        const overview = defaultOverview();
+        return reply(200, { ...overview, engineering: { enabled: true, disabledReason: null, artifacts: [], decisions: [decision] } });
+      }
+    });
+    const press = async (label, respond) => {
+      decision = { decisionId: crypto.randomUUID(), title: 'Save one copy', digest: 'd1', status: 'pending', actionAllowed: true };
+      await ws.refreshOverview();
+      answer = respond;
+      await engineering.querySelectorAll('button').find(b => b.textContent === label).onclick();
+      return { text: notice.textContent, shown: !notice.hidden, buttons: engineering.querySelectorAll('button').length };
+    };
+    const settle = status => () => {
+      decision = { ...decision, status, actionAllowed: false };
+      return reply(200, { decisionId: decision.decisionId, status, reason: 'fixture' });
+    };
+    const refuse = (status, code) => () => reply(status, { code, detail: code });
 
+    assert.deepEqual(await press('Approve', refuse(403, 'denied')), {
+      text: 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name.', shown: true, buttons: 2
+    });
+    assert.deepEqual(await press('Approve', settle('approved')), { text: '', shown: false, buttons: 0 }, 'success clears the notice');
+    assert.deepEqual(await press('Approve', refuse(404, 'notFound')), {
+      text: 'This decision is no longer offered. Review the refreshed page.', shown: true, buttons: 2
+    });
+    assert.deepEqual(await press('Reject', settle('rejected')), { text: '', shown: false, buttons: 0 }, 'a rejection is not a failure');
+    assert.deepEqual(await press('Approve', settle('cancelled')), {
+      text: 'The host could not finish this, so the decision is cancelled. Nothing was saved. Restart the host to try again.', shown: true, buttons: 0
+    });
+    assert.equal((await press('Approve', refuse(409, 'conflict'))).text, 'This request conflicts with an earlier action.', 'other refusals keep the shared text');
+  } finally {
+    for (const [name, value] of saved) globalThis[name] = value;
+  }
+});

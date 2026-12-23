@@ -6,6 +6,8 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Poe.Artifacts;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
@@ -52,7 +54,7 @@ internal static class SyntheticExportChecks
 
         internal Fixture() => Report = Publish(Text);
         internal SyntheticReport Publish(string text) =>
-            SyntheticReport.Publish(Directory, Owner, Origin, text, Clock, () => BeforeCompletes?.Invoke());
+            SyntheticReport.Publish(Directory, Owner, Origin, text, Clock, NullLogger.Instance, () => BeforeCompletes?.Invoke());
         internal string Target => Path.Combine(Directory, Report.ExportFile);
         internal WorkspaceDecisionSummary Decision => Report.Read(Owner)!.Value.Decision;
         internal WorkspaceDecisionResult Decide(string action) => Report.Decide(Owner, Decision.DecisionId, Request(action));
@@ -89,6 +91,8 @@ internal static class SyntheticExportChecks
         CheckStoredContent();
         CheckDestination();
         CheckInterruption();
+        CheckNameRace();
+        await CheckFailureLog(config, server);
         CheckConcurrentUse();
         await CheckCrash(config, server);
     }
@@ -216,7 +220,7 @@ internal static class SyntheticExportChecks
         string empty = Integration.PrivateDirectory();
         try
         {
-            SyntheticReport.Publish(empty, new(Guid.NewGuid()), native, Text, TimeProvider.System);
+            SyntheticReport.Publish(empty, new(Guid.NewGuid()), native, Text, TimeProvider.System, NullLogger.Instance);
             throw new InvalidOperationException("A provider's report took the synthetic agent's policy pin.");
         }
         catch (ContractException e) when (e.Code == ErrorCode.Denied)
@@ -328,6 +332,14 @@ internal static class SyntheticExportChecks
             Check(fixture.Decide("approve").Status == "cancelled" && File.ReadAllText(fixture.Target) == "kept" &&
                 Exports(fixture.Directory).SequenceEqual([fixture.Report.ExportFile]), "a file that appears during the export is not replaced");
         }
+        if (!OperatingSystem.IsWindows())
+        {
+            using var fixture = new Fixture();
+            // The check in Linux's File.Move lets another name of the same file pass, so only the rename itself can refuse it.
+            fixture.BeforeCompletes = () => SyntheticWorkspaceChecks.CreateHardLink(fixture.Target, Path.Combine(fixture.Directory, Partial));
+            Check(fixture.Decide("approve").Status == "cancelled" && Exports(fixture.Directory).SequenceEqual([fixture.Report.ExportFile]),
+                "a taken name is refused by the rename and not only by a check before it");
+        }
         using (var fixture = new Fixture())
         {
             string kept = Path.Combine(fixture.Directory, "kept");
@@ -336,6 +348,75 @@ internal static class SyntheticExportChecks
             Check(fixture.Decide("approve").Status == "cancelled" && File.ReadAllText(kept) == "kept" && Exports(fixture.Directory).Length == 0,
                 "a link in the partial file's place is not written through");
         }
+    }
+
+    // Another file takes the export's name while the export itself is taking it. Exactly one of them may have it, whatever
+    // the timing, so this never fails by chance. A move that checks the name first loses the other file in some rounds.
+    static void CheckNameRace()
+    {
+        using var fixture = new Fixture();
+        using var start = new Barrier(2);
+        // The first meeting wakes the other thread and the second releases both within a moment.
+        void Meet()
+        {
+            for (int i = 0; i < 2; i++)
+                if (!start.SignalAndWait(TimeSpan.FromSeconds(60))) throw new TimeoutException("An export did not reach its last step.");
+        }
+        fixture.BeforeCompletes = Meet;
+        for (int round = 0; round < 200; round++)
+        {
+            var report = fixture.Publish(Text);
+            var target = Path.Combine(fixture.Directory, report.ExportFile);
+            bool taken = false;
+            var other = new Thread(() =>
+            {
+                Meet();
+                Thread.SpinWait(round % 50);
+                try { using var file = new FileStream(target, FileMode.CreateNew); taken = true; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }) { IsBackground = true };
+            other.Start();
+            var status = report.Decide(fixture.Owner, report.Read(fixture.Owner)!.Value.Decision.DecisionId, Request("approve")).Status;
+            other.Join();
+            var (expected, text) = taken ? ("cancelled", "") : ("approved", Text);
+            if (status != expected || File.ReadAllText(target) != text)
+                throw new InvalidOperationException($"FAIL round {round}: the export reads {status} and the other file {(taken ? "had" : "did not have")} its name");
+        }
+        Check(true, "a file that takes the name during the move itself is not replaced");
+    }
+
+    sealed class ExportLog : ILoggerProvider, ILogger
+    {
+        internal readonly List<string> Lines = [];
+        public ILogger CreateLogger(string category) => this;
+        public IDisposable? BeginScope<T>(T state) where T : notnull => null;
+        public bool IsEnabled(LogLevel level) => level >= LogLevel.Warning;
+        public void Log<T>(LogLevel level, EventId id, T state, Exception? e, Func<T, Exception?, string> format)
+        {
+            lock (Lines) Lines.Add($"{level} {id.Id} {id.Name}: {format(state, e)}{e}");
+        }
+        public void Dispose() { }
+    }
+
+    static async Task CheckFailureLog(RoomsPilot.Options config, X509Certificate2 server)
+    {
+        var path = Integration.PrivateDirectory();
+        try
+        {
+            await using var host = await RoomsPilot.BuildAsync(config, server, path,
+                syntheticHooks: new(BeforeExportCompletes: () => throw new IOException("private detail in " + path)));
+            using var log = new ExportLog();
+            host.Services.GetRequiredService<ILoggerFactory>().AddProvider(log);
+            var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
+            var actor = host.Services.GetRequiredService<Caller>();
+            var id = (await workspace.GetOverviewAsync(actor, default)).Engineering.Decisions.Single().DecisionId;
+            var approve = Request("approve");
+            for (int i = 0; i < 2; i++)
+                Check((await workspace.DecideAsync(actor, id, approve, default)).Status == "cancelled" && log.Lines is
+                    ["Warning 5140 SyntheticExportIncomplete: The synthetic report export did not finish (IOException)."],
+                    i == 0 ? "the host logs a failed export once, with the type of error and nothing else" : "repeating the request logs nothing more");
+        }
+        finally { Directory.Delete(path, true); }
     }
 
     static void CheckConcurrentUse()

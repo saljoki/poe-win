@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Poe.AgentRegistry;
 using Poe.Artifacts;
 using Poe.Collaboration.Engine.Modes;
@@ -107,8 +108,8 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         return new(owner, summary, synthesis, reportSource, clock, hooks, live);
     }
 
-    internal void PublishReport(string directory) =>
-        report = SyntheticReport.Publish(directory, owner, reportSource, synthesisText, clock, hooks?.BeforeExportCompletes);
+    internal void PublishReport(string directory, ILogger logger) =>
+        report = SyntheticReport.Publish(directory, owner, reportSource, synthesisText, clock, logger, hooks?.BeforeExportCompletes);
 
     internal string ReadSynthesis(Caller caller) => caller == owner ? synthesisText : throw new ContractException(ErrorCode.Unauthorized);
 

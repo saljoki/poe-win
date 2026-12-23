@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
 using PoeWin;
@@ -151,7 +152,7 @@ internal static class SyntheticWorkspaceChecks
         {
             try
             {
-                SyntheticReport.Publish(path, actor, source, answer, clock);
+                SyntheticReport.Publish(path, actor, source, answer, clock, NullLogger.Instance);
                 throw new InvalidOperationException("An invalid report reached storage.");
             }
             catch (ContractException ex) when (ex.Code == ErrorCode.Denied)
@@ -277,7 +278,7 @@ internal static class SyntheticWorkspaceChecks
             clock.Now = clock.Now.AddMilliseconds(1);
             await Withheld("the one-day boundary hides the expired report");
             Check(initialHash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(dbPath))), "overview and expiry reads leave storage unchanged");
-            ((PoeWin.SyntheticWorkspace)workspace).PublishReport(path);
+            ((PoeWin.SyntheticWorkspace)workspace).PublishReport(path, NullLogger.Instance);
             await Restored("publication of a fresh report");
 
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
@@ -377,7 +378,7 @@ internal static class SyntheticWorkspaceChecks
             Directory.Move(data, reportData);
             var actor = new Caller(Guid.NewGuid());
             var workspace = await SyntheticWorkspace.StartAsync(actor, origin, default);
-            workspace.PublishReport(reportData);
+            workspace.PublishReport(reportData, NullLogger.Instance);
             var digest = (await workspace.GetOverviewAsync(actor, default)).Engineering.Artifacts.Single().ContentDigest;
             var target = Path.Combine(root, "target");
             Directory.Move(alias, target);
