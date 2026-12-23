@@ -199,7 +199,7 @@ internal sealed class ChannelFiles
     }
 
     [SupportedOSPlatform("windows")]
-    static void OwnByAdministrators(string path)
+    internal static void OwnByAdministrators(string path)
     {
         var file = new FileInfo(path);
         var acl = file.GetAccessControl(AccessControlSections.Owner);

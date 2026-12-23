@@ -15,6 +15,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot OvernightTargets.ps1)
 . (Join-Path $PSScriptRoot OperatorCommon.ps1)
 . (Join-Path $PSScriptRoot LiveEnrollment.ps1)
+. (Join-Path $PSScriptRoot RoomSeats.ps1)
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 $state=Join-Path $root state
 $dir=Join-Path $root live
@@ -70,19 +71,7 @@ try {
     $record="$state\live-status-owned"
     if (-not [IO.File]::Exists($record)) {
         if (Test-Path -LiteralPath $data) { throw "Existing unowned status directory: $data" }
-        $stage="$data.live-$([Guid]::NewGuid().ToString('N'))"
-        # Secure an empty directory first; rename fails if a foreign path wins the race.
-        $acl=New-Object Security.AccessControl.DirectorySecurity
-        $acl.SetAccessRuleProtection($true,$false)
-        $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
-        foreach ($owner in @('S-1-5-18','S-1-5-32-544')) {
-            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$owner,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-        }
-        # DIRECTORY_TRAVERSE only. No ordinary account can replace files here.
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]'S-1-5-32-545','Traverse','Allow'))
-        [IO.DirectoryInfo]::new($stage).Create($acl)
-        [IO.Directory]::Move($stage,$data)
-        [IO.File]::WriteAllText($record,'PoeWin live status v1')
+        New-PoeDataFolder $state $data
     }
     Assert-PoeLiveStatusDirectory $record $data
     # A crash retry could have restarted the previous task during setup.

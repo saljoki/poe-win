@@ -57,6 +57,7 @@ function Remove-PoeOwnedLiveStatus([string]$State,[string]$Data) {
     try { $null=[IO.File]::GetAttributes($record) }
     catch [IO.FileNotFoundException] { return }
     catch [IO.DirectoryNotFoundException] { return }
+    if (-not [IO.Directory]::Exists($Data)) { return }
     Assert-PoeLiveStatusDirectory $record $Data
     # Only unlink this name in the verified, administrator-owned directory.
     [IO.File]::Delete((Join-Path $Data 'live-status.json'))

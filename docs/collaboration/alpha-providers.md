@@ -26,11 +26,32 @@
 
 A hold is keyed by `SeatHoldKey(Provider, AccountSid)`, the Windows account the subscription is signed into, not by agent or provider GUID. Re-enrolling a seat therefore never clears its hold, and a seat cannot be composed over another account's hold.
 
-- **Location:** `%ProgramData%\PoeWin\seat-holds\<provider>-<SID>.hold.json`. It must be outside the Rooms data directory and outside every checkpoint, restore or rollback set. ACL: SYSTEM and Administrators full control, the Rooms host SID modify, seat SIDs no access. The installer or A01 creates it (integration requirement, #174).
-- **Clearing is on the operator route; enrollment is still pending.** The Alpha host's operator-certificate route calls `ClearWithoutUnendedLaunches` when the owner releases a verified usage hold (see [hold release](alpha-room-recovery.md#release-a-usage-or-sign-in-hold), #176). That method follows the rules of `Clear` but takes no launch review, and refuses any pending launch under the lock of its write, so the route never clears an unended launch. No host command or installer step calls `Initialize` yet, and Alpha composes no native seat until A01 (#174) does. Until then a held seat stays held.
-- **Creation:** `Initialize` runs only at enrollment and never overwrites an existing record.
+- **Location:** `%ProgramData%\PoeWin\seat-holds\<provider>-<SID>.hold.json`. It must be outside the Rooms data directory and outside every checkpoint, restore or rollback set. ACL: SYSTEM and Administrators full control, the Rooms host SID modify, seat SIDs no access. `install\Enable-RoomSeats.ps1` creates it with exactly these rules.
+- **Clearing is on the operator route.** The Alpha host's operator-certificate route calls `ClearWithoutUnendedLaunches` when the owner releases a verified usage hold (see [hold release](alpha-room-recovery.md#release-a-usage-or-sign-in-hold), #176). That method follows the rules of `Clear` but takes no launch review, and refuses any pending launch under the lock of its write, so the route never clears an unended launch. Alpha keeps its native seats closed until they are qualified, so until then a held seat stays held.
+- **Creation:** `Enable-RoomSeats.ps1` creates the folder, then runs `PoeWin.exe rooms-seat-hold <family> <seat SID> <host SID>` for each seat. The command needs an elevated console. It calls `Initialize`, so `SeatUsageHoldFile` stays the only definition of the record. `Initialize` never overwrites a record.
+- **Enrolled once:** the command first writes a marker, `%ProgramFiles%\PoeWin\state\seat-hold-<provider>-<SID>`, which only SYSTEM and Administrators can reach. A later enrollment keeps an existing record, whatever it says. If the marker, a lock file or a temporary file exists but the record does not, enrollment warns and creates nothing, and the seat stays held ([a missing record](#a-missing-record)).
+- **Kept:** enrolling again, `-Remove`, an upgrade and `Uninstall.ps1` never change or delete a record or its marker. Enrollment does not repair the rules of an existing folder. If they differ, it stops before it changes anything.
 - **Fails closed:** a missing, inaccessible, oversized, malformed or substituted (other account or provider) record is read as held.
 - **Clearing (owner only):** `Clear(directory, key, SeatHoldClearance)`, from the host's operator-certificate route only, never from browser-supplied values. The clearance is the owner's attestation, not authorization. It is refused for another key, if the unended launches were not reviewed, if either time is not UTC, if the clearance is in the future, if the reset is after the clearance, or if the attested reset is not later than both the hold and every unended launch (a stale clearance).
+
+### Move the records to another host account
+
+The folder gives access to one Rooms host account. Enrollment for another host account stops and changes nothing. To move the records, use an elevated PowerShell:
+
+1. Stop the Rooms host.
+2. Put the folder aside: `Rename-Item "$env:ProgramData\PoeWin\seat-holds" seat-holds.old`.
+3. Run `Enable-RoomSeats.ps1` with the new `-RoomsHost`. It creates a new folder and warns that each record is missing. The seats stay held.
+4. Copy the records back: `Copy-Item "$env:ProgramData\PoeWin\seat-holds.old\*.hold.json" "$env:ProgramData\PoeWin\seat-holds"`. A copy takes the rules of the new folder.
+5. Run `Enable-RoomSeats.ps1` again. It must print `existing record kept` for each seat. Then delete `seat-holds.old`.
+
+### A missing record
+
+Enrollment warns when a seat was enrolled before and its record is gone. The lost record may have held the seat, so nothing creates a clear one in its place.
+
+1. Stop the Rooms host.
+2. Look for the record. If it was moved, move it back and enroll again. Do not restore an older backup: it may lack a later hold.
+3. If it is lost, treat the seat's last turn as Unknown. Check on the vendor's page that the plan has reset, and in the rooms that no turn of this seat is unsettled.
+4. Only then, the owner deletes the marker in `%ProgramFiles%\PoeWin\state` and any `.lock` or `.tmp` file of that seat in `seat-holds`, enrolls again and records the decision on #175. The new record is clear.
 
 ## 3. Owner action list (only the owner can do these)
 
@@ -43,7 +64,7 @@ Do them in order on the disposable Windows 11 Pro machine first, then on the alp
 5. **No paid overflow.** Claude: keep extra usage or paid overage **off** on the plan. Codex: do not buy ChatGPT/Codex credits for this account, or keep any credit balance at zero, and check `/status`. OpenAI says a turn already in progress may continue past the limit "subject to fair-use limits" ([Codex with your ChatGPT plan](https://help.openai.com/en/articles/11369540)).
 6. **Antigravity (only after section 4 and the A02 blockers are cleared).** Use a personal Google AI Pro or Ultra plan with Google-account login, never "Use a Google Cloud project". In the app set **Models > AI Credit Overages = Never**. In the seat's CLI settings keep `useG1Credits` off (the default, and also forced off on the command line). Do not configure an API-key `modelProvider` or `customModelsConfig`. Then fill in the enrollment record (`AntigravityEnrollmentRecord`; docs/collaboration/google.md), get it reviewed so its SHA-256 is bound in `AntigravityApprovals.Current`, and pin the reviewed client build.
 7. **Auth and limit evidence.** For each seat, keep a screenshot of the plan page and its usage or limit page (`/status`, `/usage`). Then run one fixture turn to confirm that `StatusAsync` shows `Ready`, and that a signed-out seat shows `AuthRequired`.
-8. **Create hold records** (once the host or installer exposes it; `Initialize` is a library call today). Run it once per seat key at enrollment and confirm the ACL in section 2.
+8. **Hold records.** No manual step: `Enable-RoomSeats.ps1` (step 2) creates the folder and one record per seat. Confirm that it printed `record created` or `existing record kept` for each seat, and no warning about a missing record.
 9. **Rollback exclusion.** Attest on #175 that no whole-machine rollback (Hyper-V/VM checkpoints, System Restore, disk images restored over the host) covers the alpha machine, or record why one does. Until then the hold is fixture-grade and native readiness stays unmarked.
 10. **Two-seat drill (G2).** Run the existing #63/#64 signed-in pilot with a non-sensitive brief. Record room ID, seat statuses, the usage before and after on each plan page, that nothing was spent, and any Unknown or AuthRequired result.
 11. **Sign-out and reboot.** Sign out of Windows and reboot. Confirm that the seat tasks run only on demand, holds are still present, a held seat still refuses, and no seat process survived.
@@ -63,7 +84,7 @@ This is the evidence for the owner's decision. It is not a legal opinion. Owner 
 ## 5. Remaining gates
 
 - Owner permission decisions for Claude Code and Codex (section 4). The routes stay off until both are recorded.
-- A01 composition of `NativeSeats.Activated` behind its feature switch, hold directory and ACL, operator-only clear route (#174).
+- Qualification of the native seats that Alpha composes behind its feature switch (#174).
 - Rollback exclusion attestation or an off-machine witness (step 9).
 - G2 two-seat drill with sanitised evidence, then sign-out and reboot.
 - Antigravity: a reviewed client pin, a contained Antigravity seat launcher (#63/#64 seat worker extension, not built), the C27 runtime review, the reviewed enrollment record, then a separate pilot. If any of these cannot be met, Alpha ships as a clearly labelled two-provider preview only with the owner's approval.

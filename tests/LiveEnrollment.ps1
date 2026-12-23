@@ -47,5 +47,7 @@ try {
     try { Remove-PoeOwnedLiveStatus $tmp $tmp; throw 'Used a foreign status marker.' }
     catch { if ($_.Exception.Message -cne 'Invalid status directory.') { throw } }
     if ([IO.File]::ReadAllText($status) -cne 'foreign') { throw 'Removed unowned status.' }
+    # The Rooms seats record the same folder, so uninstall must also cope when an operator already deleted it.
+    Remove-PoeOwnedLiveStatus $tmp (Join-Path $tmp 'deleted')
     Write-Output 'PASS Live selects the active generation, refuses damaged active data and preserves unowned status'
 } finally { [IO.Directory]::Delete($tmp,$true) }

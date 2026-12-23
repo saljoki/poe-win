@@ -221,7 +221,7 @@ $codex = Get-Credential -UserName "$env:COMPUTERNAME\poe-codex" -Message 'Codex 
     -Codex $codex -CodexExe 'C:\Program Files\PoeClients\codex-0.173.0\package\vendor\x86_64-pc-windows-msvc\bin\codex.exe'
 ```
 
-It must print, for each seat, that the executable is the recognised pinned build. It prints a `Seats` fragment for `pilot.json`. Keep it. It also creates `rooms-drill`, the folder for drill windows, and in it one capture folder per seat, `rooms-drill\claude` and `rooms-drill\codex`, in which only that seat may create files. Enrolment checks each password by granting the account the right to log on as a batch job, so a wrong password stops it before it changes anything. Running it again deletes every window and every capture.
+It must print, for each seat, that the executable is the recognised pinned build. It prints a `Seats` fragment for `pilot.json`. Keep it. It also creates `rooms-drill`, the folder for drill windows, and in it one capture folder per seat, `rooms-drill\claude` and `rooms-drill\codex`, in which only that seat may create files. For each seat it prints `record created` or `existing record kept` for the usage hold in `%ProgramData%\PoeWin\seat-holds`. That record stops a paid or uncertain retry, so never delete or edit it. If enrolment warns that a record is missing, read [a missing record](alpha-providers.md#a-missing-record). Enrolment checks each password by granting the account the right to log on as a batch job, so a wrong password stops it before it changes anything. Running it again deletes every window and every capture.
 
 ### 6. Sign each seat in once, then sign it out
 
@@ -329,7 +329,7 @@ On Windows 11 Pro, run the check run and the consent run again after you have si
 ### 13. Removal
 
 1. Stop the Rooms host.
-2. Run `.\install\Enable-RoomSeats.ps1 -Remove`. It deletes the seat tasks, tickets, enrolment records and `rooms-drill` with every window, capture folder and capture in it. It leaves `%ProgramData%\OpenAI` in place, read-only for ordinary users.
+2. Run `.\install\Enable-RoomSeats.ps1 -Remove`. It deletes the seat tasks, tickets, enrolment records and `rooms-drill` with every window, capture folder and capture in it. It leaves `%ProgramData%\OpenAI` in place, read-only for ordinary users, and keeps the usage hold records in `%ProgramData%\PoeWin\seat-holds`.
 3. Take the `Seats` array out of `pilot.json` (edit it in place) and start the host again, or leave it stopped. The drill cancels, at its cleanup, every room it created that did not complete, paused ones included; other rooms are yours to cancel in the dashboard.
 4. Delete the client folders: `Remove-Item -LiteralPath 'C:\Program Files\PoeClients' -Recurse -Force`.
 5. Delete the seat accounts and their profiles: `Remove-LocalUser -Name poe-claude`, `Remove-LocalUser -Name poe-codex`, then remove their profiles in System Properties, Advanced, User Profiles, Settings.

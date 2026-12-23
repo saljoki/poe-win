@@ -41,8 +41,7 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
         if (fixture is null)
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Alpha native seats require Windows.");
-            directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PoeWin", "seat-holds");
-            if (!Path.IsPathFullyQualified(directory)) throw new InvalidDataException("Missing ProgramData for native seat holds.");
+            directory = SeatHoldEnrollment.Folder;
             RoomsPilot.CheckPrivate(new DirectoryInfo(directory));
             foreach (var activation in activations)
             {
