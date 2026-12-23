@@ -11,7 +11,7 @@ public static class RoomsEndpoints
 {
     // The host supplies its independently authenticated operator identity. There is no default identity.
     public static void MapRooms(this IEndpointRouteBuilder endpoints, Uri origin, IRoomService service,
-        Func<HttpContext, ValueTask<Caller?>> authenticate)
+        Func<HttpContext, ValueTask<Caller?>> authenticate, bool memory=false)
     {
         ArgumentNullException.ThrowIfNull(service);
         ArgumentNullException.ThrowIfNull(authenticate);
@@ -48,13 +48,18 @@ public static class RoomsEndpoints
             catch (OperationCanceledException) when (http.RequestAborted.IsCancellationRequested) { throw; }
             catch (Exception) { return Error(ErrorCode.Unavailable); }
         });
-        foreach (var (path,file,mime) in new[]{
+        (string Path,string File,string Mime)[] assets=[
             ("/collaboration/","index.html","text/html"),("/collaboration/rooms.js","rooms.js","text/javascript"),
             ("/collaboration/api.mjs","api.mjs","text/javascript"),("/collaboration/rooms.css","rooms.css","text/css"),
             ("/collaboration/workspace.mjs","workspace.mjs","text/javascript"),("/collaboration/surfaces.mjs","surfaces.mjs","text/javascript"),
-            ("/collaboration/alpha.mjs","alpha.mjs","text/javascript"),("/collaboration/alpha-ui.mjs","alpha-ui.mjs","text/javascript")})
+            ("/collaboration/alpha.mjs","alpha.mjs","text/javascript"),("/collaboration/alpha-ui.mjs","alpha-ui.mjs","text/javascript")];
+        // Only a host that mounted the memory feature asks for this. Otherwise the page is served as it stands.
+        if (memory)
+            assets=[..assets,("/collaboration/features/memory/memory-ui.mjs","memory-ui.mjs","text/javascript"),
+                ("/collaboration/features/memory/register.mjs","register.mjs","text/javascript")];
+        foreach (var (path,file,mime) in assets)
         {
-            group.MapGet(path,() => Results.Stream(typeof(RoomsEndpoints).Assembly.GetManifestResourceStream("Rooms/"+file)!,mime+"; charset=utf-8"));
+            group.MapGet(path,() => memory && file=="index.html" ? Results.Text(PageWithMemory(),mime+"; charset=utf-8") : Results.Stream(Asset(file),mime+"; charset=utf-8"));
         }
         var api=group.MapGroup(RoomApi.Prefix);
         api.MapGet("/agents",(Delegate)(async (HttpContext h) => Json(await service.ListAgentsAsync(Actor(h),AfterId(h),Limit(h),h.RequestAborted))));
@@ -67,6 +72,13 @@ public static class RoomsEndpoints
         foreach (var action in Enum.GetValues<RoomAction>())
             api.MapPost("/rooms/{id}/"+action.ToString().ToLowerInvariant(),async (HttpContext h,string id) =>
                 Json(await service.CommandAsync(Actor(h),Id(id),action,await Read<RoomCommand>(h),h.RequestAborted)));
+    }
+
+    static Stream Asset(string file) => typeof(RoomsEndpoints).Assembly.GetManifestResourceStream("Rooms/"+file)!;
+    static string PageWithMemory()
+    {
+        using var page=new StreamReader(Asset("index.html"));
+        return page.ReadToEnd().Replace("</head>","  <script type=\"module\" src=\"./features/memory/register.mjs\"></script>\n</head>");
     }
 
     static Caller Actor(HttpContext h) => (Caller)h.Items[typeof(Caller)]!;

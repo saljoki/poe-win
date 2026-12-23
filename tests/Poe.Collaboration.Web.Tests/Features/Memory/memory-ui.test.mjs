@@ -8,6 +8,7 @@ import {
   MEMORY_API_PREFIX,
   MemoryApiError,
   MemoryMutationTracker,
+  createMemoryFeature,
   isValidUuid,
   memoryRequest
 } from '../../../../src/Poe.Collaboration.Web/Features/Memory/memory-ui.mjs';
@@ -166,3 +167,29 @@ test('MemoryMutationTracker clears keys on definitive errors, retains on ambiguo
   assert.equal(await p, 'done');
 });
 
+test('the project tab is offered only by a host that lists the project scope', async () => {
+  const node = () => ({
+    dataset: {}, children: [], options: [], setAttribute() {}, addEventListener() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; }
+  });
+  const tabs = root => root.children.flatMap(child => [child.dataset?.scopeTab, ...(child.children ? tabs(child) : [])]).filter(Boolean);
+  const before = { document: globalThis.document, Option: globalThis.Option };
+  globalThis.document = { createElement: node, createTextNode: text => ({ text }) };
+  globalThis.Option = class {};
+  try {
+    for (const scopes of [['personal'], ['personal', 'project']]) {
+      const slot = node();
+      const feature = createMemoryFeature({
+        fetcher: async url => ({ ok: true, async json() { return { schemaVersion: 1, data: url.endsWith('/state') ? { scopes, disclosures: [] } : [] }; } })
+      });
+      feature.mount(slot, { enabled: true });
+      assert.deepEqual(tabs(slot), ['personal'], 'nothing is promised before the host has answered');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.deepEqual(tabs(slot), scopes);
+      feature.unmount(slot);
+    }
+  } finally {
+    Object.assign(globalThis, before);
+  }
+});

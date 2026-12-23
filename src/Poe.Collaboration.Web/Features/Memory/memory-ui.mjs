@@ -605,6 +605,8 @@ function createController(slotEl, initialMemState, config) {
     scopeTabs.setAttribute('role', 'tablist');
     scopeTabs.setAttribute('aria-label', 'Knowledge scope');
     for (const [scopeId, label] of [['personal', 'Personal knowledge'], ['project', 'Project knowledge (C14)']]) {
+      // A host without project memory does not list that scope, so its tab is not offered.
+      if (scopeId === 'project' && !state.serverState?.scopes?.includes('project')) continue;
       const btn = el('button', label, state.activeScope === scopeId ? 'primary' : '');
       btn.type = 'button';
       btn.setAttribute('role', 'tab');
