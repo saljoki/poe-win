@@ -134,8 +134,8 @@ public static class NativeTranscript
                 using var start = JsonDocument.Parse(first, Options);
                 if (Type(start.RootElement) != "thread.started") return Failed();
                 bool started = false, complete = false;
-                // Room tool calls that have started, and whether each has finished.
-                var calls = new Dictionary<string, bool>(StringComparer.Ordinal);
+                // Room tool calls that have started: the tool, or null once the call has finished.
+                var calls = new Dictionary<string, string?>(StringComparer.Ordinal);
                 while (lines.ReadLine() is string line)
                 {
                     using var doc = JsonDocument.Parse(line, Options);
@@ -164,7 +164,7 @@ public static class NativeTranscript
                             started = true;
                             break;
                         case "turn.completed":
-                            if (!started || calls.ContainsValue(false)) return Failed();
+                            if (!started || calls.Values.Any(open => open != null)) return Failed();
                             usage = Usage(row, family);
                             complete = true;
                             break;
@@ -182,16 +182,16 @@ public static class NativeTranscript
             FormatException or OverflowException or ContractException) { return Failed(); }
     }
 
-    // One item event of a room tool call: it starts once, then finishes once, under the same id. The pinned client sends
+    // One item event of a room tool call: it starts once, then finishes once, under the same id and tool. The pinned client sends
     // no update for one, and closes a call that never finished as still in progress when the turn ends: both refuse.
-    static bool CodexCall(string? phase, JsonElement item, MountedTools mounted, Dictionary<string, bool> calls)
+    static bool CodexCall(string? phase, JsonElement item, MountedTools mounted, Dictionary<string, string?> calls)
     {
-        if (item.GetProperty("id").GetString() is not { Length: > 0 } id ||
-            !mounted.Codex(item.GetProperty("server").GetString(), item.GetProperty("tool").GetString())) return false;
+        if (item.GetProperty("id").GetString() is not { Length: > 0 } id || item.GetProperty("tool").GetString() is not { } tool ||
+            !mounted.Codex(item.GetProperty("server").GetString(), tool)) return false;
         string? status = item.GetProperty("status").GetString();
-        if (phase == "item.started") return status == "in_progress" && calls.TryAdd(id, false);
-        if (phase != "item.completed" || !calls.TryGetValue(id, out bool finished) || finished) return false;
-        calls[id] = true;
+        if (phase == "item.started") return status == "in_progress" && calls.TryAdd(id, tool);
+        if (phase != "item.completed" || calls.GetValueOrDefault(id) != tool) return false;
+        calls[id] = null;
         // A read the broker refused is reported as failed. The model saw the refusal, not the content.
         return status is "completed" or "failed";
     }

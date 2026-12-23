@@ -27,6 +27,9 @@ internal static class ToolListenerChecks
         await Connections();
         await Turns();
         await Seats();
+        await SeatReadsEndWithTheTurn();
+        await StopSignal();
+        await ClosingWithATurnOpen();
     }
 
     static async Task Folder()
@@ -249,7 +252,7 @@ internal static class ToolListenerChecks
         TurnRequest Turn() => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, TurnPurpose.InitialAssessment, RoomMode.Roundtable, "reviewer",
             new([], false, null), DateTimeOffset.UtcNow.AddMinutes(1), [Capability.StructuredResponse, Capability.ReadOnlyTools]);
         TurnBinding For(TurnRequest turn) => new(owner, turn.RoomId, project, turn.AgentId, Guid.NewGuid(), turn.TurnId, "check.v1");
-        SeatToolGrant Allow(TurnBinding binding, params string[] tools) => new(binding, () => Grant(binding), new Source(), [.. tools]);
+        SeatToolGrant Allow(TurnBinding binding, params string[] tools) => new(binding, () => new(binding, Classification.NonSensitive, [Capability.ReadOnlyTools], [.. tools]), new Source());
         var answer = new TurnResult(TurnStatus.Success, "answer", null, null, []);
 
         foreach (var family in Enum.GetValues<NativeFamily>())
@@ -277,8 +280,72 @@ internal static class ToolListenerChecks
             "a seat turn without a grant, or with a tool outside the pilot, is refused before the seat is asked");
         Check(await Refused(t => Allow(For(t) with { TurnId = Guid.NewGuid() }, "room_message")) && await Refused(t => Allow(For(t) with { RoomId = Guid.NewGuid() }, "room_message")) &&
             await Refused(t => Allow(For(t) with { AgentId = Guid.NewGuid() }, "room_message")) && runs == 0, "a grant for another turn, room or agent gives a seat no tools");
+        Check(await Refused(t => new(For(t), () => null, new Source())) && await Refused(t => new(For(t), () => Grant(For(t) with { RoomId = Guid.NewGuid() }), new Source())) && runs == 0,
+            "a grant that is withdrawn, or not the binding's own, gives a seat no tools");
+        foreach (string[] granted in new string[][] { ["room_message"], ["room_evidence"], ["room_message", "room_evidence"] })
+        {
+            string[]? mounted = null;
+            await WindowsTurnLauncher.WithToolsAsync(f.Tools.ForSeats(t => Allow(For(t), granted)), Turn(), tools => { mounted = [.. tools.Tools]; return Task.FromResult(answer); }, default);
+            Check(mounted!.SequenceEqual(granted.Order(StringComparer.Ordinal)), "a seat is given exactly the tools its grant names: " + string.Join(" and ", granted));
+        }
         Check(f.Audit().Count(code => code == "session.opened") == f.Audit().Count(code => code == "session.closed"), "every seat turn that opened is closed in the audit");
         Check(!new ToolTurn(f.Tools.Url, new("secret")).ToString().Contains("secret"), "printing a turn does not show its token");
+    }
+
+    // The broker waits for proof that a seat has stopped. Until then its client may still run and still holds the token.
+    static async Task SeatReadsEndWithTheTurn()
+    {
+        var clock = new Clock();
+        await using var f = await Host(clock: clock);
+        foreach (string how in new[] { "is cancelled", "is out of time" })
+        {
+            var turn = new TurnRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, TurnPurpose.InitialAssessment, RoomMode.Roundtable, "reviewer",
+                new([], false, null), clock.GetUtcNow().AddMinutes(1), [Capability.StructuredResponse, Capability.ReadOnlyTools]);
+            var binding = new TurnBinding(owner, turn.RoomId, project, turn.AgentId, Guid.NewGuid(), turn.TurnId, "check.v1");
+            Message Said() => new(Guid.NewGuid(), turn.RoomId, 1, SenderKind.Operator, owner.ActorId, [], MessageKind.Question, null, null, DateTimeOffset.UtcNow, "Said in the room.", [], "fixture", Visibility.Room);
+            Message early = Said(), late = Said();
+            using var stop = new CancellationTokenSource();
+            await WindowsTurnLauncher.WithToolsAsync(f.Tools.ForSeats(_ => new(binding, () => Grant(binding), new Source(early, late))), turn, async tools =>
+            {
+                string auth = "Authorization: Bearer " + tools.Token, session = await Open(f, auth);
+                async Task<bool> Reads(Message message) => (await f.Send(Request(f, auth, Call(message.MessageId), extra: Session(session)))).Body.Contains("Said in the room.");
+                bool before = await Reads(early);
+                clock.Advance(TimeSpan.FromSeconds(59));
+                if (how == "is cancelled") stop.Cancel(); else clock.Advance(TimeSpan.FromSeconds(1));
+                Check(before && !await Reads(late), "a seat's reads end when its turn " + how + ", before the seat has gone");
+                return new(TurnStatus.Cancelled, null, null, "runtime.cancelled", []);
+            }, stop.Token);
+        }
+    }
+
+    // The process's stop signals are the host's. This one is registered first, so it is asked last and sees what the others said.
+    static async Task StopSignal()
+    {
+        if (OperatingSystem.IsWindows()) { Console.WriteLine("SKIP tools: the stop signal check needs a signal a process can send itself"); return; }
+        var taken = new TaskCompletionSource<bool>();
+        using var last = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, context =>
+        {
+            taken.TrySetResult(context.Cancel);
+            context.Cancel = true;
+        });
+        await using var f = await Host();
+        using (var kill = System.Diagnostics.Process.Start("kill", ["-TERM", Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture)])) await kill.WaitForExitAsync();
+        Check(!await taken.Task.WaitAsync(TimeSpan.FromSeconds(10)), "an open listener does not take the host's stop signal");
+    }
+
+    static async Task ClosingWithATurnOpen()
+    {
+        string directory = Integration.PrivateDirectory();
+        try
+        {
+            var tools = await RoomTools.StartAsync(directory, File, TimeProvider.System, default);
+            var binding = Binding();
+            string result = await tools.TurnAsync(binding, () => Grant(binding), new Source(), async _ => { await tools.DisposeAsync(); return "the turn's own result"; });
+            using var receipts = SqliteReceiptStore.Open(Path.Combine(directory, File));
+            Check(result == "the turn's own result" && receipts.ReadAudit().Select(row => row.Code).SequenceEqual(["session.opened", "session.closed"]),
+                "closing the tools under an open turn records its end and keeps its result");
+        }
+        finally { Directory.Delete(directory, true); }
     }
 
     static readonly string Initialize = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "initialize",

@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Poe.Tools.Host;
 
 namespace PoeWin;
@@ -54,7 +55,9 @@ internal sealed class ToolListener : IAsyncDisposable
             k.Limits.KeepAliveTimeout = TimeSpan.FromSeconds(30);
             k.Listen(IPAddress.Loopback, 0, listener => listener.Protocols = HttpProtocols.Http1);
         });
-        builder.Services.Configure<Microsoft.Extensions.Hosting.HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(2));
+        builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(2));
+        // The default lifetime takes over the process's stop signals. Those belong to the host that opened this listener.
+        builder.Services.AddSingleton<IHostLifetime, NoLifetime>();
         app = builder.Build();
         app.Run(ServeAsync);
     }
@@ -137,6 +140,12 @@ internal sealed class ToolListener : IAsyncDisposable
     {
         try { await app.StopAsync(); }
         finally { await app.DisposeAsync(); }
+    }
+
+    sealed class NoLifetime : IHostLifetime
+    {
+        public Task WaitForStartAsync(CancellationToken cancellation) => Task.CompletedTask;
+        public Task StopAsync(CancellationToken cancellation) => Task.CompletedTask;
     }
 
     sealed class RequestWindow(int limit, TimeProvider clock)

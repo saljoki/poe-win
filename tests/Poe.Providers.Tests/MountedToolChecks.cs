@@ -149,6 +149,7 @@ internal static class MountedToolChecks
             ("never started", [Item("completed", status: "completed")]), ("is updated", [Item("started"), Item("updated"), Item("completed", status: "completed")]),
             ("finishes in an update", [Item("started"), Item("updated", status: "completed")]),
             ("starts already finished", [Item("started", status: "completed"), Item("completed", status: "completed")]),
+            ("finishes as another tool", [Item("started"), Item("completed", status: "completed", tool: "room_evidence")]),
             ("has no id", [Item("started", ""), Item("completed", "", "completed")]) })
             check(Is(Read(Both, lines), NativeTranscript.Failure), "room tools: a Codex call that " + name + " fails the turn");
         check(Is(NativeTranscript.Read(NativeFamily.Codex, Lines("""{"type":"thread.started"}""", Item("started"), Item("completed", status: "completed"), """{"type":"turn.started"}""", Message, End), 0, Both),
