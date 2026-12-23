@@ -30,12 +30,7 @@ try {
     & icacls.exe $stage /grant:r "*$($user.SID.Value):(OI)(CI)(RX)" | Out-Null
     Copy-Item -LiteralPath $Archive -Destination (Join-Path $stage 'candidate.zip')
     Copy-Item -LiteralPath $StoreLayout -Destination (Join-Path $stage 'Store layout') -Recurse
-    # Only instrument a second, disposable copy. The launcher, manifest, WPF script,
-    # transport and production host are from the same unpacked candidate.
-    $registered = Join-Path $stage 'Registered'
-    Copy-Item -LiteralPath $StoreLayout -Destination $registered -Recurse
-    Rename-Item -LiteralPath (Join-Path $registered 'Start-PoeDesktop.ps1') -NewName 'Window.ps1'
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'StoreProbe.ps1') -Destination (Join-Path $registered 'Start-PoeDesktop.ps1')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'StoreProbe.ps1') -Destination $stage
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'StoreRegistration.ps1') -Destination $stage
     Copy-Item -LiteralPath $FixtureHost -Destination (Join-Path $stage 'Poe.Desktop.Host.Tests.exe')
     foreach ($name in @('Install-PoeDesktopPackage.ps1','New-PoeDesktopPackage.ps1','PackageFiles.ps1','PackageDelivery.ps1','PackageInstallerBuilder.ps1')) {

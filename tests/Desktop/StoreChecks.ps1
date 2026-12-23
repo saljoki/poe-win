@@ -48,6 +48,15 @@ foreach ($item in @{ Name = 'invalid/name'; Publisher = 'not a DN'; DisplayName 
 }
 Write-Host 'PASS Store identity and version refusals'
 
+# Run only the failure classifier from the disposable-account script on portable test hosts.
+. (Join-Path $PSScriptRoot 'StoreRegistration.ps1')
+$loggedOff = 'Deployment failed with HRESULT: 0x80073D19, An error occurred because a user was logged off.'
+Assert-Store ((Test-LoggedOffRegistration $loggedOff) -and
+    !(Test-LoggedOffRegistration "$loggedOff Access was denied for file: microsoft.system.package.metadata") -and
+    !(Test-LoggedOffRegistration "$loggedOff Error 0x80070005") -and
+    !(Test-LoggedOffRegistration 'Deployment failed with HRESULT: 0x80073D19') -and
+    !(Test-LoggedOffRegistration 'Invalid manifest')) 'registration failures cannot masquerade as a logged-off runner'
+
 Assert-Store ([PoeStoreLauncher]::DesktopAppPolicy -eq 0x20012 -and [PoeStoreLauncher]::KeepPackage -eq 6 -and
     [PoeStoreLauncher]::SelectMode(122, 32, $false) -eq 'Packaged' -and
     [PoeStoreLauncher]::SelectMode(122, 32, $true) -eq 'Packaged') 'packaged shell and descendants keep identity including the layout probe'
