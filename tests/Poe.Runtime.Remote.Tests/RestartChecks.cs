@@ -268,7 +268,11 @@ internal static class RestartChecks
         if (!OperatingSystem.IsWindows())
         {
             string shared = rig.Folder.File("shared"), linked = rig.Folder.File("linked"), file = rig.Folder.File("linked.sqlite");
-            Directory.CreateDirectory(shared, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead);
+            // Set after creation: a umask such as 0077 would take the group's right away and leave a private directory.
+            const UnixFileMode groupReads = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead;
+            Directory.CreateDirectory(shared);
+            File.SetUnixFileMode(shared, groupReads);
+            Expect.Same(groupReads, File.GetUnixFileMode(shared), "the mode of the shared directory");
             Throws<UnauthorizedAccessException>(() => rig.OpenHost(Path.Combine(shared, "host.sqlite")), "a directory others can read");
             Directory.CreateSymbolicLink(linked, rig.Folder.Root);
             Throws<UnauthorizedAccessException>(() => rig.OpenHost(Path.Combine(linked, "new.sqlite")), "a linked directory");

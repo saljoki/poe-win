@@ -57,8 +57,9 @@ internal sealed class RemoteSeat(RemoteHost host, Guid workerId, AgentRegistrati
         if (!worker.Enabled) return Stop(TurnStatus.Denied, RemoteCodes.WorkerDisabled);
         if (host.Link(workerId, registration.AgentId) is not { } link || link.Enrollment.Revision != worker.Revision)
             return Stop(TurnStatus.Denied, RemoteCodes.WorkerOffline);
-        // Enrolled by the operator and offered by the worker. A tool or streaming capability can never be either.
-        if (request.AllowedCapabilities.Any(c => !worker.Capabilities.Contains(c) || !link.Hello.Agent.Capabilities.Contains(c)))
+        // Registered for the agent on this host, enrolled by the operator and offered by the worker. A tool or streaming capability
+        // can never be any of these.
+        if (request.AllowedCapabilities.Any(c => !registration.Capabilities.Contains(c) || !worker.Capabilities.Contains(c) || !link.Hello.Agent.Capabilities.Contains(c)))
             return Stop(TurnStatus.Denied, RemoteCodes.CapabilityRefused);
         if (RemoteIdentity.Sensitive(options.ContainsCredential, [request.Role, request.Context.TruncationNotice, .. request.Context.Messages.Select(m => m.Content)]))
             return Stop(TurnStatus.Denied, RemoteCodes.RequestSensitive);

@@ -190,6 +190,15 @@ internal static class GrantChecks
         await Refused(rig.Seat(), rig.Turn() with { AgentId = other }, RemoteCodes.AgentRefused, "a request for another seat");
         await Refused(rig.Host.Seat(Rig.A, Rig.Agent with { Enabled = false }), rig.Turn(), RemoteCodes.AgentRefused, "a seat the host has disabled");
         await Refused(rig.Host.Seat(Rig.B, Rig.Agent), rig.Turn(), RemoteCodes.AgentRefused, "a worker nobody enrolled");
+        // Enrolled, offered and granted, but absent from the host's own registration of the agent. Plain text needs none of them.
+        var local = rig.Host.Seat(Rig.A, Rig.Agent with { Capabilities = [] });
+        await Refused(local, rig.Turn(), RemoteCodes.CapabilityRefused, "a capability the host has not registered");
+        rig.Authority.Effective = [PolicyCapabilities.TurnText];
+        runs++;
+        Expect.Same(TurnStatus.Success, (await Expect.Soon(local.InvokeAsync(rig.Turn(capabilities: []), default), "local plain turn")).Status, "plain text on a seat registered without capabilities");
+        rig.Authority.Effective = [PolicyCapabilities.TurnStructured];
+        runs++;
+        Expect.Same(TurnStatus.Success, (await Expect.Soon(rig.Seat().InvokeAsync(rig.Turn(), default), "registered turn")).Status, "a capability all three sides have");
         await Refused(rig.Seat(), rig.Turn(capabilities: [Capability.ReadOnlyTools]), RemoteCodes.CapabilityRefused, "tools");
         await Refused(rig.Seat(), rig.Turn(capabilities: [Capability.StructuredResponse, Capability.Streaming]), RemoteCodes.CapabilityRefused, "streaming");
 
