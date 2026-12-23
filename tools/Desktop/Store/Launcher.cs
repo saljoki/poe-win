@@ -21,6 +21,104 @@ public static class PoeStoreLauncher
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern int MessageBox(IntPtr owner, string text, string title, uint type);
 
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern int GetCurrentPackageFamilyName(ref uint length, IntPtr family);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct StartupInfoEx
+    {
+        public uint Size;
+        public IntPtr Reserved, Desktop, Title;
+        public uint X, Y, XSize, YSize, XCount, YCount, Fill, Flags;
+        public ushort ShowWindow, ReservedBytes;
+        public IntPtr ReservedData, Input, Output, Error, Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ProcessInfo
+    {
+        public IntPtr Process, Thread;
+        public uint ProcessId, ThreadId;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr bytes);
+
+    [DllImport("kernel32.dll")]
+    static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value,
+        IntPtr size, IntPtr previous, IntPtr returned);
+
+    [DllImport("kernel32.dll")]
+    static extern void DeleteProcThreadAttributeList(IntPtr list);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern bool CreateProcessW(string image, StringBuilder command, IntPtr processSecurity,
+        IntPtr threadSecurity, bool inheritHandles, uint flags, IntPtr environment, string directory,
+        ref StartupInfoEx startup, out ProcessInfo child);
+
+    [DllImport("kernel32.dll")]
+    static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+    [DllImport("kernel32.dll")]
+    static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    // PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY. OVERRIDE applies to pwsh itself,
+    // DISABLE_PROCESS_TREE keeps its children (especially the SQLite host) in the package.
+    const int Override = 4, DisableProcessTree = 2;
+    public const int DesktopAppPolicy = 0x00020012, KeepPackage = Override | DisableProcessTree;
+
+    public enum LaunchMode { Refuse, LayoutOnly, Packaged }
+
+    public static LaunchMode SelectMode(int identity, uint length, bool layoutOnly)
+    {
+        if (identity == 122 && length > 1) return LaunchMode.Packaged;
+        if (identity == 15700 && length == 0 && layoutOnly) return LaunchMode.LayoutOnly;
+        return LaunchMode.Refuse;
+    }
+
+    static bool LaunchPackaged(ProcessStartInfo start, ref bool started)
+    {
+        const uint extendedStartup = 0x80000, noWindow = 0x8000000;
+        IntPtr bytes = IntPtr.Zero;
+        if (InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref bytes) ||
+            Marshal.GetLastWin32Error() != 122 || bytes.ToInt64() <= 0) return false;
+        var startup = new StartupInfoEx { Size = (uint)Marshal.SizeOf(typeof(StartupInfoEx)) };
+        IntPtr policy = IntPtr.Zero;
+        bool initialized = false;
+        ProcessInfo child;
+        try
+        {
+            startup.Attributes = Marshal.AllocHGlobal(bytes);
+            initialized = InitializeProcThreadAttributeList(startup.Attributes, 1, 0, ref bytes);
+            if (!initialized) return false;
+            policy = Marshal.AllocHGlobal(sizeof(int));
+            Marshal.WriteInt32(policy, KeepPackage);
+            if (!UpdateProcThreadAttribute(startup.Attributes, 0, new IntPtr(DesktopAppPolicy), policy,
+                new IntPtr(sizeof(int)), IntPtr.Zero, IntPtr.Zero)) return false;
+
+            var command = new StringBuilder("\"" + start.FileName + "\" " + start.Arguments);
+            if (!CreateProcessW(start.FileName, command, IntPtr.Zero, IntPtr.Zero, false,
+                extendedStartup | noWindow, IntPtr.Zero, start.WorkingDirectory, ref startup, out child)) return false;
+        }
+        finally
+        {
+            if (initialized) DeleteProcThreadAttributeList(startup.Attributes);
+            Marshal.FreeHGlobal(policy);
+            Marshal.FreeHGlobal(startup.Attributes);
+        }
+        started = true;
+        try
+        {
+            uint exit;
+            return WaitForSingleObject(child.Process, UInt32.MaxValue) == 0 &&
+                GetExitCodeProcess(child.Process, out exit) && exit == 0;
+        }
+        finally { CloseHandle(child.Thread); CloseHandle(child.Process); }
+    }
+
     // Ask Windows for this user's registered stable release on each launch, including after updates.
     // Never resolve PowerShell against the working directory, a writable alias or PATH.
     static string[] RegisteredNames()
@@ -128,11 +226,22 @@ public static class PoeStoreLauncher
             if (!File.Exists(shell)) return Refuse(args, "Poe needs PowerShell 7.4 or later (x64) from Microsoft Store or Program Files.");
             var start = StartInfo(args, AppDomain.CurrentDomain.BaseDirectory, shell);
             if (start == null) return 2;
-            using (var child = Process.Start(start))
+            uint length = 0;
+            int identity = GetCurrentPackageFamilyName(ref length, IntPtr.Zero);
+            var mode = SelectMode(identity, length, args.Length == 1);
+            if (mode == LaunchMode.Packaged)
             {
-                started = true;
-                child.WaitForExit();
-                if (child.ExitCode == 0) return 0;
+                // Never retry outside the package, even after a launch or wait failure.
+                if (LaunchPackaged(start, ref started)) return 0;
+            }
+            else if (mode == LaunchMode.LayoutOnly)
+            {
+                using (var child = Process.Start(start))
+                {
+                    started = true;
+                    child.WaitForExit();
+                    if (child.ExitCode == 0) return 0;
+                }
             }
         }
         catch (Exception) { /* Never display process output, paths or account details. */ }

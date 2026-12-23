@@ -48,6 +48,20 @@ foreach ($item in @{ Name = 'invalid/name'; Publisher = 'not a DN'; DisplayName 
 }
 Write-Host 'PASS Store identity and version refusals'
 
+Assert-Store ([PoeStoreLauncher]::DesktopAppPolicy -eq 0x20012 -and [PoeStoreLauncher]::KeepPackage -eq 6 -and
+    [PoeStoreLauncher]::SelectMode(122, 32, $false) -eq 'Packaged' -and
+    [PoeStoreLauncher]::SelectMode(122, 32, $true) -eq 'Packaged') 'packaged shell and descendants keep identity including the layout probe'
+Assert-Store ([PoeStoreLauncher]::SelectMode(15700, 0, $true) -eq 'LayoutOnly' -and
+    [PoeStoreLauncher]::SelectMode(15700, 0, $false) -eq 'Refuse' -and
+    [PoeStoreLauncher]::SelectMode(15700, 1, $true) -eq 'Refuse' -and
+    [PoeStoreLauncher]::SelectMode(122, 0, $true) -eq 'Refuse' -and
+    [PoeStoreLauncher]::SelectMode(5, 0, $true) -eq 'Refuse') 'only an unregistered layout check may use ordinary process creation'
+if ([Environment]::Is64BitProcess) {
+    $type = [PoeStoreLauncher].GetNestedType('StartupInfoEx', [Reflection.BindingFlags]::NonPublic)
+    Assert-Store ([Runtime.InteropServices.Marshal]::SizeOf([Activator]::CreateInstance($type)) -eq 112 -and
+        [Runtime.InteropServices.Marshal]::OffsetOf($type, 'Attributes').ToInt64() -eq 104) 'native x64 STARTUPINFOEX layout'
+}
+
 $family = 'Microsoft.PowerShell_7.6.10.0_x64__8wekyb3d8bbwe'
 Assert-Store ([PoeStoreLauncher]::IsStableShell($family) -and
     [PoeStoreLauncher]::IsStableShell($family.Replace('7.6.10','7.6.11'))) 'stable PowerShell MSIX identities across upgrades'
@@ -81,7 +95,7 @@ if ($IsWindows) {
     $pfn = [PoeStoreIdentity]::Family('Microsoft.PowerShell', 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US')
     Assert-Store ($pfn -ceq 'Microsoft.PowerShell_8wekyb3d8bbwe') 'Windows resolves the exact family including the publisher ID'
     $developerMode = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue
-    Write-Host "Developer mode already enabled: $($developerMode -eq 1). No registration or policy changes."
+    Write-Host "Developer mode already enabled: $($developerMode -eq 1). This check makes no policy changes."
     $installed = [PoeStoreLauncher]::StoreShell()
     if ($installed) {
         Assert-Store ([IO.File]::Exists($installed) -and [IO.Path]::GetFileName($installed) -ceq 'pwsh.exe') 'native Store PowerShell discovery'

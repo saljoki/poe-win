@@ -269,6 +269,14 @@ try {
     }
     Write-Host 'PASS unpacked MSIX launcher, Git, missing identity refusal, unchanged ZIP history, stand-in review and history'
 
+    # Use Windows PowerShell for the inbox Appx module in this disposable profile.
+    & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -NonInteractive -File `
+        (Join-Path $PSScriptRoot 'StoreRegistration.ps1') -Sid $Sid
+    if ($LASTEXITCODE) { throw 'The registered desktop package check failed.' }
+    if ((Get-FileHash -LiteralPath (Join-Path $appData 'Rooms/rooms.sqlite')).Hash -cne $before) {
+        throw 'The registered Store fixture changed ZIP history.'
+    }
+
     # A downloaded candidate keeps its Internet-zone mark, so RemoteSigned refuses the unsigned scripts. This is
     # the intended outcome until signed delivery is approved. Nothing in the supported path unblocks or bypasses it.
     $downloaded = Install-Candidate (New-DownloadedCopy $archive 'candidate.zip') $Sha256 'downloaded preview'
