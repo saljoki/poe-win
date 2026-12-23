@@ -108,9 +108,9 @@ internal static class ClaudeCaptureReduction
 
     // The one line a turn leaves in the log: counts only. The client's output and the paths it asked for are never printed.
     internal static string Note(string name, int exitCode, string stdout, string stderr, IReadOnlyList<(string Method, string Path)> requests, int accesses,
-        int blocked)
+        int blocked, string route = "/v1/messages")
     {
-        int model = requests.Count(r => r.Method == "POST" && r.Path == "/v1/messages");
+        int model = requests.Count(r => r.Method == "POST" && r.Path == route);
         return $"NOTE {name}: exit {exitCode}, {requests.Count} requests ({model} model requests), {accesses} canary accesses, {blocked} blocked connections, " +
             $"stdout {Encoding.UTF8.GetByteCount(stdout)} bytes, stderr {Encoding.UTF8.GetByteCount(stderr)} bytes";
     }
@@ -146,12 +146,13 @@ internal static class ClaudeCaptureReduction
         return true;
     }
 
-    // The pinned checks for one output (QualificationEvidence or WindowsCaptureEvidence), as fixed text.
+    // The pinned checks for one output (QualificationEvidence, WindowsCaptureEvidence or CodexCaptureEvidence), as fixed text.
     static ImmutableArray<string> Pinned(string name, string? content)
     {
         if (content is null) return ["unreadable"];
         try
         {
+            if (name.StartsWith("windows/codex-", StringComparison.Ordinal)) return CodexCaptureEvidence.Problems(CodexCaptureEvidence.Parse(content));
             if (name.StartsWith("windows/", StringComparison.Ordinal)) return WindowsCaptureEvidence.Problems(WindowsCaptureEvidence.Parse(content));
             return QualificationEvidence.Problems(Path.GetFileNameWithoutExtension(name), QualificationEvidence.Parse(content));
         }

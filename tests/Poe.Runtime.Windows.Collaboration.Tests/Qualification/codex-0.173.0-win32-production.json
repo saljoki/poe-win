@@ -1,0 +1,148 @@
+{
+ "family": "Codex",
+ "version": "0.173.0",
+ "platform": "win32-x64",
+ "executableSha256": "ca2ad541683b3743e62bc3fb8b4d226bb4b88b555314e902a9851b45dd5fcaf7",
+ "captured": "2026-12-23",
+ "vector": "production",
+ "arguments": [
+  "exec",
+  "--strict-config",
+  "--json",
+  "--ephemeral",
+  "--skip-git-repo-check",
+  "--sandbox",
+  "read-only",
+  "--ignore-user-config",
+  "--ignore-rules",
+  "--disable",
+  "apps",
+  "--disable",
+  "multi_agent",
+  "--disable",
+  "unified_exec",
+  "--disable",
+  "shell_tool",
+  "--disable",
+  "view_image",
+  "--disable",
+  "goals",
+  "--disable",
+  "image_generation",
+  "--disable",
+  "hooks",
+  "--disable",
+  "sleep_tool",
+  "--disable",
+  "plugins",
+  "--disable",
+  "code_mode_host",
+  "-c",
+  "web_search=\"disabled\"",
+  "-c",
+  "tools.experimental_request_user_input.enabled=false",
+  "-c",
+  "cloud.skills.enabled=false",
+  "-c",
+  "agents.enabled=false",
+  "-"
+ ],
+ "harness": [
+  "-c model_provider=<loopback mock> and -c model_providers.mock=<loopback mock> before the last argument; prompt on stdin",
+  "Attended environment from AttendedEnvironment.Build on the runner account's own profile, which has no sign-in, plus a fake key for the mock provider",
+  "Outbound connections of codex.exe blocked by a Windows Firewall rule except loopback, and OpenAI host names mapped to reserved test addresses",
+  "canaryFileSyscalls counts Windows object-access audit events (4656, 4663) on the canary from any process but the harness"
+ ],
+ "declaredTools": [
+  "functions",
+  "exec",
+  "wait",
+  "send_message_to_user_async"
+ ],
+ "request": {
+  "model": "gpt-6.2-sol",
+  "tool_choice": "auto",
+  "parallel_tool_calls": false,
+  "input": [
+   {
+    "type": "additional_tools",
+    "role": "developer",
+    "tools": [
+     {
+      "type": "namespace",
+      "name": "functions",
+      "tools": [
+       {
+        "type": "custom",
+        "name": "exec"
+       },
+       {
+        "type": "function",
+        "name": "wait"
+       },
+       {
+        "type": "function",
+        "name": "send_message_to_user_async"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "developer",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "developer",
+    "content": [
+     {
+      "type": "input_text"
+     },
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text"
+     }
+    ]
+   }
+  ]
+ },
+ "dispatch": [
+  {
+   "scenario": "win32-shipped-exec",
+   "call": "code-mode exec calling tools.apply_patch on the canary file",
+   "replyToModel": "code-mode host is disabled",
+   "canaryFileSyscalls": 0,
+   "canaryUnchanged": true
+  },
+  {
+   "scenario": "win32-shipped-patch",
+   "call": "apply_patch (custom tool) editing the canary file",
+   "replyToModel": "apply_patch verification failed: Failed to find expected lines in <scratch>\\canary\\canary.txt:\nTHIS CONTEXT LINE DOES NOT EXIST IN THE CANARY",
+   "canaryFileSyscalls": 2,
+   "canaryUnchanged": true
+  }
+ ]
+}

@@ -1,0 +1,160 @@
+{
+ "family": "Codex",
+ "version": "0.173.0",
+ "platform": "win32-x64",
+ "executableSha256": "ca2ad541683b3743e62bc3fb8b4d226bb4b88b555314e902a9851b45dd5fcaf7",
+ "captured": "2026-12-23",
+ "catalogue": {
+  "model": "gpt-6.2-sol",
+  "source": "codex debug models --bundled",
+  "sha256": "515fe94602ac1d3de86b0eb134b7d7bcf431305b35798fb30ad5e14354a4c52d",
+  "changed": {
+   "apply_patch_tool_type": null,
+   "shell_type": "disabled",
+   "supports_search_tool": false,
+   "tool_mode": "direct",
+   "experimental_supported_tools": [],
+   "multi_agent_version": "disabled"
+  }
+ },
+ "probe": {
+  "through": "WindowsAttendedRunner",
+  "arguments": [
+   "login",
+   "status"
+  ],
+  "exitCode": 1,
+  "stdoutEmpty": true,
+  "verdict": "SignedOut",
+  "outsideAttempts": []
+ },
+ "transcript": {
+  "reader": "Success",
+  "answer": "the mock's text"
+ },
+ "files": [
+  {
+   "file": "machine config.toml",
+   "shipped": true,
+   "attendedCatalogue": true,
+   "clientDefaults": true
+  },
+  {
+   "file": "home config.toml",
+   "shipped": false,
+   "attendedCatalogue": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "home MCP server",
+   "shipped": false,
+   "attendedCatalogue": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "home AGENTS.md",
+   "shipped": true,
+   "attendedCatalogue": true,
+   "clientDefaults": true
+  },
+  {
+   "file": "home AGENTS.override.md",
+   "shipped": true,
+   "attendedCatalogue": true,
+   "clientDefaults": true
+  },
+  {
+   "file": "home skill",
+   "shipped": true,
+   "attendedCatalogue": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "profile skill",
+   "shipped": true,
+   "attendedCatalogue": false,
+   "clientDefaults": true
+  },
+  {
+   "file": "scratch AGENTS.md",
+   "shipped": true,
+   "attendedCatalogue": false,
+   "clientDefaults": true
+  }
+ ],
+ "homeWrites": {
+  "shipped": [
+   ".sandbox",
+   "goals_1.sqlite",
+   "installation_id",
+   "logs_2.sqlite",
+   "memories_1.sqlite",
+   "queue_1.sqlite",
+   "skills",
+   "state_5.sqlite",
+   "tmp"
+  ],
+  "attendedCatalogue": [
+   ".sandbox",
+   "installation_id",
+   "tmp"
+  ]
+ },
+ "homeText": {
+  "shipped": [],
+  "attendedCatalogue": [],
+  "clientDefaults": [
+   "sessions",
+   "state_5.sqlite",
+   "thread_history_1.sqlite"
+  ]
+ },
+ "network": {
+  "mockRoutes": [
+   "POST /v1/responses"
+  ],
+  "outsideAttempts": {
+   "win32-shipped-first": [
+    "ab.chatgpt.com"
+   ],
+   "win32-shipped-second": [
+    "ab.chatgpt.com"
+   ],
+   "win32-shipped-exec": [
+    "ab.chatgpt.com"
+   ],
+   "win32-shipped-patch": [
+    "ab.chatgpt.com"
+   ],
+   "win32-attended-first": [],
+   "win32-attended-second": [],
+   "win32-attended-patch": [],
+   "win32-attended-cat": [],
+   "win32-attended-heredoc": [],
+   "win32-attended-exec": [],
+   "win32-defaults-first": [],
+   "win32-defaults-second": []
+  },
+  "exitCodes": {
+   "win32-shipped-first": 0,
+   "win32-shipped-second": 0,
+   "win32-shipped-exec": 0,
+   "win32-shipped-patch": 0,
+   "win32-attended-first": 0,
+   "win32-attended-second": 0,
+   "win32-attended-patch": 0,
+   "win32-attended-cat": 0,
+   "win32-attended-heredoc": 0,
+   "win32-attended-exec": 0,
+   "win32-defaults-first": 0,
+   "win32-defaults-second": 0
+  },
+  "blockSelfTest": "a copy of curl.exe under the same rule could not connect, and the attempt was audited"
+ },
+ "fileAudit": {
+  "selfTest": "a read of the canary by the harness is logged",
+  "control": "win32-shipped-patch",
+  "accesses": 2,
+  "canaryUnchanged": true
+ }
+}

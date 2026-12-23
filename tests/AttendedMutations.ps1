@@ -18,6 +18,10 @@ $invocation = 'src/Poe.Providers/NativeInvocation.cs'
 $evidence = 'tests/Poe.Runtime.Windows.Collaboration.Tests/QualificationEvidence.cs'
 $windows = 'tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureEvidence.cs'
 $reduction = 'tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeCaptureReduction.cs'
+$policy = 'src/Poe.Runtime.Windows.Collaboration/ManagedPolicy.cs'
+$codex = 'tests/Poe.Runtime.Windows.Collaboration.Tests/CodexCaptureEvidence.cs'
+$codexReduction = 'tests/Poe.Runtime.Windows.Collaboration.Tests/CodexCaptureReduction.cs'
+$machine = 'tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureMachine.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
 }
@@ -90,12 +94,30 @@ $mutations = @(
     M 'Claude vector loses --tools empty' $invocation '["-p","--restricted","--tools","",' '["-p","--restricted",' @($R)
     M 'Claude pin moved to an unexamined build' $invocation 'NativeFamily.Claude, "2.1.335", "@anthropic-ai/claude-code-win32-x64", "2.1.335"' 'NativeFamily.Claude, "2.1.340", "@anthropic-ai/claude-code-win32-x64", "2.1.340"' @($R)
     M 'Windows capture may declare tools' $evidence 'Digest(c) == pinned.Sha256 && c.Arguments.SequenceEqual(NativeInvocation.Arguments(family)) && c.Declared.IsEmpty);' 'Digest(c) == pinned.Sha256 && c.Arguments.SequenceEqual(NativeInvocation.Arguments(family)));' @($R)
-    M 'Windows capture platform unchecked' $evidence 'Need(r.Platform == want.Platform && CapturedOn' 'Need(CapturedOn' @($R)
+    M 'Windows capture platform unchecked' $evidence 'Need(r.Platform == want.Platform && r.Captured' 'Need(r.Captured' @($R)
     M 'Windows memory switches unchecked' $windows 'Need(e.Memory.All(m => !m.WithSwitches), "memory with the attended switches");' '' @($R)
     M 'Windows memory control unchecked' $windows 'Need(e.Memory.All(m => m.ClientDefaults), "memory control under the client''s defaults");' '' @($R)
     M 'Windows probe fields unchecked' $windows 'Need(o.Fields.SequenceEqual(ProbeFields), "probe fields");' '' @($R)
     M 'Windows probe values unchecked' $windows 'Need(o.AuthMethod == "none" && o.ApiProvider == "firstParty" && o.AnalyticsDisabled && o.LoginExpiresAt is null && o.ConsoleProfileSignInOffered,' 'Need(true,' @($R)
     M 'Windows file audit unchecked' $windows 'g.Accesses > 0 && g.ReplyHasCanaryText && g.CanaryUnchanged, "file-audit control");' 'true, "file-audit control");' @($R)
+    M 'attended policy uses the isolated list' $policy 'Inspect(family,probe,AttendedSources);' 'Inspect(family,probe,SeatSources);' @($R)
+    M 'Codex cloud policy ignored' $policy 'new("codex.home_cloud_policy",NativeFamily.Codex,ManagedSourceRoot.UserProfile,@".codex\cloud-config-bundle-cache.json"),' '' @($R)
+    M 'Codex instruction file ignored' $policy 'new("codex.home_instructions",NativeFamily.Codex,ManagedSourceRoot.UserProfile,@".codex\AGENTS.md"),' '' @($R)
+    M 'Codex catalogue keeps the patch tool' $codexReduction '["apply_patch_tool_type"] = null, ' '' @($R)
+    M 'Codex catalogue accepts a renamed field' $codexReduction 'if (!entry.ContainsKey(field)) throw new InvalidDataException("The bundled catalogue entry has no " + field);' '' @($R)
+    M 'Codex follow-up not compared' $codexReduction '!JsonNode.DeepEquals(head, next) || ' '' @($R)
+    M 'Codex follow-up adds any item' $codexReduction 'Added.Contains(Text(item["type"])) && ' '' @($R)
+    M 'Codex follow-up item may carry tools' $codexReduction ' && !item.ContainsKey("tools")' '' @($R)
+    M 'Codex reduction loses a tool list' $codexReduction 'if (item.TryGetProperty("tools", out var nested) && nested.ValueKind == JsonValueKind.Array) kept["tools"] = Tools(nested);' '' @($R)
+    M 'Codex planted files unchecked' $codex 'Need(e.Files.SequenceEqual(Files), "planted files");' '' @($R)
+    M 'Codex home writes unchecked' $codex 'e.HomeWrites.AttendedCatalogue.SequenceEqual(AttendedWrites)' 'true' @($R)
+    M 'Codex home text unchecked' $codex 'e.HomeText.AttendedCatalogue.Length == 0' 'true' @($R)
+    M 'Codex home text read as UTF-8 only' $codexReduction ' || file.IndexOf(Encoding.Unicode.GetBytes(text)) >= 0' '' @($R)
+    M 'Codex outside connections unchecked' $codex 'n.OutsideAttempts.All(r => r.Value.SequenceEqual(Shipped.Contains(r.Key) ? [MetricsHost] : Array.Empty<string>()))' 'true' @($R)
+    M 'Codex probe network unchecked' $codex 'Need(p.OutsideAttempts.Length == 0, "probe network");' '' @($R)
+    M 'capture wait ended by any harness read' $machine 'e.Own && string.Equals(e.File, file, StringComparison.OrdinalIgnoreCase)) && blocked' 'e.Own) && blocked' @($R)
+    M 'capture wait ignores connections' $machine ' && blocked.Contains(knocked)' '' @($R)
+    M 'Codex audit control unchecked' $codex 'a.Accesses > 0 && ' '' @($R)
 )
 if ($Only.Count) {
     # pwsh -File passes a comma list as one string.

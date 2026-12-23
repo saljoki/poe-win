@@ -212,6 +212,19 @@ internal static class ActivationChecks
         var cleanResult=await ManagedPolicy.GuardAsync(NativeFamily.Codex,clean,null,()=>{cleanStarted++;return Task.FromResult(new TurnResult(TurnStatus.Success,"x",null,null,[]));},seatSources);
         check(cleanResult.Status==TurnStatus.Success && cleanStarted==1 && clean.Seen.SequenceEqual(seatSources.Where(s=>s.Family==NativeFamily.Codex)),
             "decision 18: a Codex seat with every source absent consults each once, guard first, then starts");
+
+        var attended=ManagedPolicy.AttendedSources;
+        string[] operatorFiles=[@".codex\cloud-config-bundle-cache.json",@".codex\AGENTS.md",@".codex\AGENTS.override.md"];
+        check(attended.Take(seatSources.Length).SequenceEqual(seatSources) && attended.Skip(seatSources.Length).Select(s=>s.Path).SequenceEqual(operatorFiles) &&
+            attended.Skip(seatSources.Length).All(s=>s is {Family:NativeFamily.Codex,Root:ManagedSourceRoot.UserProfile}) &&
+            attended.Select(s=>s.Reason).Distinct().Count()==attended.Length,
+            "#190: the attended rule is the seat's list and then the operator's Codex cloud policy and instruction files");
+        check(attended.Where(s=>s.Family==NativeFamily.Codex).All(source=>new[]{ManagedSourceState.Present,ManagedSourceState.Unreadable}.All(state=>
+                ManagedPolicy.InspectAttended(NativeFamily.Codex,new Probe(s=>s==source?state:ManagedSourceState.Absent))==new ManagedPolicyFinding(source,state))) &&
+            ManagedPolicy.InspectAttended(NativeFamily.Codex,new Probe(_=>ManagedSourceState.Absent)) is null,
+            "#190: each attended Codex source, present or unreadable, is found on its own, and none when all are absent");
+        check(ManagedPolicy.InspectAttended(NativeFamily.Claude,new Probe(s=>s.Family==NativeFamily.Codex?ManagedSourceState.Present:ManagedSourceState.Absent)) is null,
+            "#190: the operator's Codex files do not refuse an attended Claude turn");
     }
 
     static void FolderRuleChecks(Action<bool,string> check)

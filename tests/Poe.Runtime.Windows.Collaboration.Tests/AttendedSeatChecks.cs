@@ -303,7 +303,7 @@ internal static class AttendedSeatChecks
             ("an account with no SID", AttendedSeats.IdentityUnsafeCode, r => r.Platform.TokenOf = () => new(null, false, false)),
             ("an unreadable token", AttendedSeats.IdentityUnsafeCode, r => r.Platform.TokenOf = () => throw new UnauthorizedAccessException()),
             ("a managed policy source", AttendedSeats.PolicyCode,
-                r => r.Platform.PolicyOf = () => new(ManagedPolicy.SeatSources.First(s => s.Family == family), ManagedSourceState.Present)),
+                r => r.Platform.PolicyOf = () => new(ManagedPolicy.AttendedSources.Last(s => s.Family == family), ManagedSourceState.Present)),
             ("an unreadable policy probe", AttendedSeats.PolicyCode, r => r.Platform.PolicyOf = () => throw new IOException()),
             // Order: the first refusal in the documented order wins.
             ("an uncontained host with no authorisation", AttendedSeats.ContainmentCode, r => { r.Platform.Contained = false; r.Authorization = null; }),

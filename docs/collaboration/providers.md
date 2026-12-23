@@ -279,7 +279,7 @@ Findings that changed nothing:
 
 ## Overnight Codex author (issue #72, Codex 0.174.0)
 
-The overnight author is separate from the Rooms seat: the seat stays pinned to 0.173.0 (decision 24) and its vector is unchanged. The owner chose the latest stable release for the author, verified as `@openai/codex@0.174.0-win32-x64` (tag `rust-v0.174.0`, commit `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`). Links below are at that tag. Nothing was run; the audit is from source.
+The overnight author is separate from the Rooms seat: the seat stays pinned to 0.173.0 (decision 24) and its vector is unchanged. The owner chose the latest stable release for the author, verified as `@openai/codex@0.174.0-win32-x64` (tag `rust-v0.174.0`, commit `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`). Links below are at that tag. The audit is from source. An offline Linux run of this list on 23 Dec 2026 is in [desktop-providers.md, section 6.6](desktop-providers.md#66-windows-capture-of-the-pinned-codex-build).
 
 `SubscriptionCli.CodexAuthorArguments` builds the vector; `OvernightChecks` holds an independent literal copy and the stub refuses any other vector.
 

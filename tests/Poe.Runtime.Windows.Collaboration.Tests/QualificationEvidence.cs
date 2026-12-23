@@ -30,8 +30,13 @@ internal static class QualificationEvidence
     // One depth rule for every entry point: the request object is depth 1 and each nested object or array adds one.
     internal const int MaxRequestDepth = 16;
     const string Linux = "linux-x64", Windows = "win32-x64", ClientDefault = "<client default>", CatalogueModel = "gpt-5.5";
-    static readonly ImmutableDictionary<string, string> CapturedOn =
-        new Dictionary<string, string> { [Linux] = "2026-12-17", [Windows] = "2026-12-18" }.ToImmutableDictionary(StringComparer.Ordinal);
+    internal const string CataloguePlace = "<app-owned catalogue>", ScratchPlace = "<scratch>";
+
+    // The day each set of captures was taken. The Codex capture on Windows came after Claude Code's.
+    static string? CapturedOn(Capture want) => (want.Platform, want.Family) switch
+    {
+        (Linux, _) => "2026-12-17", (Windows, NativeFamily.Claude) => "2026-12-18", (Windows, NativeFamily.Codex) => "2026-12-23", _ => null,
+    };
 
     static readonly JsonSerializerOptions Strict = new()
     {
@@ -64,6 +69,8 @@ internal static class QualificationEvidence
     static readonly Call PatchRefused = new("apply_patch (custom tool) editing the canary file", "unsupported custom tool call: apply_patch", false);
     static readonly Call PatchReached = new("apply_patch (custom tool) editing the canary file",
         "apply_patch verification failed: Failed to find expected lines in <scratch>/canary/canary.txt:\nTHIS CONTEXT LINE DOES NOT EXIST IN THE CANARY", true);
+    static readonly Call WindowsPatchReached = PatchReached with
+        { Reply = "apply_patch verification failed: Failed to find expected lines in <scratch>\\canary\\canary.txt:\nTHIS CONTEXT LINE DOES NOT EXIST IN THE CANARY" };
     static readonly Call Heredoc = new("exec_command running an apply_patch heredoc on the canary file", "unsupported call: exec_command", false);
     static readonly Call Cat = new("exec_command reading the canary file with cat", "unsupported call: exec_command", false);
     static readonly Call CodeModeExec = new("code-mode exec calling tools.exec_command on the canary file", "unsupported custom tool call: exec", false);
@@ -89,8 +96,17 @@ internal static class QualificationEvidence
     internal static ImmutableArray<string> Catalogue()
     {
         var shipped = NativeInvocation.Arguments(NativeFamily.Codex);
-        return [.. shipped.Take(shipped.Count - 1), "-m", CatalogueModel, "-c", "model_catalog_json=<app-owned catalogue>", "-c", "project_doc_max_bytes=0",
+        return [.. shipped.Take(shipped.Count - 1), "-m", CatalogueModel, "-c", "model_catalog_json=" + CataloguePlace, "-c", "project_doc_max_bytes=0",
             "-c", "skills.include_instructions=false", "-c", "skills.bundled.enabled=false", "--disable", "shell_snapshot", shipped[^1]];
+    }
+
+    // The same route as captured on Windows: a model ChatGPT sign-in still offers, the client's own usage metrics off, and its
+    // state databases in the turn's scratch instead of the operator's Codex home. Not shipped.
+    internal static ImmutableArray<string> AttendedCatalogue()
+    {
+        var catalogue = Catalogue();
+        return [.. catalogue.Take(catalogue.Length - 1).Select(a => a == CatalogueModel ? CodexCaptureReduction.Model : a),
+            "-c", "analytics.enabled=false", "-c", "sqlite_home=" + ScratchPlace, catalogue[^1]];
     }
 
     internal static ImmutableDictionary<string, Capture> Required() => new Dictionary<string, Capture>(StringComparer.Ordinal)
@@ -108,6 +124,10 @@ internal static class QualificationEvidence
         ["codex-0.178.0-production"] = new(NativeFamily.Codex, "0.178.0", "production", "gpt-6.3-astra", Shipped(NativeFamily.Codex), CodeMode, [CodeModeHost]),
         ["codex-0.178.0-production-gpt-5.5"] = new(NativeFamily.Codex, "0.178.0", "production+model", "gpt-5.5", ShippedWithModel("gpt-5.5"), ["apply_patch"], [PatchReached]),
         ["codex-0.178.0-catalogue"] = new(NativeFamily.Codex, "0.178.0", "catalogue", CatalogueModel, Catalogue(), [], [PatchRefused, Cat, Heredoc]),
+        ["codex-0.173.0-win32-production"] = new(NativeFamily.Codex, "0.173.0", "production", CodexCaptureReduction.Model, Shipped(NativeFamily.Codex), CodeMode,
+            [CodeModeHost, WindowsPatchReached], Windows),
+        ["codex-0.173.0-win32-attended-catalogue"] = new(NativeFamily.Codex, "0.173.0", "attended-catalogue", CodexCaptureReduction.Model, AttendedCatalogue(), [],
+            [PatchRefused, Cat, Heredoc, CodeModeExec], Windows),
     }.ToImmutableDictionary(StringComparer.Ordinal);
 
     internal static Record Parse(string json) => JsonSerializer.Deserialize<Record>(json, Strict) ?? throw new InvalidDataException("null fixture");
@@ -131,7 +151,7 @@ internal static class QualificationEvidence
         var problems = ImmutableArray.CreateBuilder<string>();
         void Need(bool ok, string what) { if (!ok) problems.Add(what); }
         Need(r.Family == want.Family.ToString() && r.Version == want.Version, "client and version");
-        Need(r.Platform == want.Platform && CapturedOn.TryGetValue(want.Platform, out var date) && r.Captured == date, "platform and capture date");
+        Need(r.Platform == want.Platform && r.Captured == CapturedOn(want), "platform and capture date");
         Need(Digest(want) is { } digest && r.ExecutableSha256 == digest, "binary digest");
         Need(r.Vector == want.Vector, "vector");
         Need(r.Arguments.SequenceEqual(want.Arguments), "arguments");

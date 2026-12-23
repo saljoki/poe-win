@@ -8,6 +8,7 @@ on:
       - .github/workflows/claude-windows-capture.yml
       - tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeWindowsCapture.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/ClaudeCaptureReduction.cs
+      - tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureMachine.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/QualificationEvidence.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/WindowsCaptureEvidence.cs
       - tests/Poe.Runtime.Windows.Collaboration.Tests/Program.cs
