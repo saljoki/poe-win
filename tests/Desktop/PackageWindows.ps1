@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$Sha256,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z', Options = 'None')][string]$Revision,
     [Parameter(Mandatory)][string]$FixtureHost,
+    [Parameter(Mandatory)][string]$StoreLayout,
     # Output of PackageSigning.ps1: a throwaway-signed candidate, derived refusal archives and signing.json.
     [Parameter(Mandatory)][string]$SigningDirectory
 )
@@ -28,6 +29,7 @@ try {
     $user = New-LocalUser -Name "poedesk$id" -Password $password -AccountNeverExpires -Description 'Disposable Desktop package test account'
     & icacls.exe $stage /grant:r "*$($user.SID.Value):(OI)(CI)(RX)" | Out-Null
     Copy-Item -LiteralPath $Archive -Destination (Join-Path $stage 'candidate.zip')
+    Copy-Item -LiteralPath $StoreLayout -Destination (Join-Path $stage 'Store layout') -Recurse
     Copy-Item -LiteralPath $FixtureHost -Destination (Join-Path $stage 'Poe.Desktop.Host.Tests.exe')
     foreach ($name in @('Install-PoeDesktopPackage.ps1','New-PoeDesktopPackage.ps1','PackageFiles.ps1','PackageDelivery.ps1','PackageInstallerBuilder.ps1')) {
         Copy-Item -LiteralPath (Join-Path $repository "tools/Desktop/$name") -Destination $stage

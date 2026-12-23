@@ -1,0 +1,102 @@
+#Requires -Version 7.4
+# No installation, signing, certificate store or provider access.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tools = Join-Path $PSScriptRoot '../../tools/Desktop'
+. (Join-Path $tools 'PackageFiles.ps1')
+. (Join-Path $tools 'Store/StoreLayout.ps1')
+Add-Type -Path (Join-Path $tools 'Store/Launcher.cs')
+
+function Assert-Store([bool]$Condition, [string]$Label) {
+    if (!$Condition) { throw "Store check failed for $Label." }
+    Write-Host "PASS $Label"
+}
+function Assert-StoreRefusal([scriptblock]$Action, [string]$Reason) {
+    try { $null = & $Action }
+    catch {
+        if (!$_.Exception.Message.Contains($Reason)) { throw }
+        return
+    }
+    throw "Expected refusal for $Reason."
+}
+
+$identity = @{
+    Name = 'PoeDesktop.Fixture'; Publisher = 'CN=Poe-Test'; PublisherDisplayName = 'Local & test'
+    DisplayName = 'Review & inspect'; Version = '1.0.65535.0'
+}
+$xml = New-PoeStoreManifest @identity
+$root = ([xml]$xml.OuterXml).Package
+$app = $root.Applications.Application
+Assert-Store ($root.Identity.Publisher -ceq $identity.Publisher -and $root.Identity.Name -ceq $identity.Name -and
+    $root.Identity.Version -ceq $identity.Version -and $root.Identity.ProcessorArchitecture -ceq 'x64' -and
+    $root.Properties.DisplayName -ceq $identity.DisplayName -and $app.VisualElements.DisplayName -ceq $identity.DisplayName -and
+    $root.Properties.PublisherDisplayName -ceq $identity.PublisherDisplayName) 'exact Store identity and XML escaping'
+Assert-Store ($root.Applications.ChildNodes.Count -eq 1 -and $app.Executable -ceq 'PoeDesktop.exe' -and
+    $app.RuntimeBehavior -ceq 'packagedClassicApp' -and $app.TrustLevel -ceq 'mediumIL' -and
+    $root.Capabilities.ChildNodes.Count -eq 1 -and $root.Capabilities.Capability.Name -ceq 'runFullTrust' -and
+    $root.Dependencies.TargetDeviceFamily.Name -ceq 'Windows.Desktop' -and
+    $root.Dependencies.TargetDeviceFamily.MinVersion -ceq '10.0.22000.0') 'one Windows 11 desktop entry and no additional capabilities'
+foreach ($version in '0.1.0.0','01.1.2.0','1.2.3','65536.0.0.0','1.65536.1.0','1.0.65536.0','1.1.1.1','1.0.1.0/other') {
+    $invalid = $identity.Clone()
+    $invalid.Version = $version
+    Assert-StoreRefusal { New-PoeStoreManifest @invalid } 'Store version'
+}
+foreach ($item in @{ Name = 'invalid/name'; Publisher = 'not a DN'; DisplayName = ' '; PublisherDisplayName = 'ms-resource:unresolved' }.GetEnumerator()) {
+    $invalid = $identity.Clone()
+    $invalid[$item.Key] = $item.Value
+    Assert-StoreRefusal { New-PoeStoreManifest @invalid } 'Partner Center'
+}
+Write-Host 'PASS Store identity and version refusals'
+
+$family = 'Microsoft.PowerShell_7.6.10.0_x64__8wekyb3d8bbwe'
+Assert-Store ([PoeStoreLauncher]::IsStableShell($family) -and
+    [PoeStoreLauncher]::IsStableShell($family.Replace('7.6.10','7.6.11'))) 'stable PowerShell MSIX identities across upgrades'
+foreach ($invalid in $family.Replace('_7.', 'Preview_7.'), $family.Replace('x64','x86'), $family.Replace('8weky','other'), ($family + '/pwsh.exe')) {
+    if ([PoeStoreLauncher]::IsStableShell($invalid)) { throw 'Accepted an unrelated PowerShell package.' }
+}
+
+$rootDir = [IO.Directory]::CreateTempSubdirectory('Poe store fixture ')
+try {
+    $layout = $rootDir.CreateSubdirectory('Program Files').FullName
+    $shell = Join-Path $layout 'PowerShell/7/pwsh.exe'
+    $launch = [PoeStoreLauncher]::StartInfo(@(), $layout, $shell)
+    $script = Join-Path $layout 'Start-PoeDesktop.ps1'
+    Assert-Store ($launch.FileName -ceq $shell -and !$launch.UseShellExecute -and $launch.CreateNoWindow -and
+        $launch.WorkingDirectory -ceq $layout -and
+        $launch.Arguments -ceq ('-NoLogo -NoProfile -NonInteractive -STA -File "' + $script + '"')) 'fixed launcher with quoted script, no policy switch or shell expansion'
+    Assert-Store ([PoeStoreLauncher]::StartInfo(@('--check-layout'), $layout, $shell).Arguments -ceq
+        ($launch.Arguments + ' -CheckLayout')) 'layout check is an exact switch'
+    foreach ($bad in '--session','--fixture-session','--stand-in','-Command','--check-layout -File other.ps1') {
+        if ([PoeStoreLauncher]::StartInfo(@($bad), $layout, $shell) -or
+            [PoeStoreLauncher]::StartInfo(@('--check-layout', $bad), $layout, $shell)) { throw 'Launcher accepted extra arguments.' }
+    }
+    Write-Host 'PASS arbitrary and fixture arguments refused'
+
+    $inventory = @('BackgroundReview.ps1','Capture.ps1','Desktop.xaml','DesktopDiff.ps1','Poe.Desktop.Host.exe',
+        'ReviewBrief.ps1','ReviewDiff.ps1','ReviewSource.ps1','RoundtableTransport.ps1','RoundtableUi.ps1',
+        'Start-PoeDesktop.ps1','package.json','PoeDesktop.exe','AppxManifest.xml','Assets/Small.png','Assets/Tile.png','Assets/Store.png')
+    [void][IO.Directory]::CreateDirectory((Join-Path $layout 'Assets'))
+    foreach ($name in $inventory) { [IO.File]::WriteAllText((Join-Path $layout $name), "fixture $name") }
+    $archive = Join-Path $rootDir.FullName 'fixture.msix'
+    function New-TestMsix([string[]]$Names) {
+        if ([IO.File]::Exists($archive)) { [IO.File]::Delete($archive) }
+        $zip = [IO.Compression.ZipFile]::Open($archive, 'Create')
+        try {
+            foreach ($entry in $Names + @('AppxBlockMap.xml','[Content_Types].xml')) {
+                $writer = [IO.StreamWriter]::new($zip.CreateEntry($entry).Open())
+                try { $writer.Write("fixture $entry") } finally { $writer.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    }
+    New-TestMsix $inventory
+    Assert-PoeStorePackage $archive $layout
+    [IO.File]::WriteAllText($script, 'changed')
+    Assert-StoreRefusal { Assert-PoeStorePackage $archive $layout } 'payload mismatch'
+    foreach ($extra in 'Poe.Desktop.Host.Tests.exe','../other','Start-PoeDesktop.ps1','AppxSignature.p7x') {
+        New-TestMsix ($inventory + $extra)
+        Assert-StoreRefusal { Assert-PoeStorePackage $archive $layout } 'unexpected or duplicate'
+    }
+    New-TestMsix ($inventory -ne 'PoeDesktop.exe')
+    Assert-StoreRefusal { Assert-PoeStorePackage $archive $layout } 'missing a required file'
+    Write-Host 'PASS exact unsigned inventory, tamper, test host, traversal, duplicate and missing file refusals'
+} finally { $rootDir.Delete($true) }
