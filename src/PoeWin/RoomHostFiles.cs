@@ -6,6 +6,16 @@ internal static class RoomHostFiles
 {
     internal static SqliteConnection OpenPrivateDatabase(string directory, string name)
     {
+        var database = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = PreparePrivateDatabasePath(directory, name), Pooling = false, DefaultTimeout = 5
+        }.ToString());
+        try { database.Open(); return database; }
+        catch { database.Dispose(); throw; }
+    }
+
+    internal static string PreparePrivateDatabasePath(string directory, string name)
+    {
         foreach (string suffix in new[] { "", "-wal", "-shm", "-journal" })
         {
             var file = new FileInfo(Path.Combine(directory, name + suffix));
@@ -27,11 +37,6 @@ internal static class RoomHostFiles
                 UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
             });
         }
-        var database = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = path, Pooling = false, DefaultTimeout = 5
-        }.ToString());
-        try { database.Open(); return database; }
-        catch { database.Dispose(); throw; }
+        return path;
     }
 }

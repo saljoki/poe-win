@@ -106,6 +106,14 @@ internal static class Integration
             await SyntheticWorkspaceChecks.Run(server, peer, stranger, false);
             return;
         }
+        if (args is ["--synthetic-extensions"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await SyntheticExtensionChecks.Run(server, peer, stranger);
+            return;
+        }
         if (args is ["--desktop-git", var checkout])
         {
             await DesktopRoundtableChecks.GitJourneyAsync(checkout);
@@ -382,6 +390,7 @@ internal static class Integration
         await AlphaHostHoldChecks.Run(server, peer, stranger, !offlineOnly);
         await DesktopRoundtableChecks.RunAsync();
         await SyntheticWorkspaceChecks.Run(server, peer, stranger, !offlineOnly);
+        await SyntheticExtensionChecks.Run(server, peer, stranger);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();
