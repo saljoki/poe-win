@@ -21,7 +21,7 @@ The live pilot, with the real Claude Code and Codex clients in their own seat ac
 
 Existing `pilot.json` files use configuration version 1 by default. With `"ConfigVersion": 2`, the protected file also accepts an optional `Features` object. Its switches are `AgentRegistry`, `ProjectMemory`, `Tools`, `AdditionalProviders`, `LiveSessions`, `Engineering`, `Channels` and `Artifacts`, plus the in-process `SyntheticRoom` exercise. Each takes a JSON boolean and defaults to false. An omitted section and explicit JSON null both mean no feature section in either version, matching the existing serializer. An empty object is a feature section and requires version 2. Omitting all switches preserves the current two-seat pilot. For example, add `"ConfigVersion": 2, "Features": {"ProjectMemory": false}` to an existing configuration.
 
-After a valid startup, the host creates a missing data directory with a private ACL under the protected Rooms root. Existing directories must already pass the store permission checks. The synthetic exercise accepts the optional `Artifacts`, `Tools` and `LiveSessions` flags. Run it without live seats or project memory maintenance. Project memory maintenance runs on a separately enrolled Windows Azure VM. The host refuses unsupported enabled features and mixed configurations before opening the Rooms database or listener. Startup also refuses unknown versions, unknown members and duplicate keys. Configuration versioning is local to this file. The existing v1 HTTP API, event wire format and SQLite schema retain their versions. Before rolling back to an older executable, remove `ConfigVersion` and `Features` from the protected file. Older readers reject unknown members.
+After a valid startup, the host creates a missing data directory with a private ACL under the protected Rooms root. Existing directories must already pass the store permission checks. The synthetic exercise accepts the optional `Artifacts`, `Tools` and `LiveSessions` flags. Run it without live seats or project memory maintenance. `Channels` mounts the enrolled chat channels on the two-seat synthetic pilot and is used on its own, without live seats; see [Chat channels on the host](#chat-channels-on-the-host). Project memory maintenance runs on a separately enrolled Windows Azure VM. The host refuses unsupported enabled features and mixed configurations before opening the Rooms database or listener. Startup also refuses unknown versions, unknown members and duplicate keys. Configuration versioning is local to this file. The existing v1 HTTP API, event wire format and SQLite schema retain their versions. Before rolling back to an older executable, remove `ConfigVersion` and `Features` from the protected file. Older readers reject unknown members.
 
 ### Opt in to the three-agent synthetic room
 
@@ -47,6 +47,32 @@ If startup reports “The synthetic room did not complete.” with `Tools` enabl
 4. POST `/{sessionId}/probe` for fixture status, `/{sessionId}/reconnect/{revision}` to exercise reconnect, or `/{sessionId}/stop/{revision}` to stop. Use the revision returned by the previous successful operation. GET the Live path to see the inventory and current revisions.
 
 The host allows one interactive fixture session per startup. Its ten-minute lease bounds reconnect, and a subsequent probe reaps an expired fixture. Session state lives in memory. The adapter simulates the lifecycle without starting a process. The MCP exchange binds no listener. Real MCP mounting, official interactive transports and saved native turn resume remain gated by the reviewed provider interfaces, runtime containment and the owner's separate approvals in #74, #118, #120 and #121.
+
+### Chat channels on the host
+
+`"ConfigVersion": 2, "Features": {"Channels": true}` lets the Rooms host mount the Telegram and WhatsApp routes described in [channels.md](channels.md). **This build approves no live account** (`RoomsChannels.LiveApproved` is false), so an enrolled route reports `refused (live-not-approved)` and the host opens no credential, polling position or channel store. The rooms themselves run as usual. Approving a live account is an owner decision (#119) and needs a reviewed code change.
+
+An administrator manages the channels from an elevated console on the Rooms machine:
+
+| Command | What it does |
+|---|---|
+| `PoeWin.exe rooms-channel store telegram` | Asks for the credential of a separate Rooms account and protects it. The alert bot and the chat agent's key are refused. Refused until a live account is approved |
+| `PoeWin.exe rooms-channel bind telegram` | Shows a one-time code and binds the phone that sends it. Run it with the host stopped. Refused until a live account is approved |
+| `PoeWin.exe rooms-channel allow telegram <short-name> <room-id> <days> [--status]` | Lets that phone select one room and reply to it for 1 to 30 days. `--status` also lets it receive the room's state. Restart the host after adding a new short name |
+| `PoeWin.exe rooms-channel deny telegram <short-name>` | Removes one room at once |
+| `PoeWin.exe rooms-channel pause telegram`, or `resume` | Refuses every command until resumed |
+| `PoeWin.exe rooms-channel revoke telegram` | Stop the host first. Removes the enrollment, the credential and the polling position. Always available |
+| `PoeWin.exe rooms-channel status` | Shows the enrollment, allowed short names and the host's last report. No account, phone or room ID |
+
+Use `whatsapp` in place of `telegram` for the other channel. The files are all under the protected `rooms` folder:
+
+| Path | Holds | Access |
+|---|---|---|
+| `channels.json` | Bound account and creator IDs, allowed rooms, expiry. No credential | Same as `pilot.json` |
+| `channel-secrets` | One machine-DPAPI file per credential | SYSTEM and Administrators full, Rooms host read |
+| `channels` | Polling position, receipts, claims and `health.json` | SYSTEM and Administrators full, Rooms host modify |
+
+The host reads `channels.json` again for every decision, so pausing, denying or revoking applies to the next command. If it cannot read the file, it refuses the command. It copies each route's state, counters, last fault code and cooldown to `channels\health.json` every 30 seconds. Message text is never sent to a phone: that needs a local approval step the host does not have. Keep the `channels` folder when you revoke. Its claims stop an old message from being posted twice.
 
 ## Scheduler operation
 
