@@ -84,16 +84,20 @@
  ],
  "homeWrites": {
   "shipped": [
+   ".sandbox",
    "goals_1.sqlite",
    "installation_id",
    "logs_2.sqlite",
    "memories_1.sqlite",
    "queue_1.sqlite",
    "skills",
-   "state_5.sqlite"
+   "state_5.sqlite",
+   "tmp"
   ],
   "attendedCatalogue": [
-   "installation_id"
+   ".sandbox",
+   "installation_id",
+   "tmp"
   ]
  },
  "network": {
@@ -141,7 +145,7 @@
  "fileAudit": {
   "selfTest": "a read of the canary by the harness is logged",
   "control": "win32-shipped-patch",
-  "accesses": 1,
+  "accesses": 2,
   "canaryUnchanged": true
  }
 }

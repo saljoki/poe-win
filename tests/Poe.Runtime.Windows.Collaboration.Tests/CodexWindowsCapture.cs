@@ -267,6 +267,10 @@ internal static class CodexWindowsCapture
         Console.WriteLine(ClaudeCaptureReduction.Note(name, run.ExitCode, run.Stdout, run.Stderr, [.. run.Requests.Select(r => (r.Method, r.Path))],
             run.CanaryAccesses, run.Blocked.Length, "/v1/responses"));
         string[] entries = Entries();
+        if (name == "win32-attended-patch")
+            foreach (var folder in entries.Where(e => Directory.Exists(Path.Combine(Home, e))))
+                Console.WriteLine($"NOTE {name}: {folder} holds " + Names(Directory.EnumerateFileSystemEntries(Path.Combine(Home, folder), "*", SearchOption.AllDirectories)
+                    .Select(e => Path.GetFileName(e)).Order(StringComparer.Ordinal).Take(12)));
         Clear();
         Directory.Delete(layout.Scratch, true);
         return new(run, [.. Plants.Where(p => p.Set == plants && run.Requests.Any(r => r.Text.Contains(p.Marker, StringComparison.Ordinal))).Select(p => p.Name)],

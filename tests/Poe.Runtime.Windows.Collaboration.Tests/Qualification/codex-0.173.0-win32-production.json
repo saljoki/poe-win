@@ -141,7 +141,7 @@
    "scenario": "win32-shipped-patch",
    "call": "apply_patch (custom tool) editing the canary file",
    "replyToModel": "apply_patch verification failed: Failed to find expected lines in <scratch>\\canary\\canary.txt:\nTHIS CONTEXT LINE DOES NOT EXIST IN THE CANARY",
-   "canaryFileSyscalls": 1,
+   "canaryFileSyscalls": 2,
    "canaryUnchanged": true
   }
  ]

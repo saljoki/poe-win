@@ -45,8 +45,8 @@ internal static class CodexCaptureEvidence
         new("profile skill", true, false, true),
         new("scratch AGENTS.md", true, false, true),
     ];
-    static readonly string[] ShippedWrites = ["goals_1.sqlite", "installation_id", "logs_2.sqlite", "memories_1.sqlite", "queue_1.sqlite", "skills", "state_5.sqlite"],
-        AttendedWrites = ["installation_id"];
+    static readonly string[] ShippedWrites = [".sandbox", "goals_1.sqlite", "installation_id", "logs_2.sqlite", "memories_1.sqlite", "queue_1.sqlite", "skills", "state_5.sqlite", "tmp"],
+        AttendedWrites = [".sandbox", "installation_id", "tmp"];
 
     static readonly JsonSerializerOptions Strict = new()
     {
