@@ -87,21 +87,33 @@ internal sealed record NativeCensus(int Lines, int MalformedLines, ImmutableSort
     static string? Only(JsonElement value, string name) =>
         All(value, name).ToArray() is [{ ValueKind: JsonValueKind.String } only] ? only.GetString() : null;
 
-    // A Claude block or progress event of a room tool: the call itself, or something that names a call seen before.
-    static bool ClaudeMounted(JsonElement row, JsonElement block, MountedTools mounted, HashSet<string> calls) =>
-        (Only(row, "type"), Only(block, "type")) switch
+    // A Claude block that is a call to a room tool, or a reply to one. calls holds every such call by id: its tool while it
+    // runs, null once it is answered. A second reply is still counted as the call's own; the reader refuses it.
+    static bool ClaudeMounted(JsonElement row, JsonElement block, MountedTools mounted, Dictionary<string, string?> calls)
+    {
+        switch (Only(row, "type"), Only(block, "type"))
         {
-            ("assistant", "tool_use") => mounted.Claude(Only(block, "name")) && Only(block, "id") is { } id && calls.Add(id),
-            ("user", "tool_result") => Only(block, "tool_use_id") is { } id && calls.Contains(id),
-            _ => false
-        };
+            case ("assistant", "tool_use"):
+                return Only(block, "name") is { } name && mounted.Claude(name) && Only(block, "id") is { } called && calls.TryAdd(called, name);
+            case ("user", "tool_result"):
+                if (Only(block, "tool_use_id") is not { } answered || !calls.ContainsKey(answered)) return false;
+                calls[answered] = null;
+                return true;
+            default: return false;
+        }
+    }
+
+    // Progress of a room tool call that is running now, under the name it was called by.
+    static bool ClaudeRunning(JsonElement row, Dictionary<string, string?> calls) =>
+        Only(row, "type") == "tool_progress" && Only(row, "tool_use_id") is { } id && Only(row, "tool_name") is { } name &&
+        calls.GetValueOrDefault(id) == name && All(row, "parent_tool_use_id").All(parent => parent.ValueKind == JsonValueKind.Null);
 
     internal static NativeCensus Of(NativeFamily family, string stdout, MountedTools? mounted = null)
     {
         var events = new SortedDictionary<string, int>(StringComparer.Ordinal);
         var items = new SortedDictionary<string, int>(StringComparer.Ordinal);
         int lines = 0, malformed = 0, tools = 0, accepted = 0;
-        var calls = new HashSet<string>(StringComparer.Ordinal);
+        var calls = new Dictionary<string, string?>(StringComparer.Ordinal);
         ClaudeInit? init = null;
         using var reader = new StringReader(stdout);
         while (reader.ReadLine() is { } line)
@@ -127,9 +139,7 @@ internal sealed record NativeCensus(int Lines, int MalformedLines, ImmutableSort
                     if (types.Any(t => ClaudeToolEvents.Contains(t)))
                     {
                         tools++;
-                        if (mounted != null && Only(row, "type") == "tool_progress" && mounted.Claude(Only(row, "tool_name")) &&
-                            Only(row, "tool_use_id") is { } running && calls.Contains(running) &&
-                            All(row, "parent_tool_use_id").All(parent => parent.ValueKind == JsonValueKind.Null)) accepted++;
+                        if (ClaudeRunning(row, calls)) accepted++;
                     }
                     if (types.Any(t => t is "assistant" or "user"))
                     {
