@@ -310,6 +310,7 @@ internal static class AlphaHostNativeChecks
         SeatHoldKey Key(int number) => SeatHoldKey.Create(number % 2 == 0 ? NativeSeatProvider.Codex : NativeSeatProvider.Claude, "S-1-5-21-100-200-300-" + number);
         SeatHoldKey held = Key(1001), clear = Key(1002), locked = Key(1003), unfinished = Key(1004), damaged = Key(1005);
         SeatHoldKey[] all = [held, clear, locked, unfinished, damaged];
+        const string NewHost = "S-1-5-21-100-200-300-1100";
         string Name(SeatHoldKey key) => key.Id + ".hold.json";
         string Stage() => Directory.CreateDirectory(Path.Combine(root, "seat-holds.new-" + Guid.NewGuid().ToString("N"))).FullName;
         bool Marked(SeatHoldKey key) => File.Exists(Path.Combine(state, "seat-hold-" + key.Id));
@@ -327,23 +328,29 @@ internal static class AlphaHostNativeChecks
             File.WriteAllText(Path.Combine(folder, Name(damaged)), "{}");
             var before = Files(folder);
 
-            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Stage(), Path.Combine(state, "absent")));
+            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Stage(), Path.Combine(state, "absent"), NewHost));
             Check(Directory.Exists(folder) && !Directory.Exists(aside), "a move that cannot mark a seat leaves the hold folder in place");
             foreach (string name in new[] { "notes.txt", "claude-S-1-5-18.hold.json", "0-S-1-5-21-100-200-300-1001.hold.json" })
             {
                 File.WriteAllText(Path.Combine(folder, name), "");
-                Throws<InvalidDataException>(() => SeatHoldEnrollment.Move(folder, Stage(), state));
+                Throws<InvalidDataException>(() => SeatHoldEnrollment.Move(folder, Stage(), state, NewHost));
                 Check(Directory.Exists(folder) && !Directory.Exists(aside), $"a move stops at {name}, which names no seat");
                 File.Delete(Path.Combine(folder, name));
             }
+            foreach (var key in new[] { held, locked, unfinished })
+            {
+                Throws<UnauthorizedAccessException>(() => SeatHoldEnrollment.Move(folder, Stage(), state, key.AccountSid.ToLowerInvariant()));
+                Check(Directory.Exists(folder) && !Directory.Exists(aside) && all.All(k => File.Exists(Path.Combine(folder, Name(k) + (k == locked ? ".lock" : k == unfinished ? ".tmp" : "")))),
+                    $"a move refuses {key.Id}, a seat that the folder names, as the new host");
+            }
             Directory.CreateDirectory(aside);
-            Throws<IOException>(() => SeatHoldEnrollment.Move(folder, Stage(), state));
+            Throws<IOException>(() => SeatHoldEnrollment.Move(folder, Stage(), state, NewHost));
             Check(Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(aside).Any(), "a move does not mix the records with those of an earlier move");
             Directory.Delete(aside);
             foreach (var key in all) File.Delete(Path.Combine(state, "seat-hold-" + key.Id));
 
             // Interrupted after the original folder has gone, and then enrolled by someone who does not finish the move.
-            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Path.Combine(root, "absent"), state));
+            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Path.Combine(root, "absent"), state, NewHost));
             Check(!Directory.Exists(folder) && all.All(Marked) && Files(aside).Count == before.Count && Files(aside).All(f => before[f.Key] == f.Value),
                 "an interrupted move has marked every seat and still has every record");
             Directory.CreateDirectory(folder);
@@ -351,7 +358,7 @@ internal static class AlphaHostNativeChecks
                 Files(folder).Count == 0, "enrolling after an interrupted move creates no clear record for any seat, with a record or only a trace");
 
             Directory.Delete(folder, true);
-            var (retired, left) = SeatHoldEnrollment.Move(folder, Stage(), state);
+            var (retired, left) = SeatHoldEnrollment.Move(folder, Stage(), state, NewHost);
             var moved = Files(folder);
             Check(left.SequenceEqual([damaged]) && moved.Count == 2 && new[] { held, clear }.All(key => moved[Name(key)] == before[Name(key)]) &&
                 SeatUsageHoldFile.Open(folder, held).Read().Held && Files(retired).Count == before.Count,
@@ -363,7 +370,7 @@ internal static class AlphaHostNativeChecks
             // The old records are a stale copy from now on: the clear seat reaches its limit, and then the new folder is lost.
             SeatUsageHoldFile.Open(folder, clear).End(Guid.NewGuid(), usageLimited: true);
             Directory.Delete(folder, true);
-            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Stage(), state));
+            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Stage(), state, NewHost));
             Check(!Directory.Exists(folder) && !Directory.Exists(aside), "a finished move is not taken for an interrupted one, so its old records never come back");
         }
         finally { foreach (string directory in new[] { root, state }) Directory.Delete(directory, true); }

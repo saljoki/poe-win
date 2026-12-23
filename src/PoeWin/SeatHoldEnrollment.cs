@@ -52,7 +52,7 @@ internal static class SeatHoldEnrollment
             throw new ArgumentException("Invalid stage folder.");
         CheckFolder(Present(folder) ? folder : Aside(folder), from);
         CheckFolder(stage, host);
-        var (retired, left) = Move(folder, stage, state);
+        var (retired, left) = Move(folder, stage, state, host);
         CorrectOwners(folder);
         foreach (var key in left) Console.WriteLine($"Usage hold {key.Id}: the record cannot be read and stays in {retired}.");
         Console.WriteLine($"Usage holds moved. The original records stay in {retired}.");
@@ -105,12 +105,15 @@ internal static class SeatHoldEnrollment
     // original folder is now, and the seats whose record cannot be read and was left there. Every seat it knows is marked
     // while it is still in place, so an interrupted move never makes one look new. The records are read only after the
     // folder has its other name: from then on the old host finds no record, launches nothing and changes none.
-    internal static (string Retired, SeatHoldKey[] Left) Move(string folder, string stage, string state)
+    internal static (string Retired, SeatHoldKey[] Left) Move(string folder, string stage, string state, string host)
     {
         string aside = Aside(folder);
         bool first = Present(folder);
         if (first && Present(aside)) throw new IOException($"{aside} exists from an earlier move.");
         var keys = Keys(first ? folder : aside);
+        // The new host may change every record, so it cannot be a seat that they hold.
+        if (keys.FirstOrDefault(key => key.AccountSid.Equals(host, StringComparison.OrdinalIgnoreCase)) is { } seat)
+            throw new UnauthorizedAccessException($"The usage hold records name the new Rooms host as a seat ({seat.Id}).");
         foreach (var key in keys) Mark(state, key);
         if (first) Directory.Move(folder, aside);
         var recorded = keys.Where(key => Present(Record(aside, key))).ToLookup(key => Readable(aside, key));

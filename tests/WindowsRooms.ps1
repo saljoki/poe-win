@@ -307,6 +307,7 @@ switch ($env:POE_DRILL_MODE) {
     'writable-folder' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe $env:POE_DRILL_WRITABLE_EXE }
     'other-host' { $fragment = & $script -RoomsHost $env:POE_DRILL_STRANGER -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
     'other-host-move' { $fragment = & $script -RoomsHost $env:POE_DRILL_STRANGER -MoveSeatHolds -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
+    'seat-as-host' { $fragment = & $script -RoomsHost $env:POE_DRILL_CODEX -MoveSeatHolds -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
     'move-back' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -MoveSeatHolds -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE -Codex $codex -CodexExe $env:POE_DRILL_CODEX_EXE }
     'remove' { $fragment = & $script -Remove }
     default { throw 'Unknown drill mode' }
@@ -615,6 +616,11 @@ Write-Output ($notes -join ',')
     if (-not $other.Code -or -not $flat.Contains('Enrolmentchangednothing') -or -not $flat.Contains('-MoveSeatHolds') -or (Get-HoldHash) -cne $heldHash -or
         (Get-Acl -LiteralPath $holds).Sddl -cne $holdRules) { Fail "enrolment for another host account did not stop at the hold folder: $($other.Output)" }
     Pass 'enrolment for another host account stops before any change and keeps the hold folder and its records'
+    # The Codex seat's account as the host, in a run that names only the Claude seat.
+    $wrong = Invoke-Enrolment 'seat-as-host' (Join-Path $work 'seat-as-host.json')
+    if (-not $wrong.Code -or -not ($wrong.Output -replace '\s+','').Contains('TheRoomshostaccountmustdifferfromtheenrolledcodexseataccount') -or (Get-HoldHash) -cne $heldHash -or
+        (Get-Acl -LiteralPath $holds).Sddl -cne $holdRules) { Fail "enrolment accepted a seat's account as the Rooms host: $($wrong.Output)" }
+    Pass 'enrolment refuses the account of the other enrolled seat as the Rooms host and keeps the records out of its reach'
     foreach ($move in @(@('other-host-move',$stranger),@('move-back',$hostAccount))) {
         $moved = Invoke-Enrolment $move[0] (Join-Path $work "$($move[0]).json")
         $left = @(Get-ChildItem -LiteralPath $poeData -Force | ForEach-Object Name | Sort-Object) -join ','

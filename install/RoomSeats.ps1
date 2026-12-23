@@ -23,7 +23,7 @@ function Test-PoeProgramDataGuard($Evidence) {
 }
 
 # Decision 20: a seat account must differ from the Rooms host, the operator, the worker, the overnight
-# author and reviewer, the chat and live accounts and the other seat. The host must differ from them too.
+# author and reviewer, the chat and live accounts and the other seat, enrolled now or earlier. The host must differ from them too.
 function Assert-PoeRoomSeatIdentities([string]$Root,[string]$HostSid,[hashtable]$Seats,[string[]]$Operators) {
     $roles=[ordered]@{}
     $roles['worker']=if ([IO.File]::Exists("$Root/state/worker.sid")) { [IO.File]::ReadAllText("$Root/state/worker.sid") }
@@ -33,6 +33,11 @@ function Assert-PoeRoomSeatIdentities([string]$Root,[string]$HostSid,[hashtable]
     foreach ($role in @('Author','Reviewer')) {
         $file="$Root/agent-$role/role.json"
         $roles[$role.ToLowerInvariant()]=if ([IO.File]::Exists($file)) { ([IO.File]::ReadAllText($file) | ConvertFrom-Json).Sid }
+    }
+    # A run for one seat: the other seat as its protected record names it.
+    foreach ($family in @('claude','codex')) {
+        $file="$Root/rooms-seat-$family/seat.json"
+        if (-not $Seats[$family] -and (Test-PoeSeatRecordTrusted (Get-PoeEntryEvidence $file $false))) { $roles["enrolled $family seat"]=([IO.File]::ReadAllText($file) | ConvertFrom-Json).AccountSid }
     }
     $index=0
     foreach ($sid in @($Operators)) { if ($sid) { $roles["operator$index"]=$sid; $index++ } }
@@ -322,21 +327,29 @@ function Assert-PoeSeatHoldLocation([string]$Data,[string]$HostSid,[string]$Oper
         $folder = $aside
     } elseif (-not (Test-PoeEntryPresent $holds)) { return }
     $evidence = Get-PoeFolderEvidence $folder
-    if ($folder -ceq $aside -or -not (Test-PoeSeatHoldFolder $evidence $HostSid)) {
+    $moves = $folder -ceq $aside -or -not (Test-PoeSeatHoldFolder $evidence $HostSid)
+    if ($moves) {
         $owner = @($evidence.Aces | ForEach-Object { $_.Sid } | Where-Object { Test-PoeLocalAccountSid $_ }) | Select-Object -First 1
         if (-not $owner -or -not (Test-PoeSeatHoldFolder $evidence $owner)) {
             throw "$folder does not have the access rules that enrolment gives it for a Rooms host. Enrolment changed nothing. Do not delete it: its records stop a paid or uncertain retry. Read 'Move the records to another host account' in docs/collaboration/alpha-providers.md."
         }
-        if (-not $Move) {
-            throw "$folder holds the usage hold records of another Rooms host account ($owner), or of a move that was interrupted. Enrolment changed nothing. Do not delete it: its records stop a paid or uncertain retry. Stop the Rooms host, then run this script again with -MoveSeatHolds."
+    }
+    $files = @(Get-ChildItem -Force -LiteralPath $folder)
+    # The folder lets its host change every record. The records outlive -Remove, so they are asked, not only the enrolment.
+    foreach ($file in $files) {
+        if ($file.Name -like "*-$HostSid.hold.json*") {
+            throw "$($file.FullName) names the account given as -RoomsHost as a seat. A seat must not be able to change the records that hold it. Enrolment changed nothing. Do not delete the file. Use another account as the Rooms host."
         }
     }
-    foreach ($file in @(Get-ChildItem -Force -LiteralPath $folder)) {
+    if ($moves -and -not $Move) {
+        throw "$folder holds the usage hold records of another Rooms host account ($owner), or of a move that was interrupted. Enrolment changed nothing. Do not delete it: its records stop a paid or uncertain retry. Stop the Rooms host, then run this script again with -MoveSeatHolds."
+    }
+    foreach ($file in $files) {
         if (-not (Test-PoeSeatHoldFile (Get-PoeEntryEvidence $file.FullName $false) $owner $Operator)) {
             throw "$($file.FullName) is not a plain file with the access rules that the Rooms host needs. Enrolment changed nothing. Do not delete it: it may stop a paid or uncertain retry. Stop the Rooms host, move the file out of the folder and copy it back, so that it takes the folder's rules, then run this script again."
         }
     }
-    if ($folder -ceq $aside -or $owner -cne $HostSid) { return $owner }
+    if ($moves) { return $owner }
 }
 
 # %ProgramData%\PoeWin, for live-status.json and seat-holds. Ordinary users can create folders in %ProgramData%, so it is
@@ -347,8 +360,15 @@ function New-PoeDataFolder([string]$State,[string]$Data) {
     $stage = "$Data.new-$([guid]::NewGuid().ToString('N'))"
     # Users may only traverse it (0x20, with SYNCHRONIZE).
     New-PoeProtectedFolder $stage (New-PoeFolderSecurity 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x100020;;;BU)')
-    [IO.File]::WriteAllText((Join-Path $State 'live-status-owned'),'PoeWin live status v1')
-    [IO.Directory]::Move($stage,$Data)
+    $record = Join-Path $State 'live-status-owned'
+    $recorded = Test-PoeEntryPresent $record
+    [IO.File]::WriteAllText($record,'PoeWin live status v1')
+    try { [IO.Directory]::Move($stage,$Data) }
+    catch {
+        # A foreign folder won. A record of this run would claim it, and uninstall would stop at it. The first error counts.
+        if (-not $recorded) { try { [IO.File]::Delete($record) } catch { } }
+        throw
+    }
 }
 
 # Creates what is missing after the check phase. An existing hold folder and its records are left as they are.
@@ -372,7 +392,7 @@ function Move-PoeSeatHolds([string]$Image,[string]$Data,[string]$OldHostSid,[str
     $output = @(& $Image rooms-seat-hold-move $OldHostSid $HostSid $stage)
     $code = $LASTEXITCODE
     foreach ($line in $output) { Write-Host $line }
-    if ($code -ne 0) { throw "PoeWin.exe could not move the usage hold records (exit $code). No record was deleted, and no seat folder, record or task was changed. Make sure that the Rooms host is stopped, then run this script again with -MoveSeatHolds." }
+    if ($code -ne 0) { throw "PoeWin.exe could not move the usage hold records (exit $code). No record was deleted, and no seat folder, record or task was changed. If it printed its usage, install the PoeWin.exe that came with this script first. If it named a file that does not belong to a seat, find out what it is and move it out of the folder. Otherwise make sure that the Rooms host is stopped. Then run this script again with -MoveSeatHolds." }
 }
 
 # PoeWin.exe creates the record, because it alone defines the format, and only the first time the seat is enrolled.

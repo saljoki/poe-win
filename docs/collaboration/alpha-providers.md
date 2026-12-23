@@ -39,8 +39,8 @@ A hold is keyed by `SeatHoldKey(Provider, AccountSid)`, the Windows account the 
 The folder gives access to one Rooms host account. Enrollment for another host account stops and changes nothing. To move the records:
 
 1. Stop the Rooms host.
-2. Run `Enable-RoomSeats.ps1` with the new `-RoomsHost` and `-MoveSeatHolds`. It writes the marker of every seat it finds in the folder, and stops if it cannot. Then it renames the folder to `seat-holds.old`, copies each readable record to a new folder for the new account, renames the old folder to `seat-holds.moved-<time>` and enrolls the seats.
-3. If it is interrupted, run the same command again. It goes on from `seat-holds.old`. Without `-MoveSeatHolds`, enrollment stops, so it cannot start with an empty folder.
+2. Run `Enable-RoomSeats.ps1` with the new `-RoomsHost` and `-MoveSeatHolds`. The new account must never have been a seat with a record in this folder: enrollment refuses such an account, because the host can change every record. The command writes the marker of every seat it finds in the folder, and stops if it cannot. Then it renames the folder to `seat-holds.old`, copies each readable record to a new folder for the new account, renames the old folder to `seat-holds.moved-<time>` and enrolls the seats.
+3. If it is interrupted, run the same command again. It goes on from `seat-holds.old`. Without `-MoveSeatHolds`, enrollment stops, so it cannot start with an empty folder. If it names a file that does not belong to a seat, find out what the file is, move it out of the folder and run the command again. If it prints its usage, first install the `PoeWin.exe` that came with the script.
 4. Read what it prints for each seat before you start the host:
    - `existing record kept`: the record has moved.
    - A warning: the old folder had no readable record for this seat, only a trace of one. The seat stays held. Read the next section.
