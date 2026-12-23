@@ -223,6 +223,20 @@ internal static class SyntheticFaultChecks
                 fault + " leaves no open usage reservation");
             if (fault == "registry history") Check(wholeAudit, "policy compares the full registry audit watermark after the first page");
         }
+        foreach (var refusedPurpose in new[] { TurnPurpose.InitialAssessment, TurnPurpose.Synthesis })
+        {
+            var trace = new Trace
+            {
+                BeforeDispatch = c =>
+                {
+                    if (c.Purpose == refusedPurpose) c.Grants.RevokeScope(c.Spec.RoomId, c.Work.Item.To);
+                }
+            };
+            await RefusedHost("opt-in Tools with revoked " + refusedPurpose, trace,
+                config with { Features = config.Features! with { Tools = true } }, server);
+            Check(trace.Calls.Count == (refusedPurpose == TurnPurpose.Synthesis ? 3 : 0),
+                "opt-in Tools skips the revoked seat before its adapter is contacted");
+        }
     }
 
     static Task<TurnResult> Return(TurnStatus status, string? answer = null) =>
