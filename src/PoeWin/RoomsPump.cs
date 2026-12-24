@@ -9,8 +9,12 @@ internal abstract class RoomsPump(ILogger logger) : BackgroundService, IHostedLi
 {
     protected ILogger Logger => logger;
 
-    // One attempt to pause every room still Running. It throws if the store refused any part of it. Each attempt reads the
-    // rooms again, so a pause that landed before an error is not repeated. The budget is what the host allows for its stop.
+    // Write the outcome of every finished turn that the store has refused so far, whatever its room's state.
+    protected abstract Task SettlePendingAsync(CancellationToken ct);
+
+    // One attempt to write those outcomes and then pause every room still Running. It throws unless all of it is durable.
+    // Each attempt reads the rooms again, so a write that landed before an error is not repeated. The budget is what the
+    // host allows for its stop.
     protected abstract Task PauseRunningRoomsAsync(CancellationToken budget);
 
     // The host calls this before it stops any service. Dispatch ends and the turn in flight is cancelled now, not after
@@ -45,31 +49,50 @@ internal abstract class RoomsPump(ILogger logger) : BackgroundService, IHostedLi
         using (ct.Register(Report))
         {
             await base.StopAsync(ct);
-            // No attempt starts after the deadline. One already in progress is left to end.
-            for (int attempt = 1; !paused && !ct.IsCancellationRequested; attempt++)
-            {
-                try
-                {
-                    await PauseRunningRoomsAsync(ct);
-                    Volatile.Write(ref paused, true);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-                catch (Exception e) when (e is not OutOfMemoryException)
-                {
-                    logger.LogWarning(new EventId(5103, "RoomsHostStopRetry"),
-                        "Rooms host-stop pause could not be written ({Reason}, attempt {Attempt}).",
-                        e is ContractException contract ? contract.Code.ToString() : e is IOException ? "IO" : "Unexpected", attempt);
-                    try { await Task.Delay(TimeSpan.FromSeconds(1), ct); }
-                    catch (OperationCanceledException) { }
-                }
-            }
+            Volatile.Write(ref paused, await WriteAsync(PauseRunningRoomsAsync, ct));
         }
-        // Read once the callback can no longer run. A pause that landed after the deadline does not make the stop clean, and
-        // without the deadline the loop ends only when every pause is written.
-        if (Finished && !ct.IsCancellationRequested) return;
+        // Read once the callback can no longer run. A pause that landed after the deadline does not make the stop clean.
+        if (Finished && paused && !ct.IsCancellationRequested) return;
         Report();
         throw new InvalidOperationException("The Rooms host stop was not clean.");
     }
+
+    // For the host, after a failed stop and before it closes the store. A turn still settling ends first. Then the outcomes
+    // that the store refused are written. Returns false if one is still refused when ct ends the wait.
+    internal async Task<bool> FinishSettlingAsync(CancellationToken ct)
+    {
+        try { if (ExecuteTask is { } settling) await Task.WhenAny(settling).WaitAsync(ct); }
+        catch (OperationCanceledException) { return false; }
+        return await WriteAsync(SettlePendingAsync, ct);
+    }
+
+    // Repeats a write until the store takes it, the limit passes or the refusal is final. No attempt starts after the
+    // limit. One already in progress is left to end.
+    async Task<bool> WriteAsync(Func<CancellationToken, Task> write, CancellationToken limit)
+    {
+        for (int attempt = 1; !limit.IsCancellationRequested; attempt++)
+        {
+            try
+            {
+                await write(limit);
+                return true;
+            }
+            catch (OperationCanceledException) when (limit.IsCancellationRequested) { }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                logger.LogWarning(new EventId(5103, "RoomsHostStopRetry"),
+                    "Rooms host stop could not write to the store ({Reason}, attempt {Attempt}).",
+                    e is ContractException contract ? contract.Code.ToString() : e is IOException ? "IO" : "Unexpected", attempt);
+                if (Final(e)) return false;
+                try { await Task.Delay(TimeSpan.FromSeconds(1), limit); }
+                catch (OperationCanceledException) { }
+            }
+        }
+        return false;
+    }
+
+    // The contract refuses this every time. A busy store, or a room that moved on, can answer differently at the next attempt.
+    protected static bool Final(Exception e) => e is ContractException { Code: not (ErrorCode.Unavailable or ErrorCode.StaleVersion) };
 
     // base.StopAsync also returns when the budget runs out. A turn still settling then has no durable outcome yet; the
     // scheduler keeps running and settles it when the provider returns.

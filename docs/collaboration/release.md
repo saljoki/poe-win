@@ -89,23 +89,30 @@ The full inventory poll suits this small pilot. A larger installation needs a me
 
 ### Stopping the host
 
-Press Ctrl+C or Ctrl+Break in the host's window. Every profile follows [Amendment 4](../specs/rooms-contract-v1-amendments.md#11-amendment-4):
+Press Ctrl+C or Ctrl+Break in the host's window. Every profile stops in the same order ([Amendment 4](../specs/rooms-contract-v1-amendments.md#11-amendment-4)):
 
 1. The host starts no new turn and cancels the turn in flight at once. It records that turn as Cancelled and pauses the room with `hostStopped`. A provider returning Unknown pauses it with `turnUnknown`, also when the host is stopping or a deadline has passed. That turn is recorded as Unknown with the provider's diagnostic, such as `runtime.cleanup_unverified`.
 2. It closes the dashboard's connections. A connection that is still open after five seconds is dropped.
-3. It pauses a room that is still running between turns. If the database refuses the write, it tries again until the time runs out.
+3. It pauses a room that is still running between turns.
 
-The host has 30 seconds for all of this, the .NET default. A stop that arrives while the scheduler and the dashboard are starting works the same way. Resume a paused room explicitly to attempt the same slot with a fresh turn ID.
+If the database is busy, the host tries to write a turn's outcome or a pause again until the time runs out. A refusal that cannot change ends the stop at once. The host has 30 seconds for all of this, the .NET default.
 
-**Exit code 0** means that the stop was clean: the scheduler finished and every pause was written within that time. **Exit code 1** means that the stop was not clean, or that the host failed for another reason. Ctrl+C during the one-shot synthetic exercise, before the host serves anything, also gives 1.
+A stop that arrives while the scheduler and the dashboard are starting works the same way. The window can then show the .NET error `Hosting failed to start`, and a line which says that the host was stopped while it was starting.
 
-If the time runs out, the host logs event 5102, `Rooms host stop was not clean`, at that moment, even while the database is locked. It starts no new pause after that. In the two-seat pilot, a pause that is already being written can still land, but the stop stays unclean. If a turn is still settling, the host keeps the database open until the turn has its outcome, for at most 13 minutes, and then exits. Leave the window open until then.
+Nothing resumes a paused room for you. What you can do depends on the profile:
+
+- **Two-seat pilot:** the time that the host is down uses none of the paused room's budget. Resume the room to attempt the same slot with a fresh turn ID.
+- **Alpha:** the room's deadline is a fixed time, and it keeps running while the host is down. Until then you can resume a room that was paused between turns or whose turn was confirmed as stopped. You can no longer resume it after the deadline, after `turnUnknown`, or if the agent still answered after the stop. In the last case the room also shows `hostStopped`. Cancel the room instead.
+
+**Exit code 0** means that the stop was clean: the scheduler finished, and every turn's outcome and every pause was written within that time. **Exit code 1** means that the stop was not clean, or that the host failed for another reason. Ctrl+C during the one-shot synthetic exercise, before the host serves anything, also gives 1.
+
+After an unclean stop the window shows event 5102, `Rooms host stop was not clean`. If the time runs out, the host logs it at that moment, even while the database is locked. After that it only finishes what belongs to a turn. In the two-seat pilot, a pause that is already being written can still land, but the stop stays unclean. If a turn is still settling, or the database still refuses its outcome, the host keeps the database open until the outcome is written, for at most 13 minutes, and then exits. Leave the window open until then.
 
 Closing the window, `Stop-Process`, signing out and restarting Windows end the process at once, so nothing in this section happens. This follows from the .NET and Windows documentation. The automated checks cover the stop itself, not the keys or the window.
 
-After an unclean stop, the next start does this:
+After an unclean stop, or after the process was ended at once, the next start does this:
 
-- A turn without an outcome is recorded as Unknown with `recoveredUnknown`, and its room is paused. In the Alpha profile this also [holds the agent's account](alpha-host.md#dashboard-contract).
+- A turn without an outcome is recorded as Unknown with `recoveredUnknown`, and its room is paused unless it was cancelled. In the Alpha profile this also [holds the agent's account](alpha-host.md#dashboard-contract).
 - In the two-seat pilot, a room that was still running between turns continues without being asked, and the time the host was down counts against its budget. In the Alpha profile that room is paused with `hostStopped`.
 
 ## Rollback

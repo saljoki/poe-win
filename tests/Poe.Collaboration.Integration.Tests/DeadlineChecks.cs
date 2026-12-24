@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -70,8 +72,16 @@ internal static class DeadlineChecks
         await LateRelease(readers: true);
         await SpentBudget();
         await FaultedScheduler();
+        await RefusedRoom(busyOnce: false);
+        await RefusedRoom(busyOnce: true);
+        await RefusedOutcome(RoomAction.Pause);
+        await RefusedOutcome(RoomAction.Cancel);
+        await UnownedClaim();
         await StopPastTheShutdownBudget();
+        await StopPastTheShutdownBudget(refusals: 5);
+        await StopPastTheShutdownBudget(refusals: int.MaxValue);
         await DispatchEndsWithTheStop();
+        await StopDuringStartup(schedulerStarted: false, completes: false, abandoned: true);
         await StopDuringStartup(schedulerStarted: false, completes: false);
         await StopDuringStartup(schedulerStarted: true, completes: false);
         await StopDuringStartup(schedulerStarted: true, completes: true);
@@ -110,6 +120,30 @@ internal static class DeadlineChecks
         hold.ExecuteNonQuery();
         return other;
     }
+
+    // A real store that answers some calls differently. Answer returns null to pass the call on.
+    internal class StoreProxy : DispatchProxy
+    {
+        IRoomStore inner = null!;
+        Func<string, object?[], Task?> answer = null!;
+        internal static IRoomStore Over(IRoomStore inner, Func<string, object?[], Task?> answer)
+        {
+            var store = Create<IRoomStore, StoreProxy>();
+            ((StoreProxy)(object)store).inner = inner;
+            ((StoreProxy)(object)store).answer = answer;
+            return store;
+        }
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            if (answer(method!.Name, args!) is { } different) return different;
+            try { return method.Invoke(inner, args); }
+            catch (TargetInvocationException e) { ExceptionDispatchInfo.Throw(e.InnerException!); throw; }
+        }
+    }
+
+    // Refuses the outcome of a turn, as a busy database does, this many times.
+    static IRoomStore RefusingOutcomes(IRoomStore store, int times) => StoreProxy.Over(store, (name, _) =>
+        name == nameof(IRoomStore.CompleteAsync) && times > 0 && times-- > 0 ? throw new ContractException(ErrorCode.Unavailable) : null);
 
     sealed class LifetimeFixture : IHostLifetime
     {
@@ -198,9 +232,12 @@ internal static class DeadlineChecks
     // As in ServeAsync, the host owns the store and is disposed as soon as RunMonitoredAsync returns. The stop must be
     // reported unsuccessful at the deadline, the store must stay open until the scheduler settles the turn, and the
     // provider's eventual Unknown, its usage and the turnUnknown pause must be durable after the host is disposed.
-    static async Task StopPastTheShutdownBudget()
+    // With refusals, the database then refuses the turn's outcome for a while, or for longer than the host waits.
+    static async Task StopPastTheShutdownBudget(int refusals = 0)
     {
-        const string label = "host stop past the shutdown budget during a turn";
+        bool lost = refusals == int.MaxValue;
+        string label = "host stop past the shutdown budget during a turn" + (lost ? " whose outcome the database refuses for longer than the host waits" :
+            refusals > 0 ? " whose outcome the database refuses at first" : "");
         var actor = new Caller(Guid.NewGuid());
         string data = Integration.PrivateDirectory();
         try
@@ -214,7 +251,8 @@ internal static class DeadlineChecks
                 var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
                 builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromMilliseconds(250));
                 builder.Services.AddSingleton<IHostLifetime, LifetimeFixture>();
-                builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data)); // owned and disposed by the host
+                builder.Services.AddSingleton(_ => new SqliteRoomStore(data)); // owned and disposed by the host
+                builder.Services.AddSingleton(sp => RefusingOutcomes(sp.GetRequiredService<SqliteRoomStore>(), refusals));
                 builder.Services.AddSingleton(actor);
                 builder.Services.AddSingleton(sp => Engine(sp.GetRequiredService<IRoomStore>(), actor, TimeProvider.System, [],
                     a => new SlowCleanupSeat(a, entered, release.Task)));
@@ -229,7 +267,7 @@ internal static class DeadlineChecks
                 var brief = await engine.PostMessageAsync(actor, draft.RoomId, new(draft.Version, Guid.NewGuid(), [], MessageKind.Question, null, "Wait for shutdown."), default);
                 await engine.CommandAsync(actor, draft.RoomId, RoomAction.Start, new(brief.Version, Guid.NewGuid()), default);
                 hosted.SetResult((host, draft.RoomId));
-                return await RoomsPilot.RunMonitoredAsync(host, host.Services.GetRequiredService<RoomsPilot.PilotPump>());
+                return await RoomsPilot.RunMonitoredAsync(host, host.Services.GetRequiredService<RoomsPilot.PilotPump>(), lost ? TimeSpan.FromSeconds(2) : null);
             }
             var serving = Serve();
             var (running, roomId) = await hosted.Task.WaitAsync(Bound);
@@ -245,6 +283,12 @@ internal static class DeadlineChecks
             // The host and its store are disposed now. Reopen and check what survived.
             using var reopened = new SqliteRoomStore(data);
             var settled = await Events(reopened, roomId);
+            if (lost)
+            {
+                Check(settled[^1].Kind == EventKind.TurnClaimed && (await reopened.RecoverIncompleteAsync(default)).SequenceEqual([roomId]),
+                    $"{label}: the wait is bounded, and the turn is left to startup recovery");
+                return;
+            }
             Check(settled[^1] is { Kind: EventKind.StateChanged, State: RoomState.Paused, Reason: RoomReasons.TurnUnknown } &&
                 settled[^2].Turn is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified" } unknown &&
                 unknown.TurnId == inFlight.TurnId && unknown.Usage == new TokenUsage(3, 1) && settled.All(e => e.Message?.TurnId != inFlight.TurnId) &&
@@ -312,14 +356,115 @@ internal static class DeadlineChecks
         {
             using var store = new SqliteRoomStore(data);
             var (roomId, engine) = await BetweenTurns(store, actor, TimeProvider.System, []);
-            // The engine refuses a caller that is not the operator, and the log refuses the pump's warning about it.
-            using var pump = new RoomsPilot.PilotPump(store, engine, new Caller(Guid.NewGuid()), new StopLog { RefusePassWarnings = true });
+            // The store refuses the scheduler's first pass, and the log refuses the pump's warning about it. Both work at the stop.
+            var refusing = true;
+            var proxy = StoreProxy.Over(store, (name, _) => refusing && name == nameof(IRoomStore.ListAsync) ? throw new ContractException(ErrorCode.Unavailable) : null);
+            var log = new StopLog { RefusePassWarnings = true };
+            using var pump = new RoomsPilot.PilotPump(proxy, engine, actor, log);
             await pump.StartAsync(default);
             await Task.WhenAny(pump.ExecuteTask!).WaitAsync(Bound);
+            refusing = false;
             await engine.CommandAsync(actor, roomId, RoomAction.Cancel, new((await store.GetAsync(roomId, default)).Version, Guid.NewGuid()), default);
             Exception? stopError = null;
             try { await pump.StopAsync(default).WaitAsync(Bound); } catch (InvalidOperationException e) { stopError = e; }
-            Check(pump.ExecuteTask!.IsFaulted && stopError != null, "a scheduler that failed on its own makes the host stop unsuccessful");
+            Check(pump.ExecuteTask!.IsFaulted && stopError != null && log is { Unclean: 1, Retries: 0 }, "a scheduler that failed on its own makes the host stop unsuccessful");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    // The first Running room refuses every pause. The second one must be paused all the same, also when it moves on during
+    // the first attempt, and the refusal must then end the stop at once.
+    static async Task RefusedRoom(bool busyOnce)
+    {
+        string label = "host stop with one room that refuses its pause" + (busyOnce ? " and another that moves on at first" : "");
+        var actor = new Caller(Guid.NewGuid());
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            using var store = new SqliteRoomStore(data);
+            var (roomId, _) = await BetweenTurns(store, actor, TimeProvider.System, []);
+            var refusing = Guid.Parse("00000000-0000-4000-8000-000000000001");
+            bool busy = busyOnce;
+            Task Moved() { busy = false; throw new ContractException(ErrorCode.StaleVersion); }
+            // SQLite allows one Running room, so the refusing one exists only in the inventory.
+            async Task<Inventory<Room>> List(Guid? after) => after is null
+                ? new([(await store.GetAsync(roomId, default)) with { RoomId = refusing, State = RoomState.Running }, .. (await store.ListAsync(null, RoomApi.MaxPageSize, default)).Items])
+                : await store.ListAsync(after, RoomApi.MaxPageSize, default);
+            var proxy = StoreProxy.Over(store, (name, args) => name switch
+            {
+                nameof(IRoomStore.ListAsync) => List((Guid?)args[0]),
+                nameof(IRoomStore.GetAsync) when (Guid)args[0]! == refusing => throw new ContractException(ErrorCode.UnsupportedVersion),
+                nameof(IRoomStore.AppendAsync) when busy => Moved(),
+                _ => null
+            });
+            var log = new StopLog();
+            Exception? stopError = null;
+            try { await new RoomsPilot.PilotPump(proxy, Engine(proxy, actor, TimeProvider.System, []), actor, log).StopAsync(default).WaitAsync(Bound); }
+            catch (InvalidOperationException e) { stopError = e; }
+            Check((await store.GetAsync(roomId, default)).State == RoomState.Paused && (await Events(store, roomId))[^1].Reason == RoomReasons.HostStopped, $"{label}: the other room is paused");
+            Check(stopError != null && log.Unclean == 1 && log.Retries == (busyOnce ? 2 : 1), $"{label}: the stop is unsuccessful, and ends once only that refusal is left ({log.Retries})");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    // The operator stops a room during its turn, and the store refuses the outcome. Nothing dispatches that room again, so
+    // only the host stop can still write it.
+    static async Task RefusedOutcome(RoomAction action)
+    {
+        string label = $"host stop after a refused outcome in a room with an operator {action}";
+        var actor = new Caller(Guid.NewGuid());
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            using var store = new SqliteRoomStore(data);
+            var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Two refusals in the turn and two in the first attempt of the stop.
+            var proxy = RefusingOutcomes(store, 4);
+            var (roomId, engine) = await BetweenTurns(proxy, actor, TimeProvider.System, [], a => new SlowCleanupSeat(a, entered, release.Task));
+            var step = engine.StepAsync(actor, roomId, default);
+            await entered.Task.WaitAsync(Bound);
+            await engine.CommandAsync(actor, roomId, action, new((await store.GetAsync(roomId, default)).Version, Guid.NewGuid()), default);
+            release.SetResult();
+            ErrorCode? refused = null;
+            try { await step.WaitAsync(Bound); } catch (ContractException e) { refused = e.Code; }
+            var log = new StopLog();
+            await new RoomsPilot.PilotPump(proxy, engine, actor, log).StopAsync(default).WaitAsync(Bound);
+            var events = await Events(store, roomId);
+            Check(refused == ErrorCode.Unavailable && log is { Unclean: 0, Retries: 1 } &&
+                events.Single(e => e.Kind == EventKind.TurnCompleted).Turn is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified" } turn && turn.Usage == new TokenUsage(3, 1) &&
+                (await store.GetAsync(roomId, default)).State == (action == RoomAction.Pause ? RoomState.Paused : RoomState.Cancelled) &&
+                (await store.RecoverIncompleteAsync(default)).IsEmpty, $"{label}: the outcome, its diagnostic and its usage are written, and the stop is clean");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    // The store took a claim but its answer was lost, so nobody runs that turn. The next startup recovery settles it. Until
+    // then the room is still Running, and the stop must say so.
+    static async Task UnownedClaim()
+    {
+        var actor = new Caller(Guid.NewGuid());
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            using var store = new SqliteRoomStore(data);
+            var (roomId, _) = await BetweenTurns(store, actor, TimeProvider.System, []);
+            var claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            async Task<TurnClaim> Lose(object?[] args)
+            {
+                await store.ClaimAsync((TurnRequest)args[0]!, (long)args[1]!, default);
+                claimed.TrySetResult();
+                throw new IOException("fixed fixture");
+            }
+            var proxy = StoreProxy.Over(store, (name, args) => name == nameof(IRoomStore.ClaimAsync) ? Lose(args) : null);
+            var log = new StopLog();
+            using var pump = new RoomsPilot.PilotPump(proxy, Engine(proxy, actor, TimeProvider.System, []), actor, log);
+            await pump.StartAsync(default);
+            await claimed.Task.WaitAsync(Bound);
+            Exception? stopError = null;
+            try { await pump.StopAsync(default).WaitAsync(Bound); } catch (InvalidOperationException e) { stopError = e; }
+            Check(stopError != null && log is { Unclean: 1, Retries: 1 } && (await store.GetAsync(roomId, default)).State == RoomState.Running,
+                "host stop with a claim that nobody runs: the room is still Running, and the stop is unsuccessful at once");
         }
         finally { Directory.Delete(data, true); }
     }
@@ -349,7 +494,7 @@ internal static class DeadlineChecks
 
     // Runs the production host with a Running room and a held turn, then reopens the store that the host owned.
     static async Task<(int? Status, string? Error, Room Room, RoomEvent[] Events, StopLog Log)> ServeWith(Func<IServiceProvider, Neighbour> neighbour,
-        bool neighbourFirst, TaskCompletionSource<TurnRequest> entered, TaskCompletionSource cancelled, bool stopInTurn, Action? onCancel = null)
+        bool neighbourFirst, TaskCompletionSource<TurnRequest> entered, TaskCompletionSource cancelled, bool stopInTurn, Action? onCancel = null, bool abandoned = false)
     {
         var actor = new Caller(Guid.NewGuid());
         var log = new StopLog();
@@ -357,7 +502,12 @@ internal static class DeadlineChecks
         try
         {
             Guid roomId; int? status = null; string? error = null;
-            using (var seed = new SqliteRoomStore(data)) (roomId, _) = await BetweenTurns(seed, actor, TimeProvider.System, []);
+            using (var seed = new SqliteRoomStore(data))
+            {
+                (roomId, var engine) = await BetweenTurns(RefusingOutcomes(seed, int.MaxValue), actor, TimeProvider.System, []);
+                // A host that ended here left the claim open.
+                if (abandoned) try { await engine.StepAsync(actor, roomId, default); } catch (ContractException e) when (e.Code == ErrorCode.Unavailable) { }
+            }
             var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
             builder.Services.AddSingleton<IHostLifetime, LifetimeFixture>();
             builder.Services.AddSingleton<IRoomStore>(_ => new SqliteRoomStore(data));
@@ -406,22 +556,30 @@ internal static class DeadlineChecks
     }
 
     // The stop cancels the startup, and with it a scheduler that has already started. Neither is a failure.
-    static async Task StopDuringStartup(bool schedulerStarted, bool completes)
+    static async Task StopDuringStartup(bool schedulerStarted, bool completes, bool abandoned = false)
     {
-        string label = "stop during startup, " + (!schedulerStarted ? "before the scheduler starts" :
+        string label = "stop during startup, " + (abandoned ? "before the recovery of an abandoned turn" : !schedulerStarted ? "before the scheduler starts" :
             completes ? "after the scheduler, with a startup that still completes" : "after the scheduler has started");
         var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var (status, error, room, events, log) = await ServeWith(services => new(async ct =>
+        var console = Console.Out;
+        using var printed = new StringWriter();
+        Console.SetOut(printed);
+        var serving = ServeWith(services => new(async ct =>
         {
             if (schedulerStarted) await entered.Task.WaitAsync(Bound, CancellationToken.None);
             services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
             if (completes) await Task.WhenAny(services.GetRequiredService<RoomsPilot.PilotPump>().ExecuteTask!).WaitAsync(Bound, CancellationToken.None);
             else if (schedulerStarted) ct.ThrowIfCancellationRequested();
-        }, _ => Task.CompletedTask), !schedulerStarted, entered, cancelled, stopInTurn: false);
+        }, _ => Task.CompletedTask), !schedulerStarted, entered, cancelled, stopInTurn: false, abandoned: abandoned);
+        try { await serving; }
+        finally { Console.SetOut(console); }
+        var (status, error, room, events, log) = await serving;
         Check(status == 0 && log.Unclean == 0, $"{label}: the host stops and exits 0 ({error ?? status.ToString()})");
-        Check(room.State == RoomState.Paused && events[^1].Reason == RoomReasons.HostStopped &&
-            events.Count(e => e.Kind == EventKind.TurnClaimed) == (schedulerStarted ? 1 : 0), $"{label}: the running room is Paused/hostStopped");
+        string reason = abandoned ? RoomReasons.RecoveredUnknown : RoomReasons.HostStopped;
+        Check(room.State == RoomState.Paused && events[^1].Reason == reason &&
+            events.Count(e => e.Kind == EventKind.TurnClaimed) == (schedulerStarted || abandoned ? 1 : 0), $"{label}: the running room is Paused/{reason}");
+        Check(printed.ToString().Contains("stopped while it was starting") != completes, $"{label}: the console says {(completes ? "nothing about a cancelled start" : "that the start was cancelled")}");
     }
 
     static async Task StopBetweenTurnsThenRestart(TimeSpan downtime, TimeSpan roomTime)

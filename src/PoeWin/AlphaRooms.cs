@@ -332,6 +332,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     internal void ForgetAdmission(Guid roomId) => admissions.TryRemove(roomId, out _);
 
     internal Task PauseForHostStopAsync(CancellationToken ct) => service.PauseForHostStopAsync(ct);
+    internal Task SettlePendingAsync(CancellationToken ct) => service.SettlePendingAsync(ct);
 
     static bool HasUnsuccessfulSettlement(PeerState state) =>
         state.Items.Any(i => i.State == PeerItemState.Settled && i.Status != TurnStatus.Success);

@@ -10,6 +10,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Poe.Collaboration.Engine.Peer;
+using Poe.Collaboration.Store;
 using Poe.Contracts;
 using PoeWin;
 
@@ -26,6 +27,9 @@ internal static partial class AlphaHostChecks
         await CheckRefusedStopPauseAsync(server, peer);
         await CheckLateStopPauseAsync(server, peer);
         await CheckStopPastTheBudgetAsync(server, peer);
+        await CheckStopPastTheBudgetAsync(server, peer, held: true);
+        await CheckRefusedOutcomeAsync(server, peer);
+        await CheckLostOutcomeAsync(server, peer);
         if (listener) await CheckRequestStillArrivingAsync(server, peer);
     }
 
@@ -47,6 +51,7 @@ internal static partial class AlphaHostChecks
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task? Cleanup;
+        internal Action? InTurn;
         internal int Turns;
         internal WebApplication App = null!;
         Guid roomId;
@@ -56,6 +61,7 @@ internal static partial class AlphaHostChecks
             var hooks = new AlphaHostHooks(a => new Observer(a, async (_, ct) =>
             {
                 Interlocked.Increment(ref Turns);
+                InTurn?.Invoke();
                 Entered.TrySetResult();
                 try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
                 catch (OperationCanceledException) when (Cleanup is not null) { }
@@ -73,6 +79,14 @@ internal static partial class AlphaHostChecks
 
         internal Task<AlphaRoomSnapshot> RoomAsync() =>
             App.Services.GetRequiredService<AlphaRooms>().Rooms.GetAsync(App.Services.GetRequiredService<Caller>(), roomId, default);
+        internal async Task<int> HeldAccountsAsync(AlphaRoomSnapshot room)
+        {
+            var rooms = (AlphaRoomService)App.Services.GetRequiredService<AlphaRooms>().Rooms;
+            int held = 0;
+            foreach (var account in room.Room.AccountIds)
+                if (await rooms.IsQuarantinedAsync(account, default)) held++;
+            return held;
+        }
         internal AlphaRoomsPump Pump => App.Services.GetRequiredService<AlphaRoomsPump>();
         internal Task<int> RunAsync() => RoomsPilot.RunMonitoredAsync(App, Pump);
         internal Microsoft.Data.Sqlite.SqliteConnection Hold() => DeadlineChecks.Hold(data, readers: false);
@@ -163,8 +177,40 @@ internal static partial class AlphaHostChecks
             "alpha host stop with the database held until just after the budget: the stop is unsuccessful, reported once, and the room is unchanged");
     }
 
-    static async Task CheckStopPastTheBudgetAsync(X509Certificate2 server, X509Certificate2 peer)
+    // Another process holds the database when the seat confirms its stop, and for longer than one write waits.
+    static async Task CheckRefusedOutcomeAsync(X509Certificate2 server, X509Certificate2 peer)
     {
+        await using var fixture = new StopFixture();
+        await fixture.StartRoomAsync(server, peer, new StandInServer());
+        var running = fixture.RunAsync();
+        await fixture.Entered.Task.WaitAsync(StopBound);
+        using var other = fixture.Hold();
+        fixture.App.Lifetime.StopApplication();
+        await Task.WhenAny(fixture.Log.Retried.Task, running).WaitAsync(StopBound);
+        other.Close();
+        string outcome = await OutcomeAsync(running);
+        var room = await fixture.RoomAsync();
+        Check(outcome == "0" && fixture.Log.Unclean == 0 && PausedByHost(room) &&
+            room.Events[^2..].Select(e => (e.Kind, e.Reason)).SequenceEqual([(PeerEventKind.Settled, PeerReasons.Interrupted), (PeerEventKind.Paused, PeerReasons.HostStopped)]) &&
+            await fixture.HeldAccountsAsync(room) == 0,
+            $"alpha host stop during a turn while another writer holds the database: the confirmed stop is written once, no account is held and the host exits 0 ({outcome})");
+    }
+
+    // The turn ended without an outcome that anyone could write. Trying again cannot help, so the stop does not use up its budget.
+    static async Task CheckLostOutcomeAsync(X509Certificate2 server, X509Certificate2 peer)
+    {
+        await using var fixture = new StopFixture { InTurn = () => throw new OutOfMemoryException("fixed fixture") };
+        await fixture.StartRoomAsync(server, peer, new StandInServer());
+        string outcome = await OutcomeAsync(fixture.RunAsync());
+        var room = await fixture.RoomAsync();
+        Check(outcome == nameof(InvalidOperationException) && fixture.Log is { Unclean: 1, Retries: 1 } && room.State is { State: PeerRoomState.Running, OpenClaim: not null },
+            $"alpha host stop with a claim that has no outcome: the stop is unsuccessful at once, and the claim is left to startup recovery ({outcome}, {fixture.Log.Retries} attempts)");
+    }
+
+    // With held, another process also holds the database when the turn ends at last.
+    static async Task CheckStopPastTheBudgetAsync(X509Certificate2 server, X509Certificate2 peer, bool held = false)
+    {
+        string label = "alpha host stop past the budget during a turn" + (held ? " that ends while another writer holds the database" : "");
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var fixture = new StopFixture { Cleanup = release.Task };
         await fixture.StartRoomAsync(server, peer, new StandInServer(), TimeSpan.FromMilliseconds(250));
@@ -174,14 +220,18 @@ internal static partial class AlphaHostChecks
         bool reported = await Task.WhenAny(fixture.Log.Failed.Task, running, Task.Delay(TimeSpan.FromSeconds(15))) == fixture.Log.Failed.Task;
         // Nothing but the turn can end this wait: the production bound is 13 minutes.
         bool kept = !running.IsCompleted;
-        release.SetResult();
+        using (var other = held ? fixture.Hold() : null)
+        {
+            release.SetResult();
+            if (held) await Task.WhenAny(fixture.Log.Retried.Task, running).WaitAsync(StopBound);
+        }
         string outcome = await OutcomeAsync(running);
         var room = await fixture.RoomAsync();
-        Check(reported && kept, "alpha host stop past the budget during a turn: the failure is reported at the deadline, and the host keeps its store while the turn settles");
+        Check(reported && kept, $"{label}: the failure is reported at the deadline, and the host keeps its store while the turn settles");
         Check(outcome == nameof(InvalidOperationException) && fixture.Log.Unclean == 1 &&
             room.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TurnUnknown, OpenClaim: null } &&
             room.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.Unknown, Reason: "runtime.cleanup_unverified" },
-            $"alpha host stop past the budget during a turn: the Unknown and its pause are durable before the failed stop ends the run ({outcome})");
+            $"{label}: the Unknown and its pause are durable before the failed stop ends the run ({outcome})");
     }
 
     // A request body that keeps arriving, fast enough for Kestrel and for much longer than the stop budget.

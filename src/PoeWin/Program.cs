@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
+using System.Runtime.ExceptionServices;
 using System.Runtime.Versioning;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -508,7 +509,11 @@ internal static class RoomsPilot
         // A stop can arrive while the host is still starting. It cancels the startup, and with it a scheduler that has already
         // started. That is a requested stop: what has started is stopped below as usual.
         try { await host.StartAsync(); }
-        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+        {
+            // The .NET host logs the cancelled startup as an error of its own.
+            Console.WriteLine("The Rooms host was stopped while it was starting. The error \"Hosting failed to start\" belongs to that stop.");
+        }
         bool stoppedWhileStarting = stopping.IsCancellationRequested;
         bool unexpectedMaintenanceStop;
         int exitCode = 0;
@@ -528,14 +533,15 @@ internal static class RoomsPilot
         finally
         {
             try { await host.StopAsync(); }
-            catch when (pump.ExecuteTask is { IsCompleted: false } settling)
+            catch when (pump is RoomsPump rooms)
             {
                 // The stop already failed and was logged at the deadline. The caller disposes the host, and with it the
-                // store, as soon as this returns: wait for the scheduler first so the provider's eventual result, its usage
-                // and its pause are recorded. Startup recovery handles a turn that outlasts the bound.
-                try { await settling.WaitAsync(settleBound ?? SettleBound); }
-                catch (TimeoutException) { Console.Error.WriteLine("Rooms scheduler did not settle its turn before exit."); }
-                catch (Exception) { /* The scheduler's own failure is secondary to the failed stop rethrown below. */ }
+                // store, as soon as this returns: wait first until the provider's eventual result, its usage and its pause
+                // are recorded, also when the database refuses them for a while. Startup recovery handles a turn that
+                // outlasts the bound.
+                using var bound = new CancellationTokenSource(settleBound ?? SettleBound);
+                if (!await rooms.FinishSettlingAsync(bound.Token))
+                    Console.Error.WriteLine("Rooms scheduler did not settle its turn before exit.");
                 throw;
             }
         }
@@ -857,25 +863,53 @@ internal static class RoomsPilot
 
     internal sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor, ILogger<PilotPump> logger) : RoomsPump(logger)
     {
+        bool recovered;
+
         public override async Task StartAsync(CancellationToken ct)
         {
-            await store.RecoverIncompleteAsync(ct);
+            await RecoverAsync(ct);
             await base.StartAsync(ct);
         }
 
+        // Once per host, before the first dispatch: later, it would settle this host's own turns as Unknown.
+        async Task RecoverAsync(CancellationToken ct)
+        {
+            if (recovered) return;
+            await store.RecoverIncompleteAsync(ct);
+            recovered = true;
+        }
+
+        protected override Task SettlePendingAsync(CancellationToken ct) => engine.SettlePendingAsync(actor, ct);
+
         // The host's downtime uses none of a paused room's budget. Written with no cancellation, so that a pause already in
-        // progress at the deadline still lands.
+        // progress at the deadline still lands. One refused room does not keep the others from being paused.
         protected override async Task PauseRunningRoomsAsync(CancellationToken budget)
         {
+            Exception? refused = null;
+            async Task Try(Func<Task> write)
+            {
+                // A refusal that can pass is worth another attempt, whatever else was refused.
+                try { await write(); }
+                catch (Exception e) when (e is not OutOfMemoryException) { if (refused is null || Final(refused)) refused = e; }
+            }
+            // A stop during startup can cancel the recovery, so it is made up for here.
+            await Try(async () => { await SettlePendingAsync(CancellationToken.None); await RecoverAsync(CancellationToken.None); });
             Guid? after = null;
             while (true)
             {
                 var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
                 foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
-                    await engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None);
-                if (page.Items.Length < RoomApi.MaxPageSize) return;
+                    await Try(async () =>
+                    {
+                        // The engine leaves a room with an open claim that nobody is running to the next startup recovery.
+                        if (!await engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None) &&
+                            (await store.GetAsync(room.RoomId, CancellationToken.None)).State == RoomState.Running)
+                            throw new ContractException(ErrorCode.InvalidState);
+                    });
+                if (page.Items.Length < RoomApi.MaxPageSize) break;
                 after = page.Items[^1].RoomId;
             }
+            if (refused is not null) ExceptionDispatchInfo.Throw(refused);
         }
 
         protected override async Task ExecuteAsync(CancellationToken ct)
