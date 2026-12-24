@@ -196,8 +196,10 @@ public sealed partial class RoomService
         int slot=schedule.Successes;
         var seat=room.Participants[slot%2];
         var purpose=slot==schedule.Regular?TurnPurpose.Synthesis:slot<2?TurnPurpose.InitialAssessment:TurnPurpose.PeerReply;
+        // The first start, however often the room was started since. The context and the turn's tool reads must stop at the same place.
+        long cutoff=schedule.FirstStart;
         ContextSnapshot context;
-        try { context=await Roundtable.Context(History(room,ct),seat.AgentId,schedule.FirstStart,purpose,room.Limits.ContextBytes); }
+        try { context=await Roundtable.Context(History(room,ct),seat.AgentId,cutoff,purpose,room.Limits.ContextBytes); }
         catch (ContractException e) when (e.Code==ErrorCode.TooLarge)
         { await SystemChange(room,RoomReasons.ContextBudget,ct); return null; }
         if (purpose==TurnPurpose.Synthesis && await RecordDissentGuide(room,context,schedule.BroadcastHistory,ct,mayAppendGuide))
@@ -208,7 +210,7 @@ public sealed partial class RoomService
         request.Validate();
         var claim=await store.ClaimAsync(request,room.Version,ct);
         if (claim.Disposition!=ClaimDisposition.Acquired) return null;
-        var turn=new ActiveTurn(room,request,schedule.FirstStart,deadline,slot+1==schedule.Slots,schedule.BroadcastHistory,new CancellationTokenSource());
+        var turn=new ActiveTurn(room,request,cutoff,deadline,slot+1==schedule.Slots,schedule.BroadcastHistory,new CancellationTokenSource());
         activeTurns.Add(roomId,turn);
         return turn;
     }

@@ -29,6 +29,7 @@ internal static class SeatToolChecks
         await Unapproved();
         await SwitchedOff();
         await WholeRoom();
+        await StartedAgain();
         await OneSeat();
         await DroppedForSize();
         await Revoked();
@@ -149,6 +150,37 @@ internal static class SeatToolChecks
         var audit = rig.Audit();
         Check(audit.Count(c => c == "session.opened") == 7 && audit.Count(c => c == "session.closed") == 7, "the audit shows seven turns opened and closed");
         Check(new Uri(turns[0].Client.Url) is { Host: "127.0.0.1", Port: not 8741 }, "the tools have a loopback port of their own");
+    }
+
+    // The second seat fails its first assessment. A pause and another start do not open the blind round to its next try.
+    static async Task StartedAgain()
+    {
+        await using var rig = await Rig.StartAsync("claude", "codex");
+        var room = await rig.Started();
+        await rig.Engine.StepAsync(rig.Owner, room, default);
+        rig.Seat = (_, _, _) => Task.FromResult(new TurnResult(TurnStatus.Failed, null, null, "provider.failure", []));
+        await rig.Engine.StepAsync(rig.Owner, room, default);
+        var assessment = (await rig.Messages(room)).Single(m => m.SenderId == rig.Seats[0].AgentId);
+        var since = await rig.Post(room, "Said while the room was paused.");
+        await rig.Command(room, RoomAction.Start);
+        int tries = 0, replies = 0;
+        rig.Seat = async (client, turn, ct) =>
+        {
+            string?[] read = [await client.ReadAsync(assessment), await client.ReadAsync(since)];
+            int held = turn.Context.Messages.Count(m => m.MessageId == assessment.MessageId || m.MessageId == since.MessageId);
+            if (turn.Purpose == TurnPurpose.InitialAssessment)
+            {
+                Check(read is [null, null] && held == 0, "a first assessment that is tried again reads neither its peer's assessment nor what was said since the first start, and its context holds neither");
+                tries++;
+            }
+            else
+            {
+                Check(read.SequenceEqual([assessment.Content, since.Content]) && held == 2, $"both are readable in reply {++replies}");
+            }
+            return Done;
+        };
+        for (int i = 0; i < 3; i++) await rig.Engine.StepAsync(rig.Owner, room, default);
+        Check(tries == 1 && replies == 2, "the room went on to its replies after the second start");
     }
 
     static async Task OneSeat()
