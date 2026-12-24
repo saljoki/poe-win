@@ -93,7 +93,7 @@ Stop at once and do not accept. Then:
 
 1. Cancel the room in the dashboard, or close the host window.
 2. Run preflight. `env.routes WARN` lists any API-key, cloud-route or proxy **variable names** set for your account or the machine, without their values. Remove them in System Properties, Environment Variables, both user and system, then sign the seats out and back in.
-3. For Antigravity, check that **AI Credit Overages** is **Never** and that **Use AI Credits** is off, then run `enrollment-check` again ([google.md](google.md#3-enrollment-check-and-record)).
+3. For Antigravity, check that **AI Credit Overages** is **Never** and that **Use AI Credits** is off, then run `PoeWin.exe rooms-provider antigravity enrollment-check <seat profile directory>` as the seat account again ([google.md](google.md#3-enrollment-check-and-record)).
 4. Compare your usage and credit pages with the values you noted before. Report any change on the release issue.
 
 ## Quotas and usage limits

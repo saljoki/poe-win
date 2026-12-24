@@ -90,6 +90,9 @@ static class Program
             }
             if (args is ["rooms-channel", ..])
                 return ChannelCommands.RunAsync(Home, args[1..]).GetAwaiter().GetResult();
+            // Read-only, and often run as a seat account, which has no access to supervisor or Rooms state.
+            if (args is ["rooms-provider", ..])
+                return ProviderCommands.Run(args[1..], Console.Out, Console.Error);
             if (args is ["rooms"])
                 return RoomsPilot.ServeAsync(Path.Combine(Home, "rooms")).GetAwaiter().GetResult();
             // Started by the seat's on-demand task as the seat account. It never opens supervisor state.

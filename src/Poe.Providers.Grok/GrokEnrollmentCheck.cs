@@ -49,7 +49,7 @@ public static class GrokEnrollmentCheck
         var findings = ImmutableArray.CreateBuilder<GrokEnrollmentFinding>();
 
         findings.Add(pin is not null && pin.WellFormed()
-            ? new("client.pin", "pass", "grok.client-pinned", "reviewed pin " + pin.Version)
+            ? new("client.pin", "pass", "grok.client-pinned", $"reviewed pin {pin.Version} is compiled in; the installed file is not examined here")
             : new("client.pin", "fail", "grok.client-not-verified", "no reviewed pin; run the pin candidate and have it reviewed"));
 
         string? profile;
@@ -85,7 +85,8 @@ public static class GrokEnrollmentCheck
     }
 
     // The enrollment record to save in the protected operator directory, for review. Returns null if anything failed, no pin
-    // is reviewed, or an attestation is not the subscription-only value.
+    // is reviewed, either review is not bound yet (containment would never match the record), or an attestation is not the
+    // subscription-only value.
     public static string? DraftRecord(GrokEnrollmentReport report, string plan, string loginMethod, bool extraUsageCredits, bool autoTopUp,
         long prepaidCreditBalanceCents, long? additionalUsageLimitCents, DateTimeOffset recordedUtc) =>
         DraftRecord(report, plan, loginMethod, extraUsageCredits, autoTopUp, prepaidCreditBalanceCents, additionalUsageLimitCents, recordedUtc,
@@ -97,7 +98,8 @@ public static class GrokEnrollmentCheck
         ArgumentNullException.ThrowIfNull(report);
         // Drafts only from a full check with no failure that passed against this very pin.
         if (!report.NoFailures || pin is null || !pin.WellFormed() || report.PinVersion != pin.Version ||
-            !report.Findings.Select(f => f.Item).Order(StringComparer.Ordinal).SequenceEqual(Items, StringComparer.Ordinal) || approvals.OwnerDecision is null || recordedUtc.Offset != TimeSpan.Zero ||
+            !report.Findings.Select(f => f.Item).Order(StringComparer.Ordinal).SequenceEqual(Items, StringComparer.Ordinal) ||
+            approvals.OwnerDecision is null || approvals.PolicyReview is null || approvals.RuntimeReview is null || recordedUtc.Offset != TimeSpan.Zero ||
             plan is not ("supergrok" or "x-premium-plus") || loginMethod != "grok-login" || extraUsageCredits || autoTopUp ||
             prepaidCreditBalanceCents != 0 || additionalUsageLimitCents is not (null or 0))
             return null;

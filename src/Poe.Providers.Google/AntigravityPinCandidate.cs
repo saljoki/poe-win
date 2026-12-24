@@ -22,7 +22,8 @@ public sealed partial record AntigravityPinCandidate(
     string? Version,
     string Sha256,
     string Sha512,
-    // "matched", "not-supplied", "invalid", "version-mismatch" or "hash-mismatch".
+    // "matched", "not-supplied", "invalid", "version-mismatch", "hash-mismatch", or "not-checked" for one supplied with an
+    // executable that was never read.
     string Manifest,
     AuthenticodeResult Signature,
     DateTimeOffset InspectedUtc,
@@ -58,18 +59,20 @@ public sealed partial record AntigravityPinCandidate(
         var refusals = ImmutableArray.CreateBuilder<string>();
         string? version = ParseVersion(versionOutput);
         if (version is null) refusals.Add("candidate.version-unreadable");
-        bool canonical = Path.IsPathFullyQualified(executable) && Path.GetFullPath(executable) == executable;
+        // On Windows also a drive-letter path, so that nothing below looks for a file on the network.
+        bool canonical = Path.IsPathFullyQualified(executable) && Path.GetFullPath(executable) == executable && (!OperatingSystem.IsWindows() || executable[1] == ':');
+        string uncompared = manifest is null ? "not-supplied" : "not-checked";
         if (!canonical || !AntigravityClientPin.CanonicalUnlinked(executable))
         {
-            refusals.Add(canonical ? "candidate.path-linked" : "candidate.path-not-absolute");
-            return new(executable, 0, version, "", "", "not-supplied", AuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
+            refusals.Add(!canonical ? "candidate.path-not-absolute" : Linked(executable) ? "candidate.path-linked" : "candidate.unreadable");
+            return new(executable, 0, version, "", "", uncompared, AuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
         }
         FileStream held;
         try { held = Reused.OperatorFile.OpenRead(executable, FileShare.Read); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             refusals.Add("candidate.unreadable");
-            return new(executable, 0, version, "", "", "not-supplied", AuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
+            return new(executable, 0, version, "", "", uncompared, AuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
         }
         using (held)
         {
@@ -97,6 +100,15 @@ public sealed partial record AntigravityPinCandidate(
                 candidate = candidate with { Refusals = ["candidate.pin-malformed"] };
             return candidate;
         }
+    }
+
+    // A link somewhere above the file, as opposed to a folder that is missing or closed to this account.
+    static bool Linked(string path)
+    {
+        for (string? dir = Path.GetDirectoryName(path); dir is not null; dir = Path.GetDirectoryName(dir))
+            try { if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return true; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return false;
     }
 
     // `agy --version` output, reduced to exactly one dotted version number. Anything longer, multi-line, or holding no
