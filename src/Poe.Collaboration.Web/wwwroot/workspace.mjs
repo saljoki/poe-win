@@ -307,8 +307,12 @@ export function initWorkspace(options = {}) {
     render();
   }
 
+  function refused(error) {
+    return error instanceof ApiError && (error.code === 'unauthorized' || error.code === 'denied');
+  }
+
   function unavailableReasonForError(error) {
-    if (error instanceof ApiError && (error.code === 'unauthorized' || error.code === 'denied')) {
+    if (refused(error)) {
       return 'Workspace authentication or authorization failed; cached artifacts, decisions, and rooms are withheld until a fresh authenticated response arrives.';
     }
     if (error instanceof ApiError && error.code === 'unavailable') {
@@ -329,7 +333,7 @@ export function initWorkspace(options = {}) {
       // malformed nested overview shapes, render failure, or transport loss until a fresh
       // authenticated overview arrives. Do not clear decisionTracker so unresolved approval
       // retry keys remain intact across outages.
-      overview = unavailableOverview(unavailableReasonForError(error));
+      overview = unavailableOverview(unavailableReasonForError(error), !refused(error));
       render();
     }
   }

@@ -14,7 +14,7 @@ public sealed record SeatHoldKey(NativeSeatProvider Provider, string AccountSid)
     public static SeatHoldKey For(SeatActivation activation)
     {
         ArgumentNullException.ThrowIfNull(activation);
-        return Create(activation.Seat.Family == NativeFamily.Claude ? NativeSeatProvider.Claude : NativeSeatProvider.Codex, activation.Seat.AccountSid);
+        return Create(NativeSeats.Provider(activation.Seat.Family), activation.Seat.AccountSid);
     }
 
     public static SeatHoldKey Create(NativeSeatProvider provider, string accountSid)

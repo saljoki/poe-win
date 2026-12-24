@@ -41,11 +41,13 @@ jobs:
         run: ./tests/Desktop/GitRoom.ps1
       - name: Run collaboration mode strategies and turn-boundary checks
         run: dotnet run --project tests/Poe.Collaboration.Engine.Tests/Modes/Poe.Collaboration.Engine.Modes.Tests.csproj -c Release
+      - name: Run memory endpoint checks
+        run: dotnet run --project tests/Poe.Collaboration.Web.Tests/Features/Memory/Poe.Collaboration.Web.Memory.Tests.csproj -c Release
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run Rooms and unified workspace client tests
-        run: node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs
+      - name: Run Rooms, unified workspace and memory client tests
+        run: node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs tests/Poe.Collaboration.Web.Tests/Features/Memory/memory-ui.test.mjs
       - name: Verify the offline project memory genesis document
         shell: pwsh
         run: ./tests/Poe.Memory.Host.Tests/CheckpointDocument.ps1

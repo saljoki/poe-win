@@ -207,7 +207,8 @@ public sealed class AntigravityAdapter : IProviderAdapter
             catch (Exception) { Latch(); return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold-unavailable"); }
         }
         if (admission != AntigravityUsageAdmission.Admitted) { return Stop(TurnStatus.UsageLimited, "antigravity.usage-hold"); }
-        bool limited = false;
+        // False from the launch until its ending is certain.
+        bool ended = true, limited = false;
         try
         {
             // The admission write took time: cancellation and the deadline are checked again, and the timeout is built
@@ -220,25 +221,30 @@ public sealed class AntigravityAdapter : IProviderAdapter
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
             try
             {
+                ended = false;
                 var result = await launcher.LaunchAsync(Effective, request, stop.Token);
                 result.Validate();
-                limited = result.Status == TurnStatus.UsageLimited;
                 // An Unknown outcome is kept as it is, whatever fired meanwhile (Amendment 3).
                 if (result.Status == TurnStatus.Unknown) return result;
+                ended = true;
+                limited = result.Status == TurnStatus.UsageLimited;
                 stop.Token.ThrowIfCancellationRequested();
                 return result;
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
-            { return Stop(cancellation.IsCancellationRequested ? TurnStatus.Cancelled : TurnStatus.TimedOut); }
+            { ended = true; return Stop(cancellation.IsCancellationRequested ? TurnStatus.Cancelled : TurnStatus.TimedOut); }
         }
         finally
         {
-            // Recorded durably; a usage-limit stop also records the hold. If the end cannot be recorded, the launch stays
+            // An uncertain ending, Unknown or a fault, may have left the client running: the launch stays unended in the store
+            // and this instance latches held, so nothing else starts until the operator has recovered the seat. Any other end
+            // is recorded durably; a usage-limit stop also records the hold. If the end cannot be recorded, the launch stays
             // recorded as begun in the store (so every later adapter is held) and this instance latches held.
             // Under the same gate as admission, so no admission decides between this End and its failure latch.
             lock (admitGate)
             {
-                try { usageHold.End(launch, limited); }
+                if (!ended) Latch();
+                else try { usageHold.End(launch, limited); }
                 catch (Exception) { Latch(); }
             }
         }

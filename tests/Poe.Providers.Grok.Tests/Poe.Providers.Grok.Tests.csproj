@@ -7,6 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Poe.Runtime.Windows.Collaboration.Tests/Steps.cs" Link="Steps.cs" />
     <ProjectReference Include="../../src/Poe.Providers.Grok/Poe.Providers.Grok.csproj" />
     <ProjectReference Include="../../src/Poe.Providers/Poe.Providers.csproj" />
     <ProjectReference Include="../../src/Poe.Contracts/Poe.Contracts.csproj" />

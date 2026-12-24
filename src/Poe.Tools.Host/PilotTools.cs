@@ -8,9 +8,10 @@ namespace Poe.Tools.Host;
 public sealed record RoomEvidence(Guid EvidenceId, Guid RoomId, Visibility Visibility, ImmutableArray<Guid> RecipientIds, string Text);
 
 /// <summary>
-/// The host's read-only sources for the pilot tool set: one message, or one evidence item, of a room, by id. C27 backs them
-/// with the room store and evidence store. They are called only with the turn's own bound room and agent; the reader still
-/// checks the id, room and visibility of whatever they return.
+/// The host's read-only sources for the pilot tool set: one message, or one evidence item, of a room, by id. No store
+/// backs them yet. They are called only with the turn's own bound room and agent; the reader still checks the id, room and
+/// visibility of whatever they return. It does not know the turn's purpose, so a source must itself leave out what the turn
+/// may not see yet.
 /// </summary>
 public interface IRoomReadSource
 {

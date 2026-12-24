@@ -186,7 +186,7 @@ Check ((ConvertTo-DrillPrintable ('a' + (U 0x202E) + 'b' + (U 7) + 'c' + (U 0xE0
 foreach ($case in @(@('a JSON Web Token','token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl'),@('a Bearer token','Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123'),
     @('access_token','{"access_token": "abc"}'),@('refresh_token','refresh_token=xyz'),@('id_token','id_token: "q"'),@('api_key','api_key = k1'),
     @('secret','client secret: s3'),@('password','PASSWORD=hunter2'),@('cookie','Cookie: session=1'),@('set-cookie','set-cookie: a=b'),
-    @('an OpenAI key','sk-abcdefghijklmnopqrstuvwxyz'),@('a GitHub token','ghp_abcdefghijklmnopqrstuvwxyz'),@('a private key','-----BEGIN RSA PRIVATE KEY-----'),@('a Google key',('AIza' + ('a' * 35))))) {
+    @('an OpenAI key','sk-abcdefghijklmnopqrstuvwxyz'),@('a GitHub token','ghp_abcdefghijklmnopqrstuvwxyz'),@('a GitHub installation token','ghs_1234567_fixture.fixture.fixture'),@('a private key','-----BEGIN RSA PRIVATE KEY-----'),@('a Google key',('AIza' + ('a' * 35))))) {
     Check ((Protect-DrillText ("line one`n" + $case[1])) -ceq (Get-DrillWithheld)) "the drill's screen withholds the whole text for $($case[0])"
 }
 Check ((Protect-DrillText 'mail owner.name+x@example.co.uk now') -ceq 'mail <email> now' -and (Protect-DrillText "no secrets here`nsecond") -ceq "no secrets here`nsecond") 'e-mail addresses become <email>; clean text passes with its newlines'

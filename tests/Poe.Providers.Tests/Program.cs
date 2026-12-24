@@ -64,6 +64,7 @@ internal static class Program
         PromptChecks.Run(Request(Registration(NativeFamily.Codex)), Check);
         ProtocolCases.Run(Check);
         await TranscriptChecks.Run(Check);
+        await MountedToolChecks.Run(Check);
         AttendedLoginChecks.Run(Check);
         Console.WriteLine($"{checks} provider checks passed");
         return 0;
@@ -101,13 +102,15 @@ internal static class Program
         }
     }
 
-    sealed class UnverifiedCleanup(Action interrupt) : ITurnLauncher
+    static TurnResult Ended(TurnStatus status,string code)=>new(status,null,null,code,[]);
+
+    sealed class Interrupted(Action interrupt,TurnResult result) : ITurnLauncher
     {
         public Task<TurnResult> LaunchAsync(AgentRegistration registration,TurnRequest request,CancellationToken cancellation)
         {
             interrupt();
             if (!cancellation.IsCancellationRequested) throw new InvalidOperationException("Fixture failed to interrupt dispatch");
-            return Task.FromResult(new TurnResult(TurnStatus.Unknown,null,null,"runtime.cleanup_unverified",[]));
+            return Task.FromResult(result);
         }
     }
 
@@ -121,14 +124,15 @@ internal static class Program
                 "--disable","goals","--disable","image_generation","--disable","hooks","--disable","sleep_tool","--disable","plugins","--disable","code_mode_host",
                 "-c","web_search=\"disabled\"","-c","tools.experimental_request_user_input.enabled=false","-c","cloud.skills.enabled=false","-c","agents.enabled=false","-c","analytics.enabled=false","-"];
         Check(NativeInvocation.Arguments(family).SequenceEqual(expectedArgs),family+" complete fixed argument vector including empty arguments");
+        // What the seat's owner must know of outlives the stop: a client that may still run, and an account at its limit.
+        foreach(var (kept,name) in new[]{(Ended(TurnStatus.Unknown,"runtime.cleanup_unverified"),"unverified job cleanup"),
+            (Ended(TurnStatus.Unknown,"runtime.io_failed"),"any other unknown outcome"),(Ended(TurnStatus.UsageLimited,"provider.usage_limited"),"a usage limit")})
         foreach(var timer in new[]{false,true})
         {
             using var caller=new CancellationTokenSource();
             var testClock=new FixtureClock();
-            var adapter=new NativeAdapter(family,r,new UnverifiedCleanup(()=>{if(timer)testClock.Expire!();else caller.Cancel();}),clock:testClock);
-            var uncertain=await adapter.InvokeAsync(turn,caller.Token);
-            Check(uncertain.Status==TurnStatus.Unknown && uncertain.DiagnosticCode=="runtime.cleanup_unverified",
-                family+" unverified job cleanup survives "+(timer?"deadline":"caller cancellation"));
+            var adapter=new NativeAdapter(family,r,new Interrupted(()=>{if(timer)testClock.Expire!();else caller.Cancel();},kept),clock:testClock);
+            Check(await adapter.InvokeAsync(turn,caller.Token)==kept,family+" "+name+" survives "+(timer?"deadline":"caller cancellation"));
         }
         foreach (var (name,reg,request,paid,expected,health) in new (string,AgentRegistration,TurnRequest,bool,TurnStatus,ProviderHealth)[]{
             ("permitted fixture",r,turn,false,TurnStatus.Success,ProviderHealth.Ready),
