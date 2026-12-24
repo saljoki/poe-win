@@ -149,10 +149,14 @@ var usage = await Run(Script(m => L(Err(m["id"]!, "You have reached your weekly 
 foreach (var (message, data, status) in new (string, JsonNode?, TurnStatus)[] {
     ("Weekly usage limit reached. Login to grok.com to buy credits", null, TurnStatus.UsageLimited), ("usage limit reached for the authorized account", null, TurnStatus.UsageLimited),
     ("Please login to use your weekly credits", null, TurnStatus.UsageLimited), ("Please login", null, TurnStatus.AuthRequired), ("You reached your usage limit", "HALF", TurnStatus.UsageLimited), ("Internal error", "HALF", TurnStatus.Unknown), ("Internal error", "usage limit reached", TurnStatus.UsageLimited),
-    ("Internal error", new JsonObject { ["details"] = "not authorized", ["retry"] = 3 }, TurnStatus.AuthRequired), ("Internal error", new JsonObject { ["details"] = new JsonArray(1) }, TurnStatus.Failed) })
+    ("Internal error", new JsonObject { ["details"] = "weekly pool used up", ["retry"] = 3 }, TurnStatus.UsageLimited), ("Internal error", "error sending request for url (https://auth.example/token)", TurnStatus.Failed), ("Internal error", new JsonObject { ["details"] = new JsonArray(1) }, TurnStatus.Failed) })
 {
     var (told, _) = await Run(Script(m => { var error = Err(m["id"]!, message); error["error"]!["data"] = data?.DeepClone(); return L(error).Select(line => line.Replace("HALF", "\\ud800")); }));
     Check(told.Status == status && told.Answer is null, $"the error '{message}' with the data {data?.ToJsonString() ?? "none"} is {status} ({told.Status})");
+}
+{
+    var (told, _) = await Run(Script(m => { var error = Err(m["id"]!, "exceeded"); error["error"]!["code"] = -32003; return L(error); }));
+    Check(told.Status == TurnStatus.UsageLimited, $"the code for an exceeded quota is a usage limit whatever the message says ({told.Status})");
 }
 Check(usage.Result is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-limit" } && usage.Sent.Count(x => M(x) == "session/prompt") == 1,
     "a usage-limit stop is UsageLimited after one prompt, with no retry or other billing route");

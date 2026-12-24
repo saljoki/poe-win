@@ -36,13 +36,15 @@ public static class GrokAcp
 
     static TurnResult Stop(TurnStatus status, string? code) => new(status, null, null, code, []);
 
+    static readonly string[] LimitWords = ["usage limit", "rate limit", "quota", "weekly", "credits"];
+    static bool NamesLimit(string text) => LimitWords.Any(word => text.Contains(word, StringComparison.OrdinalIgnoreCase));
+
     // Classifies an error's text into a fixed code, never echoing it (it may hold account details). A limit comes first: its message can name the
     // login as the way to buy more, and a hold too many costs less than one too few.
     internal static TurnResult Classify(string? message, bool afterPrompt)
     {
         string text = (message ?? "").ToLowerInvariant();
-        if (text.Contains("usage limit") || text.Contains("rate limit") || text.Contains("quota") || text.Contains("weekly") || text.Contains("credits"))
-            return Stop(TurnStatus.UsageLimited, "grok.usage-limit");
+        if (NamesLimit(text)) return Stop(TurnStatus.UsageLimited, "grok.usage-limit");
         if (text.Contains("auth") || text.Contains("sign in") || text.Contains("login") || text.Contains("unauthorized"))
             return Stop(TurnStatus.AuthRequired, "grok.auth");
         return Stop(TurnStatus.Failed, afterPrompt ? "grok.turn-error" : "grok.setup-error");
@@ -110,7 +112,7 @@ public static class GrokAcp
                 return Refused("grok.stream-closed");
             }
             // Only an agent that was asked to stop can confirm it.
-            return Ending(session, answer, stopped, answer?.StopReason == "cancelled" && await session.Asked());
+            return Ending(session, answer, stopped, answer is { StopReason: "cancelled" } own && await session.Asked(own.Requests));
         }
         catch (AcpStreamException e) { return Stop(session.Prompted ? TurnStatus.Unknown : TurnStatus.Failed, session.Violation ?? e.Code); }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -171,8 +173,8 @@ public static class GrokAcp
     sealed class AcpStreamException(string code) : Exception(code) { public string Code { get; } = code; }
 
     // What a turn needs from an answer to one of its calls. Every answer is untrusted: a member of another type or shape is missing here, and
-    // one that cannot be decoded at all throws, for the reader to refuse as malformed.
-    internal readonly record struct Reply(string? Error, int? Version = null, string? SessionId = null, string? Model = null, string? StopReason = null)
+    // one that cannot be decoded at all throws, for the reader to refuse as malformed. Requests: those to stop that came before it.
+    internal readonly record struct Reply(string? Error, int? Version = null, string? SessionId = null, string? Model = null, string? StopReason = null, Task? Requests = null)
     {
         internal static Reply Decode(JsonObject message)
         {
@@ -182,8 +184,9 @@ public static class GrokAcp
             {
                 // The ACP crate for Rust calls every internal error the same and puts its text in data. It has one code for a used-up quota:
                 // https://docs.rs/agent-client-protocol/latest/agent_client_protocol/struct.Error.html
-                string said = Whole(error["code"]) == -32003 ? "quota" : error["message"]?.ToString() ?? "error";
-                return new(Classify(said, false).Status == TurnStatus.UsageLimited ? said : said + " " + error["data"]?.ToJsonString());
+                // Only a limit counts there. "auth" can be part of any address.
+                string said = error["message"]?.ToString() ?? "error";
+                return new(Whole(error["code"]) == -32003 || !NamesLimit(said) && NamesLimit(error["data"]?.ToJsonString() ?? "") ? "quota" : said);
             }
             var result = message["result"] as JsonObject;
             static string? Text(JsonNode? node) => node is JsonValue value && value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : null;
@@ -207,10 +210,9 @@ public static class GrokAcp
         readonly Task? gone;
         // Ends once every session/cancel so far has been written or could not be: null before the first.
         Task? requests;
-        // Whether the prompt had been sent, and requests, as the last read returned; as the read did that began the current line; and the
-        // requests of the line that answered the prompt. What the agent wrote before the client did something is no reply to that.
+        // Whether the prompt had been sent, and requests, as the last read returned, and as the read did that began the current line. What the
+        // agent wrote before the client did something is no reply to that.
         (bool Prompted, Task? Requests) atRead, atLine;
-        Task? before;
         // Set by the first that was written.
         readonly TaskCompletionSource asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         // Refusals that the agent has not taken yet.
@@ -317,7 +319,7 @@ public static class GrokAcp
 
         // Whether the agent, which answered the prompt with cancelled, had been asked to stop. A request that it has read has been written, or is
         // about to be.
-        internal async Task<bool> Asked()
+        internal async Task<bool> Asked(Task? before)
         {
             if (before is null) return false;
             await Task.WhenAny(asked.Task, before, Task.Delay(LateAnswer));
@@ -410,12 +412,11 @@ public static class GrokAcp
                 // A response to one of this client's calls.
                 if (idNode!.GetValueKind() != JsonValueKind.Number || !idNode.AsValue().TryGetValue(out int id)) throw new AcpStreamException("grok.malformed");
                 // Decoded while the call still waits, so that an answer that cannot be decoded ends the turn like any other malformed line.
-                var reply = Reply.Decode(message);
+                var reply = Reply.Decode(message) with { Requests = atLine.Requests };
                 TaskCompletionSource<Reply>? done;
                 lock (waiting)
                 {
                     waiting.Remove(id, out done);
-                    if (done is not null && id == prompting) before = atLine.Requests;
                     // Known before the next line is read: an update for the new session can be right behind.
                     if (done is not null && id == opening && reply.SessionId is { Length: > 0 and <= 256 } sessionId) SessionId = sessionId;
                 }

@@ -46,8 +46,8 @@ public static class AntigravityStream
 
     public static string ClassifyFailure(string diagnostics)
     {
-        // The overnight host's general classification (PoeWin.ProviderStop.Classify), and what this CLI says besides. A limit comes first: its message
-        // can name the sign-in as the way to more, and a hold too many costs less than one too few.
+        // The overnight host's general classification (PoeWin.ProviderStop.Classify), and what this CLI says besides. A limit comes first, as
+        // there: its message can name the sign-in as the way to more, and a seat in Rooms must be held for it.
         if (new[] { "RESOURCE_EXHAUSTED", "rate limit", "usage limit", "quota exceeded", "too many requests" }.Any(x => diagnostics.Contains(x, StringComparison.OrdinalIgnoreCase))) return "limit";
         if (diagnostics.Contains("UNAUTHENTICATED", StringComparison.OrdinalIgnoreCase)
             || diagnostics.Contains("not authenticated", StringComparison.OrdinalIgnoreCase)

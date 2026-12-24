@@ -105,7 +105,7 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 | Any `tool_call` update | The turn fails `provider.tool_call` and the client sends `session/cancel` at once |
 | `fs/*`, `terminal/*` or any other agent request | Refused with JSON-RPC `-32601`; the turn fails `provider.tool_call` |
 | An update for another session, or one before `session/new` is answered | Failed `grok.foreign-session`. An update right behind that answer already belongs to the session |
-| Auth or usage-limit errors | AuthRequired `grok.auth` / UsageLimited `grok.usage-limit`, classified by the error's message, its `data` and the ACP code `-32003` (quota exceeded), without echoing any of them. One that names both a limit and the sign-in is a limit. One prompt, no retry, no other billing route |
+| Auth or usage-limit errors | AuthRequired `grok.auth` / UsageLimited `grok.usage-limit`, classified by words anywhere in the error's message, without echoing it. One that names both a limit and the sign-in is a limit. A limit is also found in the error's `data` and by the ACP code `-32003` (quota exceeded). One prompt, no retry, no other billing route |
 | Malformed output, an over-long line, a repeated key or a string that is not valid UTF-16 in what this client reads, or end of stream | Before the prompt: Failed. After the prompt: Unknown. Either at once, also when it is in an answer to one of this client's own calls |
 | A `result` that is not an object, or a `protocolVersion` that is not exactly the integer 1 | `initialize` / `session/new`: Failed `grok.setup.protocol-version` / `grok.setup.session`. `session/prompt`: Unknown `grok.unknown-stop`. Never an exception |
 | An agent that has not stopped 5 s after a `session/cancel` for any row above | The turn ends Unknown with that row's code. A host cancellation in that time starts the 5 s anew |
@@ -292,7 +292,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 503 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 505 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;
