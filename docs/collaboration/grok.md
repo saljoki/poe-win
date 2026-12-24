@@ -106,15 +106,16 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 | `fs/*`, `terminal/*` or any other agent request | Refused with JSON-RPC `-32601`; the turn fails `provider.tool_call` |
 | An update for another session | Failed `grok.foreign-session` |
 | Auth or usage-limit errors | AuthRequired `grok.auth` / UsageLimited `grok.usage-limit`, classified without echoing the message; one prompt, no retry, no other billing route |
-| Malformed output, an over-long line, a string that is not valid UTF-16, or end of stream | Before the prompt: Failed. After the prompt: Unknown |
+| Malformed output, an over-long line, a repeated key or a string that is not valid UTF-16 in what this client reads, or end of stream | Before the prompt: Failed. After the prompt: Unknown. Either at once, also when it is in an answer to one of this client's own calls |
 | A `result` that is not an object, or a `protocolVersion` that is not exactly the integer 1 | `initialize` / `session/new`: Failed `grok.setup.protocol-version` / `grok.setup.session`. `session/prompt`: Unknown `grok.unknown-stop`. Never an exception |
 | An agent that has not stopped 5 s after a `session/cancel` for any row above | The turn ends Unknown with that row's code |
 | A usage limit that answers the prompt after a tool or protocol violation above | Unknown with that row's code, so that the seat is held, whether or not the host cancelled as well |
-| Host cancellation before the prompt | Cancelled. The client first waits up to 2 s for the answer to its open setup call: if that names a usage limit, the turn is UsageLimited `grok.usage-limit` |
+| Host cancellation before the prompt | Cancelled, and no prompt is sent, also if the last setup answer is already in. Once the prompt is being written, the next row applies. The client first waits up to 2 s for the answer to its open setup call: if that names a usage limit, the turn is UsageLimited `grok.usage-limit` |
 | Host cancellation after the prompt | `session/cancel`. An agent that confirms it with `cancelled` (an object result, no error) is Cancelled. So is one whose turn had meanwhile ended by itself (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`); a late answer is dropped. An error that names a usage limit is UsageLimited `grok.usage-limit`, so that the adapter records the hold. Any other reply, or none within 5 s, is Unknown `grok.cancel-unconfirmed` |
 | Host cancellation of an agent that has already gone | It cannot be asked, but what it had said is read. The row above applies, except that `cancelled` confirms nothing then: Unknown `grok.cancelled-unrequested`. If it said nothing more, the turn is Unknown `grok.no-result` |
 | Host cancellation when the answer to the prompt had already been read | The answer decides, as without a cancellation |
 | Host cancellation, or end of stream, after a tool or protocol violation | The violation's code is kept: Failed if the stop was confirmed or came before the prompt, Unknown otherwise. Never Cancelled. A usage limit that answers a setup call is still UsageLimited |
+| A tool or protocol violation by an agent that has already gone | It cannot be refused or asked to stop, but the rest of what it said is still read and decides as above. An answer to the prompt leaves the turn Failed. A usage limit does not, and neither does `cancelled`, which nobody asked for: both are Unknown |
 
 ## Adapter (`GrokAdapter`)
 
@@ -289,7 +290,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 410 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 437 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;

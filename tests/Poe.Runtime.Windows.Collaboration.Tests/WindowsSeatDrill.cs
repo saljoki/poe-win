@@ -58,12 +58,13 @@ internal static class WindowsSeatDrill
         FixtureAccount.RequireStandaloneMachine();
     }
 
-    internal static void RunScratch()
+    internal static async Task RunScratch()
     {
         using var identity=WindowsIdentity.GetCurrent();
         RequireDisposable(identity);
-        ScratchReplacement(identity.User!);
-        ScratchReadOnly(identity.User!);
+        await ScratchReplacement(identity.User!);
+        await ScratchReadOnly(identity.User!);
+        await ScratchInUse(identity.User!);
     }
 
     internal static async Task Run()
@@ -199,7 +200,7 @@ internal static class WindowsSeatDrill
     }
 
     // A client may leave read-only entries, as Git does for its objects. They must not leave the seat's cleanup unverified.
-    static void ScratchReadOnly(SecurityIdentifier sid)
+    static async Task ScratchReadOnly(SecurityIdentifier sid)
     {
         string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PoeSeatScratchFixture-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(parent);
@@ -217,7 +218,7 @@ internal static class WindowsSeatDrill
             var rules=new FileInfo(denied).GetAccessControl();
             rules.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.WriteAttributes,AccessControlType.Deny));
             new FileInfo(denied).SetAccessControl(rules);
-            lease.Remove();
+            await lease.RemoveAsync();
             Program.Require(!Directory.Exists(lease.Path),"cleanup removes read-only files, a read-only folder and a file that refuses attribute writes");
             Program.Require(File.ReadAllText(outside)=="fixture" && (File.GetAttributes(outside)&FileAttributes.ReadOnly)!=0,
                 "a read-only file outside the scratch keeps its content and its attribute when its link inside is removed");
@@ -231,7 +232,92 @@ internal static class WindowsSeatDrill
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)] static extern bool CreateHardLinkW(string link,string existing,nint security);
 
-    static void ScratchReplacement(SecurityIdentifier sid)
+    // What Windows or a scanner still holds for a moment is removed once it lets go, and what stays held leaves the cleanup unproven. The first
+    // attempt runs before RemoveAsync returns, so a removal that is still going has met the holder.
+    static async Task ScratchInUse(SecurityIdentifier sid)
+    {
+        string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PoeSeatScratchFixture-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(parent);
+        try
+        {
+            using(var lease=SeatJob.ScratchLease.Create(parent,sid))
+            {
+                string file=Path.Combine(lease.Path,"file.txt");
+                File.WriteAllText(file,"fixture");
+                Task removal;
+                bool waited;
+                using(File.Open(file,FileMode.Open,FileAccess.Read,FileShare.Read))
+                {
+                    removal=lease.RemoveAsync();
+                    waited=!removal.IsCompleted;
+                }
+                await removal;
+                Program.Require(waited && !Directory.Exists(lease.Path),"cleanup waits for a file that is held without delete sharing, and removes the scratch once it is released");
+            }
+            using(var lease=SeatJob.ScratchLease.Create(parent,sid))
+            {
+                string file=Path.Combine(lease.Path,"file.txt");
+                File.WriteAllText(file,"fixture");
+                int code=0;
+                var since=Stopwatch.StartNew();
+                using(File.Open(file,FileMode.Open,FileAccess.Read,FileShare.Read))
+                    try {await lease.RemoveAsync();}
+                    catch(Win32Exception e){code=e.NativeErrorCode;}
+                var took=since.Elapsed;
+                Program.Require(code==32 && took>=SeatEnding.ReleaseGrace && File.ReadAllText(file)=="fixture",
+                    $"cleanup gives up on a file that stays held, after {took.TotalSeconds:0.0} s, with Win32 {code} and the file untouched");
+                await lease.RemoveAsync();
+            }
+            using(var lease=SeatJob.ScratchLease.Create(parent,sid))
+            {
+                // A process that is ended lets go of its current directory only when Windows has torn it down.
+                using var process=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"cmd.exe")) {UseShellExecute=false,
+                    RedirectStandardInput=true,RedirectStandardOutput=true,WorkingDirectory=lease.Path,ArgumentList={"/d","/q","/k","echo","ready"}})??throw new IOException("No fixture process");
+                Task removal;
+                bool waited;
+                try
+                {
+                    if(await process.StandardOutput.ReadLineAsync()!="ready")throw new InvalidDataException("The fixture process did not start");
+                    removal=lease.RemoveAsync();
+                    waited=!removal.IsCompleted;
+                }
+                finally {process.Kill();}
+                await removal;
+                Program.Require(waited && !Directory.Exists(lease.Path),"cleanup waits for a scratch that is a process's current directory, and removes it once that process has ended");
+            }
+            using(var lease=SeatJob.ScratchLease.Create(parent,sid))
+            {
+                // The holder lets go of a scratch that is not the original any more. The next attempt finds that out before it deletes anything.
+                string moved=Path.Combine(parent,"original");
+                File.WriteAllText(Path.Combine(lease.Path,"original.txt"),"original");
+                Directory.Move(lease.Path,moved);
+                Directory.CreateDirectory(lease.Path);
+                File.WriteAllText(Path.Combine(lease.Path,"replacement.txt"),"replacement");
+                Task removal;
+                bool waited,refused=false;
+                using(var held=CreateFileW(lease.Path,0x81,(uint)FileShare.ReadWrite,0,3,0x02000000,0))
+                {
+                    if(held.IsInvalid)throw new Win32Exception(Marshal.GetLastWin32Error(),"Could not hold the replacement scratch");
+                    removal=lease.RemoveAsync();
+                    waited=!removal.IsCompleted;
+                }
+                try {await removal;}
+                catch(InvalidDataException){refused=true;}
+                Program.Require(waited && refused && File.ReadAllText(Path.Combine(moved,"original.txt"))=="original" &&
+                    File.ReadAllText(Path.Combine(lease.Path,"replacement.txt"))=="replacement","cleanup checks the kernel identity again on every attempt, and leaves both the original and its replacement");
+                Directory.Delete(moved,true);Directory.Delete(lease.Path,true);
+            }
+        }
+        finally
+        {
+            // Only a failed cleanup leaves a folder here, and it stays on the disposable runner.
+            if(!Directory.EnumerateDirectories(parent).Any())Directory.Delete(parent,true);
+        }
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string path,uint access,uint share,nint security,uint disposition,uint flags,nint template);
+
+    static async Task ScratchReplacement(SecurityIdentifier sid)
     {
         string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "PoeSeatScratchFixture-"+Guid.NewGuid().ToString("N"));
@@ -257,7 +343,7 @@ internal static class WindowsSeatDrill
                 Directory.CreateDirectory(lease.Path);
                 File.WriteAllText(Path.Combine(lease.Path,"replacement.txt"),"replacement");
                 bool refused=false;
-                try {lease.Remove();}
+                try {await lease.RemoveAsync();}
                 catch(InvalidDataException){refused=true;}
                 Program.Require(refused && File.ReadAllText(Path.Combine(moved,"original.txt"))=="original" &&
                     File.ReadAllText(Path.Combine(lease.Path,"replacement.txt"))=="replacement",
@@ -276,8 +362,10 @@ internal static class WindowsSeatDrill
         finally {Directory.Delete(parent);}
     }
 
-    // Process count, peak job bytes, managed-policy source index (0 for none) and its state.
-    const int MetricsFrame=20;
+    // Process count, peak job bytes, managed-policy source index (0 for none) and its state, then the step that left the cleanup unproven
+    // (padded) and its Win32 code.
+    const int MetricsFrame=20+StepChars+4,StepChars=48;
+    static string Cleanup(byte[] frame)=>Encoding.ASCII.GetString(frame,20,StepChars).Trim() is {Length:>0} step?$"{step}, Win32 {BitConverter.ToInt32(frame,20+StepChars)}":"every step proven";
     static (string? Reason,ManagedSourceState State) PolicyReason(byte[] frame)
     {
         int index=BitConverter.ToInt32(frame,12);
@@ -346,19 +434,20 @@ internal static class WindowsSeatDrill
         File.WriteAllText(handleNote,inheritable.DangerousGetHandle().ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture));
         SeatMetrics? sample=null;
         ManagedPolicyFinding? policy=null;
+        SeatCleanup? unproven=null;
         try
         {
             if(other!=null)
             {
                 var claimed=observation.TestWrongSid?other.Seat with {AccountSid=observation.OtherSid}:other.Seat;
                 await SeatBroker.ServeContainedAsync(ticket,other.HostSid,other.Seat,new RoomPrompt(_=>false),
-                    (text,ct)=>SeatJob.RunContainedAsync(claimed,other.Client(),text,ct,value=>sample=value),CancellationToken.None);
+                    (text,ct)=>SeatJob.RunContainedAsync(claimed,other.Client(),text,ct,value=>sample=value,step=>unproven??=step),CancellationToken.None);
                 return 0;
             }
             var enrollment=native!;
             var jobSeat=observation.TestWrongSid?enrollment.Seat with {AccountSid=observation.OtherSid}:enrollment.Seat;
             await SeatBroker.ServeFixtureAsync(ticket,enrollment.HostSid,enrollment.Seat,new RoomPrompt(_=>false),
-                (text,tools,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value,finding=>policy=finding,tools:tools),CancellationToken.None);
+                (text,tools,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value,finding=>policy=finding,tools:tools,unproven:step=>unproven??=step),CancellationToken.None);
             return 0;
         }
         finally
@@ -368,7 +457,9 @@ internal static class WindowsSeatDrill
             writer.Write(sample?.ProcessCount??0);writer.Write(sample?.PeakJobBytes??0);
             // The internal managed-policy reason stays on this drill pipe; the room sees only the public code.
             writer.Write(policy==null?0:ManagedPolicy.Sources.IndexOf(policy.Source)+1);
-            writer.Write((int)(policy?.State??ManagedSourceState.Absent));writer.Flush();
+            writer.Write((int)(policy?.State??ManagedSourceState.Absent));
+            // So does the step that left the cleanup unproven.
+            writer.Write(Encoding.ASCII.GetBytes((unproven?.Step??"").PadRight(StepChars)[..StepChars]));writer.Write(unproven?.Code??0);writer.Flush();
         }
     }
 
@@ -478,8 +569,22 @@ internal static class WindowsSeatDrill
             var result=await execution.WaitAsync(timeout.Token);
             var (expected,code)=seat.Contained is {} client?ContainedDrill.Expected(client,mode):
                 (mode switch{"complete" or "tools"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,"limit"=>TurnStatus.UsageLimited,_=>TurnStatus.TimedOut},null);
-            Program.Require(result.Status==expected && (code==null || result.DiagnosticCode==code) && (expected!=TurnStatus.Success || (mounted?result.Answer!.Contains(DrillTools.Text):result.Answer=="synthetic seat response")),
-                $"{seat.Name}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"}), expected {expected}");
+            bool returned=result.Status==expected && (code==null || result.DiagnosticCode==code) && (expected!=TurnStatus.Success || (mounted?result.Answer!.Contains(DrillTools.Text):result.Answer=="synthetic seat response"));
+            byte[] sample=new byte[MetricsFrame];
+            string cleanup="";
+            if(!returned)
+            {
+                // The worker reports at the end of its turn, so what went wrong is known by now, or soon.
+                try
+                {
+                    using var soon=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    await measured.WaitAsync(soon.Token);
+                    await measure.ReadExactlyAsync(sample,soon.Token);
+                    cleanup="; cleanup: "+Cleanup(sample);
+                }
+                catch(Exception e) when(e is IOException or OperationCanceledException){cleanup="; no report from the worker";}
+            }
+            Program.Require(returned,$"{seat.Name}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"}), expected {expected}{cleanup}");
             if(tools!=null)Program.Require(tools.Reads==1 && await tools.LastTokenStatus()==401,
                 $"{seat.Name}/{mode}: the seat's own account read one room message through the broker, and its token is dead once the turn has ended");
             Program.Require(!ScratchPresent(),$"{seat.Name}/{mode}: own reported scratch removed before profile retirement");
@@ -487,7 +592,7 @@ internal static class WindowsSeatDrill
                 Program.Require(WaitForSingleObject(first,0)==0 && WaitForSingleObject(descendant,0)==0,
                     $"{seat.Name}/{mode}: confirmed exit of both independently pinned process handles");
             await measured.WaitAsync(timeout.Token);
-            byte[] sample=new byte[MetricsFrame];await measure.ReadExactlyAsync(sample,timeout.Token);
+            await measure.ReadExactlyAsync(sample,timeout.Token);
             uint count=BitConverter.ToUInt32(sample);long peak=BitConverter.ToInt64(sample,4);
             Program.Require(count>=(complete?1:2) && peak>0 && PolicyReason(sample).Reason==null,
                 $"{seat.Name}/{mode}: total processes={count}, peak job memory={peak} bytes, no managed policy finding");

@@ -127,14 +127,16 @@ Each host has only its own outcome mapping:
 Rules that now apply to both:
 - `init` must list no tools.
 - A session that started and ended without a result is never a provider stop, whatever stderr says, because it may already have run.
+- A sign-in or quota stop that the result reports decides, also when more output follows it. Overnight, that defers the provider instead of failing the attempt.
+- A last line that was cut off says nothing. Overnight, that changes only the reason of the setup stop or failed turn.
 
-The overnight suite (`tests/PoeWin.Tests`) covers both rules. Its checks fail against the earlier overnight reader.
+The overnight suite (`tests/PoeWin.Tests`) covers the first two rules. Its checks for them fail against the earlier overnight reader. The parity scenarios cover the other two.
 
-**Parity:** `tests/Poe.Providers.Google.Tests` runs the overnight adapter, through reflection, against a stub CLI that accepts only the shared vector. The Rooms transcript must agree on all 49 scenarios.
+**Parity:** `tests/Poe.Providers.Google.Tests` runs the overnight adapter, through reflection, against a stub CLI that accepts only the shared vector. The Rooms transcript must agree on all 60 scenarios.
 
 **Compiled, not copied, in this package's own namespace.** `AntigravityProfile.cs` and `OperatorFile.cs` are the overnight sources, compiled into `Poe.Providers.Google.Reused` by a build step that rewrites only the file-scoped `namespace PoeWin;` line (the build fails unless each file declares exactly that line once). This package therefore defines no internal `PoeWin.*` type, so the C27 composition root can reference it together with the Grok package, or compile the overnight files itself, without CS0433/CS0436.
 
-**Overnight regression guard.** The overnight path is unchanged. The suite pins the shared vector, `--settings` document, stdin event and environment allow-list byte for byte as on `main` at `a35bc5c`, checks that the overnight assembly still defines its own `PoeWin.AntigravityProfile` and `PoeWin.OperatorFile`, and runs the overnight and reused profile checks on the same profiles (clean, credits on, Cloud project, ADC on and off, hooks, legacy settings, skills), which must decide identically.
+**Overnight regression guard.** Apart from the rules above, the overnight path is unchanged. The suite pins the shared vector, `--settings` document, stdin event and environment allow-list byte for byte as on `main` at `a35bc5c`, checks that the overnight assembly still defines its own `PoeWin.AntigravityProfile` and `PoeWin.OperatorFile`, and runs the overnight and reused profile checks on the same profiles (clean, credits on, Cloud project, ADC on and off, hooks, legacy settings, skills), which must decide identically.
 
 ## The turn
 
@@ -151,15 +153,17 @@ The overnight suite (`tests/PoeWin.Tests`) covers both rules. Its checks fail ag
 | CLI behaviour | TurnResult |
 | --- | --- |
 | `init` confirms the pinned model, the turn directory and `strict`; text-only steps; `SUCCESS` with a non-empty answer within 16 KiB; exit 0 | Success, with usage when `total_tokens` reconciles the counters, otherwise null |
-| Sign-in or quota stop (result error or stderr; before or after init) | AuthRequired / UsageLimited |
+| Sign-in or quota stop in the result, whatever follows it | AuthRequired / UsageLimited |
+| Sign-in or quota stop on stderr, when no session has started, or beside a failed result or a non-zero exit after a result | AuthRequired / UsageLimited |
 | Mismatch before init (model, directory, permissions, a tool list that is missing, malformed or not empty, malformed output, non-UTF-8, unknown event, no result) | Failed `antigravity.setup.*`. Nothing reached the model |
-| Tool, subagent or tool-info activity after init | Failed `provider.tool_call` |
-| Malformed output, extra data after the result, an error result, or a non-zero exit after a result | Failed `antigravity.turn.*` |
+| Tool, subagent or tool-info activity after init | Failed `provider.tool_call`, whatever stderr says. The CLI is ended there and nothing after it is read. If it was at its quota, the next turn meets that and holds the seat then. Nothing is paid for, because paid credits are switched off at launch |
+| Malformed output or extra data after the result, whatever stderr says; any other error result, or a non-zero exit after a result | Failed `antigravity.turn.*` |
+| A last line without its newline | It counts if it is a complete record. If it cannot be read, it was cut off, and the turn ends as if it had not been written. After a result it is extra data like any other |
 | Session started, no result (whatever stderr says) | **Unknown** `antigravity.no-result` |
 
 Diagnostic codes are fixed strings. Neither the CLI's error text nor its native conversation ID reaches the result. The public `AntigravityReading` keeps the error text internal: it can be classified, but it is not a public member and is not in `ToString`. A stop carries only a fixed code.
 
-A turn that is cancelled or runs out of time is still read to its end. The launcher ends the CLI at once, which ends both pipes, and the transcript reads what they still hold, whether or not it had been read before the stop. The table above is then applied once, to all of it. Two results are returned. After `UsageLimited` the adapter records the hold. After `Unknown` it leaves the launch unended, so the seat stays held until the operator has recovered it. Anything else ends as cancelled. So does a turn that the CLI had not ended itself: when it still ran, had reported no result, and its output was neither broken nor seen to end before the stop, the session could have gone on, whatever stderr says. An answer from a CLI that had not exited is no quota stop either. The launcher bounds the wait: a process whose end it cannot establish is Unknown (`runtime.cleanup_unverified`), as for the other seats.
+A turn that is cancelled or runs out of time is still read to its end. The launcher ends the CLI at once, which ends both pipes, and the transcript reads what they still hold, whether or not it had been read before the stop. The table above is then applied once, to all of it. Two results are returned. After `UsageLimited` the adapter records the hold. After `Unknown` it leaves the launch unended, so the seat stays held until the operator has recovered it. Anything else ends as cancelled. So does a turn that the CLI had not ended itself: when it still ran, had reported no result, and its output was neither broken nor seen to end before the stop, the session could have gone on, whatever stderr says. A line that only the stop cut short does not count as broken. An answer from a CLI that had not exited is no quota stop either. The launcher bounds the wait: a process whose end it cannot establish is Unknown (`runtime.cleanup_unverified`), as for the other seats.
 
 - **Usage.** The reference does not say whether input includes cache reads or whether output includes thinking. Its own streaming example includes both: input 10,418 plus output 589 gives total 11,007, with thinking 551 and cache-read 8,113 already counted. So each way of counting is tried against `total_tokens`, and usage is reported only when every reading that reconciles gives the same result. The contract's input includes cache reads, and thinking counts as output. That example gives input 10,418 and output 589. A reading that counts thinking inside output needs thinking no larger than output, and one that counts cache reads inside input needs cache-read no larger than input. A counter that is present but invalid makes usage unknown, and a missing optional counter is zero. A failed result reports its usage whether or not it carries an error detail.
 
@@ -342,9 +346,9 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 421 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 452 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
 
-- parity with the overnight adapter on 49 scenarios, plus the vector and settings;
+- parity with the overnight adapter on 60 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;
 - invocation, settings and environment;
 - profile refusals for every paid setting, MCP and hooks files, and a non-empty turn directory;

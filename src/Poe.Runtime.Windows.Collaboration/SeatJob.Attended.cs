@@ -16,13 +16,14 @@ namespace Poe.Runtime.Windows.Collaboration;
 // process and memory limits, attestation before resume, bounded output, and termination of the whole tree on every path.
 // What it cannot keep: a separate account. desktop-providers.md lists the residual risks of same-user execution.
 [SupportedOSPlatform("windows")]
-internal sealed class WindowsAttendedRunner(bool ordinaryTokenOnly = true) : IAttendedRunner
+internal sealed class WindowsAttendedRunner(bool ordinaryTokenOnly = true, Action<SeatCleanup>? unproven = null) : IAttendedRunner
 {
-    // ordinaryTokenOnly is false only in the elevated CI drill, which then proves the process mechanics, not the token rule.
+    // ordinaryTokenOnly is false only in the elevated CI drill, which then proves the process mechanics, not the token rule. Only that drill
+    // gives unproven.
     public Task<AttendedProbeOutput> ProbeAsync(AttendedLaunch launch, CancellationToken cancellation) =>
-        SeatJob.AttendedProbeAsync(launch, ordinaryTokenOnly, cancellation);
+        SeatJob.AttendedProbeAsync(launch, ordinaryTokenOnly, unproven, cancellation);
     public Task<TurnResult> TurnAsync(AttendedLaunch launch, CancellationToken cancellation) =>
-        SeatJob.AttendedTurnAsync(launch, ordinaryTokenOnly, cancellation);
+        SeatJob.AttendedTurnAsync(launch, ordinaryTokenOnly, unproven, cancellation);
 }
 
 [SupportedOSPlatform("windows")]
@@ -82,13 +83,13 @@ internal static partial class SeatJob
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException) { return false; }
     }
 
-    internal static async Task<AttendedProbeOutput> AttendedProbeAsync(AttendedLaunch launch, bool ordinary, CancellationToken cancel)
+    internal static async Task<AttendedProbeOutput> AttendedProbeAsync(AttendedLaunch launch, bool ordinary, Action<SeatCleanup>? unproven, CancellationToken cancel)
     {
         if (launch.Kind != AttendedLaunchKind.Probe || launch.Input.Length != 0 || !launch.Arguments.SequenceEqual(AttendedLoginProbe.Arguments(launch.Family)))
             throw new ArgumentException("Not a probe launch");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(AttendedProbeSeconds));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancel, timeout.Token);
-        var (stop, output) = await RunAttendedAsync(launch, ordinary, linked.Token, async (stdout, stderr, exit) =>
+        var (stop, output) = await RunAttendedAsync(launch, ordinary, unproven, linked.Token, async (stdout, stderr, exit) =>
         {
             var o = ReadBoundedAsync(stdout, AttendedLoginProbe.MaxBytes);
             var e = ReadBoundedAsync(stderr, AttendedLoginProbe.MaxBytes);
@@ -101,11 +102,11 @@ internal static partial class SeatJob
         return stop is not null ? AttendedProbeOutput.Stopped(stop) : output!;
     }
 
-    internal static async Task<TurnResult> AttendedTurnAsync(AttendedLaunch launch, bool ordinary, CancellationToken cancel)
+    internal static async Task<TurnResult> AttendedTurnAsync(AttendedLaunch launch, bool ordinary, Action<SeatCleanup>? unproven, CancellationToken cancel)
     {
         if (launch.Kind != AttendedLaunchKind.Turn || !launch.Arguments.SequenceEqual(NativeInvocation.Arguments(launch.Family)))
             throw new ArgumentException("Not a turn launch");
-        var (stop, result) = await RunAttendedAsync(launch, ordinary, cancel,
+        var (stop, result) = await RunAttendedAsync(launch, ordinary, unproven, cancel,
             (stdout, stderr, exit) => NativeTranscript.CaptureAsync(launch.Family, stdout, stderr, exit, CancellationToken.None));
         return stop ?? result!;
     }
@@ -125,7 +126,7 @@ internal static partial class SeatJob
         return (kept.ToArray(), over);
     }
 
-    static async Task<(TurnResult? Stop, T? Value)> RunAttendedAsync<T>(AttendedLaunch launch, bool ordinary, CancellationToken cancel,
+    static async Task<(TurnResult? Stop, T? Value)> RunAttendedAsync<T>(AttendedLaunch launch, bool ordinary, Action<SeatCleanup>? unproven, CancellationToken cancel,
         Func<Stream, Stream, Task<int>, Task<T>> capture) where T : class
     {
         if (cancel.IsCancellationRequested) return (Cancelled(), null);
@@ -158,7 +159,7 @@ internal static partial class SeatJob
             lease = ScratchLease.Create(local, new SecurityIdentifier(launch.OperatorSid));
             using var scratchPin = lease.PinForExecution();
             var values = AttendedEnvironment.Build(launch.Family, Environment.GetFolderPath(Environment.SpecialFolder.Windows), profile, roaming, local, lease.Path);
-            outcome = await RunAttendedInJobAsync(launch, ordinary, lease.Path, AttendedEnvironment.Block(values), pins, cancel, capture);
+            outcome = await RunAttendedInJobAsync(launch, ordinary, lease.Path, AttendedEnvironment.Block(values), pins, unproven, cancel, capture);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { outcome = (Cancelled(), null); }
         catch (Exception e) when (BoundaryFailure(e)) { outcome = (Refuse(failure), null); }
@@ -166,8 +167,8 @@ internal static partial class SeatJob
         {
             if (lease != null)
             {
-                try { lease.Remove(); }
-                catch (Exception e) when (BoundaryFailure(e)) { cleanupFailed = true; }
+                try { await lease.RemoveAsync(); }
+                catch (Exception e) when (BoundaryFailure(e)) { unproven?.Invoke(SeatCleanup.Of(e)); cleanupFailed = true; }
                 finally { lease.Dispose(); }
             }
         }
@@ -196,7 +197,7 @@ internal static partial class SeatJob
     // so they are released once the suspended process is attested: held for a whole turn they would refuse every rename into
     // the operator's profile, including the client's own writes to ~/.claude.json. The created process keeps its image.
     static async Task<(TurnResult? Stop, T? Value)> RunAttendedInJobAsync<T>(AttendedLaunch launch, bool ordinary, string scratch, string environment,
-        IDisposable startPins, CancellationToken cancel, Func<Stream, Stream, Task<int>, Task<T>> capture) where T : class
+        IDisposable startPins, Action<SeatCleanup>? unproven, CancellationToken cancel, Func<Stream, Stream, Task<int>, Task<T>> capture) where T : class
     {
         using var job = CreateJobObjectW(0, 0);
         Require(!job.IsInvalid, "create attended job");
@@ -241,7 +242,7 @@ internal static partial class SeatJob
         finally
         {
             // Terminate even after a normal exit: a descendant can still hold a pipe or the scratch.
-            clean = await StopTreeAsync(job, null);
+            clean = await StopTreeAsync(job, null, unproven);
             exit.TrySetResult(1);
         }
         if (reading != null && writing != null)

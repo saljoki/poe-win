@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Poe.Contracts;
 using Poe.Providers.Grok;
+using Poe.Rooms.BoundaryFixture;
 
 // C17B offline checks: a scripted ACP agent over in-memory pipes. No CLI, account, key or network.
 if (OperatorTool.Run(args)) return;
@@ -25,7 +26,7 @@ JsonObject End(JsonNode id, string reason = "end_turn") => Ok(id, new JsonObject
 
 // A scripted agent: for each client message, the script returns the raw lines to send back (or null to stop the stream).
 async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> script, CancellationToken cancel = default,
-    bool autoModel = true, string model = TestModel, Action<string, PipeStream>? sending = null, Task? gone = null)
+    bool autoModel = true, string model = TestModel, Action<string, PipeStream>? sending = null, Task? gone = null, Steps? host = null)
 {
     // A conforming agent: selecting the model returns the complete option list with it current. Scripts that test model
     // selection itself pass autoModel: false and answer session/set_config_option themselves.
@@ -53,7 +54,8 @@ async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List
     });
     // A hung exchange fails its check instead of stalling the suite.
     using var guard = cancel.CanBeCanceled ? null : new CancellationTokenSource(TimeSpan.FromSeconds(15));
-    var result = await GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", model, guard?.Token ?? cancel, gone);
+    Task<TurnResult> Converse() => GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", model, guard?.Token ?? cancel, gone);
+    var result = await (host is null ? Converse() : host.Run(Converse));
     toAgent.Complete(); fromAgent.Complete();
     await Task.WhenAny(agent, Task.Delay(2000));
     return (result, sent);
@@ -339,14 +341,61 @@ foreach (string call in new[] { "initialize", "session/new", "session/set_config
 foreach (var (error, status, code) in new (string?, TurnStatus, string?)[] { ("You have reached your weekly usage limit", TurnStatus.UsageLimited, "grok.usage-limit"),
     ("Unauthorized", TurnStatus.Cancelled, null), (null, TurnStatus.Cancelled, null) })
 {
-    using var cancel = new CancellationTokenSource();
-    var setup = await Run((m, _) =>
+    using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    var host = new Steps();
+    var setup = await Run(async (m, _) =>
     {
-        if (M(m) == call) { cancel.Cancel(); return Task.FromResult<IEnumerable<string>?>(error is null ? [] : L(Err(m["id"]!, error))); }
-        return Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), _ => [] });
-    }, cancel.Token, autoModel: false);
+        // The stop meets a client that waits for this answer, not one that is still on its way there.
+        if (M(m) == call) { await host.Idle(); cancel.Cancel(); return error is null ? [] : L(Err(m["id"]!, error)); }
+        return M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), _ => [] };
+    }, cancel.Token, autoModel: false, host: host);
     Check(setup.Result.Status == status && setup.Result.DiagnosticCode == code && !setup.Sent.Any(x => M(x) == "session/prompt"),
         $"a stop during {call}, which the agent {(error is null ? "leaves unanswered" : $"answers '{error}'")}, is {status} ({code ?? "ok"})");
+}
+// The last setup answer is in and the prompt has not been sent when the stop comes: just before the step that takes up the answer.
+{
+    using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    bool answered = false;
+    var host = new Steps { Before = () => { if (Volatile.Read(ref answered)) cancel.Cancel(); } };
+    var between = await Run(async (m, _) =>
+    {
+        if (M(m) == "session/set_config_option") { await host.Idle(); Volatile.Write(ref answered, true); }
+        return M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/set_config_option" => L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })), _ => [] };
+    }, cancel.Token, autoModel: false, host: host);
+    Check(between.Result is { Status: TurnStatus.Cancelled, DiagnosticCode: null } && !between.Sent.Any(x => M(x) == "session/prompt"),
+        $"a stop between the last setup answer and the prompt is Cancelled, and no prompt is sent ({between.Result.Status}, {between.Result.DiagnosticCode ?? "ok"})");
+}
+// The agent breaks the rules and ends the turn in one go, and has gone before this client reads any of it. It cannot be told any more, but what
+// it said counts. It was not asked to stop either, so its own `cancelled` confirms nothing.
+JsonObject FileRequest() => new() { ["jsonrpc"] = "2.0", ["id"] = 904, ["method"] = "fs/read_text_file", ["params"] = new JsonObject { ["path"] = "/etc/passwd" } };
+foreach (var (call, broke, last, reply, status, code) in new (string, JsonObject, string, Func<JsonNode, JsonObject>?, TurnStatus, string)[] {
+    ("initialize", FileRequest(), "a usage limit", id => Err(id, "You have reached your weekly usage limit"), TurnStatus.UsageLimited, "grok.usage-limit"),
+    ("session/new", FileRequest(), "a usage limit", id => Err(id, "You have reached your weekly usage limit"), TurnStatus.UsageLimited, "grok.usage-limit"),
+    ("session/set_config_option", FileRequest(), "a usage limit", id => Err(id, "You have reached your weekly usage limit"), TurnStatus.UsageLimited, "grok.usage-limit"),
+    ("session/set_config_option", ToolCallUpdate(), "a usage limit", id => Err(id, "You have reached your weekly usage limit"), TurnStatus.UsageLimited, "grok.usage-limit"),
+    ("session/set_config_option", ToolCallUpdate(), "nothing", null, TurnStatus.Failed, GrokAcp.ToolCall),
+    ("session/prompt", ToolCallUpdate(), "end_turn", id => End(id), TurnStatus.Failed, GrokAcp.ToolCall),
+    ("session/prompt", FileRequest(), "end_turn", id => End(id), TurnStatus.Failed, GrokAcp.ToolCall),
+    ("session/prompt", ToolCallUpdate(), "the error 'internal'", id => Err(id, "internal"), TurnStatus.Failed, GrokAcp.ToolCall),
+    ("session/prompt", ToolCallUpdate(), "a usage limit", id => Err(id, "You have reached your weekly usage limit"), TurnStatus.Unknown, GrokAcp.ToolCall),
+    ("session/prompt", ToolCallUpdate(), "cancelled", id => End(id, "cancelled"), TurnStatus.Unknown, GrokAcp.ToolCall),
+    ("session/prompt", ToolCallUpdate(), "nothing", null, TurnStatus.Unknown, GrokAcp.ToolCall) })
+{
+    bool left = false;
+    var refused = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) == call ? [] : M(m) switch {
+        "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+        "session/set_config_option" => L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })), _ => [] }), autoModel: false, sending: (line, fromAgent) =>
+    {
+        if (left) throw new IOException("the agent is gone");
+        var message = JsonNode.Parse(line)!.AsObject();
+        if (M(message) != call) return;
+        left = true;
+        foreach (string word in reply is null ? L(broke) : L(broke, reply(message["id"]!))) fromAgent.Feed(Encoding.UTF8.GetBytes(word + "\n"));
+        fromAgent.Complete();
+    });
+    Check(refused.Result.Status == status && refused.Result.DiagnosticCode == code,
+        $"an agent that is gone after {M(broke)} during {call}, having ended it with {last}, is {status} {code} ({refused.Result.Status}, {refused.Result.DiagnosticCode ?? "ok"})");
 }
 // This client itself stopped the turn, after a tool call. The seat is held all the same if the agent answers with a usage limit.
 foreach (var (error, status) in new[] { ("You have reached your weekly usage limit", TurnStatus.Unknown), ("internal", TurnStatus.Failed) })
@@ -360,6 +409,52 @@ string LoneSurrogateChunk = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",
     "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"bad \\ud800 text\"}}}}";
 Check((await Settles(() => Run(Script(m => [LoneSurrogateChunk, End(m["id"]!).ToJsonString()])))) is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.malformed" },
     "N1: an update whose text is not valid UTF-16 is Unknown grok.malformed at once, not a faulted reader left to the deadline");
+
+// The same for an answer to one of this client's calls. The turn ends at once: Failed before the prompt, Unknown after it, never an exception.
+const string Repeated = "\"code\":1,\"code\":1,\"message\":\"You have reached your weekly usage limit\"", Lone = "\"\\ud800\"";
+foreach (var (call, shape, member) in new[] {
+    ("initialize", "an error that repeats a key", "\"error\":{" + Repeated + "}"), ("initialize", "an error whose message is not valid UTF-16", "\"error\":{\"message\":" + Lone + "}"),
+    ("initialize", "a result that repeats a key", "\"result\":{\"protocolVersion\":1,\"protocolVersion\":1}"),
+    ("session/new", "an error that repeats a key", "\"error\":{" + Repeated + "}"), ("session/new", "a result that repeats a key", "\"result\":{\"sessionId\":\"a\",\"sessionId\":\"b\"}"),
+    ("session/new", "a session ID that is not valid UTF-16", "\"result\":{\"sessionId\":" + Lone + "}"),
+    ("session/new", "a model option that repeats a key", "\"result\":{\"sessionId\":\"a\",\"configOptions\":[{\"id\":\"model\",\"id\":\"model\",\"currentValue\":\"m\"}]}"),
+    ("session/set_config_option", "an error whose message is not valid UTF-16", "\"error\":{\"message\":" + Lone + "}"),
+    ("session/set_config_option", "a model that is not valid UTF-16", "\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":" + Lone + "}]}"),
+    ("session/prompt", "an error that repeats a key", "\"error\":{" + Repeated + "}"), ("session/prompt", "an error whose message is not valid UTF-16", "\"error\":{\"message\":" + Lone + "}"),
+    ("session/prompt", "a result that repeats a key", "\"result\":{\"stopReason\":\"end_turn\",\"stopReason\":\"end_turn\"}"),
+    ("session/prompt", "a stop reason that is not valid UTF-16", "\"result\":{\"stopReason\":" + Lone + "}") })
+{
+    var r = await Settles(() => Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) == call ? ["{\"jsonrpc\":\"2.0\",\"id\":" + m["id"]!.ToJsonString() + "," + member + "}"] : M(m) switch {
+        "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), "session/set_config_option" => L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })), _ => [] }), autoModel: false));
+    Check(r.Status == (call == "session/prompt" ? TurnStatus.Unknown : TurnStatus.Failed) && r.DiagnosticCode == "grok.malformed",
+        $"N3: {call} answered with {shape} ends the turn at once as malformed ({r.Status}, {r.DiagnosticCode ?? r.Answer})");
+}
+// Nothing answers a call once the reading has ended, so none may be sent and waited for.
+{
+    var toAgent = new PipeStream(); var fromAgent = new PipeStream();
+    int writes = 0;
+    toAgent.Writing = _ => writes++;
+    var session = new GrokAcp.Session(toAgent, fromAgent);
+    async Task<string> Outcome() { try { await session.Call("probe", new JsonObject(), default).WaitAsync(TimeSpan.FromSeconds(10)); return "answered"; } catch (Exception e) { return e.Message; } }
+    var before = Outcome();
+    fromAgent.Feed("not json\n"u8.ToArray());
+    string during = await before, after = await Outcome();
+    await session.DisposeAsync();
+    Check(during == "grok.malformed" && after == "grok.malformed" && writes == 1, $"N4: a call after the agent's output has ended fails at once and is not sent ({during}, {after}, {writes} sent)");
+    // The malformed line follows the last setup answer, so it is read before the prompt is sent or after it. Both end the turn at once.
+    for (int i = 0; i < 20; i++)
+    {
+        var behind = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/set_config_option" => [.. L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })), "not json"], _ => [] }), autoModel: false);
+        bool prompted = behind.Sent.Any(x => M(x) == "session/prompt");
+        if (behind.Result.Status != (prompted ? TurnStatus.Unknown : TurnStatus.Failed) || behind.Result.DiagnosticCode != "grok.malformed" || i == 19)
+        {
+            Check(i == 19 && behind.Result.Status == (prompted ? TurnStatus.Unknown : TurnStatus.Failed) && behind.Result.DiagnosticCode == "grok.malformed",
+                $"N4: malformed output behind the last setup answer is Failed if no prompt was sent and Unknown if one was ({behind.Result.Status}, {behind.Result.DiagnosticCode ?? "ok"}, prompt sent: {prompted})");
+            break;
+        }
+    }
+}
 
 // B2: the 16 KiB bound is Amendment 1's canonical JSON-escaped size (what TurnResult.Validate checks), not raw UTF-8.
 async Task<TurnResult> Answering(string text) => await Settles(() => Run(Script(m => L(Chunk(text), End(m["id"]!)))));
@@ -712,6 +807,8 @@ sealed class PipeStream : Stream
     public override bool CanRead => true; public override bool CanWrite => true; public override bool CanSeek => false;
     public override long Length => throw new NotSupportedException(); public override long Position { get => 0; set => throw new NotSupportedException(); }
     public override void Flush() { }
+    // At once, as the write: a client under Steps is idle only when it waits for an answer.
+    public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     public override int Read(byte[] buffer, int o, int count) => ReadAsync(buffer.AsMemory(o, count)).AsTask().GetAwaiter().GetResult();
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {

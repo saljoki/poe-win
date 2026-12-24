@@ -14,6 +14,7 @@ internal static class RevisionChecks
         await LauncherMappingChecks(check);
         await BrokerChecks(check);
         await SeatEndingChecks(check);
+        await SeatRemovalChecks(check);
         await WorkerReplyChecks(check);
     }
 
@@ -207,6 +208,48 @@ internal static class RevisionChecks
                 SeatEnding.Replacement(true,false,ending,said) is null && SeatEnding.Replacement(true,true,ending,said) is {Status:TurnStatus.Cancelled}),
                 "seat job: nothing else the client said replaces "+ending.DiagnosticCode);
         }
+    }
+
+    // Every wait on it is over at once, and that much later.
+    sealed class LeapingClock : TimeProvider
+    {
+        internal TimeSpan Passed;
+        public override long TimestampFrequency=>TimeSpan.TicksPerSecond;
+        public override long GetTimestamp()=>Passed.Ticks;
+        public override ITimer CreateTimer(TimerCallback callback,object? state,TimeSpan dueTime,TimeSpan period)
+        {
+            Passed+=dueTime;
+            return System.CreateTimer(callback,state,TimeSpan.Zero,Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    // What removes a turn's folder fails as Windows does: 32 for an entry that something else holds open, 5 for one it may not delete.
+    static async Task SeatRemovalChecks(Action<bool,string> check)
+    {
+        static Exception Win32(int code)=>new System.ComponentModel.Win32Exception(code,"open cleanup entry");
+        foreach(var (name,failures,thrown,attempts) in new (string,Exception[],Type?,int)[]{
+            ("a folder that nothing holds is removed at once",[],null,1),
+            ("a folder that is held for a moment is tried again until it is free",[Win32(32),Win32(32),Win32(32)],null,4),
+            ("a folder that may not be deleted is not tried again",[Win32(5)],typeof(System.ComponentModel.Win32Exception),1),
+            ("a folder that is found to be another one after a wait is not tried again",[Win32(32),new InvalidDataException("Scratch root identity changed")],typeof(InvalidDataException),2)})
+        {
+            int tried=0;
+            Exception? seen=null;
+            try{await SeatEnding.RemoveAsync(()=>{if(tried++<failures.Length)throw failures[tried-1];},new LeapingClock()).WaitAsync(TimeSpan.FromSeconds(20));}
+            catch(Exception e) when(e is not TimeoutException){seen=e;}
+            check(seen?.GetType()==thrown && tried==attempts,$"seat removal: {name} ({tried} attempts, {seen?.GetType().Name??"removed"})");
+        }
+        {
+            var clock=new LeapingClock();
+            int code=0,tried=0;
+            try{await SeatEnding.RemoveAsync(()=>{tried++;throw Win32(32);},clock).WaitAsync(TimeSpan.FromSeconds(20));}
+            catch(System.ComponentModel.Win32Exception e){code=e.NativeErrorCode;}
+            check(code==32 && tried>10 && clock.Passed>=SeatEnding.ReleaseGrace && clock.Passed<SeatEnding.ReleaseGrace+TimeSpan.FromMilliseconds(500),
+                $"seat removal: a folder that stays held is given up after {clock.Passed.TotalSeconds:0.00} s, with its own error");
+            check(ContainedTurn.CancelGrace+SeatEnding.ReleaseGrace<=SeatBroker.StopVerification-TimeSpan.FromSeconds(2),"seat removal: with the longest wait for a client's own stop it leaves two of the broker's seconds for the rest");
+        }
+        check(SeatCleanup.Of(Win32(32))==new SeatCleanup("open cleanup entry",32) && SeatCleanup.Of(new IOException("C:\\Users\\someone"))==new SeatCleanup("IOException",0),
+            "seat removal: the drill is told the step and the Win32 code, and no path");
     }
 
     // The host's end of a worker's pipe. The answer is there once the host has asked the worker to stop. A worker that is gone refuses that.

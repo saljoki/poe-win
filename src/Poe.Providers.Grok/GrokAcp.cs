@@ -55,8 +55,7 @@ public static class GrokAcp
         Task? gone = null)
     {
         if (model is not { Length: > 0 and <= 64 }) return Stop(TurnStatus.Failed, "grok.setup.model-unverifiable");
-        var session = new Session(toAgent, fromAgent);
-        bool prompted = false;
+        var session = new Session(toAgent, fromAgent, gone);
         try
         {
             var init = await session.Call("initialize", new JsonObject {
@@ -64,31 +63,26 @@ public static class GrokAcp
                 ["clientCapabilities"] = new JsonObject { ["fs"] = new JsonObject { ["readTextFile"] = false, ["writeTextFile"] = false }, ["terminal"] = false }
             }, cancellation);
             if (init.Error is { } initError) return Classify(initError, false);
-            // Every result is untrusted: anything but an object holding the exact integer is refused, never indexed or converted.
-            if (init.Result is not JsonObject initResult || initResult["protocolVersion"] is not JsonValue version ||
-                version.GetValueKind() != JsonValueKind.Number || !version.TryGetValue(out int agreed) || agreed != ProtocolVersion)
-                return Stop(TurnStatus.Failed, "grok.setup.protocol-version");
+            if (init.Version != ProtocolVersion) return Stop(TurnStatus.Failed, "grok.setup.protocol-version");
 
             var created = await session.Call("session/new", new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }, cancellation);
             if (created.Error is { } newError) return Classify(newError, false);
-            if (created.Result is not JsonObject createdResult || createdResult["sessionId"] is not JsonValue id ||
-                id.GetValueKind() != JsonValueKind.String || id.GetValue<string>() is not { Length: > 0 and <= 256 } sessionId)
-                return Stop(TurnStatus.Failed, "grok.setup.session");
+            if (created.SessionId is not { Length: > 0 and <= 256 } sessionId) return Stop(TurnStatus.Failed, "grok.setup.session");
             session.SessionId = sessionId;
 
             // The turn is bound to the reviewed model before any prompt: the model is selected explicitly through the
             // session's standard ACP config option, and the complete option list returned must report it as current.
             // A session that offers no model option, reports another model or cannot be read sends no prompt. Docs:
             // https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md#session-config-options
-            if (CurrentModel(createdResult["configOptions"]) is null) return Stop(TurnStatus.Failed, "grok.setup.model-unverifiable");
+            if (created.Model is null) return Stop(TurnStatus.Failed, "grok.setup.model-unverifiable");
             var selected = await session.Call("session/set_config_option", new JsonObject {
                 ["sessionId"] = sessionId, ["configId"] = "model", ["value"] = new JsonObject { ["value"] = model } }, cancellation);
             if (selected.Error is { } selectError) return Classify(selectError, false);
-            string? current = CurrentModel(selected.Result is JsonObject options ? options["configOptions"] : selected.Result);
-            if (current != model) return Stop(TurnStatus.Failed, current is null ? "grok.setup.model-unverifiable" : "grok.setup.model-mismatch");
+            if (selected.Model != model) return Stop(TurnStatus.Failed, selected.Model is null ? "grok.setup.model-unverifiable" : "grok.setup.model-mismatch");
             if (session.Violation is { } early) return Stop(TurnStatus.Failed, early);
+            // The stop may have come after the last answer. Nothing goes to the model then.
+            cancellation.ThrowIfCancellationRequested();
 
-            prompted = true;
             var pending = session.Call("session/prompt", new JsonObject {
                 ["sessionId"] = sessionId, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = prompt })
             }, CancellationToken.None);
@@ -104,14 +98,14 @@ public static class GrokAcp
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
                 // An answer that is already in ended the turn before the stop did. Otherwise ask the agent to stop and wait briefly for it to
-                // confirm. One that has already gone cannot be asked, but what it said is still read.
+                // confirm. What one that has already gone had said is still read.
                 stopped = session.Waiting;
-                if (stopped && gone is not { IsCompleted: true }) try { await session.AskToStop(); } catch (AcpStreamException) { }
+                if (stopped) await session.AskToStop();
                 try { answer = await pending.WaitAsync(CancelGrace); } catch (TimeoutException) { }
             }
             return Ending(session, answer, stopped);
         }
-        catch (AcpStreamException e) { return Stop(prompted ? TurnStatus.Unknown : TurnStatus.Failed, session.Violation ?? e.Code); }
+        catch (AcpStreamException e) { return Stop(session.Prompted ? TurnStatus.Unknown : TurnStatus.Failed, session.Violation ?? e.Code); }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         { return session.Violation is { } breach ? Stop(TurnStatus.Failed, breach) : Stop(TurnStatus.Cancelled, null); }
         finally { await session.DisposeAsync(); }
@@ -121,17 +115,17 @@ public static class GrokAcp
     // and from whether the host stopped the turn before it was answered.
     static TurnResult Ending(Session session, Reply? answer, bool stopped)
     {
-        string? reason = answer is { Error: null } reply ? StopReason(reply.Result) : null;
+        string? reason = answer?.StopReason;
         var error = answer?.Error is { } message ? Classify(message, true) : null;
-        // Only an agent that was asked to stop can confirm it.
-        bool confirmed = reason == "cancelled" && session.Asked, limited = error?.Status == TurnStatus.UsageLimited;
+        // Only an agent that was asked to stop can confirm it. If this client never asked, whether the agent acted is unknown.
+        bool confirmed = reason == "cancelled" && session.Asked, unrequested = reason == "cancelled" && !session.Asked,
+            limited = error?.Status == TurnStatus.UsageLimited;
         // A tool or protocol violation outlives everything else. A usage limit must still hold the seat, so it leaves the turn Unknown like an
         // agent that does not confirm the stop.
         if (session.Violation is { } violation)
-            return Stop(confirmed || answer is not null && !stopped && !limited ? TurnStatus.Failed : TurnStatus.Unknown, violation);
+            return Stop(confirmed || answer is not null && !stopped && !limited && !unrequested ? TurnStatus.Failed : TurnStatus.Unknown, violation);
         if (limited) return error!;
-        // The agent says it was cancelled, but this client never asked: whether it acted is unknown.
-        if (reason == "cancelled" && !confirmed) return Stop(TurnStatus.Unknown, "grok.cancelled-unrequested");
+        if (unrequested) return Stop(TurnStatus.Unknown, "grok.cancelled-unrequested");
         // A turn that ended by itself while the request to stop was on its way is over just as well. Nothing else says that the agent has stopped.
         if (stopped) return confirmed || reason is "end_turn" or "max_tokens" or "max_turn_requests" or "refusal"
             ? Stop(TurnStatus.Cancelled, null) : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
@@ -155,10 +149,6 @@ public static class GrokAcp
         return value.GetValue<string>() is { Length: > 0 and <= 64 } model ? model : null;
     }
 
-    // The stop reason when the result is an object holding a string; anything else is no stop reason (so Unknown).
-    static string? StopReason(JsonNode? result) =>
-        result is JsonObject reply && reply["stopReason"] is JsonValue reason && reason.GetValueKind() == JsonValueKind.String ? reason.GetValue<string>() : null;
-
     // The answer must pass the same check the room applies (Amendment 1: at most 16 KiB of canonical JSON-escaped UTF-8,
     // valid UTF-16). A Success that TurnResult.Validate would reject is settled here as a clean failure instead.
     static TurnResult Answered(string answer)
@@ -169,7 +159,21 @@ public static class GrokAcp
     }
 
     sealed class AcpStreamException(string code) : Exception(code) { public string Code { get; } = code; }
-    internal readonly record struct Reply(JsonNode? Result, string? Error);
+
+    // What a turn needs from an answer to one of its calls. Every answer is untrusted: a member of another type or shape is missing here, and
+    // one that cannot be decoded at all throws, for the reader to refuse as malformed.
+    internal readonly record struct Reply(string? Error, int? Version = null, string? SessionId = null, string? Model = null, string? StopReason = null)
+    {
+        internal static Reply Decode(JsonObject message)
+        {
+            if (message["error"] is JsonObject error) return new(error["message"]?.ToString() ?? "error");
+            var result = message["result"] as JsonObject;
+            static string? Text(JsonNode? node) => node is JsonValue value && value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : null;
+            // Exactly this integer: 1.0 is not one.
+            int? version = result?["protocolVersion"] is JsonValue number && number.GetValueKind() == JsonValueKind.Number && number.TryGetValue(out int exact) ? exact : null;
+            return new(null, version, Text(result?["sessionId"]), CurrentModel(result is null ? message["result"] : result["configOptions"]), Text(result?["stopReason"]));
+        }
+    }
 
     // One JSON-RPC connection. Reads every agent message; answers the agent's own requests (permission: reject once;
     // anything else: method not found) and records a tool attempt as a violation that fails the turn.
@@ -181,19 +185,25 @@ public static class GrokAcp
         readonly Dictionary<int, TaskCompletionSource<Reply>> waiting = [];
         readonly CancellationTokenSource stopReading = new();
         readonly Task reader;
+        readonly Task? gone;
         int nextId;
+        // Why the reading ended, once it has. Nothing is answered after that.
+        string? ended;
         internal string? SessionId;
         internal readonly StringBuilder Answer = new();
         internal string? Violation;
         // Set once the agent has been sent session/cancel.
         internal bool Asked;
+        // Set just before the prompt is sent. From then on the model may have it.
+        internal bool Prompted;
         // Whether a call has no answer yet, among all that was read so far.
         internal bool Waiting { get { lock (waiting) return waiting.Count > 0; } }
         readonly TaskCompletionSource violated = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task Violated => violated.Task;
 
-        internal Session(Stream toAgent, Stream fromAgent)
+        internal Session(Stream toAgent, Stream fromAgent, Task? gone = null)
         {
+            this.gone = gone;
             output = toAgent;
             input = new StreamReader(fromAgent, new UTF8Encoding(false, true), false, 4096, leaveOpen: true);
             reader = Task.Run(ReadLoop);
@@ -212,7 +222,12 @@ public static class GrokAcp
         {
             var done = new TaskCompletionSource<Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
             int id;
-            lock (waiting) { id = ++nextId; waiting[id] = done; }
+            lock (waiting)
+            {
+                if (ended is { } code) throw new AcpStreamException(code);
+                id = ++nextId; waiting[id] = done;
+            }
+            Prompted |= method == "session/prompt";
             await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
             try { return await done.Task.WaitAsync(cancellation); }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -225,15 +240,22 @@ public static class GrokAcp
             }
         }
 
+        // An agent that has gone cannot be told anything, but what it had said still counts. So a failed write ends nothing here.
+        async Task<bool> Tell(JsonObject message)
+        {
+            try { await Write(message); return true; } catch (AcpStreamException) { return false; }
+        }
+
+        // A child of an agent that has gone may still take the request. That asks nobody.
         internal async Task AskToStop()
         {
-            await Write(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "session/cancel", ["params"] = new JsonObject { ["sessionId"] = SessionId } });
-            Asked = true;
+            if (gone is not { IsCompleted: true } && await Tell(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "session/cancel",
+                ["params"] = new JsonObject { ["sessionId"] = SessionId } })) Asked = true;
         }
 
         void FailAll(string code)
         {
-            lock (waiting) { foreach (var w in waiting.Values) w.TrySetException(new AcpStreamException(code)); waiting.Clear(); }
+            lock (waiting) { ended ??= code; foreach (var w in waiting.Values) w.TrySetException(new AcpStreamException(code)); waiting.Clear(); }
         }
 
         async Task ReadLoop()
@@ -277,7 +299,7 @@ public static class GrokAcp
             bool first = Violation is null;
             Violation ??= code;
             violated.TrySetResult();
-            if (answer is not null) await Write(answer);
+            if (answer is not null) await Tell(answer);
             if (first && SessionId is not null) await AskToStop();
         }
 
@@ -289,11 +311,12 @@ public static class GrokAcp
             {
                 // A response to one of this client's calls.
                 if (idNode!.GetValueKind() != JsonValueKind.Number || !idNode.AsValue().TryGetValue(out int id)) throw new AcpStreamException("grok.malformed");
+                // Decoded while the call still waits, so that an answer that cannot be decoded ends the turn like any other malformed line.
+                var reply = Reply.Decode(message);
                 TaskCompletionSource<Reply>? done;
                 lock (waiting) { waiting.Remove(id, out done); }
                 if (done is null) throw new AcpStreamException("grok.malformed");
-                string? error = message["error"] is JsonObject err ? (err["message"]?.ToString() ?? "error") : null;
-                done.TrySetResult(new(message["result"], error));
+                done.TrySetResult(reply);
                 return;
             }
             if (method is null) throw new AcpStreamException("grok.malformed");
