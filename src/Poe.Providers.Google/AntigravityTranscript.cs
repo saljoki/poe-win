@@ -12,37 +12,32 @@ public static class AntigravityTranscript
     public const long MaxOutputBytes = 1024 * 1024;
     public const string ToolCall = "provider.tool_call";
 
-    public static async Task<TurnResult> CaptureAsync(Stream stdout, Stream stderr, Task<int> exit, string cwd, CancellationToken cancel)
+    // The launcher ends the CLI when the turn is stopped, and that ends both pipes. So a stop only says that it came: what the CLI had said is
+    // read to its end, whether or not anyone had read it by then. exit is the CLI's own exit code, or null if it still ran when it was ended.
+    // How long both may take to end is the launcher's to bound.
+    public static async Task<TurnResult> CaptureAsync(Stream stdout, Stream stderr, Task<int?> exit, string cwd, CancellationToken stop)
     {
-        var diagnostics = ReadTailAsync(stderr, cancel);
-        var reading = AntigravityStream.ReadAsync(stdout, cwd, AntigravityInvocation.InitModels, MaxOutputBytes, cancel);
+        var tail = new Tail();
+        var diagnostics = tail.ReadAsync(stderr);
         AntigravityReading? read = null;
-        AntigravityStreamException? stopped = null;
-        try { read = await reading; }
-        catch (AntigravityStreamException e) { stopped = e; }
-        // The launcher ends the process once this returns early; a stopped reading does not wait for exit.
-        string tail;
-        int? code = null;
-        if (stopped == null)
-        {
-            // Cancellation is observed while waiting for exit and the stderr drain too. If the launcher cannot then
-            // establish that the process ended, it reports Unknown itself (runtime.cleanup_unverified), as for the
-            // other native seats.
-            await Task.WhenAll(diagnostics, exit).WaitAsync(cancel);
-            tail = await diagnostics;
-            code = await exit;
-        }
-        else
-        {
-            // A sign-in or quota stop the CLI wrote to stderr before it started a session decides a setup stop,
-            // so a signed-out or over-quota CLI is reported as such. Only stops from before the session are reconsidered,
-            // so text the model influences cannot turn a failed turn into a provider stop.
-            var settled = Task.WhenAll(diagnostics, exit);
-            await Task.WhenAny(settled, Task.Delay(TimeSpan.FromSeconds(2), cancel));
-            tail = diagnostics.IsCompletedSuccessfully ? diagnostics.Result : "";
-        }
-        cancel.ThrowIfCancellationRequested();
-        return Decide(read, stopped, tail, code);
+        AntigravityStreamException? broken = null;
+        try { read = await AntigravityStream.ReadAsync(stdout, cwd, AntigravityInvocation.InitModels, MaxOutputBytes, CancellationToken.None); }
+        catch (AntigravityStreamException e) { broken = e; }
+        // An end that is seen before the stop is the CLI's own.
+        bool ended = !stop.IsCancellationRequested;
+        if (broken == null) await Task.WhenAll(diagnostics, exit);
+        // The launcher ends the process once this returns early; broken output does not wait for exit.
+        // A sign-in or quota stop the CLI wrote to stderr before it started a session decides a setup stop,
+        // so a signed-out or over-quota CLI is reported as such. Only stops from before the session are reconsidered,
+        // so text the model influences cannot turn a failed turn into a provider stop.
+        else await Task.WhenAny(Task.WhenAll(diagnostics, exit), Task.Delay(TimeSpan.FromSeconds(2), CancellationToken.None));
+        int? code = exit.IsCompletedSuccessfully ? exit.Result : null;
+        var result = Decide(read, broken, tail.Text, code);
+        if (!stop.IsCancellationRequested) return result;
+        // Two endings outlive a stop, because the adapter must hold the seat after them: a quota stop, and a session that ended without a
+        // result. A CLI that still ran had reached neither if its output was open without a result, or if it had answered.
+        bool reached = code != null || read is null or { Finished: true, Text: null } || ended && read.Text == null;
+        return reached && result.Status is TurnStatus.UsageLimited or TurnStatus.Unknown ? result : throw new OperationCanceledException(stop);
     }
 
     internal static TurnResult Decide(AntigravityReading? read, AntigravityStreamException? stopped, string diagnostics, int? exitCode)
@@ -82,17 +77,24 @@ public static class AntigravityTranscript
 
     static TurnResult Stop(TurnStatus status, string code, TokenUsage? usage = null) => new(status, null, usage, code, []);
 
-    static async Task<string> ReadTailAsync(Stream stream, CancellationToken cancel)
+    // The last 4 KiB of a stream, as text that is up to date after every read while the stream is still open. A StreamReader would not do: it
+    // can keep what it has decoded until its next read ends.
+    internal sealed class Tail
     {
-        using var reader = new StreamReader(stream, new UTF8Encoding(false, false));
-        var tail = new StringBuilder();
-        var buffer = new char[2048];
-        int n;
-        while ((n = await reader.ReadAsync(buffer, cancel)) > 0)
+        volatile string text = "";
+        internal string Text => text;
+
+        internal async Task ReadAsync(Stream stream)
         {
-            tail.Append(buffer, 0, n);
-            if (tail.Length > 4096) tail.Remove(0, tail.Length - 4096);
+            var decoder = Encoding.UTF8.GetDecoder();
+            byte[] bytes = new byte[4096];
+            var chars = new char[Encoding.UTF8.GetMaxCharCount(bytes.Length)];
+            int n;
+            while ((n = await stream.ReadAsync(bytes)) > 0)
+            {
+                string all = text + new string(chars, 0, decoder.GetChars(bytes, 0, n, chars, 0));
+                text = all.Length > 4096 ? all[^4096..] : all;
+            }
         }
-        return tail.ToString();
     }
 }

@@ -31,12 +31,12 @@ internal static class ActivationChecks
         RecordChecks(check);
     }
 
-    static WindowsSeat Seat(NativeFamily family)=>new(family,Guid.NewGuid(),Guid.NewGuid(),"stand-in",SeatSid,
+    internal static WindowsSeat Seat(NativeFamily family)=>new(family,Guid.NewGuid(),Guid.NewGuid(),"stand-in",SeatSid,
         @"C:\Program Files\Stand-in\"+(family==NativeFamily.Claude?"claude":"codex")+".exe",new string('b',64),
         DateTimeOffset.UtcNow.AddMinutes(-5),new());
-    static SeatActivationSettings Settings(NativeFamily family)=>new("PoeRooms-Seat-"+(family==NativeFamily.Claude?"Claude":"Codex"),
+    internal static SeatActivationSettings Settings(NativeFamily family)=>new("PoeRooms-Seat-"+(family==NativeFamily.Claude?"Claude":"Codex"),
         @"C:\Program Files\PoeWin\rooms-seat-"+(family==NativeFamily.Claude?"claude":"codex"),Image,HostSid);
-    static string[] Risks(NativeFamily family)=>family==NativeFamily.Codex?[SeatRisks.CodexApplyPatchReads]:[];
+    internal static string[] Risks(NativeFamily family)=>family==NativeFamily.Codex?[SeatRisks.CodexApplyPatchReads]:[];
 
     static void Refuses<T>(Action action,string name,Func<T,bool>? message=null) where T:Exception
     {
@@ -158,6 +158,7 @@ internal static class ActivationChecks
             "AttendedSeats.Create(AttendedSeatOptions,ISeatUsageHold,AttendedApproval,Func`2,TimeProvider)",
             "NativeSeats.Activated(SeatActivation,ISeatUsageHold,TimeProvider)",
             "NativeSeats.Antigravity(AgentRegistration,AntigravityRoutineEnrollment,Func`2,ISeatUsageHold,TimeProvider)",
+            "NativeSeats.Grok(AgentRegistration,GrokEnrollment,Func`2,ISeatUsageHold,TimeProvider)",
             "WindowsTurnLauncher..ctor(TimeProvider)",
             "WindowsTurnLauncher.CreateActivatedAdapter(SeatActivation,AgentRegistration,Boolean,TimeProvider)",
             "WindowsTurnLauncher.CreateEnrolledAdapter(WindowsSeat,AgentRegistration,Boolean,TimeProvider)",
@@ -172,9 +173,9 @@ internal static class ActivationChecks
             "decision 14: an activated adapter needs an activation");
     }
 
-    static AgentRegistration Registration(WindowsSeat seat)=>new(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],
+    internal static AgentRegistration Registration(WindowsSeat seat)=>new(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],
         "native."+seat.FamilyName,true,Entitlement.Permitted);
-    static TurnRequest Turn(WindowsSeat seat)=>new(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
+    internal static TurnRequest Turn(WindowsSeat seat)=>new(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
         "reviewer",new([],false,null),DateTimeOffset.UtcNow.AddMinutes(2),[Capability.StructuredResponse]);
 
     static async Task ActivatedLaunch(Action<bool,string> check)

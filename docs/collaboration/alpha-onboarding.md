@@ -2,7 +2,7 @@
 
 This guide takes you, the owner, from an empty Windows 11 Pro machine to a working Poe Rooms installation, then to the two-seat preview with the real Claude Code and Codex clients, and optionally to a third seat. It also covers stopping, upgrading, rolling back and removing Poe. Problems and fixes are in [alpha-troubleshooting.md](alpha-troubleshooting.md).
 
-> **Status (24 Dec 2026, main `96615f5`).** The builder has run none of these steps on Windows. They were written from the scripts and the code on `main`, which has included A06 (#180) and A01 (#184) since 13 December 2026. The checking tool's offline tests run in CI on Linux and on windows-2025. Every step marked **OWNER GATE** is yours to run and record. Nothing in this guide is a production deployment. Release is not authorised by this guide: the owner decides, step by step.
+> **Status (24 Dec 2026, main `96615f5`).** The builder has run none of these steps on Windows. They were written from the scripts and the code on `main`, which has included A06 (#180) and A01 (#184) since 13 December 2026. The checking tool's offline tests run in CI on Linux and on windows-2025. The preflight's reading of `Features`, and what this guide says about it, are checked in the Rooms integration tests, which require it to accept and refuse what the host in the same commit does. Every step marked **OWNER GATE** is yours to run and record. Nothing in this guide is a production deployment. Release is not authorised by this guide: the owner decides, step by step.
 
 ## How to read this guide
 
@@ -334,7 +334,7 @@ This step needs a build that includes A01 ([#184](https://github.com/saljoki/poe
    {"Enabled":true,"Port":8741,"ServerCertificate":"<server pin>","OperatorCertificate":"<operator pin>","ConfigVersion":2,"Features":{"AlphaRoom":true}}
    ```
 
-   Run preflight. `rooms.config` must say `Shape accepted (Alpha Rooms profile ...)`. It refuses `AlphaRoom` alongside another switch that is on, or alongside `Seats`.
+   Run preflight. `rooms.config` must say `Shape accepted (Alpha Rooms profile ...)`. It refuses `AlphaRoom` alongside another switch that is on. Leave `Seats` out: preflight and the host accept one Claude and one Codex seat here, but the host does not let you use them (Part F).
 3. Start the host (C5) and open the dashboard. **No room is created automatically.** The workspace must say **synthetic**. A missing dashboard or API is a failed check: stop and report it.
 4. Create a room: a title, a made-up brief (for example, "Compare a short walkthrough with a checklist for onboarding"), Roundtable, and two eligible agents with different roles. Start it. Check the independent assessments, the attributed peer replies and the synthesis. Repeat with three agents.
 5. In a running room, pause it, add a steer, then resume it. Cancel a second room while it runs. If the dashboard reports a conflict, refresh it and decide again.
@@ -394,7 +394,7 @@ D3 runs operator-created rooms with **synthetic** agents. Running the same rooms
 - a durable quota hold;
 - your signed-in pilot from Part E.
 
-No `pilot.json` switch enables this today. `AlphaRoom` refuses `Seats`. When the binding merges, this section will gain the exact steps.
+No `pilot.json` switch enables this today. With `AlphaRoom` the host accepts one enrolled Claude and one enrolled Codex seat and shows them, but every one is unavailable (`qualificationRequired`, see [alpha-host.md](alpha-host.md#native-seat-composition)). Any other `Seats` list is refused. When the seats are qualified, this section will gain the exact steps.
 
 **Acceptance for the preview (OWNER GATE):**
 

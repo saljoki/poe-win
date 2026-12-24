@@ -106,6 +106,42 @@ internal static class Integration
             await SyntheticWorkspaceChecks.Run(server, peer, stranger, false);
             return;
         }
+        if (args is ["--tool-listener"])
+        {
+            RoomsPilot.SelectHostSqlite();
+            await ToolListenerChecks.Run();
+            return;
+        }
+        if (args is ["--saved-sessions"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await SavedSessionChecks.Run(server, peer);
+            return;
+        }
+        if (args is ["--personal-memory"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await PersonalMemoryChecks.Run(server, peer, stranger);
+            return;
+        }
+        if (args is ["--engineering"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await EngineeringHostChecks.Run(server, peer, stranger);
+            return;
+        }
+        if (args is ["--connectors"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await ConnectorHostChecks.Run(server, peer);
+            return;
+        }
         if (args is ["--channel-host"])
         {
             using var server = Certificate(true);
@@ -399,6 +435,11 @@ internal static class Integration
         await SyntheticWorkspaceChecks.Run(server, peer, stranger, !offlineOnly);
         await SyntheticExtensionChecks.Run(server, peer, stranger);
         await ChannelHostChecks.Run(server, peer);
+        await ToolListenerChecks.Run();
+        await SavedSessionChecks.Run(server, peer);
+        await ConnectorHostChecks.Run(server, peer);
+        await EngineeringHostChecks.Run(server, peer, stranger);
+        await PersonalMemoryChecks.Run(server, peer, stranger);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();
