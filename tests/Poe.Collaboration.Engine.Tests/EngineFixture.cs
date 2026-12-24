@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Poe.Contracts;
 using Poe.Collaboration.Engine;
 using Poe.Providers;
@@ -60,11 +61,12 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
     public Func<TurnRequest,CancellationToken,Task<TurnResult>> Reply { private get; set; }=
         (_,_)=>Task.FromResult(new TurnResult(TurnStatus.Success,"answer",null,null,[]));
 
-    public Fixture(int pageSize=RoomApi.MaxPageSize,Func<long,Page<RoomEvent>,Page<RoomEvent>>? readPage=null,Func<string,bool>? hostScreen=null)
+    public Fixture(int pageSize=RoomApi.MaxPageSize,Func<long,Page<RoomEvent>,Page<RoomEvent>>? readPage=null,Func<string,bool>? hostScreen=null,
+        ImmutableArray<Capability>? capabilities=null)
     {
         store=new(clock,pageSize,readPage);
         Prompt=new(hostScreen??(_=>false));
-        agents=[..new[]{A,B}.Select(id=>new AgentRegistration(id,Guid.NewGuid(),"fixture",[],"offline",true,Entitlement.Permitted))];
+        agents=[..new[]{A,B}.Select(id=>new AgentRegistration(id,Guid.NewGuid(),"fixture",capabilities??[],"offline",true,Entitlement.Permitted))];
         Reopen();
     }
     public Task<bool> Step(Guid room,CancellationToken hostShutdown)=>service.StepAsync(Operator,room,hostShutdown);

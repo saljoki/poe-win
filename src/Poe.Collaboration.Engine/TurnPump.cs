@@ -1,13 +1,15 @@
+using System.Collections.Immutable;
 using Poe.Contracts;
 
 namespace Poe.Collaboration.Engine;
 
 public sealed partial class RoomService
 {
-    sealed class ActiveTurn(Room room,TurnRequest request,DateTimeOffset roomDeadline,bool finalSlot,IReadOnlyList<TurnSummary> broadcastHistory,CancellationTokenSource stop)
+    sealed class ActiveTurn(Room room,TurnRequest request,long cutoff,DateTimeOffset roomDeadline,bool finalSlot,IReadOnlyList<TurnSummary> broadcastHistory,CancellationTokenSource stop)
     {
         internal Room Room { get; }=room;
         internal TurnRequest Request { get; }=request;
+        internal long Cutoff { get; }=cutoff;
         internal DateTimeOffset RoomDeadline { get; }=roomDeadline;
         internal bool FinalSlot { get; }=finalSlot;
         internal IReadOnlyList<TurnSummary> BroadcastHistory { get; }=broadcastHistory;
@@ -202,13 +204,31 @@ public sealed partial class RoomService
             return await Prepare(roomId,ct,false);
         var turnEnd=now.AddSeconds(room.Limits.TurnTimeoutSeconds);
         var request=new TurnRequest(roomId,Guid.NewGuid(),seat.AgentId,Math.Min(slot/2+1,room.Limits.MaxRounds),
-            purpose,room.Mode,seat.Role,context,turnEnd<deadline?turnEnd:deadline,[]);
+            purpose,room.Mode,seat.Role,context,turnEnd<deadline?turnEnd:deadline,Offered(seat.AgentId));
         request.Validate();
         var claim=await store.ClaimAsync(request,room.Version,ct);
         if (claim.Disposition!=ClaimDisposition.Acquired) return null;
-        var turn=new ActiveTurn(room,request,deadline,slot+1==schedule.Slots,schedule.BroadcastHistory,new CancellationTokenSource());
+        var turn=new ActiveTurn(room,request,schedule.FirstStart,deadline,slot+1==schedule.Slots,schedule.BroadcastHistory,new CancellationTokenSource());
         activeTurns.Add(roomId,turn);
         return turn;
+    }
+
+    // Only an agent that the host enrolled with the room tools is offered them.
+    ImmutableArray<Capability> Offered(Guid agent) => agents.TryGetValue(agent,out var entry) &&
+        entry.Registration.Capabilities.Contains(Capability.ReadOnlyTools) ? [Capability.ReadOnlyTools] : [];
+
+    // Asked before a turn is launched, and again on every read of its room tools.
+    async Task<bool> Permits(Caller caller,Room room,TurnRequest request,CancellationToken cancellation)
+    {
+        if (!agents.TryGetValue(request.AgentId,out var entry) || !entry.Registration.Enabled ||
+            entry.Registration.PolicyStatus!=Entitlement.Permitted) return false;
+        var agent=await entry.Adapter.DiscoverAsync(cancellation);
+        agent.Validate();
+        return agent.Enabled && agent.PolicyStatus==Entitlement.Permitted && agent.AgentId==entry.Registration.AgentId &&
+            agent.ProviderId==entry.Registration.ProviderId && agent.ModelId==entry.Registration.ModelId &&
+            agent.ExecutionProfile==entry.Registration.ExecutionProfile && (!fixtureOnly || IsConcurrentFixture(agent)) &&
+            room.AllowedProviderIds.Contains(agent.ProviderId) &&
+            await policy.AuthorizeTurnAsync(caller,room,agent,request,cancellation)==PolicyDecision.Permitted;
     }
 
     bool SensitiveResult(TurnResult result) =>
@@ -242,22 +262,13 @@ public sealed partial class RoomService
         bool invokingFixture = false;
         try
         {
-            if (!agents.TryGetValue(turn.Request.AgentId,out var entry) || !entry.Registration.Enabled ||
-                entry.Registration.PolicyStatus!=Entitlement.Permitted)
-                return (Stopped(TurnStatus.Denied,code:"engine.policyDenied"),null);
-            var agent=await entry.Adapter.DiscoverAsync(cancellation);
-            agent.Validate();
-            if (!agent.Enabled || agent.PolicyStatus!=Entitlement.Permitted || agent.AgentId!=entry.Registration.AgentId ||
-                agent.ProviderId!=entry.Registration.ProviderId || agent.ModelId!=entry.Registration.ModelId ||
-                agent.ExecutionProfile!=entry.Registration.ExecutionProfile || (fixtureOnly && !IsConcurrentFixture(agent)) ||
-                !turn.Room.AllowedProviderIds.Contains(agent.ProviderId) ||
-                await policy.AuthorizeTurnAsync(caller,turn.Room,agent,turn.Request,cancellation)!=PolicyDecision.Permitted)
+            if (!await Permits(caller,turn.Room,turn.Request,cancellation))
                 return (Stopped(TurnStatus.Denied,code:"engine.policyDenied"),null);
 
             cancellation.ThrowIfCancellationRequested();
             if (clock.GetUtcNow()>=turn.Request.DeadlineUtc) return (Stopped(TurnStatus.TimedOut),null);
             invokingFixture = fixtureOnly;
-            var raw=await entry.Adapter.InvokeAsync(turn.Request,cancellation);
+            var raw=await agents[turn.Request.AgentId].Adapter.InvokeAsync(turn.Request,cancellation);
             // Decided from the status alone, before validation or the screen can refuse the result.
             if (raw is {Status:TurnStatus.Unknown}) return (Unverified(raw),null);
             // Bound all free text before invoking the host screen. Routing is validated separately by Project.

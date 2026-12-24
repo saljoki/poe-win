@@ -496,6 +496,7 @@ async Task Synthesis()
 await StateTransitionWriters();
 await CredentialChecks.Run(Check);await Settlement();await PolicyGuards();await DissentOverflow();await Synthesis();await Replay();await Conversation();await Limits();await Stops();await Interruptions();await Routing();await Recovery();
 await HistoryChecks.Run(Check);
+await TurnReadChecks.Run(Check);
 await LateSettlementChecks.RunPinned(Check);
 await LateSettlementChecks.RunUnknown(Check);
 await LateSettlementChecks.RunRefused(Check);
