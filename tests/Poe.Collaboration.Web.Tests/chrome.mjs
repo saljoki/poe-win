@@ -15,6 +15,15 @@ if (!chromePath) {
   process.exit(1);
 }
 
+async function waitForPage(listTargets, signal) {
+  for (;;) {
+    const targets = await listTargets();
+    const page = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl);
+    if (page) return page.webSocketDebuggerUrl;
+    await delay(50, undefined, { signal });
+  }
+}
+
 // The options are for checkFailedStarts.
 export async function launchChrome({ command = [chromePath], temp = tmpdir(), remove = rmSync } = {}) {
   // Chrome 136 and later ignore the debugging port on the default profile.
@@ -48,6 +57,7 @@ export async function launchChrome({ command = [chromePath], temp = tmpdir(), re
     }
   }
 
+  const startup = new AbortController();
   let stderr = '';
   async function connect() {
     const wsUrl = await new Promise((resolve, reject) => {
@@ -60,9 +70,9 @@ export async function launchChrome({ command = [chromePath], temp = tmpdir(), re
       proc.once('close', code => reject(new Error(`Chrome exited ${code}: ${stderr}`)));
     });
 
-    const targets = await (await fetch(wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*/, '/json/list'))).json();
-    const pageTarget = targets.find(t => t.type === 'page') ?? targets[0];
-    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    const listUrl = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*/, '/json/list');
+    const listTargets = async () => (await fetch(listUrl, { signal: startup.signal })).json();
+    const ws = new WebSocket(await waitForPage(listTargets, startup.signal));
     await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 
     let nextId = 1;
@@ -107,6 +117,7 @@ export async function launchChrome({ command = [chromePath], temp = tmpdir(), re
       delay(60000, null, { ref: false }).then(() => { throw new Error('Chrome startup timeout: ' + stderr); })
     ]);
   } catch (e) {
+    startup.abort();
     await stop(e);
     throw e;
   }
@@ -114,6 +125,14 @@ export async function launchChrome({ command = [chromePath], temp = tmpdir(), re
 
 // A start that fails reports its own cause, and leaves no process and no profile behind.
 export async function checkFailedStarts() {
+  // DevTools can be listening before the first page is ready. A worker cannot handle Page.enable.
+  const worker = { type: 'worker', webSocketDebuggerUrl: 'ws://worker' };
+  const page = { type: 'page', webSocketDebuggerUrl: 'ws://page' };
+  const lists = [[], [worker], [{ type: 'page' }], [worker, page]];
+  assert.equal(await waitForPage(() => lists.shift()), page.webSocketDebuggerUrl);
+  const cancelled = [[], [page]];
+  await assert.rejects(waitForPage(() => cancelled.shift(), AbortSignal.abort()), { name: 'AbortError' });
+
   const temp = mkdtempSync(path.join(tmpdir(), 'poe-launch-'));
   const profiles = () => readdirSync(temp).filter(name => name.startsWith('poe-browser-'));
   const pidFile = path.join(temp, 'pid'), lastWrite = path.join(temp, 'last-write');
