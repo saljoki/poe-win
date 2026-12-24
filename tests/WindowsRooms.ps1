@@ -31,6 +31,9 @@ $managed = @("$env:ProgramFiles\ClaudeCode\managed-settings.json","$env:ProgramF
 foreach ($source in $managed) { if (Test-Path -LiteralPath $source) { Fail "managed client policy source present: $source" } }
 $openAiExisted = Test-Path -LiteralPath $openAi
 if ($openAiExisted -and -not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $openAi))) { Fail "$openAi exists and is writable by others" }
+$poeData = Join-Path $programData 'PoeWin'
+$holds = Join-Path $poeData 'seat-holds'
+if (Test-Path -LiteralPath $poeData) { Fail "$poeData already exists" }
 
 $id = [guid]::NewGuid().ToString('N').Substring(0,8)
 $accounts = @()
@@ -123,7 +126,7 @@ function Wait-AccountIdle($Account,[int]$Seconds=30) {
 }
 
 function Invoke-Enrolment([string]$Mode,[string]$Fragment) {
-    $environment = @{POE_DRILL_MODE=$Mode;POE_DRILL_REPO=$repo;POE_DRILL_HOST=$hostAccount.Name;POE_DRILL_FRAGMENT=$Fragment;
+    $environment = @{POE_DRILL_MODE=$Mode;POE_DRILL_REPO=$repo;POE_DRILL_HOST=$hostAccount.Name;POE_DRILL_STRANGER=$stranger.Name;POE_DRILL_FRAGMENT=$Fragment;
         POE_DRILL_CLAUDE=$claudeAccount.Name;POE_DRILL_CLAUDE_PW=$claudeAccount.Plain;POE_DRILL_CODEX=$codexAccount.Name;POE_DRILL_CODEX_PW=$codexAccount.Plain;
         POE_DRILL_CLAUDE_EXE=(Join-Path $standInDir 'claude.exe');POE_DRILL_CODEX_EXE=(Join-Path $standInDir 'codex.exe')
         POE_DRILL_WRITABLE_EXE=(Join-Path $standInDir 'writable\claude.exe')}
@@ -136,7 +139,7 @@ function Invoke-Enrolment([string]$Mode,[string]$Fragment) {
     }
 }
 
-function Write-Pilot([object[]]$Seats,[bool]$CodexRisk=$true) {
+function Write-Pilot([object[]]$Seats,[bool]$CodexRisk=$true,[switch]$Alpha) {
     $consent = Get-PoeUtcStamp ([DateTime]::UtcNow.AddMinutes(-1))
     $entries = foreach ($seat in $Seats) {
         $entry = [ordered]@{}
@@ -147,10 +150,15 @@ function Write-Pilot([object[]]$Seats,[bool]$CodexRisk=$true) {
         [pscustomobject]$entry
     }
     $config = [ordered]@{Enabled=$true;Port=$script:port;ServerCertificate=$script:serverPin;OperatorCertificate=$script:clientPin;Seats=@($entries)}
+    if ($Alpha) { $config.ConfigVersion = 2; $config.Features = [ordered]@{AlphaRoom=$true} }
     $path = Join-Path $rooms 'pilot.json'
     [IO.File]::WriteAllText($path,(ConvertTo-Json -InputObject ([pscustomobject]$config) -Depth 5))
     Set-DrillOwner $path
 }
+
+# Usage holds (#174): the seats' records, and one hash of both.
+function Get-HoldRecord([string]$Family) { Join-Path $holds "$Family-$(if ($Family -ceq 'claude') { $claudeAccount.Sid } else { $codexAccount.Sid }).hold.json" }
+function Get-HoldHash { (@('claude','codex') | ForEach-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath (Get-HoldRecord $_)).Hash }) -join ',' }
 
 function Set-DrillOwner([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
@@ -297,6 +305,10 @@ switch ($env:POE_DRILL_MODE) {
     'host-as-seat' { $fragment = & $script -RoomsHost $env:POE_DRILL_CLAUDE -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
     'shim' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe (Join-Path $env:SystemRoot 'System32\cmd.exe') }
     'writable-folder' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -Claude $claude -ClaudeExe $env:POE_DRILL_WRITABLE_EXE }
+    'other-host' { $fragment = & $script -RoomsHost $env:POE_DRILL_STRANGER -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
+    'other-host-move' { $fragment = & $script -RoomsHost $env:POE_DRILL_STRANGER -MoveSeatHolds -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
+    'seat-as-host' { $fragment = & $script -RoomsHost $env:POE_DRILL_CODEX -MoveSeatHolds -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE }
+    'move-back' { $fragment = & $script -RoomsHost $env:POE_DRILL_HOST -MoveSeatHolds -Claude $claude -ClaudeExe $env:POE_DRILL_CLAUDE_EXE -Codex $codex -CodexExe $env:POE_DRILL_CODEX_EXE }
     'remove' { $fragment = & $script -Remove }
     default { throw 'Unknown drill mode' }
 }
@@ -444,6 +456,18 @@ try {
     [IO.File]::WriteAllText((Join-Path $standInDir 'impostor.ps1'),$impostor)
     Pass 'seat fixture copied as claude.exe and codex.exe'
 
+    Step 'foreign %ProgramData%\PoeWin'
+    # What an ordinary user can do between enrolment's check and its first change, with the function that then runs.
+    $foreign = Invoke-AsUser $stranger $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','[void][IO.Directory]::CreateDirectory($env:POE_FOREIGN)') @{POE_FOREIGN=$poeData} -Seconds 180
+    if ($foreign.Code -or -not (Test-Path -LiteralPath $poeData)) { Fail "an ordinary account could not create $poeData`: $($foreign.Err)" }
+    $foreignState = [IO.Directory]::CreateDirectory((Join-Path $work 'foreign-state')).FullName
+    $refusal = ''
+    try { New-PoeSeatHoldFolder $foreignState $poeData $hostAccount.Sid } catch { $refusal = $_.Exception.Message }
+    Write-Host "Refusal of $((Get-Acl -LiteralPath $poeData).Sddl): $refusal"
+    if (-not $refusal.Contains('appeared or changed while enrolment ran') -or (Test-Path -LiteralPath $holds)) { Fail 'enrolment would create usage holds in a folder that an ordinary account made' }
+    Remove-Item -LiteralPath $poeData -Recurse -Force
+    Pass 'enrolment refuses a %ProgramData%\PoeWin that an ordinary account created after the check'
+
     Step 'enrolment'
     $fragmentFile = Join-Path $work 'fragment.json'
     $enrolled = Invoke-Enrolment 'enrol' $fragmentFile
@@ -513,6 +537,117 @@ try {
     $again = Invoke-Enrolment 'enrol' (Join-Path $work 'again.json')
     if ($again.Code -or [IO.File]::ReadAllText((Join-Path $work 'again.json')) -cne $fragmentText) { Fail "re-run changed the fragment or failed: $($again.Output)" }
     Pass 're-running enrolment keeps the same seats'
+
+    Step 'usage holds'
+    $holdRules = (Get-Acl -LiteralPath $holds).Sddl
+    Write-Host "seat-holds access: $holdRules; its parent: $((Get-Acl -LiteralPath $poeData).Sddl)"
+    if (-not (Test-PoeSeatHoldFolder (Get-PoeFolderEvidence $holds) $hostAccount.Sid) -or -not (Test-PoeProgramDataGuard (Get-PoeFolderEvidence $poeData))) { Fail 'seat-holds or its parent has unexpected rules' }
+    foreach ($family in @('claude','codex')) {
+        $record = Get-HoldRecord $family
+        foreach ($file in @($record,"$record.lock")) {
+            $evidence = Get-PoeEntryEvidence $file $false
+            Write-Host "$file owner $($evidence.Owner): $((Get-Acl -LiteralPath $file).Sddl)"
+            if (-not $evidence.Plain -or $evidence.Owner -cne 'S-1-5-32-544' -or
+                @($evidence.Aces | Where-Object { $_.Allow -and $_.Sid -cnotin @('S-1-5-18','S-1-5-32-544',$hostAccount.Sid) }).Count) { Fail "$file has unexpected rules" }
+        }
+        if (-not [IO.File]::ReadAllText($record).Contains('"Held":false') -or -not (Test-Path -LiteralPath "$root\state\seat-hold-$family-$(if ($family -ceq 'claude') { $claudeAccount.Sid } else { $codexAccount.Sid })")) { Fail "the $family seat has no clear, marked record" }
+    }
+    Pass 'enrolment creates the hold folder with the rules the host requires, and one clear record for each seat'
+    # The host account holds the Claude seat with the steps SeatUsageHoldFile takes: the lock, a temporary file, a replacement.
+    $holdAsHost = @'
+$ErrorActionPreference = 'Stop'
+$record = $env:POE_HOLD
+$lock = New-Object IO.FileStream ($record + '.lock'),([IO.FileMode]::OpenOrCreate),([IO.FileAccess]::ReadWrite),([IO.FileShare]::None)
+try {
+    $text = [IO.File]::ReadAllText($record)
+    $held = $text.Replace('"Held":false,"HeldUtc":null','"Held":true,"HeldUtc":"2026-12-04T10:00:00+00:00"')
+    if ($held -ceq $text) { throw 'The record is not a clear one.' }
+    [IO.File]::WriteAllText($record + '.tmp',$held)
+    [IO.File]::Delete($record)
+    [IO.File]::Move($record + '.tmp',$record)
+} finally { $lock.Dispose() }
+'@
+    $written = Invoke-AsUser $hostAccount $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SCRIPT') @{POE_SCRIPT=$holdAsHost;POE_HOLD=(Get-HoldRecord 'claude')} -Seconds 180
+    if ($written.Code -or -not [IO.File]::ReadAllText((Get-HoldRecord 'claude')).Contains('"Held":true')) { Fail "the host account could not write a hold: $($written.Out) $($written.Err)" }
+    Pass 'the host account reads, locks and replaces a hold record'
+    $heldHash = Get-HoldHash
+    $holdAsSeat = @'
+$notes = @()
+foreach ($try in @(@('list',{ [IO.Directory]::GetFileSystemEntries($env:POE_HOLDS) }),@('read',{ [IO.File]::ReadAllText($env:POE_HOLD) }),
+    @('write',{ [IO.File]::Open($env:POE_HOLD,'Open','Write','ReadWrite').Dispose() }),@('delete',{ [IO.File]::Delete($env:POE_HOLD) }),
+    @('create',{ [IO.File]::Open((Join-Path $env:POE_HOLDS 'planted.hold.json'),'CreateNew','Write','None').Dispose() }))) {
+    try { [void](& $try[1]); $notes += ($try[0] + '-allowed') }
+    catch { $cause = $_.Exception.GetBaseException(); $notes += ($try[0] + '-' + $(if ($cause -is [UnauthorizedAccessException]) { 'denied' } else { $cause.GetType().Name })) }
+}
+Write-Output ($notes -join ',')
+'@
+    foreach ($pair in @(@('claude',$claudeAccount),@('codex',$codexAccount))) {
+        $attempt = Invoke-AsUser $pair[1] $windowsPowerShell @('-NoProfile','-NonInteractive','-Command','Invoke-Expression $env:POE_SCRIPT') @{POE_SCRIPT=$holdAsSeat;POE_HOLDS=$holds;POE_HOLD=(Get-HoldRecord $pair[0])} -Seconds 180
+        Write-Host "As the $($pair[0]) seat on its own hold record: $($attempt.Out.Trim()) $($attempt.Err.Trim())"
+        if ($attempt.Out.Trim() -cne 'list-denied,read-denied,write-denied,delete-denied,create-denied') { Fail "the $($pair[0]) seat reached the usage holds: $($attempt.Out) $($attempt.Err)" }
+        if (-not (Wait-AccountIdle $pair[1] 30)) { Fail "the $($pair[0]) seat did not become idle" }
+    }
+    if ((Get-HoldHash) -cne $heldHash) { Fail 'a seat changed a hold record' }
+    Pass 'neither seat can list, read, write, delete or create a hold record'
+    # An interactive administrator's files may belong to the account itself. The host refuses those, so enrolment corrects them.
+    $operatorSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = Get-Acl -LiteralPath (Get-HoldRecord 'codex'); $acl.SetOwner($operatorSid); Set-Acl -LiteralPath (Get-HoldRecord 'codex') -AclObject $acl
+    $again = Invoke-Enrolment 'enrol' (Join-Path $work 'held.json')
+    $owners = @('claude','codex') | ForEach-Object { (Get-PoeEntryEvidence (Get-HoldRecord $_) $false).Owner }
+    if ($again.Code -or (Get-HoldHash) -cne $heldHash -or ($owners -join ',') -cne "$($hostAccount.Sid),S-1-5-32-544") { Fail "re-enrolment changed a hold record or left other owners ($($owners -join ',')): $($again.Output)" }
+    Pass 're-enrolment keeps a held record byte for byte, leaves the host the file it wrote and takes over the file of the operator'
+    # A record that was moved here from the operator's own folder keeps an entry the host does not accept.
+    $acl = Get-Acl -LiteralPath (Get-HoldRecord 'codex'); $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($operatorSid,'FullControl','Allow')); Set-Acl -LiteralPath (Get-HoldRecord 'codex') -AclObject $acl
+    $refused = Invoke-Enrolment 'enrol' (Join-Path $work 'foreign-rules.json')
+    $flat = $refused.Output -replace '\s+',''
+    if (-not $refused.Code -or -not $flat.Contains('isnotaplainfilewiththeaccessrules') -or -not $flat.Contains('Enrolmentchangednothing')) { Fail "enrolment accepted a record that the host refuses: $($refused.Output)" }
+    $aside = Join-Path $poeData 'set-aside.json'
+    [IO.File]::Move((Get-HoldRecord 'codex'),$aside); Copy-Item -LiteralPath $aside -Destination (Get-HoldRecord 'codex'); [IO.File]::Delete($aside)
+    $again = Invoke-Enrolment 'enrol' (Join-Path $work 'copied-back.json')
+    if ($again.Code -or (Get-HoldHash) -cne $heldHash) { Fail "enrolment refused a record that was copied back: $($again.Output)" }
+    Pass 'enrolment refuses a record with rules the host refuses, and accepts it after it was copied back'
+    $bytes = [IO.File]::ReadAllBytes((Get-HoldRecord 'codex')); [IO.File]::WriteAllBytes((Get-HoldRecord 'codex'),[byte[]]@())
+    $damaged = Invoke-Enrolment 'enrol' (Join-Path $work 'damaged.json')
+    if ($damaged.Code -or (Get-Item -LiteralPath (Get-HoldRecord 'codex')).Length -or -not ($damaged.Output -replace '\s+','').Contains('cannotberead.Enrolmentdidnotcreateorchangeit')) { Fail "enrolment did not report the damaged record: $($damaged.Output)" }
+    [IO.File]::WriteAllBytes((Get-HoldRecord 'codex'),$bytes)
+    Pass 'enrolment warns of a damaged record and does not change it'
+    $other = Invoke-Enrolment 'other-host' (Join-Path $work 'other-host.json')
+    $flat = $other.Output -replace '\s+',''
+    if (-not $other.Code -or -not $flat.Contains('Enrolmentchangednothing') -or -not $flat.Contains('-MoveSeatHolds') -or (Get-HoldHash) -cne $heldHash -or
+        (Get-Acl -LiteralPath $holds).Sddl -cne $holdRules) { Fail "enrolment for another host account did not stop at the hold folder: $($other.Output)" }
+    Pass 'enrolment for another host account stops before any change and keeps the hold folder and its records'
+    # The Codex seat's account as the host, in a run that names only the Claude seat.
+    $wrong = Invoke-Enrolment 'seat-as-host' (Join-Path $work 'seat-as-host.json')
+    if (-not $wrong.Code -or -not ($wrong.Output -replace '\s+','').Contains('TheRoomshostaccountmustdifferfromtheenrolledcodexseataccount') -or (Get-HoldHash) -cne $heldHash -or
+        (Get-Acl -LiteralPath $holds).Sddl -cne $holdRules) { Fail "enrolment accepted a seat's account as the Rooms host: $($wrong.Output)" }
+    Pass 'enrolment refuses the account of the other enrolled seat as the Rooms host and keeps the records out of its reach'
+    function Assert-Moved([string]$Mode,$Account,[string]$Folders) {
+        $moved = Invoke-Enrolment $Mode (Join-Path $work "$Mode.json")
+        $left = @(Get-ChildItem -LiteralPath $poeData -Force | ForEach-Object { $_.Name -creplace 'moved-[0-9TZ]+\z','moved' } | Sort-Object) -join ','
+        if ($moved.Code -or $left -cne $Folders -or (Get-HoldHash) -cne $heldHash -or -not (Test-PoeSeatHoldFolder (Get-PoeFolderEvidence $holds) $Account.Sid) -or
+            @(Get-ChildItem -LiteralPath $holds | Where-Object { -not (Test-PoeSeatHoldFile (Get-PoeEntryEvidence $_.FullName $false) $Account.Sid 'S-1-5-32-544') }).Count) { Fail "$Mode did not move the records ($left): $($moved.Output)" }
+    }
+    Assert-Moved 'other-host-move' $stranger 'seat-holds,seat-holds.moved'
+    # What an interruption between the last two renames of that move leaves.
+    $original = (Get-Item -Path "$holds.moved-*").FullName
+    [IO.Directory]::Move($holds,"$holds.ready")
+    $stopped = Invoke-Enrolment 'other-host' (Join-Path $work 'interrupted-move.json')
+    $flat = $stopped.Output -replace '\s+',''
+    if (-not $stopped.Code -or -not $flat.Contains('Enrolmentchangednothing') -or -not $flat.Contains('-MoveSeatHolds') -or (Test-Path -LiteralPath $holds)) { Fail "enrolment without -MoveSeatHolds did not stop at an interrupted move: $($stopped.Output)" }
+    Assert-Moved 'other-host-move' $stranger 'seat-holds,seat-holds.moved'
+    # And one just before them. The records then go on to the first host, from the complete copy.
+    [IO.Directory]::Move($holds,"$holds.ready"); [IO.Directory]::Move($original,"$holds.old")
+    Assert-Moved 'move-back' $hostAccount 'seat-holds,seat-holds.moved,seat-holds.moved'
+    # The documented last step, after the records were checked.
+    Get-Item -Path "$holds.moved-*" | Remove-Item -Recurse -Force
+    Pass '-MoveSeatHolds moves the held and the clear record to another host account and back, byte for byte, into folders with the rules for that account, and finishes an interrupted move'
+    # Set aside in the same folder tree, so the record comes back with the rules and owner it had.
+    [IO.File]::Move((Get-HoldRecord 'codex'),$aside)
+    $lost = Invoke-Enrolment 'enrol' (Join-Path $work 'lost.json')
+    if ($lost.Code -or (Test-Path -LiteralPath (Get-HoldRecord 'codex')) -or -not ($lost.Output -replace '\s+','').Contains('Thecodexseatwasenrolledorusedbefore,butitsusageholdrecord')) { Fail "enrolment did not report the lost record: $($lost.Output)" }
+    [IO.File]::Move($aside,(Get-HoldRecord 'codex'))
+    if ((Get-HoldHash) -cne $heldHash) { Fail 'the set-aside record changed' }
+    Pass 'enrolment warns of a lost record and does not create it again'
 
     Step 'host configuration'
     $rooms = Join-Path $root 'rooms'
@@ -1206,6 +1341,17 @@ try {
     }
     Pass "a room with the Claude seat and the synthetic participant reaches Completed ($($turns.Count) turns)"
 
+    Step 'Alpha host with the enrolled holds'
+    Stop-Host
+    # No turn can run: Alpha reports native seats as unqualified. The host reads both records at each request.
+    Write-Pilot @($claudeSeat,$codexSeat) -Alpha
+    [void](Start-Host)
+    $alphaHolds = ($script:http.GetStringAsync("https://127.0.0.1:$($script:port)/api/v2/collaboration/account-holds").GetAwaiter().GetResult() | ConvertFrom-Json).data.accounts
+    $shown = @($alphaHolds | ForEach-Object { "$($_.accountKey)=$($_.seat.usageHold)" } | Sort-Object) -join ','
+    if ($shown -cne "claude-$($claudeAccount.Sid)=held,codex-$($codexAccount.Sid)=clear") { Fail "the Alpha host reports other usage holds: $($alphaHolds | ConvertTo-Json -Depth 5 -Compress)" }
+    Pass 'an Alpha host starts on the enrolled seats as the ordinary host account and reads the held and the clear record'
+    if ((Get-HoldHash) -cne $heldHash) { Fail 'the Alpha host changed a hold record' }
+
     Step 'remove with a drill window open'
     Stop-Host
     Open-DrillWindow 'claude' $claudeAccount ([DateTime]::UtcNow.AddMinutes(45))
@@ -1216,9 +1362,12 @@ try {
     if ($removed.Code -or (Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or (Test-Path -LiteralPath (Get-PoeRoomDrillFolder $root)) -or
         (Get-ScheduledTask -TaskPath '\' -TaskName 'PoeRooms-Seat-Claude' -ErrorAction SilentlyContinue)) { Fail "Enable-RoomSeats -Remove with a drill window: $($removed.Output)" }
     Pass 'Enable-RoomSeats -Remove deletes the seat tasks, tickets and records and rooms-drill with the window and the files of odd names the Codex seat planted in its capture folder'
+    if ((Get-HoldHash) -cne $heldHash) { Fail '-Remove changed a hold record' }
     $again = Invoke-Enrolment 'enrol' (Join-Path $work 'after-remove.json')
     if ($again.Code) { Fail "re-enrolment after -Remove failed: $($again.Output)" }
     Pass 're-enrolment after -Remove succeeds'
+    if ((Get-HoldHash) -cne $heldHash) { Fail 're-enrolment after -Remove changed a hold record' }
+    Pass 'a held record survives -Remove and the enrolment after it'
 
     Step 'installer against entries planted by the host'
     Open-DrillWindow 'codex' $codexAccount ([DateTime]::UtcNow.AddMinutes(45))
@@ -1299,6 +1448,8 @@ Start-Sleep -Seconds 900
     if ((Test-Path -LiteralPath "$root\rooms-seat-claude") -or (Test-Path -LiteralPath "$root\rooms-seat-codex") -or (Test-Path -LiteralPath (Get-PoeRoomDrillFolder $root)) -or
         [IO.File]::ReadAllText($linkTarget) -cne 'host target') { Fail 'uninstall left a seat folder or rooms-drill, or changed the link target' }
     Pass 'after the first run removed the seat folders with the planted file and link, the second run removes rooms-drill with its window, and the link target is unchanged'
+    if ((Get-HoldHash) -cne $heldHash -or @(Get-ChildItem -LiteralPath "$root\state" -Filter 'seat-hold-*').Count -ne 2) { Fail 'uninstall changed a hold record or its marker' }
+    Pass 'uninstall keeps the hold records and their markers'
     if ($script:deferred.Count) { $script:step = 'portable drill checks'; Fail ($script:deferred -join '; ') }
 } catch {
     Write-Host "WindowsRooms failed at step '$script:step': $($_.Exception.Message)"
@@ -1325,6 +1476,7 @@ Start-Sleep -Seconds 900
     if (Test-Path -LiteralPath $root) { try { Remove-Item -LiteralPath $root -Recurse -Force } catch { $problems += "PoeWin folder: $($_.Exception.Message)" } }
     if ($drillCopy -and (Test-Path -LiteralPath $drillCopy)) { try { Remove-Item -LiteralPath $drillCopy -Recurse -Force } catch { $problems += "drill copy: $($_.Exception.Message)" } }
     if ($standInDir -and (Test-Path -LiteralPath $standInDir)) { try { Remove-Item -LiteralPath $standInDir -Recurse -Force } catch { $problems += "stand-in folder: $($_.Exception.Message)" } }
+    if (Test-Path -LiteralPath $poeData) { try { Remove-Item -LiteralPath $poeData -Recurse -Force } catch { $problems += "usage holds: $($_.Exception.Message)" } }
     if (-not $openAiExisted -and (Test-Path -LiteralPath $openAi)) { try { Remove-Item -LiteralPath $openAi -Force } catch { $problems += "OpenAI folder: $($_.Exception.Message)" } }
     foreach ($cert in @($serverCert,$clientCert)) {
         if ($cert -and (Test-Path ("Cert:\CurrentUser\My\" + $cert.Thumbprint))) { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey }

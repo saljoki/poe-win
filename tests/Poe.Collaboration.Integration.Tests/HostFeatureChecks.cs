@@ -20,7 +20,7 @@ internal static class HostFeatureChecks
     {
         string[] names = [.. typeof(RoomsPilot.FeatureOptions).GetProperties(BindingFlags.Instance | BindingFlags.Public).Select(p => p.Name)];
         string Seat(string family, string account, Guid? agent = null, Guid? provider = null) => JsonSerializer.Serialize(new RoomsPilot.SeatOptions(family,
-            agent ?? Guid.NewGuid(), provider ?? Guid.NewGuid(), "fixture-model", "S-1-5-21-100-200-300-" + account, @"C:\Fixture\client.exe", new string('a', 64),
+            agent ?? Guid.NewGuid(), provider ?? Guid.NewGuid(), "fixture-model", "S-1-5-21-100-200-300-" + account, @"C:\Fixture\node.exe", new string('a', 64),
             new string('b', 64), DateTimeOffset.UnixEpoch, family == "codex" ? ["codex.apply_patch_reads"] : null)).Replace("+00:00", "Z", StringComparison.Ordinal);
         string claude = Seat("claude", "1001"), codex = Seat("codex", "1002");
         var seats = new Dictionary<string, string>

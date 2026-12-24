@@ -5,6 +5,7 @@ namespace Poe.Memory.Host;
 // C27 supplies a private store and trusted state. No provider, route or external export is registered here.
 public sealed class ProjectMemoryHost : IDisposable
 {
+    static readonly TimeSpan WipeRetry = TimeSpan.FromHours(1);
     readonly object gate = new();
     readonly ProjectMemory store;
     readonly FileStream directoryLease, controlLease;
@@ -175,7 +176,11 @@ public sealed class ProjectMemoryHost : IDisposable
 
     public void Promote(Guid session, Guid receipt, Candidate proposal)
     {
-        lock (gate) Mutate(() => store.Promote(OperatorHandle(session, OperatorAction.Promote), receipt, proposal));
+        lock (gate)
+        {
+            Mutate(() => store.Promote(OperatorHandle(session, OperatorAction.Promote), receipt, proposal));
+            Wipe();
+        }
     }
 
     public string[] Export(Guid session)
@@ -190,7 +195,11 @@ public sealed class ProjectMemoryHost : IDisposable
 
     public void Delete(Guid session, Guid note, long expectedVersion)
     {
-        lock (gate) Mutate(() => store.Delete(OperatorHandle(session, OperatorAction.Delete), note, expectedVersion));
+        lock (gate)
+        {
+            Mutate(() => store.Delete(OperatorHandle(session, OperatorAction.Delete), note, expectedVersion));
+            Wipe();
+        }
     }
 
     // An explicit sweep uses the same trusted UTC floor as the timer and the read path.
@@ -200,7 +209,30 @@ public sealed class ProjectMemoryHost : IDisposable
         {
             ObjectDisposedException.ThrowIf(stopped, this);
             Maintain(force: true);
+            Wipe();
         }
+    }
+
+    // False while the content file may still hold text that was deleted, expired or replaced. A stopped host cannot say.
+    public bool ForgottenTextErased
+    {
+        get
+        {
+            lock (gate)
+            {
+                ObjectDisposedException.ThrowIf(stopped, this);
+                return store.ForgottenTextErased;
+            }
+        }
+    }
+
+    // Runs after a change is published, so a wipe never holds up the external checkpoint. A refused one is tried again
+    // within the hour.
+    void Wipe()
+    {
+        if (store.Wipe()) return;
+        var midnight = UntilMidnight();
+        maintenance?.Change(midnight < WipeRetry ? midnight : WipeRetry, TimeSpan.FromDays(1));
     }
 
     // Called after the SQLite changes have succeeded, while they can still roll back. Reserving the
@@ -267,6 +299,7 @@ public sealed class ProjectMemoryHost : IDisposable
                 Transition(abandoning ? checkpoint.Abandoned() : checkpoint.Committed());
             Maintain(force: true, claimGenesis: enrolled && checkpoint.Generation == 0);
             maintenance = clock.CreateTimer(_ => ScheduledMaintenance(), null, UntilMidnight(), TimeSpan.FromDays(1));
+            Wipe();
             if (enrolled) ConfirmReadableCheckpoint();
             // Replay, recovery and the final witness read can span a change to trusted UTC.
             if (DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime) < store.HostDay)
@@ -289,6 +322,7 @@ public sealed class ProjectMemoryHost : IDisposable
             {
                 Maintain(force: false);
                 maintenance?.Change(UntilMidnight(), TimeSpan.FromDays(1));
+                Wipe();
             }
             catch (Exception e) { Stop(e); }
         }
@@ -324,7 +358,10 @@ public sealed class ProjectMemoryHost : IDisposable
     void EnsureRunning()
     {
         ObjectDisposedException.ThrowIf(stopped, this);
+        var swept = store.HostDay;
         Maintain(force: false);
+        // The caller may be a turn. The timer wipes what this first sweep of the day removed.
+        if (store.HostDay != swept && !store.ForgottenTextErased) maintenance?.Change(TimeSpan.Zero, TimeSpan.FromDays(1));
     }
 
     public void Dispose()

@@ -170,7 +170,9 @@ public sealed partial class ProjectMemory
             SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Stale note control') END;
             """ + advance);
         tx.Commit();
-        ClearEarlierDeletions();
+        RecordForgetting();
+        // SQLite rolled this change back, but the text of its note can still be in a free page that it had reused.
+        if (abandoning) { using var owe = Command("UPDATE main.wipe SET owed=1"); owe.ExecuteNonQuery(); }
         noteControlsBound = true;
         return abandoning;
     }
@@ -195,6 +197,8 @@ public sealed partial class ProjectMemory
             }
         }
         tx.Commit();
+        // ProjectMemoryHost wipes after it has published the checkpoint, and never inside a turn.
+        if (!noteControlsBound) Wipe();
     }
 
     // Recovery can retire a missing excerpt only with the same project, version and clearance

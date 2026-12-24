@@ -58,6 +58,35 @@ jobs:
         run: |
           export NODE_PATH="$RUNNER_TEMP/operator/node_modules"
           CHROMIUM_EXECUTABLE="$(command -v google-chrome)" node --test tests/PoeWin.Tests/operator-console-browser.cjs
+  rooms-browser:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the browser driver
+        run: |
+          npm install --prefix "$RUNNER_TEMP/rooms" --ignore-scripts --no-audit --no-fund playwright@1.56.1
+          echo "NODE_PATH=$RUNNER_TEMP/rooms/node_modules" >> "$GITHUB_ENV"
+          echo "CHROMIUM_EXECUTABLE=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Exercise the Rooms, Alpha, workspace and memory pages against offline fixtures
+        run: >-
+          node --test --test-concurrency=1
+          tests/Poe.Collaboration.Web.Tests/browser.cjs
+          tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs
+          tests/Poe.Collaboration.Web.Tests/workspace-browser.mjs
+          tests/Poe.Collaboration.Web.Tests/Features/Memory/memory-browser.mjs
+      - name: Exercise the Alpha dashboard against a real loopback host with synthetic agents
+        if: ${{ !cancelled() }}
+        run: dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-serve tests/Poe.Collaboration.Web.Tests/alpha-host-browser.cjs
   portable:
     runs-on: ubuntu-latest
     steps:

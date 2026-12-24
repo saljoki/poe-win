@@ -25,7 +25,7 @@ Issue: `#128` (parent `#105`, master `#32`)
 3. **Entitlement/consent + per-project & per-provider grants:**
    - `RecordEntitlement` records owner consent, terms reference, approved scopes, expiry (`<= MaxEntitlementDays`), and deterministic `ConsentDigest`.
    - `IssueGrant` binds a grant to `(ConnectorId, ProjectId, ProviderId, AgentId, AllowedRepositories, Scopes, MaxClassification, ExpiresUtc)` under an active backing entitlement, requiring every repository to be in `descriptor.AllowedSources` (`<=8`) and the connector's owner confirmation to be unexpired.
-   - `RevokeGrant`, `RevokeEntitlement`, and `RevokeConnector` take effect immediately and cascade to dependent grants; `QueryAsync` checks connector/confirmation/grant/entitlement liveness before and after transport returns (TOCTOU guard).
+   - `RevokeGrant`, `RevokeEntitlement`, and `RevokeConnector` take effect immediately and cascade to dependent grants; `QueryAsync` checks connector/confirmation/grant/entitlement liveness before and after transport returns (TOCTOU guard), each time after policy has answered.
 4. **C28 Policy Engine integration (`IPolicyEngine`):**
    - `QueryAsync` enforces BOTH `AuthorizeTool` (including `ExtraFilters` in `ToolRequest.Arguments`, `InitiatedByUntrustedText`, tool-call budgets) AND `AuthorizeEgress` (with `FromProviderProcess` derived from caller role/request and matching `GrantRevision`) **both before transport dispatch and again after transport returns** so in-flight C28 grant revocation or revision drift releases zero payload (`connector.policy_revoked_in_flight` / `connector.policy_grant_revision_drift`).
 5. **Provenance, bounds, and prompt-injection defense:**

@@ -28,8 +28,8 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
     internal const string Brief = "Independently assess this synthetic room and summarize the three assessments.";
     internal const string SynthesisRequest = "Synthesize the three public assessments in seat order.";
 
-    internal static async Task<SyntheticWorkspace> StartAsync(Caller owner, Uri origin, CancellationToken cancellation,
-        SyntheticWorkspaceHooks? hooks = null, Func<string>? openToolDirectory = null, string? liveDirectory = null,
+    internal static async Task<SyntheticWorkspace> StartAsync(Caller owner, Uri origin, SqlitePolicyDecisionLog decisions,
+        CancellationToken cancellation, SyntheticWorkspaceHooks? hooks = null, Func<string>? openToolDirectory = null, string? liveDirectory = null,
         Func<string>? openSessionDirectory = null, bool connectors = false, bool engineering = false, bool personalMemory = false)
     {
         var clock = hooks?.Clock ?? TimeProvider.System;
@@ -63,19 +63,24 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var deadline = clock.GetUtcNow().AddSeconds(spec.Limits.RoomTimeoutSeconds);
         var usage = new UsageLedger(usageDb);
         var grants = new InMemoryGrantAuthority();
-        var authority = new SyntheticTurnAuthority(owner, spec, inventory, usage, agents.Select(a => (a.Entry, a.Pin)), grants, deadline, clock);
+        var authority = new SyntheticTurnAuthority(owner, spec, inventory, usage, agents.Select(a => (a.Entry, a.Pin)), grants, decisions, deadline, clock);
         var planner = agents[0];
         var turns = new SyntheticTurns(spec, mode, authority, clock, openToolDirectory is null ? null :
-            () => new SyntheticToolTurn(openToolDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, clock),
-            connectors ? new SyntheticConnector(owner, spec, planner.Pin, planner.Entry.Revision, clock, hooks?.BeforeConnectorQuery) : null);
-        var log = new SyntheticPeerLog((settlement, _) => turns.Settle(settlement),
+            () => new SyntheticToolTurn(openToolDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, decisions, clock),
+            connectors ? new SyntheticConnector(owner, spec, planner.Pin, planner.Entry.Revision, decisions, clock, hooks?.BeforeConnectorQuery) : null);
+        string? refusal = null;
+        var log = new SyntheticPeerLog((settlement, _) =>
+            {
+                turns.Settle(settlement);
+                if (settlement.Status == TurnStatus.Denied) refusal = settlement.Reason;
+            },
             (settlement, state) => hooks?.AfterSettlement?.Invoke(state, usage.Totals(project, BudgetDimension.Room, spec.RoomId), settlement));
         var brief = new Message(Guid.NewGuid(), spec.RoomId, 1, SenderKind.Operator, owner.ActorId, [], MessageKind.Question,
             null, null, clock.GetUtcNow(), Brief, [], "host.synthetic", Visibility.Room);
         void BeforeDispatch(PeerWork work, Slot slot) => hooks?.BeforeDispatch?.Invoke(
             new(work, slot.Purpose, spec, owner, inventory, enrollments, grants, usage, log.ClaimVersion, log.State));
         using var saved = openSessionDirectory is null ? null
-            : new SyntheticSavedSessions(openSessionDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, deadline, clock);
+            : new SyntheticSavedSessions(openSessionDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, decisions, deadline, clock);
         if (saved is not null) agents[0] = planner with { Adapter = saved.Seat(planner.Adapter) };
         var seats = agents.Select(agent => new SyntheticPeerSeat(agent.Pin, agent.Adapter, turns, log, brief, BeforeDispatch));
         var peer = new PeerCoordinator(log, turns, seats, SecretScan.Matches, clock);
@@ -84,7 +89,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         {
             cancellation.ThrowIfCancellationRequested();
             if (log.State.Items.Any(i => i.State == PeerItemState.Settled && i.Status != TurnStatus.Success))
-                throw new InvalidOperationException("The synthetic room did not complete.");
+                throw new InvalidOperationException("The synthetic room did not complete." + (refusal is null ? "" : $" A turn was refused: {refusal}."));
         }
         cancellation.ThrowIfCancellationRequested();
         var state = log.State;
@@ -121,7 +126,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var reportSource = new SyntheticReportSource(new(project, spec.RoomId, completed[^1].Item.ItemId, ArtifactKind.Report),
             planner.Pin, planner.Entry.Revision, state.Version);
         var live = liveDirectory is null ? null : new SyntheticLiveSessions(liveDirectory, owner, spec,
-            planner.Pin, planner.Entry.Revision, clock);
+            planner.Pin, planner.Entry.Revision, decisions, clock);
         var plan = engineering ? new SyntheticEngineering(owner, spec, state.Version, completed[^1].Item.ItemId, synthesis, clock) : null;
         return new(owner, summary, synthesis, reportSource, clock, hooks, live, plan);
     }

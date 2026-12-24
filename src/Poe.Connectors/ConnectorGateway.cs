@@ -691,17 +691,18 @@ public sealed class ConnectorGateway
         if (rawResponse is null)
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Unknown, "connector.empty_transport_response");
 
-        // Post-transport TOCTOU guard: re-verify C32 connector/confirmation/grant/entitlement AND re-evaluate BOTH C28
-        // AuthorizeTool and AuthorizeEgress (matching preGrantRevision) so revocation in flight releases nothing (B4).
-        var postCheckNow = clock.GetUtcNow();
-        if (!IsConnectorAndGrantLive(descriptor.ConnectorId, request.RoomId, matchedGrantId, postCheckNow))
-            return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.grant_revoked_in_flight");
-
+        // Post-transport TOCTOU guard: re-evaluate BOTH C28 AuthorizeTool and AuthorizeEgress (matching preGrantRevision) AND
+        // re-verify C32 connector/confirmation/grant/entitlement so revocation in flight releases nothing (B4).
         var postPolicy = EvaluateC28ReadPolicy(caller, request, descriptor, toolReq, effectiveFromProvider);
         if (!postPolicy.Permitted)
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.policy_revoked_in_flight");
         if (postPolicy.GrantRevision != preGrantRevision)
             return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.StaleRevision, "connector.policy_grant_revision_drift");
+
+        // Last, because policy can take a while to answer: the host records each answer before it gives it.
+        var postCheckNow = clock.GetUtcNow();
+        if (!IsConnectorAndGrantLive(descriptor.ConnectorId, request.RoomId, matchedGrantId, postCheckNow))
+            return RecordAuditAndReturn("connector.query", request.ConnectorId, request.ProjectId, caller.ActorId, ConnectorStatus.Denied, "connector.grant_revoked_in_flight");
 
         // Verify actual transport destination strictly matched HTTPS + AllowedHost + expected path (blocks redirects/SSRF).
         if (!string.Equals(rawResponse.ActualScheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||

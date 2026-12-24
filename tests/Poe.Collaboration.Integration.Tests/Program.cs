@@ -52,8 +52,9 @@ internal static class Integration
         else san.AddIpAddress(IPAddress.Loopback);
         request.CertificateExtensions.Add(san.Build());
         using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(2));
+        // Windows refuses to export a key loaded without Exportable, and --alpha-serve writes the operator's for a browser.
         return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null,
-            OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.EphemeralKeySet);
+            OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable : X509KeyStorageFlags.EphemeralKeySet);
     }
 
     internal static HttpClient Client(Uri origin, X509Certificate2 server, X509Certificate2? peer)
@@ -104,6 +105,11 @@ internal static class Integration
             OllamaAdmissionChecks.Run();
             return;
         }
+        if (args is ["--provider-commands"])
+        {
+            ProviderCommandChecks.Run();
+            return;
+        }
         if (args is ["--synthetic-workspace"])
         {
             using var server = Certificate(true);
@@ -124,6 +130,13 @@ internal static class Integration
             using var server = Certificate(true);
             using var peer = Certificate(false);
             await SavedSessionChecks.Run(server, peer);
+            return;
+        }
+        if (args is ["--policy-decisions"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await PolicyDecisionChecks.Run(server, peer);
             return;
         }
         if (args is ["--personal-memory"])
@@ -153,7 +166,7 @@ internal static class Integration
         {
             using var server = Certificate(true);
             using var peer = Certificate(false);
-            await ChannelHostChecks.Run(server, peer);
+            await ChannelHostChecks.Run(server, peer, true);
             return;
         }
         if (args is ["--synthetic-extensions"])
@@ -180,6 +193,13 @@ internal static class Integration
             using var peer = Certificate(false);
             using var stranger = Certificate(false);
             await AlphaHostChecks.Run(server, peer, stranger, false);
+            return;
+        }
+        if (args is ["--alpha-serve"] or ["--alpha-serve", _])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await AlphaHostChecks.ServeAsync(server, peer, args.ElementAtOrDefault(1));
             return;
         }
         if (args is ["--alpha-holds"])
@@ -427,6 +447,7 @@ internal static class Integration
         await CheckStoreRecovery(server,peer);
         OllamaAdmissionChecks.Run();
         MemoryWitnessChecks.Run();
+        ProviderCommandChecks.Run();
         await MemoryDeploymentChecks.Run();
         await MemoryWitnessChecks.RunMemoryOperationsAsync(server, peer);
         await MemoryWitnessDeadlineChecks.Run();
@@ -441,9 +462,10 @@ internal static class Integration
         await DesktopRoundtableChecks.RunAsync();
         await SyntheticWorkspaceChecks.Run(server, peer, stranger, !offlineOnly);
         await SyntheticExtensionChecks.Run(server, peer, stranger);
-        await ChannelHostChecks.Run(server, peer);
+        await ChannelHostChecks.Run(server, peer, !offlineOnly);
         await ToolListenerChecks.Run();
         await SavedSessionChecks.Run(server, peer);
+        await PolicyDecisionChecks.Run(server, peer);
         await ConnectorHostChecks.Run(server, peer);
         await EngineeringHostChecks.Run(server, peer, stranger);
         await PersonalMemoryChecks.Run(server, peer, stranger);

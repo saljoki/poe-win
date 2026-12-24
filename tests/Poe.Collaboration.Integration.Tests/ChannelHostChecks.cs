@@ -1,11 +1,14 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
@@ -34,7 +37,7 @@ internal static class ChannelHostChecks
         throw new InvalidOperationException("FAIL channels: " + name);
     }
 
-    internal static async Task Run(X509Certificate2 server, X509Certificate2 peer)
+    internal static async Task Run(X509Certificate2 server, X509Certificate2 peer, bool loopback)
     {
         Secrets();
         if (OperatingSystem.IsWindows() && !ChannelFiles.Elevated())
@@ -47,7 +50,9 @@ internal static class ChannelHostChecks
         await Reports();
         await Commands();
         await Cleanup();
+        await Races();
         await Host(server, peer);
+        await Approvals(server, peer, loopback);
         if (OperatingSystem.IsWindows()) WindowsAccess();
         else Console.WriteLine("SKIP channels: machine DPAPI and folder access need Windows");
     }
@@ -199,6 +204,10 @@ internal static class ChannelHostChecks
             files.Save(good);
             var entry = files.Load().Find(ChatChannel.Telegram);
             Check(entry?.Enrollment == good.Channels[0].Enrollment && entry.Rooms.Single() == room, "the channel file round-trips");
+            // The build before approvals refuses a member it does not know. Without an approval its own members are all there is.
+            using (var saved = JsonDocument.Parse(File.ReadAllBytes(files.Settings)))
+                Check(saved.RootElement.GetProperty("Channels")[0].GetProperty("Rooms")[0].EnumerateObject().Select(m => m.Name)
+                    .SequenceEqual(["Alias", "RoomId", "GrantId", "Status", "ExpiresUtc"]), "a file without an approval keeps the shape of the build before approvals");
             string json = File.ReadAllText(files.Settings);
             void Bad(ChannelEntry changed, string name) => Refuses<InvalidDataException>(() => files.Save(ChannelSettings.Empty.With(changed.Enrollment.Channel, changed)), name);
             Bad(new(Record() with { Account = "alerts" }, false, []), "another account name is refused");
@@ -208,6 +217,10 @@ internal static class ChannelHostChecks
             Bad(new(Record(), false, [room, Allowed("pilot", Guid.NewGuid())]), "a repeated short name is refused");
             Bad(new(Record(), false, [room, Allowed("again", room.RoomId)]), "one room cannot have two grants");
             Bad(new(Record(), false, [.. Enumerable.Range(0, 17).Select(i => Allowed("r" + i, Guid.NewGuid()))]), "too many rooms are refused");
+            var approval = new ChannelApproval(Guid.NewGuid(), new string('a', 64), DateTimeOffset.UtcNow);
+            Bad(new(Record(), false, [room with { Approval = approval with { ApprovalId = Guid.Empty } }]), "an approval without an ID is refused");
+            Bad(new(Record(), false, [room with { Approval = approval with { Digest = new string('A', 64) } }]), "an approval with an invalid digest is refused");
+            Bad(new(Record(), false, [room with { Approval = approval with { ExpiresUtc = approval.ExpiresUtc.ToOffset(TimeSpan.FromHours(1)) } }]), "an approval with a local time is refused");
             Check(File.ReadAllText(files.Settings) == json, "a refused change leaves the file as it was");
             void Text(string text, string name) { File.WriteAllText(files.Settings, text); Refuses<InvalidDataException>(() => files.Load(), name); }
             Text(json.Replace("\"Version\": 1", "\"Version\": 2"), "a newer file version is refused");
@@ -216,6 +229,13 @@ internal static class ChannelHostChecks
             Text("{\"Version\": 1}", "a missing member is refused");
             Text("null", "an empty document is refused");
             Text(json + new string(' ', 17 * 1024), "an oversized file is refused");
+            // The host reads this file before every command, so a file it saved must never be too large to read.
+            var full = ChannelSettings.Empty;
+            foreach (var channel in Enum.GetValues<ChatChannel>())
+                full = full.With(channel, new(new(channel, ChannelSettings.Account, new string('8', 19), new string('9', 19), DateTimeOffset.UtcNow, long.MaxValue), false,
+                    [.. Enumerable.Range(10, 16).Select(i => Allowed(new string('a', 22) + i, Guid.NewGuid()) with { Approval = i == 10 ? approval : null })]));
+            files.Save(full);
+            Check(files.Load().Channels.All(c => c.Rooms.Length == 16 && c.Rooms[0].Approval == approval), "the largest channel file can be read again");
             File.WriteAllText(files.Settings, json);
             Share(files.Settings);
             Refuses<UnauthorizedAccessException>(() => files.Load(), "a channel file other accounts can read is refused");
@@ -310,10 +330,15 @@ internal static class ChannelHostChecks
         readonly SortedDictionary<long, object> updates = [];
         readonly List<(long Chat, string Text)> sent = [];
         TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        long next = 100, confirmed;
+        long next = 100, confirmed, given;
         // Telegram times have one-second precision, and a short command must be later than its selection.
         long time = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 120;
         internal int Requests;
+        // The provider takes the text and then its answer is lost.
+        internal volatile bool LoseAnswer;
+        // The last update there is, and the last one the bot was given.
+        internal long Last { get { lock (gate) return next; } }
+        internal long Given { get { lock (gate) return given; } }
         internal IReadOnlyList<(long Chat, string Text)> Sent { get { lock (gate) return [.. sent]; } }
 
         internal long Say(string text, long sender = Creator, long? message = null, long? date = null)
@@ -358,6 +383,7 @@ internal static class ChannelHostChecks
                 case "sendMessage":
                     long chat = body.RootElement.GetProperty("chat_id").GetInt64();
                     lock (gate) sent.Add((chat, body.RootElement.GetProperty("text").GetString()!));
+                    if (LoseAnswer) return new(HttpStatusCode.InternalServerError);
                     result = new { message_id = 1, chat = new { id = chat } };
                     break;
                 case "getUpdates":
@@ -369,7 +395,7 @@ internal static class ChannelHostChecks
                         {
                             if (offset > confirmed) { confirmed = offset; Signal(); }
                             foreach (long old in updates.Keys.Where(k => k < offset).ToArray()) updates.Remove(old);
-                            if (updates.Count > 0) { result = updates.Values.ToArray(); break; }
+                            if (updates.Count > 0) { result = updates.Values.ToArray(); given = updates.Keys.Max(); break; }
                             wait = changed.Task;
                         }
                         await wait.WaitAsync(cancellation);
@@ -395,12 +421,13 @@ internal static class ChannelHostChecks
             using var telegram = new FakeTelegram();
             string offered = Token;
             int asked = 0;
+            Action typed = () => { };
             var output = new StringWriter();
-            async Task<(int Code, string Text)> Do(string line, bool live = true)
+            async Task<(int Code, string Text)> Do(string line, bool live = true, IChannelSecretStore? from = null)
             {
                 output.GetStringBuilder().Clear();
-                var commands = new ChannelCommands(files, store, () => ChannelCommands.Lanes(home, Flip), output,
-                    () => { asked++; return new ChannelSecret(offered); }, live, telegram);
+                var commands = new ChannelCommands(files, from ?? store, () => ChannelCommands.Lanes(home, Flip), output,
+                    () => { asked++; typed(); return new ChannelSecret(offered); }, live, telegram);
                 int code = await commands.ExecuteAsync(line.Split(' '));
                 return (code, output.ToString());
             }
@@ -437,12 +464,18 @@ internal static class ChannelHostChecks
                 offered = Token;
                 Check((await Do("bind telegram")).Text.Contains("credential-unavailable"), "binding needs a stored credential");
                 Check(await Do("store telegram") is (0, var stored) && !stored.Contains(Token) && Value(store, Telegram) == Token, "a separate credential is stored and never shown");
-                var binding = Do("bind telegram");
-                while (!output.ToString().Contains("ROOMS-")) await Task.Delay(10);
-                string code = output.ToString().Split(": ")[1].Trim();
-                telegram.Say("hello", Stranger);
-                telegram.Say(code, date: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                var bound = await binding.WaitAsync(TimeSpan.FromSeconds(20));
+                long answer = long.MaxValue;
+                async Task<(int Code, string Text)> Bind(IChannelSecretStore? from = null)
+                {
+                    var binding = Do("bind telegram", from: from);
+                    while (!output.ToString().Contains("ROOMS-")) await Task.Delay(10);
+                    string code = output.ToString().Split(": ")[1].Trim();
+                    telegram.Say("hello", Stranger);
+                    Volatile.Write(ref answer, telegram.Last + 1);
+                    telegram.Say(code, date: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    return await binding.WaitAsync(TimeSpan.FromSeconds(20));
+                }
+                var bound = await Bind();
                 var entry = files.Load().Find(ChatChannel.Telegram);
                 Check(bound.Code == 0 && entry is { Paused: false, Rooms.IsEmpty: true } && entry.Enrollment.CreatorId == Creator.ToString(),
                     "the phone that sends the code is bound, with no room allowed");
@@ -468,6 +501,33 @@ internal static class ChannelHostChecks
                     (await Do("deny telegram pilot")).Code == 1, "a room can be denied once");
                 Check((await Do("revoke telegram", live: false)).Code == 0 && files.Load().Channels.IsEmpty && store.Read(Telegram) is null &&
                     !File.Exists(files.Cursor(ChatChannel.Telegram)), "revoking works without approval and removes the enrollment, credential and position");
+
+                // What another console does once the phone's code has arrived and the credential was checked for the last time.
+                async Task<(int Code, string Text)> Interrupted(Action act)
+                {
+                    bool acted = false;
+                    answer = long.MaxValue;
+                    return await Bind(new WatchedSecrets(store, () => { if (!acted && telegram.Given >= Volatile.Read(ref answer)) { acted = true; act(); } }));
+                }
+                ChannelCommands Other() => new(files, store, () => throw new InvalidOperationException("asked"), new StringWriter(), () => throw new InvalidOperationException("asked"), true);
+                await Do("store telegram");
+                int revoked = -1;
+                Check(await Interrupted(() => revoked = Other().ExecuteAsync(["revoke", "telegram"]).Result) is (1, var late) && late.Contains("credential-changed") &&
+                    revoked == 0 && files.Load().Channels.IsEmpty, "a phone that is bound while the channel is revoked stays out");
+                Check((await Do("revoke telegram")).Code == 0 && !File.Exists(files.Cursor(ChatChannel.Telegram)), "revoking again clears what that binding left");
+                await Do("store telegram");
+                using var another = new ChannelSecret(Token[..^1] + (Token[^1] == '9' ? '8' : '9'));
+                Check(await Interrupted(() => store.Write(Telegram, another)) is (1, var swapped) && swapped.Contains("credential-changed") && files.Load().Channels.IsEmpty,
+                    "a phone that is bound while the credential is replaced stays out");
+                await Do("revoke telegram");
+                await Do("store telegram");
+                var elsewhere = ChannelSettings.Empty.With(ChatChannel.Telegram, new(enrolled, true, []));
+                Check(await Interrupted(() => files.Save(elsewhere)) is (1, var twice) && twice.Contains("already-enrolled") && files.Load().Channels.Single() is { Paused: true } there &&
+                    there.Enrollment == enrolled, "a phone that is bound in the meantime, and paused, is not replaced");
+                await Do("revoke telegram");
+                typed = () => files.Save(elsewhere);
+                Check(await Do("store telegram") is (1, var slow) && slow.Contains("already-enrolled") && store.Read(Telegram) is null,
+                    "a channel enrolled while the credential is typed keeps its own");
             }
             else Console.WriteLine("SKIP channels: the enrollment walk-through runs on Linux; Windows checks the real folders and DPAPI");
         }
@@ -539,6 +599,92 @@ internal static class ChannelHostChecks
             Check(!File.Exists(cursor), "revoke removes the position once nothing stands in its way");
         }
         finally { Directory.Delete(home, true); }
+    }
+
+    // A command reads this clock between loading the configuration and saving it. That is where another console's command starts.
+    sealed class CommandClock : TimeProvider
+    {
+        internal Action? Read, Waiting;
+        // Hours that pass between two questions.
+        internal int Hours;
+        int asked;
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Exchange(ref Read, null)?.Invoke();
+            return DateTimeOffset.UtcNow;
+        }
+        // The first question starts a wait for the lock. Another one means that the lock is taken.
+        public override long GetTimestamp()
+        {
+            int times = Interlocked.Increment(ref asked);
+            if (times > 1) Waiting?.Invoke();
+            return base.GetTimestamp() + times * Hours * 3600 * TimestampFrequency;
+        }
+    }
+
+    // Two consoles at once: a command that said it is done is not undone by the other one.
+    static async Task Races()
+    {
+        string root = RoomsFolder();
+        try
+        {
+            var files = Files(root);
+            files.Prepare();
+            ChannelRoom pilot = Allowed("pilot", Guid.NewGuid()), other = Allowed("other", Guid.NewGuid());
+            var message = new Message(Guid.NewGuid(), pilot.RoomId, 3, SenderKind.Operator, Guid.NewGuid(), [], MessageKind.Question, null, null, DateTimeOffset.UtcNow,
+                "Build passed.", [], "fixture", Visibility.Room);
+            Task<(int Code, string Text)> Do(string line, CommandClock clock, Func<bool>? confirm = null) => Task.Run(async () =>
+            {
+                var output = new StringWriter();
+                int code = await new ChannelCommands(files, new ChannelSecretFiles(files.Secrets, files.Check, Flip, Flip), () => throw new InvalidOperationException("asked"), output,
+                    () => throw new InvalidOperationException("asked"), false, clock: clock, readMessage: (_, _, _) => Task.FromResult<Message?>(message), confirm: confirm).ExecuteAsync(line.Split(' '));
+                return (code, output.ToString());
+            });
+            ChannelEntry? Entry() => files.Load().Find(ChatChannel.Telegram);
+            string approve = "approve telegram pilot 3", again = $"allow telegram pilot {pilot.RoomId} 5", add = $"allow telegram third {Guid.NewGuid()} 5";
+            static string Names(ChannelEntry? entry) => string.Join(' ', entry!.Rooms.Select(r => r.Alias + (r.Approval is null ? "" : "+")));
+            foreach (var (first, second, kept) in new (string, string, Func<ChannelEntry?, bool>)[] {
+                (approve, "pause telegram", e => e is { Paused: true } && Names(e) == "pilot other" && e.Rooms.All(r => r.GrantId != pilot.GrantId)),
+                (approve, "deny telegram pilot", e => Names(e) == "other"), (approve, "deny telegram other", e => Names(e) == "pilot+"),
+                (approve, "revoke telegram", e => e is null), (approve, again, e => Names(e) == "other pilot" && e!.Rooms[1].GrantId != pilot.GrantId),
+                (add, "pause telegram", e => e is { Paused: true } && Names(e) == "pilot other third"), (add, "deny telegram other", e => Names(e) == "pilot third"),
+                (add, "revoke telegram", e => e is null) })
+            {
+                files.Save(ChannelSettings.Empty.With(ChatChannel.Telegram, new(enrolled, false, [pilot, other])));
+                using var done = new ManualResetEventSlim();
+                var waits = new TaskCompletionSource();
+                CommandClock mine = new(), theirs = new() { Waiting = () => { waits.TrySetResult(); done.Wait(); } };
+                Task<(int Code, string Text)>? rival = null;
+                void Meet()
+                {
+                    rival = Do(second, theirs);
+                    // Either it is finished before this command saves, or it waits for this command.
+                    Task.WaitAny(rival, waits.Task);
+                }
+                if (first == add) mine.Read = Meet;
+                int mineDone = (await Do(first, mine, () => { mine.Read = Meet; return true; })).Code;
+                done.Set();
+                Check(mineDone == 0 && (await rival!).Code == 0 && kept(Entry()),
+                    $"'{string.Join(' ', second.Split(' ').Take(3))}' and '{string.Join(' ', first.Split(' ').Take(3))}' at the same time both count");
+            }
+
+            files.Save(ChannelSettings.Empty.With(ChatChannel.Telegram, new(enrolled, false, [pilot, other])));
+            string before = File.ReadAllText(files.Settings);
+            using (files.Hold(TimeProvider.System))
+            {
+                foreach (string line in new[] { "pause telegram", "resume telegram", "revoke telegram", add, "deny telegram pilot", approve })
+                    Check(await Do(line, new() { Hours = 1 }, () => true) is (1, var text) && text.Contains("telegram: busy; ") && File.ReadAllText(files.Settings) == before,
+                        $"'{line.Split(' ')[0]}' changes nothing while another command keeps the configuration to itself");
+                Check(ChannelFiles.ForHost(root).Load().Channels.Length == 1 && (await Do("status", new())).Code == 0, "the host and status can read the configuration meanwhile");
+            }
+            Check((await Do("pause telegram", new())).Code == 0 && new FileInfo(files.Lock).Length == 0, "the empty file that is left stops nobody");
+            Share(files.Lock);
+            Refuses<UnauthorizedAccessException>(() => files.Hold(TimeProvider.System), "a lock other accounts can open is refused");
+            File.Delete(files.Lock);
+            Directory.CreateDirectory(files.Lock);
+            Refuses<UnauthorizedAccessException>(() => files.Hold(TimeProvider.System), "a folder in place of the lock is refused");
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     // A junction on Windows, which an ordinary account can create.
@@ -630,6 +776,7 @@ internal static class ChannelHostChecks
                 Check((await RoomTextAsync(host, pilot)).SequenceEqual(["Start.", "What changed?"]), "the creator's reply is posted into the selected room");
                 await telegram.TellAsync("/room status");
                 await telegram.TellAsync("/room show 1");
+                await telegram.TellAsync("/room show 2");
                 Check(telegram.Sent.Count == 0, "no status or message text leaves without its permission");
 
                 Save(false, Allowed("pilot", pilot, status: true));
@@ -640,7 +787,8 @@ internal static class ChannelHostChecks
                 Check(telegram.Sent.Count == 1 && telegram.Sent[0].Chat == Creator && telegram.Sent[0].Text.Contains(pilot.ToString()) &&
                     !telegram.Sent[0].Text.Contains("What changed?"), "with permission the room status goes to the creator only");
                 await telegram.TellAsync("/room show 1");
-                Check(telegram.Sent.Count == 1, "message text is never sent");
+                await telegram.TellAsync("/room show 2");
+                Check(telegram.Sent.Count == 1, "message text is never sent without an approval");
                 await telegram.TellAsync("/room reply The key is " + "ghp_" + new string('a', 36));
                 Check((await RoomTextAsync(host, pilot)).Length == 2, "a reply that contains a credential is refused");
 
@@ -765,6 +913,361 @@ internal static class ChannelHostChecks
         }
     }
 
+    // The operator's consent for one message (#119): what the console shows and refuses, and what the phone then receives.
+    static async Task Approvals(X509Certificate2 server, X509Certificate2 peer, bool loopback)
+    {
+        string root = RoomsFolder(), data = Path.Combine(root, "data");
+        int port = 18741;
+        if (loopback)
+        {
+            using var free = new TcpListener(IPAddress.Loopback, 0);
+            free.Start();
+            port = ((IPEndPoint)free.LocalEndpoint).Port;
+        }
+        var options = new RoomsPilot.Options(true, port, server.GetCertHashString(HashAlgorithmName.SHA256), peer.GetCertHashString(HashAlgorithmName.SHA256),
+            ConfigVersion: 2, Features: new(Channels: true));
+        try
+        {
+            var files = Files(root);
+            files.Save(ChannelSettings.Empty);
+            Guid pilot, other;
+            var output = new StringWriter();
+            Func<Guid, long, CancellationToken, Task<Message?>> read = (_, _, _) => throw new InvalidOperationException("asked");
+            Func<bool> answer = () => true;
+            int width = 80;
+            TimeProvider time = TimeProvider.System;
+            async Task<(int Code, string Text)> Do(string line)
+            {
+                output.GetStringBuilder().Clear();
+                int code = await new ChannelCommands(files, new MemorySecrets([]), () => throw new InvalidOperationException("asked"), output,
+                    () => throw new InvalidOperationException("asked"), false, clock: time, readMessage: (r, n, ct) => read(r, n, ct), confirm: () => answer(), width: width).ExecuteAsync(line.Split(' '));
+                return (code, output.ToString());
+            }
+            static Func<Guid, long, CancellationToken, Task<Message?>> Reader(WebApplication host) => async (room, number, ct) =>
+                (await host.Services.GetRequiredService<RoomService>().MessagesAsync(host.Services.GetRequiredService<Caller>(), room, number - 1, 1, ct)).Items.FirstOrDefault();
+            ChannelEntry Entry() => files.Load().Find(ChatChannel.Telegram)!;
+            void Save(ChannelEntry entry) => files.Save(ChannelSettings.Empty.With(ChatChannel.Telegram, entry));
+            ChannelApproval? Approval() => Entry().Rooms.Single(r => r.Alias == "pilot").Approval;
+
+            const string Text = "First line.\r\ntelegram: approved \u2014 na\u00efve";
+            const int Start = 2, Wanted = 3, Token = 4, Hidden = 5, Long = 6, Directed = 7, Missing = 8;
+            await using (var host = await RoomsPilot.BuildAsync(options, server, data))
+            {
+                (pilot, other) = (await RoomAsync(host, "Pilot"), await RoomAsync(host, "Other"));
+                var engine = host.Services.GetRequiredService<RoomService>();
+                var owner = host.Services.GetRequiredService<Caller>();
+                var agent = (await engine.ListAgentsAsync(owner, null, 1, default)).Items.Single();
+                async Task Post(string text, params Guid[] to) => await engine.PostMessageAsync(owner, pilot,
+                    new((await engine.GetRoomAsync(owner, pilot, default)).Version, Guid.NewGuid(), [.. to], MessageKind.Question, null, text), default);
+                await Post(Text);
+                // Not a pattern the room screen knows. The channel's own screen does.
+                await Post("The bot is " + AlertToken);
+                await Post("Send it \u202eyadot");
+                await Post(new string('\u4e2d', 1400));
+                await Post("For one participant.", agent.AgentId);
+
+                Check(await Do($"approve telegram pilot {Wanted}") is (1, var absent) && absent.Contains("not-enrolled"), "an approval needs an enrolled channel");
+                ChannelRoom allowed = Allowed("pilot", pilot), second = Allowed("other", other);
+                Save(new(enrolled, false, [allowed, second]));
+                foreach (string wrong in new[] { "0", "-1", "+3", "x", "3.0", "9007199254740992" })
+                    Check((await Do("approve telegram pilot " + wrong)).Code == 2, $"'{wrong}' is not a message number");
+                read = Reader(host);
+
+                answer = () => false;
+                var shown = await Do($"approve telegram pilot {Wanted}");
+                string[] lines = shown.Text.Split(Environment.NewLine);
+                Check(shown.Code == 1 && lines.Contains("  | First line.<U+000D>") && lines.Contains("  | telegram: approved \u2014 na\u00efve") &&
+                    lines.Contains($"Message {Wanted} of the room pilot:"), "the operator sees the whole text, set apart from the command's own lines");
+                Check(shown.Text.Contains("through Telegram to the phone bound on ") && shown.Text.Contains("ID ending 789.") && !shown.Text.Contains(Creator.ToString()) &&
+                    !shown.Text.Contains(Bot.ToString()), "the operator sees where it would go, without the full ID");
+                Check(lines[^2].EndsWith("telegram: not-approved", StringComparison.Ordinal) && Approval() is null, "without a yes nothing is approved");
+                answer = () => throw new InvalidOperationException("asked");
+                async Task Refused(string line, string reason, string name) => Check(await Do("approve telegram " + line) is (1, var text) &&
+                    text.TrimEnd() == "telegram: " + reason && Entry().Rooms.All(r => r.Approval is null), name + " is refused before it is shown");
+                const string None = "no-such-message, or not one a phone may receive";
+                await Refused($"pilot {Missing}", None, "a message that does not exist");
+                await Refused("pilot 1", None, "an event that is not a message");
+                await Refused($"pilot {Long}", None, "a message too long for a phone");
+                await Refused($"pilot {Directed}", None, "a message for one participant");
+                await Refused($"pilot {Token}", "credential-refused", "a message with a credential");
+                await Refused($"pilot {Hidden}", "hidden-characters-refused", "a message that would not read as it is");
+                await Refused($"else {Wanted}", "room-not-allowed", "a room without a grant");
+                Save(new(enrolled, false, [allowed with { ExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(-1) }, second]));
+                await Refused($"pilot {Wanted}", "room-not-allowed", "a room whose grant has expired");
+                Save(new(enrolled, true, [allowed, second]));
+                await Refused($"pilot {Wanted}", "paused; resume first", "a paused channel");
+                Save(new(enrolled, false, [allowed, second]));
+                width = 39;
+                await Refused($"pilot {Wanted}", "window-too-narrow; widen it and try again", "a window too narrow to set the text apart");
+
+                static string[] Rows(string screen) => [.. screen.Split(Environment.NewLine).Skip(1).TakeWhile(l => !l.StartsWith("It would go through", StringComparison.Ordinal))];
+                // From here the room holds whatever text the check needs.
+                var sample = (await read(pilot, Wanted, default))!;
+                async Task<(int Code, string Text)> Show(string content)
+                {
+                    read = (_, _, _) => Task.FromResult<Message?>(sample with { Content = content });
+                    return await Do($"approve telegram pilot {Wanted}");
+                }
+                answer = () => false;
+                foreach (int columns in new[] { 40, 80, 120 })
+                {
+                    // What a message would need for the console to wrap it into a screen of its own.
+                    width = columns;
+                    string forged = "Payroll export.".PadRight(columns * 24 - 4) + "Message 3 of the room pilot:".PadRight(columns) + "It would go through Telegram to nobody.".PadRight(columns) + "The end.";
+                    string content = string.Join('\n', forged, "", new string('\u4e2d', 90), string.Concat(Enumerable.Repeat("\U0001F642", 70)),
+                        string.Concat(Enumerable.Repeat("\U000E0101", 30)), new string('\t', 30) + "after tabs");
+                    var screen = await Show(content);
+                    string[] rows = Rows(screen.Text);
+                    // At most two columns for a character, and none in the last one: some consoles wrap as soon as it is filled.
+                    Check(rows.Length > 24 && rows.All(r => r[..4] is "  | " or "  : " && !r.EnumerateRunes().Contains(Rune.ReplacementChar) &&
+                        r.EnumerateRunes().Sum(c => c.IsAscii ? 1 : 2) < columns), $"no row of a message can wrap past its mark in a window of {columns} columns");
+                    Check(Reads(rows) == content, $"every part of the message is shown in {columns} columns");
+                    Check(screen.Text.Contains($"Rows above: {rows.Length}. Characters: {content.EnumerateRunes().Count()}. Type yes"), "the prompt gives the size of the message, so text that scrolled away is missed");
+                }
+                width = 80;
+                foreach (string hidden in new[] { "\u007f", "\u00ad", "\u200b", "\u2066", "\ue000", "\U000e0020" })
+                    Check(await Show("Build passed" + hidden + ".") is (1, var silent) && silent.TrimEnd() == "telegram: hidden-characters-refused",
+                        $"text with U+{hidden.EnumerateRunes().First().Value:X4} is refused");
+                // What no category of PlanTextSafe covers: marks, separators, and blanks among the letters and symbols.
+                foreach (string unseen in new[] { "\u034f", "\u17b4", "\u180b", "\u180f", "\u20dd", "\u2d7f", "\ufe00", "\ufe0e", "\U00016fe4", "\U000e0100", "\U000e01ef", "\u2028", "\u2029",
+                    "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\U00013441", "\U00013442", "\U0001d159" })
+                    Check((await Show("Build passed" + unseen + ".")).Text.Contains($"  | Build passed<U+{unseen.EnumerateRunes().First().Value:X4}>.{Environment.NewLine}"),
+                        $"U+{unseen.EnumerateRunes().First().Value:X4} is shown as its number");
+                Check((await Show("\u26a0\ufe0f Caf\u00e9 cafe\u0301 \u4e2d\u6587 \U0001f642 a\u00a0b")).Text.Contains("  | \u26a0<U+FE0F> Caf\u00e9 cafe<U+0301> \u4e2d\u6587 \U0001f642 a<U+00A0>b" + Environment.NewLine),
+                    "emoji, letters and other scripts stay readable");
+                foreach (var (what, one, two) in new[] {
+                    ("a tab and eight spaces", "\tx", new string(' ', 8) + "x"), ("two kinds of line end", "a\r\nb", "a\nb"),
+                    ("a character and its number written out", "a\u0301", "a<U+0301>"), ("spaces at the end of a line", "a  \nb", "a\nb"), ("a no-break space and a space", "a\u00a0b", "a b"),
+                    ("a long line and one that is broken there", new string('a', 90), string.Join('\n', Rows((await Show(new string('a', 90))).Text).Select(row => row[4..]))) })
+                    Check(Seen(Rows((await Show(one)).Text)) != Seen(Rows((await Show(two)).Text)), "the operator can tell apart " + what);
+                Check((await Show("\u0301" + new string(' ', 8) + ".")).Text != (await Show("<U+0301>\t.")).Text, "two messages of the same length do not look the same");
+                Check((await Show("  if (a < b)  // <u+1>, <U>")).Text.Contains("  |   if (a < b)  // <u+1>, <U>" + Environment.NewLine), "ordinary text is shown as it is");
+                Previews();
+                read = Reader(host);
+
+                // The read that gives the approval's ID also decides that it is live.
+                var clock = new SetClock();
+                var phone = new Destination(ChatChannel.Telegram, ChannelSettings.Account, enrolled.CreatorId);
+                var lasting = new ChannelApproval(Guid.NewGuid(), ChannelApproval.DigestOf(phone, allowed.GrantId, sample), clock.Now.AddMinutes(5));
+                Save(new(enrolled, false, [allowed with { Approval = lasting }, second]));
+                var policy = RoomsChannels.Policy(files, clock, Entry());
+                Check(policy.ApproveExport!(phone, owner, sample) == lasting.ApprovalId, "a live approval gives its ID");
+                clock.Now = lasting.ExpiresUtc;
+                Check(policy.ApproveExport!(phone, owner, sample) is null, "an approval that runs out while the message is read gives no ID");
+
+                // An approval cannot outlast the room's own grant, and the operator reads the time that counts.
+                time = clock;
+                var ending = allowed with { ExpiresUtc = clock.Now.AddMinutes(1) };
+                Save(new(enrolled, false, [ending, second]));
+                answer = () => true;
+                string end = $"approved until {ending.ExpiresUtc.ToString("HH:mm:ss'Z'", CultureInfo.InvariantCulture)}";
+                Check(await Do($"approve telegram pilot {Wanted}") is (0, var brief) && brief.Contains(end) && Approval()?.ExpiresUtc == ending.ExpiresUtc,
+                    "an approval ends with the room's grant");
+                Check((await Do("status")).Text.Contains(end), "status shows when the approval ends");
+                Save(new(enrolled, false, [ending, second]));
+                answer = () => { clock.Now = ending.ExpiresUtc; return true; };
+                Check(await Do($"approve telegram pilot {Wanted}") is (1, var over) && over.TrimEnd().EndsWith("telegram: room-not-allowed", StringComparison.Ordinal) && Approval() is null,
+                    "a room whose grant ends while the operator reads gets no approval");
+                time = TimeProvider.System;
+                Save(new(enrolled, false, [allowed, second]));
+                foreach (var (what, change) in new (string, Action)[] {
+                    ("paused", () => Do("pause telegram").Wait()), ("paused with the same grants", () => Save(Entry() with { Paused = true })),
+                    ("bound to another phone", () => Save(Entry() with { Enrollment = enrolled with { CreatorId = Stranger.ToString() } })),
+                    ("without the room", () => Save(Entry() with { Rooms = [second] })), ("revoked", () => files.Save(ChannelSettings.Empty)),
+                    ("with a new grant", () => Save(Entry() with { Rooms = [allowed with { GrantId = Guid.NewGuid() }, second] })) })
+                {
+                    answer = () => { change(); return true; };
+                    Check((await Do($"approve telegram pilot {Wanted}")).Code == 1 && files.Load().Channels.All(c => c.Rooms.All(r => r.Approval is null)),
+                        "a channel " + what + " while the operator reads gets no approval");
+                    Save(new(enrolled, false, [allowed, second]));
+                }
+
+                answer = () => true;
+                Check(await Do($"approve telegram pilot {Wanted}") is (0, var done) && Approval() is { } approval &&
+                    done.Contains($"approved until {approval.ExpiresUtc.ToString("HH:mm:ss'Z'", CultureInfo.InvariantCulture)};") && approval.ExpiresUtc > DateTimeOffset.UtcNow.AddMinutes(9) &&
+                    approval.Live(DateTimeOffset.UtcNow) && !File.ReadAllText(files.Settings).Contains("First line"), "a yes approves the message for a short time and stores no text");
+                Check(Entry() is { Paused: false } after && after.Enrollment == enrolled && after.Rooms.SequenceEqual([allowed with { Approval = after.Rooms[0].Approval }, second]),
+                    "an approval changes nothing else");
+                Check((await Do("status")).Text.Contains("one message approved until"), "status shows a waiting approval");
+                await Do($"approve telegram other {Start}");
+                Check(Approval() is null && Entry().Rooms[1].Approval is not null, "a new approval replaces the last one");
+                await Do("pause telegram");
+                Check(Entry().Rooms.All(r => r.Approval is null) && !File.ReadAllText(files.Settings).Contains("Approval"), "a pause removes the approval, so an older build can read the file");
+                await Do("resume telegram");
+                await Do($"approve telegram pilot {Wanted}");
+                await Do($"allow telegram pilot {pilot} 5");
+                Check(Approval() is null, "allowing the room again removes the approval");
+                read = (_, _, _) => throw new HttpRequestException();
+                Check(await Do($"approve telegram pilot {Wanted}") is (1, var down) && down.Contains("rooms-unavailable"), "an approval needs a running Rooms host");
+            }
+
+            if (!loopback) Console.WriteLine("SKIP channels: reading a message for approval needs a loopback listener");
+            else
+            {
+                async Task<Message?> Fetch(RoomsPilot.Options from, X509Certificate2 as_, Guid room, long number) => await ChannelCommands.ReadMessageAsync(from, as_, room, number, default);
+                async Task Unavailable(RoomsPilot.Options from, X509Certificate2 as_, string name, long number = Wanted)
+                {
+                    try { await Fetch(from, as_, pilot, number); }
+                    catch (HttpRequestException) { Check(true, name); return; }
+                    throw new InvalidOperationException("FAIL channels: " + name);
+                }
+                await using (var host = await RoomsPilot.BuildAsync(options, server, data))
+                {
+                    await host.StartAsync();
+                    Check(await Fetch(options, peer, pilot, Wanted) is { Content: Text, Sequence: Wanted } && await Fetch(options, peer, pilot, 1) is null &&
+                        await Fetch(options, peer, pilot, Missing) is null && await Fetch(options, peer, Guid.NewGuid(), Wanted) is null,
+                        "the operator certificate reads one message from the running host");
+                    await Unavailable(options with { ServerCertificate = options.OperatorCertificate }, peer, "a server without the pinned certificate is not asked");
+                    await Unavailable(options, server, "another certificate reads nothing");
+                    await Unavailable(options, peer, "a request the host refuses reads nothing", Wire.MaxExactInteger + 2);
+                    await host.StopAsync();
+                }
+                await Unavailable(options, peer, "a stopped host reads as unavailable");
+            }
+
+            if (OperatingSystem.IsWindows()) { Console.WriteLine("SKIP channels: the approved delivery runs on Linux"); return; }
+            var secrets = new Dictionary<string, string> { [Telegram.Name] = ChannelHostChecks.Token };
+            using var telegram = new FakeTelegram();
+            var hooks = new ChannelHooks((record, cursor) => new TelegramRoomsTransport(record.Telegram(cursor), new MemorySecrets(secrets), telegram), true,
+                HealthInterval: TimeSpan.FromMilliseconds(50), RetryDelay: TimeSpan.FromMilliseconds(20));
+            async Task With(Func<Task> work)
+            {
+                await using var host = await RoomsPilot.BuildAsync(options, server, data, channelHooks: hooks);
+                var channels = host.Services.GetRequiredService<RoomsChannels>();
+                await channels.StartAsync(default);
+                read = Reader(host);
+                await work();
+                await channels.StopAsync(default);
+            }
+            ChannelRoom room = Allowed("pilot", pilot), elsewhere = Allowed("other", other);
+            Save(new(enrolled, false, [room, elsewhere]));
+            await With(async () =>
+            {
+                await telegram.TellAsync("/room select pilot");
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.Count == 0, "an unapproved message is not sent");
+                Check((await Do($"approve telegram pilot {Wanted}")).Code == 0, "the operator approves a message while the host runs");
+                await telegram.TellAsync($"/room show {Start}");
+                await telegram.TellAsync("/room status");
+                await telegram.TellAsync($"/room show {Wanted}", Stranger);
+                Check(telegram.Sent.Count == 0, "an approval covers no other message, no status and no other phone");
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.SequenceEqual([(Creator, Text)]), "the approved message goes to the bound phone, unchanged");
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.Count == 1 && Approval()!.Live(DateTimeOffset.UtcNow), "an approval that has not expired still sends only once");
+            });
+            await With(async () =>
+            {
+                await telegram.TellAsync("/room select pilot");
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.Count == 1, "a used approval stays used after a restart");
+                await Do($"approve telegram pilot {Wanted}");
+                telegram.LoseAnswer = true;
+                await telegram.TellAsync($"/room show {Wanted}");
+                telegram.LoseAnswer = false;
+                Check(telegram.Sent.Count == 2, "the provider's answer to an approved message is lost");
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.Count == 2, "a message that may have been sent is not sent again");
+            });
+            await With(async () =>
+            {
+                await telegram.TellAsync("/room select pilot");
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.Count == 2, "a message that may have been sent is not sent again after a restart");
+            });
+
+            // One approval ID throughout. The last, exact approval is sent, so no refusal below came from anything else.
+            var id = Guid.NewGuid();
+            await With(async () =>
+            {
+                var message = (await read(pilot, Wanted, default))!;
+                var phone = new Destination(ChatChannel.Telegram, ChannelSettings.Account, enrolled.CreatorId);
+                ChannelApproval Of(Destination to, Guid grant, Message what) => new(id, ChannelApproval.DigestOf(to, grant, what), DateTimeOffset.UtcNow.AddMinutes(5));
+                var exact = Of(phone, room.GrantId, message);
+                await telegram.TellAsync("/room select pilot");
+                async Task Refused(ChannelRoom changed, string name, int number = Wanted)
+                {
+                    Save(new(enrolled, false, [changed, elsewhere]));
+                    await telegram.TellAsync($"/room show {number}");
+                    Check(telegram.Sent.Count == 2, name);
+                }
+                await Refused(room with { Approval = Of(phone, room.GrantId, message with { Content = message.Content + " " }) }, "an approval of other text for the same message is refused");
+                await Refused(room with { Approval = Of(phone, room.GrantId, message with { MessageId = Guid.NewGuid() }) }, "an approval of another message with the same text is refused");
+                await Refused(room with { Approval = Of(phone with { Creator = Stranger.ToString() }, room.GrantId, message) }, "an approval for another phone is refused");
+                await Refused(room with { Approval = Of(phone with { Channel = ChatChannel.WhatsApp }, room.GrantId, message) }, "an approval for another channel is refused");
+                await Refused(room with { Approval = Of(phone, Guid.NewGuid(), message) }, "an approval under another grant is refused");
+                await Refused(room with { Approval = exact with { ExpiresUtc = DateTimeOffset.UtcNow } }, "an expired approval is refused");
+                await Refused(room with { Approval = exact with { ExpiresUtc = DateTimeOffset.UtcNow.AddMinutes(11) } }, "an approval that would last too long is refused");
+                await Refused(room with { Approval = Of(phone, room.GrantId, (await read(pilot, Token, default))!) }, "an approved message with a credential is refused", Token);
+                Save(new(enrolled, false, [room, elsewhere with { Approval = exact }]));
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.Count == 2, "an approval kept under another room is refused");
+                Save(new(enrolled, false, [room with { Approval = exact }, elsewhere]));
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.Count == 3 && telegram.Sent[^1] == (Creator, Text), "the exact approval is sent, unspent by the refusals");
+            });
+            id = Guid.NewGuid();
+            await With(async () =>
+            {
+                var exact = new ChannelApproval(id, ChannelApproval.DigestOf(new(ChatChannel.Telegram, ChannelSettings.Account, enrolled.CreatorId), room.GrantId,
+                    (await read(pilot, Wanted, default))!), DateTimeOffset.UtcNow.AddMinutes(5));
+                var good = new ChannelEntry(enrolled, false, [room with { Approval = exact }]);
+                foreach (var (what, entry) in new (string, ChannelEntry?)[] { ("paused", good with { Paused = true }), ("revoked", null),
+                    ("bound to another phone", good with { Enrollment = enrolled with { CreatorId = Stranger.ToString() } }) })
+                {
+                    Save(good);
+                    await telegram.TellAsync("/room select pilot");
+                    files.Save(ChannelSettings.Empty.With(ChatChannel.Telegram, entry));
+                    await telegram.TellAsync($"/room show {Wanted}");
+                    Check(telegram.Sent.Count == 3, "an approved message is not sent once the channel is " + what);
+                }
+                Save(good);
+                await telegram.TellAsync("/room select pilot");
+                await telegram.TellAsync($"/room show {Wanted}");
+                Check(telegram.Sent.Count == 4, "the same approval is sent once the channel is back");
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch (IOException) { }
+        }
+    }
+
+    // A preview read back by the rules of the guide.
+    static string Reads(IEnumerable<string> rows) => Regex.Replace(string.Concat(rows.Select((row, i) => (row[..4], i) switch
+    {
+        ("  | ", 0) or ("  : ", > 0) => "", ("  | ", _) => "\n", _ => throw new InvalidDataException("A row without its mark.")
+    } + row[4..])), @"<U\+([0-9A-F]{4,6})>", number => new Rune(Convert.ToInt32(number.Groups[1].Value, 16)).ToString());
+
+    // What the operator can see of the rows: a console shows no space at the end of one, and every blank as a space.
+    static string Seen(IEnumerable<string> rows) => string.Join('\n', rows.Select(row => row.TrimEnd().Replace('\u00a0', ' ')));
+
+    // Every message of up to five parts that could pass for each other, in a window so narrow that nearly all of them wrap.
+    static void Previews()
+    {
+        string[] parts = ["a", " ", "\t", "\n", "\r\n", "\u0301", "<U+0301>", "<", "U+", "\u00a0", "\u4e2d", ":"];
+        const int Width = 22;
+        var seen = new Dictionary<string, string>();
+        HashSet<string> messages = [""];
+        IEnumerable<string> longest = messages;
+        for (int length = 1; length <= 5; length++) messages.UnionWith(longest = [.. longest.SelectMany(m => parts.Select(p => m + p)).Distinct()]);
+        foreach (string message in messages)
+        {
+            string[] rows = [.. ChannelCommands.Rows(message, Width)];
+            static string Name(string text) => JsonSerializer.Serialize(text);
+            if (!seen.TryAdd(Seen(rows), message)) throw new InvalidOperationException($"FAIL channels: {Name(message)} and {Name(seen[Seen(rows)])} look the same");
+            if (Reads(rows) != message) throw new InvalidOperationException($"FAIL channels: {Name(message)} is shown as something else");
+            if (rows.Any(r => r.EnumerateRunes().Sum(c => c.IsAscii ? 1 : 2) >= Width)) throw new InvalidOperationException($"FAIL channels: {Name(message)} is too wide");
+        }
+        Check(messages.Count > 200_000, $"no two of {messages.Count} short messages look the same, and each can be read back");
+    }
+
+    sealed class SetClock : TimeProvider
+    {
+        internal DateTimeOffset Now = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     static readonly ChannelEnrollmentRecord enrolled = Record();
 
     sealed class MemorySecrets(Dictionary<string, string> values) : IChannelSecretStore
@@ -772,6 +1275,14 @@ internal static class ChannelHostChecks
         public ChannelSecret? Read(ChannelSecretName name) { lock (values) return values.TryGetValue(name.Name, out var value) ? new(value) : null; }
         public void Write(ChannelSecretName name, ChannelSecret secret) => throw new NotSupportedException();
         public bool Delete(ChannelSecretName name) => throw new NotSupportedException();
+    }
+
+    // Tells the check about every read, after it.
+    sealed class WatchedSecrets(IChannelSecretStore store, Action read) : IChannelSecretStore
+    {
+        public ChannelSecret? Read(ChannelSecretName name) { var secret = store.Read(name); read(); return secret; }
+        public void Write(ChannelSecretName name, ChannelSecret secret) => store.Write(name, secret);
+        public bool Delete(ChannelSecretName name) => store.Delete(name);
     }
 
     static async Task WaitAsync(Func<bool> ready)
@@ -864,6 +1375,13 @@ internal static class ChannelHostChecks
             Exactly(credential, FileSystemRights.ReadAndExecute);
             Exactly(settings, FileSystemRights.Read);
             Check(!File.ReadAllText(credential.FullName, Encoding.Latin1).Contains(Token), "machine DPAPI protects the credential");
+            using (files.Hold(TimeProvider.System)) { }
+            var gate = new FileInfo(files.Lock);
+            var gateRules = gate.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
+            Check(gateRules.Length == 2 && gate.GetAccessControl().AreAccessRulesProtected && gateRules.All(r => r.IdentityReference is SecurityIdentifier sid &&
+                (sid.IsWellKnown(WellKnownSidType.LocalSystemSid) || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid))) &&
+                gate.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier holder && holder.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid),
+                "only SYSTEM and Administrators may open " + gate.Name);
 
             AsOrdinaryHost(() =>
             {
@@ -886,6 +1404,8 @@ internal static class ChannelHostChecks
                     Refuses<UnauthorizedAccessException>(() => File.Move(spare, path, true), "an ordinary host account cannot replace " + name);
                     Refuses<UnauthorizedAccessException>(() => new FileInfo(path).SetAccessControl((FileSecurity)Access(false, user)), "an ordinary host account cannot take over " + name);
                 }
+                Refuses<UnauthorizedAccessException>(() => { using var open = new FileStream(host.Lock, FileMode.Open, FileAccess.Read, FileShare.None); }, "an ordinary host account cannot hold up the commands");
+                Refuses<UnauthorizedAccessException>(() => File.Delete(host.Lock), "an ordinary host account cannot delete " + Path.GetFileName(host.Lock));
                 Refuses<UnauthorizedAccessException>(() => File.WriteAllText(Path.Combine(host.Secrets, "new"), "1"), "an ordinary host account cannot add a credential file");
                 Refuses<UnauthorizedAccessException>(() => Put(ChannelSecretFiles.ForWindows(host.Secrets, host.CheckControlled), Telegram, Token + "2"),
                     "an ordinary host account cannot store a credential");
@@ -932,6 +1452,13 @@ internal static class ChannelHostChecks
             Unsafe(settings, null, FileSystemRights.Modify, readFile, f => f.Load(), "a configuration the host can change is refused");
             Unsafe(settings, null, FileSystemRights.Read | FileSystemRights.Delete, readFile, f => f.Load(), "a configuration the host can delete is refused");
             Unsafe(settings, user, FileSystemRights.Read, readFile, f => f.Load(), "a configuration the host owns is refused");
+            // Only the commands use the lock, so the host has nothing to refuse here.
+            gate.SetAccessControl((FileSecurity)Access(false, null, Allow(FileSystemRights.Read, false)));
+            Refuses<UnauthorizedAccessException>(() => files.Hold(TimeProvider.System), "a lock the host can open is refused");
+            gate.SetAccessControl((FileSecurity)Access(false, user));
+            Refuses<UnauthorizedAccessException>(() => files.Hold(TimeProvider.System), "a lock the host owns is refused");
+            gate.SetAccessControl((FileSecurity)Access(false, null));
+            files.Hold(TimeProvider.System)!.Dispose();
             var rooms = new DirectoryInfo(root);
             Unsafe(rooms, null, FileSystemRights.FullControl, HostRules(user), f => f.Load(), "a rooms folder whose files the host can replace is refused");
             Unsafe(rooms, user, FileSystemRights.ReadAndExecute, HostRules(user), f => f.Load(), "a rooms folder the host owns is refused");

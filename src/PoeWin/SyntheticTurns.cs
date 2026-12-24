@@ -78,7 +78,7 @@ internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy m
         {
             await authority.ReserveAsync(pin.AgentId, work.Item.ItemId, attempt, claimVersion, () => log.State.Version, cancellation);
         }
-        catch (ContractException) { return Refusal(TurnStatus.Denied, "host.admission_refused"); }
+        catch (ContractException error) { return Refusal(TurnStatus.Denied, RoomTurnAuthority.Refusal(error)); }
 
         var request = new TurnRequest(spec.RoomId, work.Item.ItemId, pin.AgentId, slot.Round, slot.Purpose, RoomMode.Roundtable,
             slot.Role, new(context, false, null), deadline, [Capability.StructuredResponse]);
