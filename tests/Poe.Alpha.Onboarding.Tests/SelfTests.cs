@@ -249,6 +249,7 @@ internal static class SelfTests
         Check(!c("key sk-ant-api03-abcdefgh12345").Contains("abcdefgh"), "Anthropic-style keys are removed");
         Check(!c("jwt eyJhbGciOi.eyJzdWIiOiIx.sig").Contains("eyJ"), "JWT-shaped tokens are removed");
         Check(!c("ghp_abcdefghijklmnopqrstu").Contains("ghp_abc"), "GitHub tokens are removed");
+        Check(c("ghs_1234567_eyJhbGci.eyJpc3Mi.c2ln") == "<token>", "GitHub installation tokens are removed whole");
         Check(!c("AIzaSyA1234567890abcdefghijk").Contains("AIza"), "Google API keys are removed");
         Check(c("https://example.test/cb?code=secret#frag") == "https://example.test/cb?<query>", "URL query strings are removed");
         Check(c("blob " + new string('Q', 40)) == "blob <redacted>", "long opaque runs are removed");

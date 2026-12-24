@@ -7,13 +7,14 @@ public sealed class CredentialRefused(string message) : IOException(message);
 // Credential patterns from Linux Poe spec §8 and the Rooms provider contract. They catch
 // accidental leaks only; deliberate exfiltration (encoded or split tokens) is out of reach.
 // Each token needs a left boundary so kebab-case text is not a match; an escape such as \n,
-// a URL escape (%3D) or \x3d before the token counts as a boundary.
+// a URL escape (%3D) or \x3d before the token counts as a boundary. GitHub tokens may hold _, . and -
+// after the prefix: app installation tokens, including the Actions one, are ghs_APPID_JWT since 2026.
 public static class SecretScan
 {
     const string B = @"(?:^|[^A-Za-z0-9]|\\[nrt]|%[0-9A-Fa-f]{2}|\\x[0-9A-Fa-f]{2})";
     const string BSk = @"(?:^|[^A-Za-z0-9_-]|\\[nrt]|%[0-9A-Fa-f]{2}|\\x[0-9A-Fa-f]{2})";
     static readonly Regex Pattern = new(
-        B + @"gh[pousr]_[A-Za-z0-9]{20,}" +
+        B + @"gh[pousr]_[A-Za-z0-9_.-]{20,}" +
         "|" + B + @"github_pat_[A-Za-z0-9_]{20,}" +
         "|" + BSk + @"sk-[A-Za-z0-9_-]{20,}" +
         "|" + B + @"(?:xai-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35})" +
