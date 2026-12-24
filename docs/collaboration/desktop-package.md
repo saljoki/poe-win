@@ -2,6 +2,8 @@
 
 Use an ordinary Windows 11 x64 account with PowerShell 7.4 or later and Git for Windows. The package includes the self-contained host, so the operator needs no .NET SDK or separate .NET runtime. The preview supports local Git review. Provider seats start disabled. The account can review local Git changes before enrolling a provider.
 
+The [private Store preview](desktop-store.md) has a separate MSIX build and acceptance plan. The download instructions below apply only to the ZIP.
+
 ## Install a signed download
 
 The signed delivery candidate consists of a revisioned PowerShell installer and its matching ZIP. Use PowerShell 7.4 or later and Git for Windows in an ordinary user account. The installer has the package verifier built in, and the ZIP includes the .NET runtime. The publisher must first arrange for the workstation to trust its code-signing certificate and add it to Trusted Publishers.

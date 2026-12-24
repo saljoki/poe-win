@@ -56,6 +56,33 @@ jobs:
           )
           $evidence | Write-Host
           $evidence | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Validate a private Store MSIX with a fixture identity (no submission)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./tests/Desktop/StoreChecks.ps1
+          Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'poe-desktop-sdk')
+          $options = @{
+            Revision = $env:POE_DESKTOP_REVISION
+            OutputDirectory = Join-Path $env:RUNNER_TEMP 'poe-store-build'
+            Name = 'PoeDesktop.OfflineFixture'
+            Publisher = 'CN=PoeDesktopOfflineFixture'
+            PublisherDisplayName = 'Offline Fixture'
+            DisplayName = 'Poe Desktop Fixture'
+            Version = '1.0.1.0'
+          }
+          $store = & (Join-Path $env:GITHUB_WORKSPACE 'tools/Desktop/New-PoeDesktopMsix.ps1') @options
+          if ((Get-FileHash -LiteralPath $store.Package).Hash -ine $store.Sha256) { throw 'MSIX checksum changed.' }
+          . (Join-Path $env:GITHUB_WORKSPACE 'tools/Desktop/Store/StoreLayout.ps1')
+          $layout = Join-Path $env:RUNNER_TEMP 'poe-store-layout'
+          & (Get-PoeMakeAppx) unpack /p $store.Package /d $layout /no
+          "POE_STORE_LAYOUT=$layout" | Add-Content -LiteralPath $env:GITHUB_ENV
+          @(
+            "Unsigned MSIX fixture version $($store.Version) at $($store.Revision)"
+            "MSIX SHA-256: $($store.Sha256)"
+            "MSIX host SHA-256: $($store.HostSha256)"
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - name: Sign a separate candidate with a throwaway certificate for refusal tests
         shell: pwsh
         run: |
@@ -80,6 +107,7 @@ jobs:
           dotnet publish (Join-Path $env:GITHUB_WORKSPACE 'tests/Poe.Desktop.Host.Tests') -r win-x64 -c Release -o $fixture --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -p:NuGetLockFilePath=obj/desktop.packages.lock.json
           Pop-Location
           ./tests/Desktop/PackageWindows.ps1 -Archive $env:POE_DESKTOP_ARCHIVE -Sha256 $env:POE_DESKTOP_SHA256 `
-            -Revision $env:POE_DESKTOP_REVISION -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe') -SigningDirectory $env:POE_DESKTOP_SIGNING
+            -Revision $env:POE_DESKTOP_REVISION -FixtureHost (Join-Path $fixture 'Poe.Desktop.Host.Tests.exe') -SigningDirectory $env:POE_DESKTOP_SIGNING -StoreLayout $env:POE_STORE_LAYOUT
+          'Unpacked MSIX under a standard account passed launcher, Git, missing identity refusal, ZIP history isolation and simulated review/restart checks. See the log for registered fixture PASS or SKIP. Store-signed installation and Start activation remain untested.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           'Standard-account integrity, RemoteSigned launch and refusal of marked downloads, signer pinning refusals, WPF layout, disabled production host, offline fixture journey, installed window with a real Git change and reinstall passed.' |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY

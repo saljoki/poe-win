@@ -11,7 +11,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
-    [Parameter(Mandatory)][string]$FixtureHost
+    [Parameter(Mandatory)][string]$FixtureHost,
+    [switch]$UnregisteredStore
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -170,6 +171,18 @@ try {
 
     $enrollment = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PoeDesktop\Providers\claude.json'
     if (Test-Path -LiteralPath $enrollment) { throw 'Expected a fresh hosted test account.' }
+    # Unregistered MSIX must fail closed on the production transport. Git and test-only windows still work.
+    if ($UnregisteredStore) {
+        & {
+            . $openWindow ''
+            Import-WindowChange
+            $controls.ReviewTabs.SelectedItem = $controls.RoundtableTab
+            Wait-Roundtable { $null -eq $roundtable.Request } 'refusing a missing Store identity'
+            Assert-Window ($roundtable.Disconnected -and !$roundtable.Loaded -and !$controls.PreviewSession.IsEnabled -and
+                $controls.BriefText.Text -ceq $focusedBrief) 'unregistered host refused with local Git brief intact'
+            Close-Window
+        }
+    } else {
     # Window 1: the installed transport and production host, unchanged.
     & {
         . $openWindow ''
@@ -245,6 +258,7 @@ try {
         Close-Window
     }
     Remove-Item -LiteralPath $enrollment
+    }
     # Window 2: the fixture host and its stand-ins through the window's own controls.
     & {
         . $openWindow 'normal'

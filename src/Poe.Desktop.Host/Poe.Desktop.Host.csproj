@@ -12,6 +12,7 @@
     <DebugType>embedded</DebugType>
   </PropertyGroup>
   <ItemGroup>
+    <AssemblyMetadata Include="PoeStoreFamily" Value="$(PoeStoreFamily)" Condition="'$(PoeStoreFamily)' != ''" />
     <ProjectReference Include="../../src/PoeWin/PoeWin.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">

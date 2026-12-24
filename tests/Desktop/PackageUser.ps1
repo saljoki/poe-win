@@ -238,6 +238,45 @@ try {
         -PackageDirectory $destination -FixtureHost $fixtureHost
     if ($LASTEXITCODE) { throw "The installed window drill failed ($LASTEXITCODE)." }
 
+    # MakeAppx-unpacked files only. No registration, trusted root or Store identity on the runner.
+    $storeLayout = Join-Path $PSScriptRoot 'Store layout'
+    $storeManifest = Get-Content -LiteralPath (Join-Path $storeLayout 'package.json') -Raw | ConvertFrom-Json
+    if ($storeManifest.revision -cne $Revision) { throw 'The MSIX has a different source revision.' }
+    foreach ($file in $inventory | Where-Object { $_ -ne 'package.json' }) {
+        if ((Get-FileHash -LiteralPath (Join-Path $storeLayout $file)).Hash -ine $storeManifest.files.$file) {
+            throw "MSIX unpack changed $file."
+        }
+    }
+    foreach ($case in @(@{ Argument = '--check-layout'; Exit = 0 }, @{ Argument = '--fixture-session'; Exit = 2 })) {
+        $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $storeLayout 'PoeDesktop.exe'))
+        $info.UseShellExecute = $false
+        $info.WorkingDirectory = $env:USERPROFILE
+        $info.ArgumentList.Add($case.Argument)
+        $launcher = [Diagnostics.Process]::Start($info)
+        try {
+            if (!$launcher.WaitForExit(60000)) { $launcher.Kill($true); throw 'Store launcher timed out.' }
+            if ($launcher.ExitCode -ne $case.Exit) { throw "Store launcher $($case.Argument) exited $($launcher.ExitCode)." }
+        } finally { $launcher.Dispose() }
+    }
+    $before = (Get-FileHash -LiteralPath (Join-Path $appData 'Rooms/rooms.sqlite')).Hash
+    $denied = Invoke-InstalledHost $storeLayout @('--session')
+    if ($denied.ExitCode -ne 4 -or $denied.Output) { throw 'An unregistered Store host accepted session traffic.' }
+    & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -STA -File (Join-Path $PSScriptRoot 'PackagedWindow.ps1') `
+        -PackageDirectory $storeLayout -FixtureHost $fixtureHost -UnregisteredStore
+    if ($LASTEXITCODE) { throw "The unpacked Store window drill failed ($LASTEXITCODE)." }
+    if ((Get-FileHash -LiteralPath (Join-Path $appData 'Rooms/rooms.sqlite')).Hash -cne $before) {
+        throw 'The unregistered Store fixture changed ZIP history.'
+    }
+    Write-Host 'PASS unpacked MSIX launcher, Git, missing identity refusal, unchanged ZIP history, stand-in review and history'
+
+    # Use Windows PowerShell for the inbox Appx module in this disposable profile.
+    & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -NonInteractive -File `
+        (Join-Path $PSScriptRoot 'StoreRegistration.ps1') -Sid $Sid
+    if ($LASTEXITCODE) { throw 'The registered desktop package check failed.' }
+    if ((Get-FileHash -LiteralPath (Join-Path $appData 'Rooms/rooms.sqlite')).Hash -cne $before) {
+        throw 'The registered Store fixture changed ZIP history.'
+    }
+
     # A downloaded candidate keeps its Internet-zone mark, so RemoteSigned refuses the unsigned scripts. This is
     # the intended outcome until signed delivery is approved. Nothing in the supported path unblocks or bypasses it.
     $downloaded = Install-Candidate (New-DownloadedCopy $archive 'candidate.zip') $Sha256 'downloaded preview'

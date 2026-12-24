@@ -13,9 +13,7 @@ try
     if (user.User is not { } sid || user.IsSystem || new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator))
         return 3;
     var owner = new Caller(new Guid(SHA256.HashData(Encoding.UTF8.GetBytes("desktop:" + sid.Value)).AsSpan(0, 16)));
-    string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-    if (!Path.IsPathFullyQualified(local) || local.StartsWith(@"\\")) return 3;
-    var app = DesktopSession.PrivateChild(local, "PoeDesktop");
+    var app = DesktopState.Open();
     var directory = DesktopSession.PrivateChild(app, "Rooms");
     return await DesktopSession.RunAsync(directory, owner, new DesktopProviderEnrollment(app, sid.Value));
 }
