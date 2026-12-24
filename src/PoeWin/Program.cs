@@ -579,7 +579,8 @@ internal static class RoomsPilot
         return 0;
     }
 
-    static void ValidateFeatures(Options options)
+    // standIn: the offline checks answer for the seats themselves.
+    static void ValidateFeatures(Options options, bool standIn = false)
     {
         if (options.ConfigVersion is not (1 or 2))
             throw new InvalidDataException("Unsupported Rooms ConfigVersion. This host supports 1 and 2.");
@@ -604,7 +605,8 @@ internal static class RoomsPilot
                 : options.Features.Channels ? new FeatureOptions(Channels: true)
                 : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
                     Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts,
-                    Tools: options.Features.SyntheticRoom && options.Features.Tools,
+                    // The owner has not approved room tools for a live seat, so a host with seats refuses the switch.
+                    Tools: options.Features.Tools && (options.Features.SyntheticRoom || options.Seats is { Length: > 0 } && SeatTools.Allowed(standIn)),
                     LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions,
                     SavedSessions: options.Features.SyntheticRoom && options.Features.SavedSessions,
                     Connectors: options.Features.SyntheticRoom && options.Features.Connectors,
@@ -616,9 +618,9 @@ internal static class RoomsPilot
                 : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions, SavedSessions, Connectors, Engineering and PersonalMemory, or Channels or project memory maintenance alone.");
     }
 
-    static void Validate(Options options)
+    static void Validate(Options options, bool standIn = false)
     {
-        ValidateFeatures(options);
+        ValidateFeatures(options, standIn);
         static bool Pin(string? value) => value is not null && Regex.IsMatch(value, @"\A[0-9a-fA-F]{64}\z");
         if (!options.Enabled || options.Port is < 1024 or > 65535 || !Pin(options.ServerCertificate) ||
             !Pin(options.OperatorCertificate) || string.Equals(options.ServerCertificate, options.OperatorCertificate, StringComparison.OrdinalIgnoreCase))
@@ -712,9 +714,9 @@ internal static class RoomsPilot
     internal static async Task<WebApplication> BuildAsync(Options options, X509Certificate2 server, string data,
         IReadOnlyList<SeatActivation>? seats = null, SyntheticWorkspaceHooks? syntheticHooks = null,
         CancellationToken syntheticCancellation = default, ProjectMemoryOperations? memoryOperations = null,
-        IServer? listenerOverride = null, AlphaHostHooks? alphaHooks = null, ChannelHooks? channelHooks = null)
+        IServer? listenerOverride = null, AlphaHostHooks? alphaHooks = null, ChannelHooks? channelHooks = null, PilotSeatHooks? seatHooks = null)
     {
-        Validate(options);
+        Validate(options, seatHooks?.StandIn is not null);
         seats ??= [];
         if ((options.Seats?.Length ?? 0) != seats.Count) throw new InvalidDataException("Rooms seats were configured but not activated.");
         bool alphaEnabled = options.Features?.AlphaRoom == true, personalMemory = options.Features?.PersonalMemory == true;
@@ -769,17 +771,26 @@ internal static class RoomsPilot
         // The read-only v1 routes in Alpha use the existing fixture registrations.
         var legacySeats = alphaEnabled ? [] : seats;
         var synthetic = Ids.Take(2 - legacySeats.Count).ToArray();
+        // Validate accepts Tools beside seats only once they are approved for them.
+        bool seatTools = options.Features?.Tools == true && legacySeats.Count > 0;
         builder.Services.AddSingleton<IRoomPolicy>(new PilotPolicy(actor,
-            legacySeats.Select(a => (a.Seat.AgentId, a.Seat.ProviderId, "native." + SeatRisks.Name(a.Seat.Family))), synthetic));
+            legacySeats.Select(a => (a.Seat.AgentId, a.Seat.ProviderId, "native." + SeatRisks.Name(a.Seat.Family))), synthetic, seatTools));
         builder.Services.AddSingleton<Func<Caller, bool>>(c => c == actor);
         builder.Services.AddSingleton<Func<string, bool>>(prompt.ContainsCredential);
         builder.Services.AddSingleton(actor);
         var registrations = new List<(AgentRegistration, IProviderAdapter)>();
+        PilotRoomTools? roomTools = null;
+        if (seatTools) builder.Services.AddSingleton(_ => roomTools ?? throw new InvalidOperationException("The room tools did not start."));
         foreach (var activation in legacySeats)
         {
             var seat = activation.Seat;
-            var adapter = WindowsTurnLauncher.CreateActivatedAdapter(activation, new AgentRegistration(seat.AgentId, seat.ProviderId, seat.ModelId,
-                [Capability.StructuredResponse], "native." + SeatRisks.Name(seat.Family), true, Entitlement.Permitted));
+            var registration = new AgentRegistration(seat.AgentId, seat.ProviderId, seat.ModelId,
+                [Capability.StructuredResponse], "native." + SeatRisks.Name(seat.Family), true, Entitlement.Permitted);
+            IProviderAdapter adapter = seatTools
+                ? WindowsTurnLauncher.CreateActivatedAdapter(activation, registration with { Capabilities = [.. registration.Capabilities, Capability.ReadOnlyTools] },
+                    (turn, run, ct) => roomTools!.Open(turn, run, ct), standIn: seatHooks?.StandIn is { } standIn ? (turn, tools, ct) => standIn(seat, turn, tools, ct) : null)
+                : WindowsTurnLauncher.CreateActivatedAdapter(activation, registration);
+            adapter = seatHooks?.Decorate?.Invoke(adapter) ?? adapter;
             registrations.Add((await adapter.DiscoverAsync(default), adapter));
         }
         foreach (var (agent, provider) in synthetic)
@@ -855,6 +866,12 @@ internal static class RoomsPilot
             // Open the channel routes now, so the application owns their disposal even before it starts.
             if (options.Features?.Channels == true) _ = app.Services.GetRequiredService<RoomsChannels>();
             var engine = app.Services.GetRequiredService<RoomService>();
+            if (seatTools)
+            {
+                roomTools = await PilotRoomTools.StartAsync(data, actor, legacySeats, (SqliteRoomStore)app.Services.GetRequiredService<IRoomStore>(), engine);
+                // Resolved now, after the store, so that the application closes the tools first.
+                _ = app.Services.GetRequiredService<PilotRoomTools>();
+            }
             ValueTask<Caller?> Authenticate(Microsoft.AspNetCore.Http.HttpContext ctx) =>
                 ValueTask.FromResult(OperatorConsole.Authorized(ctx.Connection.ClientCertificate, options.OperatorCertificate) ? actor : null);
             if (app.Services.GetService<AlphaRooms>() is { } alpha)
@@ -886,8 +903,9 @@ internal static class RoomsPilot
 
     // A seat's own agent and provider may use only native.<family>; the synthetic identifiers in
     // use may use only fixture.synthetic. Both need a non-sensitive Roundtable and StructuredResponse only.
+    // With seatTools a seat may also have the read-only room tools, if its agent offers them.
     internal sealed class PilotPolicy(Caller actor, IEnumerable<(Guid Agent, Guid Provider, string Profile)> seats,
-        IEnumerable<(Guid Agent, Guid Provider)> synthetic) : IRoomPolicy
+        IEnumerable<(Guid Agent, Guid Provider)> synthetic, bool seatTools = false) : IRoomPolicy
     {
         public PilotPolicy(Caller actor) : this(actor, [], Ids) { }
         readonly (Guid Agent, Guid Provider, string Profile)[] permitted =
@@ -896,12 +914,14 @@ internal static class RoomsPilot
         public Task<PolicyDecision> AuthorizeTurnAsync(Caller caller, Room room, AgentRegistration agent, TurnRequest request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            bool Allowed(Capability c) => c == Capability.StructuredResponse || c == Capability.ReadOnlyTools && seatTools &&
+                agent.ExecutionProfile != "fixture.synthetic" && agent.Capabilities.Contains(c);
             bool permitted = caller == actor && room.PolicyVersion == PolicyVersion && room.Mode == RoomMode.Roundtable &&
                 room.Classification == Classification.NonSensitive && room.RoomId == request.RoomId && agent.AgentId == request.AgentId &&
                 this.permitted.Contains((agent.AgentId, agent.ProviderId, agent.ExecutionProfile)) && room.AllowedProviderIds.Contains(agent.ProviderId) &&
-                (agent.ExecutionProfile == "fixture.synthetic" || agent.Capabilities.All(c => c == Capability.StructuredResponse)) &&
+                (agent.ExecutionProfile == "fixture.synthetic" || agent.Capabilities.All(Allowed)) &&
                 agent.Enabled && agent.PolicyStatus == Entitlement.Permitted &&
-                request.AllowedCapabilities.All(c => c == Capability.StructuredResponse);
+                request.AllowedCapabilities.All(Allowed);
             return Task.FromResult(permitted ? PolicyDecision.Permitted : PolicyDecision.Denied);
         }
         public Task<PolicyDecision> AuthorizeToolAsync(Caller caller, ToolRequest request, CancellationToken ct) =>

@@ -20,7 +20,7 @@ public sealed record TurnToken(string Value)
 /// Reads go through ReadGateway (canonical keys, budgets, bounding, revocation withholding) and, underneath it, through
 /// durable receipts: a read is claimed before it runs and completed after, so a restart replays a completed read without
 /// running it again and reports an unfinished one as Unknown. The Rooms host mounts it only with the Tools flag, for the
-/// synthetic Planner. No provider client is given it.
+/// synthetic Planner and, once the owner approves it, for the live seats of the pilot rooms.
 /// </summary>
 public sealed class ToolHost
 {

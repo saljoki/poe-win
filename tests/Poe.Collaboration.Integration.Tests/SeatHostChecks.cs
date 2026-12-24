@@ -30,7 +30,7 @@ internal static class SeatHostChecks
         throw new InvalidOperationException("FAIL accepted: " + name);
     }
 
-    static RoomsPilot.SeatOptions Entry(string family) => new(family, Guid.NewGuid(), Guid.NewGuid(), family + "-stand-in",
+    internal static RoomsPilot.SeatOptions Entry(string family) => new(family, Guid.NewGuid(), Guid.NewGuid(), family + "-stand-in",
         family == "claude" ? ClaudeSid : CodexSid, @"C:\Program Files\Stand-in\" + family + ".exe", new string(family == "claude" ? 'a' : 'b', 64),
         null, Consent, family == "codex" ? [SeatRisks.CodexApplyPatchReads] : null);
 
@@ -46,7 +46,7 @@ internal static class SeatHostChecks
     static readonly HostTokenFacts Ordinary = new(OrdinaryGroups, OrdinaryPrivileges);
     static HostTokenFacts WithGroup(string sid, uint attributes = 0x7) => new([.. OrdinaryGroups, new(sid, attributes)], OrdinaryPrivileges);
 
-    static IReadOnlyList<SeatActivation> Plan(RoomsPilot.Options options, Func<RoomsPilot.SeatOptions, SeatEnrollment>? record = null,
+    internal static IReadOnlyList<SeatActivation> Plan(RoomsPilot.Options options, Func<RoomsPilot.SeatOptions, SeatEnrollment>? record = null,
         string? image = null, string host = HostSid, Func<HostTokenFacts>? groups = null) =>
         RoomsPilot.PlanSeats(options, host, image ?? Image, Install,
             directory => (record ?? Record)(options.Seats!.Single(s => directory == Install + @"\rooms-seat-" + s.Family)), TimeProvider.System, groups ?? (() => Ordinary));
