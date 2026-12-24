@@ -1,16 +1,18 @@
 using Poe.Contracts;
 using Poe.Providers;
 using Poe.Providers.Google;
+using Poe.Providers.Grok;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
 // A02 (#175): the runtime seam the integrated host (A01, #174) calls to run one native seat turn. It adds no launch path:
 // Claude Code and Codex reuse the #63/#64 activated seat (WindowsTurnLauncher.CreateActivatedAdapter: identity binding,
-// pinned executable, managed tool-off policy, bounded transcript, job-object cleanup), and Antigravity reuses the #164
-// adapter. What it adds is the durable per-seat usage hold, at-most-one launch per call, Unknown kept as Unknown and
+// pinned executable, managed tool-off policy, bounded transcript, job-object cleanup), Antigravity reuses the #164 adapter
+// and Grok Build the #114 adapter. What it adds is the durable per-seat usage hold, at-most-one launch per call, Unknown kept as Unknown and
 // holding the seat, and a status read that never launches.
 
-public enum NativeSeatProvider { Claude, Codex, Antigravity }
+// Hold records name the provider, so a value is only ever added.
+public enum NativeSeatProvider { Claude, Codex, Antigravity, Grok }
 public enum NativeSeatAvailability { Ready, AuthRequired, UsageHeld, Denied, Unavailable, Unknown }
 public sealed record NativeSeatStatus(Guid AgentId, NativeSeatProvider Provider, NativeSeatAvailability Availability, string? Code);
 
@@ -58,8 +60,8 @@ public static class NativeSeats
         return new GatedSeat(seat.AgentId, Provider(seat.Family), SeatHoldKey.For(activation), adapter, usageHold, clock);
     }
 
-    // Antigravity through the #164 adapter with a routine grant. There is no contained Antigravity seat launcher yet (the
-    // #63/#64 seat worker runs claude/codex only) and no reviewed client pin, so this seat is always Denied: its own
+    // Antigravity through the #164 adapter with a routine grant. The contained launcher (ContainedTurnLauncher) serves
+    // the drill's stand-in only: no enrolment, seat task or reviewed client pin exists, so this seat is always Denied: its own
     // refusal code while the grant is incomplete, otherwise runtime.containment_unverified. Nothing is launched.
     public static INativeSeat Antigravity(AgentRegistration registration, AntigravityRoutineEnrollment enrollment,
         Func<Guid, AntigravityRoomPolicy?> roomPolicy, ISeatUsageHold usageHold, TimeProvider? clock = null)
@@ -73,13 +75,28 @@ public static class NativeSeats
             throw new ArgumentException("The Antigravity seat needs its own durable usage hold.");
         var adapter = AntigravityAdapter.ForWindowsSeat(registration, enrollment, roomPolicy, UnverifiedLauncher.Instance, clock,
             new AntigravityHoldView(usageHold));
-        return new AntigravitySeat(registration.AgentId, file.Key, adapter);
+        return new UnlaunchedSeat(registration.AgentId, file.Key, adapter, adapter.Refusal);
     }
 
-    static AgentRegistration Registration(WindowsSeat seat) => new(seat.AgentId, seat.ProviderId, seat.ModelId,
+    // Grok Build through the #114 adapter with a routine grant. As for Antigravity, there is no enrolment, seat task or
+    // reviewed client pin yet, so this seat is always Denied and nothing is launched.
+    public static INativeSeat Grok(AgentRegistration registration, GrokEnrollment enrollment,
+        Func<Guid, GrokRoomPolicy?> roomPolicy, ISeatUsageHold usageHold, TimeProvider? clock = null)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        ArgumentNullException.ThrowIfNull(enrollment);
+        ArgumentNullException.ThrowIfNull(roomPolicy);
+        ArgumentNullException.ThrowIfNull(usageHold);
+        if (usageHold is not SeatUsageHoldFile { Key.Provider: NativeSeatProvider.Grok } file)
+            throw new ArgumentException("The Grok seat needs its own durable usage hold.");
+        var adapter = GrokAdapter.ForWindowsSeat(registration, enrollment, roomPolicy, UnverifiedLauncher.Instance, clock, new GrokHoldView(usageHold));
+        return new UnlaunchedSeat(registration.AgentId, file.Key, adapter, adapter.Refusal);
+    }
+
+    internal static AgentRegistration Registration(WindowsSeat seat) => new(seat.AgentId, seat.ProviderId, seat.ModelId,
         [Capability.StructuredResponse], "native." + seat.FamilyName, true, Entitlement.Permitted);
 
-    static NativeSeatProvider Provider(NativeFamily family) => family switch {
+    internal static NativeSeatProvider Provider(NativeFamily family) => family switch {
         NativeFamily.Claude => NativeSeatProvider.Claude, NativeFamily.Codex => NativeSeatProvider.Codex,
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };
@@ -100,7 +117,7 @@ public static class NativeSeats
     }
 
     // The #164 adapter's own hold protocol over the provider-neutral store, so the host keeps one store type.
-    sealed class AntigravityHoldView(ISeatUsageHold store) : IAntigravityUsageHold
+    internal sealed class AntigravityHoldView(ISeatUsageHold store) : IAntigravityUsageHold
     {
         public AntigravityUsageHoldState Read()
         {
@@ -111,6 +128,22 @@ public static class NativeSeats
             SeatUsageAdmission.Admitted => AntigravityUsageAdmission.Admitted,
             SeatUsageAdmission.ForeignLaunch => AntigravityUsageAdmission.ForeignLaunch,
             _ => AntigravityUsageAdmission.Held
+        };
+        public void End(Guid launch, bool usageLimited) => store.End(launch, usageLimited);
+    }
+
+    // The #114 adapter's own hold protocol, over the same store.
+    internal sealed class GrokHoldView(ISeatUsageHold store) : IGrokUsageHold
+    {
+        public GrokUsageHoldState Read()
+        {
+            var state = store.Read() ?? throw new InvalidDataException("Usage hold unreadable.");
+            return new(state.Held, [.. state.Pending.Select(p => new GrokPendingLaunch(p.Launch, p.Owner))]);
+        }
+        public GrokUsageAdmission TryBegin(Guid owner, Guid launch) => store.TryBegin(owner, launch) switch {
+            SeatUsageAdmission.Admitted => GrokUsageAdmission.Admitted,
+            SeatUsageAdmission.ForeignLaunch => GrokUsageAdmission.ForeignLaunch,
+            _ => GrokUsageAdmission.Held
         };
         public void End(Guid launch, bool usageLimited) => store.End(launch, usageLimited);
     }
@@ -213,6 +246,9 @@ sealed class GatedSeat : INativeSeat
             ended = true;
             limited = result.Status == TurnStatus.UsageLimited;
             if (result.Status == TurnStatus.AuthRequired) authRequired = true;
+            // The limit is noted for the hold. A caller that stopped the turn, or whose deadline passed, is still told that.
+            if (limited && cancellation.IsCancellationRequested) return NativeSeats.Stop(TurnStatus.Cancelled, "runtime.cancelled");
+            if (limited && request.DeadlineUtc <= clock.GetUtcNow()) return NativeSeats.Stop(TurnStatus.TimedOut, "runtime.deadline");
             return result;
         }
         // A thrown fault (including a cancellation the adapter did not confirm) has unknown effect: hold the seat.
@@ -229,19 +265,19 @@ sealed class GatedSeat : INativeSeat
     }
 }
 
-// Antigravity: the #164 adapter keeps its own hold gate; this seat refuses every launch until a contained seat launcher
-// and a reviewed pin exist (#175 blocker).
-sealed class AntigravitySeat(Guid agentId, SeatHoldKey key, AntigravityAdapter adapter) : INativeSeat
+// Antigravity and Grok: the adapter keeps its own hold gate; this seat refuses every launch until a real client is pinned,
+// enrolled and reviewed for the contained launcher (#175 blocker).
+sealed class UnlaunchedSeat(Guid agentId, SeatHoldKey key, IProviderAdapter adapter, Func<string?> refusal) : INativeSeat
 {
     internal const bool SeatLauncherVerified = false;
     public Guid AgentId { get; } = agentId;
     public SeatHoldKey HoldKey { get; } = key;
-    public NativeSeatProvider Provider => NativeSeatProvider.Antigravity;
+    public NativeSeatProvider Provider => HoldKey.Provider;
 
-    string Refusal => adapter.Refusal() ?? "runtime.containment_unverified";
+    string Refusal => refusal() ?? "runtime.containment_unverified";
 
     public async Task<AgentRegistration> DiscoverAsync(CancellationToken cancellation) =>
-        (await adapter.DiscoverAsync(cancellation)) with { Enabled = SeatLauncherVerified && adapter.Refusal() is null };
+        (await adapter.DiscoverAsync(cancellation)) with { Enabled = SeatLauncherVerified && refusal() is null };
 
     public async Task<ProviderHealth> HealthAsync(CancellationToken cancellation)
     {

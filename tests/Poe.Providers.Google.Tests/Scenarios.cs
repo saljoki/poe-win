@@ -24,6 +24,8 @@ internal static class Scenarios
         "usage-google-example", "usage-invalid-thinking", "usage-negative-cache", "credential-error-before-init-then-more",
         "usage-thinking-exceeds-output", "usage-one-reading-fits", "error-usage-no-detail", "error-usage-with-detail",
         "usage-cache-exceeds-input", "usage-cache-reading-fits",
+        "quota-after-init-then-more", "quota-after-init-then-blank", "quota-after-init-then-cut-off", "signin-after-init-then-more", "error-after-init-then-more",
+        "cut-off-after-init", "cut-off-in-a-character", "cut-off-before-init", "cut-off-before-init-quota-stderr", "success-without-newline", "success-then-cut-off",
     ];
 
     // Both callers now use AntigravityStream, so the stricter rules (an empty init tool list; a started session with
@@ -43,6 +45,7 @@ internal static class Scenarios
             usage = usage ?? new { input_tokens = 100, output_tokens = 20, thinking_tokens = 5, cache_read_tokens = 40, total_tokens = 125 } } };
     static object Error(object error) => new { @event = "result", result = new { status = "ERROR", error } };
 
+    static readonly byte[] CutOff = "{\"event\":\"in"u8.ToArray();
     internal const string Answer = "Antigravity's synthetic room answer.";
 
     internal static Run For(string name, string cwd) => name switch {
@@ -98,6 +101,19 @@ internal static class Scenarios
         // A failed terminal result reports its usage with or without an error detail.
         "error-usage-no-detail" => new(Lines(Init(cwd), new { @event = "result", result = new { status = "ERROR", usage = new { input_tokens = 10, output_tokens = 2, total_tokens = 12 } } }), "", 1),
         "error-usage-with-detail" => new(Lines(Init(cwd), new { @event = "result", result = new { status = "ERROR", error = "fixture", usage = new { input_tokens = 10, output_tokens = 2, total_tokens = 12 } } }), "", 1),
+        // The error a result reported decides, whatever follows it. Without one, output after the result fails the turn.
+        "quota-after-init-then-more" => new(Lines(Init(cwd), Error("RESOURCE_EXHAUSTED"), Step("agent_response")), "", 1),
+        "quota-after-init-then-blank" => new(Lines(Init(cwd), Error("RESOURCE_EXHAUSTED"), ""), "", 1),
+        "quota-after-init-then-cut-off" => new([.. Lines(Init(cwd), Error("RESOURCE_EXHAUSTED")), .. CutOff], "", 1),
+        "signin-after-init-then-more" => new(Lines(Init(cwd), Error("UNAUTHENTICATED"), Step("agent_response")), "", 1),
+        "error-after-init-then-more" => new(Lines(Init(cwd), Error("failed"), Step("agent_response")), "", 1),
+        // The CLI ended in the middle of a line. That line says nothing. One that lacks only its newline counts.
+        "cut-off-after-init" => new([.. Lines(Init(cwd)), .. CutOff], "Error: RESOURCE_EXHAUSTED", 1),
+        "cut-off-in-a-character" => new([.. Lines(Init(cwd)), .. "{\"event\":\""u8, 0xC3], "", 1),
+        "cut-off-before-init" => new(CutOff, "", 1),
+        "cut-off-before-init-quota-stderr" => new(CutOff, "Error: RESOURCE_EXHAUSTED", 1),
+        "success-without-newline" => new(Lines(Init(cwd), Success(Answer))[..^1], "", 0),
+        "success-then-cut-off" => new([.. Lines(Init(cwd), Success(Answer)), .. CutOff], "", 0),
         "answer-over-contract-limit" => new(Lines(Init(cwd), Success(new string('a', 17_000))), "", 0),
         _ => throw new ArgumentException("Unknown scenario " + name)
     };

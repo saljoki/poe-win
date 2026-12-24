@@ -25,5 +25,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Poe.Providers.Grok.Tests" />
     <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration" />
+    <!-- Its checks and disposable drill run a stand-in client against a pin of their own. Production code has no such route. -->
+    <InternalsVisibleTo Include="Poe.Runtime.Windows.Collaboration.Tests" />
   </ItemGroup>
 </Project>

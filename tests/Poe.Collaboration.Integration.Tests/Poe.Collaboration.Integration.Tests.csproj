@@ -7,6 +7,15 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../../src/PoeWin/PoeWin.csproj" /></ItemGroup>
+  <!-- Test-only: the host never references the session conformance kit. -->
+  <ItemGroup><ProjectReference Include="../../src/Poe.Sessions/Conformance/Poe.Sessions.Conformance.csproj" /></ItemGroup>
+  <!-- #115: the scripted Grok and Antigravity clients of the three-provider room. -->
+  <ItemGroup><Compile Include="../Poe.Runtime.Windows.Collaboration.Tests/ContainedStandIn.cs" Link="ContainedStandIn.cs" /></ItemGroup>
+  <!-- #178: the onboarding preflight's reading of pilot.json, compared with the host's own (HostFeatureChecks). -->
+  <ItemGroup>
+    <Compile Include="../Poe.Alpha.Onboarding.Tests/PilotConfigReport.cs" Link="Onboarding/PilotConfigReport.cs" />
+    <Compile Include="../Poe.Alpha.Onboarding.Tests/CandidatePackage.cs" Link="Onboarding/CandidatePackage.cs" />
+  </ItemGroup>
   <ItemGroup><Compile Include="../Poe.Providers.Additional.Tests/LocalHttpStream.cs" Link="LocalHttpStream.cs" /></ItemGroup>
   <!-- #177: the dashboard's committed contract sample for the #199 hold routes (AlphaHoldContractSample). -->
   <ItemGroup><None Include="../Poe.Collaboration.Web.Tests/fixtures/account-holds.json" Link="fixtures/account-holds.json" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>

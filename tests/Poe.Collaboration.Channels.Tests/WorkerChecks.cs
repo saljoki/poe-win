@@ -197,7 +197,8 @@ internal static class WorkerChecks
                 policy.Approved.Add(service.History[(Room1, 4)].MessageId);
                 await Expect(worker, Ev(Cmd(Room1, "show 4")), ChannelResult.Delivered, "consented content delivered");
                 check(transport.Sent[^1].Text == "approved synthetic text", lane + ": exact consented text sent");
-                foreach (var (sequence, content) in new[] { (6L, "token ghp_" + new string('a', 30)), (7L, "note " + HostSecret) })
+                foreach (var (sequence, content) in new[] { (6L, "token ghp_" + new string('a', 30)), (7L, "note " + HostSecret),
+                    (8L, "token ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJmaXh0dXJlIn0.c2lnbmF0dXJl") })
                 {
                     var row = service.Row(Room1, sequence, content); service.History[(Room1, sequence)] = row; policy.Approved.Add(row.MessageId);
                     await Expect(worker, Ev(Cmd(Room1, "show " + sequence)), ChannelResult.Denied, "consented content with a credential withheld #" + sequence);
@@ -418,6 +419,16 @@ internal static class WorkerChecks
             raw.Open(); using var c = raw.CreateCommand(); c.CommandText = "DROP TRIGGER audit_append_only_d"; c.ExecuteNonQuery();
             return file;
         });
+        string windowsBuilt = Db("windows-built");
+        ChannelStore.Open(windowsBuilt).Dispose();
+        using (var raw = new SqliteConnection($"Data Source={windowsBuilt};Pooling=False"))
+        {
+            raw.Open(); using var c = raw.CreateCommand();
+            c.CommandText = "PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql,char(10),char(13,10)) WHERE sql NOT LIKE '%'||char(13)||'%'";
+            check(c.ExecuteNonQuery() > 0, lane + ": the fixture gives the store another build's line endings");
+        }
+        ChannelStore.Open(windowsBuilt).Dispose();
+        check(true, lane + ": a store made by a build with other line endings opens");
         string target = Directory.CreateDirectory(Path.Combine(root, "link-target")).FullName, link = Path.Combine(root, "linked");
         try { Directory.CreateSymbolicLink(link, target); }
         catch (Exception e) when (OperatingSystem.IsWindows() && (e is UnauthorizedAccessException || e is IOException))

@@ -35,6 +35,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("ExportExcludesRetiredAndOtherOwners", () => { ExportExcludesRetiredAndOtherOwners(); return Task.CompletedTask; }),
     ("PrivateStorageGuardSymlinksPermissionsAndProjectAliasing", () => { PrivateStorageGuardSymlinksPermissionsAndProjectAliasing(); return Task.CompletedTask; }),
     ("SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit", () => { SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit(); return Task.CompletedTask; }),
+    ("ForgottenTextLeavesNoOlderCopyOrIndexTerm", () => { ForgottenTextLeavesNoOlderCopyOrIndexTerm(); return Task.CompletedTask; }),
+    ("OwedWipeOutlastsACrashARefusalAndAReader", () => { OwedWipeOutlastsACrashARefusalAndAReader(); return Task.CompletedTask; }),
+    ("AnExpiredNoteIsNotErasedUntilASweepRemovesIt", () => { AnExpiredNoteIsNotErasedUntilASweepRemovesIt(); return Task.CompletedTask; }),
+    ("OnlyForgettingTextRewritesTheFile", () => { OnlyForgettingTextRewritesTheFile(); return Task.CompletedTask; }),
     ("EndToEndHttpWithRealPersonalStoreAndC14ProjectMemory", EndToEndHttpWithRealPersonalStoreAndC14ProjectMemoryAsync),
 };
 
@@ -503,6 +507,9 @@ static void CrudSearchOptimisticConcurrencyTombstoneAndIdempotency()
     var created1 = store.CreateNote(op, proposal, idemKey);
     var created2 = store.CreateNote(op, proposal, idemKey);
     Assert(created1.NoteId == created2.NoteId && created2.Version == 1, "Idempotent replay must return identical note without duplicate");
+    var later = store.CreateNote(op, proposal with { Provenance = proposal.Provenance with { ApprovedUtc = now.AddMinutes(1) } }, idemKey);
+    Assert(later.NoteId == created1.NoteId && later.Version == 1 && later.Provenance.ApprovedUtc == created1.Provenance.ApprovedUtc,
+        "A retry approved a minute later must return the first note and keep its approval time");
 
     var alteredProposal = proposal with { Body = "Different body" };
     AssertContractError(ErrorCode.Conflict, () => store.CreateNote(op, alteredProposal, idemKey), "Idempotency key reuse with altered payload");
@@ -522,6 +529,8 @@ static void CrudSearchOptimisticConcurrencyTombstoneAndIdempotency()
         Classification.Private, created1.ValidUntil, created1.RetainUntil, "pref.build")),
         "Stale version update must fail");
 
+    AssertContractError(ErrorCode.Conflict, () => store.CreateNote(op, proposal, idemKey), "An update forgets the digest of the text it replaced");
+
     AssertContractError(ErrorCode.Conflict, () => store.DeleteNote(op, created1.NoteId, expectedVersion: 1), "Stale delete fails");
     store.DeleteNote(op, created1.NoteId, expectedVersion: 2);
     Assert(store.InspectNote(op, created1.NoteId) is null, "Deleted note must disappear from inspect");
@@ -530,6 +539,17 @@ static void CrudSearchOptimisticConcurrencyTombstoneAndIdempotency()
     AssertContractError(ErrorCode.Conflict,
         () => store.CreateNote(op, MakeProposal(op, now, "Resurrect", "Attempt", noteId: created1.NoteId)),
         "Tombstoned noteId cannot be resurrected");
+
+    // A receipt that outlived its note would answer NotFound here. SecureDeleteWipes... looks for it in the file.
+    var deletedKey = Guid.NewGuid();
+    var deleted = MakeProposal(op, now, "Deleted", "Deleted body");
+    store.DeleteNote(op, store.CreateNote(op, deleted, deletedKey).NoteId, expectedVersion: 1);
+    AssertContractError(ErrorCode.Conflict, () => store.CreateNote(op, deleted, deletedKey), "Deletion forgets the digest of the text");
+    var keptKey = Guid.NewGuid();
+    var kept = MakeProposal(op, now, "Kept", "Kept body", validDays: 30, retainDays: 60);
+    store.CreateNote(op, kept, keptKey);
+    store.Expire();
+    Assert(store.CreateNote(op, kept, keptKey).Version == 1, "A note that is still there still answers a retry");
 }
 
 static void RetentionValidityAndExactExpireCount()
@@ -1180,13 +1200,18 @@ static void SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit()
     static bool FileContainsAscii(string filePath, string token)
     {
         if (!File.Exists(filePath)) return false;
-        byte[] bytes = File.ReadAllBytes(filePath);
+        // Shared, because the store may still have the file open. Windows refuses an ordinary read then.
+        using var file = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        byte[] bytes = new byte[file.Length];
+        file.ReadExactly(bytes);
         byte[] needle = Encoding.UTF8.GetBytes(token);
         byte[] lowerNeedle = Encoding.UTF8.GetBytes(token.ToLowerInvariant());
         return bytes.AsSpan().IndexOf(needle) >= 0 || bytes.AsSpan().IndexOf(lowerNeedle) >= 0;
     }
 
     string dbPath = Path.Combine(personalDir, PersonalStorageGuard.DatabaseFileName);
+    // A receipt holds a digest of the note's text beside its key, so the key must go with the text.
+    Guid key1 = Guid.NewGuid(), key2 = Guid.NewGuid(), key3 = Guid.NewGuid(), key4 = Guid.NewGuid(), kept4 = Guid.NewGuid();
 
     void AssertWipedFromDisk(params string[] markers)
     {
@@ -1208,38 +1233,306 @@ static void SecureDeleteWipesNoteBytesOnDeleteExpireAndEdit()
         {
             store.GrantConsent(op);
             var n = store.CreateNote(op, MakeProposal(op, clock,
-                "QQTITLEFORGETME01", "Sensitive note QQBODYFORGETME01 with unique term", topicKey: "qqtopicforget01"));
+                "QQTITLEFORGETME01", "Sensitive note QQBODYFORGETME01 with unique term", topicKey: "qqtopicforget01"), key1);
+            Assert(FileContainsAscii(dbPath, key1.ToString("D")), "The receipt is in the file while the note is");
             store.DeleteNote(op, n.NoteId, n.Version);
         }
-        AssertWipedFromDisk("QQTITLEFORGETME01", "QQBODYFORGETME01", "qqtopicforget01");
+        AssertWipedFromDisk("QQTITLEFORGETME01", "QQBODYFORGETME01", "qqtopicforget01", key1.ToString("D"));
 
         // 2. Expire() wipes expired title, body, topic_key, and FTS5 terms on disk
         using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
         {
             store.CreateNote(op, MakeProposal(op, clock,
                 "QQTITLEEXPIRE02", "Expiring note QQBODYEXPIRE02 payload", topicKey: "qqtopicexpire02",
-                validDays: 2, retainDays: 4));
+                validDays: 2, retainDays: 4), key2);
             clock = FixedClock(2026, 6, 10);
             int expired = store.Expire();
             Assert(expired == 1, $"Expected 1 expired note, got {expired}");
         }
-        AssertWipedFromDisk("QQTITLEEXPIRE02", "QQBODYEXPIRE02", "qqtopicexpire02");
+        AssertWipedFromDisk("QQTITLEEXPIRE02", "QQBODYEXPIRE02", "qqtopicexpire02", key2.ToString("D"));
 
         // 3. UpdateNote wipes old title, old body, and old FTS5 segment terms on disk
         using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
         {
             var n = store.CreateNote(op, MakeProposal(op, clock,
-                "QQTITLEOLDEDIT03", "Previous body QQBODYOLDEDIT03 term", topicKey: "qqtopicold03"));
+                "QQTITLEOLDEDIT03", "Previous body QQBODYOLDEDIT03 term", topicKey: "qqtopicold03"), key3);
             store.UpdateNote(op, new PersonalNoteUpdate(
                 n.NoteId, n.Version, "Replacement Title 03", "Replacement Body 03",
                 Classification.Private, n.ValidUntil, n.RetainUntil, "qqtopicnew03"));
         }
-        AssertWipedFromDisk("QQTITLEOLDEDIT03", "QQBODYOLDEDIT03", "qqtopicold03");
+        AssertWipedFromDisk("QQTITLEOLDEDIT03", "QQBODYOLDEDIT03", "qqtopicold03", key3.ToString("D"));
+
+        // 4. ResolveConflict wipes the winner's old body, and keeps the receipt of the resolution itself
+        using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
+        {
+            var winner = store.CreateNote(op, MakeProposal(op, clock, "Winner", "Previous body QQBODYWINNER04", topicKey: "qqtopic04"), key4);
+            var loser = store.CreateNote(op, MakeProposal(op, clock, "Loser", "Losing body", topicKey: "qqtopic04"));
+            store.ResolveConflict(op, new ConflictResolutionRequest(winner.NoteId, 1, [new SupersededNoteVersion(loser.NoteId, 1)], "Chosen", "New body"), kept4);
+        }
+        AssertWipedFromDisk("QQBODYWINNER04", key4.ToString("D"));
+        Assert(FileContainsAscii(dbPath, kept4.ToString("D")), "A retried resolution can still be answered");
+
+        // 5. A winner that loses a later conflict takes the reason and the receipts of its own win with it
+        Guid first5 = Guid.NewGuid(), second5 = Guid.NewGuid(), loser5 = Guid.NewGuid();
+        using (var store = PersonalMemoryStore.OpenPrivateDirectory(personalDir, new PersonalMemoryFeatureOptions(Enabled: true), projectDir, () => clock))
+        {
+            PersonalNoteRecord Create(string title, Guid? key = null) => store.CreateNote(op, MakeProposal(op, clock, title, "Body", topicKey: "qqtopic05"), key);
+            PersonalNoteRecord Resolve(PersonalNoteRecord winner, PersonalNoteRecord loser, string reason, Guid key) =>
+                store.ResolveConflict(op, new ConflictResolutionRequest(winner.NoteId, winner.Version, [new SupersededNoteVersion(loser.NoteId, loser.Version)], reason), key);
+            var early = Create("Early");
+            var lost = Create("Lost", loser5);
+            early = Resolve(early, lost, "QQREASONFIRST05", first5);
+            Assert(FileContainsAscii(dbPath, first5.ToString("D")) && !FileContainsAscii(dbPath, loser5.ToString("D")), "Only the receipt of the resolution is kept");
+            store.DeleteNote(op, lost.NoteId, lost.Version + 1);
+            var late = Create("Late");
+            Resolve(late, early, "Second reason", second5);
+        }
+        AssertWipedFromDisk("QQREASONFIRST05", first5.ToString("D"), loser5.ToString("D"));
+        Assert(FileContainsAscii(dbPath, second5.ToString("D")), "The later resolution can still be answered");
     }
     finally
     {
         try { Directory.Delete(root, recursive: true); } catch { }
     }
+}
+
+static bool FileHolds(string path, string text)
+{
+    using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+    byte[] bytes = new byte[file.Length];
+    file.ReadExactly(bytes);
+    return bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(text)) >= 0;
+}
+
+static void InWipeDirectory(Action<string, string> run)
+{
+    string directory = Path.Combine(Path.GetTempPath(), $"poe-c29-wipe-{Guid.NewGuid():N}");
+    PreparePrivateDirectory(directory);
+    try { run(directory, Path.Combine(directory, PersonalStorageGuard.DatabaseFileName)); }
+    finally { Directory.Delete(directory, recursive: true); }
+}
+
+static void InRawStore(string path, Action<Action<string>> run)
+{
+    using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+    db.Open();
+    db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
+    void Sql(string text)
+    {
+        using var command = db.CreateCommand();
+        command.CommandText = text;
+        command.ExecuteNonQuery();
+    }
+    Sql("PRAGMA secure_delete=ON");
+    run(Sql);
+}
+
+// secure_delete alone leaves text of these ordinary histories in the file. Each returns the words that must be gone.
+// In the first, SQLite moves rows between pages and leaves an older copy of note 3. Seen with the bundled 3.53.3.
+static string[] MovedRows(Action<int, string> create, Action<int, string> edit, Action<int> delete)
+{
+    var forgotten = new List<string>();
+    var version = new Dictionary<int, int>();
+    string Word(int note) => $"word{note:00}x{version[note]}forget";
+    foreach (var (note, length) in new[] { (1, 1931), (2, 909), (3, 1133), (4, 2393), (2, 391), (1, 0), (5, 1371), (6, 923), (7, 1595),
+        (8, 2127), (9, 1175), (8, 895), (10, 1245), (11, 601), (5, 27), (3, 0) })
+    {
+        bool exists = version.ContainsKey(note);
+        if (exists) forgotten.Add(Word(note));
+        version[note] = version.GetValueOrDefault(note) + 1;
+        string body = string.Concat(Enumerable.Repeat(Word(note) + " ", length / 14 + 1))[..length].TrimEnd();
+        if (length == 0) delete(note);
+        else if (exists) edit(note, body);
+        else create(note, body);
+    }
+    return [.. forgotten];
+}
+
+// In the second, the words are alike. The search index marks where its pages begin with whole words, some of them deleted.
+static string[] AlikeWords(Action<int, string> create, Action<int, string> edit, Action<int> delete)
+{
+    static IEnumerable<string> Words(int note) => Enumerable.Range(0, 200).Select(i => $"salary{note + 17 * i:00000}");
+    for (int note = 0; note < 17; note++) create(note, string.Join(' ', Words(note)));
+    var deleted = Enumerable.Range(0, 17).Where(note => note % 4 != 0).ToArray();
+    foreach (int note in deleted) delete(note);
+    return [.. deleted.SelectMany(Words)];
+}
+
+static void ForgottenTextLeavesNoOlderCopyOrIndexTerm()
+{
+    var clock = FixedClock();
+    var op = new Caller(Guid.NewGuid());
+    foreach (var history in new[] { MovedRows, AlikeWords })
+        InWipeDirectory((directory, path) =>
+        {
+            using var store = PersonalMemoryStore.OpenPrivateDirectory(directory, new PersonalMemoryFeatureOptions(Enabled: true), utcNow: () => clock);
+            store.GrantConsent(op);
+            var notes = new Dictionary<int, PersonalNoteRecord>();
+            var forgotten = history(
+                (note, body) => notes[note] = store.CreateNote(op, MakeProposal(op, clock, "Title", body)),
+                (note, body) => notes[note] = store.UpdateNote(op, new PersonalNoteUpdate(notes[note].NoteId, notes[note].Version, "Title", body,
+                    Classification.Private, notes[note].ValidUntil, notes[note].RetainUntil)),
+                note => { store.DeleteNote(op, notes[note].NoteId, notes[note].Version); notes.Remove(note); });
+            var left = forgotten.Where(word => FileHolds(path, word)).ToArray();
+            Assert(left.Length == 0, $"{history.Method.Name}: forgotten words still in the file: {string.Join(' ', left)}");
+            Assert(notes.Values.All(n => store.SearchNotes(op, n.Body.Split(' ')[0]).Single() is var found && found.NoteId == n.NoteId && found.Body == n.Body) &&
+                store.SearchNotes(op).Length == notes.Count, $"{history.Method.Name}: the notes that are left are unchanged and still found by their words");
+        });
+}
+
+static void OwedWipeOutlastsACrashARefusalAndAReader()
+{
+    var clock = FixedClock();
+    var op = new Caller(Guid.NewGuid());
+    PersonalMemoryStore Open(string directory) =>
+        PersonalMemoryStore.OpenPrivateDirectory(directory, new PersonalMemoryFeatureOptions(Enabled: true), utcNow: () => clock);
+
+    // A process that stopped between the change and the wipe, and a store from before the wipe existed.
+    foreach (var history in new[] { MovedRows, AlikeWords })
+        foreach (string state in new[] { "INSERT INTO wipe_owed VALUES(1)", "DROP TABLE wipe_owed" })
+            InWipeDirectory((directory, path) =>
+            {
+                Open(directory).Dispose();
+                string[] forgotten = [];
+                InRawStore(path, sql =>
+                {
+                    static string Id(int note) => $"00000000-0000-4000-8000-{note:000000000000}";
+                    forgotten = history(
+                        (note, body) => sql($"""
+                            INSERT INTO personal_notes(id, owner_operator_id, version, kind, title, body, clearance, valid_day, retain_day, disclosure_mode, allowed_providers,
+                                prov_kind, prov_approved_by, prov_approved_utc, created_utc, updated_utc)
+                            VALUES('{Id(note)}', '{Id(999)}', 1, 0, 'Title', '{body}', 1, 739800, 739900, 0, '[]', 0, '{Id(999)}', '2026-06-01T12:00:00.0000000+00:00',
+                                '2026-06-01T12:00:00.0000000+00:00', '2026-06-01T12:00:00.0000000+00:00')
+                            """),
+                        (note, body) => sql($"UPDATE personal_notes SET version = version + 1, title = 'Title', body = '{body}' WHERE id = '{Id(note)}'"),
+                        note => sql($"DELETE FROM personal_notes WHERE id = '{Id(note)}'; INSERT INTO retired VALUES('{Id(note)}', 739800)"));
+                    sql(state);
+                });
+                // The index keeps its words on every SQLite. The older copy depends on the version.
+                Assert(history != AlikeWords || forgotten.Any(word => FileHolds(path, word)), "The file holds forgotten words before the wipe");
+                using var store = Open(directory);
+                Assert(store.ForgottenTextErased && !forgotten.Any(word => FileHolds(path, word)), $"{history.Method.Name}: the next open wipes the file after {state}");
+            });
+
+    // SQLite refuses to rewrite the file, here over an index it cannot sort. The note is gone all the same, and nothing says it is erased.
+    foreach (string finish in new[] { "the next change", "the next sweep", "the next open" })
+        InWipeDirectory((directory, path) =>
+        {
+            var store = Open(directory);
+            try
+            {
+                store.GrantConsent(op);
+                PersonalNoteRecord a = store.CreateNote(op, MakeProposal(op, clock, "A", "Body")), b = store.CreateNote(op, MakeProposal(op, clock, "B", "Body"));
+                // Closed again before the store reopens: Windows refuses a file that something else holds.
+                InRawStore(path, sql => sql("CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)"));
+
+                Assert(store.ForgottenTextErased, "Nothing is owed before a note is deleted");
+                store.DeleteNote(op, a.NoteId, a.Version);
+                Assert(!store.ForgottenTextErased && store.InspectNote(op, a.NoteId) is null, "A refused wipe leaves the note deleted and says that its text may still be there");
+                Assert(store.Expire() == 0 && !store.ForgottenTextErased, "It still says so after another refusal");
+                store.Dispose();
+                store = Open(directory);
+                Assert(!store.ForgottenTextErased, "And after a restart that is refused too");
+
+                InRawStore(path, sql => sql("DROP TABLE blocker"));
+                if (finish == "the next change") store.DeleteNote(op, b.NoteId, b.Version);
+                else if (finish == "the next sweep") Assert(store.Expire() == 0, "The sweep finds nothing to expire");
+                else { store.Dispose(); store = Open(directory); }
+                Assert(store.ForgottenTextErased, $"{finish} pays the wipe that is owed");
+            }
+            finally { store.Dispose(); }
+        });
+
+    // Another connection starts to read the file once the note is deleted and before the wipe.
+    InWipeDirectory((directory, path) =>
+    {
+        using var store = Open(directory);
+        store.GrantConsent(op);
+        var note = store.CreateNote(op, MakeProposal(op, clock, "A", "Body"));
+        using var other = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        other.Open();
+        using var query = other.CreateCommand();
+        query.CommandText = "SELECT name FROM sqlite_schema";
+        SqliteDataReader? row = null;
+        var own = (SqliteConnection)typeof(PersonalMemoryStore).GetField("db", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(store)!;
+        SQLitePCL.raw.sqlite3_trace(own.Handle, (_, sql) => { if (row is null && sql.Contains("'rebuild'")) (row = query.ExecuteReader()).Read(); }, null);
+        store.DeleteNote(op, note.NoteId, note.Version);
+        Assert(row is not null && !store.ForgottenTextErased && store.InspectNote(op, note.NoteId) is null, "A reader keeps the file from being wiped, and the store says so");
+        row!.Dispose();
+        Assert(store.Expire() == 0 && store.ForgottenTextErased, "The next sweep wipes it once nobody reads the file");
+    });
+}
+
+static void AnExpiredNoteIsNotErasedUntilASweepRemovesIt()
+{
+    var clock = FixedClock();
+    var op = new Caller(Guid.NewGuid());
+    InWipeDirectory((directory, path) =>
+    {
+        using var store = PersonalMemoryStore.OpenPrivateDirectory(directory, new PersonalMemoryFeatureOptions(Enabled: true), utcNow: () => clock);
+        store.GrantConsent(op);
+        var kept = store.CreateNote(op, MakeProposal(op, clock, "Kept", "Body"));
+        store.CreateNote(op, MakeProposal(op, clock, "Short", "Expiring words", validDays: 1, retainDays: 2));
+        clock = clock.AddDays(1);
+        Assert(store.ForgottenTextErased && store.SearchNotes(op).Length == 2, "A note is not forgotten before its retention day");
+        clock = clock.AddDays(1);
+        Assert(store.SearchNotes(op).Single().NoteId == kept.NoteId && FileHolds(path, "Expiring words") && !store.ForgottenTextErased,
+            "On its retention day the note is gone from the list, and the store says that its text is still in the file");
+        kept = store.UpdateNote(op, new PersonalNoteUpdate(kept.NoteId, kept.Version, "Kept", "Other body", Classification.Private, kept.ValidUntil, kept.RetainUntil));
+        Assert(!store.ForgottenTextErased, "A wipe for another note does not change that");
+
+        InRawStore(path, sql => sql("ALTER TABLE retired RENAME TO broken"));
+        bool failed = false;
+        try { store.Expire(); } catch (SqliteException) { failed = true; }
+        Assert(failed && FileHolds(path, "Expiring words") && !store.ForgottenTextErased, "Nor does a sweep that fails and takes all of its work back");
+        InRawStore(path, sql => sql("ALTER TABLE broken RENAME TO retired"));
+        Assert(store.Expire() == 1 && !FileHolds(path, "Expiring words") && store.ForgottenTextErased, "The sweep that succeeds erases it");
+    });
+}
+
+static void OnlyForgettingTextRewritesTheFile()
+{
+    var clock = FixedClock();
+    var op = new Caller(Guid.NewGuid());
+    InWipeDirectory((directory, path) =>
+    {
+        // Every VACUUM raises the schema cookie, bytes 40 to 43 of the header. Nothing else here does.
+        int Cookie()
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            byte[] header = new byte[100];
+            file.ReadExactly(header);
+            return System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(40));
+        }
+        PersonalMemoryStore Open() => PersonalMemoryStore.OpenPrivateDirectory(directory, new PersonalMemoryFeatureOptions(Enabled: true), utcNow: () => clock);
+        var store = Open();
+        try
+        {
+            int cookie = Cookie();
+            void Rewrites(int times, string what, Action act)
+            {
+                act();
+                Assert(Cookie() == cookie + times && store.ForgottenTextErased, $"{what} rewrites the file {times} time(s), not {Cookie() - cookie}");
+                cookie += times;
+            }
+            var key = Guid.NewGuid();
+            var asked = MakeProposal(op, clock, "A", "Body", topicKey: "one.topic");
+            PersonalNoteRecord a = null!, b = null!;
+            Rewrites(0, "Granting consent", () => store.GrantConsent(op));
+            Rewrites(0, "Creating notes", () => { a = store.CreateNote(op, asked, key); b = store.CreateNote(op, MakeProposal(op, clock, "B", "Body", topicKey: "one.topic", validDays: 2, retainDays: 4)); });
+            Rewrites(0, "A retried create", () => store.CreateNote(op, asked, key));
+            Rewrites(0, "Reading", () => { store.SearchNotes(op, "Body"); store.Export(op); });
+            Rewrites(0, "A sweep with nothing to expire", () => store.Expire());
+            Rewrites(0, "A restart", () => { store.Dispose(); store = Open(); });
+            Rewrites(0, "A refused change", () => AssertContractError(ErrorCode.Conflict, () => store.DeleteNote(op, a.NoteId, 9), "stale delete"));
+            Rewrites(1, "An edit", () => a = store.UpdateNote(op, new PersonalNoteUpdate(a.NoteId, a.Version, "A", "Other body", Classification.Private, a.ValidUntil, a.RetainUntil, "one.topic")));
+            Rewrites(1, "Settling a conflict", () => a = store.ResolveConflict(op, new ConflictResolutionRequest(a.NoteId, a.Version, [new SupersededNoteVersion(b.NoteId, b.Version)], "Reason")));
+            Rewrites(1, "Deleting a note", () => store.DeleteNote(op, a.NoteId, a.Version));
+            clock = clock.AddDays(5);
+            Rewrites(1, "A sweep that expires a note", () => Assert(store.Expire() == 1, "One note expires"));
+        }
+        finally { store.Dispose(); }
+    });
 }
 
 static async Task EndToEndHttpWithRealPersonalStoreAndC14ProjectMemoryAsync()
