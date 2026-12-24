@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -13,6 +14,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Poe.AgentRegistry;
 using Poe.Collaboration.Engine;
 using Poe.Collaboration.Engine.Peer;
@@ -730,6 +732,52 @@ internal static class AlphaHostChecks
             }
         }
         finally { Directory.Delete(data, true); }
+    }
+
+    // #174/#177: the real host on loopback with disposable certificates and synthetic agents, for a person at a browser or,
+    // given alpha-host-browser.cjs, for that suite: it runs its journey, then reopens the rooms after a host restart.
+    internal static async Task ServeAsync(X509Certificate2 server, X509Certificate2 peer, string? suite)
+    {
+        string root = Integration.PrivateDirectory();
+        try
+        {
+            using var reservation = new TcpListener(IPAddress.Loopback, 0);
+            reservation.Start();
+            int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+            reservation.Stop();
+            string pfx = Path.Combine(root, "operator.pfx");
+            File.WriteAllBytes(pfx, peer.Export(X509ContentType.Pfx));
+            // Fixture turns finish at once. A long first turn lets the operator steer and pause a room before its revision moves,
+            // and the later turns are slow enough to see it running after Resume.
+            var begun = new HashSet<Guid>();
+            var hooks = new AlphaHostHooks(a => new Observer(a, async (request, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(begun.Add(request.RoomId) ? 30 : 2), ct);
+                return await a.InvokeAsync(request, ct);
+            }));
+            foreach (string? phase in suite is null ? new string?[] { null } : ["journey", "reopen"])
+            {
+                await using var app = await RoomsPilot.BuildAsync(Options(server, peer, port), server, Path.Combine(root, "data"), alphaHooks: hooks);
+                await app.StartAsync();
+                if (phase is null)
+                {
+                    Console.WriteLine($"Synthetic host: https://127.0.0.1:{port}/collaboration/");
+                    Console.WriteLine($"Operator certificate, no password: {pfx}");
+                    Console.WriteLine("Ctrl+C stops the host and deletes its rooms and certificate.");
+                    await app.WaitForShutdownAsync();
+                    continue;
+                }
+                var start = new ProcessStartInfo("node", [suite!]) { UseShellExecute = false };
+                foreach (var (name, value) in new[] { ("ALPHA_HOST", $"https://127.0.0.1:{port}"), ("ALPHA_CLIENT_PFX", pfx),
+                    ("ALPHA_STATE", Path.Combine(root, "rooms.json")), ("ALPHA_PHASE", phase), ("ALPHA_CONTROLS", "1") })
+                    start.Environment[name] = value;
+                using var browser = Process.Start(start)!;
+                await browser.WaitForExitAsync();
+                Check(browser.ExitCode == 0, "alpha dashboard " + phase + " in a browser against the real host");
+                await app.StopAsync();
+            }
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);

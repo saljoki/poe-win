@@ -59,7 +59,7 @@ The Rooms host mounts personal memory for the synthetic room behind the `Persona
 2. a provider that the operator has allowed, matched to the identity of the real seat;
 3. the owner's decision on backups and rollback in section 6.
 
-CI runs the endpoint checks and `memory-ui.test.mjs`. `memory-browser.mjs` needs a browser and is run by hand.
+CI runs the endpoint checks, `memory-ui.test.mjs` and, in the `rooms-browser` job, `memory-browser.mjs`.
 
 ## 6. Operator Decisions & Limitations
 

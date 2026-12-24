@@ -3,23 +3,15 @@
 // Uses Node 22 built-in HTTP server + WebSocket CDP (zero external downloads).
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { checkFailedStarts, launchChrome } from '../../chrome.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../../..');
 const webRoot = path.join(repoRoot, 'src/Poe.Collaboration.Web/wwwroot');
 const memoryUiPath = path.join(repoRoot, 'src/Poe.Collaboration.Web/Features/Memory/memory-ui.mjs');
-
-const chromePath = process.env.CHROMIUM_EXECUTABLE
-  || ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
-
-if (!chromePath) {
-  console.error('No local Chromium/Chrome binary found.');
-  process.exit(1);
-}
 
 const XSS_PAYLOAD = '<img src=x onerror="document.body.dataset.xss=\'pwned\'">';
 const PROVIDER_A = 'aaaaaaaa-1111-4222-8333-444444444444';
@@ -396,74 +388,6 @@ function createFixtureServer() {
   };
 }
 
-async function launchChrome() {
-  const proc = spawn(chromePath, [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu',
-    '--disable-dev-shm-usage',
-    '--remote-debugging-port=0',
-    'about:blank'
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderr = '';
-    const timer = setTimeout(() => reject(new Error('Chrome startup timeout: ' + stderr)), 15000);
-    proc.stderr.on('data', chunk => {
-      stderr += chunk.toString();
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) { clearTimeout(timer); resolve(match[1]); }
-    });
-    proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited ${code}: ${stderr}`)); });
-  });
-
-  const targets = await (await fetch(wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*/, '/json/list'))).json();
-  const pageTarget = targets.find(t => t.type === 'page') ?? targets[0];
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
-
-  let nextId = 1;
-  const inflight = new Map();
-  const exceptions = [];
-  ws.onmessage = ev => {
-    const msg = JSON.parse(ev.data);
-    if (msg.id && inflight.has(msg.id)) {
-      const { resolve, reject } = inflight.get(msg.id);
-      inflight.delete(msg.id);
-      if (msg.error) reject(new Error(msg.error.message));
-      else resolve(msg.result);
-    } else if (msg.method === 'Runtime.exceptionThrown') {
-      exceptions.push(msg.params?.exceptionDetails?.text || 'exception');
-    }
-  };
-
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = nextId++;
-    inflight.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params }));
-  });
-
-  const evalJs = async expression => {
-    const res = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    if (res.exceptionDetails) throw new Error(res.exceptionDetails.text + ': ' + JSON.stringify(res.exceptionDetails.exception));
-    return res.result?.value;
-  };
-
-  await send('Page.enable');
-  await send('Runtime.enable');
-
-  return {
-    send,
-    evalJs,
-    exceptions,
-    async close() {
-      try { ws.close(); } catch {}
-      proc.kill('SIGTERM');
-      await new Promise(r => proc.once('exit', r));
-    }
-  };
-}
-
 async function waitFor(fn, label, timeoutMs = 8000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -479,7 +403,9 @@ await new Promise(r => fixture.server.listen(0, '127.0.0.1', r));
 const { port } = fixture.server.address();
 const baseUrl = `http://127.0.0.1:${port}/collaboration/#surface=memory`;
 
+await checkFailedStarts();
 const chrome = await launchChrome();
+let failure;
 try {
   // Desktop viewport 1280x900
   await chrome.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -689,7 +615,10 @@ try {
   assert.equal(chrome.exceptions.length, 0, `Zero browser runtime exceptions expected, got: ${chrome.exceptions.join('; ')}`);
 
   console.log('ALL C29 Chromium memory-browser.mjs checks PASSED (1280px & 390px)');
+} catch (e) {
+  failure = e;
+  throw e;
 } finally {
-  await chrome.close();
+  await chrome.close(failure);
   fixture.server.close();
 }

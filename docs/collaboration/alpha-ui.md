@@ -91,8 +91,9 @@ and sends the owner's release. The host decides what can be released and checks 
   unrecognised code gets a neutral "cannot be released from the dashboard".
 - **Retry.** The idempotency key and exact body survive only an ambiguous outcome (transport loss, 503, malformed
   reply). Releasing again then repeats the same request, and the host returns the original record instead of clearing
-  twice. A 503 means the account stays held: release again. On 409 the page refreshes and never retries on its own.
-  403, 404 and 400 get fixed text.
+  twice. A 503 means the account stays held: release again. On 409 or 404 the page refreshes and never retries on its
+  own. That refresh can remove the hold and its form, so the reason is shown in the notice at the top of the page, which
+  outlives the refresh. 403, 400 and 503 are explained beside the form.
 - **Receipt.** The answer must name the account, room, event and reason that were sent, and the seat and start time of
   the hold the operator acted on. The account's history must list the same record (seat, hold time and release time
   included) with the attestation that was sent, and the hold must no longer be current. Anything else counts as a
@@ -146,11 +147,24 @@ node tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs        # Chromium + ins
 dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-holds      # real hold route, contract sample
 node tests/Poe.Collaboration.Web.Tests/browser.cjs              # v1 regression
 node tests/Poe.Collaboration.Web.Tests/workspace-browser.mjs    # C24 regression
-# Against a real A01 host started with Features.AlphaRoom (opt-in; never in CI):
+node tests/Poe.Collaboration.Web.Tests/Features/Memory/memory-browser.mjs   # C29 memory page
+# Against the real host with synthetic agents: the journey, then a host restart and the same rooms reopened.
+dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-serve tests/Poe.Collaboration.Web.Tests/alpha-host-browser.cjs
+# The same suite against another host started with Features.AlphaRoom:
 ALPHA_HOST=https://127.0.0.1:<port> ALPHA_CLIENT_PFX=<operator .pfx> ALPHA_CLIENT_PASS=<password> ALPHA_STATE=<file> \
   [ALPHA_CONTROLS=1] node tests/Poe.Collaboration.Web.Tests/alpha-host-browser.cjs              # then restart the host and
 ALPHA_PHASE=reopen ... node tests/Poe.Collaboration.Web.Tests/alpha-host-browser.cjs             # reopen the same rooms
 ```
+
+Set `CHROMIUM_EXECUTABLE` if Chrome is not found, and `NODE_PATH` to the folder that holds Playwright. On every pull request
+the `rooms-browser` job in `native-windows.yml` runs the four fixture suites and the real-host suite on Ubuntu with the
+runner's Chrome.
+
+`--alpha-serve` is test code, not part of the product. It starts the real host on a free loopback port with synthetic agents,
+new certificates and a private temporary folder, and deletes that folder when it stops. Without a suite it prints the address
+and the operator certificate's path and serves until Ctrl+C, so a person can open the dashboard. Import that certificate only
+into a throwaway browser profile. The browser warns about the self-signed host certificate, which is expected for this fixture
+only. A room's first turn takes 30 seconds, which leaves time to steer and pause it. Later turns take 2 seconds.
 
 `alpha-fake.mjs` mocks the A01 routes in memory. It is synthetic and deterministic, with no model or network calls,
 and has the same paths, envelopes, view fields, paging and command bodies as #184. It enforces operator headers,
