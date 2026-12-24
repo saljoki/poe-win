@@ -102,7 +102,7 @@ internal static class WindowsSeatDrill
             {
                 var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
                 seats.Add((seat,account,own,peer));
-                foreach (var mode in new[]{"stale-image","wrong-sid","complete","orphan","tools","cancel","limit","held-folder","deadline"})
+                foreach (var mode in new[]{"stale-image","wrong-sid","complete","orphan","tools","cancel","limit","held-folder","held-cancel","deadline"})
                 {
                     var enrolled=mode=="stale-image" ? seat with {ExecutableSha256=new string(hash[0]=='0'?'1':'0',64)} : seat;
                     File.WriteAllText(SeatFile(path,family.ToString()),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,enrolled)));
@@ -116,7 +116,7 @@ internal static class WindowsSeatDrill
             foreach(var (provider,account,own,peer) in new[]{(NativeSeatProvider.Grok,first,firstProfile,secondProfile),(NativeSeatProvider.Antigravity,second,secondProfile,firstProfile)})
             {
                 var seat=ContainedDrill.Seat(provider,account.Sid.Value,fixture,DateTimeOffset.UtcNow);
-                foreach(var mode in new[]{"stale-image","wrong-sid","complete","orphan","tool-call","ignored-tool-call","cancel","ignored-cancel","held-folder","deadline"})
+                foreach(var mode in new[]{"stale-image","wrong-sid","complete","orphan","tool-call","ignored-tool-call","cancel","ignored-cancel","held-folder","held-cancel","deadline"})
                 {
                     // Antigravity has no request to stop: it is ended.
                     if(mode.StartsWith("ignored-") && provider!=NativeSeatProvider.Grok)continue;
@@ -583,11 +583,11 @@ internal static class WindowsSeatDrill
             using var first=complete?null:Pin(parent,seat.Executable);
             using var descendant=complete?null:Pin(child,seat.Executable);
             phase="verified cleanup";
-            // held-folder: the turn's folder stays open in the seat's own account, the only one it admits, until the turn is over. The client
-            // answers as in orphan, so there is an answer to lose.
-            using var holder=mode=="held-folder"?WindowsIdentity.RunImpersonated(account.Token,()=>HoldFolder(scratch)):null;
+            // held: the turn's folder stays open in the seat's own account, the only one it admits, until the turn is over. In held-folder the
+            // client answers as in orphan, so there is an answer to lose. In held-cancel the turn is stopped.
+            using var holder=mode is "held-folder" or "held-cancel"?WindowsIdentity.RunImpersonated(account.Token,()=>HoldFolder(scratch)):null;
             // limit: the client has reported a usage limit and still runs. The stop must not lose it.
-            if(mode is "cancel" or "ignored-cancel" or "limit")stop.Cancel();
+            if(mode is "cancel" or "ignored-cancel" or "limit" or "held-cancel")stop.Cancel();
             var result=await execution.WaitAsync(timeout.Token);
             var (expected,code)=holder!=null?(TurnStatus.Unknown,"runtime.cleanup_unverified"):seat.Contained is {} client?ContainedDrill.Expected(client,mode):
                 (mode switch{"complete" or "orphan" or "tools"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,"limit"=>TurnStatus.UsageLimited,_=>TurnStatus.TimedOut},null);
@@ -599,7 +599,7 @@ internal static class WindowsSeatDrill
                 $"{seat.Name}/{mode}: the seat's own account read one room message through the broker, and its token is dead once the turn has ended");
             if(holder!=null)
             {
-                Program.Require(ScratchPresent() && result.Answer==null,$"{seat.Name}/{mode}: a scratch that stays in use is still there, and the turn is {result.Status} without the answer that the client gave");
+                Program.Require(ScratchPresent() && result.Answer==null,$"{seat.Name}/{mode}: a scratch that stays in use is still there, and the turn is {result.Status} without an answer");
                 holder.Dispose();
                 WindowsIdentity.RunImpersonated(account.Token,()=>Directory.Delete(scratch,true));
             }

@@ -193,8 +193,9 @@ public static class GrokAcp
         readonly CancellationTokenSource stopReading = new();
         readonly Task reader;
         readonly Task? gone;
-        // Ends once every session/cancel so far has been written or could not be. asked is set by the first that was.
-        Task requests = Task.CompletedTask;
+        // Ends once every session/cancel so far has been written or could not be: null before the first, and as it was when the prompt was answered.
+        Task? requests, before;
+        // Set by the first that was written.
         readonly TaskCompletionSource asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         // Refusals that the agent has not taken yet.
         int unread;
@@ -210,6 +211,8 @@ public static class GrokAcp
         internal string? Violation;
         // Set just before the prompt is sent. From then on the model may have it.
         internal bool Prompted;
+        // Whether the client had begun to read the current line before that.
+        bool early;
         // Whether a call has no answer yet, among all that was read so far.
         internal bool Waiting { get { lock (waiting) return waiting.Count > 0; } }
         bool Answering { get { lock (waiting) return waiting.ContainsKey(prompting); } }
@@ -224,12 +227,13 @@ public static class GrokAcp
             reader = Task.Run(ReadLoop);
         }
 
+        static byte[] Line(JsonObject message) => Encoding.UTF8.GetBytes(message.ToJsonString() + "\n");
+
         // One message at a time, in order. admit runs once it is this message's turn, and may refuse it.
-        async Task Write(JsonObject message, Action? admit = null)
+        async Task Write(byte[] line, Action admit)
         {
-            byte[] line = Encoding.UTF8.GetBytes(message.ToJsonString() + "\n");
             await writeGate.WaitAsync();
-            try { admit?.Invoke(); await output.WriteAsync(line); await output.FlushAsync(); }
+            try { admit(); await output.WriteAsync(line); await output.FlushAsync(); }
             catch (Exception e) when (e is IOException or ObjectDisposedException) { throw new AcpStreamException("grok.stream-closed"); }
             finally { writeGate.Release(); }
         }
@@ -251,9 +255,10 @@ public static class GrokAcp
                     waiting[id] = done;
                 }
             }
+            byte[] line = Line(new() { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
             async Task Send()
             {
-                try { await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters }, Admit); }
+                try { await Write(line, Admit); }
                 catch (Exception e) when (e is AcpStreamException or OperationCanceledException) { lock (waiting) waiting.Remove(id); done.TrySetException(e); }
             }
             // Known already, so it does not queue behind what the agent has not read yet.
@@ -274,36 +279,38 @@ public static class GrokAcp
             catch (TimeoutException) { throw new AcpStreamException(Violation!); }
         }
 
-        // An agent that has gone cannot be told anything, but what it had said still counts. So a failed write ends nothing here.
-        async Task<bool> Tell(JsonObject message)
+        // An agent that has gone cannot be told anything, but what it had said still counts. So a failed write ends nothing here. A child of it may
+        // still take the line, and that tells nobody.
+        async Task<bool> Tell(byte[] line)
         {
-            try { await Write(message); return true; } catch (AcpStreamException) { return false; }
+            void Here() { if (gone is { IsCompleted: true }) throw new AcpStreamException("grok.stream-closed"); }
+            try { await Write(line, Here); return true; } catch (AcpStreamException) { return false; }
         }
 
         internal void AskToStop()
         {
-            var request = Ask();
-            lock (waiting) requests = Task.WhenAll(requests, request);
+            var request = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Before it is written, so that the answer to it finds it here.
+            lock (waiting) requests = Task.WhenAll(requests ?? Task.CompletedTask, request.Task);
+            async Task Ask()
+            {
+                if (await Tell(Line(new() { ["jsonrpc"] = "2.0", ["method"] = "session/cancel", ["params"] = new JsonObject { ["sessionId"] = SessionId } }))) asked.TrySetResult();
+                request.SetResult();
+            }
+            _ = Ask();
         }
 
-        // A child of an agent that has gone may still take the request. That asks nobody.
-        async Task Ask()
-        {
-            if (gone is not { IsCompleted: true } && await Tell(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "session/cancel",
-                ["params"] = new JsonObject { ["sessionId"] = SessionId } })) asked.TrySetResult();
-        }
-
-        // Whether the agent, which says that it was cancelled, was asked to. A request that it has read has been written, or is about to be.
+        // Whether the agent, which answered the prompt with cancelled, had been asked to stop. A request that it has read has been written, or is
+        // about to be.
         internal async Task<bool> Asked()
         {
-            Task all;
-            lock (waiting) all = requests;
-            await Task.WhenAny(asked.Task, all, Task.Delay(LateAnswer));
+            if (before is null) return false;
+            await Task.WhenAny(asked.Task, before, Task.Delay(LateAnswer));
             return asked.Task.IsCompleted;
         }
 
         // One that sends requests without reading the answers gets no more of them.
-        async Task Refuse(JsonObject answer)
+        async Task Refuse(byte[] answer)
         {
             if (Interlocked.Increment(ref unread) <= 16) await Tell(answer);
             Interlocked.Decrement(ref unread);
@@ -354,6 +361,7 @@ public static class GrokAcp
                     filled = await input.ReadAsync(buffer, stopReading.Token);
                     if (filled == 0) return line.WrittenCount == 0 ? null : throw new AcpStreamException("grok.malformed");
                 }
+                if (line.WrittenCount == 0) early = !Prompted;
                 var part = buffer.AsMemory(next, filled - next);
                 int end = part.Span.IndexOf((byte)'\n');
                 if (end >= 0) part = part[..end];
@@ -372,7 +380,8 @@ public static class GrokAcp
             bool first;
             lock (waiting) { first = Violation is null; Violation ??= code; }
             violated.TrySetResult();
-            if (answer is not null) _ = Refuse(answer);
+            // Written down here: an id that cannot be ends the reading, like any other line that is not valid.
+            if (answer is not null) _ = Refuse(Line(answer));
             if (first && SessionId is not null) AskToStop();
         }
 
@@ -390,6 +399,7 @@ public static class GrokAcp
                 lock (waiting)
                 {
                     waiting.Remove(id, out done);
+                    if (id == prompting) before = requests;
                     // Known before the next line is read: an update for the new session can be right behind.
                     if (done is not null && id == opening && reply.SessionId is { Length: > 0 and <= 256 } sessionId) SessionId = sessionId;
                 }
@@ -405,9 +415,9 @@ public static class GrokAcp
                 var update = parameters?["update"] as JsonObject;
                 switch (update?["sessionUpdate"]?.ToString())
                 {
-                    // Only text between the prompt and its answer is said to the room. A chunk does not name its prompt, so a notice that was
-                    // still on its way when the prompt was sent passes for it.
-                    case "agent_message_chunk" when Answering:
+                    // Only text between the prompt and its answer is said to the room. A chunk does not name its prompt, so a notice that the
+                    // client had not begun to read when it sent the prompt passes for it.
+                    case "agent_message_chunk" when Answering && !early:
                         if (update["content"] is JsonObject { } content && content["type"]?.ToString() == "text")
                         {
                             // Every UTF-16 unit costs at least one canonical byte, so more than MaxAnswerBytes units can never

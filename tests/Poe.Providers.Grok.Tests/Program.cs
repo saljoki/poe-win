@@ -572,7 +572,7 @@ foreach (var (call, shape, member) in new[] {
 // An agent that reads its input late or no more. What it is sent waits for it, and nothing it says does: neither its answers nor its limit.
 {
     // The agent answers inside the write, in one write of its own. Once it sets Full, nothing more reaches it until that ends.
-    async Task<(TurnResult? Result, List<string> Read, double Seconds)> Slow(Func<JsonObject, PipeStream, IEnumerable<JsonObject>> agent, CancellationToken stop = default)
+    async Task<(TurnResult? Result, List<string> Read, double Seconds)> Slow(Func<JsonObject, PipeStream, IEnumerable<JsonObject>> agent, CancellationToken stop = default, Task? gone = null)
     {
         var toAgent = new PipeStream(); var fromAgent = new PipeStream();
         var read = new List<string>();
@@ -584,7 +584,7 @@ foreach (var (call, shape, member) in new[] {
             if (said.Length > 0) fromAgent.Feed(Encoding.UTF8.GetBytes(said));
         };
         var took = System.Diagnostics.Stopwatch.StartNew();
-        var turn = GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", TestModel, stop);
+        var turn = GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", TestModel, stop, gone);
         bool ended = await Task.WhenAny(turn, Task.Delay(TimeSpan.FromSeconds(12))) == turn;
         double seconds = took.Elapsed.TotalSeconds;
         fromAgent.Complete();
@@ -621,6 +621,15 @@ foreach (var (call, shape, member) in new[] {
     }, late.Token);
     Check(confirmed.Result is { Status: TurnStatus.Cancelled, DiagnosticCode: null } && confirmed.Read[^1] == "session/cancel",
         $"an agent that reads the prompt and the request to stop three seconds late, and then confirms, is Cancelled ({Told(confirmed)})");
+    // The agent ends while the refusal waits to be read. Its child then takes that, and must not be asked in its place.
+    var gone = new TaskCompletionSource();
+    var child = await Slow((m, pipe) =>
+    {
+        if (M(m) == "session/prompt") { asked = m["id"]!.DeepClone(); pipe.Full = Task.Delay(600); _ = Task.Delay(300).ContinueWith(_ => gone.SetResult()); return [FileRequest()]; }
+        return M(m) == "session/cancel" ? [End(asked!, "cancelled")] : Usual(m);
+    }, gone: gone.Task);
+    Check(child.Result is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall } && !child.Read.Contains("session/cancel"),
+        $"a request to stop that waits until the agent has ended is not sent to its child ({Told(child)})");
     // The message before the prompt has reached the agent, but its write has not ended when the stop comes.
     using var early = new CancellationTokenSource();
     var ends = new TaskCompletionSource();
@@ -664,10 +673,41 @@ foreach (var (call, shape, member) in new[] {
         });
         Check(length == size && result is { Status: TurnStatus.Success } && result.Answer == text, $"an answer with two-byte letters that ends after {size} bytes is read at once ({result?.Status.ToString() ?? "still running"})");
     }
+    {
+        // The client has read half of a notice behind the last setup answer when it sends the prompt.
+        var notice = Encoding.UTF8.GetBytes(L(Chunk("Model set for alice. ")).Single() + "\n");
+        var toAgent = new PipeStream(); var fromAgent = new PipeStream();
+        toAgent.Writing = line =>
+        {
+            var m = JsonNode.Parse(line)!.AsObject();
+            fromAgent.Feed(M(m) switch {
+                "initialize" => Encoding.UTF8.GetBytes(L(Init(m["id"]!)).Single() + "\n"), "session/new" => Encoding.UTF8.GetBytes(L(New(m["id"]!)).Single() + "\n"),
+                "session/set_config_option" => [.. Encoding.UTF8.GetBytes(L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })).Single() + "\n"), .. notice[..40]],
+                "session/prompt" => [.. notice[40..], .. Said(m["id"]!, "ok")], _ => [] });
+        };
+        var result = await GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", TestModel, default).WaitAsync(TimeSpan.FromSeconds(10));
+        Check(result is { Status: TurnStatus.Success, Answer: "ok" }, $"a notice that the client had begun to read before it sent the prompt is no part of the answer ({result.Answer})");
+    }
     foreach (string call in new[] { "initialize", "session/new", "session/set_config_option" })
     {
         var result = await Sent(call, m => [.. Encoding.UTF8.GetBytes(L(Err(m["id"]!, "You have reached your weekly usage limit")).Single() + "\n"), 0xFF, (byte)'\n']);
         Check(result is { Status: TurnStatus.UsageLimited }, $"a usage limit that answers {call} is kept when what follows in the same read is no text ({result?.Status}, {result?.DiagnosticCode})");
+    }
+}
+{
+    // The agent cancelled the turn itself. That the client then asks it to stop, because of what comes behind, makes that no confirmation.
+    foreach (var (what, behind) in new (string, JsonObject)[] { ("a tool call", ToolCallUpdate()), ("a forbidden request", FileRequest()) })
+    {
+        var (alone, _) = await Run(Script(m => [string.Join("\n", L(End(m["id"]!, "cancelled"), behind.DeepClone().AsObject()))]));
+        Check(alone is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall }, $"cancelled that nobody asked for, with {what} right behind it, is Unknown ({alone.Status}, {alone.DiagnosticCode})");
+    }
+    // An id that cannot be written back ends the reading like any other line that is not valid.
+    foreach (bool answers in new[] { true, false })
+    {
+        var took = System.Diagnostics.Stopwatch.StartNew();
+        var (result, _) = await Run(Script(m => ["{\"jsonrpc\":\"2.0\",\"id\":\"\\ud800\",\"method\":\"fs/read_text_file\"}", .. answers ? L(End(m["id"]!)) : []]));
+        Check(result is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall } && took.Elapsed < TimeSpan.FromSeconds(3),
+            $"a forbidden request whose id is not valid UTF-16 ends the turn at once as Unknown, {(answers ? "with an answer" : "with nothing")} behind it ({result.Status}, {took.Elapsed.TotalSeconds:0.0} s)");
     }
 }
 // The rules were broken before the setup failed for another reason. That comes first.
